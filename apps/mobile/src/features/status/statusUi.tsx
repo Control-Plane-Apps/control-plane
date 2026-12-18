@@ -1,34 +1,25 @@
-import { useEffect, type ReactNode } from "react";
-import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
-import Animated, {
-  cancelAnimation,
-  Easing,
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withRepeat,
-  withTiming,
-} from "react-native-reanimated";
-
-import { useResolveClassNames } from "uniwind";
+import type { ReactNode } from "react";
+import { Platform, View } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
+import {
+  CircleButton,
+  PillButton,
+  RaisedCard as FoundationRaisedCard,
+  StatusDot,
+} from "../../components/FoundationSurfaces";
 import { cn } from "../../lib/cn";
-import { useTaskPalette } from "../tasks/taskUi";
+import { mobileRadii } from "../../lib/mobileFoundations";
 
-// Fork-owned. The ChatGPT look's building blocks for Status, Summary, Make
-// decisions and Tasks on phone: floating round header buttons, 44pt pills, the
-// raised answer card and the working dot.
+// Fork-owned. Status, Summary, Make decisions and Tasks wrappers over the
+// foundation surfaces (components/FoundationSurfaces), so the phone screens
+// share one raised card, round button, pill and working dot.
 
-/** The soft lift every floating control and raised card wears (card-shadow token). */
-export function useRaisedShadow(): ViewStyle {
-  const resolved = useResolveClassNames("bg-card-shadow") as { backgroundColor?: unknown };
-  const color =
-    typeof resolved.backgroundColor === "string" ? resolved.backgroundColor : "rgba(0,0,0,0.06)";
-  return { boxShadow: `0px 6px 24px ${color}` };
-}
+// Matches FoundationSurfaces: iOS gets the soft lift, Android keeps the flat hairline.
+const RAISED_SHADOW_CLASS =
+  Platform.OS === "android" ? undefined : "shadow-[0_6px_24px] shadow-card-shadow";
 
 /** A 44pt round header control: close, refresh, filter. */
 export function HeaderCircleButton(props: {
@@ -40,38 +31,43 @@ export function HeaderCircleButton(props: {
   readonly disabled?: boolean;
   readonly children?: ReactNode;
 }) {
-  const shadow = useRaisedShadow();
-  const body = (
-    <View
-      className="size-11 items-center justify-center rounded-full border border-border bg-card"
-      style={shadow}
-    >
-      {props.children ??
-        (props.glyph ? (
-          <AppGlyph name={props.glyph} size={20} colorClassName="accent-foreground" />
-        ) : props.icon ? (
-          <SymbolView
-            name={props.icon}
-            size={19}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-          />
-        ) : null)}
-    </View>
-  );
-  if (props.onPress === undefined) return body;
+  const content =
+    props.children ??
+    (props.glyph ? (
+      <AppGlyph name={props.glyph} size={20} colorClassName="accent-foreground" />
+    ) : props.icon ? (
+      <SymbolView
+        name={props.icon}
+        size={19}
+        tintColorClassName="accent-foreground"
+        type="monochrome"
+      />
+    ) : null);
+  // Without onPress this is the face of a menu trigger that owns the press.
+  if (props.onPress === undefined) {
+    return (
+      <View
+        className={cn(
+          "size-11 items-center justify-center border border-hairline bg-card",
+          RAISED_SHADOW_CLASS,
+        )}
+        style={{ borderRadius: mobileRadii.control }}
+      >
+        {content}
+      </View>
+    );
+  }
   return (
-    <Pressable
-      accessibilityRole="button"
+    <CircleButton
       accessibilityLabel={props.label}
       accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       hitSlop={4}
       onPress={props.onPress}
-      style={({ pressed }) => ({ opacity: props.disabled ? 0.45 : pressed ? 0.6 : 1 })}
+      className={props.disabled ? "opacity-45" : undefined}
     >
-      {body}
-    </Pressable>
+      {content}
+    </CircleButton>
   );
 }
 
@@ -111,61 +107,22 @@ export function ChatPill(props: {
   readonly onPress: () => void;
   readonly disabled?: boolean;
   readonly accessibilityLabel?: string;
-  readonly trailing?: ReactNode;
-  readonly style?: StyleProp<ViewStyle>;
 }) {
-  const palette = useTaskPalette();
-  const primary = props.tone === "primary";
   return (
-    <Pressable
-      accessibilityRole="button"
+    <PillButton
+      label={props.label}
+      variant={props.tone}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       onPress={props.onPress}
-      className={cn(
-        "h-11 max-w-full flex-row items-center gap-2 rounded-full",
-        props.tone === "ghost" ? "px-3" : "px-[18px]",
-        props.tone === "soft" && "bg-subtle-strong",
-      )}
-      style={({ pressed }) => [
-        primary ? { backgroundColor: palette.accent } : null,
-        { opacity: props.disabled ? 0.5 : pressed ? 0.75 : 1 },
-        props.style,
-      ]}
-    >
-      <Text
-        numberOfLines={1}
-        className={cn(
-          "shrink text-[16px] leading-[20px] font-t3-medium",
-          props.tone === "soft" && "text-foreground",
-          props.tone === "ghost" && "text-foreground-secondary",
-        )}
-        style={primary ? { color: palette.accentForeground } : undefined}
-      >
-        {props.label}
-      </Text>
-      {props.trailing}
-    </Pressable>
+      className={cn("max-w-full", props.tone === "ghost" && "px-3")}
+    />
   );
 }
 
 /** The raised card that holds a question waiting on the user. */
-export function RaisedCard(props: {
-  readonly children: ReactNode;
-  readonly className?: string;
-  readonly style?: StyleProp<ViewStyle>;
-}) {
-  const shadow = useRaisedShadow();
-  return (
-    <View
-      className={cn("rounded-[28px] border border-border bg-card", props.className)}
-      style={[shadow, props.style]}
-    >
-      {props.children}
-    </View>
-  );
-}
+export const RaisedCard = FoundationRaisedCard;
 
 /** A section heading: quiet label with its count beside it. */
 export function SectionHeading(props: { readonly label: string; readonly count?: number }) {
@@ -183,29 +140,7 @@ export function SectionHeading(props: { readonly label: string; readonly count?:
   );
 }
 
-/** An 8pt dot that breathes while work is running; still under Reduce Motion. */
-export function WorkingDot(props: { readonly label?: string }) {
-  const reduceMotion = useReducedMotion();
-  const opacity = useSharedValue(1);
-  useEffect(() => {
-    if (reduceMotion) {
-      opacity.value = 1;
-      return;
-    }
-    opacity.value = withRepeat(
-      withTiming(0.3, { duration: 800, easing: Easing.inOut(Easing.ease) }),
-      -1,
-      true,
-    );
-    return () => cancelAnimation(opacity);
-  }, [opacity, reduceMotion]);
-  const animated = useAnimatedStyle(() => ({ opacity: opacity.value }));
-  return (
-    <Animated.View
-      accessibilityRole="image"
-      accessibilityLabel={props.label ?? "Working"}
-      className="size-2 rounded-full bg-dot-working"
-      style={animated}
-    />
-  );
+/** The working dot; pulses while work runs, still under Reduce Motion. */
+export function WorkingDot() {
+  return <StatusDot state="working" />;
 }
