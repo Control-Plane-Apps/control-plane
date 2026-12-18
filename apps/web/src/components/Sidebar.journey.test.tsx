@@ -184,20 +184,30 @@ vi.mock("./chat/ComposerBanner", () => ({
   ComposerBanner: { Scroll: Fragment, ToggleIcon: () => null, Dismiss: () => null },
 }));
 
-// Disposable harness pinned to ed35e8fd. Execute the unexported ChatView hooks in
-// React without loading the workspace, provider clients or a live provider.
+// Run the unexported ChatView hooks without loading a workspace or live provider.
+// Locate declarations by name so unrelated edits cannot shift the extracted code.
 const lines = chatSource.split("\n");
+function declaration(name: string) {
+  const index = lines.findIndex((line) => {
+    const text = line.trimStart();
+    return text.startsWith(`const ${name} =`) || text.startsWith(`const ${name}:`);
+  });
+  if (index < 0) throw new Error(`Missing ChatView declaration: ${name}`);
+  return index;
+}
+function section(start: string, end?: string) {
+  const first = declaration(start);
+  return lines.slice(first, end ? declaration(end) : first + 1).join("\n");
+}
 const hooks = [
-  [601, 601],
-  [2005, 2005],
-  [3003, 3008],
-  [3080, 3139],
-  [9279, 9346],
-  [9387, 9423],
-  [9463, 9486],
-]
-  .map(([start, end]) => lines.slice(start! - 1, end).join("\n"))
-  .join("\n");
+  section("EMPTY_PENDING_USER_INPUT_ANSWERS"),
+  section("activeThreadId"),
+  section("activePendingUserInput", "pendingQuestionDraftKeys"),
+  section("activePendingDraftAnswers", "activeProposedPlan"),
+  section("onRespondToUserInput", "onDismissUserInput"),
+  section("onSelectActivePendingUserInputOption", "onChangeActivePendingUserInputCustomAnswer"),
+  section("onAdvanceActivePendingUserInput", "onPreviousActivePendingUserInputQuestion"),
+].join("\n");
 type Props = ComponentProps<typeof ComposerPendingUserInputPanel>;
 const useChoice = NodeVM.compileFunction(
   `
