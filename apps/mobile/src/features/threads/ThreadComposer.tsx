@@ -1,4 +1,5 @@
 import type { ReplyContext } from "./replyContextStore";
+import { MOBILE_RADII } from "../../lib/typography";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useAtomValue } from "@effect/atom-react";
@@ -250,9 +251,7 @@ export function ComposerSurface(props: {
   // clip leaves the glass and content at their final height on the first frame.
   return (
     <Animated.View
-      className={
-        Platform.OS === "android" ? undefined : "shadow-[0_6px_28px] shadow-adaptive-black-a15-a35"
-      }
+      className={Platform.OS === "android" ? undefined : "shadow-[0_6px_24px] shadow-card-shadow"}
       layout={layoutTransition}
       style={[
         animatedShapeStyle,
@@ -304,7 +303,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const composerPanel = materialTheme["--color-composer-panel"];
   const navigation = useNavigation<NativeStackNavigationProp<ReactNavigation.RootParamList>>();
   const foregroundColor = useUniwindTheme()["--color-foreground"];
-  const bodyText = useScaledTextRole("body");
+  const bodyText = useScaledTextRole("message");
   const fallbackInputRef = useRef<ComposerEditorHandle>(null);
   const inputRef = props.editorRef ?? fallbackInputRef;
   const routeFocused = useIsFocused();
@@ -737,7 +736,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           style={
             showsToolbarLayout
               ? {
-                  borderRadius: phoneComposer ? 28 : 26,
+                  borderRadius: phoneComposer ? MOBILE_RADII.card : 26,
                   minHeight: phoneComposer ? undefined : 140,
                   overflow: "hidden" as const,
                   paddingBottom: phoneComposer ? 10 : 6,
@@ -745,8 +744,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 }
               : phonePill
                 ? {
-                    borderRadius: 24,
-                    height: 48,
+                    borderRadius: MOBILE_RADII.composer,
+                    height: MOBILE_RADII.composer * 2,
                     justifyContent: "center" as const,
                     overflow: "hidden" as const,
                     paddingHorizontal: 4,

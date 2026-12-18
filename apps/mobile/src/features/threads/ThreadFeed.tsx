@@ -1,4 +1,5 @@
 import { AssistantLinkedBrief } from "../assistant/AssistantLinkedBrief";
+import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
 import {
   WorktreeWorkingHeader,
   WorktreeSetupCard,
@@ -1012,13 +1013,23 @@ function useMarkdownStyles(
   pullRequestUrl: string | null,
 ): MarkdownStyleSets {
   const { appearance, themeAppearance } = useAppearancePreferences();
+  // Chat text reads at the message size (17/25 at the default setting), a step above body text.
+  const messageText = useScaledTextRole("message");
   const markdownFontSizes = useMemo(
-    () => resolveMarkdownFontSizes(appearance.baseFontSize),
-    [appearance.baseFontSize],
+    () => ({
+      ...resolveMarkdownFontSizes(appearance.baseFontSize),
+      m: messageText.fontSize,
+      bodyLineHeight: messageText.lineHeight,
+    }),
+    [appearance.baseFontSize, messageText.fontSize, messageText.lineHeight],
   );
   const nativeMarkdownTypography = useMemo(
-    () => resolveNativeMarkdownTypography(appearance.baseFontSize),
-    [appearance.baseFontSize],
+    () => ({
+      ...resolveNativeMarkdownTypography(appearance.baseFontSize),
+      fontSize: messageText.fontSize,
+      lineHeight: messageText.lineHeight,
+    }),
+    [appearance.baseFontSize, messageText.fontSize, messageText.lineHeight],
   );
   const themeMode = themeAppearance;
   const theme = useUniwindTheme();
