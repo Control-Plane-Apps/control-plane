@@ -3,6 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   activeSummaryPullRequests,
+  agentSummaryChanges,
+  agentSummaryPullRequest,
+  agentSummarySubagents,
   groupSummaryWaiting,
   nextSummaryDecision,
   summaryDecisionQueue,
@@ -200,5 +203,53 @@ describe("summaryAgents", () => {
     );
     expect(working.map((thread: { id: string }) => thread.id)).toEqual(["running"]);
     expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
+  });
+});
+
+describe("agent summary", () => {
+  it("reports the branch and changed files, or nothing without either", () => {
+    expect(
+      agentSummaryChanges({ refName: "release/18.19", workingTree: { files: [1, 2, 3] } }),
+    ).toEqual({ branch: "release/18.19", fileCount: 3 });
+    expect(agentSummaryChanges({ refName: null, workingTree: { files: [] } })).toBeNull();
+    expect(agentSummaryChanges(null)).toBeNull();
+  });
+
+  it("picks the newest active pull request and says when checks are running", () => {
+    const pick = agentSummaryPullRequest([
+      link(1, { state: "merged", updatedAt: "2026-12-18T12:00:00.000Z" }),
+      link(2, { checksState: "pending", updatedAt: "2026-12-18T11:00:00.000Z" }),
+    ]);
+    expect(pick).toMatchObject({ number: 2, detail: "Checks running" });
+    expect(agentSummaryPullRequest([link(3, { state: "closed" })])).toMatchObject({
+      number: 3,
+      detail: "Closed",
+    });
+    expect(agentSummaryPullRequest([])).toBeNull();
+  });
+
+  it("lists working subagents first, then the rest in spawn order", () => {
+    const agent = (id: string, status: string, firstSeenAt: string) =>
+      ({ id, title: id, status, firstSeenAt }) as never;
+    const rows = agentSummarySubagents({
+      directAgents: [
+        agent("font", "completed", "2026-12-18T10:00:00.000Z"),
+        agent("snapshot", "idle", "2026-12-18T10:01:00.000Z"),
+        agent("header", "running", "2026-12-18T10:02:00.000Z"),
+      ],
+      workflows: [
+        {
+          workflow: agent("flow", "failed", "2026-12-18T09:00:00.000Z"),
+          phases: [],
+          unphasedMembers: [],
+        },
+      ],
+    });
+    expect(rows.map((row) => [row.id, row.state])).toEqual([
+      ["header", "working"],
+      ["flow", "failed"],
+      ["font", "done"],
+      ["snapshot", "done"],
+    ]);
   });
 });
