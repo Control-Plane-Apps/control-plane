@@ -5,7 +5,7 @@ import * as NodeCrypto from "node:crypto";
 import { releaseCapacity } from "./release-adapter-capacity.ts";
 import type { Transport } from "./release-adapter.ts";
 import type { Request } from "./release-job.ts";
-export default function fixture({ directory: root, scope }: Request): Transport {
+export default function fixture({ directory: root, scope, phase }: Request): Transport {
   const at = (file: string) => NodePath.join(root, file);
   const exists = (file: string) => NodeFS.existsSync(at(file));
   if (scope.approval !== "synthetic" || !exists("fixture")) throw Error("Synthetic profiles only");
@@ -13,7 +13,7 @@ export default function fixture({ directory: root, scope }: Request): Transport 
     NodeFS.writeFileSync(at("scope.json"), JSON.stringify({ ...scope, approval: "withdrawn" }));
   return {
     capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => {
-      NodeFS.appendFileSync(at("workloads"), workload + "\n");
+      NodeFS.appendFileSync(at("workloads"), phase + "=" + workload + "\n");
       return {
         sampledAt: Date.now(),
         expiresAt: Date.now() + 5000,

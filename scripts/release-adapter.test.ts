@@ -134,13 +134,13 @@ it("runs the executable across a hold, lost publication response, offline and bu
   expect(f.promotions()).toBe(1);
   expect(new Set(NodeFS.readFileSync(f.at("workloads"), "utf8").trim().split("\n"))).toEqual(
     new Set([
-      "release:checks",
-      "release:build",
-      "release:prepareLinux",
-      "release:upload",
-      "release:verify-download",
-      "release:distribute",
-      "release:install",
+      "checks=release:checks",
+      "build=release:build",
+      "prepareLinux=release:prepareLinux",
+      "upload=release:upload",
+      "verify=release:verify-download",
+      "distribute=release:distribute",
+      "install=release:install",
     ]),
   );
   expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
