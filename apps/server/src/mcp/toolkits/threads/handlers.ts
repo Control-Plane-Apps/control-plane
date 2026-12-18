@@ -29,7 +29,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
-import { isActiveManager } from "../../../agentMachines/remoteAgentState.ts";
+import { isActiveManager, managerReport } from "../../../agentMachines/remoteAgentState.ts";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
@@ -62,7 +62,7 @@ import {
   agentPeerFyiId,
   agentPeerMessageId,
   agentSendId,
-  allowsContinuation,
+  capacityWaitId,
   followUpMessage,
   isContinuation,
   resumeAssignment,
@@ -201,7 +201,7 @@ const make = Effect.gen(function* () {
   const followUpDenied = () =>
     new ThreadSendFailedError({
       detail:
-        "A follow-up requires the exact managed thread, a fresh completed result and an unused continuation. Nothing was sent.",
+        "A follow-up requires the exact managed thread, an unused completed child report or recovered delivery, and the current assignment. Nothing was sent.",
       cause: new Error("Unverified follow-up"),
     });
 
@@ -297,12 +297,17 @@ const make = Effect.gen(function* () {
     // Binding does not send a request. The exact owner, target, action and
     // unused grant are checked atomically by bind, including after a result.
     if (valid && intent === "bind") return { route: { replyPath } };
+    const child =
+      managedRequest && managedRequest !== "local" && agent?.linkedResult
+        ? managerReport(managedRequest, agent.linkedResult.requestId)
+        : undefined;
+    const direct = path.at(-2) === sender.id;
+    const report = child && path.at(-2) === child && path.at(-3) === target;
     const resume =
       valid &&
       active &&
       from === target &&
-      path.at(-2) === sender.id &&
-      allowsContinuation(path, sender.id, target, !!explicit) &&
+      (direct || report) &&
       !sender.hasPendingApprovals &&
       !sender.hasPendingUserInput &&
       !sender.archivedAt &&
@@ -474,12 +479,33 @@ const make = Effect.gen(function* () {
       managedRequest &&
       (intent !== "resume" || resume) &&
       !agent?.replyTo &&
-      path.at(-2) === sender.id &&
+      (direct || (intent === "resume" && report)) &&
       messageId
     ) {
       const prefix = agentPushId(target, "");
       const requestId = messageId.startsWith(prefix) ? messageId.slice(prefix.length) : "";
       const continuing = intent === "resume";
+      // Neither a label nor a generic completed turn is new work. Require
+      // a separately receipted child completion or a deferred delivery
+      // that subsequently won admission. Both are scoped to this exact push.
+      if (
+        continuing &&
+        !report &&
+        (managedRequest === "local" || managedRequest.recoveredRequestId !== requestId)
+      ) {
+        const [recovery] = sql
+          ? yield* toSendFailure(sql`
+          SELECT 1 FROM orchestration_command_receipts waited
+          JOIN orchestration_command_receipts admitted ON admitted.aggregate_id=waited.aggregate_id
+          WHERE ((waited.command_id=${capacityWaitId(messageId)} AND waited.aggregate_id=${sender.id}
+                    AND admitted.command_id=${agentDeliveryStartId(messageId)})
+              OR (${managedRequest === "local" ? 1 : 0} AND waited.command_id=${capacityWaitId(requestId)}
+                    AND waited.aggregate_id=${target} AND admitted.command_id=${agentDeliveryStartId(requestId)}))
+            AND waited.status='accepted' AND admitted.status='accepted'
+            AND admitted.result_sequence>waited.result_sequence`)
+          : [];
+        if (!recovery) return yield* followUpDenied();
+      }
       let editTurn: TurnId | undefined;
       if (requestId && managedRequest === "local") {
         const continuation = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
@@ -557,7 +583,7 @@ const make = Effect.gen(function* () {
       intent === "resume" || intent === "placed-resume"
         ? "Control Plane could not verify an unused continuation of the latest completed assignment."
         : returning
-          ? `Control Plane couldn't verify a new edit for another assignment to "${title.trim() || target}". Nothing was sent. For an in-scope read-only handoff use the exact threadId, message "${resumeAssignment}" and followUp for new evidence.`
+          ? `Control Plane couldn't verify a new edit for another assignment to "${title.trim() || target}". Nothing was sent. Only after a verified child report or recovered delivery, use the exact threadId, message "${resumeAssignment}" and followUp for new evidence.`
           : !valid
             ? "Control Plane couldn't verify which request started this turn. Nothing was sent."
             : `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent.`;

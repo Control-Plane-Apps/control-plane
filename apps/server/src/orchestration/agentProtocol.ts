@@ -28,20 +28,7 @@ export const isFollowUp = (message: string) =>
 export const isContinuation = (message: string) =>
   message === resumeAssignment || isFollowUp(message);
 
-// Keep the original single bare resume. Explicit observations can accompany
-// up to four successive verified handoffs, including separate capacity waits.
-// Never discard ancestry or cross an intervening third-party edge.
-export function allowsContinuation(
-  path: readonly string[],
-  owner: string,
-  target: string,
-  explicit: boolean,
-) {
-  let end = path.length;
-  while (end >= 2 && path[end - 2] === owner && path[end - 1] === target) end -= 2;
-  const count = (path.length - end) / 2;
-  return count > 0 && count <= (explicit ? 4 : 1) && !path.slice(0, end).includes(target);
-}
+export const capacityWaitId = (messageId: string) => "cp-result-capacity:" + messageId;
 
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;

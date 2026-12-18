@@ -1,3 +1,4 @@
+import { ThreadId } from "@t3tools/contracts";
 import { SqlitePersistenceMemory, layerConfig } from "../persistence/Layers/Sqlite.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -198,6 +199,7 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         suppressed: false,
       };
       const queued = {
+        capacityDeferred: true as const,
         managedOneOff: true,
         managedPeerCreatedAt: iso(NOW - DAY_MS),
         managedMachineId: "env-mini",
@@ -215,6 +217,8 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         inFlight,
         queuedSends: [queued],
         resultReceipts: ["result-1", "result-2"],
+        recoveredRequestId: "cp-remote:req-1",
+        resultAssignments: { "result-1": { assignment: "root", child: ThreadId.make("reviewer") } },
         lastPhase: "running",
         peerReceipts: [
           {

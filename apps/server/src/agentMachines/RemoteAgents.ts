@@ -43,6 +43,7 @@ import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
+  managerReport,
   isActivePlacement,
   isThreadBusy,
   remotePhase,
@@ -533,6 +534,7 @@ const make = Effect.gen(function* () {
 
   const currentRevision = (latest: RemoteAgentRecord, record: RemoteAgentRecord) =>
     sameManagedState(latest, record) &&
+    latest.firstMessageId === record.firstMessageId &&
     latest.state === "open" &&
     !latest.waitId &&
     !latest.stoppingAt &&
@@ -832,6 +834,32 @@ const make = Effect.gen(function* () {
         input.origin === "create" ? record.estimate : undefined,
       ).pipe(
         Effect.tapError((error) => {
+          if (
+            error.capacityDeferred &&
+            error.detail !== "stale capacity decision" &&
+            queued &&
+            !input.noResult &&
+            !isRemotePeerRequestId(input.messageId)
+          )
+            return store
+              .update(current.threadId, (latest) => {
+                const head = latest.queuedSends[0];
+                if (
+                  !sameManagedState(latest, current) ||
+                  !head ||
+                  head.messageId !== input.messageId ||
+                  head.capacityDeferred
+                )
+                  return latest;
+                return {
+                  ...latest,
+                  queuedSends: [
+                    { ...head, capacityDeferred: true },
+                    ...latest.queuedSends.slice(1),
+                  ],
+                };
+              })
+              .pipe(Effect.mapError(storeFailed));
           if (!error.turnRefused || !queued || !isRemotePeerRequestId(input.messageId))
             return Effect.void;
           return store
@@ -915,6 +943,7 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(queued?.capacityDeferred && { recoveredRequestId: input.messageId }),
             ...(!isRemotePeerRequestId(input.messageId)
               ? {
                   peerReceipts:
@@ -1658,7 +1687,13 @@ const make = Effect.gen(function* () {
         (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
       )
         return yield* placementChanged();
-      if (input.revisionOf && (!stored || !samePlacement(stored, record) || stored.waitId))
+      if (
+        input.revisionOf &&
+        (!stored ||
+          !samePlacement(stored, record) ||
+          stored.firstMessageId !== record.firstMessageId ||
+          stored.waitId)
+      )
         return yield* placementChanged();
       const latest =
         stored?.waitId && stored.machineId === record.machineId
@@ -2144,15 +2179,24 @@ const make = Effect.gen(function* () {
           detail.thread.settledAt !== null ||
           detail.thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
           detail.thread.archivedAt !== null ||
-          detail.thread.deletedAt !== null
+          detail.thread.deletedAt !== null ||
+          (resume &&
+            (record.manager
+              ? detail.thread.pinnedAt !== detail.thread.createdAt
+              : detail.thread.pinnedAt != null))
         )
           return false;
         const request = detail.thread.messages.find(
           (m) => m.id === binding.requestId && m.role === "user",
         );
+        const child = resume && managerReport(record, binding.requestId);
         return (
           request?.source?.kind === "agent" &&
-          request.source.threadId === binding.recipient &&
+          (child
+            ? request.source.threadId === child &&
+              request.source.replyPath?.at(-1) === child &&
+              request.source.replyPath.at(-2) === record.threadId
+            : request.source.threadId === binding.recipient) &&
           detail.page?.agentTurns?.some(
             (t) =>
               t.requestId === binding.requestId &&

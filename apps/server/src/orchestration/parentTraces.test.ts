@@ -31,9 +31,18 @@ import { managerPhases } from "./managerPhases.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { RemoteAgentError, RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import * as Option from "effect/Option";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
+import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import {
   fixtureCapacityHost,
+  makeFakePeer,
+  makePeerThread,
+  MemoryRemoteAgentStore,
+  TEST_NOW,
   RemoteAgentsLocalOnly,
   localOnlyRemoteAgents,
   makeRecord,
@@ -481,6 +490,21 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+const recoverCapacity = <E, R>(drain: Effect.Effect<void, E, R>) =>
+  Effect.gen(function* () {
+    const admission = yield* AgentAdmission;
+    const held = vi
+      .spyOn(admission, "reserve")
+      .mockReturnValue(Effect.succeed("insufficient memory after pending demand"));
+    try {
+      yield* drain;
+      expect(held).toHaveBeenCalled();
+    } finally {
+      held.mockRestore();
+    }
+    yield* drain;
+  });
+
 it.effect("continues one read-only assignment across a reactor restart without cycling", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
@@ -491,7 +515,7 @@ it.effect("continues one read-only assignment across a reactor restart without c
     yield* f.send(manager, worker, "Check capacity and finish verification when available");
     yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
     yield* f.finishTurn(worker, TurnId.make("wait"), "Waiting for capacity");
-    yield* f.drain;
+    yield* recoverCapacity(f.drain);
     yield* f.beginTurn(manager, TurnId.make("review"));
     yield* f.send(manager, worker, "Publish a different release").pipe(Effect.flip);
     const admission = yield* AgentAdmission;
@@ -529,9 +553,11 @@ it.effect("accepts bounded evidence and distinct capacity results across restart
       "capacity-ready",
       "capacity-ready",
       "verification-ready",
+      "capacity-ready",
+      "capacity-ready",
     ].entries()) {
       yield* f.finishTurn(worker, TurnId.make("wait-" + index), "Read-only result");
-      yield* f.drain;
+      yield* recoverCapacity(f.drain);
       const review = TurnId.make("review-" + index);
       yield* f.beginTurn(manager, review);
       yield* f.send(manager, worker, "Change scope", undefined, action).pipe(Effect.flip);
@@ -545,7 +571,7 @@ it.effect("accepts bounded evidence and distinct capacity results across restart
       yield* f.endTurn(manager, review, "Sent");
     }
     const messages = yield* f.userMessages(worker);
-    assert.lengthOf(messages, 5);
+    assert.lengthOf(messages, 7);
     assert.include(messages[1]!.text, "firstMessageId");
     yield* f.finishTurn(worker, TurnId.make("done"), "Done");
     yield* f.drain;
@@ -554,66 +580,208 @@ it.effect("accepts bounded evidence and distinct capacity results across restart
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+it.effect("rejects generic completions even with a fresh observation label", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("cp-send:manager:release");
+    yield* f.beginTurn(f.manager, TurnId.make("assign"));
+    yield* f.send(f.manager, f.worker, "Check the release");
+    yield* f.endTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.finishTurn(f.worker, partial, "Waiting for capacity");
+    yield* f.drain;
+    yield* f.beginTurn(f.manager, TurnId.make("review"));
+    for (const label of [undefined, "capacity-ready", "missing-field:firstMessageId"])
+      yield* f.send(f.manager, f.worker, resumeAssignment, undefined, label).pipe(Effect.flip);
+    assert.lengthOf(yield* f.userMessages(f.worker), 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 it.effect(
-  "routes fixture evidence and later waits to the same linked manager exactly once per result",
-  () =>
-    Effect.gen(function* () {
+  "bridges a real child review to its manager while a sibling writes, then handles six recoveries",
+  () => {
+    const peer = makeFakePeer({ agentTurns: true });
+    let pressure = false;
+    const machine = Layer.succeed(AgentMachines, {
+      ...peer.service,
+      dispatch: (...args) =>
+        pressure
+          ? Effect.fail(new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }))
+          : peer.service.dispatch(...args),
+      shell: (...args) =>
+        peer.service
+          .shell(...args)
+          .pipe(
+            Effect.map((shell) => ({
+              ...shell,
+              projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+            })),
+          ),
+    });
+    const services = RemoteAgentsLive.pipe(
+      Layer.provideMerge(machine),
+      Layer.provideMerge(MemoryRemoteAgentStore),
+      Layer.provideMerge(EngineLayer),
+    );
+    return Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
       const manager = ThreadId.make("linked-manager");
-      const record = makeRecord({
-        manager: true,
-        threadId: manager,
-        homeProjectId: PROJECT,
-        creatorThreadId: COORDINATOR,
-      });
-      const attempts: string[] = [];
-      let path: readonly ThreadId[] = [COORDINATOR];
-      const f = yield* makeFixture.pipe(
-        Effect.provide(
-          Layer.mock(RemoteAgents)({
-            ...localOnlyRemoteAgents,
-            find: () => Effect.succeed([record]),
-            verifyRevision: (_, proof, resume) =>
-              Effect.succeed(resume === true && proof.turnId === "read-" + attempts.length),
-            send: (_, input) =>
-              Effect.sync(() => {
-                attempts.push(input.text);
-                path = input.replyPath!;
-                return { queued: true };
-              }),
-          }),
-        ),
+      const reviewer = ThreadId.make("linked-reviewer");
+      const writer = ThreadId.make("linked-writer");
+      const root = MessageId.make("cp-agent-message:coordinator:root");
+      const review = MessageId.make("cp-agent-message:linked-manager:review");
+      const poll = makeRemoteAgentBridge.pipe(
+        Effect.provideService(AgentCompletionReactor.AgentCompletionReactor, {
+          start: () => Effect.void,
+          drain: Effect.void,
+          enqueueProject: () => Effect.void,
+        }),
+        Effect.flatMap((bridge) => bridge.pollOnce),
       );
-      for (const [index, action] of [
-        "missing-field:firstMessageId",
-        "capacity-ready",
-        "capacity-ready",
-      ].entries()) {
-        const requestId = MessageId.make("cp-remote-send:linked-manager:" + index);
-        const turnId = TurnId.make("read-" + index);
-        yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(manager, requestId)), {
-          kind: "agent",
-          threadId: manager,
-          replyPath: [...path, manager],
-          linkedResult: {
-            requestId,
-            turnId,
-            machineId: record.machineId,
-            projectId: ProjectId.make(record.peerProjectId),
-            recipient: COORDINATOR,
-            peerCreatedAt: record.createdAt,
-          },
+      const complete = (
+        id: ThreadId,
+        requestId: MessageId,
+        sender: ThreadId,
+        path: readonly ThreadId[],
+        index: number,
+      ) => {
+        const turnId = TurnId.make("turn-" + index);
+        peer.threads.set(
+          id,
+          makePeerThread(id, {
+            pinnedAt: id === manager ? TEST_NOW : null,
+            latestTurn: {
+              turnId,
+              state: "completed",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              assistantMessageId: null,
+            },
+          }),
+        );
+        const common = { turnId, createdAt: NOW, updatedAt: NOW, streaming: false };
+        peer.details.set(id, {
+          messages: [
+            {
+              ...common,
+              role: "user",
+              id: requestId,
+              text: "Review",
+              source: { kind: "agent", threadId: sender, replyPath: path },
+            },
+            {
+              ...common,
+              role: "assistant",
+              id: MessageId.make("response-" + index),
+              text: "Read-only report",
+            },
+          ],
         });
-        const review = TurnId.make("review-" + index);
-        yield* f.beginTurn(COORDINATOR, review);
-        yield* f.send(COORDINATOR, manager, "Publish another release").pipe(Effect.flip);
-        yield* f.send(COORDINATOR, manager, resumeAssignment, undefined, action);
+      };
+      yield* store.put(
+        makeRecord({
+          threadId: manager,
+          homeProjectId: PROJECT,
+          creatorThreadId: COORDINATOR,
+          manager: true,
+          firstMessageId: root,
+          firstMessageAccepted: true,
+        }),
+      );
+      peer.threads.set(manager, makePeerThread(manager, { pinnedAt: TEST_NOW }));
+      for (const id of [reviewer, writer])
+        yield* store.put(
+          makeRecord({
+            threadId: id,
+            homeProjectId: PROJECT,
+            creatorThreadId: manager,
+            creatorPlacement: {
+              createdAt: TEST_NOW,
+              peerCreatedAt: TEST_NOW,
+              machineId: "mini",
+              peerProjectId: "peer-project",
+            },
+            inFlight: {
+              messageId: id === reviewer ? review : "writing",
+              replyTo: manager,
+              replyPath: [COORDINATOR, manager],
+              sentAt: NOW,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          }),
+        );
+      peer.threads.set(
+        writer,
+        makePeerThread(writer, {
+          latestTurn: {
+            turnId: TurnId.make("writing"),
+            state: "running",
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        }),
+      );
+      complete(reviewer, review, manager, [COORDINATOR, manager], -1);
+      yield* poll;
+      yield* poll;
+      for (let i = 0; i < 8; i++) {
+        const command = peer.commands[i];
+        if (command?.type !== "thread.turn.start")
+          return yield* Effect.die("Missing manager request " + i);
+        const source = command.message.source;
+        assert.equal(command.threadId, manager);
+        assert.equal(source?.threadId, i === 0 ? reviewer : COORDINATOR);
+        assert.deepStrictEqual(source?.replyPath?.slice(0, 3), [COORDINATOR, manager, reviewer]);
+        complete(manager, command.message.messageId, source!.threadId!, source!.replyPath!, i);
+        yield* poll;
         yield* f.drain;
-        yield* f.send(COORDINATOR, manager, resumeAssignment, undefined, action).pipe(Effect.flip);
-        yield* f.endTurn(COORDINATOR, review, "Sent");
-        assert.lengthOf(attempts, index + 1);
-        assert.include(attempts[index]!, action);
+        const turn = TurnId.make("review-" + i);
+        yield* f.beginTurn(COORDINATOR, turn);
+        const send = f.send(
+          COORDINATOR,
+          manager,
+          resumeAssignment,
+          undefined,
+          i === 0 ? "missing-field:firstMessageId" : "capacity-ready",
+        );
+        if (i === 0) {
+          const original = Option.getOrThrow(yield* store.get(manager));
+          const live = peer.threads.get(manager)!;
+          for (const replacement of [
+            { ...original, firstMessageId: "another" },
+            { ...original, waitId: "manual" },
+            { ...original, manager: false },
+          ]) {
+            yield* store.put(replacement);
+            yield* send.pipe(Effect.flip);
+          }
+          yield* store.put(original);
+          peer.threads.set(manager, { ...live, pinnedAt: null });
+          yield* send.pipe(Effect.flip);
+          peer.threads.set(manager, live);
+        }
+        if (i === 7) yield* send.pipe(Effect.flip);
+        else {
+          yield* send;
+          yield* send.pipe(Effect.flip);
+        }
+        yield* f.endTurn(COORDINATOR, turn, "Reviewed");
+        if (i < 6) {
+          pressure = true;
+          yield* poll;
+          assert.lengthOf(peer.commands, i + 1);
+          pressure = false;
+        }
+        yield* poll;
       }
-    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+      assert.lengthOf(peer.commands, 8);
+      assert.equal(Option.getOrThrow(yield* store.get(writer)).inFlight?.messageId, "writing");
+    }).pipe(Effect.provide(services));
+  },
 );
 
 it.effect("does not replay a linked manager continuation after a lost acknowledgement", () =>
@@ -624,6 +792,7 @@ it.effect("does not replay a linked manager continuation after a lost acknowledg
     const record = makeRecord({
       manager: true,
       threadId: manager,
+      recoveredRequestId: requestId,
       homeProjectId: PROJECT,
       creatorThreadId: COORDINATOR,
     });
@@ -676,7 +845,7 @@ for (const queued of [false, true])
         replyPath: [f.manager],
       });
       yield* f.finishTurn(f.worker, partial, "Waiting");
-      yield* f.drain;
+      yield* recoverCapacity(f.drain);
       yield* f.beginTurn(f.manager, TurnId.make("review"));
       if (queued) yield* f.send(f.manager, f.worker, resumeAssignment);
       yield* f.dispatch({

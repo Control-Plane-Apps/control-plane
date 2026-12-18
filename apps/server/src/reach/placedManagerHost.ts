@@ -34,7 +34,6 @@ import { completedAssignment } from "../orchestration/managedContinuation.ts";
 import {
   agentPushId,
   agentSendId,
-  allowsContinuation,
   isContinuation,
   isFollowUp,
 } from "../orchestration/agentProtocol.ts";
@@ -215,7 +214,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const assignment = result?.slice(prefix.length);
       const adopted = manager?.inFlight?.replyPath;
       if (
-        observed &&
+        repeated &&
         (!adopted ||
           adopted.length !== target.replyPath.length - 1 ||
           !adopted.every((id, index) => id === target.replyPath[index]))
@@ -229,7 +228,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           !isActivePlacement(manager) ||
           manager.queuedSends.length ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
-          !allowsContinuation(target.replyPath.slice(0, -1), caller.id, target.threadId, observed))
+          manager.recoveredRequestId !== manager.inFlight.messageId ||
+          target.replyPath.at(-2) !== target.threadId ||
+          target.replyPath.at(-3) !== caller.id)
       )
         return yield* denied;
       const record = Option.getOrNull(yield* remote.get(target.threadId));

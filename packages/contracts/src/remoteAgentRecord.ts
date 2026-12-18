@@ -29,6 +29,7 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
   /** Recheck the original one-off placement before delivering a held manager request. */
   managedOneOff: Schema.optionalKey(Schema.Boolean),
   managedPeerCreatedAt: Schema.optionalKey(Schema.String),
@@ -105,7 +106,19 @@ export const RemoteAgentRecord = Schema.Struct({
   createAttempted: Schema.optionalKey(Schema.Boolean),
   firstMessageId: Schema.optionalKey(Schema.String),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
+  /** Last queued request accepted after a confirmed capacity refusal. */
+  recoveredRequestId: Schema.optionalKey(Schema.String),
   resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Completed child receipts belong to the manager assignment that accepted them. */
+  resultAssignments: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        assignment: Schema.String,
+        child: ThreadId,
+      }),
+    ),
+  ),
   /** Linked results keep their source placement even after the queue drains or Stop clears it. */
   resultPlacements: Schema.optionalKey(
     Schema.Record(

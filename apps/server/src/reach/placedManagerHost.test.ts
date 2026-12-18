@@ -244,6 +244,7 @@ for (const explicit of [false, true])
           sentAt: TEST_NOW,
           baselineTurnId: null,
           suppressed: false,
+          replyPath: [manager.id, threadId],
         };
         f.change({ inFlight, resultReceipts: [push] });
         expect((yield* Effect.result(send()))._tag).toBe("Failure");
@@ -259,6 +260,8 @@ for (const explicit of [false, true])
           },
         });
         expect((yield* Effect.result(send("Change scope")))._tag).toBe("Failure");
+        expect((yield* Effect.result(send()))._tag).toBe("Failure");
+        f.change({ recoveredRequestId: inFlight.messageId });
         if (!explicit) yield* send();
         else {
           const path = [manager.id, threadId, manager.id, threadId];
