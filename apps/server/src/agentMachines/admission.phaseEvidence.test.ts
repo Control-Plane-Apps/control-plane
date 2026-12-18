@@ -18,7 +18,7 @@ import { createManagerPhaseClaims } from "../orchestration/managerPhaseClaimSche
 import createAdmission from "../persistence/Migrations/066_AgentAdmission.ts";
 import { admissionLayer, AgentAdmission } from "./admission.ts";
 import { MEMORY_SHORTAGE } from "./admissionRefill.ts";
-import { DestinationController, initialDemand, trackProviderRoot } from "./onDemandCapacity.ts";
+import { configuredController, DestinationController, initialDemand, trackProviderRoot } from "./onDemandCapacity.ts";
 
 const decodeEvent = Schema.decodeEffect(OrchestrationEvent);
 const pending = {
@@ -421,4 +421,25 @@ it.effect(
         expect(requests.at(-1)?.providerPids).toBeUndefined();
       }).pipe(open(), direct);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("requires the installed controller on each Office host", () =>
+  Effect.gen(function* () {
+    for (const host of ["Office-1", "Office-2", "nickpc"]) {
+      for (const file of [undefined, "/tmp/check.py"]) {
+        const controller = configuredController("linux", host, file);
+        if (!controller) throw new Error("Office admission fell back to a publication");
+        const failure = yield* controller({
+          environmentId: "fixture",
+          projectId: "project",
+          role: "worker",
+          demand: initialDemand,
+          launch: true,
+          ledger: "/synthetic/state.sqlite",
+        }).pipe(Effect.flip);
+        expect(failure).toEqual(new Error("Missing Office allocation authority"));
+      }
+    }
+    expect(configuredController("linux", "test.invalid", undefined)).toBeUndefined();
+  }),
 );

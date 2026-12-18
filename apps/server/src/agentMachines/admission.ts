@@ -1,4 +1,4 @@
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessEnvironment, HostProcessHostname, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   AgentExecutionCapabilities,
   AgentWorkloadEstimate,
@@ -172,8 +172,13 @@ export const makeAdmission = Effect.gen(function* () {
   const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
 
   const platform = yield* HostProcessPlatform;
-  const controller = (yield* DestinationController) ??
-    configuredController(platform, (yield* HostProcessEnvironment).T3CODE_AGENT_CAPACITY_CONTROLLER);
+  const controller =
+    (yield* DestinationController) ??
+    configuredController(
+      platform,
+      yield* HostProcessHostname,
+      (yield* HostProcessEnvironment).T3CODE_AGENT_CAPACITY_CONTROLLER,
+    );
   const observed = new Map<string, Demand>();
   const checkCapacity = (
     projectId: string,

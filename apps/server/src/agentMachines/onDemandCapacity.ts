@@ -1,6 +1,5 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -96,10 +95,11 @@ export const DestinationController = Context.Reference<Controller | undefined>(
 
 export function configuredController(
   platform: NodeJS.Platform,
+  hostname: string,
   file: string | undefined,
 ): Controller | undefined {
   if (platform === "linux") {
-    const host = NodeOS.hostname().toLowerCase();
+    const host = hostname.toLowerCase();
     const key =
       host === "office-1"
         ? "office1"

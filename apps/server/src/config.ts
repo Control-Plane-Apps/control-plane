@@ -6,6 +6,7 @@
  *
  * @module ServerConfig
  */
+import { HostProcessHostname } from "@t3tools/shared/hostProcess";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -226,7 +227,11 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
 });
 
 export const layerTest = (cwd: string, baseDirOrPrefix: string | { readonly prefix: string }) =>
-  Layer.effect(ServerConfig, makeTest(cwd, baseDirOrPrefix));
+  Layer.merge(
+    Layer.effect(ServerConfig, makeTest(cwd, baseDirOrPrefix)),
+    // A temporary server must not discover a real Office controller from the test runner.
+    Layer.succeed(HostProcessHostname, "test.invalid"),
+  );
 
 export const resolveStaticDir = Effect.fn(function* () {
   const { join, resolve } = yield* Path.Path;
