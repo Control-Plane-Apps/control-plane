@@ -176,6 +176,12 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  dbRetentionBacklogSweepIntervalMs: Config.Int(
+    "T3CODE_DB_RETENTION_BACKLOG_SWEEP_INTERVAL_MS",
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionFullVacuumMaxLiveBytes: Config.Int(
+    "T3CODE_DB_RETENTION_FULL_VACUUM_MAX_LIVE_BYTES",
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
   dbRetentionVacuumFreelistRatio: Config.Number("T3CODE_DB_RETENTION_VACUUM_FREELIST_RATIO").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
@@ -428,6 +434,8 @@ export const resolveServerConfig = (
       env.dbRetentionBatchPauseMs !== undefined ||
       env.dbRetentionTickBudgetMs !== undefined ||
       env.dbRetentionSweepIntervalMs !== undefined ||
+      env.dbRetentionBacklogSweepIntervalMs !== undefined ||
+      env.dbRetentionFullVacuumMaxLiveBytes !== undefined ||
       env.dbRetentionVacuumFreelistRatio !== undefined ||
       env.dbRetentionVacuumFreelistMinBytes !== undefined ||
       env.dbRetentionIncrementalVacuumPages !== undefined ||
@@ -451,6 +459,12 @@ export const resolveServerConfig = (
           ...(env.dbRetentionSweepIntervalMs === undefined
             ? {}
             : { sweepIntervalMs: env.dbRetentionSweepIntervalMs }),
+          ...(env.dbRetentionBacklogSweepIntervalMs === undefined
+            ? {}
+            : { backlogSweepIntervalMs: env.dbRetentionBacklogSweepIntervalMs }),
+          ...(env.dbRetentionFullVacuumMaxLiveBytes === undefined
+            ? {}
+            : { fullVacuumMaxLiveBytes: env.dbRetentionFullVacuumMaxLiveBytes }),
           ...(env.dbRetentionVacuumFreelistRatio === undefined
             ? {}
             : { vacuumFreelistRatioThreshold: env.dbRetentionVacuumFreelistRatio }),

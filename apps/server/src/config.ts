@@ -95,7 +95,7 @@ export class ServerConfig extends Context.Service<
     readonly schedulesBackend?: "os" | "dry-run" | undefined;
     /** Fork: the desktop app's bundle id, for the schedule entry's label. */
     readonly appId?: string | undefined;
-    /** Optional database retention and compaction policy (disabled by default). */
+    /** Database retention and compaction policy overrides (retention is on by default; T3CODE_DB_RETENTION_ENABLED=false opts out). */
     readonly dbRetention?: DatabaseRetentionPolicy | undefined;
     readonly autoBootstrapProjectFromCwd: boolean;
     readonly logWebSocketEvents: boolean;
