@@ -132,6 +132,17 @@ it("runs the executable across a hold, lost publication response, offline and bu
   await f.run();
   await f.run();
   expect(f.promotions()).toBe(1);
+  expect(new Set(NodeFS.readFileSync(f.at("workloads"), "utf8").trim().split("\n"))).toEqual(
+    new Set([
+      "release:checks",
+      "release:build",
+      "release:prepareLinux",
+      "release:upload",
+      "release:verify-download",
+      "release:distribute",
+      "release:install",
+    ]),
+  );
   expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
 }, 30000);
 it("rechecks approval before dependent hosts switch", async () => {
@@ -182,7 +193,7 @@ it("fences delayed releases and retired acquisitions", async () => {
         residentBytes: 0,
         incrementalBytes: 100,
       },
-      { workload: "release.upload", bytes: 100, millicores: 100 },
+      { workload: "release:upload", bytes: 100, millicores: 100 },
     );
   await call("old", "acquire");
   await call("old", "release");

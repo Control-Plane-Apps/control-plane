@@ -12,13 +12,19 @@ export default function fixture({ directory: root, scope }: Request): Transport 
   const revoke = () =>
     NodeFS.writeFileSync(at("scope.json"), JSON.stringify({ ...scope, approval: "withdrawn" }));
   return {
-    capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => ({
-      sampledAt: Date.now(),
-      expiresAt: Date.now() + 5000,
-      state: exists("pressure") ? "hold" : "admit",
-      available: { bytes: workload === "release.upload" ? 2 ** 30 : 6 * 2 ** 30, millicores: 2000 },
-      reason: "pressure",
-    })),
+    capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => {
+      NodeFS.appendFileSync(at("workloads"), workload + "\n");
+      return {
+        sampledAt: Date.now(),
+        expiresAt: Date.now() + 5000,
+        state: exists("pressure") ? "hold" : "admit",
+        available: {
+          bytes: workload === "release:upload" ? 2 ** 30 : 6 * 2 ** 30,
+          millicores: 2000,
+        },
+        reason: "pressure",
+      };
+    }),
     async prepare({ action, phase }, groups) {
       if (action === "inspect") return { status: "missing" };
       const done = { status: "done", evidence: phase } as const;

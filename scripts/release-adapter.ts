@@ -73,7 +73,7 @@ export async function adapt(request: Request, transport: Transport): Promise<Rep
   if (reason) return { status: "waiting", reason };
   if (action === "acquire" || action === "release") {
     const receipt = await transport.capacity(request, {
-      workload: "release." + phase,
+      workload: phase === "verify" ? "release:verify-download" : "release:" + phase,
       bytes: request.incrementalBytes,
       millicores: scope.peaks[phase].millicores,
     });
