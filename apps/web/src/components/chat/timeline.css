@@ -116,7 +116,7 @@
 
 /* Loading-Flow: lines that stand in for messages while a thread loads. */
 .chat-loading-line {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+  background: var(--skeleton, color-mix(in srgb, var(--text) 8%, transparent));
 }
 
 /* Scroll caret above the composer. */
