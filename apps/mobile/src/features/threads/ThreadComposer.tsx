@@ -264,7 +264,8 @@ export function ComposerSurface(props: {
       {props.solid ? (
         <View
           pointerEvents="none"
-          className="absolute inset-0 rounded-[24px] border border-border bg-composer-surface"
+          className="absolute inset-0 border border-border bg-composer-surface"
+          style={{ borderRadius: targetBorderRadius }}
         />
       ) : (
         <AnimatedGlassSurface
@@ -451,11 +452,16 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const { height: windowHeight } = useWindowDimensions();
   const [contentHeight, setContentHeight] = useState(0);
   const phoneEditorHeight = Math.min(
-    Math.max(bodyText.lineHeight * 2, contentHeight),
+    Math.max(bodyText.lineHeight, contentHeight),
     bodyText.lineHeight * 7,
     windowHeight / 3,
   );
-  const showsToolbarLayout = phoneComposer || isExpanded;
+  // iPhone rests as a one-line pill and opens into the card while writing, holding a draft, or
+  // carrying a reply or approval that the fixed-height pill would clip.
+  const showsToolbarLayout =
+    isExpanded ||
+    (phoneComposer && (hasContent || props.replyBar != null || props.approvalPanel != null));
+  const phonePill = phoneComposer && !showsToolbarLayout;
   const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
   const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
@@ -683,8 +689,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
 
   return (
     <Animated.View
-      className="px-[12px]"
       style={{
+        paddingHorizontal: phonePill ? 20 : 12,
         paddingTop: isExpanded ? 8 : 6,
         paddingBottom: (props.bottomInset ?? 0) + (phoneComposer ? 0 : isExpanded ? 8 : 6),
         backgroundColor:
@@ -698,7 +704,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         className={
           Platform.OS === "android"
             ? "hidden"
-            : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/60 to-screen/90"
+            : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/95 to-screen"
         }
         pointerEvents="none"
       />
@@ -731,19 +737,27 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           style={
             showsToolbarLayout
               ? {
-                  borderRadius: phoneComposer ? 24 : 26,
-                  minHeight: phoneComposer ? 88 : 140,
+                  borderRadius: phoneComposer ? 28 : 26,
+                  minHeight: phoneComposer ? undefined : 140,
                   overflow: "hidden" as const,
-                  paddingBottom: phoneComposer ? 12 : 6,
-                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 12 : 14,
+                  paddingBottom: phoneComposer ? 10 : 6,
+                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 15 : 14,
                 }
-              : {
-                  // Keep the numeric radius close to the expanded card so the
-                  // shape morph stays bounded while rendering as a capsule.
-                  borderRadius: 27,
-                  overflow: "hidden" as const,
-                  paddingVertical: 2,
-                }
+              : phonePill
+                ? {
+                    borderRadius: 24,
+                    height: 48,
+                    justifyContent: "center" as const,
+                    overflow: "hidden" as const,
+                    paddingHorizontal: 4,
+                  }
+                : {
+                    // Keep the numeric radius close to the expanded card so the
+                    // shape morph stays bounded while rendering as a capsule.
+                    borderRadius: 27,
+                    overflow: "hidden" as const,
+                    paddingVertical: 2,
+                  }
           }
         >
           {props.replyBar}
@@ -791,7 +805,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             ) : null}
             <Animated.View
               className={showsToolbarLayout ? undefined : "min-w-0 flex-1 px-[4px]"}
-              style={showsToolbarLayout ? { paddingHorizontal: 14 } : undefined}
+              style={
+                showsToolbarLayout
+                  ? { paddingLeft: phoneComposer ? 18 : 14, paddingRight: phoneComposer ? 18 : 14 }
+                  : undefined
+              }
               layout={COMPOSER_LAYOUT_TRANSITION}
             >
               <ComposerEditor
@@ -896,7 +914,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   }
                   insertPaste();
                 }}
-                placeholder={props.placeholder}
+                // The native editor only aligns left; the resting pill centers its own placeholder.
+                placeholder={phonePill ? undefined : props.placeholder}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
                 onSubmit={handleSend}
@@ -907,23 +926,32 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 singleLineCentered={!showsToolbarLayout}
                 contentInsetVertical={showsToolbarLayout || Platform.OS === "android" ? 0 : 6}
                 style={
-                  phoneComposer
-                    ? { height: phoneEditorHeight }
-                    : showsToolbarLayout
-                      ? {
-                          minHeight: 72,
-                          maxHeight: 160,
-                          paddingVertical: 4,
-                        }
-                      : {
-                          height: 36,
-                        }
+                  phonePill
+                    ? { height: 36 }
+                    : phoneComposer
+                      ? { height: phoneEditorHeight }
+                      : showsToolbarLayout
+                        ? {
+                            minHeight: 72,
+                            maxHeight: 160,
+                            paddingVertical: 4,
+                          }
+                        : {
+                            height: 36,
+                          }
                 }
                 textStyle={{
                   ...bodyText,
                   color: foregroundColor,
                 }}
               />
+              {phonePill && props.draftMessage.length === 0 ? (
+                <View className="absolute inset-0 items-center justify-center" pointerEvents="none">
+                  <Text className="text-placeholder" numberOfLines={1} style={bodyText}>
+                    {props.placeholder}
+                  </Text>
+                </View>
+              ) : null}
             </Animated.View>
             {!showsToolbarLayout && stripAttachments.length > 0 ? (
               <View className="flex-row gap-1 pl-1">
@@ -951,6 +979,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             {!showsToolbarLayout ? (
               <View className="flex-row items-center">
                 <ComposerDictationStartAction
+                  showUnavailable={phoneComposer}
                   state={voiceInput.state}
                   isAvailable={voiceInput.isAvailable}
                   onStart={voiceInput.start}
@@ -960,10 +989,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   <ComposerActionButton
                     accessibilityLabel="Stop agent"
                     icon="stop.fill"
+                    size={phonePill ? 34 : undefined}
                     variant="primary"
                     onPress={props.onStopThread}
                   />
-                ) : (
+                ) : phonePill && !hasContent ? null : (
                   <ComposerActionButton
                     accessibilityLabel={sendBlockedReason ?? sendLabel}
                     icon="arrow.up"
@@ -1000,9 +1030,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             >
               <ComposerToolbarRow
                 paddingBottom={0}
-                paddingHorizontal={phoneComposer ? 14 : 0}
+                paddingHorizontal={0}
                 paddingTop={0}
-                style={{ gap: 0 }}
+                style={{
+                  gap: 0,
+                  paddingLeft: phoneComposer ? 6 : 0,
+                  paddingRight: phoneComposer ? 7 : 0,
+                }}
               >
                 <ComposerDictationCancelAction
                   presentation={voicePresentation}
@@ -1029,12 +1063,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerInlineControl
                       accessibilityLabel="Model and reasoning settings"
                       emphasized
-                      chip={phoneComposer}
-                      label={
-                        phoneComposer && effortLabel
-                          ? `${modelLabel.replace(/^Claude /i, "")} · ${effortLabel}`
-                          : modelLabel
-                      }
+                      showChevron={!phoneComposer}
+                      label={phoneComposer ? modelLabel.replace(/^Claude /i, "") : modelLabel}
+                      detail={phoneComposer ? effortLabel : null}
                       onPress={openSettings}
                     />
                     {phoneComposer ? null : <View className="flex-1" />}
@@ -1054,6 +1085,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel="Stop agent"
                       icon="stop.fill"
+                      size={phoneComposer ? 38 : undefined}
                       variant="primary"
                       onPress={props.onStopThread}
                     />
@@ -1061,6 +1093,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel={sendBlockedReason ?? sendLabel}
                       icon="arrow.up"
+                      size={phoneComposer ? 38 : undefined}
                       variant="primary"
                       disabled={!canSend}
                       onPress={handleSend}

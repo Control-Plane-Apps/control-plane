@@ -64,8 +64,11 @@ export function FloatingWorkingControl(props: {
   readonly colorScheme: "light" | "dark";
   readonly status: FloatingWorkingStatus | null;
   readonly showScrollToEnd: boolean;
+  /** Blue dot on the caret: newer messages arrived below while scrolled up. */
+  readonly newMessagesBelow?: boolean;
   readonly onScrollToEnd: () => void;
 }) {
+  const newBelow = props.showScrollToEnd && props.newMessagesBelow === true;
   const { width: windowWidth } = useWindowDimensions();
   const [overlayWidth, setOverlayWidth] = useState(windowWidth);
   const labelWidth = Math.max(0, Math.min(overlayWidth, windowWidth) - CONTROL_HEIGHT - 16);
@@ -181,7 +184,11 @@ export function FloatingWorkingControl(props: {
             style={arrowTransformStyle}
           >
             <Animated.View style={arrowContentStyle}>
-              <ScrollToEndButton disabled={!props.showScrollToEnd} onPress={props.onScrollToEnd} />
+              <ScrollToEndButton
+                disabled={!props.showScrollToEnd}
+                newMessagesBelow={newBelow}
+                onPress={props.onScrollToEnd}
+              />
             </Animated.View>
           </AnimatedGlassView>
         </UniwindGlassContainer>
@@ -202,13 +209,14 @@ export function FloatingWorkingControl(props: {
             style={[arrowTransformStyle, arrowContentStyle]}
           >
             <ControlPill
-              accessibilityLabel="Scroll to end"
+              accessibilityLabel={newBelow ? "New messages, scroll to end" : "Scroll to end"}
               activateOnPressIn
               className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
               disabled={!props.showScrollToEnd}
               icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
               onPress={props.onScrollToEnd}
             />
+            {newBelow ? <NewMessagesDot /> : null}
           </Animated.View>
         </View>
       ) : NATIVE_LIQUID_GLASS_SUPPORTED ? (
@@ -218,16 +226,19 @@ export function FloatingWorkingControl(props: {
           isInteractive
           className="h-11 w-11 items-center justify-center overflow-hidden rounded-full"
         >
-          <ScrollToEndButton onPress={props.onScrollToEnd} />
+          <ScrollToEndButton newMessagesBelow={newBelow} onPress={props.onScrollToEnd} />
         </UniwindGlassView>
       ) : (
-        <ControlPill
-          accessibilityLabel="Scroll to end"
-          activateOnPressIn
-          className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
-          icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
-          onPress={props.onScrollToEnd}
-        />
+        <View>
+          <ControlPill
+            accessibilityLabel={newBelow ? "New messages, scroll to end" : "Scroll to end"}
+            activateOnPressIn
+            className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
+            icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+            onPress={props.onScrollToEnd}
+          />
+          {newBelow ? <NewMessagesDot /> : null}
+        </View>
       )}
     </Animated.View>
   );
@@ -408,15 +419,34 @@ function formatWorkingDuration(startedAt: string, nowMs: number): string {
   return `${minutes}m ${seconds}s`;
 }
 
-function ScrollToEndButton(props: { readonly disabled?: boolean; readonly onPress: () => void }) {
+function ScrollToEndButton(props: {
+  readonly disabled?: boolean;
+  readonly newMessagesBelow?: boolean;
+  readonly onPress: () => void;
+}) {
   return (
-    <ControlPill
-      accessibilityLabel="Scroll to end"
-      activateOnPressIn
-      className="h-11 w-11 bg-transparent"
-      disabled={props.disabled}
-      icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
-      onPress={props.onPress}
+    <View>
+      <ControlPill
+        accessibilityLabel={
+          props.newMessagesBelow ? "New messages, scroll to end" : "Scroll to end"
+        }
+        activateOnPressIn
+        className="h-11 w-11 bg-transparent"
+        disabled={props.disabled}
+        icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+        onPress={props.onPress}
+      />
+      {props.newMessagesBelow ? <NewMessagesDot /> : null}
+    </View>
+  );
+}
+
+// Inset enough to stay inside the round glass, which clips its corners.
+function NewMessagesDot() {
+  return (
+    <View
+      pointerEvents="none"
+      className="absolute top-[5px] right-[5px] size-[13px] rounded-full border-2 border-card bg-info-accent"
     />
   );
 }

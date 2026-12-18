@@ -109,9 +109,11 @@ function runStyle(run: NativeMarkdownTextRun, textStyle: NativeMarkdownTextStyle
   const isHeading = run.role === "heading";
   const isCodeBlock = run.role === "code-block" || run.role === "code-language";
   const hasParagraphStyle = run.headIndent !== undefined;
+  // A link already set apart by its colour reads without an underline; it keeps one only where it
+  // shares the body colour, as in a user bubble.
   const textDecorationLine = run.strikethrough
     ? "line-through"
-    : run.href && !isFile
+    : run.href && !isFile && textStyle.linkColor === textStyle.color
       ? "underline"
       : "none";
 

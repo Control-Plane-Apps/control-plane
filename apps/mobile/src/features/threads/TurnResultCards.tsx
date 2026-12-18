@@ -69,9 +69,9 @@ export function CheckpointCard(props: {
   const files = props.checkpoint.files;
   const [expanded, setExpanded] = useState(false);
   return (
-    <View className="mb-4 overflow-hidden rounded-[14px] border border-border">
-      <View className="min-h-[46px] flex-row items-center border-b border-border pl-3.5 pr-2">
-        <AppText className="flex-1 text-[15px] font-t3-medium">
+    <View className="mb-[18px] overflow-hidden rounded-[22px] border border-border bg-card">
+      <View className="min-h-[50px] flex-row items-center border-b border-border pl-4 pr-2">
+        <AppText className="flex-1 text-[16px] font-t3-medium">
           {files.length} {files.length === 1 ? "file" : "files"} changed
         </AppText>
         <MaterialButton
@@ -89,20 +89,22 @@ export function CheckpointCard(props: {
           }}
         />
       </View>
-      {(expanded ? files : files.slice(0, 4)).map((file) => (
-        <View key={file.path} className="min-h-9 justify-center px-3.5">
-          <AppText selectable className="font-mono text-[12.5px] text-foreground-secondary">
-            {file.path}
-          </AppText>
-        </View>
-      ))}
-      {files.length > 4 ? (
-        <MaterialButton
-          tone="text"
-          label={expanded ? "Show fewer" : `Show ${files.length - 4} more`}
-          onPress={() => setExpanded(!expanded)}
-        />
-      ) : null}
+      <View className="py-[8px]">
+        {(expanded ? files : files.slice(0, 4)).map((file) => (
+          <View key={file.path} className="min-h-[34px] justify-center px-4">
+            <AppText selectable className="font-mono text-[13px] text-foreground-secondary">
+              {file.path}
+            </AppText>
+          </View>
+        ))}
+        {files.length > 4 ? (
+          <MaterialButton
+            tone="text"
+            label={expanded ? "Show fewer" : `Show ${files.length - 4} more`}
+            onPress={() => setExpanded(!expanded)}
+          />
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -165,7 +167,7 @@ export function PlanCard(props: {
   }
 
   return (
-    <View className="mb-4 gap-2.5 rounded-[14px] border border-border px-4 py-3.5">
+    <View className="mb-[18px] gap-2.5 rounded-[22px] border border-border bg-card px-4 py-3.5">
       <AppText className="text-sm font-t3-medium">
         {props.plan.implementedAt ? "Implemented plan" : "Plan"}
       </AppText>

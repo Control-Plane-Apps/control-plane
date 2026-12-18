@@ -89,6 +89,7 @@ import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
+import { hasNewMessagesBelow, latestFeedMessageId } from "./thread-feed-new-below";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
   FloatingWorkingControl,
@@ -847,6 +848,20 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   }, [freeze, scrollMessageToEnd]);
 
   const showScrollToEndButton = contentPresentationKind === "ready" && !endFollowEnabled;
+  const latestMessageId = useMemo(
+    () => latestFeedMessageId(props.selectedThreadFeed),
+    [props.selectedThreadFeed],
+  );
+  // The newest message the reader had at the end; anything newer while scrolled up earns the dot.
+  const [seenMessageId, setSeenMessageId] = useState(latestMessageId);
+  if (endFollowEnabled && seenMessageId !== latestMessageId) {
+    setSeenMessageId(latestMessageId);
+  }
+  const newMessagesBelow = hasNewMessagesBelow({
+    followingEnd: endFollowEnabled,
+    latestMessageId,
+    seenMessageId,
+  });
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
 
@@ -997,6 +1012,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 colorScheme={isDarkMode ? "dark" : "light"}
                 status={floatingStatus}
                 showScrollToEnd={showScrollToEndButton}
+                newMessagesBelow={newMessagesBelow}
                 onScrollToEnd={handleScrollToEnd}
               />
               <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>

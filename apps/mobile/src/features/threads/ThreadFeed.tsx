@@ -260,7 +260,7 @@ const WIDE_MARKDOWN_BLOCK_OPTIONS = {
 const TURN_FOLD_HEIGHT = 42; // min-h-11 (38.5) + mb-1 (3.5), with the mobile 14px rem
 // Tailwind spacing on the mobile 14px rem: px-3.5 on the user bubble, px-1 on
 // assistant rows. Images size their frame from these before their own layout.
-const USER_BUBBLE_HORIZONTAL_PADDING = 15;
+const USER_BUBBLE_HORIZONTAL_PADDING = 16;
 const ASSISTANT_ROW_HORIZONTAL_PADDING = 3.5;
 // Let neighboring rows move out of the new rows' space before showing their text.
 const THREAD_FEED_DISCLOSURE_ENTER_TRANSITION = FadeIn.delay(
@@ -1101,10 +1101,10 @@ function useMarkdownStyles(
 
     const baseStyles: NodeStyleOverrides = {
       document: { flexShrink: 1 },
-      paragraph: { marginTop: 0, marginBottom: 10 },
-      list: { marginTop: 4, marginBottom: 8 },
-      list_item: { marginTop: 0, marginBottom: 4 },
-      task_list_item: { marginTop: 0, marginBottom: 4 },
+      paragraph: { marginTop: 0, marginBottom: 14 },
+      list: { marginTop: 4, marginBottom: 12 },
+      list_item: { marginTop: 0, marginBottom: 8 },
+      task_list_item: { marginTop: 0, marginBottom: 8 },
       text: { lineHeight: markdownFontSizes.bodyLineHeight },
       bold: {
         fontWeight: "700",
@@ -1114,7 +1114,7 @@ function useMarkdownStyles(
       italic: { fontStyle: "italic" },
       link: {
         color: markdownLinkColor,
-        textDecorationLine: "underline" as const,
+        textDecorationLine: "none" as const,
       },
       blockquote: {
         borderLeftWidth: 2,
@@ -1181,7 +1181,6 @@ function useMarkdownStyles(
         return (
           <MarkdownLinkLabelContext.Provider value>
             <NativeText
-              className="underline"
               onPress={
                 linkHref
                   ? () => {
@@ -1206,7 +1205,7 @@ function useMarkdownStyles(
               );
             }
             return (
-              <View className="mb-[3px] flex-row items-start" key={childKey}>
+              <View className="mb-2 flex-row items-start" key={childKey}>
                 <NativeText
                   className="font-sans"
                   style={{
@@ -1793,7 +1792,7 @@ function renderFeedEntry(
       };
       return (
         <QuoteReplySwipeRow messageId={message.id} iconColor={iconSubtleColor}>
-          <View className="mb-4 items-end">
+          <View className="mb-[18px] items-end">
             {attribution && assistantTimeline ? (
               <AssistantAttributionLabel timeline={assistantTimeline} attribution={attribution} />
             ) : scheduled ? (
@@ -1856,7 +1855,7 @@ function renderFeedEntry(
                     onCopy: message.text.trim().length > 0 ? copyUserMessage : null,
                   })
                 }
-                className="min-w-0 gap-2 rounded-[18px] py-[9px]"
+                className="min-w-0 gap-2 rounded-[22px] py-[10px]"
                 style={{
                   backgroundColor: userBubbleColor,
                   paddingHorizontal: USER_BUBBLE_HORIZONTAL_PADDING,
@@ -2324,7 +2323,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     minimumPadding: horizontalPadding,
   });
   const contentWidth = Math.max(0, viewportWidth - contentHorizontalPadding * 2);
-  const userBubbleMaxWidth = contentWidth * 0.85;
+  const userBubbleMaxWidth = contentWidth * 0.8;
   const markdownContentWidth = Math.max(0, contentWidth - ASSISTANT_ROW_HORIZONTAL_PADDING * 2);
   const reviewCommentBubbleWidth = Math.min(Math.max(280, contentWidth * 0.85), contentWidth);
   const insets = useSafeAreaInsets();
