@@ -237,7 +237,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               "min-w-0 shrink justify-between whitespace-nowrap",
               !props.settingsMenu && "max-w-48 sm:max-w-56",
               props.settingsMenu &&
-                "h-8 min-h-8 gap-[5px] rounded-full bg-(--bubble) px-2.5 text-[13px] text-(--text) hover:bg-(--selected) hover:text-(--text) data-popup-open:bg-(--selected)",
+                "h-(--control-h) min-h-(--control-h) gap-[5px] rounded-(--r-pill) bg-(--bubble) px-2.5 text-[length:var(--fs-side)] text-(--text) hover:bg-(--selected) hover:text-(--text) data-popup-open:bg-(--selected)",
               props.triggerClassName,
             )}
             disabled={props.disabled && !props.settingsMenu}
@@ -329,8 +329,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           : {})}
         className={cn(
           "before:hidden [--viewport-inline-padding:0]",
-          props.settingsMenu &&
-            "rounded-[20px] bg-(--surface)! shadow-[0_0_0_1px_rgba(0,0,0,0.09),0_10px_32px_rgba(0,0,0,0.12)]! dark:shadow-(--shadow-pop)!",
+          props.settingsMenu && "rounded-(--r-pop) bg-(--composer)! shadow-(--shadow-pop)!",
         )}
         viewportClassName={
           showSettings
