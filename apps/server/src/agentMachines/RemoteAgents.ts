@@ -38,7 +38,7 @@ import * as Schema from "effect/Schema";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
-import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
+import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./admissionRefill.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
@@ -288,6 +288,20 @@ export function remoteSettlementBlocked(record: RemoteAgentRecord): boolean {
     record.lastPhase === "waiting_for_input" ||
     record.lastPhase === "stale"
   );
+}
+
+/**
+ * Settlement blockers that a fresh idle answer from the original machine
+ * cannot clear. An automatic hold and a "stale" or "starting" phase can be
+ * leftovers of an outage, so settle rechecks the peer instead of refusing.
+ */
+export function remoteSettlementBlockedByWork(record: RemoteAgentRecord): boolean {
+  return remoteSettlementBlocked({
+    ...record,
+    ...(holdKind(record) ? { waitId: null } : {}),
+    lastPhase:
+      record.lastPhase === "stale" || record.lastPhase === "starting" ? "idle" : record.lastPhase,
+  });
 }
 
 export interface RemoteAgentsShape {
@@ -1551,11 +1565,31 @@ const make = Effect.gen(function* () {
       current.lastResumedWaitId !== record.lastResumedWaitId
     )
       return yield* lostError(record);
-    if (settling && remoteSettlementBlocked(current))
-      return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
+    let peerSettled = false;
+    if (settling && remoteSettlementBlocked(current)) {
+      if (remoteSettlementBlockedByWork(current))
+        return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
+      // Only an automatic hold or an outage-era phase remains. The original
+      // machine must answer now with the same thread, idle.
+      const shell = yield* machines
+        .shell(current.machineId, { fresh: true })
+        .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
+      const thread = shell.threads.find((t) => t.id === current.threadId);
+      if (
+        !thread ||
+        thread.projectId !== current.peerProjectId ||
+        thread.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
+        thread.archivedAt !== null ||
+        isThreadBusy(thread) ||
+        thread.latestTurn?.state === "running" ||
+        thread.backgroundLiveness != null
+      )
+        return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
+      peerSettled = thread.settledAt !== null;
+    }
     if (reconcileArchive && current.stoppingAt !== record.stoppingAt)
       return yield* lostError(record);
-    return { current, reconcileArchive };
+    return { current, reconcileArchive, peerSettled };
   });
 
   const sendLifecycle = (
@@ -1682,19 +1716,21 @@ const make = Effect.gen(function* () {
       };
     });
 
-  const settle: RemoteAgentsShape["settle"] = (record, options) =>
+  /** `peerSettled`: the original machine already settled the thread, so only the record changes. */
+  const settle = (record: RemoteAgentRecord, options: LifecycleOptions, peerSettled = false) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
       const key = `${record.threadId}:${createdAt}`;
-      yield* sendLifecycle(
-        options,
-        {
-          type: "thread.settle",
-          commandId: CommandId.make(`cp-remote-settle:${key}`),
-          threadId: ThreadId.make(record.threadId),
-        },
-        record,
-      );
+      if (!peerSettled)
+        yield* sendLifecycle(
+          options,
+          {
+            type: "thread.settle",
+            commandId: CommandId.make(`cp-remote-settle:${key}`),
+            threadId: ThreadId.make(record.threadId),
+          },
+          record,
+        );
       if (options.archive) {
         yield* sendLifecycle(
           options,
@@ -1712,6 +1748,7 @@ const make = Effect.gen(function* () {
           state: "settled",
           ...(options.archive ? { archiveConfirmed: true as const } : {}),
           endedAt: createdAt,
+          waitId: null,
         }))
         .pipe(Effect.mapError(storeFailed));
       return { archived: options.archive };
@@ -2323,7 +2360,7 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(
           record.threadId,
           lifecycleTarget(record, options, true).pipe(
-            Effect.flatMap(({ current }) => settle(current, options)),
+            Effect.flatMap(({ current, peerSettled }) => settle(current, options, peerSettled)),
           ),
         ),
       ),

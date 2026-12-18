@@ -2656,6 +2656,100 @@ describe("remote lifecycle identity", () => {
       }),
     );
   }
+  it.effect("settles an agent held only by a stale outage once its machine shows it idle", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const held = {
+            waitId: "remote-1:1797600000000",
+            unreachableSince: TEST_NOW,
+            lastPhase: "stale" as const,
+          };
+          // Settled on its machine: only the home record changes.
+          const settled = makeRecord(held);
+          yield* store.put(settled);
+          peer.threads.set(
+            settled.threadId,
+            makePeerThread(settled.threadId, { settledAt: TEST_NOW, settledOverride: "settled" }),
+          );
+          yield* remote.settle(settled, { archive: false });
+          expect(peer.commands).toEqual([]);
+          expect(Option.getOrThrow(yield* store.get(settled.threadId))).toMatchObject({
+            state: "settled",
+            waitId: null,
+          });
+
+          // Idle but open on its machine: settle it there too.
+          const open = makeRecord({
+            ...held,
+            threadId: "remote-2",
+            waitId: "remote-2:1797600000000",
+            lastPhase: "starting",
+          });
+          yield* store.put(open);
+          peer.threads.set(open.threadId, makePeerThread(open.threadId));
+          yield* remote.settle(open, { archive: false });
+          expect(peer.commands).toMatchObject([{ type: "thread.settle", threadId: "remote-2" }]);
+          expect(Option.getOrThrow(yield* store.get(open.threadId)).state).toBe("settled");
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps refusing settle for work, a manual hold or a busy machine", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const outage = (threadId: string) => ({
+            threadId,
+            waitId: `${threadId}:1797600000000`,
+            lastPhase: "stale" as const,
+          });
+          const cases = [
+            makeRecord(outage("busy")),
+            makeRecord({ waitId: "manual-hold", threadId: "manual" }),
+            makeRecord({ ...outage("stopping"), stoppingAt: TEST_NOW }),
+            makeRecord({
+              ...outage("queued"),
+              queuedSends: [{ messageId: "q", text: "Next", replyTo: "sales", queuedAt: TEST_NOW }],
+            }),
+          ];
+          for (const record of cases) {
+            yield* store.put(record);
+            peer.threads.set(
+              record.threadId,
+              makePeerThread(record.threadId, {
+                settledAt: TEST_NOW,
+                ...(record.threadId === "busy"
+                  ? {
+                      session: {
+                        threadId: ThreadId.make("busy"),
+                        status: "running",
+                        providerName: "codex",
+                        runtimeMode: "approval-required",
+                        activeTurnId: null,
+                        lastError: null,
+                        updatedAt: TEST_NOW,
+                      },
+                    }
+                  : {}),
+              }),
+            );
+            yield* Effect.flip(remote.settle(record, { archive: false }));
+            expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(record);
+          }
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    }),
+  );
+
   it.effect("refuses a recreated linked worker before issuing a command", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

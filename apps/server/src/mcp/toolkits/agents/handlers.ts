@@ -39,7 +39,7 @@ import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.
 import {
   RemoteAgentError,
   RemoteAgents,
-  remoteSettlementBlocked,
+  remoteSettlementBlockedByWork,
 } from "../../../agentMachines/RemoteAgents.ts";
 import { makeAgentPushQueries } from "../../../orchestration/agentPushes.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
@@ -1356,7 +1356,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
         const target = yield* requireTarget(manager, input.agent);
         if (target.kind === "remote") {
           const { record } = target;
-          if (remoteSettlementBlocked(record))
+          // A stale hold or phase is rechecked against the original machine.
+          if (remoteSettlementBlockedByWork(record))
             return yield* new AgentBusyError({ agent: input.agent, phase: "busy or on hold" });
           const settled = yield* remote
             .settle(record, lifecycleOptions(manager, input.archive === true))

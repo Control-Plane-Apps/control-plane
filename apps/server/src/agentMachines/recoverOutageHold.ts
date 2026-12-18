@@ -14,7 +14,7 @@ const originalRoot = (record: RemoteAgentRecord) =>
   record.workspaceRoot ?? record.workspacePosition?.root ?? record.workspaceCheckpoint?.root;
 
 /** Which automatic hold `waitId` names, if any. */
-const holdKind = (record: RemoteAgentRecord) => {
+export const holdKind = (record: RemoteAgentRecord) => {
   const { waitId } = record;
   const prefix = record.threadId + ":";
   if (!waitId?.startsWith(prefix)) return null;
