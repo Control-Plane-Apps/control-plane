@@ -18,6 +18,15 @@ interface ManagedThread {
   readonly createdByThreadId?: string | null | undefined;
 }
 
+/**
+ * Who started this agent, or null when the server does not send it (clients
+ * then show flat rows). Same name as the desktop sidebar's reader, so both can
+ * move to client-runtime together.
+ */
+export function readCreatedByThreadId(thread: ManagedThread): string | null {
+  return thread.createdByThreadId ?? null;
+}
+
 /** How many workers an open manager shows before "N more". */
 export const MANAGER_WORKER_LIMIT = 4;
 
@@ -43,8 +52,8 @@ export function groupProjectManagers<T extends ManagedThread>(
     let current = agent;
     for (;;) {
       seen.add(String(current.id));
-      const parentId = current.createdByThreadId;
-      const parent = parentId == null ? undefined : byId.get(String(parentId));
+      const parentId = readCreatedByThreadId(current);
+      const parent = parentId === null ? undefined : byId.get(String(parentId));
       if (parent === undefined) return current;
       // A creator loop has no top; each agent in it stays a top-level row.
       if (seen.has(String(parent.id))) return agent;
