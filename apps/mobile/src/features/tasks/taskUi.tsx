@@ -83,6 +83,7 @@ export function useTaskPalette(): TaskPalette {
   const card = colorOf(useResolveClassNames("bg-card"), "backgroundColor");
   const ink = colorOf(useResolveClassNames("bg-foreground"), "backgroundColor");
   const paper = colorOf(useResolveClassNames("text-screen"), "color");
+  const danger = colorOf(useResolveClassNames("text-danger-foreground"), "color");
   return {
     accent: primary,
     accentForeground: onPrimary,
@@ -91,7 +92,7 @@ export function useTaskPalette(): TaskPalette {
     done: success,
     doneText: success,
     queued: tertiary,
-    overdue: primary,
+    overdue: danger,
     warningSurface,
     warningBorder,
     warningText,
@@ -119,7 +120,6 @@ export function TaskCheckbox(props: {
   readonly disabled?: boolean;
 }) {
   const palette = useTaskPalette();
-  const round = props.selecting === true;
   return (
     <Pressable
       accessibilityRole="checkbox"
@@ -133,9 +133,9 @@ export function TaskCheckbox(props: {
     >
       <View
         style={{
-          width: 22,
-          height: 22,
-          borderRadius: round ? 11 : 6,
+          width: 24,
+          height: 24,
+          borderRadius: 12,
           borderWidth: props.checked ? 0 : 1.5,
           borderStyle: props.proposed ? "dashed" : "solid",
           borderColor: props.proposed ? palette.dashed : palette.checkboxBorder,
