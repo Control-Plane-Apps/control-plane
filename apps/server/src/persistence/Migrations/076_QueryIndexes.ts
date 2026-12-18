@@ -8,8 +8,13 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
  * payload included, to test its type. A long coordinator thread holds hundreds
  * of thousands of events, so one read took seconds to tens of seconds, and
  * node:sqlite runs on the event loop, freezing the whole server meanwhile.
- *
  * Building it reads the event table once at startup; see the PR for timings.
+ *
+ * The dropped indexes are strict prefixes of a longer index on the same table,
+ * which serves the same lookups, so they only cost a write per row.
+ * idx_projection_thread_messages_thread_created looks like one too but stays:
+ * its implicit rowid tail orders the "latest user message" reads
+ * (ORDER BY created_at DESC, rowid DESC), which the longer index cannot.
  */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -17,4 +22,10 @@ export default Effect.gen(function* () {
     CREATE INDEX IF NOT EXISTS idx_orch_events_stream_type
     ON orchestration_events(aggregate_kind, stream_id, event_type, sequence)
   `;
+  // Served by idx_projection_thread_activities_thread_sequence_created_id.
+  yield* sql`DROP INDEX IF EXISTS idx_projection_thread_activities_thread_sequence`;
+  // Served by idx_projection_turns_thread_keyset.
+  yield* sql`DROP INDEX IF EXISTS idx_projection_turns_thread_requested`;
+  // Served by idx_projection_threads_project_archived_at.
+  yield* sql`DROP INDEX IF EXISTS idx_projection_threads_project_id`;
 });

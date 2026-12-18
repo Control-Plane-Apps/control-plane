@@ -8,7 +8,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 const layer = it.layer(Layer.mergeAll(NodeSqliteClient.layerMemory()));
 
-layer("076_EventStreamTypeIndex", (it) => {
+layer("076_QueryIndexes", (it) => {
   it.effect("reads a thread's events of one type without scanning its other events", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -47,6 +47,52 @@ layer("076_EventStreamTypeIndex", (it) => {
         guard,
         "idx_orch_events_stream_type (aggregate_kind=? AND stream_id=? AND event_type=? AND sequence>?)",
       );
+    }),
+  );
+
+  it.effect("serves lookups of the dropped prefix indexes from their longer indexes", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 76 });
+
+      const indexes = new Set(
+        (yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index'`).map((row) => row.name),
+      );
+      assert.isFalse(indexes.has("idx_projection_thread_activities_thread_sequence"));
+      assert.isFalse(indexes.has("idx_projection_turns_thread_requested"));
+      assert.isFalse(indexes.has("idx_projection_threads_project_id"));
+      assert.isTrue(indexes.has("idx_projection_thread_messages_thread_created"));
+
+      const plan = (rows: ReadonlyArray<{ readonly detail: string }>) =>
+        rows.map((row) => row.detail).join("\n");
+      const activities = plan(
+        yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+          SELECT activity_id FROM projection_thread_activities
+          WHERE thread_id = 't' AND sequence > 5 ORDER BY sequence LIMIT 10`,
+      );
+      assert.include(activities, "(thread_id=? AND sequence>?)");
+      assert.notInclude(activities, "TEMP B-TREE");
+      const turns = plan(
+        yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+          SELECT turn_id FROM projection_turns
+          WHERE thread_id = 't' ORDER BY requested_at DESC LIMIT 10`,
+      );
+      assert.include(turns, "(thread_id=?)");
+      assert.notInclude(turns, "TEMP B-TREE");
+      const threads = plan(
+        yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+          SELECT thread_id FROM projection_threads WHERE project_id = 'p'`,
+      );
+      assert.include(threads, "(project_id=?)");
+      // The kept messages index orders the latest user message by its rowid tail.
+      const latestUserMessage = plan(
+        yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+          SELECT message_id FROM projection_thread_messages
+          WHERE thread_id = 't' AND role = 'user'
+          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      );
+      assert.notInclude(latestUserMessage, "TEMP B-TREE");
     }),
   );
 });
