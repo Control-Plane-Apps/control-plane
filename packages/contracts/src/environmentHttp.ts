@@ -606,6 +606,7 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
         instanceId: TrimmedNonEmptyString,
         model: Schema.optional(TrimmedNonEmptyString),
         purpose: Schema.optional(Schema.Literal("model")),
+        linkedRequestId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))),
         estimate: Schema.optional(Schema.fromJsonString(AgentWorkloadEstimate)),
       },
       success: Schema.Struct({

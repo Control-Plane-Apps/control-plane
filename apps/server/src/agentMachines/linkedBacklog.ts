@@ -6,6 +6,8 @@ import {
   type OrchestrationAgentMessageSource,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import { isCapacityShortage } from "./admissionRefill.ts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -61,6 +63,87 @@ export function selectLinkedHost(
     : null;
 }
 
+// Discovery and sends remain parallel. Only selection follows durable queue
+// order. A skipped row must release its successor without jumping an older row.
+export const makeLinkedBatch = Effect.fnUntraced(function* (size: number) {
+  const gates = yield* Effect.forEach(Array.from({ length: size }), () => Deferred.make<void>());
+  const finished = new Set<number>();
+  let cursor = 0;
+  const finish = (index: number) =>
+    Effect.gen(function* () {
+      if (index < cursor) return;
+      finished.add(index);
+      while (finished.delete(cursor)) {
+        const next = gates[++cursor];
+        if (next) yield* Deferred.succeed(next, undefined);
+      }
+    }).pipe(Effect.uninterruptible);
+  const booked = new Map<string, { bytes: number; millicores: number }>();
+  const draining = new Set<string>();
+  const select = Effect.fnUntraced(function* (
+    index: number,
+    inputs: PlacementInputs,
+    allowed: readonly string[],
+    requirements: Requirements,
+    named: boolean,
+    fallback?: PlacementInputs,
+  ) {
+    const gate = gates[index];
+    if (index && gate) yield* Deferred.await(gate);
+    const now = yield* DateTime.now;
+    const demand = requirements.nextPhase;
+    const candidates = inputs.candidates.map((candidate) => {
+      if (draining.has(candidate.id))
+        return { ...candidate, ineligibleReason: "Waiting for older linked assignment" };
+      const used = booked.get(candidate.id);
+      const offer = candidate.capacity;
+      if (!used || !offer) return candidate;
+      // Headroom is the number of these requests the peer could fit.
+      // Convert earlier bookings to the same units on both axes.
+      const spent = Math.max(used.bytes / demand.bytes, used.millicores / demand.millicores);
+      return { ...candidate, capacity: { ...offer, headroom: offer.headroom - spent } };
+    });
+    const selected = selectLinkedHost(
+      { ...inputs, candidates },
+      allowed,
+      requirements,
+      DateTime.toEpochMillis(now),
+      named,
+    );
+    if (selected) {
+      const previous = booked.get(selected.machineId);
+      booked.set(selected.machineId, {
+        bytes: (previous?.bytes ?? 0) + demand.bytes,
+        millicores: (previous?.millicores ?? 0) + demand.millicores,
+      });
+    }
+    // A shortage response has no platform or architecture. A smaller probe
+    // can identify one eligible drain target, never authorize the large job.
+    const waiting =
+      !selected && fallback
+        ? selectLinkedHost(
+            fallback,
+            allowed.filter(
+              (id) =>
+                !draining.has(id) &&
+                !booked.has(id) &&
+                inputs.peerProjectIds.get(id) === fallback.peerProjectIds.get(id) &&
+                inputs.candidates.some(
+                  (c) => c.id === id && isCapacityShortage(c.ineligibleReason),
+                ),
+            ),
+            requirements,
+            DateTime.toEpochMillis(now),
+            named,
+          )
+        : null;
+    if (waiting) draining.add(waiting.machineId);
+    yield* finish(index);
+    return { selected, now, waiting };
+  });
+  return { select, finish };
+});
+
 const decodeGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(LinkedWorkerGrant));
 const decodePin = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -96,7 +179,11 @@ export function linkedBacklog(
   context: (input: PlacedAgentContextInput) => Effect.Effect<string | undefined>,
 ) {
   const phases = managerPhases(sql);
-  const run = (q: Pending) =>
+  const run = (
+    q: Pending,
+    index: number,
+    batch: Effect.Success<ReturnType<typeof makeLinkedBatch>>,
+  ) =>
     Effect.gen(function* () {
       const {
         request_id: id,
@@ -182,14 +269,43 @@ export function linkedBacklog(
       const inputs = yield* machines.placementInputs(home, {
         requested: eligible.length === 1 ? q.destination_id : undefined,
       });
-      const now = yield* DateTime.now;
-      const selected = selectLinkedHost(
-        inputs,
-        pin ? [pin.machineId] : eligible,
-        requirements,
-        DateTime.toEpochMillis(now),
-        eligible.length === 1,
+      const allowed = pin ? [pin.machineId] : eligible;
+      const named = eligible.length === 1;
+      const shortage = inputs.candidates.some(
+        (candidate) =>
+          allowed.includes(candidate.id) && isCapacityShortage(candidate.ineligibleReason),
       );
+      const fallback =
+        shortage &&
+        !selectLinkedHost(
+          inputs,
+          allowed,
+          requirements,
+          DateTime.toEpochMillis(yield* DateTime.now),
+          named,
+        )
+          ? yield* machines.placementInputs(
+              { ...home, estimate: undefined },
+              { requested: allowed.length === 1 ? allowed[0] : undefined },
+            )
+          : undefined;
+      const { selected, now, waiting } = yield* batch.select(
+        index,
+        inputs,
+        allowed,
+        requirements,
+        named,
+        fallback,
+      );
+      if (
+        waiting &&
+        (!pin ||
+          (pin.peerProjectId === waiting.peerProjectId && eligible.includes(pin.machineId))) &&
+        (yield* phases.reason(id)) === null
+      ) {
+        const demand = { ...home, linkedRequestId: ids.messageId };
+        yield* machines.placementInputs(demand, { requested: waiting.machineId });
+      }
       if (
         !selected ||
         (pin && (pin.peerProjectId !== selected.peerProjectId || !eligible.includes(pin.machineId)))
@@ -327,10 +443,12 @@ export function linkedBacklog(
       yield* sql<Pending>`SELECT * FROM manager_phases WHERE linked_grant IS NOT NULL AND source_json IS NOT NULL
      AND stopped IS NULL AND hold IS NULL AND linked_completed IS NULL ORDER BY rowid`;
     machines.linkedWaits?.retain(new Set(rows.map((q) => q.request_id)));
+    const batch = yield* makeLinkedBatch(rows.length);
     yield* Effect.forEach(
       rows,
-      (row) =>
-        run(row).pipe(
+      (row, index) =>
+        run(row, index, batch).pipe(
+          Effect.ensuring(batch.finish(index)),
           Effect.catch(() =>
             phases.block(row.request_id, "Reconcile linked placement before retry"),
           ),

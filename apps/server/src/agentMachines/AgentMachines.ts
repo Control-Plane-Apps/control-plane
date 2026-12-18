@@ -109,6 +109,7 @@ const textDecoder = new TextDecoder();
 export { agentMachineSecretName };
 
 export interface HomeProject {
+  readonly linkedRequestId?: string;
   readonly manager?: boolean;
   readonly baseModel?: ModelSelection;
   readonly estimate?: AgentWorkloadEstimate | undefined;
@@ -574,6 +575,8 @@ const make = Effect.gen(function* () {
                                 peer?.defaultModelSelection?.model ??
                                 project.baseModel?.model,
                               project.estimate,
+                              undefined,
+                              options.requested === id ? project.linkedRequestId : undefined,
                             ).pipe(Effect.map((ready) => ({ ...ready, managerLink }))),
                       project.manager === true,
                     ),

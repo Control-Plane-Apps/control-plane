@@ -319,6 +319,7 @@ export const fetchPeerReadiness = (
   model?: string,
   estimate?: AgentWorkloadEstimate,
   purpose?: "model",
+  linkedRequestId?: string,
 ) =>
   call(
     Effect.gen(function* () {
@@ -331,6 +332,7 @@ export const fetchPeerReadiness = (
           ...(model ? { model } : {}),
           ...(estimate ? { estimate } : {}),
           ...(purpose ? { purpose } : {}),
+          ...(linkedRequestId ? { linkedRequestId } : {}),
         },
       });
       if (estimate && !matchesAgentEstimate(result.estimate, estimate))
