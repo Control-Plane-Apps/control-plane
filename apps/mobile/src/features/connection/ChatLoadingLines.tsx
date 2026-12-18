@@ -82,7 +82,7 @@ function Line(props: {
     >
       {props.sweep ? (
         <Animated.View
-          className="absolute inset-y-0 left-0 bg-card opacity-60"
+          className="absolute inset-y-0 left-0 bg-thread-canvas opacity-70"
           style={[{ width: BAND_WIDTH }, bandStyle]}
         />
       ) : null}
