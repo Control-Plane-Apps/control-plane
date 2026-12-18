@@ -16,14 +16,15 @@ import agent_capacity_processes as processes
 # Only the argv shape is needed. Never execute a launcher or contact a broker.
 WATCHER = '''
 import subprocess, sys
-work = """import signal
+work = """import os, signal
 signal.alarm(15)
+# Signal readiness from the child after exec, once procfs can report its RSS.
+print(os.getpid(), flush=True)
 while True:
     pass
 """
 with subprocess.Popen([sys.executable, "-c", work]) as worker:
     try:
-        print(worker.pid, flush=True)
         sys.stdin.read()
     finally:
         worker.terminate()
