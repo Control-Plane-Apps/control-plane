@@ -6389,7 +6389,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isComposerResting && "max-h-8 overflow-hidden whitespace-pre! leading-8",
                     )}
                     placeholderClassName={cn(
-                      "leading-[1.47] text-(--text-3)/60",
+                      "leading-[1.47] text-(--text-placeholder)",
                       isComposerResting &&
                         "flex items-center overflow-hidden whitespace-nowrap leading-8",
                     )}
