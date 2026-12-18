@@ -5,6 +5,8 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { ReachShape } from "./Reach.ts";
+import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX } from "../orchestration/agentProtocol.ts";
 import { ReachRequest, opFailed, type ReachRequest as Request } from "./reachProtocol.ts";
 import { projectMoveFenceOwner, hasUnresolvedWorkerWrites } from "./projectMoveFence.ts";
 
@@ -12,6 +14,15 @@ export const WorkerRoute = Schema.Struct({
   threadId: Schema.String,
   machineId: Schema.String,
   projectId: Schema.String,
+  settledManager: Schema.optionalKey(Schema.Literal(true)),
+  creation: Schema.optionalKey(
+    Schema.Struct({
+      messageId: Schema.NonEmptyString,
+      creator: Schema.NonEmptyString,
+      peerCreatedAt: Schema.optionalKey(Schema.NonEmptyString),
+      empty: Schema.Boolean,
+    }),
+  ),
   wait: Schema.optionalKey(
     Schema.Struct({
       id: Schema.NonEmptyString,
@@ -53,6 +64,43 @@ export function isMoveWaitCandidate(record: RemoteAgentRecord) {
   );
 }
 
+// A transfer must never turn an unacknowledged create into work on the new owner.
+// Keep the original request identity indefinitely, including across rollback.
+export function hasUnresolvedCreate(record: RemoteAgentRecord) {
+  return !!(
+    !record.firstMessageId ||
+    record.manager ||
+    record.createAttempted === false ||
+    record.notifiedWaitId ||
+    record.firstMessageAccepted ||
+    record.endedAt !== null ||
+    record.waitId != null ||
+    record.preservedMoveWaitId ||
+    record.archiveConfirmed ||
+    record.resultReceipts?.length ||
+    record.peerReceipts?.length ||
+    record.lastActivityAt != null ||
+    record.lastRecoveredWaitId ||
+    record.lastResumedWaitId ||
+    record.handoffContext ||
+    record.handoffHomeMachine ||
+    record.inFlight ||
+    record.queuedSends.length ||
+    record.handoff ||
+    record.stoppingAt ||
+    record.resumeCheckpoint ||
+    record.abandonedHolds?.length
+  );
+}
+
+export function moveRecord(record: RemoteAgentRecord): RemoteAgentRecord {
+  if (record.state !== "pending" || hasUnresolvedCreate(record)) return record;
+  return { ...record, state: "lost", lastPhase: "failed", unstartedMove: true };
+}
+
+const settledManager = (record: RemoteAgentRecord) =>
+  record.manager === true && record.state === "settled";
+
 export function openWorkerRoutes(
   records: readonly RemoteAgentRecord[],
   machineId: string,
@@ -64,19 +112,38 @@ export function openWorkerRoutes(
       .map((record) => record.threadId),
   );
   return records
+    .map(moveRecord)
     .filter(
       (record) =>
-        record.homeProjectId === projectId && (record.state === "open" || record.waitId != null),
+        record.homeProjectId === projectId &&
+        (record.state === "open" ||
+          record.waitId != null ||
+          settledManager(record) ||
+          record.unstartedMove),
     )
     .map((record) => ({
       threadId: record.threadId,
       machineId: record.machineId,
       projectId: record.peerProjectId,
+      ...(settledManager(record) ? { settledManager: true as const } : {}),
+      ...((record.unstartedMove || record.waitId != null || settledManager(record)) &&
+      record.firstMessageId
+        ? {
+            creation: {
+              messageId: record.firstMessageId,
+              creator: record.creatorThreadId,
+              ...(record.peerCreatedAt !== undefined
+                ? { peerCreatedAt: record.peerCreatedAt }
+                : {}),
+              empty: !!record.unstartedMove,
+            },
+          }
+        : {}),
       ...(record.waitId != null
         ? { wait: { id: record.waitId, settled: record.state === "settled" } }
         : {}),
       origin: record.placementOrigin ?? { machineId, projectId },
-      ...(record.manager || managers.has(record.creatorThreadId)
+      ...(!record.unstartedMove && (record.manager || managers.has(record.creatorThreadId))
         ? {
             lineage: {
               creatorThreadId: record.creatorThreadId,
@@ -91,6 +158,8 @@ export function openWorkerRoutes(
 
 const verified = Schema.Struct({
   verified: Schema.Literal(true),
+  creationVerified: Schema.optionalKey(Schema.NonEmptyString),
+  managerVerified: Schema.optionalKey(Schema.Literal(true)),
   lineageVerified: Schema.optionalKey(Schema.Literal(true)),
   completedWaitId: Schema.optionalKey(Schema.NonEmptyString),
 });
@@ -117,7 +186,7 @@ export const bindWorkerReturns = (
   binding: typeof Binding.Type,
 ) =>
   Effect.forEach(
-    routes.filter((route) => !route.wait?.settled),
+    routes.filter((route) => !route.wait?.settled && !route.creation?.empty),
     (route) =>
       Effect.gen(function* () {
         const worker = (yield* reach.machines).find((machine) => machine.id === route.machineId);
@@ -157,6 +226,10 @@ export const verifyWorkers = (reach: ReachShape, routes: readonly WorkerRoute[])
           verified,
           { fresh: true },
         );
+        if (route.creation && result.creationVerified !== route.creation.messageId)
+          return yield* opFailed("Update the linked worker to verify its original create request.");
+        if (route.settledManager && !result.managerVerified)
+          return yield* opFailed("The settled linked manager lacks a verified return route.");
         // Older workers only attest to idleness, even for an unknown wait field.
         if (route.wait && result.completedWaitId !== route.wait.id)
           return yield* opFailed("The worker did not confirm completion for this hold.");
@@ -178,7 +251,9 @@ export const verifyMoveWaits = (
       return yield* opFailed("The linked agent hold is unresolved.");
     yield* verifyWorkers(
       reach,
-      openWorkerRoutes(records, machineId, projectId).filter((route) => route.wait),
+      openWorkerRoutes(records, machineId, projectId).filter(
+        (route) => route.wait || route.creation?.empty || route.settledManager,
+      ),
     );
   });
 
@@ -205,16 +280,25 @@ export const checkWorkerRoute = (
         const id = ThreadId.make(input.threadId);
         const shell = Option.getOrNull(yield* snapshots.getThreadShellById(id));
         const wait = input.wait;
+        const creation = input.creation;
         const unverified = () =>
           opFailed(
             "The linked agent's original Project, return route or idle state could not be verified.",
+          );
+        if (shell?.settledAt && wait && !wait.settled && !creation)
+          return yield* opFailed(
+            "The settled worker " +
+              id +
+              " needs its original first message ID to verify this open hold.",
           );
         if (
           !shell ||
           shell.id !== id ||
           shell.projectId !== input.projectId ||
           shell.archivedAt ||
-          (shell.settledAt !== null) !== (wait?.settled ?? false) ||
+          ((shell.settledAt !== null) !==
+            !!(wait?.settled || input.settledManager || creation?.empty) &&
+            !(shell.settledAt && wait && !wait.settled && creation && !input.lineage?.manager)) ||
           shell.hasPendingApprovals ||
           shell.hasPendingUserInput ||
           shell.latestTurn?.state === "running" ||
@@ -225,8 +309,89 @@ export const checkWorkerRoute = (
         )
           return yield* unverified();
 
-        const [first] = yield* sql<{ creator: string | null }>`
-          SELECT json_extract(source_json, '$.threadId') AS creator FROM projection_thread_messages
+        if (
+          (input.settledManager || creation) &&
+          (yield* sql`
+          SELECT 1 FROM worker_return_routes WHERE thread_id=${id} AND
+            (worker_project!=${input.projectId} OR origin!=${input.origin.machineId} OR home!=${input.origin.projectId})
+        `).length
+        )
+          return yield* opFailed(
+            "A different placement already owns the worker return route for " + id + ".",
+          );
+        if (creation) {
+          const prefix = AGENT_FIRST_MESSAGE_PREFIX + creation.creator + ":";
+          const invalid = () =>
+            opFailed(
+              "Cannot verify the original create command for " +
+                id +
+                ". Check the creator, first message ID and worker history.",
+            );
+          if (
+            !creation.messageId.startsWith(prefix) ||
+            creation.messageId.length === prefix.length ||
+            (creation.peerCreatedAt !== undefined && creation.peerCreatedAt !== shell.createdAt)
+          )
+            return yield* invalid();
+          const command =
+            "cp-agent-create:" + creation.messageId.slice(AGENT_FIRST_MESSAGE_PREFIX.length);
+          // Reject reused and restored streams, even when one creation matches.
+          const rows =
+            yield* sql`SELECT CASE WHEN event_type='thread.created' AND command_id=${command}
+              AND json_extract(payload_json, '$.projectId')=${input.projectId}
+              AND json_extract(payload_json, '$.createdAt')=${shell.createdAt} THEN 1 ELSE 0 END AS matched FROM orchestration_events
+            WHERE aggregate_kind='thread' AND stream_id=${id} AND
+            (event_type='thread.created' OR (event_type='thread.history-restored' AND
+             json_extract(payload_json, '$.event.type')='thread.created'))`;
+          if (rows.length !== 1 || rows[0]?.matched !== 1) return yield* invalid();
+          if (creation.empty) {
+            if (
+              request.op !== "agent.routeCheck" ||
+              wait ||
+              input.lineage ||
+              input.settledManager ||
+              shell.pinnedAt ||
+              shell.latestTurn ||
+              shell.latestUserMessageAt ||
+              shell.session ||
+              shell.backgroundLiveness ||
+              shell.hasActionableProposedPlan ||
+              (yield* hasUnresolvedWorkerWrites(sql, input.projectId, id)) ||
+              (yield* sql`SELECT 1 WHERE EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${id})
+                  OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${id})
+                  OR EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${id})
+                  OR EXISTS (SELECT 1 FROM worker_return_routes WHERE thread_id=${id})
+                  OR NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                    AND stream_id=${id} AND event_type='thread.settled')
+                  OR EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                    AND stream_id=${id} AND event_type NOT IN ('thread.created','thread.settled'))`)
+                .length
+            )
+              return yield* opFailed(
+                "The pending create " +
+                  id +
+                  " is not a settled empty worker. Review its activity before moving.",
+              );
+            return { verified: true, creationVerified: creation.messageId };
+          }
+        }
+        if (input.settledManager) {
+          const grant = yield* verifiedRemoteManager(sql, id);
+          if (
+            !input.lineage?.manager ||
+            wait ||
+            !grant ||
+            grant.machineId !== input.origin.machineId ||
+            grant.projectId !== input.origin.projectId ||
+            grant.creatorThreadId !== input.lineage.creatorThreadId ||
+            (yield* hasUnresolvedWorkerWrites(sql, input.projectId, id))
+          )
+            return yield* opFailed(
+              "The settled linked manager lacks its original authority grant or has unfinished work.",
+            );
+        }
+        const [first] = yield* sql<{ creator: string | null; message_id: string }>`
+          SELECT message_id, json_extract(source_json, '$.threadId') AS creator FROM projection_thread_messages
           WHERE message_id = (
             SELECT message_id FROM projection_thread_messages
             WHERE thread_id = ${id} AND role = 'user' ORDER BY created_at, message_id LIMIT 1
@@ -237,13 +402,21 @@ export const checkWorkerRoute = (
           AND json_extract(source_json, '$.placementHome.projectId') = ${input.origin.projectId}`;
         if (
           !first ||
+          (creation &&
+            (first.creator !== creation.creator || first.message_id !== creation.messageId)) ||
           (input.lineage &&
             (first.creator !== input.lineage.creatorThreadId ||
-              shell.createdAt !== input.lineage.createdAt ||
+              (shell.createdAt !== input.lineage.createdAt &&
+                (!creation || input.lineage.manager)) ||
               (input.lineage.manager && shell.pinnedAt !== shell.createdAt)))
         )
           return yield* unverified();
-        const proof = input.lineage ? { verified: true, lineageVerified: true } : { verified: true };
+        const proof = {
+          verified: true,
+          ...(input.lineage ? { lineageVerified: true } : {}),
+          ...(creation ? { creationVerified: creation.messageId } : {}),
+          ...(input.settledManager ? { managerVerified: true } : {}),
+        };
         const bind = Effect.gen(function* () {
           const binding = yield* decodeBinding(request.input);
           if (
@@ -321,7 +494,7 @@ export const rememberWorkerRoutes = (
   Effect.forEach(
     agents.filter(
       (agent) =>
-        agent.state === "open" &&
+        (agent.state === "open" || settledManager(agent)) &&
         agent.placementOrigin?.machineId === self &&
         agent.placementOrigin.projectId === projectId,
     ),
