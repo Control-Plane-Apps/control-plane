@@ -10,7 +10,10 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
+import { useResolveClassNames } from "uniwind";
+
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
+import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { cn } from "../../lib/cn";
 import { useTaskPalette } from "../tasks/taskUi";
@@ -19,26 +22,34 @@ import { useTaskPalette } from "../tasks/taskUi";
 // decisions and Tasks on phone: floating round header buttons, 44pt pills, the
 // raised answer card and the working dot.
 
-/** The soft lift every floating control and raised card wears. */
-export const RAISED_SHADOW: ViewStyle = {
-  boxShadow: "0px 6px 24px rgba(0, 0, 0, 0.06)",
-};
+/** The soft lift every floating control and raised card wears (card-shadow token). */
+export function useRaisedShadow(): ViewStyle {
+  const resolved = useResolveClassNames("bg-card-shadow") as { backgroundColor?: unknown };
+  const color =
+    typeof resolved.backgroundColor === "string" ? resolved.backgroundColor : "rgba(0,0,0,0.06)";
+  return { boxShadow: `0px 6px 24px ${color}` };
+}
 
 /** A 44pt round header control: close, refresh, filter. */
 export function HeaderCircleButton(props: {
   readonly label: string;
   readonly icon?: AppSymbolName;
+  /** A glyph from the ChatGPT look set; wins over `icon`. */
+  readonly glyph?: AppGlyphName;
   readonly onPress?: () => void;
   readonly disabled?: boolean;
   readonly children?: ReactNode;
 }) {
+  const shadow = useRaisedShadow();
   const body = (
     <View
       className="size-11 items-center justify-center rounded-full border border-border bg-card"
-      style={RAISED_SHADOW}
+      style={shadow}
     >
       {props.children ??
-        (props.icon ? (
+        (props.glyph ? (
+          <AppGlyph name={props.glyph} size={20} colorClassName="accent-foreground" />
+        ) : props.icon ? (
           <SymbolView
             name={props.icon}
             size={19}
@@ -145,10 +156,11 @@ export function RaisedCard(props: {
   readonly className?: string;
   readonly style?: StyleProp<ViewStyle>;
 }) {
+  const shadow = useRaisedShadow();
   return (
     <View
       className={cn("rounded-[28px] border border-border bg-card", props.className)}
-      style={[RAISED_SHADOW, props.style]}
+      style={[shadow, props.style]}
     >
       {props.children}
     </View>
@@ -192,7 +204,7 @@ export function WorkingDot(props: { readonly label?: string }) {
     <Animated.View
       accessibilityRole="image"
       accessibilityLabel={props.label ?? "Working"}
-      className="size-2 rounded-full bg-foreground-secondary"
+      className="size-2 rounded-full bg-dot-working"
       style={animated}
     />
   );

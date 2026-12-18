@@ -22,7 +22,6 @@ import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
 import { getComposerDraftSnapshot, setComposerDraftText } from "../../state/use-composer-drafts";
-import { symbol } from "../tasks/taskUi";
 import { ProjectStatusPanel } from "./ProjectStatusPanel";
 import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
@@ -122,7 +121,7 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
             left={
               <HeaderCircleButton
                 label="Close Status"
-                icon={symbol("xmark", "close")}
+                glyph="close"
                 onPress={close}
               />
             }
@@ -138,7 +137,7 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
                 left={
                   <HeaderCircleButton
                     label="Close Status"
-                    icon={symbol("xmark", "close")}
+                    glyph="close"
                     onPress={close}
                   />
                 }

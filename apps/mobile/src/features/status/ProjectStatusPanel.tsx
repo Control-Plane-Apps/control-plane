@@ -199,7 +199,7 @@ export function ProjectStatusPanel(props: ProjectStatusPanelProps) {
                   ) : (
                     <View key={status.id}>
                       {index > 0 && group === "your-move" ? (
-                        <View className="mb-2.5 h-px bg-border" />
+                        <View className="mb-2.5 h-px bg-separator" />
                       ) : null}
                       {renderRow(status, group)}
                     </View>
