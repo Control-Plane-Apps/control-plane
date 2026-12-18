@@ -5,6 +5,7 @@ declare global {
     desktopUiUpdates?: {
       check(): Promise<string | null>;
       activate(revision: string): Promise<boolean>;
+      waitingForAuth?(waiting: boolean): void;
       rendered(): void;
       connected(): void;
     };
@@ -77,33 +78,40 @@ export const restoredUi = restore();
 export function createUiReceipts(checkpoint: { complete(): void } | null) {
   let rendered = false;
   let connected = false;
-  function reportRender() {
-    const bridge = window.desktopUiUpdates;
-    if (!bridge || rendered) return;
-    bridge.rendered();
-    rendered = true;
+  let authRequests = 0;
+  function completeIfReady() {
+    if (!rendered || !connected) return;
+    try {
+      checkpoint?.complete();
+    } catch {
+      // Storage can become unavailable after startup.
+    }
   }
   return {
-    // The initial router.load() waits for authentication before React mounts.
-    // The bundled splash is already on screen while that request is pending.
-    loadAuth<T>(resolveAuth: () => Promise<T>) {
-      if (window.desktopUiUpdates && document.getElementById("boot-shell")) reportRender();
-      return resolveAuth();
+    async loadAuth<T>(resolveAuth: () => Promise<T>) {
+      const bridge = window.desktopUiUpdates;
+      if (!bridge || rendered) return resolveAuth();
+      if (++authRequests === 1) bridge.waitingForAuth?.(true);
+      try {
+        return await resolveAuth();
+      } finally {
+        if (--authRequests === 0) bridge.waitingForAuth?.(false);
+      }
     },
-    rendered: reportRender,
+    rendered() {
+      const bridge = window.desktopUiUpdates;
+      if (!bridge || rendered) return;
+      bridge.rendered();
+      rendered = true;
+      completeIfReady();
+    },
     connected() {
       const bridge = window.desktopUiUpdates;
       if (!bridge || connected) return;
-      // The welcome observer mounts inside the rendered route. Child effects
-      // may run before the root's render effect.
-      reportRender();
+      // The child welcome effect can run before the root commit receipt.
       bridge.connected();
       connected = true;
-      try {
-        checkpoint?.complete();
-      } catch {
-        // Storage can become unavailable after startup.
-      }
+      completeIfReady();
     },
   };
 }

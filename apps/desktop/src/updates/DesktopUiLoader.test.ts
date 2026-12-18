@@ -129,6 +129,37 @@ describe("signed UI selection", () => {
     window.close();
     other.close();
   });
+  it("waits through an outage then rolls back a failed post-auth mount to the verified UI", async () => {
+    const { open, stage } = await fixture();
+    const loader = await open();
+    vi.useFakeTimers();
+    const previous = await stage(1);
+    loader.pin(previous);
+    await loader.healthy(previous);
+    const windows = createUiWindows(loader);
+    const window = createWindow(windows);
+    window.receipt("rendered");
+    window.receipt("connected");
+    await stage(2);
+    expect(window.activate(await window.check())).toBe(true);
+    const trial = window.url();
+    window.receipt("auth-wait");
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(window.url()).toEqual(trial);
+    expect((await loader.candidate())?.revision).toBe("build2");
+    window.receipt("auth-settled");
+    window.receipt("connected");
+    expect(loader.current()).toBe(previous);
+    const reopened = window.nextLoad();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await reopened;
+    expect(window.url().searchParams.get("__uiTicket")).not.toBe(
+      trial.searchParams.get("__uiTicket"),
+    );
+    expect((await windows.serve(window.url()))?.bytes?.toString()).toContain("build1");
+    expect(await (await open()).candidate()).toBeNull();
+    window.close();
+  });
   it("does not promote offline renders or quarantine them on timeout", async () => {
     const { open, stage } = await fixture();
     const loader = await open();

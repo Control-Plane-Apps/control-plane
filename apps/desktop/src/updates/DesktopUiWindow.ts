@@ -21,6 +21,10 @@ export function createUiWindows(loader: Loader) {
       return event.senderFrame === contents.mainFrame && contents.getURL().startsWith(home);
     }
 
+    function armRenderDeadline() {
+      timer = setTimeout(() => void fail(), 30_000);
+    }
+
     function clear() {
       clearTimeout(timer);
       tickets.delete(ticket);
@@ -40,7 +44,7 @@ export function createUiWindows(loader: Loader) {
         ticket = NodeCrypto.randomUUID();
         tickets.set(ticket, ui.revision);
         url.searchParams.set("__uiTicket", ticket);
-        timer = setTimeout(() => void fail(), 30_000);
+        armRenderDeadline();
       }
       if (!ui && recovering) {
         // A failed entry script might never have consumed the refresh checkpoint.
@@ -79,6 +83,15 @@ export function createUiWindows(loader: Loader) {
     });
     contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown) => {
       if (!trusted(event) || !active || receipt !== ticket || (rendered && connected)) return;
+      if (!rendered && phase === "auth-wait") {
+        clearTimeout(timer);
+        timer = undefined;
+        return;
+      }
+      if (!rendered && phase === "auth-settled" && timer === undefined) {
+        armRenderDeadline();
+        return;
+      }
       // A rendered offline window is usable. Only render failure has a deadline.
       if (phase === "rendered") {
         clearTimeout(timer);
