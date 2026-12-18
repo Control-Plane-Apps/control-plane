@@ -68,13 +68,29 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
       const directory = at(host);
       const file = at(host + "/version");
       let installed = NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : old;
-      let running: string | null = installed;
+      const stopped = at(host + "/stopped");
+      const fence = at(host + "/fence");
+      const released = at(host + "/released");
+      let running: string | null = NodeFS.existsSync(stopped) ? null : installed;
       const queue = { queued: ["a", "b", "c"], delivered: [] };
       return {
         directory,
         reversible: true,
         held: () => false,
-        acquire: async () => async () => {},
+        acquire: async (attempt, mode) => {
+          if (mode === "recover") {
+            if (NodeFS.readFileSync(fence, "utf8") !== attempt) return undefined;
+          } else NodeFS.writeFileSync(fence, attempt, { flag: "wx" });
+          return async (delivery) => {
+            if (delivery === "pause") return;
+            if (exists(host + ".paused")) throw Error("Delivery paused");
+            NodeFS.writeFileSync(released, attempt);
+            NodeFS.unlinkSync(fence);
+            if (exists(host + ".lostRelease")) throw Error("Lost release reply");
+          };
+        },
+        released: async (attempt) =>
+          !NodeFS.existsSync(fence) && NodeFS.readFileSync(released, "utf8") === attempt,
         status: async () => ({
           host,
           installed,
@@ -93,6 +109,8 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
         }),
         stop: async () => {
           running = null;
+          NodeFS.writeFileSync(stopped, "");
+          if (exists(host + ".crashAfterStop")) process.exit(17);
         },
         snapshot: async () => ({ profile: at("fixture"), previous: at("fixture") }),
         verifyBackup: async () => {
@@ -103,9 +121,12 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
           installed = next;
           NodeFS.writeFileSync(file, next);
           NodeFS.appendFileSync(at("switches"), host + " " + next + "\n");
+          if (exists(host + ".crashAfterReplace") && next !== old) process.exit(17);
         },
         launch: async (version) => {
           running = version;
+          NodeFS.unlinkSync(stopped);
+          NodeFS.appendFileSync(at("launches"), host + " " + version + "\n");
           if (exists(host + ".revokeAfterLaunch")) revoke();
         },
         session: async () => ({

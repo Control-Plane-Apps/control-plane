@@ -261,3 +261,36 @@ it("finishes in one invocation when an offline host reconnects and drains", asyn
   expect(f.promotions()).toBe(1);
   expect(f.switches()).toEqual([0, 2, 1, 3].map((i) => "host" + i + " " + version));
 }, 30000);
+it("blocks dependents while supervisor release remains unconfirmed", async () => {
+  using f = fixture(false);
+  f.mark("host0.paused");
+  await expect(f.run()).rejects.toThrow();
+  await expect(f.run()).rejects.toThrow();
+  expect(f.switches()).toEqual(["host0 " + version]);
+  expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(true);
+}, 30000);
+it("reconciles a lost release response without a second switch", async () => {
+  using f = fixture(false);
+  f.mark("host0.lostRelease");
+  await expect(f.run()).rejects.toThrow();
+  expect(f.switches()).toEqual(["host0 " + version]);
+  await f.run();
+  expect(f.switches().filter((row) => row.startsWith("host0 "))).toEqual(["host0 " + version]);
+}, 30000);
+it.each(["crashAfterStop", "crashAfterReplace"])(
+  "restores the stopped service after adapter exit at %s",
+  async (point) => {
+    using f = fixture(false);
+    f.mark("host0." + point);
+    await expect(f.run()).rejects.toThrow();
+    expect(NodeFS.existsSync(f.at("host0/stopped"))).toBe(true);
+    await expect(f.run()).rejects.toThrow("Recovered interrupted switch");
+    await expect(f.run()).rejects.toThrow();
+    expect(NodeFS.readFileSync(f.at("launches"), "utf8")).toBe("host0 0.0.125\n");
+    expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(false);
+    if (point === "crashAfterReplace")
+      expect(f.switches()).toEqual(["host0 " + version, "host0 0.0.125"]);
+    else expect(NodeFS.existsSync(f.at("switches"))).toBe(false);
+  },
+  30000,
+);

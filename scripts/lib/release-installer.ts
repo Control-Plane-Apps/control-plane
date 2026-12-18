@@ -35,7 +35,13 @@ export interface InstallerHost {
   reversible: boolean;
   held: () => boolean;
   // Release updater ownership but keep delivery paused on an uncertain switch.
-  acquire: () => Promise<undefined | ((delivery: "resume" | "pause") => Promise<void>)>;
+  // Recovery requires the same durable fence and proof its former owner is gone.
+  acquire: (
+    attempt: string,
+    mode: "install" | "recover",
+  ) => Promise<undefined | ((delivery: "resume" | "pause") => Promise<void>)>;
+  // Positive proof this attempt released ownership and delivery is currently enabled.
+  released: (attempt: string) => Promise<boolean>;
   status: () => Promise<HostStatus>;
   // Use live execution ownership, not stale running labels. Include every Project.
   drain: () => Promise<
@@ -114,11 +120,53 @@ function check(status: HostStatus, host: string, installed: string, running: str
     throw Error("Host, recovery, native updater or version check failed");
 }
 
+async function healthy(
+  host: InstallerHost,
+  t: Target,
+  version: string,
+  queue: Queue,
+  evidence: string,
+) {
+  const session = await host.session();
+  const observed = await host.status();
+  reconcile(queue, session);
+  // A receipt observed before rollback must never revert to queued.
+  queue.queued = [...session.queued];
+  queue.delivered = [...session.delivered];
+  await NodeFSP.appendFile(
+    evidence,
+    JSON.stringify({ at: Date.now(), step: "health", data: { observed, session } }) + "\n",
+    { flush: true },
+  );
+  check(observed, t.host, version, version);
+  if (
+    session.reconnected !== true ||
+    session.signedIn !== true ||
+    session.workspaceUsable !== true ||
+    session.agentRoundTrip !== true ||
+    session.manualReloads !== 0
+  )
+    throw Error("Session or agent unavailable");
+}
+
+type Backup = Awaited<ReturnType<typeof preserve>>;
+type Terminal = Extract<Result, { state: "healthy" | "rolled-back" }>;
+type Intent = { evidence: string; queue: Queue; previous?: Backup } & (
+  | { state: "switching" }
+  | { state: "releasing" | "complete"; result: Terminal }
+);
+
+async function save(file: string, intent: Intent) {
+  const temp = file + "." + NodeCrypto.randomUUID();
+  await NodeFSP.writeFile(temp, JSON.stringify(intent), { flag: "wx", mode: 0o600, flush: true });
+  await NodeFSP.rename(temp, file);
+}
+
 async function switchHost(
   host: InstallerHost,
   t: Target,
   evidence: string,
-  beforeStop: () => void,
+  checkpoint: (queue: Queue, previous?: Backup) => Promise<void>,
 ): Promise<Result> {
   const { installed: old, target: next } = t;
   const record = (step: string, data?: unknown) =>
@@ -142,30 +190,12 @@ async function switchHost(
   await record("drained", queue);
   if ((await digest(host.stagedPackage)) !== t.sha512) throw Error("Staged package changed");
   let previous: Awaited<ReturnType<typeof preserve>> | undefined;
-  async function healthy(version: string) {
-    const session = await host.session();
-    const observed = await host.status();
-    reconcile(queue, session);
-    // A receipt observed before rollback must never revert to queued.
-    queue.queued = [...session.queued];
-    queue.delivered = [...session.delivered];
-    await record("health", { observed, session });
-    check(observed, t.host, version, version);
-    if (
-      session.reconnected !== true ||
-      session.signedIn !== true ||
-      session.workspaceUsable !== true ||
-      session.agentRoundTrip !== true ||
-      session.manualReloads !== 0
-    )
-      throw Error("Session or agent unavailable");
-  }
   await record("stop", old);
   check(await host.status(), t.host, old, old);
   if (host.held()) return wait("Stopped or held");
   let blocker = "Service stop failed";
   try {
-    beforeStop();
+    await checkpoint(queue);
     await host.stop(old);
     blocker = "Stopped service or recovery route unavailable";
     check(await host.status(), t.host, old, null);
@@ -178,6 +208,7 @@ async function switchHost(
       throw Error("Incomplete backup");
     await record("backup-verified", { previous, profile });
     blocker = "Activation interrupted or package changed";
+    await checkpoint(queue, previous);
     await record("replace", next);
     check(await host.status(), t.host, old, null);
     if (host.held()) throw Error("Stopped or held");
@@ -187,7 +218,8 @@ async function switchHost(
     await record("launch", next);
     await host.launch(next);
     blocker = "Target health or queue verification failed";
-    await healthy(next);
+    await healthy(host, t, next, queue, evidence);
+    await checkpoint(queue, previous);
     return { state: "healthy", installed: next, evidence };
   } catch {
     // Probe independently before recovery, including when replace lost its reply.
@@ -207,7 +239,8 @@ async function switchHost(
     const restored = await host.status();
     check(restored, t.host, old, restored.running);
     if (restored.running === null) await host.launch(old);
-    await healthy(old);
+    await healthy(host, t, old, queue, evidence);
+    await checkpoint(queue, previous);
     return { state: "rolled-back", blocker, evidence };
   }
 }
@@ -222,15 +255,61 @@ export function releaseInstaller(host: InstallerHost) {
         .update(JSON.stringify([host.commit, t.host, t.installed, t.target, t.sha512]))
         .digest("hex") + ".json",
     );
+  async function confirm(t: Target, saved: Intent) {
+    if (saved.state !== "releasing" && saved.state !== "complete") return undefined;
+    const { result, evidence, queue } = saved;
+    if ((await host.released(evidence)) !== true) return undefined;
+    const version = result.state === "healthy" ? t.target : t.installed;
+    await healthy(host, t, version, queue, evidence);
+    if ((await host.released(evidence)) !== true) return undefined;
+    await save(receipt(t), { ...saved, state: "complete" });
+    return { ...result, host: t.host, commit: host.commit, sha512: t.sha512 };
+  }
+
   async function inspect(t: Target) {
     const file = receipt(t);
     if (!NodeFS.existsSync(file)) return undefined;
-    const saved: Result | { state: "switching" } = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-    if (saved.state !== "healthy" && saved.state !== "rolled-back") return undefined;
-    const version = saved.state === "healthy" ? t.target : t.installed;
-    check(await host.status(), t.host, version, version);
-    return { ...saved, host: t.host, commit: host.commit, sha512: t.sha512 };
+    const saved: Intent = JSON.parse(await NodeFSP.readFile(file, "utf8"));
+    if (saved.state !== "switching") return confirm(t, saved);
+    if (host.held() || !host.reversible || (await host.status()).running !== null) return undefined;
+    const { evidence, queue, previous } = saved;
+    const release = await host.acquire(evidence, "recover");
+    if (!release) return undefined;
+    let pending: Intent | undefined;
+    try {
+      const current = JSON.parse(await NodeFSP.readFile(file, "utf8"));
+      if (current.state !== "switching" || current.evidence !== evidence || host.held())
+        return undefined;
+      const status = await host.status();
+      check(status, t.host, status.installed, null);
+      reconcile(queue, queue);
+      if (status.installed === t.target) {
+        if (
+          !previous ||
+          previous.file !== NodePath.join(NodePath.dirname(evidence), "previous") ||
+          (await digest(previous.file)) !== previous.sha512 ||
+          host.held()
+        )
+          return undefined;
+        await host.replace(t.target, t.installed, previous.file, previous.sha512);
+      }
+      check(await host.status(), t.host, t.installed, null);
+      if (host.held()) return undefined;
+      await host.launch(t.installed);
+      await healthy(host, t, t.installed, queue, evidence);
+      const recovered: Intent = {
+        ...saved,
+        state: "releasing",
+        result: { state: "rolled-back", blocker: "Recovered interrupted switch", evidence },
+      };
+      await save(file, recovered);
+      pending = recovered;
+    } finally {
+      await release(pending ? "resume" : "pause");
+    }
+    return confirm(t, pending);
   }
+
   async function activate(t: Target): Promise<Result> {
     if (
       !t.host.trim() ||
@@ -241,39 +320,36 @@ export function releaseInstaller(host: InstallerHost) {
     )
       throw Error("Invalid installation identity");
     await NodeFSP.mkdir(host.directory, { recursive: true, mode: 0o700 });
-    const release = await host.acquire();
+    const file = receipt(t);
+    if (NodeFS.existsSync(file)) {
+      const prior = await inspect(t);
+      if (!prior) throw Error("Check prior installation intent");
+      return prior;
+    }
+    const dir = await NodeFSP.mkdtemp(NodePath.join(host.directory, "attempt-"));
+    const evidence = NodePath.join(dir, "events.jsonl");
+    const release = await host.acquire(evidence, "install");
     if (!release) return { state: "waiting", blocker: "Updater busy", evidence: host.directory };
+    let intent: Intent | undefined;
     let pause = false;
     try {
-      const file = receipt(t);
-      if (NodeFS.existsSync(file)) {
-        pause = true;
-        const result = await inspect(t);
-        if (!result) throw Error("Check prior installation intent");
-        pause = false;
-        return result;
-      }
-      const dir = await NodeFSP.mkdtemp(NodePath.join(host.directory, "attempt-"));
-      const evidence = NodePath.join(dir, "events.jsonl");
-      await NodeFSP.writeFile(file, JSON.stringify({ state: "switching", evidence }), {
-        flag: "wx",
-        flush: true,
-        mode: 0o600,
-      });
-      const result = await switchHost(host, t, evidence, () => {
+      if (NodeFS.existsSync(file)) throw Error("Concurrent installation intent");
+      const result = await switchHost(host, t, evidence, async (queue, previous) => {
+        intent = { state: "switching", evidence, queue, ...(previous ? { previous } : {}) };
+        await save(file, intent);
         pause = true;
       });
+      if (result.state !== "healthy" && result.state !== "rolled-back") return result;
+      if (!intent) throw Error("Missing switch checkpoint");
+      intent = { ...intent, state: "releasing", result };
+      await save(file, intent);
       pause = false;
-      if (result.state === "waiting") await NodeFSP.unlink(file);
-      else {
-        const temp = NodePath.join(dir, "receipt");
-        await NodeFSP.writeFile(temp, JSON.stringify(result), { flush: true, mode: 0o600 });
-        await NodeFSP.rename(temp, file);
-      }
-      return result;
     } finally {
       await release(pause ? "pause" : "resume");
     }
+    const confirmed = await confirm(t, intent);
+    if (!confirmed) throw Error("Delivery release unconfirmed");
+    return confirmed;
   }
   return { activate, inspect };
 }

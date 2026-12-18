@@ -40,6 +40,7 @@ async function fixture() {
     stagedPackage,
     reversible: true,
     held: () => false,
+    released: async () => !busy,
     acquire: async () => {
       if (busy) return undefined;
       busy = true;
@@ -249,8 +250,31 @@ it("holds delivery if rollback loses a newly observed receipt", async () => {
 
 it("defers competing installers without stopping work", async () => {
   const { host, activate, target, actions } = await fixture();
-  const release = await host.acquire();
+  const release = await host.acquire("other", "install");
   expect((await activate(target)).state).toBe("waiting");
   expect(actions).toEqual([]);
   await release?.("resume");
+});
+
+it("requires receipt continuity after the delivery fence opens", async () => {
+  const { host, target, activate, inspect, actions } = await fixture();
+  const session = host.session;
+  let released = false;
+  host.acquire = async () => async () => {
+    released = true;
+  };
+  host.released = async () => released;
+  host.session = async () => ({
+    ...(await session()),
+    queued: released ? ["b", "c"] : ["a", "b", "c"],
+  });
+  await expect(activate(target)).rejects.toThrow("Queue receipt mismatch");
+  await expect(inspect(target)).rejects.toThrow("Queue receipt mismatch");
+  host.session = async () => ({
+    ...(await session()),
+    queued: ["b", "c"],
+    delivered: ["prior", "a"],
+  });
+  expect((await inspect(target))?.state).toBe("healthy");
+  expect(actions).toEqual(["stop old", "replace new", "launch new"]);
 });
