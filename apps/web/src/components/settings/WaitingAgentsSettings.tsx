@@ -15,11 +15,13 @@ export function WaitingAgentsSettings({
   fresh,
   resumingId,
   onResume,
+  onDismiss,
 }: {
   readonly agents: readonly WaitingAgent[];
   readonly fresh: boolean;
   readonly resumingId: string | null;
   readonly onResume: ((agent: WaitingAgent, destinationId?: string) => void) | undefined;
+  readonly onDismiss?: ((agent: WaitingAgent) => void) | undefined;
 }) {
   const [selected, setSelected] = useState<Record<string, string>>({});
   return (
@@ -96,6 +98,18 @@ export function WaitingAgentsSettings({
                 onClick={() => onResume(agent)}
               >
                 {resumingId === agent.threadId ? "Working…" : (agent.recoveryLabel ?? "Resume")}
+              </Button>
+            ) : null}
+            {onDismiss && !agent.handoffPhase ? (
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                disabled={!fresh || resumingId !== null}
+                aria-label={`Dismiss ${agent.title} on ${agent.machineLabel}`}
+                title="Stop waiting for this agent. Its queued messages are dropped."
+                onClick={() => onDismiss(agent)}
+              >
+                Dismiss
               </Button>
             ) : null}
           </li>

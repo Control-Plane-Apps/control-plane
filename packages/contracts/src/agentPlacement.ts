@@ -205,6 +205,12 @@ export const AgentMachinesInput = Schema.Union([
   }),
   Schema.Struct({
     ...turnoverCapability,
+    action: Schema.Literal("dismiss"),
+    threadId: TrimmedNonEmptyString,
+    waitId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("resume"),
     destinationId: Schema.optional(AgentMachineId),
     threadId: TrimmedNonEmptyString,

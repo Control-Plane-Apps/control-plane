@@ -1340,6 +1340,48 @@ const make = Effect.gen(function* () {
         return yield* stale();
     });
 
+  /** Stops waiting for a held agent that will not resume. Its queued messages are dropped. */
+  const dismiss = (threadId: string, waitId: string) =>
+    Effect.gen(function* () {
+      const changed = new AgentMachinesError({
+        detail: "This agent's waiting state changed. Refresh Agent machines.",
+      });
+      const agent = Option.getOrNull(
+        yield* store.get(threadId).pipe(Effect.mapError(storeFailure)),
+      );
+      if (!agent || agent.state !== "open" || agent.waitId !== waitId) return yield* changed;
+      const blocker = agent.handoff
+        ? "Retry or recover the handoff first."
+        : agent.stoppingAt
+          ? "Stop is pending on this machine."
+          : agent.inFlight !== null
+            ? "Wait for the outstanding result to be collected."
+            : null;
+      if (blocker) return yield* new AgentMachinesError({ detail: blocker });
+      const endedAt = DateTime.formatIso(yield* DateTime.now);
+      const updated = Option.getOrNull(
+        yield* store
+          .update(threadId, (current) =>
+            current.state === "open" &&
+            current.waitId === waitId &&
+            !current.handoff &&
+            !current.stoppingAt &&
+            current.inFlight === null
+              ? {
+                  ...current,
+                  state: "lost",
+                  endedAt,
+                  waitId: null,
+                  queuedSends: [],
+                  lastPhase: "failed",
+                }
+              : current,
+          )
+          .pipe(Effect.mapError(storeFailure)),
+      );
+      if (updated?.state !== "lost") return yield* changed;
+    });
+
   const moveError = (detail: string) => new AgentMachinesError({ detail });
   const dispatchHandoff = (id: string, command: PeerCommand) =>
     withPeer(id, ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command), true);
@@ -1893,6 +1935,12 @@ const make = Effect.gen(function* () {
               input.threadId,
               withRemoteAgentLock(input.threadId, resume(input.threadId, input.waitId)),
             );
+          return yield* checkedMachines;
+        case "dismiss":
+          yield* withAgentWriter(
+            input.threadId,
+            withRemoteAgentLock(input.threadId, dismiss(input.threadId, input.waitId)),
+          );
           return yield* checkedMachines;
         case "check":
           return yield* checkedMachines;

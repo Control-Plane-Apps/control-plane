@@ -1057,6 +1057,56 @@ describe("AgentMachines.manage unlink and check", () => {
     );
   });
 
+  it.effect("dismisses a held agent unless a result, Stop or handoff is outstanding", () => {
+    const peer = makePeer({ threads: [makePeerThread("remote-1")], idle: false });
+    const h = harness({ placement: linkedMini, peer });
+    return h.run(
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        const store = yield* RemoteAgentStore;
+        yield* storeToken();
+        const waitId = "remote-1:1796240311000";
+        const held = makeRecord({
+          machineId: "env-mini",
+          waitId,
+          inFlight: null,
+          queuedSends: [
+            { messageId: "queued", text: "Finish.", replyTo: "coordinator", queuedAt: TEST_NOW },
+          ],
+        });
+        const dismiss = machines.manage({ action: "dismiss", threadId: "remote-1", waitId });
+        const outstanding = {
+          messageId: "m",
+          replyTo: "coordinator",
+          sentAt: TEST_NOW,
+          baselineTurnId: null,
+          suppressed: false,
+        };
+        for (const blocked of [
+          { ...held, stoppingAt: TEST_NOW },
+          { ...held, inFlight: outstanding },
+        ]) {
+          yield* store.put(blocked);
+          expect((yield* Effect.result(dismiss))._tag).toBe("Failure");
+          expect(Option.getOrThrow(yield* store.get("remote-1")).state).toBe("open");
+        }
+        yield* store.put(held);
+        expect(
+          (yield* Effect.result(
+            machines.manage({ action: "dismiss", threadId: "remote-1", waitId: "other" }),
+          ))._tag,
+        ).toBe("Failure");
+        const after = yield* dismiss;
+        expect(after.waitingAgents).toEqual([]);
+        expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+          state: "lost",
+          waitId: null,
+          queuedSends: [],
+        });
+      }),
+    );
+  });
+
   const ordinarySend = {
     messageId: "ordinary",
     text: "Continue",

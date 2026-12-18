@@ -412,6 +412,30 @@ function AgentMachinesBody({
     }
   };
 
+  const dismiss = async (agent: WaitingAgent) => {
+    if (resumingId !== null || check.phase !== "done") return;
+    setResumingId(agent.threadId);
+    try {
+      const result = await agentMachines({
+        environmentId,
+        input: { action: "dismiss", threadId: agent.threadId, waitId: agent.waitId },
+      });
+      if (result._tag === "Success") {
+        latestCheck.current++;
+        setCheck(checkedState(result.value));
+      } else if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: `Could not dismiss ${agent.title}`,
+          description: agentMachinesErrorMessage(squashAtomCommandFailure(result)),
+        });
+        await requestCheck();
+      }
+    } finally {
+      setResumingId(null);
+    }
+  };
+
   /**
    * One click when this window is also connected to that machine: it mints a
    * pairing link there and relinks both ways. Otherwise the pairing dialog
@@ -509,6 +533,7 @@ function AgentMachinesBody({
         check={check}
         resumingId={resumingId}
         onResume={(agent, id) => void resume(agent, id)}
+        onDismiss={(agent) => void dismiss(agent)}
         unlinking={unlinking}
         update={update}
         onRefresh={refresh}
@@ -567,6 +592,7 @@ export function AgentMachinesView({
   check,
   resumingId = null,
   onResume,
+  onDismiss,
   unlinking,
   update,
   onRefresh,
@@ -586,6 +612,7 @@ export function AgentMachinesView({
   readonly check: AgentMachinesCheckState;
   readonly resumingId?: string | null;
   readonly onResume?: (agent: WaitingAgent, destinationId?: string) => void;
+  readonly onDismiss?: (agent: WaitingAgent) => void;
   readonly unlinking: string | null;
   readonly update: (patch: AgentPlacementSettingsPatch | null) => void;
   readonly onRefresh: () => void;
@@ -637,6 +664,7 @@ export function AgentMachinesView({
           fresh={check.phase === "done"}
           resumingId={resumingId}
           onResume={onResume}
+          onDismiss={onDismiss}
         />
       ) : null}
       <SettingLine label="Where new agents run">
