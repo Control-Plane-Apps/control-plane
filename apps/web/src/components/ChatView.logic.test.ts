@@ -975,14 +975,21 @@ describe("resolveChatConnectionNotice", () => {
     ).toEqual({ kind: "offline", text: "You are offline" });
   });
 
-  it("reports a failed machine as offline and stays quiet when connected", () => {
+  it("reports a failed or outdated machine and stays quiet when connected", () => {
     expect(
       resolveChatConnectionNotice({
         phase: "error",
         machineLabel: null,
         reconnectGraceElapsed: false,
       }),
-    ).toEqual({ kind: "offline", text: "this machine is offline" });
+    ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "unsupported",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Update Control Plane to connect" });
     expect(
       resolveChatConnectionNotice({
         phase: "connected",

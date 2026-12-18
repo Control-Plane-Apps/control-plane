@@ -437,12 +437,14 @@ export function resolveDraftPromotionNavigationTarget(input: {
 
 export type ChatConnectionNotice =
   | { readonly kind: "reconnecting"; readonly text: string }
+  | { readonly kind: "unreachable"; readonly text: string }
   | { readonly kind: "offline"; readonly text: string };
 
 /**
  * The line beside the thread title when the thread's machine is unreachable.
  * Reconnects stay silent through the grace period; a failed connection names
- * the machine, and a lost network says so plainly.
+ * the machine, and a lost network says so plainly. Wording matches mobile's
+ * chatLoadingPresentation so both surfaces read the same.
  */
 export function resolveChatConnectionNotice(input: {
   readonly phase: EnvironmentConnectionPhase;
@@ -459,7 +461,9 @@ export function resolveChatConnectionNotice(input: {
         ? { kind: "reconnecting", text: `Reconnecting to ${machine}…` }
         : null;
     case "error":
-      return { kind: "offline", text: `${machine} is offline` };
+      return { kind: "unreachable", text: `Can’t reach ${machine}` };
+    case "unsupported":
+      return { kind: "offline", text: "Update Control Plane to connect" };
     default:
       return null;
   }

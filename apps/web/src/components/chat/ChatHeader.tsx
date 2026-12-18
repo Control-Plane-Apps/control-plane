@@ -408,8 +408,8 @@ export const ChatHeader = memo(function ChatHeader({
 });
 
 /**
- * Loading-Flow's "Reconnecting" and "offline" line. Reconnecting shimmers and
- * retries on click; offline is static text so it never reads as progress.
+ * Loading-Flow's connection line. Reconnecting shimmers and an unreachable
+ * machine is plain text, both retry on click; offline never offers a retry.
  */
 function ChatConnectionNoticeLabel({
   notice,
@@ -419,12 +419,28 @@ function ChatConnectionNoticeLabel({
   onRetry: (() => void) | undefined;
 }) {
   const textClassName = "truncate text-[13px] font-normal text-muted-foreground";
+  if (notice.kind === "unreachable" && onRetry) {
+    return (
+      <button
+        type="button"
+        data-chat-connection-notice={notice.kind}
+        aria-label={`${notice.text}. Retry now`}
+        onClick={onRetry}
+        className={cn(
+          "ml-1 min-w-0 shrink cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+          textClassName,
+        )}
+      >
+        {notice.text}
+      </button>
+    );
+  }
   if (notice.kind === "reconnecting" && onRetry) {
     return (
       <button
         type="button"
         data-chat-connection-notice={notice.kind}
-        aria-label={`${notice.text} Retry now`}
+        aria-label={`${notice.text.replace(/…$/u, "")}. Retry now`}
         onClick={onRetry}
         className="ml-1 inline-flex min-w-0 shrink cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
       >
