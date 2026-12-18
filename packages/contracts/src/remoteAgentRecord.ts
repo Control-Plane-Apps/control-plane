@@ -103,6 +103,7 @@ export const RemoteAgentRecord = Schema.Struct({
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   estimate: Schema.optionalKey(AgentWorkloadEstimate),
   createAttempted: Schema.optionalKey(Schema.Boolean),
+  firstMessageId: Schema.optionalKey(Schema.String),
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
   resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Linked results keep their source placement even after the queue drains or Stop clears it. */

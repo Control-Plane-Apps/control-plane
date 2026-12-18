@@ -11,6 +11,8 @@ import {
   MessageId,
   type OrchestrationThreadDetailPage,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
@@ -948,6 +950,27 @@ describe("RemoteAgents.find, list", () => {
       );
       expect(found.byId.map((record) => record.threadId)).toEqual(["b"]);
       expect(found.byTitle.map((record) => record.threadId)).toEqual(["a"]);
+    }),
+  );
+
+  it.effect("keeps the observed phase during the first minute of a missed bridge poll", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      peer.state.reachable = false;
+      yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const unreachableSince = DateTime.formatIso(yield* DateTime.now);
+          yield* store.put(makeRecord({ lastPhase: "running", unreachableSince }));
+          yield* TestClock.adjust("59 seconds");
+          expect((yield* remote.list("project-1"))[0]?.phase).toBe("running");
+          yield* TestClock.adjust("1 second");
+          expect((yield* remote.list("project-1"))[0]?.phase).toBe("stale");
+          peer.state.reachable = true;
+          expect((yield* remote.list("project-1"))[0]?.phase).toBe("running");
+        }),
+      );
     }),
   );
 

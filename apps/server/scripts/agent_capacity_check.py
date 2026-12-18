@@ -97,11 +97,18 @@ class PublicationChanged(ValueError):
     """A fresh safe publisher advanced during a read-only observation."""
 
 
-def validate_stock(local, report, host, inv):
+def validate_stock(local, report, host, inv, *, contention=False):
     import agent_capacity_office as office
     boot = office.BOOT.read_text().strip()
     now = time.time()
     pid, birth = report["writer"]
+    # Original 121C has neither flag. Windowed reports must agree with the
+    # decision being validated, including on a second read after a rescan.
+    if contention or "pressureWindows" in report or "contentionOnly" in report:
+        office.require(report.get("pressureWindows") is True
+                       and report.get("contentionOnly") is contention
+                       and (office.uint(report["cap"]) == 0) is contention,
+                       "inconsistent pressure flags")
     for key in ("swap", "swap_charge", "protected", "scopes", "ci_growth", "direct", "used"):
         office.uint(report[key])
     for key in ("direct", "service"):
@@ -111,10 +118,11 @@ def validate_stock(local, report, host, inv):
                    inv["direct"]["growth"] <= inv["growth"] and
                    inv["direct"]["untracked"] <= G // 4, "direct inventory changed")
     office.require(office.uint(pid) > 0 and writer_birth(pid) == office.uint(birth)
-                   and office.uint(report["protocol"]) == 121 and report["mode"] == "idle"
+                   and office.uint(report["protocol"]) == 121 and report["mode"] == ("unsafe" if contention else "idle")
                    and re.fullmatch("[a-f0-9]{32}", report["generation"])
                    and "intended" not in report and "error" not in report
-                   and all(report[k] is False for k in ("pressure", "unknown", "busy", "hold", "pending"))
+                   and report["pressure"] is contention
+                   and all(report[k] is False for k in ("unknown", "busy", "hold", "pending"))
                    and report["active"] == []
                    and 0 <= time.monotonic() - report["mono"] < 6
                    and boot == report["boot"] == host["boot"] == inv["boot"]
@@ -184,7 +192,11 @@ def linux_room(watchdog=None, records=None, pin=None):
     report = json.loads(office.read(local.status))
     host = json.loads(office.read(windows))
     inv = json.loads(office.read(inventory))
-    boot, total, first = validate_stock(local, report, host, inv)
+    inspecting = pin is not None and watchdog is None
+    # A verified controller refusal can park a request but cannot grant room.
+    contention = (inspecting and report.get("pressureWindows") is True
+                  and report.get("contentionOnly") is True and report.get("cap") == 0)
+    boot, total, first = validate_stock(local, report, host, inv, contention=contention)
     pid, birth = report["writer"]
     # The helper checks a coherent generation internally. Require the same
     # generation across its execution and our independent kernel observations.
@@ -200,16 +212,34 @@ def linux_room(watchdog=None, records=None, pin=None):
     office.require(previous[0] == report["limits"], "service limits changed")
     if report["host"] != host:
         raise PublicationChanged("host publication in progress")
+    if contention:
+        time.sleep(.2)
+        office.require(stock_access(local) == access and not os.path.lexists(hold)
+                       and writer_birth(pid) == birth and stock_limits(office.DEV)[1] == report["limits"]
+                       and [json.loads(office.read(path)) for path in (local.status, windows, inventory)]
+                           == [report, host, inv], "pressure authority changed")
+        validate_stock(local, report, host, inv, contention=True)
+        records.update(report=report, inventory=inv)
+        return local.machine, boot, 0, 0, int(1000 * min(
+            6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
+            6 - (time.time() - inv["ts"])))
     launch.helper()
     time.sleep(.2)
     # Stock 121C publishes a combined pressure flag. Never invent I/O history.
     # Preserve its full PSI gate, plus live service and long-window checks.
     pressure = launch.pressure()
     office.require(all(0 <= pressure[k] < limit for k, limit in
-                       (("cpu.some", 35), ("memory.some", 2), ("memory.full", .5))),
+                       (("cpu.some", 70), ("memory.some", 2), ("memory.full", .5))),
                    "unsafe pressure")
     io = office.live_io()
-    office.require(not office.io_transient(io), "stock I/O pressure")
+    if report.get("pressureWindows") is True:
+        import demand
+        office.require(not demand.contention(), "live CPU or I/O pressure")
+        office.io_transient(io)
+        office.require(max(io["hostAvg60"], io["serviceAvg60"]) < 5, "sustained I/O pressure")
+    else:
+        office.require(0 <= pressure["cpu.some"] < 35, "unsafe CPU pressure")
+        office.require(not office.io_transient(io), "stock I/O pressure")
     if "ioPressureV1" in report or "ioHistory" in report:
         office.require(0 <= time.monotonic() - office.io_time(report) < 6
                        and not office.io_transient(report["ioPressureV1"]), "unsafe extended I/O")
@@ -225,7 +255,9 @@ def linux_room(watchdog=None, records=None, pin=None):
                            "service limits changed")
         room = min(room, limits[0] - used, limits[1] - used - 2 * G)
     room -= office.uint(report["protected"]) + office.uint(report["swap_charge"])
-    cpu = office.idle_cpu(start, counters())
+    # Only read-only inspections may report exhaustion. Launches and the
+    # broker still require positive room before any booking.
+    cpu = office.idle_cpu(start, counters(), allow_zero=inspecting)
     office.require(stock_access(local) == access, "reservation authority changed")
     office.require(not os.path.lexists(hold) and writer_birth(pid) == birth, "stock authority changed")
     latest = json.loads(office.read(local.status))
@@ -233,7 +265,8 @@ def linux_room(watchdog=None, records=None, pin=None):
     inventory_now = json.loads(office.read(inventory))
     ttl = min(6 - (time.monotonic() - report["mono"]), 18 - (time.time() - host["ts"]),
               6 - (time.time() - inv["ts"]))
-    office.require(min(room, cpu, int(ttl * 1000)) > 0, "expired or exhausted capacity")
+    office.require(int(ttl * 1000) > 0, "expired observation")
+    office.require(inspecting or min(room, cpu) > 0, "exhausted capacity")
     if (report, host, inv) != (latest, windows_now, inventory_now):
         validate_stock(local, latest, windows_now, inventory_now)
         office.require(all(report[k] == latest[k] for k in ("boot", "writer", "limits", "total"))
@@ -297,13 +330,15 @@ def decide(request):
         machine, boot, memory, cpu, ttl, accounted, issuer = inspect_room(request)
     expires = min(at + 6000, time.time_ns() // 1000000 + ttl)
     projects = {request["projectId"]: observe()} if observe else {}
-    if min(memory, cpu) <= 0 or expires <= time.time_ns() // 1000000:
+    exhausted = min(memory, cpu) <= 0
+    if expires <= time.time_ns() // 1000000 or (exhausted and sys.platform == "darwin"):
         raise ValueError("no fresh room")
     dev = machine != "Mac14,3"
     return dict(environmentId=request["environmentId"], machine=machine, boot=boot, issuer=issuer,
                 execution=dict(worker=dev, manager=dev, standing=True),
-                generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires, state="admit",
-                available=dict(bytes=memory, millicores=cpu), accounted=accounted, **({"projects": projects} if projects else {}))
+                generation=uuid.uuid4().hex, sampledAt=at, expiresAt=expires,
+                state="unsafe" if exhausted else "admit",
+                available=dict(bytes=max(0, memory), millicores=max(0, cpu)), accounted=accounted, **({"projects": projects} if projects else {}))
 
 
 

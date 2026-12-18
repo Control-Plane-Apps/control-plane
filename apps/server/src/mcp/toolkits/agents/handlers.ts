@@ -564,6 +564,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             isRemoteManager(record) === (role === "manager");
           let replayLocal = false;
           let replayRemote = false;
+          let recoveredStart: RemoteAgentRecord | null = null;
 
           const createLocal = (note: string | undefined) =>
             createLock
@@ -761,6 +762,12 @@ export const makeAgentHandlers = Effect.gen(function* () {
                   return yield* new AgentToolFailedError({
                     detail: "The linked request is no longer pending.",
                   });
+                if (record.createAttempted !== false) {
+                  recoveredStart = yield* remote
+                    .recoverStart(record, ids.messageId)
+                    .pipe(Effect.mapError(toolFailed));
+                  if (recoveredStart) return { kind: "remote-retry" } as const;
+                }
                 recorded = record.machineId;
                 recordedProject = record.peerProjectId;
               } else {
@@ -949,7 +956,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               const record = yield* Effect.uninterruptible(
                 remote.start(
                   request,
-                  reserved.record,
+                  recoveredStart ?? reserved.record,
                   manager.invocation === null ? undefined : recheckAuthority(manager),
                 ),
               ).pipe(
@@ -996,13 +1003,23 @@ export const makeAgentHandlers = Effect.gen(function* () {
         });
         // Parking is outside the create lock and uninterruptible dispatch.
         // Keep both generated and caller-supplied IDs stable across retries.
-        const run = admission
+        const retry = admission
           ? admission.refill.retry(attempt, (error) => {
               if (!isCapacityWait(error)) return false;
               retrying = true;
               return error.wake;
             })
           : attempt;
+        const run = retry.pipe(
+          Effect.mapError((error) =>
+            dispatchedTo && dispatchedTo !== LOCAL_AGENT_MACHINE && isCapacityWait(error)
+              ? capacityFailure(
+                  error.detail + ". Linked thread " + threadId + " is still pending. Retry with the original clientRequestId if supplied.",
+                  error.wake,
+                )
+              : error,
+          ),
+        );
         if (input.clientRequestId === undefined) return yield* run;
         // Only the owner retries capacity or dispatches. A matching caller can
         // observe success, but must still validate its own current authority.

@@ -3989,9 +3989,57 @@ describe("Causal agent replies", () => {
     },
   );
 
+  it.effect("keeps a deferred peer message durable and starts it once after recovery", () => {
+    const peer = makeFakePeer();
+    const linked = A("linked");
+    const view = makePeerThread(linked);
+    peer.threads.set(linked, view);
+    let pressure = true;
+    const machine = Layer.succeed(AgentMachines, {
+      ...peer.service,
+      dispatch: (...args) =>
+        pressure && args[1].type === "thread.turn.start"
+          ? Effect.fail(new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }))
+          : peer.service.dispatch(...args),
+    });
+    return Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      const remote = yield* RemoteAgents;
+      yield* store.put(
+        makeRecord({ threadId: linked, homeProjectId: PROJECT, creatorThreadId: COORDINATOR }),
+      );
+      const f = yield* helpers;
+      yield* f.startTurn(COORDINATOR, M("human"));
+      yield* f.beginTurn(COORDINATOR, T("human"));
+      const send = f.peer(COORDINATOR, linked, "Check the annual plan");
+      yield* send;
+      yield* f.withReactor(() => Effect.void);
+      yield* send;
+      const parked = Option.getOrThrow(yield* store.get(linked));
+      assert.lengthOf(parked.queuedSends, 1);
+      assert.lengthOf(parked.peerReceipts ?? [], 1);
+      assert.isEmpty(peer.commands);
+      pressure = false;
+      yield* remote.startQueued(parked, view);
+      yield* remote.startQueued(parked, view);
+      yield* send;
+      assert.deepStrictEqual(
+        peer.commands.map((command) => command.commandId),
+        [parked.queuedSends[0]!.messageId],
+      );
+      assert.isEmpty(Option.getOrThrow(yield* store.get(linked)).queuedSends);
+    }).pipe(
+      Effect.provide(
+        RemoteAgentsLive.pipe(Layer.provide(machine), Layer.provideMerge(MemoryRemoteAgentStore)),
+      ),
+      Effect.provide(EngineLayer),
+    );
+  });
+
   for (const mode of [
     "manager",
     "manager-uncertain",
+    "answer-deferred",
     "manager-initial",
     "manager-approval",
     "manager-owner",
@@ -4061,17 +4109,21 @@ describe("Causal agent replies", () => {
               ),
             ),
           dispatch: (...args) =>
-            peer.service
-              .dispatch(...args)
-              .pipe(
-                Effect.flatMap(() =>
-                  mode === "uncertain" || mode === "manager-uncertain"
-                    ? Effect.fail(
-                        new PeerError({ kind: "unreachable", detail: "Lost acknowledgment" }),
-                      )
-                    : Effect.void,
-                ),
-              ),
+            mode === "answer-deferred" && args[1].type === "thread.turn.start"
+              ? Effect.fail(
+                  new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }),
+                )
+              : peer.service
+                  .dispatch(...args)
+                  .pipe(
+                    Effect.flatMap(() =>
+                      mode === "uncertain" || mode === "manager-uncertain"
+                        ? Effect.fail(
+                            new PeerError({ kind: "unreachable", detail: "Lost acknowledgment" }),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
           thread: (...args) =>
             peer.service.thread(...args).pipe(
               Effect.map(

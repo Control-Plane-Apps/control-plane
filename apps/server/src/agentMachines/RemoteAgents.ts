@@ -22,6 +22,7 @@ import {
   type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
+  REMOTE_AGENT_OUTAGE_GRACE_MS,
   type ModelSelection,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -309,6 +310,11 @@ export interface RemoteAgentsShape {
     record: RemoteAgentRecord,
     recheckLocalCaller?: Effect.Effect<void, RemoteAgentError>,
   ) => Effect.Effect<RemoteAgentRecord, RemoteAgentError>;
+  readonly recoverStart: (
+    record: RemoteAgentRecord,
+    messageId: string,
+    shell?: OrchestrationShellSnapshot,
+  ) => Effect.Effect<RemoteAgentRecord | null, RemoteAgentError>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
   /** Records in a Project whose id or title matches `ref`. */
@@ -1026,6 +1032,7 @@ const make = Effect.gen(function* () {
         createdAt: input.createdAt,
         state: "pending",
         createAttempted: false,
+        firstMessageId: input.ids.messageId,
         ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
         inFlight: null,
@@ -1042,6 +1049,86 @@ const make = Effect.gen(function* () {
       return { record: reserved, existed: false };
     });
 
+  // A peer may have committed the first turn before the dispatch reply was lost.
+  // Only the original user message on that exact placement can acknowledge it.
+  const recoverStart: RemoteAgentsShape["recoverStart"] = (record, messageId, snapshot) =>
+    write(
+      record.homeProjectId,
+      withRemoteAgentLock(
+        record.threadId,
+        Effect.gen(function* () {
+          const pending = (current: RemoteAgentRecord) =>
+            samePlacement(current, record) &&
+            current.state === "pending" &&
+            current.createAttempted !== false &&
+            !current.firstMessageAccepted &&
+            !current.inFlight &&
+            !current.stoppingAt &&
+            !current.waitId &&
+            !current.handoff &&
+            !current.preservedMoveWaitId &&
+            (current.firstMessageId === undefined || current.firstMessageId === messageId);
+          if (!pending(record)) return null;
+          const shell =
+            snapshot ??
+            (yield* machines
+              .shell(record.machineId, { fresh: true })
+              .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error))));
+          if (!livePlacement(shell, record)) return null;
+          const detail = yield* machines
+            .thread(record.machineId, record.threadId, 2)
+            .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
+          const thread = Option.getOrNull(detail)?.thread;
+          if (
+            !thread ||
+            thread.id !== record.threadId ||
+            thread.projectId !== record.peerProjectId ||
+            thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
+            thread.deletedAt !== null ||
+            thread.archivedAt !== null
+          )
+            return null;
+          const message = thread.messages.find((item) => item.id === messageId);
+          if (
+            message?.role !== "user" ||
+            message.source?.kind !== "agent" ||
+            message.source.threadId !== record.creatorThreadId
+          )
+            return null;
+          const saved = yield* store
+            .update(record.threadId, (current) =>
+              !pending(current)
+                ? current
+                : {
+                    ...current,
+                    state: "open",
+                    firstMessageAccepted: true,
+                    inFlight: {
+                      messageId,
+                      replyTo: current.creatorThreadId,
+                      sentAt: message.createdAt,
+                      baselineTurnId: null,
+                      suppressed: false,
+                    },
+                    lastPhase: "starting",
+                  },
+            )
+            .pipe(Effect.mapError(storeFailed));
+          const latest = Option.getOrNull(saved);
+          return latest &&
+            samePlacement(latest, record) &&
+            latest.state === "open" &&
+            !latest.stoppingAt &&
+            !latest.waitId &&
+            !latest.handoff &&
+            latest.inFlight?.messageId === messageId &&
+            !latest.inFlight.suppressed
+            ? latest
+            : null;
+        }),
+      ),
+    );
+
   const start = (
     input: CreateRemoteInput,
     record: RemoteAgentRecord,
@@ -1057,6 +1144,7 @@ const make = Effect.gen(function* () {
         input.creator.id !== record.creatorThreadId ||
         input.home.project.id !== record.homeProjectId ||
         input.threadId !== record.threadId ||
+        (record.firstMessageId !== undefined && input.ids.messageId !== record.firstMessageId) ||
         input.machineId !== record.machineId ||
         input.peerProjectId !== record.peerProjectId ||
         input.runtimeMode !== record.runtimeMode
@@ -1165,33 +1253,36 @@ const make = Effect.gen(function* () {
         if (Option.isNone(latest) || !pending(latest.value) || !latest.value.createAttempted)
           return yield* placementChanged();
       }
-      yield* send(
-        {
-          type: "thread.create",
-          commandId: CommandId.make(input.ids.createCommandId),
-          threadId: ThreadId.make(record.threadId),
-          projectId: ProjectId.make(record.peerProjectId),
-          title: record.title,
-          modelSelection,
-          runtimeMode: record.runtimeMode,
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdAt: record.createdAt,
-        },
-        record,
-        undefined,
-        record.manager && input.home.machineId
-          ? {
-              machineId: input.home.machineId,
-              projectId: ProjectId.make(record.homeProjectId),
-              creatorThreadId: ThreadId.make(record.creatorThreadId),
-            }
-          : undefined,
-      ).pipe(
-        // A lost response can follow a successful create. Keep the original placement.
-        Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
-      );
+      // A deferred first turn can already have a verified peer shell.
+      if (!possiblyDispatched || !livePlacement(peerShell, record)) {
+        yield* send(
+          {
+            type: "thread.create",
+            commandId: CommandId.make(input.ids.createCommandId),
+            threadId: ThreadId.make(record.threadId),
+            projectId: ProjectId.make(record.peerProjectId),
+            title: record.title,
+            modelSelection,
+            runtimeMode: record.runtimeMode,
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: record.createdAt,
+          },
+          record,
+          undefined,
+          record.manager && input.home.machineId
+            ? {
+                machineId: input.home.machineId,
+                projectId: ProjectId.make(record.homeProjectId),
+                creatorThreadId: ThreadId.make(record.creatorThreadId),
+              }
+            : undefined,
+        ).pipe(
+          // A lost response can follow a successful create. Keep the original placement.
+          Effect.mapError((error) => new RemoteAgentError({ detail: error.detail, stage: "start" })),
+        );
+      }
 
       const checkpoint = yield* machines
         .workspace(record.machineId, record.peerProjectId, record.threadId)
@@ -1231,7 +1322,10 @@ const make = Effect.gen(function* () {
         Effect.mapError(
           (error) =>
             new RemoteAgentError({
-              detail: error.detail,
+              detail:
+                error.detail === "capacity controller unavailable"
+                  ? `${error.detail}. Thread ${record.threadId} was created but its first turn was deferred. Check that thread before retrying. Reuse the original clientRequestId if supplied.`
+                  : error.detail,
               stage: "start",
               ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
             }),
@@ -1775,10 +1869,18 @@ const make = Effect.gen(function* () {
             detail: `Peer message budget exhausted (${decision.limit} ${decision.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.${limits.total < requested.total || limits.perSender < requested.perSender ? " Update Control Plane on " + latest.machineLabel + " for the configured limits." : ""}`,
           });
         if (!answering) {
+          if (!saved.value.queuedSends.some((entry) => entry.messageId === messageId))
+            return yield* placementChanged();
           if (busy || saved.value.queuedSends[0]?.messageId !== messageId)
             return { queued: true, messageId };
-          yield* startQueued(saved.value, view, shell);
-          return { queued: false, messageId };
+          // The queue and receipt are durable. Only the bridge retries a deferred head.
+          const queued = yield* startQueued(saved.value, view, shell).pipe(
+            Effect.as(false),
+            Effect.catch((error) =>
+              error.capacityDeferred ? Effect.succeed(true) : Effect.fail(error),
+            ),
+          );
+          return { queued, messageId };
         }
       }
       // Completion clears inFlight before the next poll starts the queue.
@@ -1939,6 +2041,7 @@ const make = Effect.gen(function* () {
 
   return {
     plan,
+    recoverStart,
     homeLabel: machines.homeLabel,
     reserve: (input) => write(input.home.project.id, reserve(input)),
     start: (input, record, recheckLocalCaller) =>
@@ -1992,14 +2095,19 @@ const make = Effect.gen(function* () {
     list: (projectId) =>
       Effect.gen(function* () {
         const records = (yield* list).filter((record) => record.homeProjectId === projectId);
-        return yield* Effect.forEach(records, (record) =>
-          machines.isReachable(record.machineId).pipe(
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        return yield* Effect.forEach(records, (record) => {
+          const inGrace =
+            record.unreachableSince != null &&
+            now - Date.parse(record.unreachableSince) < REMOTE_AGENT_OUTAGE_GRACE_MS;
+          return machines.isReachable(record.machineId).pipe(
             Effect.map((reachable) => ({
               record,
-              phase: reachable || record.state !== "open" ? record.lastPhase : ("stale" as const),
+              phase:
+                reachable || record.state !== "open" || inGrace ? record.lastPhase : ("stale" as const),
             })),
-          ),
-        );
+          );
+        });
       }),
     read,
     verifyRevision: (record, binding, resume) =>

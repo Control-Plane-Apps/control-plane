@@ -318,6 +318,7 @@ export const fetchPeerReadiness = (
   instanceId: string,
   model?: string,
   estimate?: AgentWorkloadEstimate,
+  purpose?: "model",
 ) =>
   call(
     Effect.gen(function* () {
@@ -325,7 +326,12 @@ export const fetchPeerReadiness = (
       const result = yield* client.orchestration.projectReadiness({
         headers: bearer(token),
         params: { projectId: ProjectId.make(projectId) },
-        payload: { instanceId, ...(model ? { model } : {}), ...(estimate ? { estimate } : {}) },
+        payload: {
+          instanceId,
+          ...(model ? { model } : {}),
+          ...(estimate ? { estimate } : {}),
+          ...(purpose ? { purpose } : {}),
+        },
       });
       if (estimate && !matchesAgentEstimate(result.estimate, estimate))
         return yield* new PeerError({

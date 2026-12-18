@@ -274,7 +274,7 @@ def counters(server, watchdog=None):
             groups, (int(swap["pswpin"]), int(swap["pswpout"])))
 
 
-def idle_cpu(start, end):
+def idle_cpu(start, end, *, allow_zero=False):
     elapsed = end[0] - start[0]
     require(.15 <= elapsed <= 2 and start[2] == end[2] and start[4] == end[4],
             "unstable CPU or swap")
@@ -290,8 +290,8 @@ def idle_cpu(start, end):
         if quota != "max":
             idle = min(idle, int(quota) * 1000 // period -
                        math.ceil((usage - old[2]) / (elapsed * 1000)))
-    require(idle > 0, "no idle CPU")
-    return idle
+    require(allow_zero or idle > 0, "no idle CPU")
+    return max(0, idle)
 
 
 def helper(machine):

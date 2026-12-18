@@ -146,6 +146,7 @@ interface HarnessInput {
   readonly threads?: ReadonlyArray<OrchestrationThreadShell>;
   readonly placement: PlacementInputs;
   readonly peerHold?: boolean;
+  readonly loseStartReply?: boolean;
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
@@ -191,6 +192,22 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
       if (command.type === "thread.turn.start") {
         started.push(estimate);
         attempts.push(command.commandId);
+        if (input.loseStartReply) {
+          peer.details.set(command.threadId, {
+            messages: [
+              {
+                ...command.message,
+                attachments: [],
+                id: command.message.messageId,
+                createdAt: command.createdAt,
+                updatedAt: command.createdAt,
+                streaming: false,
+                turnId: null,
+              },
+            ],
+          });
+          return Effect.fail(new PeerError({ kind: "unreachable", detail: "reply lost" }));
+        }
         if (input.peerHold)
           return Effect.fail(
             new PeerError({ kind: "deferred", detail: "capacity controller: hold" }),
@@ -709,6 +726,28 @@ describe("cp_agent_create placement", () => {
       }),
     );
   }
+
+  it.effect("reports the retained thread when pressure outlasts a linked start", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(), miniCandidate()];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        refusal: unsafe,
+        firstShortage: "peer",
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      const waiting = yield* h.create(pressureRequest).pipe(Effect.flip, Effect.forkChild);
+      yield* h.blocked;
+      const [record] = yield* h.records;
+      if (!record) return yield* Effect.die("Missing pending placement");
+      candidates[1] = miniCandidate(0, unsafe);
+      yield* TestClock.adjust("6 seconds");
+      expect((yield* Fiber.join(waiting)).message).toContain(record.threadId);
+      candidates[1] = miniCandidate();
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+    }),
+  );
 
   for (const withdrawal of ["Stop", "approval"] as const) {
     it.effect("respects " + withdrawal + " while waiting after a refused linked start", () =>
@@ -1525,6 +1564,52 @@ describe("cp_agent_create placement", () => {
         expect(h.peer.commands).toHaveLength(sent);
         expect(yield* h.records).toHaveLength(1);
       }),
+  );
+
+  it.effect("identifies the idle linked thread and retries its first turn only once", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        firstShortage: "peer",
+        refusal: "capacity controller unavailable",
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
+      });
+      const failure = yield* Effect.flip(h.create(pressureRequest));
+      const [record] = yield* h.records;
+      if (!record) return yield* Effect.die("Missing placement");
+      expect(failure).toMatchObject({ detail: expect.stringContaining(record.threadId) });
+      expect(types(h.peer.commands)).toEqual(["thread.create"]);
+      expect(h.attempts).toHaveLength(1);
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect((yield* h.create(pressureRequest)).threadId).toBe(record.threadId);
+      expect(new Set(h.attempts).size).toBe(1);
+      expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+    }),
+  );
+
+  it.effect("recovers a lost first turn reply before planning on a now full destination", () =>
+    Effect.gen(function* () {
+      const candidates = [localCandidate(3), miniCandidate()];
+      const request = { title: "Review", message: "go", clientRequestId: "lost", machine: "mini" };
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        loseStartReply: true,
+        placement: placement({ mode: "balanced", machines: { mini } }, candidates),
+      });
+      yield* Effect.flip(h.create(request));
+      const pending = (yield* h.records)[0]!;
+      expect(pending.state).toBe("pending");
+      expect(pending.firstMessageId).toBe(h.attempts[0]);
+      candidates[1] = miniCandidate(0, "capacity controller: hold");
+      const result = yield* h.create(request);
+      expect(result.threadId).toBe(pending.threadId);
+      expect(h.plans()).toBe(1);
+      expect(h.attempts).toHaveLength(1);
+      expect((yield* h.records)[0]?.inFlight?.messageId).toBe(pending.firstMessageId);
+    }),
   );
 
   it.effect("rechecks a deferred request on resubmission without changing its target", () =>

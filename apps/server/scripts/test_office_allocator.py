@@ -48,7 +48,7 @@ class Ledger(unittest.TestCase):
                 dict(boot="boot", scopes=1, service=dict(count=1, peak=2000), ts=time.time()), 1000)
 
     def grant(self, pid=51, cpu=600, memory=100, sample=None, direct=False):
-        a.reserve(self.other, self.local, pid, 200, direct, self.gen, memory, cpu,
+        return a.reserve(self.other, self.local, pid, 200, direct, self.gen, memory, cpu,
                   sample or self.sample)
 
     def test_contend_in_both_orders_and_release(self):
@@ -135,6 +135,18 @@ class Ledger(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing a live booking"):
             self.grant(52, sample=incomplete)
 
+    def test_shared_remaining_growth(self):
+        self.db.executemany("INSERT INTO agent_admission VALUES (?,?,?,?,1)",
+                            [("one", "first", 100, 300), ("two", "second", 150, 200)])
+        self.db.commit()
+        credit = {"one": dict(bytes=80, millicores=200), "two": dict(bytes=170, millicores=0)}
+        with patch.object(a, "measure", return_value=lambda: (credit, {})):
+            with self.assertRaisesRegex(ValueError, "capacity exhausted"):
+                self.grant(memory=19)
+            with self.assertRaisesRegex(ValueError, "capacity exhausted"):
+                self.grant(cpu=701)
+            self.assertEqual(self.grant(memory=21, cpu=700), 1)
+
     def test_only_outstanding_cpu_is_charged(self):
         row = ("boot", 51, 42, 1000, 700, "old", time.monotonic()-1, 0)
         self.assertEqual(a.remaining([row], self.sample()[1], self.sample()[2], 1000,
@@ -204,10 +216,10 @@ class Ledger(unittest.TestCase):
             self.assertEqual((pid, started, peak, kind, generation),
                              (51, 42, G, "direct" if direct else "service", self.gen))
             try:
-                self.grant(memory=residual, direct=direct)
+                slack = self.grant(memory=residual, direct=direct)
             except (sqlite3.Error, ValueError):
                 return b""
-            return b"ok:" + raw
+            return slack.to_bytes(8, "big") + b"ok:" + raw
         peer.recv.side_effect = reply
         real = Path.stat
         with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=1001,pw_gid=1001)), patch.object(
@@ -223,10 +235,44 @@ class Ledger(unittest.TestCase):
             self.assertFalse(ns["accept"](51, 1001, G))
             self.db.rollback()
             ns["place"].assert_not_called()
+            peer.recv.side_effect = lambda size: b"ok:" + peer.send.call_args.args[0]
+            self.assertFalse(ns["accept"](51, 1001, G))
+            peer.recv.side_effect = reply
+            # The original writer can expire during the final inventory scan.
+            d.require_writer.side_effect = [None, None, ValueError("stale controller")]
+            with self.assertRaisesRegex(ValueError, "stale controller"):
+                ns["accept"](51, 1001, G)
+            d.require_writer.side_effect = None
+            ns["place"].assert_not_called()
+            self.db.execute("DELETE FROM office_admission")
+            self.db.commit()
+            before = d.sample.return_value
+            # Leave one byte after the competing agent's forecast.
+            self.db.execute("INSERT INTO agent_admission VALUES ('peer','other',?,1,0)", (6*G-1,))
+            self.db.commit()
+            for change in (dict(used=G+2), dict(protected=G+2), dict(dev=G+2),
+                           dict(swap_charge=2), dict(host={"game": 1})):
+                d.sample.side_effect = [before, dict(before, **change)]
+                self.assertFalse(ns["accept"](51, 1001, G))
+                ns["place"].assert_not_called()
+                self.db.execute("DELETE FROM office_admission")
+                self.db.commit()
+            d.sample.side_effect = None
+            d.decide.side_effect = [("idle", 16*G), ("idle", 16*G-2)]
+            self.assertFalse(ns["accept"](51, 1001, G))
+            ns["place"].assert_not_called()
+            self.db.execute("DELETE FROM office_admission")
+            self.db.commit()
+            d.decide.side_effect = None
+            d.sample.side_effect = [before, dict(before, used=G+1)]
             self.assertTrue(ns["accept"](51, 1001, G))
+            d.sample.side_effect = None
             self.assertEqual(ns["place"].call_count, int(direct))
+            if direct:
+                ns["place"].assert_called_once_with(51, G+d.Q)
             self.assertFalse(ns["accept"](51, 1001, G))
             self.db.execute("DELETE FROM office_admission")
+            self.db.execute("DELETE FROM agent_admission")
             self.db.commit()
 
 
@@ -247,9 +293,10 @@ class Receiver(unittest.TestCase):
         self.peer.recv.return_value = a.json.dumps(self.fields).encode()
 
     def test_ack_only_after_booking(self):
+        self.book.return_value = 100
         a.receive(self.peer)
         self.book.assert_called_once_with(*self.fields)
-        self.peer.send.assert_called_once_with(b"ok:" + self.peer.recv.return_value)
+        self.peer.send.assert_called_once_with((100).to_bytes(8, "big") + b"ok:" + self.peer.recv.return_value)
         self.peer.send.reset_mock()
         self.book.side_effect = sqlite3.OperationalError("busy")
         with self.assertRaises(sqlite3.OperationalError):
