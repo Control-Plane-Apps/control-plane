@@ -13,7 +13,7 @@ import {
   stripDisplayedPlanMarkdown,
 } from "../../proposedPlan";
 import ChatMarkdown from "../ChatMarkdown";
-import { EllipsisIcon } from "lucide-react";
+import { EllipsisIcon } from "~/icons";
 import { Button } from "../ui/button";
 import { PlanDecisionButtons, type ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import { Input } from "../ui/input";

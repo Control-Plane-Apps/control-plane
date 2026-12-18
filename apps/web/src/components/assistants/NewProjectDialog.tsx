@@ -21,7 +21,7 @@ import {
 import { createModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDownIcon, FolderOpenIcon, FolderPlusIcon, GitForkIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, FolderOpenIcon, FolderPlusIcon, GitForkIcon, XIcon } from "~/icons";
 import {
   lazy,
   Suspense,

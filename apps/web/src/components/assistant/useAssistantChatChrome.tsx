@@ -70,8 +70,6 @@ export function useAssistantChatChrome(input: {
   readonly runtimeMode: RuntimeMode;
   readonly activities: ReadonlyArray<OrchestrationThreadActivity>;
   readonly messages: ReadonlyArray<OrchestrationMessage>;
-  readonly onOpenMemory: () => void;
-  readonly onOpenSchedules?: (() => void) | undefined;
   readonly rightPanelOpen: boolean;
 }): AssistantChatChrome | null {
   const { project, environmentId, threadId } = input;
@@ -218,8 +216,6 @@ export function useAssistantChatChrome(input: {
         inboxCount={unreadCount}
         inbox={<AssistantInbox pings={pings} onReply={replyHere} />}
         onInboxOpenChange={onOpenChange}
-        onOpenMemory={input.onOpenMemory}
-        onOpenSchedules={input.onOpenSchedules}
         rightPanelOpen={input.rightPanelOpen}
       />
     ),

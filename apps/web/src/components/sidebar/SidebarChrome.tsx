@@ -6,7 +6,7 @@ import {
   EllipsisIcon,
   SlidersHorizontalIcon,
   CommandIcon,
-} from "lucide-react";
+} from "~/icons";
 import type { ReactNode } from "react";
 import { memo, useCallback } from "react";
 import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";

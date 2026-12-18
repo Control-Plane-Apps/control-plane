@@ -22,7 +22,7 @@ import {
   FolderOpenIcon,
   FolderTreeIcon,
   Trash2Icon,
-} from "lucide-react";
+} from "~/icons";
 import { lazy, Suspense, useRef, useState } from "react";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";

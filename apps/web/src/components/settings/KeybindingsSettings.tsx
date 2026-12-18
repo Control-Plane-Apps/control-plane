@@ -8,7 +8,7 @@ import {
   SearchIcon,
   TriangleAlertIcon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useLocation } from "@tanstack/react-router";
 import {
   type KeyboardEvent,

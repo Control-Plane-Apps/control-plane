@@ -19,7 +19,6 @@ import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import {
   type MouseEvent,
-  use,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -38,7 +37,7 @@ import {
   InfoIcon,
   LockIcon,
   GlobeIcon,
-} from "lucide-react";
+} from "~/icons";
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
 import {
   AzureDevOpsIcon,
@@ -80,15 +79,7 @@ import {
 } from "~/components/ui/dialog";
 import { Group, GroupSeparator } from "~/components/ui/group";
 import { Input } from "~/components/ui/input";
-import {
-  Menu,
-  MenuItem,
-  MenuPopup,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
-  MenuTrigger,
-} from "~/components/ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Textarea } from "~/components/ui/textarea";
@@ -115,10 +106,6 @@ import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { getSourceControlPresentation } from "~/sourceControlPresentation";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
-import {
-  HeaderOverflowMenuContext,
-  HeaderOverflowMenuItems,
-} from "~/components/chat/ChatHeaderOverflowMenu";
 
 interface GitActionsControlProps {
   gitCwd: string | null;
@@ -129,8 +116,6 @@ interface GitActionsControlProps {
    * place it against, in which case it still opens in the browser.
    */
   onOpenPullRequest?: ((number: number) => void) | undefined;
-  /** Header overflow menu vs the original split-button toolbar. */
-  variant?: "toolbar" | "menu";
 }
 
 interface PendingDefaultBranchAction {
@@ -963,7 +948,6 @@ export default function GitActionsControl({
   activeThreadRef,
   draftId,
   onOpenPullRequest,
-  variant = "toolbar",
 }: GitActionsControlProps) {
   const updateThreadMetadata = useAtomCommand(
     threadEnvironment.updateMetadata,
@@ -1208,12 +1192,6 @@ export default function GitActionsControl({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [activeEnvironmentId, gitCwd, refreshVcsStatus]);
-
-  const overflowMenu = use(HeaderOverflowMenuContext);
-  useEffect(() => {
-    if (variant !== "menu" || !overflowMenu?.open || !gitCwd) return;
-    requestVcsStatusRefresh(refreshVcsStatus, activeEnvironmentId, gitCwd);
-  }, [activeEnvironmentId, gitCwd, overflowMenu?.open, refreshVcsStatus, variant]);
 
   const openExistingPr = useCallback(async () => {
     const openPr = gitStatusForActions?.pr?.state === "open" ? gitStatusForActions.pr : null;
@@ -1741,28 +1719,11 @@ export default function GitActionsControl({
     </>
   );
 
-  const overflowItems = !isRepo ? (
-    <MenuItem disabled={initAction.isPending} onClick={initializeGit}>
-      <GitBranchPlusIcon aria-hidden />
-      {initAction.isPending ? "Initializing..." : "Initialize Git"}
-    </MenuItem>
-  ) : (
-    <MenuSub>
-      <MenuSubTrigger disabled={isGitActionRunning}>
-        <GitQuickActionIcon quickAction={quickAction} SourceControlIcon={SourceControlIcon} />
-        {quickAction.label}
-      </MenuSubTrigger>
-      <MenuSubPopup className="w-full">{gitMenuContent}</MenuSubPopup>
-    </MenuSub>
-  );
-
   if (!gitCwd) return null;
 
   return (
     <>
-      {variant === "menu" ? (
-        <HeaderOverflowMenuItems>{overflowItems}</HeaderOverflowMenuItems>
-      ) : !isRepo ? (
+      {!isRepo ? (
         <Button variant="outline" size="xs" disabled={initAction.isPending} onClick={initializeGit}>
           <GitBranchPlusIcon className="size-3.5" aria-hidden />
           <span className="ml-0.5">

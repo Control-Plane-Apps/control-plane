@@ -4,7 +4,7 @@ import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
 } from "@t3tools/shared/projectFavicon";
-import { FolderCodeIcon } from "lucide-react";
+import { FolderCodeIcon } from "~/icons";
 import type { IconName } from "lucide-react/dynamic";
 import { lazy, Suspense, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";

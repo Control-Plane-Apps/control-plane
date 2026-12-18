@@ -4,7 +4,7 @@ import {
   type AssistantCitation,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { QuoteIcon, ReplyIcon } from "lucide-react";
+import { QuoteIcon, ReplyIcon } from "~/icons";
 import {
   useEffect,
   useLayoutEffect,

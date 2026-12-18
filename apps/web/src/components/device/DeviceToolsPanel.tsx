@@ -7,7 +7,7 @@ import type {
   DeviceTextSize,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { ChevronDown, X } from "lucide-react";
+import { ChevronDown, X } from "~/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";

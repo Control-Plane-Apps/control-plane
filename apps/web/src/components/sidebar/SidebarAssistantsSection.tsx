@@ -21,7 +21,7 @@ import {
 } from "@t3tools/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ChevronRightIcon, PlusIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon } from "~/icons";
 import {
   useCallback,
   useEffect,

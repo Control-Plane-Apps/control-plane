@@ -17,7 +17,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import { ChevronRightIcon, ListTodoIcon } from "lucide-react";
+import { ChevronRightIcon, ListTodoIcon } from "~/icons";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";

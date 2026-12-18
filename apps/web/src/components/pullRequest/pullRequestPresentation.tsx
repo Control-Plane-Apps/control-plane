@@ -13,7 +13,7 @@ import {
   CircleDotIcon,
   CircleXIcon,
   UserCheckIcon,
-} from "lucide-react";
+} from "~/icons";
 import { Children, isValidElement, type ReactNode, useState } from "react";
 
 import { cn } from "~/lib/utils";

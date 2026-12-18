@@ -15,7 +15,7 @@ import {
   HammerIcon,
   MessageSquareIcon,
   Trash2Icon,
-} from "lucide-react";
+} from "~/icons";
 import { useRef, useState } from "react";
 
 import { formatRelativeTimeLabel } from "~/timestampFormat";

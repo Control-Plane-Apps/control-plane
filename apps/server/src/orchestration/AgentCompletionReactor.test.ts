@@ -4065,6 +4065,7 @@ describe("Causal agent replies", () => {
       `answers only the exact linked clarification without queue fallback (${mode})`,
       () => {
         const manager = mode.startsWith("manager");
+        const deferredAnswers: Array<TurnId | undefined> = [];
         let attempts = 0;
         const refused = mode === "refused" || mode === "stopped" || mode === "held";
         const peer = makeFakePeer({
@@ -4110,9 +4111,14 @@ describe("Causal agent replies", () => {
             ),
           dispatch: (...args) =>
             mode === "answer-deferred" && args[1].type === "thread.turn.start"
-              ? Effect.fail(
-                  new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }),
-                )
+              ? Effect.suspend(() => {
+                  const command = args[1];
+                  if (command.type === "thread.turn.start")
+                    deferredAnswers.push(command.message.source?.answerTurnId);
+                  return Effect.fail(
+                    new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }),
+                  );
+                })
               : peer.service
                   .dispatch(...args)
                   .pipe(
@@ -4294,6 +4300,8 @@ describe("Causal agent replies", () => {
             );
           } else if (!allowed) yield* answer.pipe(Effect.flip);
           else yield* answer;
+          if (mode === "answer-deferred")
+            assert.deepStrictEqual(deferredAnswers, [T("linked-active")]);
           yield* f.peer(COORDINATOR, linked, "Another answer").pipe(Effect.flip);
           const stored = yield* store.get(linked);
           assert.strictEqual(stored._tag, "Some");

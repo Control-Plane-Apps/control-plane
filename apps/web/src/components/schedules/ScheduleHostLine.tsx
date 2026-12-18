@@ -3,7 +3,7 @@ import {
   scheduleHostProblemText,
 } from "@t3tools/client-runtime/state/schedules";
 import type { EnvironmentId, ProjectScheduler, ScheduleHostStatus } from "@t3tools/contracts";
-import { CopyIcon, EllipsisIcon } from "lucide-react";
+import { CopyIcon, EllipsisIcon } from "~/icons";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";

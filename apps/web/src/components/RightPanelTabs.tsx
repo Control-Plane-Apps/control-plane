@@ -15,6 +15,9 @@ import type {
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
 import {
   Bot,
+  BrainIcon,
+  ExternalLinkIcon,
+  ListPlusIcon,
   Smartphone,
   ChevronDown,
   ChevronLeft,
@@ -29,7 +32,7 @@ import {
   TerminalSquare,
   Volume2,
   VolumeOff,
-} from "lucide-react";
+} from "~/icons";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -122,6 +125,7 @@ interface RightPanelTabsProps {
   onAddDevice: () => void;
   onAddOverview: () => void;
   onAddStatus: () => void;
+  projectActions?: ProjectPanelActions | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -152,6 +156,27 @@ export function shouldOpenDefaultBrowserProfileFromMenuClick(
   pointerType: string | undefined,
 ): boolean {
   return pointerType !== "touch";
+}
+
+export interface ProjectPanelActions {
+  memory?: () => void;
+  schedules?: () => void;
+  addAction?: () => void;
+  openIn?: () => void;
+}
+
+export function projectPanelActions(actions: ProjectPanelActions = {}) {
+  const entries = [
+    { label: "Memory", shortcut: "Y", icon: BrainIcon, onClick: actions.memory },
+    { label: "Schedules", shortcut: "C", icon: ClockIcon, onClick: actions.schedules },
+    { label: "Add Action", shortcut: "N", icon: ListPlusIcon, onClick: actions.addAction },
+    { label: "Open", shortcut: "E", icon: ExternalLinkIcon, onClick: actions.openIn },
+  ] as const;
+  return entries.flatMap((entry) =>
+    entry.onClick
+      ? [{ ...entry, onClick: entry.onClick, available: true, badgeCount: 0, disabledReason: "" }]
+      : [],
+  );
 }
 
 const SURFACE_DISABLED_REASONS = {
@@ -333,6 +358,7 @@ function RightPanelEmptyState(props: {
   onAddDevice: () => void;
   onAddOverview: () => void;
   onAddStatus: () => void;
+  projectActions?: ProjectPanelActions | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -441,6 +467,7 @@ function RightPanelEmptyState(props: {
       onClick: props.onAddStatus,
       badgeCount: 0,
     },
+    ...projectPanelActions(props.projectActions),
   ] as const;
 
   type SurfaceAction = (typeof actions)[number];
@@ -472,20 +499,28 @@ function RightPanelEmptyState(props: {
     return () => window.removeEventListener("keydown", handler, true);
   }, []);
 
+  const moveHighlight = (index: number, container: HTMLDivElement) => {
+    setHighlight(index);
+    const buttons = container.querySelectorAll<HTMLElement>("[data-launcher-action]");
+    if (document.activeElement !== container) buttons[index]?.focus({ preventScroll: true });
+    buttons[index]?.scrollIntoView({ block: "nearest" });
+  };
+
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (availableActions.length === 0) return;
     if (event.key === "ArrowDown" || event.key === "ArrowRight") {
       event.preventDefault();
-      setHighlight((highlightIndex + 1) % availableActions.length);
+      moveHighlight((highlightIndex + 1) % availableActions.length, event.currentTarget);
       return;
     }
     if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
       event.preventDefault();
-      setHighlight(
+      moveHighlight(
         highlightIndex === -1
           ? availableActions.length - 1
           : (highlightIndex - 1 + availableActions.length) % availableActions.length,
+        event.currentTarget,
       );
       return;
     }
@@ -533,13 +568,13 @@ function RightPanelEmptyState(props: {
       aria-label="Open a surface"
       data-surface-launcher-keys={availableActions.map((action) => action.shortcut).join("")}
       className={cn(
-        "flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 pt-6 outline-none",
+        "flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 pt-6 outline-none",
         // The panel topbar sits above this container; matching bottom padding
         // keeps the list centered against the full panel, not the leftover.
         "pb-[calc(var(--workspace-topbar-height)+--spacing(6))]",
       )}
     >
-      <div className="w-full max-w-xs">
+      <div className="my-auto w-full max-w-xs">
         <h3 className="mb-3 text-center font-medium text-foreground text-sm">Open a surface</h3>
         <div className="flex flex-col gap-0.5">
           {actions.map((action) =>
@@ -560,6 +595,9 @@ function RightPanelEmptyState(props: {
               >
                 <button
                   type="button"
+                  data-launcher-action
+                  onFocus={() => setHighlight(availableActions.indexOf(action))}
+                  aria-keyshortcuts={action.shortcut}
                   onClick={action.onClick}
                   className={cn(
                     "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--control-radius)] px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
@@ -663,6 +701,10 @@ function surfaceTitle(
       return "Pull requests";
     case "agents":
       return "Subagents";
+    case "add-action":
+      return "Add Action";
+    case "open-in":
+      return "Open";
     case "schedules":
       return "Schedules";
     case "status":
@@ -754,6 +796,10 @@ function SurfaceIcon({
       return <PullRequestGlyph.link className="size-3 shrink-0" />;
     case "agents":
       return <Bot className="size-3 shrink-0" />;
+    case "add-action":
+      return <ListPlusIcon className="size-3 shrink-0" />;
+    case "open-in":
+      return <ExternalLinkIcon className="size-3 shrink-0" />;
     case "schedules":
       return <ClockIcon className="size-3 shrink-0" />;
     case "status":
@@ -987,6 +1033,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       disabledReason: SURFACE_DISABLED_REASONS.status,
       onClick: props.onAddStatus,
     },
+    ...projectPanelActions(props.projectActions),
   ] as const;
 
   const handleAddSurfaceMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1187,7 +1234,13 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             {props.surfaces.map((surface) => {
               const active = surface.id === props.activeSurfaceId;
               const pending = props.pendingSurfaceIds.has(surface.id);
-              const title = surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
+              const title =
+                props.projectActions?.memory &&
+                surface.kind === "file" &&
+                surface.relativePath === "MEMORY.md" &&
+                !surface.attachment
+                  ? "Memory"
+                  : surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
               const previewTabId = previewTabIdOf(surface, props.previewSessions);
               // Desktop state is keyed by the session id, but desktop actions
               // must be addressed with the runtime id.
@@ -1464,6 +1517,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             onAddDevice={props.onAddDevice}
             onAddOverview={props.onAddOverview}
             onAddStatus={props.onAddStatus}
+            projectActions={props.projectActions}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
             diffAvailable={props.diffAvailable}

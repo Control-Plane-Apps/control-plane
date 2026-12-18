@@ -11,7 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/projects";
 import { TASK_RECURRENCE_COUNT_MAX } from "@t3tools/contracts";
 import { addTaskDays, localTaskDate, taskWeekday } from "@t3tools/contracts";
-import { CalendarIcon, CheckIcon } from "lucide-react";
+import { CalendarIcon, CheckIcon } from "~/icons";
 import { useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";

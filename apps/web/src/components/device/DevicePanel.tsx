@@ -14,7 +14,7 @@ import {
   Smartphone,
   Square,
   X,
-} from "lucide-react";
+} from "~/icons";
 import { useEffect, useMemo, useState } from "react";
 
 import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";

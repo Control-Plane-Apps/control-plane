@@ -15,7 +15,7 @@ import {
   ListChecksIcon,
   PlayIcon,
   WrenchIcon,
-} from "lucide-react";
+} from "~/icons";
 import React, {
   type FormEvent,
   type KeyboardEvent,
@@ -141,12 +141,14 @@ export function editorRequestForScript(
  */
 export function ProjectScriptEditorDialog({
   request,
+  inline = false,
   scripts,
   onSubmit,
   onDelete,
   onClose,
 }: {
   request: ProjectScriptEditorRequest | null;
+  inline?: boolean;
   /** Existing scripts, used to derive a unique id for new scripts. */
   scripts: ReadonlyArray<ProjectScript>;
   onSubmit: (
@@ -290,169 +292,185 @@ export function ProjectScriptEditorDialog({
     }
   };
 
+  const form = (
+    <form id={formId} onSubmit={submit}>
+      <fieldset className="space-y-4" disabled={isSaving}>
+        <div className="space-y-1.5">
+          <Label htmlFor="script-name">Name</Label>
+          <div className="flex items-center gap-2">
+            <Popover onOpenChange={setIconPickerOpen} open={iconPickerOpen}>
+              <PopoverTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="size-9 shrink-0 hover:bg-popover active:bg-popover data-pressed:bg-popover data-pressed:shadow-xs/5 data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] dark:border-transparent dark:bg-white/[0.035] dark:data-pressed:before:shadow-none"
+                    aria-label="Choose icon"
+                  />
+                }
+              >
+                <ScriptIcon icon={icon} className="size-4.5" />
+              </PopoverTrigger>
+              <PopoverPopup align="start">
+                <div className="grid grid-cols-3 gap-2">
+                  {SCRIPT_ICONS.map((entry) => {
+                    const isSelected = entry.id === icon;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        className={`relative flex flex-col items-center gap-2 rounded-md border px-2 py-2 text-xs dark:border-transparent ${
+                          isSelected
+                            ? "border-primary/70 bg-primary/10 dark:ring-1 dark:ring-primary/30"
+                            : "border-border/70 hover:bg-accent/60 dark:bg-white/[0.035]"
+                        }`}
+                        onClick={() => {
+                          setIcon(entry.id);
+                          setIconPickerOpen(false);
+                        }}
+                      >
+                        <ScriptIcon icon={entry.id} className="size-4" />
+                        <span>{entry.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </PopoverPopup>
+            </Popover>
+            <Input
+              id="script-name"
+              autoFocus
+              placeholder="Test"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="script-keybinding">Keybinding</Label>
+          <Input
+            id="script-keybinding"
+            placeholder="Press shortcut"
+            value={keybinding}
+            readOnly
+            onKeyDown={captureKeybinding}
+          />
+          <p className="text-xs text-muted-foreground">
+            Press a shortcut. Use <code>Backspace</code> to clear. Shortcuts are environment-wide.
+            Workspaces using the same action share its shortcut.
+          </p>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="script-command">Command</Label>
+          <Textarea
+            id="script-command"
+            placeholder="bun test"
+            value={command}
+            onChange={(event) => setCommand(event.target.value)}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="script-preview-url">Preview URL (optional)</Label>
+          <Input
+            id="script-preview-url"
+            placeholder="http://localhost:5173"
+            value={previewUrl}
+            onChange={(event) => setPreviewUrl(event.target.value)}
+          />
+          <p className="text-xs text-muted-foreground">
+            Open this URL in the in-app preview when this action runs.
+          </p>
+        </div>
+        <label className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035]">
+          <span>Run automatically on worktree creation</span>
+          <Switch
+            checked={runOnWorktreeCreate}
+            onCheckedChange={(checked) => setRunOnWorktreeCreate(Boolean(checked))}
+          />
+        </label>
+        <label
+          className={`flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035] ${
+            runOnWorktreeCreate ? "" : "opacity-60"
+          }`}
+        >
+          <span>Wait for it to finish before the agent starts</span>
+          <Switch
+            checked={waitForSetup}
+            disabled={!runOnWorktreeCreate}
+            onCheckedChange={(checked) => setWaitForSetup(Boolean(checked))}
+          />
+        </label>
+        <label
+          className={`flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035] ${
+            previewUrl.trim().length === 0 ? "opacity-60" : ""
+          }`}
+        >
+          <span>Open preview automatically when this action runs</span>
+          <Switch
+            checked={autoOpenPreview}
+            disabled={previewUrl.trim().length === 0}
+            onCheckedChange={(checked) => setAutoOpenPreview(Boolean(checked))}
+          />
+        </label>
+        {validationError && <p className="text-sm text-destructive">{validationError}</p>}
+      </fieldset>
+    </form>
+  );
+  const footer = (
+    <DialogFooter
+      className={
+        inline
+          ? "flex-wrap border-0 bg-transparent px-0"
+          : "dark:border-transparent dark:bg-transparent"
+      }
+    >
+      {isEditing && (
+        <Button
+          type="button"
+          variant="destructive-outline"
+          className="mr-auto"
+          disabled={isSaving}
+          onClick={() => setDeleteConfirmOpen(true)}
+        >
+          Delete
+        </Button>
+      )}
+      <Button type="button" variant="outline" onClick={close}>
+        Cancel
+      </Button>
+      <Button form={formId} type="submit" disabled={isSaving}>
+        {isSaving ? "Saving…" : isEditing ? "Save changes" : "Save action"}
+      </Button>
+    </DialogFooter>
+  );
+  const title = isEditing ? "Edit Action" : "Add Action";
   return (
     <>
-      <Dialog
-        open={isOpen}
-        onOpenChange={(open) => {
-          if (!open) {
-            close();
-          }
-        }}
-      >
-        <DialogPopup>
-          <DialogHeader>
-            <DialogTitle>{isEditing ? "Edit Action" : "Add Action"}</DialogTitle>
-            <DialogDescription>
-              Actions are workspace-scoped commands you can run from the top bar or keybindings.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <form id={formId} onSubmit={submit}>
-              <fieldset className="space-y-4" disabled={isSaving}>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-name">Name</Label>
-                  <div className="flex items-center gap-2">
-                    <Popover onOpenChange={setIconPickerOpen} open={iconPickerOpen}>
-                      <PopoverTrigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="size-9 shrink-0 hover:bg-popover active:bg-popover data-pressed:bg-popover data-pressed:shadow-xs/5 data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] dark:border-transparent dark:bg-white/[0.035] dark:data-pressed:before:shadow-none"
-                            aria-label="Choose icon"
-                          />
-                        }
-                      >
-                        <ScriptIcon icon={icon} className="size-4.5" />
-                      </PopoverTrigger>
-                      <PopoverPopup align="start">
-                        <div className="grid grid-cols-3 gap-2">
-                          {SCRIPT_ICONS.map((entry) => {
-                            const isSelected = entry.id === icon;
-                            return (
-                              <button
-                                key={entry.id}
-                                type="button"
-                                className={`relative flex flex-col items-center gap-2 rounded-md border px-2 py-2 text-xs dark:border-transparent ${
-                                  isSelected
-                                    ? "border-primary/70 bg-primary/10 dark:ring-1 dark:ring-primary/30"
-                                    : "border-border/70 hover:bg-accent/60 dark:bg-white/[0.035]"
-                                }`}
-                                onClick={() => {
-                                  setIcon(entry.id);
-                                  setIconPickerOpen(false);
-                                }}
-                              >
-                                <ScriptIcon icon={entry.id} className="size-4" />
-                                <span>{entry.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </PopoverPopup>
-                    </Popover>
-                    <Input
-                      id="script-name"
-                      autoFocus
-                      placeholder="Test"
-                      value={name}
-                      onChange={(event) => setName(event.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-keybinding">Keybinding</Label>
-                  <Input
-                    id="script-keybinding"
-                    placeholder="Press shortcut"
-                    value={keybinding}
-                    readOnly
-                    onKeyDown={captureKeybinding}
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Press a shortcut. Use <code>Backspace</code> to clear. Shortcuts are
-                    environment-wide. Workspaces using the same action share its shortcut.
-                  </p>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-command">Command</Label>
-                  <Textarea
-                    id="script-command"
-                    placeholder="bun test"
-                    value={command}
-                    onChange={(event) => setCommand(event.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-preview-url">Preview URL (optional)</Label>
-                  <Input
-                    id="script-preview-url"
-                    placeholder="http://localhost:5173"
-                    value={previewUrl}
-                    onChange={(event) => setPreviewUrl(event.target.value)}
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Open this URL in the in-app preview when this action runs.
-                  </p>
-                </div>
-                <label className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035]">
-                  <span>Run automatically on worktree creation</span>
-                  <Switch
-                    checked={runOnWorktreeCreate}
-                    onCheckedChange={(checked) => setRunOnWorktreeCreate(Boolean(checked))}
-                  />
-                </label>
-                <label
-                  className={`flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035] ${
-                    runOnWorktreeCreate ? "" : "opacity-60"
-                  }`}
-                >
-                  <span>Wait for it to finish before the agent starts</span>
-                  <Switch
-                    checked={waitForSetup}
-                    disabled={!runOnWorktreeCreate}
-                    onCheckedChange={(checked) => setWaitForSetup(Boolean(checked))}
-                  />
-                </label>
-                <label
-                  className={`flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm dark:border-transparent dark:bg-white/[0.035] ${
-                    previewUrl.trim().length === 0 ? "opacity-60" : ""
-                  }`}
-                >
-                  <span>Open preview automatically when this action runs</span>
-                  <Switch
-                    checked={autoOpenPreview}
-                    disabled={previewUrl.trim().length === 0}
-                    onCheckedChange={(checked) => setAutoOpenPreview(Boolean(checked))}
-                  />
-                </label>
-                {validationError && <p className="text-sm text-destructive">{validationError}</p>}
-              </fieldset>
-            </form>
-          </DialogPanel>
-          <DialogFooter className="dark:border-transparent dark:bg-transparent">
-            {isEditing && (
-              <Button
-                type="button"
-                variant="destructive-outline"
-                className="mr-auto"
-                disabled={isSaving}
-                onClick={() => setDeleteConfirmOpen(true)}
-              >
-                Delete
-              </Button>
-            )}
-            <Button type="button" variant="outline" onClick={close}>
-              Cancel
-            </Button>
-            <Button form={formId} type="submit" disabled={isSaving}>
-              {isSaving ? "Saving…" : isEditing ? "Save changes" : "Save action"}
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
-
+      {inline ? (
+        <section className="min-w-0 space-y-4" aria-label={title}>
+          <h2 className="font-medium text-base">{title}</h2>
+          {form}
+          {footer}
+        </section>
+      ) : (
+        <Dialog
+          open={isOpen}
+          onOpenChange={(open) => {
+            if (!open) close();
+          }}
+        >
+          <DialogPopup>
+            <DialogHeader>
+              <DialogTitle>{title}</DialogTitle>
+              <DialogDescription>
+                Run workspace actions from the right panel or with a keybinding.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogPanel>{form}</DialogPanel>
+            {footer}
+          </DialogPopup>
+        </Dialog>
+      )}
       <AlertDialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
         <AlertDialogPopup>
           <AlertDialogHeader>

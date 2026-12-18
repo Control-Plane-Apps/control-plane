@@ -15,20 +15,10 @@ import {
   useRemoteOpenState,
 } from "../../remoteOpen";
 import { useEnvironment } from "../../state/environments";
-import { ChevronDownIcon, FolderClosedIcon } from "lucide-react";
+import { ChevronDownIcon, FolderClosedIcon } from "~/icons";
 import { Button } from "../ui/button";
 import { Group, GroupSeparator } from "../ui/group";
-import { HeaderOverflowMenuItems } from "./ChatHeaderOverflowMenu";
-import {
-  Menu,
-  MenuItem,
-  MenuPopup,
-  MenuShortcut,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
-  MenuTrigger,
-} from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "../ui/menu";
 import {
   AntigravityIcon,
   CursorIcon,
@@ -207,7 +197,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   openInCwd: string | null;
   compact?: boolean;
   enableShortcut?: boolean;
-  variant?: "toolbar" | "menu";
+  variant?: "toolbar" | "panel" | "shortcut";
 }) {
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
   const remote = useRemoteOpenState(environmentId);
@@ -307,22 +297,43 @@ export const OpenInPicker = memo(function OpenInPicker({
       </>
     );
 
-  if (variant === "menu") {
+  if (variant === "shortcut") return null;
+  if (variant === "panel") {
     return (
-      <HeaderOverflowMenuItems>
-        <MenuSub>
-          <MenuSubTrigger disabled={!openInCwd || remote.mode === "remote-unavailable"}>
-            {primaryOption?.Icon && (
-              <primaryOption.Icon
-                aria-hidden="true"
-                className={getOpenInIconClass(primaryOption.kind)}
-              />
+      <section className="min-h-0 flex-1 overflow-y-auto p-4 text-sm" aria-label="Open">
+        <h2 className="mb-3 font-medium text-base">Open</h2>
+        {remote.mode === "remote-unavailable" ? (
+          <p>No SSH route to {environmentLabel}</p>
+        ) : !openInCwd ? (
+          <p>No workspace folder available</p>
+        ) : options.length === 0 ? (
+          <p>No installed editors found</p>
+        ) : (
+          <>
+            {remote.mode === "remote-links" && !remoteHintSeen && (
+              <p className="mb-2 text-muted-foreground">
+                Opens over SSH. Needs your key on {environmentLabel}
+              </p>
             )}
-            Open
-          </MenuSubTrigger>
-          <MenuSubPopup>{editorMenuItems}</MenuSubPopup>
-        </MenuSub>
-      </HeaderOverflowMenuItems>
+            {options.map(({ label, Icon, value, kind }) => (
+              <Button
+                key={value}
+                variant="ghost"
+                className="w-full justify-start"
+                onClick={() => void openInEditor(value)}
+              >
+                <Icon aria-hidden className={cn("size-4", getOpenInIconClass(kind))} />
+                <span className="truncate">{label}</span>
+                {value === preferredEditor && openFavoriteEditorShortcutLabel && (
+                  <kbd className="ms-auto text-muted-foreground text-xs">
+                    {openFavoriteEditorShortcutLabel}
+                  </kbd>
+                )}
+              </Button>
+            ))}
+          </>
+        )}
+      </section>
     );
   }
 

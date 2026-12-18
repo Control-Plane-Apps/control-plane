@@ -8,7 +8,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon } from "~/icons";
 import { useState } from "react";
 
 import { useComposerHandleContext } from "~/composerHandleContext";

@@ -1,5 +1,5 @@
 import type { PullRequestContextMetadata } from "@t3tools/contracts";
-import { CircleDashedIcon, FilmIcon, ImageIcon } from "lucide-react";
+import { CircleDashedIcon, FilmIcon, ImageIcon } from "~/icons";
 import {
   useState,
   type ComponentProps,
