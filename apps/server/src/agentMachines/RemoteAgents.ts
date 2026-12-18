@@ -22,6 +22,7 @@ import {
   type TurnId,
   type PeerMessageLimits,
   DEFAULT_PEER_MESSAGE_LIMITS,
+  REMOTE_AGENT_OUTAGE_GRACE_MS,
   type ModelSelection,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -2043,14 +2044,19 @@ const make = Effect.gen(function* () {
     list: (projectId) =>
       Effect.gen(function* () {
         const records = (yield* list).filter((record) => record.homeProjectId === projectId);
-        return yield* Effect.forEach(records, (record) =>
-          machines.isReachable(record.machineId).pipe(
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        return yield* Effect.forEach(records, (record) => {
+          const inGrace =
+            record.unreachableSince != null &&
+            now - Date.parse(record.unreachableSince) < REMOTE_AGENT_OUTAGE_GRACE_MS;
+          return machines.isReachable(record.machineId).pipe(
             Effect.map((reachable) => ({
               record,
-              phase: reachable || record.state !== "open" ? record.lastPhase : ("stale" as const),
+              phase:
+                reachable || record.state !== "open" || inGrace ? record.lastPhase : ("stale" as const),
             })),
-          ),
-        );
+          );
+        });
       }),
     read,
     verifyRevision: (record, binding) =>
