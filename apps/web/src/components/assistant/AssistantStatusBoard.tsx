@@ -1,85 +1,97 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  type AssistantNeedsYouEntry,
   type AssistantStatusBoard as StatusBoard,
-  statusKindSince,
   countStatusesNeedingUser,
-  type ProjectStatus,
-  STATUS_REFRESH_PROMPT,
-  statusStallMinutesOf,
-  type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { useServerConfigs, useThreadShell } from "~/state/entities";
+import { useThreadShellsForProjectRefs } from "~/state/entities";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { YourMoveActions } from "../status/YourMoveActions";
-import { StatusRowReply } from "../status/StatusRowReply";
-import { AssistantRemoteNeedsYouRow } from "./AssistantRemoteNeedsYouRow";
-import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
-import { RemoteAgentLink } from "../status/StatusRowDetails";
-import { ProjectStatusPanelContent, useMinuteNow } from "../status/ProjectStatusPanel";
-import {
-  groupProjectStatuses,
-  STATUS_GROUP_LABEL,
-  formatStatusAgeShort,
-  recommendationButtonLabel,
-  recommendationKey,
-} from "../status/projectStatus.logic";
-import { StatusRefreshButton } from "../status/StatusRefreshButton";
-import { useStatusRefresh } from "../status/useStatusRefresh";
-import { setComposerReply } from "../chat/composerReplyContext";
-import {
-  remoteStatusReplyTagFor,
-  statusQuestionTagFor,
-  statusReplyTagFor,
-  type StatusReplyTag,
-} from "../status/statusReplyStore";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { ProjectMark } from "../ProjectMark";
+import { DecisionDeck } from "../status/DecisionDeck";
+import { MakeDecisionsButton, ProjectSummary } from "../status/ProjectSummary";
+import { recommendationButtonLabel } from "../status/projectStatus.logic";
+import { decisionEntryKey, useDecisionEntryActions } from "../status/useAllProjectDecisions";
+import { ScrollArea } from "../ui/scroll-area";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
-import { useSendStatusDecision, useSendToThread } from "./useAssistant";
+import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
+import { summaryDecisionQueueAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
 
-// Fork-owned. The Status tab in the Assistant. The Assistant has no board of
-// its own worth reading (its workstreams show under Overview's Working on), so
-// the tab shows one Project's board at a time behind a picker, defaulting to
-// the Project with the most waiting on the user. Every action goes to that
-// Project's coordinator, the same way Overview's Needs you rows do.
+// Fork-owned. The Summary tab in the Assistant: every Project at once, no
+// picker. One "Make decisions" steps through all of their questions, each
+// answered by its own coordinator, and each Project's Summary follows under
+// its name, the Project with the most waiting on the user first.
 
-const boardKey = (board: StatusBoard) => `${board.environmentId}:${board.projectId}`;
+const boardKey = (board: Pick<StatusBoard, "environmentId" | "projectId">) =>
+  `${board.environmentId}:${board.projectId}`;
 
 export function AssistantStatusBoard(props: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly state: AssistantNeedsYouState;
-  readonly onRemoteReply: (tag: StatusReplyTag) => void;
 }) {
-  const storedKey = useAssistantOverviewStore((state) => state.statusProjectKey);
-  const setStoredKey = useAssistantOverviewStore((state) => state.setStatusProjectKey);
-  const options = useMemo(
+  const { boards, liveEnvironmentIds } = props.state;
+  const ordered = useMemo(
     () =>
-      props.state.boards
-        .map((board) => ({
-          board,
-          key: boardKey(board),
-          waiting: countStatusesNeedingUser(board.statuses),
-        }))
+      boards
+        .map((board) => ({ board, waiting: countStatusesNeedingUser(board.statuses) }))
         .toSorted(
           (a, b) =>
             b.waiting - a.waiting || a.board.projectTitle.localeCompare(b.board.projectTitle),
-        ),
-    [props.state.boards],
-  );
-  const selected =
-    options.find((option) => option.key === storedKey)?.board ?? options[0]?.board ?? null;
-  const local =
-    selected && props.state.liveEnvironmentIds.has(selected.environmentId)
-      ? props.projects.find(
-          (project) =>
-            project.id === selected.projectId && project.environmentId === selected.environmentId,
         )
-      : undefined;
+        .map(({ board }) => board),
+    [boards],
+  );
+  const localProjects = useMemo(() => {
+    const byKey = new Map<string, EnvironmentProject>();
+    for (const board of ordered) {
+      if (!liveEnvironmentIds.has(board.environmentId)) continue;
+      const project = props.projects.find(
+        (item) => item.id === board.projectId && item.environmentId === board.environmentId,
+      );
+      if (project) byKey.set(boardKey(board), project);
+    }
+    return byKey;
+  }, [liveEnvironmentIds, ordered, props.projects]);
+  const projectRefs = useMemo(
+    () =>
+      [...localProjects.values()].map((project) =>
+        scopeProjectRef(project.environmentId, project.id),
+      ),
+    [localProjects],
+  );
+  const threads = useThreadShellsForProjectRefs(projectRefs);
+  const threadsByBoard = useMemo(() => {
+    const byKey = new Map<string, (typeof threads)[number][]>();
+    for (const thread of threads) {
+      const key = boardKey({ environmentId: thread.environmentId, projectId: thread.projectId });
+      const list = byKey.get(key);
+      if (list) list.push(thread);
+      else byKey.set(key, [thread]);
+    }
+    return byKey;
+  }, [threads]);
 
-  if (selected === null) {
+  // Overview's rows open this tab on their Project: bring it into view.
+  const focusKey = useAssistantOverviewStore((state) => state.statusProjectKey);
+  useEffect(() => {
+    if (focusKey === null) return;
+    document
+      .querySelector(`[data-summary-project="${CSS.escape(focusKey)}"]`)
+      ?.scrollIntoView({ block: "start" });
+  }, [focusKey]);
+
+  const navigate = useNavigate();
+  const openProjectBoard = (board: StatusBoard) => {
+    const ref = scopeThreadRef(board.environmentId, board.coordinatorThreadId);
+    useRightPanelStore.getState().open(ref, "status");
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+  };
+
+  if (ordered.length === 0) {
     return (
       <p className="px-3 py-4 text-sm text-muted-foreground">
         {props.state.remoteBoardsNotice ??
@@ -89,262 +101,98 @@ export function AssistantStatusBoard(props: {
   }
 
   return (
-    <div
-      className="flex h-full min-h-0 flex-col bg-(--surface)"
+    <section
+      aria-label="Summary"
+      className="flex h-full min-h-0 flex-col bg-(--surface) text-sm"
       data-testid="assistant-status-board"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
-        <Select
-          value={boardKey(selected)}
-          items={Object.fromEntries(
-            options.map((option) => [option.key, option.board.projectTitle]),
-          )}
-          onValueChange={(value) => {
-            if (value) setStoredKey(value);
-          }}
-        >
-          <SelectTrigger size="sm" aria-label="Project" className="w-auto min-w-44">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectPopup>
-            {options.map((option) => (
-              <SelectItem key={option.key} value={option.key}>
-                <span className="flex items-center gap-1.5">
-                  {option.board.projectTitle}
-                  {option.waiting > 0 ? (
-                    <span className="text-xs text-(--you-text) tabular-nums">{option.waiting}</span>
-                  ) : null}
-                </span>
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-        <div className="ms-auto -me-1.5">
-          {local ? <CoordinatorRefresh key={boardKey(selected)} project={local} /> : null}
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="px-5 pt-2">
+          <AllProjectDecisions boards={ordered} liveEnvironmentIds={liveEnvironmentIds} />
         </div>
-      </div>
-      {props.state.remoteBoardsNotice ? (
-        <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
-          {props.state.remoteBoardsNotice}
-        </p>
-      ) : null}
-      <div className="min-h-0 flex-1">
-        {local ? (
-          <CoordinatorBoard key={boardKey(selected)} project={local} />
-        ) : (
-          <RemoteBoard
-            board={selected}
-            peerSupportsActions={
-              props.state.machines.find((m) => m.environmentId === selected.environmentId)
-                ?.statusActions
-            }
-            questionsSupported={
-              !selected.stale &&
-              props.state.machines.some(
-                (m) => m.environmentId === selected.environmentId && m.statusQuestions === true,
-              )
-            }
-            onReply={props.onRemoteReply}
-            refresh={props.state.refresh}
-          />
-        )}
-      </div>
-    </div>
+        {props.state.remoteBoardsNotice ? (
+          <p role="status" className="px-5 pt-3 text-xs text-muted-foreground">
+            {props.state.remoteBoardsNotice}
+          </p>
+        ) : null}
+        {ordered.map((board) => {
+          const key = boardKey(board);
+          const local = localProjects.get(key);
+          return (
+            <div key={key} data-summary-project={key}>
+              <div className="flex min-w-0 items-center gap-2 px-5 pt-4 text-[13px] leading-5 font-medium text-(--text)">
+                <ProjectMark
+                  project={{ id: board.projectId, title: board.projectTitle, mark: board.mark }}
+                  className="size-4 shrink-0"
+                />
+                <span className="min-w-0 truncate">{board.projectTitle}</span>
+                {local ? null : (
+                  <span className="shrink-0 font-normal text-(--text-3)">
+                    {board.machineLabel}
+                    {board.stale ? " · last known" : ""}
+                  </span>
+                )}
+              </div>
+              <ProjectSummary
+                statuses={board.statuses}
+                coordinatorThreadId={board.coordinatorThreadId}
+                threads={threadsByBoard.get(key) ?? []}
+                {...(local ? { onOpenBoard: () => openProjectBoard(board) } : {})}
+              />
+            </div>
+          );
+        })}
+      </ScrollArea>
+    </section>
   );
 }
 
-function RemoteBoard({
-  board,
-  peerSupportsActions,
-  questionsSupported,
-  onReply,
-  refresh,
-}: {
-  board: StatusBoard;
-  peerSupportsActions: boolean | undefined;
-  questionsSupported: boolean;
-  onReply: (tag: StatusReplyTag) => void;
-  refresh: () => void;
+/** Make decisions for the Assistant: every Project's questions, none of them its own. */
+function AllProjectDecisions(props: {
+  readonly boards: ReadonlyArray<StatusBoard>;
+  readonly liveEnvironmentIds: ReadonlySet<StatusBoard["environmentId"]>;
 }) {
-  const now = useMinuteNow();
-  const groups = groupProjectStatuses(board.statuses);
-  return (
-    <div className="h-full space-y-3 overflow-y-auto p-3">
-      <p className="text-xs text-muted-foreground">
-        {board.machineLabel}
-        {board.stale ? " · Last known board" : ""}
-      </p>
-      {groups.map(({ group, statuses }) => (
-        <section key={group}>
-          <h3 className="mb-1.5 text-xs font-semibold">
-            {STATUS_GROUP_LABEL[group]}{" "}
-            <span className="text-muted-foreground">{statuses.length}</span>
-          </h3>
-          <ul className="divide-y rounded-lg border border-border">
-            {statuses.map((status) => {
-              const ask = () => onReply(statusQuestionTagFor(status, board));
-              if (group === "decide" && status.decision) {
-                const entry = { ...board, status: { ...status, decision: status.decision } };
-                return (
-                  <AssistantRemoteNeedsYouRow
-                    key={status.id}
-                    item={entry}
-                    first
-                    now={now}
-                    onReply={() => onReply(remoteStatusReplyTagFor(entry))}
-                    {...(questionsSupported ? { onQuestion: ask } : {})}
-                  />
-                );
-              }
-              return (
-                <li key={status.id} className="group/row space-y-1.5 p-2.5">
-                  <div className="flex items-center">
-                    <p className="min-w-0 flex-1 text-sm font-medium">{status.title}</p>
-                    {group === "your-move" && questionsSupported && (
-                      <div className="relative flex h-0 items-center">
-                        <StatusRowReply title={status.title} onReply={ask} />
-                      </div>
-                    )}
-                  </div>
-                  <p
-                    className={
-                      group === "waiting"
-                        ? "text-xs text-warning-foreground"
-                        : "text-xs text-muted-foreground"
-                    }
-                  >
-                    {group === "waiting"
-                      ? `${status.waitingOn ?? status.summary} · ${formatStatusAgeShort(statusKindSince(status), now)}`
-                      : (status.action ?? status.summary)}
-                  </p>
-                  {group === "your-move" ? (
-                    <YourMoveActions
-                      environmentId={board.environmentId}
-                      projectId={board.projectId}
-                      coordinatorThreadId={board.coordinatorThreadId}
-                      status={status}
-                      machineLabel={board.machineLabel}
-                      peerSupportsActions={peerSupportsActions}
-                      stale={board.stale}
-                      onChanged={refresh}
-                    />
-                  ) : null}
-                  {status.detail || status.remoteAgents?.length ? (
-                    <details className="text-xs text-muted-foreground">
-                      <summary>Details</summary>
-                      {status.detail}
-                      {status.remoteAgents?.map((agent) => (
-                        <div key={agent.threadId}>
-                          <RemoteAgentLink agent={agent} now={now} />
-                        </div>
-                      ))}
-                    </details>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      ))}
-      {!groups.length ? <p className="text-sm text-muted-foreground">Nothing open.</p> : null}
-    </div>
-  );
-}
-
-/**
- * The refresh icon for the selected Project's coordinator. It sends through
- * the same cross-server path as Overview's rows, so a Project on another
- * machine is reached the same way; it is disabled while that machine is away.
- */
-function CoordinatorRefresh({ project }: { project: EnvironmentProject }) {
-  const send = useSendToThread();
-  const coordinatorId = project.assistant!.coordinatorThreadId as ThreadId;
-  const coordinatorRef = useMemo(
-    () => scopeThreadRef(project.environmentId, coordinatorId),
-    [coordinatorId, project.environmentId],
-  );
-  const coordinator = useThreadShell(coordinatorRef);
-  const runtimeMode = coordinator?.runtimeMode ?? null;
-  const request = useCallback(
-    () =>
-      runtimeMode === null
-        ? Promise.resolve(false)
-        : send({
-            environmentId: project.environmentId,
-            threadId: coordinatorId,
-            text: STATUS_REFRESH_PROMPT,
-            runtimeMode,
-          }),
-    [coordinatorId, project.environmentId, runtimeMode, send],
-  );
-  const refresh = useStatusRefresh({
-    environmentId: project.environmentId,
-    statuses: project.assistant?.statuses,
-    send: request,
-  });
-  return <StatusRefreshButton refresh={refresh} />;
-}
-
-function CoordinatorBoard({ project }: { project: EnvironmentProject }) {
-  const navigate = useNavigate();
-  const serverConfig = useServerConfigs().get(project.environmentId) ?? null;
-  const coordinatorId = project.assistant!.coordinatorThreadId as ThreadId;
-  const coordinatorRef = useMemo(
-    () => scopeThreadRef(project.environmentId, coordinatorId),
-    [coordinatorId, project.environmentId],
-  );
-  const submitDecision = useSendStatusDecision();
-  // Answers sent from here this session; the row reads as pending
-  // until the coordinator records the answer.
+  const actions = useDecisionEntryActions(props.liveEnvironmentIds);
   const [sent, setSent] = useState<ReadonlySet<string>>(() => new Set());
-
-  const openCoordinator = (tag: StatusReplyTag) => {
-    setComposerReply(scopedThreadKey(coordinatorRef), {
-      kind: "status",
-      tag,
-    });
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(coordinatorRef),
-    });
-  };
-
-  const answer = async (status: ProjectStatus, label: string) => {
-    const decision = status.decision;
-    if (!decision || decision.answeredAt !== undefined) return;
-    const key = recommendationKey(status, decision);
-    if (sent.has(key)) return;
-    setSent((current) => new Set(current).add(key));
-    const ok = await submitDecision(project, status, label);
-    if (!ok) {
-      setSent((current) => {
-        const next = new Set(current);
-        next.delete(key);
-        return next;
-      });
-    }
-  };
-
-  if (serverConfig?.environment.capabilities.projectStatus !== true) {
-    return (
-      <p className="px-3 py-4 text-sm text-muted-foreground">
-        This Project's server has no Status board.
-      </p>
+  const [round, setRound] = useState<{ readonly answered: number } | null>(null);
+  const queue = summaryDecisionQueueAcrossProjects(props.boards).filter(
+    (entry) => !sent.has(decisionEntryKey(entry)),
+  );
+  const current = round === null ? null : (queue[0] ?? null);
+  const answer = async (entry: AssistantNeedsYouEntry, label: string) => {
+    const key = decisionEntryKey(entry);
+    setSent((existing) => new Set(existing).add(key));
+    // The round ends with its last decision, so a later one does not reopen it.
+    setRound((existing) =>
+      existing === null || queue.length <= 1 ? null : { answered: existing.answered + 1 },
     );
-  }
-
+    if (await actions.answer(entry, label)) return;
+    setSent((existing) => {
+      const next = new Set(existing);
+      next.delete(key);
+      return next;
+    });
+  };
   return (
-    <ProjectStatusPanelContent
-      threadRef={coordinatorRef}
-      project={project}
-      stallMinutes={statusStallMinutesOf(serverConfig.settings?.statusStallMinutes)}
-      onReply={(status) => openCoordinator(statusReplyTagFor(status))}
-      onQuestion={(status) => openCoordinator(statusQuestionTagFor(status))}
-      onAskForUpdate={(status) => openCoordinator(statusReplyTagFor(status))}
-      onGoWithRecommendation={(status) => {
-        if (status.decision) void answer(status, recommendationButtonLabel(status.decision));
-      }}
-      sentRecommendations={sent}
-    />
+    <>
+      <MakeDecisionsButton
+        count={queue.length}
+        open={current !== null}
+        onToggle={() => setRound((existing) => (existing === null ? { answered: 0 } : null))}
+      />
+      {current !== null && round !== null ? (
+        <DecisionDeck
+          status={current.status}
+          project={{ id: current.projectId, title: current.projectTitle, mark: current.mark }}
+          position={round.answered + 1}
+          total={round.answered + queue.length}
+          sending={false}
+          disabled={current.stale}
+          onAnswer={(status) => void answer(current, recommendationButtonLabel(status.decision!))}
+          onOther={() => actions.other(current)}
+          onClose={() => setRound(null)}
+        />
+      ) : null}
+    </>
   );
 }

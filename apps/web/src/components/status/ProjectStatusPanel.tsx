@@ -8,6 +8,7 @@ import {
   answeredLabel,
   statusKindSince,
   PROJECT_STATUS_QUESTION_MAX,
+  type AssistantNeedsYouEntry,
   type ProjectStatus,
   type ScopedThreadRef,
   statusStallMinutesOf,
@@ -17,10 +18,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
-import {
-  nextSummaryDecision,
-  summaryDecisionQueue,
-} from "@t3tools/client-runtime/state/projectSummary";
+import { nextSummaryDecision } from "@t3tools/client-runtime/state/projectSummary";
 import { ChevronLeftIcon, ChevronRightIcon, ListTodoIcon } from "~/icons";
 import { useEffect, useId, useMemo, useState } from "react";
 
@@ -54,6 +52,11 @@ import {
 import { PhaseApprovalAction } from "./PhaseApprovalAction";
 import { StatusRefreshButton } from "./StatusRefreshButton";
 import { useStatusRefresh } from "./useStatusRefresh";
+import {
+  decisionEntryKey,
+  useAllProjectDecisions,
+  useDecisionEntryActions,
+} from "./useAllProjectDecisions";
 import { useQueuedMessages } from "../../queuedMessageStore";
 import { useTasks } from "../../state/tasks";
 
@@ -174,15 +177,35 @@ export function ProjectStatusPanelContent(
     if (statusId !== undefined) setExpanded(new Set([statusId]));
     setView("board");
   };
+  // Make decisions covers every Project. This Project's decisions keep the
+  // thread's own answer path; the rest go to their own coordinators.
+  const allDecisions = useAllProjectDecisions();
+  const entryActions = useDecisionEntryActions(allDecisions.liveEnvironmentIds);
+  const [elsewhereSent, setElsewhereSent] = useState<ReadonlySet<string>>(() => new Set());
+  const isHere = (entry: AssistantNeedsYouEntry) =>
+    entry.environmentId === project.environmentId && entry.projectId === project.id;
+  const isEntryPending = (entry: AssistantNeedsYouEntry) =>
+    isHere(entry)
+      ? isRecommendationPending({
+          status: entry.status,
+          queue: queuedMessages,
+          sentKeys: props.sentRecommendations,
+        })
+      : elsewhereSent.has(decisionEntryKey(entry));
   const decisions = useDecisionRound({
-    statuses: project.assistant?.statuses ?? [],
-    isPending: (status) =>
-      isRecommendationPending({
-        status,
-        queue: queuedMessages,
-        sentKeys: props.sentRecommendations,
-      }),
+    entries: allDecisions.queue,
+    isPending: isEntryPending,
   });
+  const answerElsewhere = async (entry: AssistantNeedsYouEntry, label: string) => {
+    const key = decisionEntryKey(entry);
+    setElsewhereSent((current) => new Set(current).add(key));
+    if (await entryActions.answer(entry, label)) return;
+    setElsewhereSent((current) => {
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  };
   const toggleRow = (id: string) =>
     setExpanded((current) => {
       const next = new Set(current);
@@ -196,22 +219,25 @@ export function ProjectStatusPanelContent(
     project.environmentId === threadRef.environmentId ? (
       <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
     ) : null;
+  const current = decisions.current;
   const deck =
-    decisions.current !== null ? (
+    current !== null ? (
       <DecisionDeck
-        status={decisions.current}
+        status={current.status}
+        project={{ id: current.projectId, title: current.projectTitle, mark: current.mark }}
         position={decisions.position}
         total={decisions.total}
-        sending={isRecommendationPending({
-          status: decisions.current,
-          queue: queuedMessages,
-          sentKeys: props.sentRecommendations,
-        })}
+        sending={isEntryPending(current)}
+        disabled={current.stale}
         onAnswer={(status) => {
-          props.onGoWithRecommendation(status);
-          decisions.answered(status.id);
+          if (isHere(current)) props.onGoWithRecommendation(status);
+          else if (status.decision)
+            void answerElsewhere(current, recommendationButtonLabel(status.decision));
+          decisions.answered(decisionEntryKey(current));
         }}
-        onOther={props.onReply}
+        onOther={(status) =>
+          isHere(current) ? props.onReply(status) : entryActions.other(current)
+        }
         onClose={decisions.close}
       />
     ) : null;
@@ -221,7 +247,8 @@ export function ProjectStatusPanelContent(
       <section aria-label="Summary" className="flex h-full min-h-0 flex-col bg-(--surface) text-sm">
         <ScrollArea className="min-h-0 flex-1">
           <ProjectSummary
-            project={project}
+            statuses={project.assistant?.statuses ?? []}
+            coordinatorThreadId={project.assistant?.coordinatorThreadId ?? null}
             threads={threads}
             decisionCount={decisions.count}
             decisionsOpen={decisions.open}
@@ -310,13 +337,14 @@ export function ProjectStatusPanelContent(
 }
 
 /**
- * One round of "Make decisions": the questions open when it started plus any
- * that arrive, answered one at a time. Answering (here, in the thread, or on
- * another device) moves on to the next; the round ends when none are left.
+ * One round of "Make decisions" across every Project: the questions open when
+ * it started plus any that arrive, answered one at a time. Answering (here, in
+ * a thread, or on another device) moves on to the next; the round ends when
+ * none are left.
  */
 function useDecisionRound(input: {
-  readonly statuses: ReadonlyArray<ProjectStatus>;
-  readonly isPending: (status: ProjectStatus) => boolean;
+  readonly entries: ReadonlyArray<AssistantNeedsYouEntry>;
+  readonly isPending: (entry: AssistantNeedsYouEntry) => boolean;
 }) {
   const [round, setRound] = useState<{
     readonly order: ReadonlyArray<string>;
@@ -324,24 +352,20 @@ function useDecisionRound(input: {
     readonly answeredIds: ReadonlySet<string>;
   } | null>(null);
   const answeredIds = round?.answeredIds;
-  const queue = summaryDecisionQueue(input.statuses).filter(
-    (status) => !input.isPending(status) && !(answeredIds?.has(status.id) ?? false),
-  );
-  const queueIds = new Set(queue.map((status) => status.id));
+  const queue = input.entries
+    .map((entry) => ({ id: decisionEntryKey(entry), entry }))
+    .filter(({ id, entry }) => !input.isPending(entry) && !(answeredIds?.has(id) ?? false));
+  const queueIds = new Set(queue.map((item) => item.id));
   const current =
     round === null
       ? null
-      : (queue.find((status) => status.id === round.currentId) ??
+      : (queue.find((item) => item.id === round.currentId) ??
         nextSummaryDecision(queue, round.currentId, round.order));
   const done = round === null ? 0 : round.order.filter((id) => !queueIds.has(id)).length;
   const start = () => {
     const first = queue[0];
     if (first === undefined) return;
-    setRound({
-      order: queue.map((status) => status.id),
-      currentId: first.id,
-      answeredIds: new Set(),
-    });
+    setRound({ order: queue.map((item) => item.id), currentId: first.id, answeredIds: new Set() });
   };
   const close = () => setRound(null);
   // A round with nothing left to answer is over.
@@ -349,17 +373,17 @@ function useDecisionRound(input: {
   return {
     open,
     count: queue.length,
-    current,
+    current: current?.entry ?? null,
     position: done + 1,
     total: done + queue.length,
     toggle: () => (open ? close() : start()),
     close,
-    answered: (statusId: string) =>
+    answered: (id: string) =>
       setRound((existing) => {
         if (existing === null) return existing;
-        const answered = new Set(existing.answeredIds).add(statusId);
-        const remaining = queue.filter((status) => !answered.has(status.id));
-        const next = nextSummaryDecision(remaining, statusId, existing.order);
+        const answered = new Set(existing.answeredIds).add(id);
+        const remaining = queue.filter((item) => !answered.has(item.id));
+        const next = nextSummaryDecision(remaining, id, existing.order);
         if (next === null) return null;
         return {
           order: existing.order.includes(next.id) ? existing.order : [...existing.order, next.id],

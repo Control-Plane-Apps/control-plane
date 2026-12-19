@@ -1,4 +1,4 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   askAnswerMessageIds,
   collectAskCards,
@@ -20,10 +20,7 @@ import { describeCadence } from "@t3tools/shared/schedules";
 import { useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
-import { useComposerHandleContext } from "~/composerHandleContext";
-import { setComposerReply } from "../chat/composerReplyContext";
 import { useMemoryInbox } from "../settings/useMemoryInbox";
-import type { StatusReplyTag } from "../status/statusReplyStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
@@ -76,7 +73,6 @@ export function useAssistantChatChrome(input: {
   const { project, environmentId, threadId } = input;
   const enabled = project !== null && environmentId !== null && isGlobalAssistant(project);
   const navigate = useNavigate();
-  const composer = useComposerHandleContext();
   const projects = useProjects();
   const send = useSendToThread();
   const inboxKey = `${environmentId}:${threadId}`;
@@ -228,11 +224,6 @@ export function useAssistantChatChrome(input: {
     )?.mark,
     onOpen: () => openBoard(board),
   }));
-  const replyToRemote = (tag: StatusReplyTag) => {
-    setComposerReply(scopedThreadKey(ref), { kind: "status", tag });
-    composer?.current?.focusAtEnd();
-  };
-
   const todayHome = (
     <AssistantTodayEmpty
       kind={threadId === coordinatorId ? "today" : "channel"}
@@ -289,13 +280,7 @@ export function useAssistantChatChrome(input: {
         memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
       />
     ),
-    statusBoard: (
-      <AssistantStatusBoard
-        projects={projects}
-        state={needsYouState}
-        onRemoteReply={replyToRemote}
-      />
-    ),
+    statusBoard: <AssistantStatusBoard projects={projects} state={needsYouState} />,
     emptyTimeline: todayHome,
     inbox: homeCoversChat ? todayHome : null,
     hiddenMessageIds,

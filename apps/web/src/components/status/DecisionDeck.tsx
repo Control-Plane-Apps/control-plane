@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { create } from "zustand";
 
 import { cn } from "../../lib/utils";
+import { ProjectMark } from "../ProjectMark";
 import { recommendationButtonLabel } from "./projectStatus.logic";
 
 // "Make decisions": one question at a time in a card above the composer.
@@ -31,6 +32,14 @@ export function DecisionDeckSlot({ className }: { readonly className?: string })
 
 export function DecisionDeck(props: {
   readonly status: ProjectStatus;
+  /** The decision's own Project: Make decisions steps through every Project. */
+  readonly project?: {
+    readonly id: string;
+    readonly title: string;
+    readonly mark?: string | undefined;
+  };
+  /** The decision's machine is unreachable, so it cannot be answered from here. */
+  readonly disabled?: boolean;
   /** 1-based position in this round of decisions. */
   readonly position: number;
   readonly total: number;
@@ -56,6 +65,12 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
       aria-label="Needs you"
       className="surface-card flex w-full flex-col gap-3.5 rounded-composer pt-[15px] pe-2.5 pb-2.5 ps-[18px]"
     >
+      {props.project ? (
+        <div className="-mb-2 flex min-w-0 items-center gap-1.5 pe-2 text-[13px] leading-[18px] text-(--text-3)">
+          <ProjectMark project={props.project} className="size-4 shrink-0" />
+          <span className="min-w-0 truncate">{props.project.title}</span>
+        </div>
+      ) : null}
       <div className="flex gap-2 pe-2">
         <h2 className="m-0 min-w-0 flex-1 text-sm leading-[21px] font-semibold text-(--text)">
           {decision.question}
@@ -78,7 +93,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
       <div className="flex items-center gap-1">
         <button
           type="button"
-          disabled={props.sending}
+          disabled={props.sending || props.disabled === true}
           aria-label={`${label}, the recommended answer to ${status.title}`}
           onClick={() => props.onAnswer(status)}
           className="h-8 max-w-full cursor-pointer truncate rounded-pill bg-(--primary) px-3.5 text-[13px] leading-[18px] font-medium whitespace-nowrap text-(--on-primary) hover:opacity-90 disabled:cursor-default disabled:opacity-60"
@@ -88,6 +103,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         <button
           type="button"
           aria-label={`Other answer to ${status.title}`}
+          disabled={props.disabled === true}
           onClick={() => props.onOther(status)}
           className={ghostPill}
         >

@@ -1,7 +1,4 @@
-import type {
-  EnvironmentProject,
-  EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   activeSummaryPullRequests,
   groupSummaryWaiting,
@@ -27,26 +24,31 @@ import { ProjectMark } from "../ProjectMark";
 const AGENT_MARKS_MAX = 4;
 
 export interface ProjectSummaryProps {
-  readonly project: EnvironmentProject;
+  /** The Project's Status board; every section below comes from it. */
+  readonly statuses: ReadonlyArray<ProjectStatus>;
+  readonly coordinatorThreadId: string | null;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
-  /** Unanswered decisions not already on their way. */
-  readonly decisionCount: number;
-  readonly decisionsOpen: boolean;
-  readonly onToggleDecisions: () => void;
-  /** Opens the full board, optionally with one row expanded. */
-  readonly onOpenBoard: (statusId?: string) => void;
+  /**
+   * Unanswered decisions across every Project, not already on their way.
+   * Absent where the caller draws Make decisions itself (the Assistant).
+   */
+  readonly decisionCount?: number;
+  readonly decisionsOpen?: boolean;
+  readonly onToggleDecisions?: () => void;
+  /** Opens the full board, optionally with one row expanded. Rows are inert without it. */
+  readonly onOpenBoard?: (statusId?: string) => void;
   readonly children?: ReactNode;
 }
 
 export function ProjectSummary(props: ProjectSummaryProps) {
-  const { project, threads } = props;
-  const statuses: ReadonlyArray<ProjectStatus> = project.assistant?.statuses ?? [];
+  const { statuses, threads, coordinatorThreadId } = props;
+  const openBoard = props.onOpenBoard;
   const working = useMemo(() => summaryWorking(statuses), [statuses]);
   const needsYou = useMemo(() => summaryNeedsYou(statuses), [statuses]);
   const waiting = useMemo(() => groupSummaryWaiting(statuses), [statuses]);
   const agents = useMemo(
-    () => summaryAgents(threads, project.assistant?.coordinatorThreadId ?? null),
-    [project.assistant?.coordinatorThreadId, threads],
+    () => summaryAgents(threads, coordinatorThreadId),
+    [coordinatorThreadId, threads],
   );
   const pullRequests = useMemo(() => summaryPullRequests(threads), [threads]);
   const activePullRequests = useMemo(() => activeSummaryPullRequests(pullRequests), [pullRequests]);
@@ -63,23 +65,12 @@ export function ProjectSummary(props: ProjectSummaryProps) {
   return (
     <div className="flex flex-col gap-5 px-5 pt-2 pb-5 text-[13px] leading-5">
       {props.children}
-      {props.decisionCount > 0 || props.decisionsOpen ? (
-        <div>
-          <button
-            type="button"
-            aria-expanded={props.decisionsOpen}
-            onClick={props.onToggleDecisions}
-            className={cn(
-              "flex h-8 cursor-pointer items-center gap-2 rounded-pill ps-3.5 pe-3 font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-              props.decisionsOpen
-                ? "bg-(--selected) text-(--text)"
-                : "bg-(--primary) text-(--on-primary) hover:opacity-90",
-            )}
-          >
-            Make decisions
-            <span className="font-normal tabular-nums opacity-60">{props.decisionCount}</span>
-          </button>
-        </div>
+      {props.onToggleDecisions ? (
+        <MakeDecisionsButton
+          count={props.decisionCount ?? 0}
+          open={props.decisionsOpen === true}
+          onToggle={props.onToggleDecisions}
+        />
       ) : null}
       {sections.map((section) => {
         switch (section) {
@@ -87,12 +78,14 @@ export function ProjectSummary(props: ProjectSummaryProps) {
             return (
               <SummarySection key={section} title="Needs you" count={needsYou.length}>
                 {needsYou.slice(0, SUMMARY_SECTION_LIMIT).map((status) => (
-                  <SummaryRow key={status.id} onClick={() => props.onOpenBoard(status.id)}>
+                  <SummaryRow key={status.id} onClick={openBoard && (() => openBoard(status.id))}>
                     <span className="min-w-0 flex-1 truncate">{status.title}</span>
                   </SummaryRow>
                 ))}
                 {needsYou.length > SUMMARY_SECTION_LIMIT ? (
-                  <ViewAllRow onClick={() => props.onOpenBoard()} />
+                  openBoard ? (
+                    <ViewAllRow onClick={() => openBoard()} />
+                  ) : null
                 ) : null}
               </SummarySection>
             );
@@ -100,14 +93,16 @@ export function ProjectSummary(props: ProjectSummaryProps) {
             return (
               <SummarySection key={section} title="Working" count={working.length}>
                 {working.slice(0, SUMMARY_SECTION_LIMIT).map((status) => (
-                  <SummaryRow key={status.id} onClick={() => props.onOpenBoard(status.id)}>
+                  <SummaryRow key={status.id} onClick={openBoard && (() => openBoard(status.id))}>
                     <span className="min-w-0 flex-1 truncate">
                       <span className="text-shimmer">{status.title}</span>
                     </span>
                   </SummaryRow>
                 ))}
                 {working.length > SUMMARY_SECTION_LIMIT ? (
-                  <ViewAllRow onClick={() => props.onOpenBoard()} />
+                  openBoard ? (
+                    <ViewAllRow onClick={() => openBoard()} />
+                  ) : null
                 ) : null}
               </SummarySection>
             );
@@ -117,14 +112,16 @@ export function ProjectSummary(props: ProjectSummaryProps) {
                 {waiting.slice(0, SUMMARY_SECTION_LIMIT).map((group) => (
                   <SummaryRow
                     key={group.label}
-                    onClick={() => props.onOpenBoard(group.statusIds[0])}
+                    onClick={openBoard && (() => openBoard(group.statusIds[0]))}
                   >
                     <span className="min-w-0 flex-1 truncate">{group.label}</span>
                     <span className="shrink-0 text-(--text-3) tabular-nums">{group.count}</span>
                   </SummaryRow>
                 ))}
                 {waiting.length > SUMMARY_SECTION_LIMIT ? (
-                  <ViewAllRow onClick={() => props.onOpenBoard()} />
+                  openBoard ? (
+                    <ViewAllRow onClick={() => openBoard()} />
+                  ) : null
                 ) : null}
               </SummarySection>
             );
@@ -191,11 +188,47 @@ function SummarySection(props: {
 const rowClassName =
   "-mx-2 flex min-h-8 w-[calc(100%+1rem)] cursor-pointer items-center gap-2.5 rounded-row px-2 text-start text-(--text) hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
-function SummaryRow(props: { readonly onClick: () => void; readonly children: ReactNode }) {
+function SummaryRow(props: {
+  readonly onClick: (() => void) | undefined;
+  readonly children: ReactNode;
+}) {
+  if (props.onClick === undefined)
+    return (
+      <div className={cn(rowClassName, "cursor-default hover:bg-transparent")}>
+        {props.children}
+      </div>
+    );
   return (
     <button type="button" className={rowClassName} onClick={props.onClick}>
       {props.children}
     </button>
+  );
+}
+
+/** The black "Make decisions  N" pill; hidden while nothing is waiting and the deck is closed. */
+export function MakeDecisionsButton(props: {
+  readonly count: number;
+  readonly open: boolean;
+  readonly onToggle: () => void;
+}) {
+  if (props.count === 0 && !props.open) return null;
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+        className={cn(
+          "flex h-8 cursor-pointer items-center gap-2 rounded-pill ps-3.5 pe-3 font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+          props.open
+            ? "bg-(--selected) text-(--text)"
+            : "bg-(--primary) text-(--on-primary) hover:opacity-90",
+        )}
+      >
+        Make decisions
+        <span className="font-normal tabular-nums opacity-60">{props.count}</span>
+      </button>
+    </div>
   );
 }
 

@@ -1,4 +1,8 @@
-import type { ProjectStatus, ThreadPullRequestLink } from "@t3tools/contracts";
+import type {
+  AssistantStatusBoard,
+  ProjectStatus,
+  ThreadPullRequestLink,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,7 +13,9 @@ import {
   groupSummaryWaiting,
   nextSummaryDecision,
   summaryDecisionCount,
+  summaryDecisionCountAcrossProjects,
   summaryDecisionQueue,
+  summaryDecisionQueueAcrossProjects,
   summaryAgents,
   summaryNeedsYou,
   summaryPullRequests,
@@ -294,5 +300,60 @@ describe("agent summary", () => {
       ["font", "done"],
       ["snapshot", "done"],
     ]);
+  });
+});
+
+describe("decisions across Projects", () => {
+  const board = (projectId: string, statuses: ProjectStatus[]): AssistantStatusBoard =>
+    ({
+      environmentId: "env",
+      machineLabel: "Mac",
+      projectId,
+      projectTitle: `Project ${projectId}`,
+      coordinatorThreadId: `${projectId}-coordinator`,
+      stale: false,
+      statuses,
+    }) as unknown as AssistantStatusBoard;
+  const open = (id: string, openedAt: string) =>
+    status(id, { state: "needs-you", kind: "decide", decision: decision({ openedAt }) });
+  const boards = [
+    board("a", [
+      open("a1", "2026-12-18T09:00:00.000Z"),
+      status("a2", { state: "needs-you", kind: "your-move" }),
+      status("a3", {
+        state: "needs-you",
+        kind: "decide",
+        decision: decision({ answeredAt: AT, answer: "Yes" }),
+      }),
+    ]),
+    board("b", [open("b1", "2026-12-18T11:00:00.000Z")]),
+    board("c", []),
+  ];
+
+  it("steps through every Project's open decisions, each with its own Project", () => {
+    const queue = summaryDecisionQueueAcrossProjects(boards);
+    expect(queue.map((entry) => [entry.projectId, entry.status.id])).toEqual([
+      ["b", "b1"],
+      ["a", "a1"],
+    ]);
+    expect(queue[0]?.projectTitle).toBe("Project b");
+    expect(queue[0]?.coordinatorThreadId).toBe("b-coordinator");
+  });
+
+  it("gives the badge exactly the queue's length, the sum of each Project's count", () => {
+    expect(summaryDecisionCountAcrossProjects(boards)).toBe(
+      summaryDecisionQueueAcrossProjects(boards).length,
+    );
+    expect(summaryDecisionCountAcrossProjects(boards)).toBe(
+      boards.reduce((total, item) => total + summaryDecisionCount(item.statuses), 0),
+    );
+    expect(summaryDecisionCountAcrossProjects([])).toBe(0);
+  });
+
+  it("leaves a Project's own sections filtered to that Project", () => {
+    expect(summaryNeedsYou(boards[0]!.statuses).map((item) => item.id)).toEqual(["a2"]);
+    expect(summaryWorking(boards[0]!.statuses).map((item) => item.id)).toEqual(["a3"]);
+    expect(summaryNeedsYou(boards[1]!.statuses)).toEqual([]);
+    expect(summaryDecisionQueue(boards[1]!.statuses).map((item) => item.id)).toEqual(["b1"]);
   });
 });

@@ -4,8 +4,8 @@ import {
   type ThreadId,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
+import { useAllProjectDecisionCount } from "../status/useAllProjectDecisions";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { summaryDecisionCount } from "@t3tools/client-runtime/state/projectSummary";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
@@ -62,8 +62,8 @@ interface ChatHeaderProps {
   /** Toggles the Project's Status panel; absent when its server has no Status board. */
   onToggleStatus?: (() => void) | undefined;
   /**
-   * Ignored: the Summary badge counts the Project's decisions itself
-   * (summaryDecisionCount), so it matches "Make decisions".
+   * Ignored: the Summary badge counts every Project's decisions itself
+   * (summaryDecisionCountAcrossProjects), so it matches "Make decisions".
    */
   statusNeedsCount?: number | undefined;
   statusNeedsCountStale?: boolean | undefined;
@@ -135,6 +135,7 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+  const allProjectDecisionCount = useAllProjectDecisionCount();
   const projectCrumbLabel = onOpenCoordinator
     ? `Open ${activeProjectName}`
     : `New thread in ${activeProjectName}`;
@@ -399,7 +400,7 @@ export const ChatHeader = memo(function ChatHeader({
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
         {onToggleStatus ? (
           <ProjectStatusButton
-            needsCount={summaryDecisionCount(activeProject?.assistant?.statuses)}
+            needsCount={allProjectDecisionCount}
             stale={statusNeedsCountStale}
             open={statusOpen}
             onToggle={onToggleStatus}

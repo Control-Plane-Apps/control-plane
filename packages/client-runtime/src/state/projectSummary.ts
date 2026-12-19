@@ -5,7 +5,11 @@ import {
   type ProjectStatus,
   type OrchestrationThreadShell,
   type ThreadPullRequestLink,
+  type AssistantNeedsYouEntry,
+  type AssistantStatusBoard,
 } from "@t3tools/contracts";
+
+import { selectAssistantDecisions } from "./assistantHome.ts";
 
 import type { AgentPanelModel, RuntimeSubagentStatus } from "./subagentRuntime.ts";
 import { resolveSidebarThreadStatus } from "./threadStatus.ts";
@@ -38,6 +42,24 @@ export function summaryDecisionCount(
   statuses: ReadonlyArray<SummaryStatus> | null | undefined,
 ): number {
   return statuses == null ? 0 : summaryDecisionQueue(statuses).length;
+}
+
+/**
+ * Every Project's open decisions: what "Make decisions" steps through and what
+ * the Summary badge counts, on every client and every Project's Summary. Same
+ * rule as `summaryDecisionQueue` per board, ordered like the Assistant's list.
+ */
+export function summaryDecisionQueueAcrossProjects(
+  boards: ReadonlyArray<AssistantStatusBoard>,
+): ReadonlyArray<AssistantNeedsYouEntry> {
+  return selectAssistantDecisions(boards);
+}
+
+/** The Summary button's badge: always the length of the queue above. */
+export function summaryDecisionCountAcrossProjects(
+  boards: ReadonlyArray<AssistantStatusBoard>,
+): number {
+  return summaryDecisionQueueAcrossProjects(boards).length;
 }
 
 /**
