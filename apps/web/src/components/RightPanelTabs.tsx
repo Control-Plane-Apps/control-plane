@@ -1253,7 +1253,8 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           className="min-w-0 flex-1 rounded-none"
           data-right-panel-tab-list
         >
-          <div className="flex h-full w-max min-w-full items-center gap-1">
+          {/* pr-1 leaves room for the trailing + button's focus ring inside the clipped scroll viewport. */}
+          <div className="flex h-full w-max min-w-full items-center gap-1 pr-1">
             {props.surfaces.map((surface) => {
               const active = surface.id === props.activeSurfaceId;
               const pending = props.pendingSurfaceIds.has(surface.id);
@@ -1278,7 +1279,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   <h1
                     key={surface.id}
                     onContextMenu={(event) => void handleTabContextMenu(event, surface)}
-                    className="m-0 min-w-0 flex-1 truncate pl-1.5 text-sm leading-5 font-medium text-foreground"
+                    className="m-0 min-w-0 truncate pl-1.5 text-sm leading-5 font-medium text-foreground"
                   >
                     {title}
                   </h1>
