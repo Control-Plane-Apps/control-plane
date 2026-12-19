@@ -346,18 +346,25 @@ export function AssistantStatusBoard(props: {
 
 /**
  * Machines whose items may be missing: those the home server can't reach,
- * or the home server itself when the Summary query failed.
+ * the machine of any Project only seen as a last known copy, or the home
+ * server itself when the Summary query failed. A machine this client reaches
+ * directly is never named. Matches the phone's summaryUnreachableLabels.
  */
-function unreachableMachineLabels(
-  state: AssistantNeedsYouState,
+export function unreachableMachineLabels(
+  state: Pick<AssistantNeedsYouState, "boards" | "failed" | "liveEnvironmentIds" | "machines">,
   homeLabel: string | undefined,
 ): ReadonlyArray<string> {
-  const labels = state.machines
-    .filter(
-      (machine) =>
-        machine.state !== "online" && !state.liveEnvironmentIds.has(machine.environmentId),
-    )
-    .map((machine) => machine.label);
+  const labels = [
+    ...state.machines
+      .filter(
+        (machine) =>
+          machine.state !== "online" && !state.liveEnvironmentIds.has(machine.environmentId),
+      )
+      .map((machine) => machine.label),
+    ...state.boards
+      .filter((board) => board.stale && !state.liveEnvironmentIds.has(board.environmentId))
+      .map((board) => board.machineLabel),
+  ];
   if (state.failed && labels.length === 0) return [homeLabel ?? ""];
   return labels;
 }

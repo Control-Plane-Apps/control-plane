@@ -1,4 +1,8 @@
-import { EnvironmentId, type AssistantStatusBoard as StatusBoard } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  type AssistantStatusBoard as StatusBoard,
+} from "@t3tools/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -45,7 +49,7 @@ vi.mock("./useAssistant", () => ({
   useAssistantHomeEnvironment: () => ({ label: "Mac mini" }),
 }));
 
-const { AssistantStatusBoard } = await import("./AssistantStatusBoard");
+const { AssistantStatusBoard, unreachableMachineLabels } = await import("./AssistantStatusBoard");
 
 const env = EnvironmentId.make("mini");
 
@@ -142,6 +146,25 @@ describe("AssistantStatusBoard empty states", () => {
     });
     expect(text).toContain("Can’t reach Office-1 right now.");
     expect(text).not.toContain("No Projects with a coordinator");
+  });
+
+  it("names the machine of a last known Project, like the phone, but never a live one", () => {
+    const office = EnvironmentId.make("office-2");
+    const input = state({
+      boards: [
+        board({
+          environmentId: office,
+          projectId: ProjectId.make("p2"),
+          machineLabel: "Office-2",
+          stale: true,
+        }),
+        board({ projectId: ProjectId.make("p3"), machineLabel: "Mac mini", stale: true }),
+      ],
+    });
+    expect(unreachableMachineLabels(input, "Mac mini")).toEqual(["Office-2"]);
+    const text = render({ state: input });
+    expect(text).toContain("Can’t reach Office-2 right now.");
+    expect(text).toContain("last known");
   });
 
   it("lists memories last in Your move", () => {
