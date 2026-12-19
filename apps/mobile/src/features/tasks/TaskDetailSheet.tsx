@@ -410,7 +410,10 @@ function MoreMenu(props: {
       }}
     >
       <View accessible accessibilityRole="button" accessibilityLabel={`More for ${task.title}`}>
-        <HeaderCircleButton label={`More for ${task.title}`} icon={symbol("ellipsis", "more_vert")} />
+        <HeaderCircleButton
+          label={`More for ${task.title}`}
+          icon={symbol("ellipsis", "more_vert")}
+        />
       </View>
     </ControlPillMenu>
   );

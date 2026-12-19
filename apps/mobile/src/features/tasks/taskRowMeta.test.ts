@@ -63,11 +63,7 @@ describe("allTasksSections", () => {
     const someday = task({ kind: "backlog", horizon: null });
     const monthBacklog = task({ kind: "backlog", horizon: "month" });
     const repeating = task({ kind: "date", date: TODAY }, monthly);
-    const sections = allTasksSections(
-      [week, week, monthBacklog, someday],
-      [repeating],
-      TODAY,
-    );
+    const sections = allTasksSections([week, week, monthBacklog, someday], [repeating], TODAY);
     expect(sections.map((section) => [section.label, section.tasks.length])).toEqual([
       ["This week", 2],
       ["Month backlog", 1],

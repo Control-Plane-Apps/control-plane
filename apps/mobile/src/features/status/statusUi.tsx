@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import { Platform, View } from "react-native";
+import { Platform, Pressable, View } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
+import { GlassSurface } from "../../components/GlassSurface";
 import {
   CircleButton,
   PillButton,
@@ -43,6 +44,24 @@ export function HeaderCircleButton(props: {
         type="monochrome"
       />
     ) : null);
+  // Board Parts-Spec: on iPhone and iPad the round buttons are the composer's native glass.
+  if (Platform.OS === "ios") {
+    const face = <GlassCircle>{content}</GlassCircle>;
+    if (props.onPress === undefined) return face;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={props.label}
+        accessibilityState={{ disabled: props.disabled }}
+        disabled={props.disabled}
+        hitSlop={4}
+        onPress={props.onPress}
+        style={({ pressed }) => ({ opacity: props.disabled ? 0.45 : pressed ? 0.7 : 1 })}
+      >
+        {face}
+      </Pressable>
+    );
+  }
   // Without onPress this is the face of a menu trigger that owns the press.
   if (props.onPress === undefined) {
     return (
@@ -68,6 +87,23 @@ export function HeaderCircleButton(props: {
     >
       {content}
     </CircleButton>
+  );
+}
+
+function GlassCircle(props: { readonly children: ReactNode }) {
+  return (
+    <View className={cn("size-11 rounded-full", RAISED_SHADOW_CLASS)}>
+      <GlassSurface
+        chrome="none"
+        glassEffectStyle="regular"
+        tintColor="transparent"
+        fallbackClassName="border border-hairline"
+        className="size-11 items-center justify-center"
+        style={{ borderRadius: 22 }}
+      >
+        {props.children}
+      </GlassSurface>
+    </View>
   );
 }
 

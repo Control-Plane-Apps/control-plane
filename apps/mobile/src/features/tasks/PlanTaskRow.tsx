@@ -102,9 +102,7 @@ export const PlanTaskRow = memo(function PlanTaskRow(props: {
           accessibilityRole="button"
           accessibilityLabel={task.title}
           accessibilityHint={selecting ? "Selects the task" : "Opens the task"}
-          onPress={() =>
-            selecting ? props.onToggleSelected(task.id) : props.onOpen(task.id)
-          }
+          onPress={() => (selecting ? props.onToggleSelected(task.id) : props.onOpen(task.id))}
           hitSlop={{ top: 11, bottom: 11 }}
           className="flex-row items-start gap-3"
         >
