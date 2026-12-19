@@ -23,7 +23,7 @@ const spawnerLayer = (input: { readonly exitCode: number; readonly stdout: strin
     ChildProcessSpawner.make(() =>
       Effect.succeed(
         ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
+          pid: ChildProcessSpawner.ProcessId(99_999_999),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode)),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,

@@ -48,7 +48,7 @@ const TestLayer = GitVcsDriver.layer.pipe(
 
 const makeNonRepositoryHandle = () =>
   ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
@@ -63,7 +63,7 @@ const makeNonRepositoryHandle = () =>
 
 const makeSuccessfulHandle = (stdout: string) =>
   ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
@@ -900,7 +900,7 @@ for (const scenario of [
           assert.equal(command.options.env?.GIT_TERMINAL_PROMPT, "0");
           yield* Ref.update(attempts, (count) => count + 1);
           return ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(1),
+            pid: ChildProcessSpawner.ProcessId(99_999_999),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,

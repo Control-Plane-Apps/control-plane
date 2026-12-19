@@ -41,7 +41,7 @@ it.effect("detects worktree creation and checkout through the Git driver", () =>
       if (!ChildProcess.isStandardCommand(command)) throw new Error("Unexpected pipeline");
       calls.push({ command: command.command, args: command.args });
       return ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
+        pid: ChildProcessSpawner.ProcessId(99_999_999),
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
