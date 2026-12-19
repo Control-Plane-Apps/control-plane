@@ -335,8 +335,8 @@ function CodexArtifactTemplateCard(props: {
 
 const CODE_FENCE_LANGUAGE_REGEX = /(?:^|\s)language-([^\s]+)/;
 const WINDOWS_DRIVE_PATH_REGEX = /^[A-Za-z]:[\\/]/;
-const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
-const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 50 * 1024 * 1024;
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 120;
+const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 8 * 1024 * 1024;
 
 interface MarkdownActionFailureContext {
   readonly operation: string;
@@ -1120,8 +1120,13 @@ function UncachedShikiCodeBlock({
         highlightedHtml,
         estimateHighlightedSize(highlightedHtml, code),
       );
+      // Streaming finished: release the duplicate incremental prefix, grammar
+      // state, and HAST children while keeping the rendered HAST intact.
+      incrementalHighlight?.clear();
     }
-  }, [cacheKey, code, highlighted, isStreaming]);
+  }, [cacheKey, code, highlighted, incrementalHighlight, isStreaming]);
+
+  useEffect(() => () => incrementalHighlight?.clear(), [incrementalHighlight]);
 
   return typeof highlighted === "string" ? (
     <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted }} />

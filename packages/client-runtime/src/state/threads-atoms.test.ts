@@ -40,7 +40,7 @@ import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
-import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
+import { MAX_INACTIVE_THREAD_SNAPSHOTS, THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import type { ThreadSnapshotWindow } from "./threadSnapshotHttp.ts";
 import {
   createEnvironmentThreadStateAtoms,
@@ -878,7 +878,7 @@ describe("createEnvironmentThreadStateAtoms", () => {
     }),
   );
 
-  it.effect("expires the plain snapshot after five idle minutes", () =>
+  it.effect("expires the plain snapshot after its idle TTL", () =>
     Effect.gen(function* () {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const h = yield* makeHarness();
@@ -922,6 +922,125 @@ describe("createEnvironmentThreadStateAtoms", () => {
       remount();
       yield* Deferred.await(next.closed);
       yield* Deferred.await(retried.closed);
+    }),
+  );
+
+  it.effect("evicts oldest inactive thread snapshots beyond MAX_INACTIVE_THREAD_SNAPSHOTS", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const total = MAX_INACTIVE_THREAD_SNAPSHOTS + 3;
+      const threadIds = Array.from({ length: total }, (_, index) =>
+        ThreadId.make(`lru-thread-${index}`),
+      );
+
+      for (const threadId of threadIds) {
+        const atom = h.details.stateAtom({ environmentId: TARGET.environmentId, threadId });
+        const unmount = h.registry.mount(atom);
+        const sub = yield* Queue.take(h.subscriptions);
+        yield* Queue.offer(sub.events, { kind: "synchronized" });
+        yield* observeState(h.registry, atom, (value) => value.status === "live");
+        unmount();
+        yield* Deferred.await(sub.closed);
+        yield* Effect.yieldNow;
+      }
+
+      // The 3 oldest inactive snapshots must be evicted immediately.
+      for (let index = 0; index < 3; index++) {
+        expect(
+          h.rawAtoms.peekThread(h.registry, TARGET.environmentId, threadIds[index]!),
+        ).toBeNull();
+      }
+      // The most recent MAX_INACTIVE_THREAD_SNAPSHOTS remain warm.
+      for (let index = 3; index < total; index++) {
+        expect(
+          h.rawAtoms.peekThread(h.registry, TARGET.environmentId, threadIds[index]!),
+        ).not.toBeNull();
+      }
+
+      // Revisiting the oldest surviving thread promotes it to MRU so the next
+      // new thread evicts threadIds[4] instead of threadIds[3].
+      const promoted = threadIds[3]!;
+      const promotedAtom = h.details.stateAtom({
+        environmentId: TARGET.environmentId,
+        threadId: promoted,
+      });
+      const unmountPromoted = h.registry.mount(promotedAtom);
+      const promotedSub = yield* Queue.take(h.subscriptions);
+      unmountPromoted();
+      yield* Deferred.await(promotedSub.closed);
+      yield* Effect.yieldNow;
+
+      const extraId = ThreadId.make("lru-thread-extra");
+      const extraAtom = h.details.stateAtom({
+        environmentId: TARGET.environmentId,
+        threadId: extraId,
+      });
+      const unmountExtra = h.registry.mount(extraAtom);
+      const extraSub = yield* Queue.take(h.subscriptions);
+      yield* Queue.offer(extraSub.events, { kind: "synchronized" });
+      yield* observeState(h.registry, extraAtom, (value) => value.status === "live");
+      unmountExtra();
+      yield* Deferred.await(extraSub.closed);
+      yield* Effect.yieldNow;
+
+      expect(h.rawAtoms.peekThread(h.registry, TARGET.environmentId, promoted)).not.toBeNull();
+      expect(h.rawAtoms.peekThread(h.registry, TARGET.environmentId, threadIds[4]!)).toBeNull();
+      expect(h.rawAtoms.peekThread(h.registry, TARGET.environmentId, extraId)).not.toBeNull();
+    }),
+  );
+
+  it.effect("coalesces consecutive streaming message deltas in a single stream batch", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const unmount = h.registry.mount(h.stateAtom);
+      const sub = yield* Queue.take(h.subscriptions);
+      yield* Queue.offer(sub.events, { kind: "synchronized" });
+      yield* observeState(h.registry, h.stateAtom, (value) => value.status === "live");
+
+      const messageId = MessageId.make("msg-stream-batch");
+      const chunks = ["Hello", ", ", "streaming", " world!"];
+      for (let index = 0; index < chunks.length; index++) {
+        yield* Queue.offer(sub.events, {
+          kind: "event",
+          event: {
+            sequence: 8 + index,
+            eventId: EventId.make(`evt-${8 + index}`),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: `2026-04-01T10:00:0${index}.000Z`,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.message-sent",
+            payload: {
+              threadId: THREAD_ID,
+              messageId,
+              role: "assistant",
+              text: chunks[index]!,
+              turnId: null,
+              streaming: true,
+              createdAt: "2026-04-01T10:00:00.000Z",
+              updatedAt: `2026-04-01T10:00:0${index}.000Z`,
+            },
+          },
+        });
+      }
+
+      yield* observeState(
+        h.registry,
+        h.stateAtom,
+        (value) =>
+          Option.getOrUndefined(value.data)?.messages.find((m) => m.id === messageId)?.text ===
+          "Hello, streaming world!",
+      );
+      const message = currentThread(h.registry, h.stateAtom)?.messages.find(
+        (m) => m.id === messageId,
+      );
+      expect(message?.createdAt).toBe("2026-04-01T10:00:00.000Z");
+      expect(message?.streaming).toBe(true);
+      unmount();
+      yield* Deferred.await(sub.closed);
     }),
   );
 });

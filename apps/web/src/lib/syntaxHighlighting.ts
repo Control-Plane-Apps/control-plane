@@ -15,11 +15,30 @@ import { resolveDiffThemeName } from "./diffRendering";
  */
 export const PREFERRED_HIGHLIGHTER: HighlighterTypes = "shiki-wasm";
 
+export const MAX_HIGHLIGHTER_PROMISE_CACHE_ENTRIES = 64;
+
 const highlighterPromiseCache = new Map<string, Promise<DiffsHighlighter>>();
+
+function setCachedHighlighterPromise(language: string, promise: Promise<DiffsHighlighter>): void {
+  if (highlighterPromiseCache.has(language)) {
+    highlighterPromiseCache.delete(language);
+  } else if (highlighterPromiseCache.size >= MAX_HIGHLIGHTER_PROMISE_CACHE_ENTRIES) {
+    const oldestKey = highlighterPromiseCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      highlighterPromiseCache.delete(oldestKey);
+    }
+  }
+  highlighterPromiseCache.set(language, promise);
+}
 
 export function getSyntaxHighlighterPromise(language: string): Promise<DiffsHighlighter> {
   const cached = highlighterPromiseCache.get(language);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh recency for LRU eviction.
+    highlighterPromiseCache.delete(language);
+    highlighterPromiseCache.set(language, cached);
+    return cached;
+  }
 
   const promise = getSharedHighlighter({
     themes: [resolveDiffThemeName("dark"), resolveDiffThemeName("light")],
@@ -34,6 +53,14 @@ export function getSyntaxHighlighterPromise(language: string): Promise<DiffsHigh
     // Language not supported by Shiki — fall back to "text"
     return getSyntaxHighlighterPromise("text");
   });
-  highlighterPromiseCache.set(language, promise);
+  setCachedHighlighterPromise(language, promise);
   return promise;
+}
+
+export function getSyntaxHighlighterPromiseCacheSizeForTests(): number {
+  return highlighterPromiseCache.size;
+}
+
+export function clearSyntaxHighlighterPromiseCacheForTests(): void {
+  highlighterPromiseCache.clear();
 }

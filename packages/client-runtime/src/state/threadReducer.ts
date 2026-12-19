@@ -377,83 +377,104 @@ export function applyThreadDetailEvent(
 
     // ── Messages ────────────────────────────────────────────────────
     case "thread.message-sent": {
-      const message: OrchestrationMessage = {
-        id: event.payload.messageId,
-        role: event.payload.role,
-        text: event.payload.text,
-        ...(event.payload.attachments !== undefined
-          ? { attachments: event.payload.attachments }
-          : {}),
-        ...(event.payload.context !== undefined ? { context: event.payload.context } : {}),
-        ...(event.payload.source !== undefined ? { source: event.payload.source } : {}),
-        turnId: event.payload.turnId,
-        streaming: event.payload.streaming,
-        createdAt: event.payload.createdAt,
-        updatedAt: event.payload.updatedAt,
-      };
-
-      let found = false;
-      const messages = thread.messages.map((entry) => {
-        if (entry.id !== message.id) return entry;
-        found = true;
-        return {
-          ...entry,
-          text: message.streaming
-            ? `${entry.text}${message.text}`
-            : message.text.length > 0
-              ? message.text
-              : entry.text,
-          streaming: message.streaming,
-          ...(message.turnId !== undefined ? { turnId: message.turnId } : {}),
-          ...(message.streaming ? {} : { updatedAt: message.updatedAt }),
-          ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
-          ...(message.context !== undefined ? { context: message.context } : {}),
-          ...(message.source !== undefined ? { source: message.source } : {}),
+      const payload = event.payload;
+      // Search backwards so streaming deltas find the active tail message in O(1)
+      // without scanning the full history or allocating a throwaway message object.
+      let existingIndex = -1;
+      for (let index = thread.messages.length - 1; index >= 0; index--) {
+        if (thread.messages[index]!.id === payload.messageId) {
+          existingIndex = index;
+          break;
+        }
+      }
+      let messages: Array<OrchestrationMessage>;
+      if (existingIndex === -1) {
+        const message: OrchestrationMessage = {
+          id: payload.messageId,
+          role: payload.role,
+          text: payload.text,
+          ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
+          ...(payload.context !== undefined ? { context: payload.context } : {}),
+          ...(payload.source !== undefined ? { source: payload.source } : {}),
+          turnId: payload.turnId,
+          streaming: payload.streaming,
+          createdAt: payload.createdAt,
+          updatedAt: payload.updatedAt,
         };
-      });
-      if (!found) messages.push(message);
+        messages = [...thread.messages, message];
+      } else {
+        const entry = thread.messages[existingIndex]!;
+        messages = thread.messages.slice();
+        messages[existingIndex] = {
+          ...entry,
+          text: payload.streaming
+            ? `${entry.text}${payload.text}`
+            : payload.text.length > 0
+              ? payload.text
+              : entry.text,
+          streaming: payload.streaming,
+          ...(payload.turnId !== undefined ? { turnId: payload.turnId } : {}),
+          ...(payload.streaming ? {} : { updatedAt: payload.updatedAt }),
+          ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
+          ...(payload.context !== undefined ? { context: payload.context } : {}),
+          ...(payload.source !== undefined ? { source: payload.source } : {}),
+        };
+      }
       // Update latestTurn for assistant messages bound to a turn. A completed
       // assistant message only settles the turn once the session is no longer
       // running it — providers may emit several assistant messages per turn
       // (commentary between tool calls), and the turn must stay unsettled
-      // until the provider reports turn end. Streaming deltas recompute the
-      // same record, so the previous reference is kept when nothing changed.
+      // until the provider reports turn end. Streaming deltas keep the previous
+      // reference without allocating a candidate object when nothing changed.
       const turnStillRunning =
-        event.payload.turnId !== null &&
+        payload.turnId !== null &&
         thread.session?.status === "running" &&
-        thread.session.activeTurnId === event.payload.turnId;
-      const settlesTurn = !event.payload.streaming && !turnStillRunning;
-      const latestTurn = reuseLatestTurn(
-        thread.latestTurn,
-        event.payload.role === "assistant" &&
-          event.payload.turnId !== null &&
-          (thread.latestTurn === null || thread.latestTurn.turnId === event.payload.turnId)
-          ? {
-              turnId: event.payload.turnId,
-              state: settlesTurn
-                ? thread.latestTurn?.state === "interrupted"
-                  ? "interrupted"
-                  : thread.latestTurn?.state === "error"
-                    ? "error"
-                    : "completed"
-                : "running",
-              requestedAt:
-                thread.latestTurn?.turnId === event.payload.turnId
-                  ? thread.latestTurn.requestedAt
-                  : event.payload.createdAt,
-              startedAt:
-                thread.latestTurn?.turnId === event.payload.turnId
-                  ? (thread.latestTurn.startedAt ?? event.payload.createdAt)
-                  : event.payload.createdAt,
-              completedAt: settlesTurn
-                ? event.payload.updatedAt
-                : thread.latestTurn?.turnId === event.payload.turnId
-                  ? (thread.latestTurn.completedAt ?? null)
-                  : null,
-              assistantMessageId: event.payload.messageId,
-            }
-          : thread.latestTurn,
-      );
+        thread.session.activeTurnId === payload.turnId;
+      const settlesTurn = !payload.streaming && !turnStillRunning;
+      let latestTurn = thread.latestTurn;
+      if (
+        payload.role === "assistant" &&
+        payload.turnId !== null &&
+        (thread.latestTurn === null || thread.latestTurn.turnId === payload.turnId)
+      ) {
+        const currentTurn = thread.latestTurn;
+        const nextState: OrchestrationLatestTurn["state"] = settlesTurn
+          ? currentTurn?.state === "interrupted"
+            ? "interrupted"
+            : currentTurn?.state === "error"
+              ? "error"
+              : "completed"
+          : "running";
+        const nextRequestedAt =
+          currentTurn?.turnId === payload.turnId ? currentTurn.requestedAt : payload.createdAt;
+        const nextStartedAt =
+          currentTurn?.turnId === payload.turnId
+            ? (currentTurn.startedAt ?? payload.createdAt)
+            : payload.createdAt;
+        const nextCompletedAt = settlesTurn
+          ? payload.updatedAt
+          : currentTurn?.turnId === payload.turnId
+            ? (currentTurn.completedAt ?? null)
+            : null;
+        if (
+          currentTurn === null ||
+          currentTurn.turnId !== payload.turnId ||
+          currentTurn.state !== nextState ||
+          currentTurn.requestedAt !== nextRequestedAt ||
+          currentTurn.startedAt !== nextStartedAt ||
+          currentTurn.completedAt !== nextCompletedAt ||
+          currentTurn.assistantMessageId !== payload.messageId
+        ) {
+          latestTurn = reuseLatestTurn(currentTurn, {
+            turnId: payload.turnId,
+            state: nextState,
+            requestedAt: nextRequestedAt,
+            startedAt: nextStartedAt,
+            completedAt: nextCompletedAt,
+            assistantMessageId: payload.messageId,
+          });
+        }
+      }
 
       // Rebind checkpoint assistant message IDs for assistant messages. The
       // helper hands back the same array when the entry is already bound.
@@ -687,12 +708,57 @@ export function applyThreadDetailEvent(
       const ids = activityIdIndex.get(thread.activities);
       const lastActivity = thread.activities.at(-1);
       if (
-        !supersedesContextWindow &&
         ids !== undefined &&
         (lastActivity === undefined || activityOrder(lastActivity, activity) <= 0) &&
         !ids.has(activity.id)
       ) {
-        const activities = Arr.append(thread.activities, activity);
+        let activities: Array<OrchestrationThreadActivity>;
+        if (supersedesContextWindow) {
+          const length = thread.activities.length;
+          let singleIndex = -1;
+          let extraIndices: Set<number> | null = null;
+          for (let index = length - 1; index >= 0; index--) {
+            const entry = thread.activities[index]!;
+            if (entry.turnId === activity.turnId && isResolvableContextWindowActivity(entry)) {
+              if (singleIndex === -1) {
+                singleIndex = index;
+              } else {
+                extraIndices ??= new Set([singleIndex]);
+                extraIndices.add(index);
+              }
+            }
+          }
+          if (singleIndex === -1) {
+            activities = [...thread.activities, activity];
+          } else if (extraIndices === null && singleIndex === length - 1) {
+            ids.delete(thread.activities[singleIndex]!.id);
+            activities = thread.activities.slice();
+            activities[singleIndex] = activity;
+          } else if (extraIndices === null) {
+            ids.delete(thread.activities[singleIndex]!.id);
+            activities = [];
+            for (let index = 0; index < singleIndex; index++) {
+              activities.push(thread.activities[index]!);
+            }
+            for (let index = singleIndex + 1; index < length; index++) {
+              activities.push(thread.activities[index]!);
+            }
+            activities.push(activity);
+          } else {
+            activities = [];
+            for (let index = 0; index < length; index++) {
+              const entry = thread.activities[index]!;
+              if (extraIndices.has(index)) {
+                ids.delete(entry.id);
+                continue;
+              }
+              activities.push(entry);
+            }
+            activities.push(activity);
+          }
+        } else {
+          activities = [...thread.activities, activity];
+        }
         activityIdIndex.delete(thread.activities);
         ids.add(activity.id);
         activityIdIndex.set(activities, ids);

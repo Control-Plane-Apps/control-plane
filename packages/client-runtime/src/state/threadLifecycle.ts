@@ -9,6 +9,8 @@ import { Atom } from "effect/unstable/reactivity";
 
 import type { AtomCommand } from "./runtime.ts";
 
+export const THREAD_LIFECYCLE_PENDING_IDLE_TTL_MS = 60_000;
+
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
   readonly apply: (
@@ -24,7 +26,9 @@ export function createOptimisticThreadLifecycle(
   ) => Atom.Atom<OrchestrationShellSnapshot | null>,
 ) {
   const pendingAtom = Atom.family((_environmentId: EnvironmentId) =>
-    Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(Atom.keepAlive),
+    Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(
+      Atom.setIdleTTL(THREAD_LIFECYCLE_PENDING_IDLE_TTL_MS),
+    ),
   );
   const snapshotAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {

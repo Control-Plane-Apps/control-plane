@@ -92,4 +92,20 @@ describe("incremental code highlighting", () => {
       );
     }
   });
+
+  it("releases cached streaming state cleanly when clear() is called", async () => {
+    const highlighter = await highlighterPromise;
+    const highlight = createIncrementalHighlightedDocument(
+      highlighter,
+      "typescript",
+      "pierre-dark",
+    );
+    const code = "const first = 1;\nconst second = 2;\nconst third = 3;";
+    const beforeClear = toHtml(highlight(code));
+    highlight.clear();
+    const afterClear = toHtml(highlight(code));
+    const expected = highlighter.codeToHtml(code, { lang: "typescript", theme: "pierre-dark" });
+    expect(beforeClear).toBe(expected);
+    expect(afterClear).toBe(expected);
+  });
 });

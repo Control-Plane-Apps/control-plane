@@ -27,7 +27,7 @@ import { expectedFailureRetryDelay, subscribeDynamic } from "../rpc/client.ts";
 import { ThreadSnapshotLoader, type ThreadSnapshotWindow } from "./threadSnapshotHttp.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { applyThreadDetailEvent } from "./threadReducer.ts";
-import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
+import { MAX_INACTIVE_THREAD_SNAPSHOTS, THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
@@ -554,12 +554,51 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         // Retain the last settled state even if the next turn starts before
         // this batch publishes. Its cursor must describe that settled content.
         let persistable: { thread: OrchestrationThread; sequence: number } | undefined;
-        for (const item of items) {
+        for (let index = 0; index < items.length; index++) {
+          const item = items[index]!;
           if (item.kind === "synchronized") {
             synchronized = true;
           } else if (item.kind === "event" && item.event.sequence > sequence) {
-            sequence = item.event.sequence;
-            const result = applyThreadDetailEvent(thread, item.event);
+            let event = item.event;
+            sequence = event.sequence;
+            // Coalesce consecutive streaming message deltas for the same message
+            // inside a single stream chunk so bursts allocate one message + array
+            // instead of N intermediate thread graphs.
+            if (event.type === "thread.message-sent" && event.payload.streaming) {
+              let mergedText = event.payload.text;
+              let lastMerged = event;
+              let nextIndex = index + 1;
+              while (nextIndex < items.length) {
+                const nextItem = items[nextIndex]!;
+                if (
+                  nextItem.kind !== "event" ||
+                  nextItem.event.sequence <= sequence ||
+                  nextItem.event.type !== "thread.message-sent" ||
+                  !nextItem.event.payload.streaming ||
+                  nextItem.event.payload.messageId !== event.payload.messageId ||
+                  nextItem.event.payload.role !== event.payload.role ||
+                  nextItem.event.payload.turnId !== event.payload.turnId
+                ) {
+                  break;
+                }
+                sequence = nextItem.event.sequence;
+                mergedText += nextItem.event.payload.text;
+                lastMerged = nextItem.event;
+                nextIndex += 1;
+              }
+              if (nextIndex > index + 1) {
+                event = {
+                  ...lastMerged,
+                  payload: {
+                    ...lastMerged.payload,
+                    text: mergedText,
+                    createdAt: event.payload.createdAt,
+                  },
+                };
+                index = nextIndex - 1;
+              }
+            }
+            const result = applyThreadDetailEvent(thread, event);
             if (result.kind === "updated") {
               thread = result.thread;
               if (shouldPersistThread(thread)) persistable = { thread, sequence };
@@ -924,13 +963,38 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Bound the number of inactive thread snapshots retained per registry so
+  // rapid thread switching evicts oldest snapshots immediately instead of
+  // holding every visited thread graph until THREAD_SNAPSHOT_IDLE_TTL_MS.
+  const inactiveResumesByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    Map<string, ThreadResumeCache>
+  >();
+  const getInactiveResumes = (registry: AtomRegistry.AtomRegistry) => {
+    let map = inactiveResumesByRegistry.get(registry);
+    if (map === undefined) {
+      map = new Map<string, ThreadResumeCache>();
+      inactiveResumesByRegistry.set(registry, map);
+    }
+    return map;
+  };
+
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
-    Atom.make((): ThreadResumeCache => ({
-      snapshot: undefined,
-      owner: undefined,
-    })).pipe(
+    Atom.make((get): ThreadResumeCache => {
+      const cache: ThreadResumeCache = {
+        snapshot: undefined,
+        owner: undefined,
+      };
+      const registry = get.registry;
+      get.addFinalizer(() => {
+        inactiveResumesByRegistry.get(registry)?.delete(key);
+        cache.snapshot = undefined;
+        cache.owner = undefined;
+      });
+      return cache;
+    }).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),
     ),
@@ -941,8 +1005,24 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     return runtime
       .atom(
         (get) => {
+          const registry = get.registry;
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          inactiveResumesByRegistry.get(registry)?.delete(key);
+          get.addFinalizer(() => {
+            if (resume.snapshot === undefined) return;
+            const inactive = getInactiveResumes(registry);
+            inactive.delete(key);
+            inactive.set(key, resume);
+            while (inactive.size > MAX_INACTIVE_THREAD_SNAPSHOTS) {
+              const oldest = inactive.entries().next().value;
+              if (oldest === undefined) break;
+              const [oldestKey, oldestResume] = oldest;
+              inactive.delete(oldestKey);
+              oldestResume.snapshot = undefined;
+              oldestResume.owner = undefined;
+            }
+          });
           const live = threadStateChanges(environmentId, threadId, resume);
           return resume.snapshot === undefined
             ? live

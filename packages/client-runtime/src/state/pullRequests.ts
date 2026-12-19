@@ -39,6 +39,8 @@ export class EnvironmentHttpConnectionNotReadyError extends Data.TaggedError(
 )<{ readonly message: string }> {}
 
 const LINKED_PULL_REQUEST_IDLE_TTL_MS = 5_000;
+const PULL_REQUEST_DETAIL_IDLE_TTL_MS = 60_000;
+const PULL_REQUEST_DIFF_IDLE_TTL_MS = 30_000;
 
 /** Keep confirmed edits on the same cached reference regardless of input property order. */
 function writableQueryFamily<A, E>(
@@ -61,7 +63,7 @@ function writableQueryFamily<A, E>(
       },
       (context, value: AsyncResult.AsyncResult<A, E>) => context.setSelf(value),
       (refresh) => refresh(source),
-    ).pipe(Atom.setIdleTTL(5 * 60_000)),
+    ).pipe(Atom.setIdleTTL(PULL_REQUEST_DETAIL_IDLE_TTL_MS)),
   );
   return ({
     environmentId,
@@ -164,6 +166,7 @@ export function createPullRequestEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pullRequestsActivity,
       execute: (input) => routedRequest(WS_METHODS.pullRequestsActivity, input),
       staleTimeMs: 60_000,
+      idleTtlMs: PULL_REQUEST_DETAIL_IDLE_TTL_MS,
       refreshTrigger: ({ environmentId }) => refreshes({ environmentId, input: {} }),
     }),
   );
@@ -173,6 +176,7 @@ export function createPullRequestEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pullRequestsDetail,
       execute: (input) => routedRequest(WS_METHODS.pullRequestsDetail, input),
       staleTimeMs: 60_000,
+      idleTtlMs: PULL_REQUEST_DETAIL_IDLE_TTL_MS,
       refreshTrigger: ({ environmentId }) => refreshes({ environmentId, input: {} }),
     }),
   );
@@ -236,6 +240,7 @@ export function createPullRequestEnvironmentAtoms<R, E>(
     diff: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:pull-requests:diff",
       staleTimeMs: 60_000,
+      idleTtlMs: PULL_REQUEST_DIFF_IDLE_TTL_MS,
       execute: (input: PullRequestDiffInput) =>
         Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor;

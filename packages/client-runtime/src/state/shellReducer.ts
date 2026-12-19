@@ -1,5 +1,30 @@
-import * as Arr from "effect/Array";
 import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@t3tools/contracts";
+
+function upsertById<T extends { readonly id: string }>(
+  items: ReadonlyArray<T>,
+  next: T,
+): ReadonlyArray<T> {
+  const index = items.findIndex((item) => item.id === next.id);
+  if (index === -1) {
+    return [...items, next];
+  }
+  const updated = items.slice();
+  updated[index] = next;
+  return updated;
+}
+
+function removeById<T extends { readonly id: string }>(
+  items: ReadonlyArray<T>,
+  id: string,
+): ReadonlyArray<T> {
+  const index = items.findIndex((item) => item.id === id);
+  if (index === -1) {
+    return items;
+  }
+  const updated = items.slice();
+  updated.splice(index, 1);
+  return updated;
+}
 
 /**
  * Reduce a single shell stream event into an existing snapshot, returning a new
@@ -16,66 +41,82 @@ export function applyShellStreamEvent(
   if (event.sequence <= snapshot.snapshotSequence) return snapshot;
 
   switch (event.kind) {
-    case "project-upserted": {
-      const projects = snapshot.projects.some((p) => p.id === event.project.id)
-        ? Arr.map(snapshot.projects, (p) => (p.id === event.project.id ? event.project : p))
-        : Arr.append(snapshot.projects, event.project);
-      return { ...snapshot, projects, snapshotSequence: event.sequence };
-    }
+    case "project-upserted":
+      return {
+        ...snapshot,
+        projects: upsertById(snapshot.projects, event.project),
+        snapshotSequence: event.sequence,
+      };
     case "project-removed":
       return {
         ...snapshot,
-        projects: Arr.filter(snapshot.projects, (p) => p.id !== event.projectId),
+        projects: removeById(snapshot.projects, event.projectId),
         snapshotSequence: event.sequence,
       };
-    case "thread-upserted": {
-      const threads = snapshot.threads.some((t) => t.id === event.thread.id)
-        ? Arr.map(snapshot.threads, (t) => (t.id === event.thread.id ? event.thread : t))
-        : Arr.append(snapshot.threads, event.thread);
-      return { ...snapshot, threads, snapshotSequence: event.sequence };
-    }
+    case "thread-upserted":
+      return {
+        ...snapshot,
+        threads: upsertById(snapshot.threads, event.thread),
+        snapshotSequence: event.sequence,
+      };
     case "thread-removed":
       return {
         ...snapshot,
-        threads: Arr.filter(snapshot.threads, (t) => t.id !== event.threadId),
+        threads: removeById(snapshot.threads, event.threadId),
         snapshotSequence: event.sequence,
       };
-    case "task-upserted": {
-      const tasks = snapshot.tasks ?? [];
+    case "task-upserted":
       return {
         ...snapshot,
-        tasks: tasks.some((t) => t.id === event.task.id)
-          ? Arr.map(tasks, (t) => (t.id === event.task.id ? event.task : t))
-          : Arr.append(tasks, event.task),
+        tasks: upsertById(snapshot.tasks ?? [], event.task),
         snapshotSequence: event.sequence,
       };
-    }
     case "task-removed":
       return {
         ...snapshot,
-        tasks: Arr.filter(snapshot.tasks ?? [], (t) => t.id !== event.taskId),
+        tasks: removeById(snapshot.tasks ?? [], event.taskId),
         snapshotSequence: event.sequence,
       };
     case "task-intent-upserted": {
-      const others = Arr.filter(
-        snapshot.taskIntents ?? [],
-        (i) => i.horizon !== event.intent.horizon || i.startsOn !== event.intent.startsOn,
+      const existing = snapshot.taskIntents ?? [];
+      const index = existing.findIndex(
+        (i) => i.horizon === event.intent.horizon && i.startsOn === event.intent.startsOn,
       );
+      let taskIntents: ReadonlyArray<(typeof existing)[number]>;
+      if (index === -1) {
+        taskIntents = [...existing, event.intent];
+      } else {
+        const updated = existing.slice();
+        updated.splice(index, 1);
+        updated.push(event.intent);
+        taskIntents = updated;
+      }
       return {
         ...snapshot,
-        taskIntents: Arr.append(others, event.intent),
+        taskIntents,
         snapshotSequence: event.sequence,
       };
     }
-    case "task-intent-removed":
+    case "task-intent-removed": {
+      const existing = snapshot.taskIntents ?? [];
+      const index = existing.findIndex(
+        (i) => i.horizon === event.horizon && i.startsOn === event.startsOn,
+      );
+      if (index === -1) {
+        return {
+          ...snapshot,
+          taskIntents: existing,
+          snapshotSequence: event.sequence,
+        };
+      }
+      const taskIntents = existing.slice();
+      taskIntents.splice(index, 1);
       return {
         ...snapshot,
-        taskIntents: Arr.filter(
-          snapshot.taskIntents ?? [],
-          (i) => i.horizon !== event.horizon || i.startsOn !== event.startsOn,
-        ),
+        taskIntents,
         snapshotSequence: event.sequence,
       };
+    }
     default:
       return snapshot;
   }
