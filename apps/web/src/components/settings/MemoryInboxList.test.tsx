@@ -2,7 +2,6 @@ import type { MemoryProposalView } from "@t3tools/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { MemoryInboxPointer } from "../assistant/AssistantOverview";
 import { MemoryInboxList, memoryScopeLabel } from "./MemoryInboxList";
 
 const proposal = (overrides: Partial<MemoryProposalView> = {}): MemoryProposalView => ({
@@ -81,15 +80,5 @@ describe("MemoryInboxList", () => {
     expect(memoryScopeLabel("global")).toBe("Everywhere");
     expect(memoryScopeLabel("global/email")).toBe("Everywhere, email");
     expect(memoryScopeLabel("projects/hometrace")).toBe("hometrace");
-  });
-});
-
-describe("MemoryInboxPointer", () => {
-  it("shows the count and hides at zero", () => {
-    expect(renderToStaticMarkup(<MemoryInboxPointer count={0} onOpen={vi.fn()} />)).toBe("");
-    const one = renderToStaticMarkup(<MemoryInboxPointer count={1} onOpen={vi.fn()} />);
-    expect(one).toContain("memory waiting");
-    const many = renderToStaticMarkup(<MemoryInboxPointer count={39} onOpen={vi.fn()} />);
-    expect(many).toContain(">39</span>memories waiting");
   });
 });

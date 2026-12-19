@@ -118,14 +118,41 @@ vi.mock("./useAssistant", () => ({
     },
   }),
 }));
-import { useStatusReplyStore, applyStatusReplyTag } from "../status/statusReplyStore";
 import { useAssistantNeedsYouState } from "./useAssistantNeedsYou";
 import { SidebarAssistantRow } from "./SidebarAssistantRow";
 import {
   SidebarAssistantsSection,
   useSidebarAssistants,
 } from "../sidebar/SidebarAssistantsSection";
-import { AssistantOverview } from "./AssistantOverview";
+import { assistantSummaryUnreachableLine } from "@t3tools/client-runtime/state/assistantSummary";
+import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
+
+/** What the Summary reads from the shared state: one row per decision and its stale flags. */
+function SummaryProbe({ state }: { readonly state: AssistantNeedsYouState }) {
+  const unreachable = assistantSummaryUnreachableLine(
+    state.machines
+      .filter(
+        (machine) =>
+          machine.state !== "online" && !state.liveEnvironmentIds.has(machine.environmentId),
+      )
+      .map((machine) => machine.label),
+  );
+  return (
+    <section data-testid="assistant-summary-probe">
+      {state.failed ? <p data-testid="assistant-summary-failed">failed</p> : null}
+      {unreachable ? <p data-testid="assistant-summary-unreachable">{unreachable}</p> : null}
+      {state.items.map((item) => (
+        <p
+          key={JSON.stringify([item.environmentId, item.projectId, item.status.id])}
+          data-testid="assistant-needs-you-row"
+          data-stale={item.stale}
+        >
+          {item.projectTitle}: {item.status.decision.question}
+        </p>
+      ))}
+    </section>
+  );
+}
 
 function renderedText(node: ReactTestRendererJSON | ReactTestRendererJSON[] | null): string {
   if (node === null) return "";
@@ -206,7 +233,6 @@ it("shares the list and count across servers using the Assistant home's reach", 
   source.reach = ["control-plane", "server-only"];
   function Harness() {
     const state = useAssistantNeedsYouState();
-    const rows = state.items;
     const { models } = useSidebarAssistants({
       entries: source.projects.slice(0, 1).map((project) => ({
         project,
@@ -245,16 +271,7 @@ it("shares the list and count across servers using the Assistant home's reach", 
           consumeDragSuppression={() => false}
           onMove={vi.fn()}
         />
-        <AssistantOverview
-          assistant={
-            {
-              environmentId: "mini",
-              assistant: { coordinatorThreadId: "assistant-coord", statuses: [] },
-            } as unknown as EnvironmentProject
-          }
-          needsYou={rows}
-          needsYouStatus={state}
-        />
+        <SummaryProbe state={state} />
       </>
     );
   }
@@ -294,57 +311,14 @@ it("shares the list and count across servers using the Assistant home's reach", 
     1,
   );
   expect(projectRow.findAllByProps({ role: "img", "aria-label": "Working" })).toHaveLength(1);
-  const overview = renderer.root.findByProps({ "data-testid": "assistant-overview" });
-  expect(overview.findAllByProps({ "aria-label": "Projects" })).toHaveLength(0);
-  expect(overview.findAllByType("details")).toHaveLength(0);
   assertConsumersAgree(2);
   expect(renderedText(renderer.toJSON())).toContain("control-plane");
   expect(renderedText(renderer.toJSON())).not.toContain("other");
-  expect(renderedText(renderer.toJSON())).toContain("Unconnected server");
-  expect(renderedText(renderer.toJSON())).not.toContain("Could not check Direct MacBook");
-  expect(renderedText(renderer.toJSON())).not.toContain("Home cannot reach it");
-  const icons = () =>
-    overview
-      .findAllByType("button")
-      .filter((button) => button.props["aria-label"] === "Reply to Status");
-  expect(icons()).toHaveLength(1);
-  await act(async () => icons()[0]!.props.onClick());
-  expect(source.navigate).toHaveBeenCalledWith(
-    expect.objectContaining({
-      params: { environmentId: "macbook", threadId: "control-plane-coord" },
-    }),
-  );
-  const tags = () => Object.values(useStatusReplyStore.getState().tagsByThreadKey);
-  expect(tags().some((tag) => tag.asking && !tag.relay && tag.openedAt === undefined)).toBe(true);
-  assertConsumersAgree(2);
-  source.homeQuestions = true;
-  await update();
-  expect(icons()).toHaveLength(2);
-  for (const icon of icons()) await act(async () => icon.props.onClick());
-  const remoteQuestion = tags().find((tag) => tag.relay)!;
-  expect(remoteQuestion.relay).toMatchObject({
-    projectId: remote.id,
-    coordinatorThreadId: remote.assistant!.coordinatorThreadId,
-    questionId: expect.any(String),
-  });
-  expect(applyStatusReplyTag("Why?", remoteQuestion)).toBe(
-    "Re: Status [status:assistant-tasks]\n\nWhy?",
-  );
-  const other = overview
-    .findAllByType("button")
-    .filter((button) => button.children.includes("Other"));
-  expect(other.every((button) => !button.props.disabled)).toBe(true);
-  for (const button of other) await act(async () => button.props.onClick());
-  const remoteAnswer = tags().find((tag) => tag.relay)!;
-  expect(remoteAnswer.relay?.openedAt).toBe(remoteQuestion.observedOpenedAt);
-  expect(remoteAnswer.relay?.questionId).toBeUndefined();
-  assertConsumersAgree(2);
-  source.aggregate = {
-    ...source.aggregate,
-    machines: source.aggregate.machines.map((machine) => ({ ...machine, statusQuestions: false })),
-  };
-  await update();
-  expect(icons()).toHaveLength(1);
+  expect(renderedText(renderer.toJSON())).toContain("server-only");
+  // The home reaches the MacBook's Project directly, so its offline report is not an outage.
+  expect(
+    renderer.root.findAllByProps({ "data-testid": "assistant-summary-unreachable" }),
+  ).toHaveLength(0);
   source.homeQuestions = false;
   source.reach = null;
   await update();
@@ -352,11 +326,14 @@ it("shares the list and count across servers using the Assistant home's reach", 
   source.homePhase = "reconnecting";
   await update();
   assertConsumersAgree(2);
-  expect(renderedText(renderer.toJSON())).toContain(
-    "Could not refresh questions from the Assistant",
+  expect(renderer.root.findAllByProps({ "data-testid": "assistant-summary-failed" })).toHaveLength(
+    1,
   );
-  expect(renderedText(renderer.toJSON())).toContain("Last known question, machine unavailable");
-  expect(renderer.root.findAllByType("button").some((button) => button.props.disabled)).toBe(true);
+  expect(
+    renderer.root
+      .findAllByProps({ "data-testid": "assistant-needs-you-row" })
+      .some((row) => row.props["data-stale"] === true),
+  ).toBe(true);
   source.homePhase = "connected";
   source.reach = [];
   await update();
@@ -365,7 +342,7 @@ it("shares the list and count across servers using the Assistant home's reach", 
   registry.dispose();
 });
 
-it("keeps badge and Overview on the freshest MacBook snapshot through stale peer data and recovery", async () => {
+it("keeps badge and Summary on the freshest MacBook snapshot through stale peer data and recovery", async () => {
   source.homePhase = "connected";
   source.peerPhase = "connected";
   source.reach = null;
@@ -442,11 +419,7 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
     return (
       <>
         <SidebarAssistantRow isActive />
-        <AssistantOverview
-          assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
-          needsYou={state.items}
-          needsYouStatus={state}
-        />
+        <SummaryProbe state={state} />
       </>
     );
   }
@@ -473,20 +446,19 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
     if (rows.length) expect(badges[0]!.children).toEqual(["1"]);
     if (projectTitle !== null) expect(renderedText(renderer.toJSON())).toContain(projectTitle);
   };
+  const staleRows = () =>
+    renderer.root
+      .findAllByProps({ "data-testid": "assistant-needs-you-row" })
+      .filter((row) => row.props["data-stale"] === true);
+  const unreachable = () =>
+    renderer.root
+      .findAllByProps({ "data-testid": "assistant-summary-unreachable" })
+      .map((node) => renderedText(node.children as never));
   assertCountAndRow("Hometrace");
   expect(renderedText(renderer.toJSON())).not.toContain("Old cleared question");
-  expect(renderedText(renderer.toJSON())).not.toContain("Could not check MacBook");
-  expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-stale" })).toHaveLength(
-    0,
-  );
+  expect(unreachable()).toEqual([]);
+  expect(staleRows()).toHaveLength(0);
 
-  const disclosure = () =>
-    renderer.root
-      .findByProps({ "data-testid": "assistant-needs-you-row" })
-      .findAllByType("button")
-      .find((button) => button.props["aria-expanded"] !== undefined)!;
-  await act(async () => disclosure().props.onClick());
-  const detailsId = disclosure().props["aria-controls"];
   const initial = hometrace.assistant!.statuses![0]!;
   source.projects = [
     cp,
@@ -497,44 +469,38 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
         statuses: [
           {
             ...initial,
-            detail: "Review the revised follow-up.",
-            decision: { ...initial.decision!, openedAt: "2026-11-23T21:25:00.000Z" },
+            decision: {
+              ...initial.decision!,
+              question: "Review the revised follow-up?",
+              openedAt: "2026-11-23T21:25:00.000Z",
+            },
           },
         ],
       },
     },
   ];
   await update();
-  expect(disclosure().props["aria-controls"]).toBe(detailsId);
-  expect(renderedText(renderer.toJSON())).toContain("Review the revised follow-up.");
+  expect(renderedText(renderer.toJSON())).toContain("Review the revised follow-up?");
 
   // The browser disconnects, but its versioned snapshot is still newer than the mini's cache.
   source.peerPhase = "offline";
   await update();
   assertCountAndRow("Hometrace");
-  expect(disclosure().props["aria-controls"]).toBe(detailsId);
   expect(renderedText(renderer.toJSON())).not.toContain("Old cleared question");
-  expect(renderedText(renderer.toJSON())).toContain("Last known question, machine unavailable");
-  expect(renderedText(renderer.toJSON())).toContain("Could not check MacBook");
-  expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-stale" })).toHaveLength(
-    1,
-  );
-  const staleButtons = renderer.root
-    .findAllByProps({ "data-testid": "assistant-needs-you-row" })[0]!
-    .findAllByType("button")
-    .filter((button) => button.props["aria-expanded"] === undefined);
-  expect(staleButtons).toHaveLength(2);
-  expect(staleButtons.every((button) => button.props.disabled)).toBe(true);
+  expect(staleRows()).toHaveLength(1);
+  expect(
+    renderer.root.findAllByProps({ "data-testid": "assistant-summary-unreachable" }),
+  ).toHaveLength(1);
 
   // An empty but newer complete client snapshot is a tombstone for every old question on that machine.
   source.projects = [cp, { ...hometrace, assistant: { ...hometrace.assistant!, statuses: [] } }];
   source.sequences.set("macbook", 31);
   await update();
   assertCountAndRow(null);
-  expect(renderedText(renderer.toJSON())).toContain("Some Projects could not be checked");
-  expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-stale" })).toHaveLength(
-    1,
-  );
+  // Nothing listed, but the machine is still out: the Summary must say so.
+  expect(
+    renderer.root.findAllByProps({ "data-testid": "assistant-summary-unreachable" }),
+  ).toHaveLength(1);
 
   // A recovered peer replaces its cached empty/old boards with its current source snapshot.
   const currentStatus = hometrace.assistant!.statuses![0]!;
@@ -556,11 +522,10 @@ it("keeps badge and Overview on the freshest MacBook snapshot through stale peer
   };
   await update();
   assertCountAndRow("Hometrace");
-  expect(renderedText(renderer.toJSON())).not.toContain("Last known question");
-  expect(renderedText(renderer.toJSON())).not.toContain("Some Projects could not be checked");
-  expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-stale" })).toHaveLength(
-    0,
-  );
+  expect(staleRows()).toHaveLength(0);
+  expect(
+    renderer.root.findAllByProps({ "data-testid": "assistant-summary-unreachable" }),
+  ).toHaveLength(0);
   await act(async () => renderer.unmount());
   registry.dispose();
 });
@@ -600,11 +565,7 @@ it("falls back to connected Projects without an outage warning only when the agg
     return (
       <>
         <SidebarAssistantRow isActive />
-        <AssistantOverview
-          assistant={{ assistant: { statuses: [] } } as unknown as EnvironmentProject}
-          needsYou={state.items}
-          needsYouStatus={state}
-        />
+        <SummaryProbe state={state} />
       </>
     );
   }
@@ -620,15 +581,17 @@ it("falls back to connected Projects without an outage warning only when the agg
   });
   const assertWarning = (count: number) =>
     expect(
-      renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-stale" }),
-    ).toHaveLength(count);
+      renderer.root.findAllByProps({ "data-testid": "assistant-summary-failed" }).length +
+        renderer.root
+          .findAllByProps({ "data-testid": "assistant-needs-you-row" })
+          .filter((row) => row.props["data-stale"] === true).length,
+    ).toBe(count);
   const update = () =>
     act(async () => {
       for (const refresh of source.refreshers) refresh(registry);
       renderer.update(view());
     });
   assertWarning(0);
-  expect(renderedText(renderer.toJSON())).not.toContain("Could not refresh questions");
   expect(renderer.root.findAllByProps({ "data-testid": "assistant-needs-you-row" })).toHaveLength(
     1,
   );
@@ -639,8 +602,9 @@ it("falls back to connected Projects without an outage warning only when the agg
   // A real failure, or an unknown tag for a different method, is still an outage.
   source.failure = Cause.die(new Error("Connection lost"));
   await update();
-  assertWarning(1);
-  expect(renderedText(renderer.toJSON())).toContain("Could not refresh questions");
+  expect(renderer.root.findAllByProps({ "data-testid": "assistant-summary-failed" })).toHaveLength(
+    1,
+  );
   source.failure = Cause.die("Unknown request tag: server.anotherMethod");
   await update();
   assertWarning(1);
@@ -652,7 +616,6 @@ it("falls back to connected Projects without an outage warning only when the agg
   await update();
   // Unsupported aggregation does not make a disconnected client snapshot fresh.
   assertWarning(1);
-  expect(renderedText(renderer.toJSON())).toContain("Last known question");
   await act(async () => renderer.unmount());
   registry.dispose();
   source.failure = null;

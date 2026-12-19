@@ -1,11 +1,10 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   askAnswerMessageIds,
   collectAskCards,
   collectPings,
   isGlobalAssistant,
 } from "@t3tools/client-runtime/state/assistant-home";
-import { taskCounts } from "@t3tools/client-runtime/state/projects";
 import {
   requestOlderThreadTurns,
   threadHasOlderTurns,
@@ -13,7 +12,6 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
-  type AssistantStatusBoard as StatusBoard,
   type EnvironmentId,
   type OrchestrationMessage,
   type OrchestrationThreadActivity,
@@ -26,15 +24,13 @@ import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react
 
 import { useMemoryInbox } from "../settings/useMemoryInbox";
 import { useRightPanelStore } from "~/rightPanelStore";
-import { useAssistantOverviewStore } from "./assistantOverviewStore";
+import { type AssistantSummaryRequest, useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
-import { useTaskToday, useTasks } from "~/state/tasks";
 import { useEnvironmentThread } from "~/state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { AssistantHeader } from "./AssistantHeader";
 import { AssistantInbox } from "./AssistantInbox";
 import { useAssistantInboxState } from "./useAssistantInboxState";
-import { AssistantOverview } from "./AssistantOverview";
 import { AssistantStatusBoard } from "./AssistantStatusBoard";
 import { AssistantTodayEmpty } from "./AssistantTodayEmpty";
 import { showsEarlierChatsPill, showsTodayHome } from "./assistantTodayHome.logic";
@@ -51,9 +47,7 @@ import { useAssistantNeedsYouState } from "./useAssistantNeedsYou";
 
 export interface AssistantChatChrome {
   readonly header: ReactNode;
-  /** The Overview right-panel tab: Needs you, Working on and Today. */
-  readonly overview: ReactNode;
-  /** The Status right-panel tab: one Project's board at a time. */
+  /** The Summary right-panel tab: decisions, Today, your moves and every Project. */
   readonly statusBoard: ReactNode;
   /** Replaces the timeline: the Assistant home over the Today conversation. */
   readonly inbox: ReactNode | null;
@@ -84,12 +78,6 @@ export function useAssistantChatChrome(input: {
   const assistantSettings = useAssistantHomeEnvironment()?.serverConfig?.settings.assistant ?? null;
   const needsYouState = useAssistantNeedsYouState();
   const needsYou = needsYouState.items;
-  const { tasks } = useTasks();
-  const taskToday = useTaskToday();
-  const tasksTodayCount = useMemo(
-    () => (enabled ? taskCounts(tasks, taskToday).today : 0),
-    [enabled, taskToday, tasks],
-  );
 
   const projectRefs = useMemo(
     () =>
@@ -218,10 +206,8 @@ export function useAssistantChatChrome(input: {
   const openMemoryInbox = () => void navigate({ to: "/settings/memory" });
 
   const ref = scopeThreadRef(environmentId, threadId);
-  const openBoard = (board: StatusBoard) => {
-    useAssistantOverviewStore
-      .getState()
-      .setStatusProjectKey(`${board.environmentId}:${board.projectId}`);
+  const openSummary = (request: AssistantSummaryRequest) => {
+    useAssistantOverviewStore.getState().requestSummary(request);
     useRightPanelStore.getState().open(ref, "status");
   };
   const homeItems = needsYouState.moves.map(({ board, status }) => ({
@@ -234,7 +220,11 @@ export function useAssistantChatChrome(input: {
     mark: projects.find(
       (project) => project.id === board.projectId && project.environmentId === board.environmentId,
     )?.mark,
-    onOpen: () => openBoard(board),
+    onOpen: () =>
+      openSummary({
+        kind: "move",
+        key: JSON.stringify([board.environmentId, board.projectId, status.id]),
+      }),
   }));
   const todayHome = (
     <AssistantTodayEmpty
@@ -253,7 +243,7 @@ export function useAssistantChatChrome(input: {
             !needsYouState.liveEnvironmentIds.has(machine.environmentId),
         )
       }
-      onOpenQuestions={() => useRightPanelStore.getState().open(ref, "status")}
+      onOpenQuestions={() => openSummary({ kind: "decisions" })}
       now={new Date()}
       onOpenSettings={openSettings}
     />
@@ -292,20 +282,11 @@ export function useAssistantChatChrome(input: {
         }
       />
     ),
-    overview: (
-      <AssistantOverview
-        assistant={project}
-        composerThreadId={threadId}
-        needsYou={needsYou}
-        needsYouStatus={needsYouState}
-        tasksToday={tasksReach === "off" ? null : { count: tasksTodayCount, onOpen: openTasks }}
-        memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
-      />
-    ),
     statusBoard: (
       <AssistantStatusBoard
         projects={projects}
         state={needsYouState}
+        threadKey={scopedThreadKey(ref)}
         tasks={tasksReach === "off" ? null : { onOpen: openTasks }}
         memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
       />

@@ -127,7 +127,6 @@ function renderTabs(
       onAddFiles={() => undefined}
       onAddAgents={() => undefined}
       onAddDevice={() => undefined}
-      onAddOverview={() => undefined}
       onAddStatus={() => undefined}
       liveAgentCount={0}
       browserAvailable
@@ -138,7 +137,6 @@ function renderTabs(
       pullRequestsAvailable={false}
       agentsAvailable={false}
       deviceAvailable={false}
-      overviewAvailable={false}
       statusAvailable={false}
     >
       <div>content</div>
