@@ -5,6 +5,9 @@ import type { BrowserHistoryEntry } from "~/browserHistoryStore";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
 import { DiscoveryList } from "../ui/discovery-list";
 
+import { useBrowserBookmarksLoaded } from "~/browser/browserBookmarksStore";
+
+import { BookmarkTiles } from "./bookmarks/BookmarkTiles";
 import { PreviewLocalServerCard } from "./PreviewLocalServerCard";
 import { PreviewRecentUrlCard } from "./PreviewRecentUrlCard";
 import { useDiscoveredLocalServers } from "./useDiscoveredLocalServers";
@@ -31,8 +34,9 @@ export function PreviewEmptyState({
     configuredUrls,
   });
   const recents = recentEntries.filter((entry) => URL.canParse(entry.url)).slice(0, 8);
+  const hasBookmarks = useBrowserBookmarksLoaded().nodes.some((node) => node.parentId === null);
 
-  if (servers.length === 0 && recents.length === 0) {
+  if (servers.length === 0 && recents.length === 0 && !hasBookmarks) {
     return (
       <Empty>
         <EmptyMedia variant="icon">
@@ -50,6 +54,7 @@ export function PreviewEmptyState({
   return (
     <div className="flex h-full min-h-0 overflow-y-auto px-5 py-8">
       <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
+        <BookmarkTiles threadRef={threadRef} onOpenUrl={onOpenUrl} />
         {recents.length > 0 ? (
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">

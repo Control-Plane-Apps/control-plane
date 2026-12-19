@@ -88,6 +88,10 @@ export const PREVIEW_CLEAR_CACHE_CHANNEL = "desktop:preview-clear-cache";
 export const PREVIEW_GET_CONFIG_CHANNEL = "desktop:preview-get-config";
 export const PREVIEW_IMPORT_SOURCES_CHANNEL = "desktop:preview-import-sources";
 export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_GET_BOOKMARKS_CHANNEL = "desktop:preview-get-bookmarks";
+export const PREVIEW_SET_BOOKMARKS_CHANNEL = "desktop:preview-set-bookmarks";
+export const PREVIEW_BOOKMARK_IMPORT_SOURCES_CHANNEL = "desktop:preview-bookmark-import-sources";
+export const PREVIEW_IMPORT_BOOKMARKS_CHANNEL = "desktop:preview-import-bookmarks";
 export const PREVIEW_SET_ANNOTATION_THEME_CHANNEL = "desktop:preview-set-annotation-theme";
 export const PREVIEW_PICK_ELEMENT_CHANNEL = "desktop:preview-pick-element";
 export const PREVIEW_CANCEL_PICK_ELEMENT_CHANNEL = "desktop:preview-cancel-pick-element";
@@ -111,6 +115,7 @@ export const PREVIEW_RECORDING_SAVE_CHANNEL = "desktop:preview-recording-save";
 export const PREVIEW_RECORDING_FRAME_CHANNEL = "desktop:preview-recording-frame";
 export const PREVIEW_STATE_CHANGE_CHANNEL = "desktop:preview-state-change";
 export const PREVIEW_POINTER_EVENT_CHANNEL = "desktop:preview-pointer-event";
+export const PREVIEW_GUEST_SHORTCUT_CHANNEL = "desktop:preview-guest-shortcut";
 
 export const MAC_PERMISSION_HELPER_CHANNEL = "desktop:mac-permission-helper";
 

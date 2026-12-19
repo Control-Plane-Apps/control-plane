@@ -13,12 +13,18 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuSeparator,
+  MenuShortcut,
   MenuSub,
   MenuSubPopup,
   MenuSubTrigger,
   MenuTrigger,
 } from "~/components/ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+
+import { useAtomValue } from "@effect/atom-react";
+
+import { shortcutLabelForCommand } from "~/keybindings";
+import { primaryServerKeybindingsAtom } from "~/state/server";
 
 import { previewBridge } from "./previewBridge";
 
@@ -63,6 +69,10 @@ interface Props {
   profileId: string;
   /** Profile display name, shown so the menu says which data is being cleared. */
   profileName: string | undefined;
+  /** Saves the page and opens its bookmark editor. Absent when there is no page. */
+  onBookmarkPage?: (() => void) | undefined;
+  /** Opens the Bookmarks page. */
+  onOpenBookmarks: () => void;
 }
 
 /**
@@ -82,8 +92,13 @@ export function PreviewMoreMenu({
   environmentId,
   profileId,
   profileName,
+  onBookmarkPage,
+  onOpenBookmarks,
 }: Props) {
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   if (!previewBridge) return null;
+  const previewShortcut = (command: "preview.bookmark" | "preview.bookmarks") =>
+    shortcutLabelForCommand(keybindings, command, { context: { previewFocus: true } });
   const bridge = previewBridge;
   const tabDisabled = !tabId || !hasWebContents;
   const callTab = (op: (tabId: string) => Promise<void>) => () => {
@@ -109,6 +124,15 @@ export function PreviewMoreMenu({
         <TooltipPopup>More</TooltipPopup>
       </Tooltip>
       <MenuPopup align="end" sideOffset={6} className="min-w-56">
+        <MenuItem onClick={onBookmarkPage} disabled={!onBookmarkPage}>
+          Bookmark this page
+          <MenuShortcut>{previewShortcut("preview.bookmark")}</MenuShortcut>
+        </MenuItem>
+        <MenuItem onClick={onOpenBookmarks}>
+          Bookmarks
+          <MenuShortcut>{previewShortcut("preview.bookmarks")}</MenuShortcut>
+        </MenuItem>
+        <MenuSeparator />
         <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
           Hard reload
         </MenuItem>

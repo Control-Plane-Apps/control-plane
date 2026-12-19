@@ -78,6 +78,8 @@ interface Props {
    * to name the tab's browser profile, which is otherwise invisible.
    */
   leadingActions?: ReactNode;
+  /** Rendered inside the address bar at its end, e.g. the bookmark star. */
+  addressActions?: ReactNode;
 }
 
 const NOOP = () => {};
@@ -112,6 +114,7 @@ export function PreviewChromeRow({
   pickDisabledReason,
   trailingActions,
   leadingActions,
+  addressActions,
 }: Props) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState(url);
@@ -294,7 +297,10 @@ export function PreviewChromeRow({
             {onOpenInBrowser && !inputFocused ? (
               <InputGroupAddon
                 align="inline-end"
-                className="pointer-events-none absolute inset-y-0 right-0 opacity-0 transition-opacity group-hover/address:pointer-events-auto group-hover/address:opacity-100"
+                className={cn(
+                  "pointer-events-none absolute inset-y-0 right-0 opacity-0 transition-opacity group-hover/address:pointer-events-auto group-hover/address:opacity-100",
+                  addressActions && "right-7",
+                )}
               >
                 <Tooltip>
                   <TooltipTrigger
@@ -312,6 +318,11 @@ export function PreviewChromeRow({
                   </TooltipTrigger>
                   <TooltipPopup>Open in system browser</TooltipPopup>
                 </Tooltip>
+              </InputGroupAddon>
+            ) : null}
+            {addressActions && !inputFocused ? (
+              <InputGroupAddon align="inline-end" className="pe-1.5">
+                {addressActions}
               </InputGroupAddon>
             ) : null}
           </InputGroup>

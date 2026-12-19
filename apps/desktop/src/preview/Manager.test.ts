@@ -68,6 +68,34 @@ describe("isPreviewRefreshShortcut", () => {
   });
 });
 
+describe("previewGuestShortcut", () => {
+  const input = (overrides: Partial<Electron.Input> = {}) =>
+    ({
+      type: "keyDown",
+      key: "d",
+      code: "KeyD",
+      meta: true,
+      control: false,
+      shift: false,
+      alt: false,
+      ...overrides,
+    }) as Electron.Input;
+
+  it("forwards the bookmark shortcuts and nothing else", () => {
+    expect(PreviewManager.previewGuestShortcut(input())).toBe("bookmark");
+    expect(PreviewManager.previewGuestShortcut(input({ meta: false, control: true }))).toBe(
+      "bookmark",
+    );
+    expect(PreviewManager.previewGuestShortcut(input({ key: "∫", code: "KeyB", alt: true }))).toBe(
+      "bookmarks",
+    );
+    expect(PreviewManager.previewGuestShortcut(input({ shift: true }))).toBeNull();
+    expect(PreviewManager.previewGuestShortcut(input({ alt: true }))).toBeNull();
+    expect(PreviewManager.previewGuestShortcut(input({ meta: false }))).toBeNull();
+    expect(PreviewManager.previewGuestShortcut(input({ type: "keyUp" }))).toBeNull();
+  });
+});
+
 describe("isPreviewEditingShortcut", () => {
   const input = (platform: NodeJS.Platform, key: string, overrides: Partial<Electron.Input> = {}) =>
     ({

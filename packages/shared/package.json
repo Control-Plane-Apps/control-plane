@@ -279,6 +279,10 @@
       "types": "./src/browserAddress.ts",
       "import": "./src/browserAddress.ts"
     },
+    "./browserBookmarks": {
+      "types": "./src/browserBookmarks.ts",
+      "import": "./src/browserBookmarks.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"

@@ -34,6 +34,7 @@ const RIGHT_PANEL_KINDS = [
   "open-in",
   "status",
   "overview",
+  "bookmarks",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -98,7 +99,8 @@ export type RightPanelSurface =
   /** A Project's Status board, opened beside its coordinator. */
   | { id: "status"; kind: "status" }
   /** The Assistant's Needs you / Working on / Today overview. */
-  | { id: "overview"; kind: "overview" };
+  | { id: "overview"; kind: "overview" }
+  | { id: "bookmarks"; kind: "bookmarks" };
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
 // v9 removed the "plan" surface kind (plans render inline in the transcript).
@@ -214,6 +216,8 @@ const singletonSurface = (
       return { id: "status", kind };
     case "overview":
       return { id: "overview", kind };
+    case "bookmarks":
+      return { id: "bookmarks", kind };
     case "device":
       return { id: "device", kind };
   }

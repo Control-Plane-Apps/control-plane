@@ -208,6 +208,9 @@ vi.mock("./previewBridge", () => ({
   previewBridge: {
     navigate: mocks.navigate,
     pickElement: mocks.pickElement,
+    getBookmarks: () => Promise.resolve({ nodes: [] }),
+    setBookmarks: () => Promise.resolve(),
+    onGuestShortcut: () => () => {},
     pictureInPicture: {
       open: mocks.openPictureInPicture,
       close: mocks.closePictureInPicture,
