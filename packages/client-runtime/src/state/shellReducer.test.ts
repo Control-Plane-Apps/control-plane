@@ -179,6 +179,30 @@ describe("applyShellStreamEvent", () => {
     });
   });
 
+  it("preserves array references when removing absent project or thread ids", () => {
+    const snapshot: OrchestrationShellSnapshot = {
+      ...baseSnapshot,
+      projects: [stubProject],
+      threads: [stubThread],
+    };
+
+    const afterMissingProject = applyShellStreamEvent(snapshot, {
+      kind: "project-removed",
+      sequence: 7,
+      projectId: ProjectId.make("missing-project"),
+    });
+    expect(afterMissingProject.projects).toBe(snapshot.projects);
+    expect(afterMissingProject.snapshotSequence).toBe(7);
+
+    const afterMissingThread = applyShellStreamEvent(afterMissingProject, {
+      kind: "thread-removed",
+      sequence: 8,
+      threadId: ThreadId.make("missing-thread"),
+    });
+    expect(afterMissingThread.threads).toBe(snapshot.threads);
+    expect(afterMissingThread.snapshotSequence).toBe(8);
+  });
+
   it("returns original snapshot for unrecognized event kinds", () => {
     const unknownEvent = { kind: "unknown-future-event", sequence: 99 } as any;
     const next = applyShellStreamEvent(baseSnapshot, unknownEvent);

@@ -19,12 +19,7 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/unstable/reactivity
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import { runStream } from "../rpc/client.ts";
-import {
-  createRuntimeCommand,
-  runStreamInEnvironment,
-  type AtomCommand,
-  type AtomCommandResult,
-} from "./runtime.ts";
+import { createRuntimeCommand, runStreamInEnvironment, type AtomCommandResult } from "./runtime.ts";
 import { vcsCommandScheduler } from "./vcsCommandScheduler.ts";
 import { invalidateCachedVcsRefs } from "./vcsRefInvalidation.ts";
 
@@ -166,9 +161,11 @@ const decodeVcsActionTargetKey = Schema.decodeUnknownSync(
   Schema.Tuple([EnvironmentId, Schema.String]),
 );
 
+export const VCS_ACTION_STATE_IDLE_TTL_MS = 60_000;
+
 const vcsActionStateAtom = Atom.family((key: string) => {
   return Atom.make(EMPTY_VCS_ACTION_STATE).pipe(
-    Atom.keepAlive,
+    Atom.setIdleTTL(VCS_ACTION_STATE_IDLE_TTL_MS),
     Atom.withLabel(`vcs-action:${key}`),
   );
 });
@@ -410,26 +407,19 @@ export function applyVcsActionProgressEvent(
 export function createVcsActionManager<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | EnvironmentCacheStore | R, E>,
 ) {
-  const runStackedActionCommands = new Map<
-    string,
-    AtomCommand<RunVcsStackedActionInput, GitRunStackedActionResult, unknown>
-  >();
-  const getRunStackedActionCommand = (requestedTarget: VcsActionTarget) => {
-    const targetKey = getVcsActionTargetKey(requestedTarget);
-    const commandKey =
-      targetKey ??
-      JSON.stringify([
-        "vcs-action-target:unavailable",
-        requestedTarget.environmentId,
-        requestedTarget.cwd,
-      ]);
-    const existing = runStackedActionCommands.get(commandKey);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const target = targetKey === null ? null : parseVcsActionTargetKey(targetKey);
-    const stateAtom = targetKey === null ? EMPTY_VCS_ACTION_ATOM : vcsActionStateAtom(targetKey);
-    const command = createRuntimeCommand<
+  // Weakly memoize per-target commands so components keep a stable command
+  // reference while mounted without retaining closed-over target atoms forever.
+  const runStackedActionCommands = Atom.family((commandKey: string) => {
+    const parsed = JSON.parse(commandKey) as
+      | readonly ["vcs-action-target:unavailable", EnvironmentId | null, string | null]
+      | readonly [EnvironmentId, string];
+    const unavailable =
+      parsed.length === 3 && parsed[0] === "vcs-action-target:unavailable" ? parsed : null;
+    const target = unavailable !== null ? null : parseVcsActionTargetKey(commandKey);
+    const unavailableEnvironmentId = unavailable?.[1] ?? null;
+    const unavailableCwd = unavailable?.[2] ?? null;
+    const stateAtom = target === null ? EMPTY_VCS_ACTION_ATOM : vcsActionStateAtom(commandKey);
+    return createRuntimeCommand<
       EnvironmentRegistry | EnvironmentCacheStore | R,
       E,
       RunVcsStackedActionInput,
@@ -444,8 +434,8 @@ export function createVcsActionManager<R, E>(
           return Effect.fail(
             new VcsActionUnavailableError({
               operation: "run_change_request",
-              environmentId: requestedTarget.environmentId,
-              cwd: requestedTarget.cwd,
+              environmentId: unavailableEnvironmentId,
+              cwd: unavailableCwd,
             }),
           );
         }
@@ -510,8 +500,17 @@ export function createVcsActionManager<R, E>(
         );
       },
     });
-    runStackedActionCommands.set(commandKey, command);
-    return command;
+  });
+  const getRunStackedActionCommand = (requestedTarget: VcsActionTarget) => {
+    const targetKey = getVcsActionTargetKey(requestedTarget);
+    const commandKey =
+      targetKey ??
+      JSON.stringify([
+        "vcs-action-target:unavailable",
+        requestedTarget.environmentId,
+        requestedTarget.cwd,
+      ]);
+    return runStackedActionCommands(commandKey);
   };
 
   const setState = (
