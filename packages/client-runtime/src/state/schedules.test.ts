@@ -125,6 +125,12 @@ describe("schedule presets", () => {
     }
   });
 
+  it("accepts custom schedules every five minutes", () => {
+    expect(
+      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "*/5 * * * *" }),
+    ).toBeNull();
+  });
+
   it("explains presets that cannot be saved", () => {
     expect(schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "weekly", days: [] })).toBe(
       "Pick at least one day.",
@@ -133,8 +139,8 @@ describe("schedule presets", () => {
       "Enter a cron expression.",
     );
     expect(
-      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "*/5 * * * *" }),
-    ).toBe("Schedules run at most every 15 minutes.");
+      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "60 * * * *" }),
+    ).toBe("That cron expression is not valid.");
   });
 });
 

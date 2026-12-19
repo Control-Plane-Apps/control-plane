@@ -273,7 +273,7 @@ it.layer(NodeServices.layer)("schedule decider", (it) => {
             [input("dup", { prompt: "Go." }), input("dup", { prompt: "Go." })],
             [input("empty", { prompt: "   " })],
             [input("long", { prompt: "x".repeat(2_001) })],
-            [input("often", { prompt: "Go.", cron: "*/5 * * * *" })],
+            [input("invalid", { prompt: "Go.", cron: "60 * * * *" })],
             [input("both", { prompt: "Go.", cron: "0 7 1 * 1" })],
             [input("name", { prompt: "Go.", name: "n".repeat(81) })],
           ],

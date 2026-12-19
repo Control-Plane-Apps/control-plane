@@ -152,6 +152,18 @@ const changeFailed = <E>(cause: Cause.Cause<E>): Effect.Effect<never, AgentToolF
   return Effect.fail(new AgentToolFailedError({ detail, cause }));
 };
 
+const PAUSED_AS_ASKED =
+  "Saved paused, as asked. The user can turn it on in the Schedules panel, or ask you to.";
+const PAUSED_NOT_USER_TURN =
+  "Saved paused: an agent result, peer message or schedule run started this turn, not the user's own message, so it could not turn the schedule on. The user can turn it on in the Schedules panel, or ask you directly.";
+
+/** Whether the acting turn was started by the user's own message. */
+const isUserTurn = (scope: ScheduleScope) =>
+  scope.requireUserTurn.pipe(
+    Effect.as(true),
+    Effect.catchTag("ScheduleTurnOnNotRequestedError", () => Effect.succeed(false)),
+  );
+
 /** Needs the project repository: the shell leaves out prompts. */
 export const makeScheduleCore = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
@@ -310,8 +322,10 @@ export const makeScheduleCore = Effect.gen(function* () {
       Effect.gen(function* () {
         const target =
           input.target === undefined ? undefined : yield* requireTarget(coordinator, input.target);
-        const enabled = input.enabled === true;
-        if (enabled) yield* coordinator.requireUserTurn;
+        // A direct request from the user starts the schedule; a turn an agent,
+        // peer or schedule started saves it paused. `enabled: false` is a draft.
+        if (input.enabled === true) yield* coordinator.requireUserTurn;
+        const enabled = input.enabled ?? (yield* isUserTurn(coordinator));
         const taken = new Set(
           ((yield* readMarker(coordinator))?.schedules ?? []).map((schedule) => schedule.id),
         );
@@ -334,7 +348,9 @@ export const makeScheduleCore = Effect.gen(function* () {
           nextRun: yield* nextRunOf(created),
           note: created.enabled
             ? "On. It first runs at nextRun, not now."
-            : "Saved paused. Turn it on only when the user asks.",
+            : input.enabled === false
+              ? PAUSED_AS_ASKED
+              : PAUSED_NOT_USER_TURN,
         };
       }),
 
@@ -367,12 +383,19 @@ export const makeScheduleCore = Effect.gen(function* () {
         // A new prompt, cron or target pauses the schedule unless the change
         // says enabled: true, so that is sent even when it is already on.
         const pausesUnlessOn = "prompt" in fields || "cron" in fields || "target" in fields;
+        // An edit the user asked for keeps a running schedule on. One from a
+        // turn an agent, peer or schedule started pauses it.
+        const keepsOn =
+          requested === undefined &&
+          pausesUnlessOn &&
+          existing.enabled &&
+          (yield* isUserTurn(coordinator));
+        const wanted = keepsOn ? true : requested;
         const enabled =
-          requested === undefined ||
-          (requested === existing.enabled && !(requested && pausesUnlessOn))
+          wanted === undefined || (wanted === existing.enabled && !(wanted && pausesUnlessOn))
             ? undefined
-            : requested;
-        if (enabled === true) yield* coordinator.requireUserTurn;
+            : wanted;
+        if (enabled === true && requested === true) yield* coordinator.requireUserTurn;
         if (Object.keys(fields).length === 0 && enabled === undefined) {
           return {
             id: existing.id,
@@ -387,7 +410,14 @@ export const makeScheduleCore = Effect.gen(function* () {
           ...(enabled === undefined ? {} : { enabled }),
         });
         const { schedule: updated } = yield* requireSchedule(coordinator, existing.id);
-        return { id: updated.id, enabled: updated.enabled, nextRun: yield* nextRunOf(updated) };
+        return {
+          id: updated.id,
+          enabled: updated.enabled,
+          nextRun: yield* nextRunOf(updated),
+          ...(existing.enabled && !updated.enabled && requested === undefined
+            ? { note: PAUSED_NOT_USER_TURN }
+            : {}),
+        };
       }),
 
     delete: (coordinator: ScheduleScope, input: ScheduleDeleteInput) =>

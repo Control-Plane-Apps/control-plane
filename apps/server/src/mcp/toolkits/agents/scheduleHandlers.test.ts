@@ -49,6 +49,8 @@ import {
   ScheduleUpdateResult,
 } from "./tools.ts";
 
+const PAUSED_NOT_USER_TURN =
+  "Saved paused: an agent result, peer message or schedule run started this turn, not the user's own message, so it could not turn the schedule on. The user can turn it on in the Schedules panel, or ask you directly.";
 const PROJECT_ID = ProjectId.make("project-acme");
 const OTHER_PROJECT_ID = ProjectId.make("project-other");
 const COORDINATOR = ThreadId.make("thread-coordinator");
@@ -386,26 +388,26 @@ describe("schedule tool access", () => {
 });
 
 describe("cp_schedule_create", () => {
-  it.effect("saves a new schedule off, authored by the calling coordinator", () =>
+  it.effect("saves a new schedule paused outside a turn the user started", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* scheduleTools;
         const result = yield* tools.create(COORDINATOR, {
           name: "Morning brief",
           prompt: "Summarize what changed in this folder.",
-          cron: "0 9 * * 1-5",
+          cron: "*/10 * * * *",
         });
 
         expect(result).toEqual({
           id: expect.stringMatching(/^morning-brief-[a-z0-9]{6}$/),
           enabled: false,
           nextRun: null,
-          note: "Saved paused. Turn it on only when the user asks.",
+          note: PAUSED_NOT_USER_TURN,
         });
         const marker = yield* readMarker(PROJECT_ID);
         expect(scheduleOf(marker, result.id)).toMatchObject({
           name: "Morning brief",
-          cron: "0 9 * * 1-5",
+          cron: "*/10 * * * *",
           target: "coordinator",
           enabled: false,
           createdBy: COORDINATOR,
@@ -446,6 +448,36 @@ describe("cp_schedule_create", () => {
     ),
   );
 
+  it.effect("starts a schedule the user asked for without enabled, and keeps a draft paused", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* scheduleTools;
+        yield* startTurn(COORDINATOR);
+        const params = { name: "Brief", prompt: "Brief me.", cron: "*/5 * * * *" };
+
+        const started = yield* tools.create(COORDINATOR, params);
+        const draft = yield* tools.create(COORDINATOR, { ...params, enabled: false });
+
+        expect(started).toMatchObject({
+          enabled: true,
+          nextRun: "2026-10-28T12:05:00.000Z",
+          note: "On. It first runs at nextRun, not now.",
+        });
+        expect(draft).toMatchObject({
+          enabled: false,
+          nextRun: null,
+          note: "Saved paused, as asked. The user can turn it on in the Schedules panel, or ask you to.",
+        });
+        const marker = yield* readMarker(PROJECT_ID);
+        expect(scheduleOf(marker, started.id)).toMatchObject({
+          enabled: true,
+          createdBy: COORDINATOR,
+        });
+        expect(scheduleOf(marker, draft.id).enabled).toBe(false);
+      }),
+    ),
+  );
+
   it.effect("runs in a standing agent named by title, never in a one-off agent", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -479,11 +511,11 @@ describe("cp_schedule_create", () => {
       Effect.gen(function* () {
         const tools = yield* scheduleTools;
         const error = yield* tools
-          .create(COORDINATOR, { name: "Ping", prompt: "Ping.", cron: "*/5 * * * *" })
+          .create(COORDINATOR, { name: "Ping", prompt: "Ping.", cron: "0 7 31 2 *" })
           .pipe(Effect.flip);
 
         expect(error._tag).toBe("AgentToolFailedError");
-        expect(error.message).toBe("Schedule 'Ping': Schedules run at most every 15 minutes.");
+        expect(error.message).toBe("Schedule 'Ping': That schedule never runs.");
         expect((yield* readMarker(PROJECT_ID)).schedules).toBeUndefined();
       }),
     ),
@@ -510,7 +542,12 @@ describe("cp_schedule_update", () => {
           enabled: true,
           nextRun: "2026-10-29T07:00:00.000Z",
         });
-        expect(reprompted).toEqual({ id: "brief", enabled: false, nextRun: null });
+        expect(reprompted).toEqual({
+          id: "brief",
+          enabled: false,
+          nextRun: null,
+          note: PAUSED_NOT_USER_TURN,
+        });
         const marker = yield* readMarker(PROJECT_ID);
         expect(scheduleOf(marker, "brief")).toMatchObject({
           name: "Daily brief",
@@ -534,20 +571,33 @@ describe("cp_schedule_update", () => {
           userInput({ id: "same-target", name: "Same target", cron: "0 7 * * *", prompt }),
         ]);
 
-        const retimed = yield* tools.update(COORDINATOR, { id: "retimed", cron: "0 8 * * *" });
+        const retimed = yield* tools.update(COORDINATOR, { id: "retimed", cron: "*/5 * * * *" });
         const retargeted = yield* tools.update(COORDINATOR, { id: "retargeted", target: "Sales" });
         // The coordinator named by its own id is still the coordinator: no retarget.
         const same = yield* tools.update(COORDINATOR, { id: "same-target", target: COORDINATOR });
 
-        expect(retimed).toEqual({ id: "retimed", enabled: false, nextRun: null });
-        expect(retargeted).toEqual({ id: "retargeted", enabled: false, nextRun: null });
+        expect(retimed).toEqual({
+          id: "retimed",
+          enabled: false,
+          nextRun: null,
+          note: PAUSED_NOT_USER_TURN,
+        });
+        expect(retargeted).toEqual({
+          id: "retargeted",
+          enabled: false,
+          nextRun: null,
+          note: PAUSED_NOT_USER_TURN,
+        });
         expect(same).toEqual({
           id: "same-target",
           enabled: true,
           nextRun: "2026-10-29T07:00:00.000Z",
         });
         const marker = yield* readMarker(PROJECT_ID);
-        expect(scheduleOf(marker, "retimed")).toMatchObject({ cron: "0 8 * * *", enabled: false });
+        expect(scheduleOf(marker, "retimed")).toMatchObject({
+          cron: "*/5 * * * *",
+          enabled: false,
+        });
         expect(scheduleOf(marker, "retargeted")).toMatchObject({ target: SALES, enabled: false });
         expect(scheduleOf(marker, "same-target")).toMatchObject({
           target: "coordinator",
@@ -646,6 +696,43 @@ describe("cp_schedule_update", () => {
         expect(scheduleOf(yield* readMarker(PROJECT_ID), "brief")).toMatchObject({
           cron: "0 8 * * *",
           enabled: true,
+          updatedAt: DateTime.formatIso(yield* DateTime.now),
+        });
+      }),
+    ),
+  );
+
+  it.effect("keeps a running schedule on through an edit the user asked for", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* scheduleTools;
+        yield* userWrite(PROJECT_ID, [
+          userInput({ id: "brief", name: "Brief", cron: "0 7 * * *", prompt: "Brief me." }),
+          userInput({
+            id: "draft",
+            name: "Draft",
+            cron: "0 7 * * *",
+            prompt: "Draft.",
+            enabled: false,
+          }),
+        ]);
+        yield* startTurn(COORDINATOR);
+
+        const kept = yield* tools.update(COORDINATOR, {
+          id: "brief",
+          cron: "0 8 * * *",
+          prompt: "Brief me, shorter.",
+        });
+        // A paused schedule stays paused: an edit is not a request to turn it on.
+        const draft = yield* tools.update(COORDINATOR, { id: "draft", cron: "0 8 * * *" });
+
+        expect(kept).toEqual({ id: "brief", enabled: true, nextRun: "2026-10-29T08:00:00.000Z" });
+        expect(draft).toEqual({ id: "draft", enabled: false, nextRun: null });
+        const marker = yield* readMarker(PROJECT_ID);
+        expect(scheduleOf(marker, "brief")).toMatchObject({
+          cron: "0 8 * * *",
+          enabled: true,
+          updatedBy: COORDINATOR,
           updatedAt: DateTime.formatIso(yield* DateTime.now),
         });
       }),
@@ -798,6 +885,34 @@ describe("cp_schedule_update", () => {
           id: "brief",
           enabled: false,
           nextRun: null,
+        });
+      }),
+    ),
+  );
+
+  it.effect("saves a schedule paused when an agent result started the turn", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* scheduleTools;
+        yield* userWrite(PROJECT_ID, [
+          userInput({ id: "brief", name: "Brief", cron: "0 7 * * *", prompt: "Brief me." }),
+        ]);
+        yield* appendPrompt(COORDINATOR);
+        yield* startTurn(COORDINATOR, AGENT_RESULT);
+
+        const created = yield* tools.create(COORDINATOR, {
+          name: "Ping",
+          prompt: "Ping.",
+          cron: "0 9 * * *",
+        });
+        const edited = yield* tools.update(COORDINATOR, { id: "brief", cron: "0 8 * * *" });
+
+        expect(created).toMatchObject({ enabled: false, note: PAUSED_NOT_USER_TURN });
+        expect(edited).toEqual({
+          id: "brief",
+          enabled: false,
+          nextRun: null,
+          note: PAUSED_NOT_USER_TURN,
         });
       }),
     ),

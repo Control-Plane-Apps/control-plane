@@ -103,8 +103,8 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
 **Project schedules**, then **New schedule**.
 
 - Pick a preset (every day, weekdays, weekly on chosen days, every few hours, monthly) or
-  **Custom** for a five-field cron expression. A schedule runs at most every 15 minutes. Times
-  are in the host's time zone, and the editor lists the next three runs.
+  **Custom** for a five-field cron expression. For example, `*/10 * * * *` runs every 10 minutes.
+  Times are in the host's time zone, and the editor lists the next three runs.
 - **Runs in** sends the prompt to the coordinator or to a standing agent. A standing agent's
   result reaches the coordinator like any agent result, so the coordinator's reply is what
   notifies you. In the thread, the prompt shows as "Scheduled" with the schedule's name.
@@ -120,8 +120,10 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
   Both show red in the panel and on the Project's dot until the next run, an edit or a pause.
 - The switch pauses and resumes a schedule. **Remove from this host**, in the host menu at the
   bottom of the panel, pauses every schedule on that machine. Turn each back on with its switch.
-- Ask the coordinator to create or change a schedule and it will. Schedules it creates or edits
-  stay paused, labeled "Created by" or "Edited by", until you turn them on.
+- Ask the coordinator to create or change a schedule and it will, labeled "Created by" or
+  "Edited by". A schedule you ask for starts on. Ask for a paused draft if you want to review it
+  first. A schedule an agent result or another schedule leads it to create or edit stays paused
+  until you turn it on.
 
 ## Status
 
