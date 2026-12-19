@@ -30,9 +30,10 @@ import { AppText as Text } from "../../components/AppText";
 import { ProjectMark } from "../../components/ProjectMark";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useThreadShells } from "../../state/entities";
-import { MakeDecisions } from "../assistant/MakeDecisions";
-import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
-import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
+import { pendingDecisionCount, projectDecisions } from "../projects/projectPhoneChrome.logic";
+import { MakeDecisions, MakeDecisionsButton } from "../assistant/MakeDecisions";
+import { sentNeedsYouKey, useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
+import { useNeedsYouActions, useSentNeedsYouKeys } from "../assistant/useNeedsYouActions";
 import { UndoBanner, useUndoNotice } from "../tasks/taskUi";
 import {
   ASK_FOR_UPDATE_PROMPT,
@@ -63,6 +64,7 @@ export interface ProjectSummaryPhoneProps {
   readonly page: SummaryPage | null;
   readonly onOpen: (page: SummaryPage | null) => void;
   /** Opens the coordinator composer tagged with this item. */
+  readonly onDecide?: ((id: ThreadId) => void) | undefined;
   readonly onReply: (tag: StatusReplyTag, draft?: string) => void;
   readonly onOpenThread: (threadId: ThreadId) => void;
 }
@@ -102,6 +104,7 @@ export function ProjectSummaryPhone(props: ProjectSummaryPhoneProps) {
         statuses={statuses}
         threads={threads}
         coordinatorThreadId={coordinatorThreadId}
+        onDecide={props.onDecide}
         onOpen={onOpen}
       />
     );
@@ -178,6 +181,7 @@ export function ProjectSummaryPhone(props: ProjectSummaryPhoneProps) {
 }
 
 function SummaryHome(props: {
+  readonly onDecide: ProjectSummaryPhoneProps["onDecide"];
   readonly project: EnvironmentProject;
   readonly statuses: ReadonlyArray<ProjectStatus>;
   readonly threads: ReturnType<typeof useThreadShells>;
@@ -185,7 +189,8 @@ function SummaryHome(props: {
   readonly onOpen: (page: SummaryPage) => void;
 }) {
   const { project, statuses, threads, onOpen } = props;
-  // Make decisions covers every Project, as on the coordinator's composer.
+  const sent = useSentNeedsYouKeys();
+  const coordinator = project.assistant?.coordinatorThreadId;
   const overview = useMobileStatusOverview(project.environmentId);
   const actions = useNeedsYouActions();
   const needsYou = useMemo(() => summaryNeedsYou(statuses), [statuses]);
@@ -238,7 +243,21 @@ function SummaryHome(props: {
 
   return (
     <>
-      <MakeDecisions items={overview.decisions} actions={actions} />
+      {props.onDecide ? (
+        coordinator ? (
+          <MakeDecisionsButton
+            count={pendingDecisionCount(
+              projectDecisions(overview.decisions, project),
+              sent,
+              sentNeedsYouKey,
+            )}
+            expanded={false}
+            onPress={() => props.onDecide?.(coordinator)}
+          />
+        ) : null
+      ) : (
+        <MakeDecisions items={overview.decisions} actions={actions} />
+      )}
       {needsYou.length > 0 ? (
         <SummarySection label="Needs you" count={needsYou.length}>
           {needsYou.map((status) => (

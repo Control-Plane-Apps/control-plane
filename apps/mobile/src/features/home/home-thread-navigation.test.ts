@@ -24,12 +24,14 @@ vi.mock("@react-navigation/native", () => {
   return { CommonActions, StackActions };
 });
 
+import { summaryCoordinatorAction } from "../status/summaryNavigation";
 import { createHomeThreadNavigationAction } from "./home-thread-navigation";
 
 const { StackActions, StackRouter } = loadRouters();
-const routeNames = ["Home", "Thread"];
+const routeNames = ["Home", "Thread", "ProjectStatus"];
 const routeParamList = {
   Home: undefined,
+  ProjectStatus: undefined,
   Thread: undefined,
 };
 const router = StackRouter({});
@@ -212,6 +214,39 @@ describe("createHomeThreadNavigationAction", () => {
     expect(regularState.routes[regularState.index]?.params).toEqual({
       environmentId: "environment-1",
       threadId: "thread-a",
+    });
+  });
+});
+
+describe("returning from Project Summary", () => {
+  it("opens decisions on the existing coordinator and preserves its route", () => {
+    const chat = selectThread(initialState(), { ...thread("coord"), projectCoordinator: true });
+    const sheet = apply(chat, StackActions.push("ProjectStatus"));
+    const result = apply(sheet, summaryCoordinatorAction(sheet, "environment-1", "coord", true));
+    expect(result.routes).toHaveLength(2);
+    expect(result.routes[result.index]).toMatchObject({
+      key: chat.routes[chat.index]?.key,
+      name: "Thread",
+      params: {
+        environmentId: "environment-1",
+        threadId: "coord",
+        projectCoordinator: true,
+        decisionsOpen: true,
+      },
+    });
+    expect(
+      apply(sheet, summaryCoordinatorAction(sheet, "environment-1", "coord", false)).routes,
+    ).toEqual(chat.routes);
+  });
+
+  it("keeps an unrelated chat with the same thread id on another machine intact", () => {
+    const chat = selectThread(initialState(), thread("coord"));
+    const sheet = apply(chat, StackActions.push("ProjectStatus"));
+    const result = apply(sheet, summaryCoordinatorAction(sheet, "environment-2", "coord", true));
+    expect(result.routes.slice(0, -1)).toEqual(chat.routes);
+    expect(result.routes[result.index]).toMatchObject({
+      name: "Thread",
+      params: { environmentId: "environment-2", threadId: "coord", decisionsOpen: true },
     });
   });
 });

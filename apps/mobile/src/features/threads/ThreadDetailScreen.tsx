@@ -1074,7 +1074,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   </Animated.View>
                 ) : null}
                 {props.composerAccessory && activeUserInputRequestId === null ? (
-                  <View className="shrink-0 px-4 pb-3">{props.composerAccessory}</View>
+                  <View className="shrink-0 px-5 pb-1">{props.composerAccessory}</View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View

@@ -8,6 +8,7 @@ import { useWorktreeSetup } from "./use-worktree-setup";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import {
+  CommonActions,
   StackActions,
   useFocusEffect,
   useNavigation,
@@ -168,6 +169,7 @@ type ThreadRouteScreenRouteProps = StaticScreenProps<{
   readonly tab?: "assistant";
   /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
   readonly projectCoordinator?: boolean;
+  readonly decisionsOpen?: boolean;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -410,6 +412,8 @@ function ThreadRouteContent(
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
+    decisionsOpen: params.decisionsOpen === true,
+    closeDecisions: () => navigation.dispatch(CommonActions.setParams({ decisionsOpen: false })),
     onOpenSummary: handleOpenStatus,
   });
   // A chat's task proposals draw inline, under the reply of the turn that made them.
@@ -1284,7 +1288,7 @@ function ThreadRouteContent(
             feedListHeader={assistantScreen?.listHeader}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
-            composerAccessory={assistantScreen?.composerAccessory}
+            composerAccessory={assistantScreen?.composerAccessory ?? projectChrome?.deck}
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
             }
