@@ -116,7 +116,11 @@ export function placeAgent(input: {
     if (!offer.machine || offer.execution?.[input.manager ? "manager" : "worker"] !== true)
       return { ...candidate, ineligibleReason: "not a verified development machine" };
     if (input.manager && offer.managerCapable !== true)
-      return { ...candidate, ineligibleReason: "manager capability not verified" };
+      return {
+        ...candidate,
+        ineligibleReason:
+          "manager capability not verified. Check that both machines link to each other",
+      };
     return candidate;
   });
   const local = candidates.find((candidate) => candidate.id === LOCAL_AGENT_MACHINE);
