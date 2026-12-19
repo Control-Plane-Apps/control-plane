@@ -991,8 +991,6 @@ export const MAC_FILE_EXCLUSIONS = [
 // Linux builds node-pty from source, so every prebuild in the package is for
 // another platform (58 MB of it Windows debug symbols).
 export const LINUX_FILE_EXCLUSIONS = [
-  "!apps/server/dist/linux-owner",
-  "!apps/server/dist/linux-owner/**/*",
   ...MAC_FILE_EXCLUSIONS,
   "!**/node_modules/node-pty/prebuilds/darwin-*/**/*",
 ] as const;
@@ -2829,12 +2827,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       : {}),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
-      ...(platform === "linux"
-        ? [
-            ...LINUX_CAPTURE_EXTRA_RESOURCES,
-            { from: "apps/server/dist/linux-owner", to: "linux-owner" },
-          ]
-        : []),
+      ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
@@ -3071,6 +3064,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   const serverStageDir = path.join(input.stageRoot, "server");
   yield* fs.makeDirectory(path.join(serverStageDir, "apps/server"), { recursive: true });
   yield* fs.copy(input.serverDistDir, path.join(serverStageDir, "apps/server/dist"));
+  // Builds before 0.0.128 staged Office capacity scripts here.
   yield* fs.remove(path.join(serverStageDir, "apps/server/dist/linux-owner"), {
     recursive: true,
     force: true,
@@ -3720,17 +3714,8 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   if (options.platform !== "win") {
     const serverStage = path.join(stageAppDir, "apps/server/dist");
     yield* fs.copy(distDirs.serverDist, serverStage);
-    // A prebuilt server can come from another platform or revision.
+    // A prebuilt server can come from an older revision that staged Office capacity scripts.
     yield* fs.remove(path.join(serverStage, "linux-owner"), { recursive: true, force: true });
-    if (options.platform === "linux") {
-      yield* runCommand(
-        ChildProcess.make(process.execPath, [
-          path.join(repoRoot, "scripts/stage-linux-owner.mjs"),
-          serverStage,
-        ]),
-        { label: "stage Linux owner", verbose: options.verbose },
-      );
-    }
   }
   yield* stageResourceMonitor({
     repoRoot,
