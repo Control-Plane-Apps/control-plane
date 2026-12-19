@@ -25,6 +25,7 @@ import { ConnectOnboardingRouteScreen } from "./features/cloud/ConnectOnboarding
 import { useConnectOnboardingNavigation } from "./features/cloud/connectOnboardingNavigation";
 import { AttachmentFileScreen } from "./features/files/AttachmentFileScreen";
 import { ThreadFilesTreeScreen, ThreadFileScreen } from "./features/files/ThreadFilesRouteScreen";
+import { PhoneMenuHost } from "./features/layout/PhoneSideMenu";
 import { AdaptiveWorkspaceLayout } from "./features/layout/AdaptiveWorkspaceLayout";
 import {
   HardwareKeyboardCommandOverlay,
@@ -580,7 +581,7 @@ function RootStackLayout(props: {
           pathname={workspaceLocation.pathname}
           workspaceRouteKey={workspaceLocation.routeKey}
         >
-          {props.children}
+          {isIPhone ? <PhoneMenuHost>{props.children}</PhoneMenuHost> : props.children}
           <HardwareKeyboardCommandOverlay />
         </AdaptiveWorkspaceLayout>
       </ExistingThreadSettingsRouteProvider>

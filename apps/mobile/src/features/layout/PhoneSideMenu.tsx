@@ -1,27 +1,138 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useIsFocused } from "@react-navigation/native";
 import {
-  AccessibilityInfo,
+  createContext,
+  use,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
+import {
   Animated,
   Easing,
-  Modal,
+  Keyboard,
+  PanResponder,
   Pressable,
   ScrollView,
   View,
   useWindowDimensions,
 } from "react-native";
+import { useReducedMotion } from "react-native-reanimated";
+import { phoneMenuWidth, isMenuDismissSwipe } from "./phoneMenu.logic";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 
-// Fork-owned. The iPhone's left menu (boards Phone-Assistant-Menu and
-// Phone-Coordinator-Menu): a title with its mark, a few action rows, and an
-// optional list below. It slides in over the screen it belongs to and leaves
-// a strip of that screen visible on the right; tapping the strip closes it.
+interface Menu {
+  readonly content: ReactNode;
+  readonly onClose: () => void;
+  readonly open: boolean;
+}
 
-const MENU_WIDTH = 328;
-const SLIDE_MS = 220;
+const MenuContext = createContext<Dispatch<SetStateAction<Menu | null>> | null>(null);
+
+// The native header lives above ThreadRouteScreen. Translate the entire navigator
+// so its header, feed, composer and tabs move together without remounting.
+export function PhoneMenuHost({ children }: { readonly children: ReactNode }) {
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [offset] = useState(() => new Animated.Value(0));
+  const { width } = useWindowDimensions();
+  const menuWidth = phoneMenuWidth(width);
+  const reduced = useReducedMotion();
+  const { themeAppearance } = useAppearancePreferences();
+  const isDark = themeAppearance === "dark";
+  const open = menu?.open;
+
+  useEffect(() => {
+    if (open === undefined) return;
+    if (open) Keyboard.dismiss();
+    const slide = Animated.timing(offset, {
+      toValue: open ? menuWidth : 0,
+      duration: reduced ? 0 : 220,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    slide.start(({ finished }) => {
+      if (finished && !open) setMenu((current) => (current?.open ? current : null));
+    });
+    return () => slide.stop();
+  }, [menuWidth, offset, open, reduced]);
+
+  // Streaming agent updates can replace the rows during a swipe.
+  const closeMenu = menu?.onClose;
+  const swipe = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponderCapture: (_, { dx, dy }) => dx < -10 && -dx > Math.abs(dy),
+        onPanResponderRelease: (_, gesture) => {
+          if (isMenuDismissSwipe(gesture)) closeMenu?.();
+        },
+      }),
+    [closeMenu],
+  );
+
+  return (
+    <MenuContext value={setMenu}>
+      <View
+        className="flex-1 overflow-hidden"
+        {...(open ? swipe.panHandlers : {})}
+        accessibilityViewIsModal={!!menu}
+        onAccessibilityEscape={menu?.onClose}
+      >
+        {menu && (
+          <View
+            className="absolute inset-0"
+            style={{ backgroundColor: isDark ? "#171717" : "#fafafa" }}
+            pointerEvents={open ? "auto" : "none"}
+          >
+            <View style={{ width: menuWidth, flex: 1 }}>{menu.content}</View>
+          </View>
+        )}
+        <Animated.View
+          className="flex-1 bg-screen"
+          style={
+            menu && {
+              transform: [{ translateX: offset }],
+              borderRadius: 44,
+              shadowColor: "#000000",
+              shadowOpacity: isDark ? 0.45 : 0.1,
+              shadowRadius: 20,
+              shadowOffset: { width: 0, height: 0 },
+            }
+          }
+        >
+          <View
+            collapsable={false}
+            className="flex-1"
+            style={menu && { borderRadius: 44, overflow: "hidden" }}
+            accessibilityElementsHidden={!!menu}
+            pointerEvents={menu ? "none" : "auto"}
+          >
+            {children}
+          </View>
+          {menu && (
+            <View
+              className="absolute inset-0 border-hairline"
+              style={{ borderRadius: 44, borderWidth: 1 }}
+            >
+              <Pressable
+                style={{ width: width - menuWidth, flex: 1 }}
+                accessibilityRole="button"
+                accessibilityLabel="Close menu"
+                onPress={menu.onClose}
+              />
+            </View>
+          )}
+        </Animated.View>
+      </View>
+    </MenuContext>
+  );
+}
 
 export interface PhoneSideMenuAction {
   readonly key: string;
@@ -40,100 +151,59 @@ export function PhoneSideMenu(props: {
   readonly children?: ReactNode;
 }) {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
-  const { themeAppearance } = useAppearancePreferences();
-  const isDark = themeAppearance === "dark";
-  const menuWidth = Math.min(MENU_WIDTH, width - 56);
-  const [visible, setVisible] = useState(props.open);
-  const [offset] = useState(() => new Animated.Value(props.open ? 0 : -menuWidth));
+  const setMenu = use(MenuContext);
+  const focused = useIsFocused();
+  const { open, onClose } = props;
 
-  // Mount the modal as soon as it opens; it unmounts after the closing slide.
-  if (props.open && !visible) setVisible(true);
-  useEffect(() => {
-    let cancelled = false;
-    void AccessibilityInfo.isReduceMotionEnabled().then((reduced) => {
-      if (cancelled) return;
-      Animated.timing(offset, {
-        toValue: props.open ? 0 : -menuWidth,
-        duration: reduced ? 0 : SLIDE_MS,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (finished && !props.open) setVisible(false);
-      });
-    });
-    return () => {
-      cancelled = true;
+  useLayoutEffect(() => {
+    if (!open || !setMenu) return;
+    if (!focused) {
+      onClose();
+      return;
+    }
+    const run = (action: PhoneSideMenuAction) => {
+      onClose();
+      action.onPress();
     };
-  }, [menuWidth, offset, props.open]);
-
-  // Each action closes the menu first, so the screen it opens is not under it.
-  const run = (action: PhoneSideMenuAction) => {
-    props.onClose();
-    action.onPress();
-  };
-
-  return (
-    <Modal
-      transparent
-      visible={visible}
-      animationType="none"
-      onRequestClose={props.onClose}
-      statusBarTranslucent
-    >
-      <View className="flex-1 flex-row">
-        <Animated.View
-          accessibilityViewIsModal
-          className="h-full border-r border-hairline bg-drawer"
-          style={{
-            width: menuWidth,
-            transform: [{ translateX: offset }],
-            shadowColor: "#000000",
-            shadowOpacity: isDark ? 0.45 : 0.1,
-            shadowRadius: isDark ? 24 : 20,
-            shadowOffset: { width: 4, height: 0 },
-          }}
-        >
-          <ScrollView
-            contentContainerStyle={{
-              paddingTop: insets.top + 8,
-              paddingBottom: insets.bottom + 16,
-              paddingLeft: 22,
-              paddingRight: 22,
-            }}
+    const content = (
+      <ScrollView
+        contentContainerStyle={{
+          paddingTop: insets.top + 8,
+          paddingBottom: insets.bottom + 16,
+          paddingLeft: 22,
+          paddingRight: 22,
+        }}
+      >
+        <View className="h-11 flex-row items-center gap-2.5">
+          {props.mark}
+          <Text
+            accessibilityRole="header"
+            className="min-w-0 flex-1 text-[20px] leading-[26px] font-t3-semibold"
+            numberOfLines={1}
           >
-            <View className="h-11 flex-row items-center gap-2.5">
-              {props.mark}
-              <Text
-                accessibilityRole="header"
-                className="min-w-0 flex-1 text-[20px] leading-[26px] font-t3-semibold"
-                numberOfLines={1}
-              >
-                {props.title}
-              </Text>
-            </View>
-            <View className="pt-2.5">
-              {props.actions.map((action) => (
-                <PhoneSideMenuRow
-                  key={action.key}
-                  label={action.label}
-                  icon={action.icon}
-                  onPress={() => run(action)}
-                />
-              ))}
-            </View>
-            {props.children}
-          </ScrollView>
-        </Animated.View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Close menu"
-          className="flex-1"
-          onPress={props.onClose}
-        />
-      </View>
-    </Modal>
-  );
+            {props.title}
+          </Text>
+        </View>
+        <View className="pt-2.5">
+          {props.actions.map((action) => (
+            <PhoneSideMenuRow
+              key={action.key}
+              label={action.label}
+              icon={action.icon}
+              onPress={() => run(action)}
+            />
+          ))}
+        </View>
+        {props.children}
+      </ScrollView>
+    );
+    const menu = { content, onClose, open };
+    setMenu(menu);
+    // Keep the last rows visible while closing, even if the route has unmounted.
+    return () => setMenu((current) => (current === menu ? { ...menu, open: false } : current));
+  }, [focused, insets.bottom, insets.top, onClose, open, props, setMenu]);
+
+  return null;
 }
 
 /** One 48pt row: icon, label. Also used for "New thread" under a Project's agents. */

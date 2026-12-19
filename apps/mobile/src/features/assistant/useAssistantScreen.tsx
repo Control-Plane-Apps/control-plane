@@ -198,6 +198,7 @@ export function useAssistantScreen<
   const feed = split.today;
   const anchoredCards = useMemo(() => anchorAskCards(feed, askCards), [askCards, feed]);
   const [menuOpen, setMenuOpen] = useState(false);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
   // Make decisions (boards Phone-Assistant-Decide, Phone-Decide): the pill
   // under the greeting, or above the composer once there's a conversation;
   // the deck answers them one at a time above the composer.
@@ -344,7 +345,7 @@ export function useAssistantScreen<
       !active || !isIPhone ? null : (
         <PhoneSideMenu
           open={menuOpen}
-          onClose={() => setMenuOpen(false)}
+          onClose={closeMenu}
           title="Assistant"
           mark={<AssistantMark size={26} />}
           actions={[
@@ -368,7 +369,7 @@ export function useAssistantScreen<
           ]}
         />
       ),
-    [active, canSchedule, menuOpen, openSchedules, openSettings, seeAllNeedsYou],
+    [active, canSchedule, closeMenu, menuOpen, openSchedules, openSettings, seeAllNeedsYou],
   );
 
   const todayRows = useMemo<AssistantTodayRow[]>(() => {

@@ -4,7 +4,7 @@ import type {
   NativeStackHeaderItemButton,
 } from "@react-navigation/native-stack";
 import { assistantThreadRole, type ThreadId } from "@t3tools/contracts";
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { AppText } from "../../components/AppText";
 import { GlassRoundButton } from "../../components/PhoneHeader";
@@ -67,6 +67,7 @@ export function useProjectPhoneChrome(input: {
     project.assistant?.scope !== "global" &&
     assistantThreadRole(project, input.threadId) === "coordinator";
   const [menuOpen, setMenuOpen] = useState(false);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
   const serverConfig = useEnvironmentServerConfig(active ? project.environmentId : null);
   const onOpenSummary =
     serverConfig?.environment.capabilities.projectStatus === true ? input.onOpenSummary : undefined;
@@ -131,7 +132,7 @@ export function useProjectPhoneChrome(input: {
       <ProjectSideMenu
         project={project}
         open={menuOpen}
-        onClose={() => setMenuOpen(false)}
+        onClose={closeMenu}
         onNewThread={() => projectActions.newAgent(project)}
       />
     ),
