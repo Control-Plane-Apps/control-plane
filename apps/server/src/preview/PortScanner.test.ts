@@ -665,3 +665,45 @@ effectIt.effect("does not swallow process probe interruption", () =>
     }
   }),
 );
+
+effectIt.effect("reports the working directory of each published server process", () => {
+  const fetchFn = (() =>
+    Promise.resolve(
+      new Response("hello", { headers: { "content-type": "text/html" } }),
+    )) as typeof globalThis.fetch;
+  const output = (stdout: string) =>
+    Effect.succeed({
+      stdout,
+      stderr: "",
+      code: null,
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    });
+  const layer = makeProbeFailureLayer(
+    (input) =>
+      input.args.includes("cwd")
+        ? output("p1234\nfcwd\nn/Users/n/Code/hometrace/apps/web\n")
+        : output(`p1234\ncMainThread\nn*:${LSOF_TEST_PORT}\n`),
+    fetchFn,
+  );
+
+  return Effect.gen(function* () {
+    const scanner = yield* PortScanner.PortDiscovery;
+    const servers = yield* scanner.scan();
+    expect(servers).toHaveLength(1);
+    expect(servers[0]?.processName).toBe("MainThread");
+    expect(servers[0]?.cwd).toBe("/Users/n/Code/hometrace/apps/web");
+  }).pipe(Effect.provide(layer));
+});
+
+effectIt("parses lsof cwd output into absolute paths by pid", () => {
+  expect([
+    ...PortScanner.parseLsofCwdOutput("p1\nfcwd\nn/a/b\np2\nfcwd\nnrelative\np3\nn/c\n"),
+  ]).toEqual([
+    [1, "/a/b"],
+    [3, "/c"],
+  ]);
+});

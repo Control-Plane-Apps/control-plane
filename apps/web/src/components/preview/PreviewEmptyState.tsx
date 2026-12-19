@@ -1,12 +1,18 @@
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { Globe, History, RadioTower } from "~/icons";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";
-import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
-import { DiscoveryList } from "../ui/discovery-list";
+import { SearchIcon } from "~/icons";
+import { useProjects, useThreadShells } from "~/state/entities";
 
 import { PreviewLocalServerCard } from "./PreviewLocalServerCard";
 import { PreviewRecentUrlCard } from "./PreviewRecentUrlCard";
+import {
+  projectForLocalServer,
+  recentRows,
+  rememberServerProject,
+  serverAddress,
+} from "./previewNewTabLogic";
 import { useDiscoveredLocalServers } from "./useDiscoveredLocalServers";
 
 interface Props {
@@ -15,9 +21,15 @@ interface Props {
   configuredUrls?: ReadonlyArray<string> | undefined;
   recentEntries: ReadonlyArray<BrowserHistoryEntry>;
   onRemoveRecent: (url: string) => void;
+  /** Opens a known URL (a Running or Recent row). */
   onOpenUrl: (url: string) => void;
+  /** Handles typed input exactly like the address bar does. */
+  onSubmitInput: (input: string) => void;
+  /** Bookmark tiles, rendered under the search box when present. */
+  tiles?: ReactNode;
 }
 
+/** New tab: search box, then Running local servers, then Recent pages. */
 export function PreviewEmptyState({
   threadRef,
   environmentId,
@@ -25,72 +37,106 @@ export function PreviewEmptyState({
   recentEntries,
   onRemoveRecent,
   onOpenUrl,
+  onSubmitInput,
+  tiles,
 }: Props) {
-  const servers = useDiscoveredLocalServers({
-    environmentId,
-    configuredUrls,
-  });
-  const recents = recentEntries.filter((entry) => URL.canParse(entry.url)).slice(0, 8);
-
-  if (servers.length === 0 && recents.length === 0) {
-    return (
-      <Empty>
-        <EmptyMedia variant="icon">
-          <Globe className="size-4.5 text-muted-foreground" />
-        </EmptyMedia>
-        <EmptyTitle>No preview yet</EmptyTitle>
-        <EmptyDescription>
-          Type a URL above, or run a dev script. Browser-ready localhost servers will show up here
-          automatically.
-        </EmptyDescription>
-      </Empty>
-    );
-  }
+  const servers = useDiscoveredLocalServers({ environmentId, configuredUrls });
+  const allProjects = useProjects();
+  const allThreads = useThreadShells();
+  const projects = useMemo(
+    () => allProjects.filter((project) => project.environmentId === environmentId),
+    [allProjects, environmentId],
+  );
+  const threads = useMemo(
+    () => allThreads.filter((thread) => thread.environmentId === environmentId),
+    [allThreads, environmentId],
+  );
+  const running = useMemo(
+    () =>
+      servers.map((server) => ({
+        server,
+        project: projectForLocalServer(server, projects, threads),
+      })),
+    [servers, projects, threads],
+  );
+  useEffect(() => {
+    for (const { server, project } of running) {
+      if (project) rememberServerProject(serverAddress(server), project.id);
+    }
+  }, [running]);
+  const recents = useMemo(() => recentRows(recentEntries), [recentEntries]);
 
   return (
-    <div className="flex h-full min-h-0 overflow-y-auto px-5 py-8">
-      <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
-        {recents.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <History className="size-4 shrink-0" />
-              <h2 className="font-medium">Recently used</h2>
-            </div>
-            <DiscoveryList>
-              {recents.map((entry) => (
-                <PreviewRecentUrlCard
-                  key={entry.url}
-                  threadRef={threadRef}
-                  entry={entry}
-                  onOpen={() => onOpenUrl(entry.url)}
-                  onRemove={() => onRemoveRecent(entry.url)}
-                />
-              ))}
-            </DiscoveryList>
-          </div>
+    <div className="flex h-full min-h-0 overflow-y-auto px-5 pb-10 pt-[min(84px,10vh)]">
+      <div className="mx-auto flex w-full max-w-[480px] flex-col gap-[30px]">
+        <NewTabSearch onSubmit={onSubmitInput} />
+        {tiles}
+        {running.length > 0 ? (
+          <section>
+            <h2 className="pb-[3px] text-[13px] leading-5 font-normal text-muted-foreground">
+              Running
+            </h2>
+            {running.map(({ server, project }) => (
+              <PreviewLocalServerCard
+                key={`${server.host}:${server.port}`}
+                threadRef={threadRef}
+                server={server}
+                project={project}
+                onOpen={() => onOpenUrl(server.requestedUrl)}
+              />
+            ))}
+          </section>
         ) : null}
-        {servers.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <RadioTower className="size-4 shrink-0" />
-              <h2 className="font-medium">Local servers</h2>
-            </div>
-            <DiscoveryList>
-              {servers.map((server) => (
-                <PreviewLocalServerCard
-                  key={`${server.host}:${server.port}`}
-                  threadRef={threadRef}
-                  server={server}
-                  onOpen={() => onOpenUrl(server.requestedUrl)}
-                />
-              ))}
-            </DiscoveryList>
-            <p className="px-1 text-xs text-muted-foreground">
-              Select a live local server to open it in this browser tab.
-            </p>
-          </div>
+        {recents.length > 0 ? (
+          <section>
+            <h2 className="pb-[3px] text-[13px] leading-5 font-normal text-muted-foreground">
+              Recent
+            </h2>
+            {recents.map((row) => (
+              <PreviewRecentUrlCard
+                key={row.url}
+                threadRef={threadRef}
+                row={row}
+                onOpen={() => onOpenUrl(row.url)}
+                onRemove={() => onRemoveRecent(row.url)}
+              />
+            ))}
+          </section>
         ) : null}
       </div>
     </div>
+  );
+}
+
+function NewTabSearch({ onSubmit }: { onSubmit: (input: string) => void }) {
+  const [value, setValue] = useState("");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  return (
+    <form
+      role="search"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const next = value.trim();
+        if (next.length === 0) return;
+        onSubmit(next);
+        setValue("");
+        inputRef.current?.blur();
+      }}
+      className="flex h-[50px] items-center gap-[11px] rounded-full border border-border bg-background px-[18px] shadow-[0_6px_24px_rgba(0,0,0,0.06)] focus-within:border-ring/60 dark:bg-card dark:shadow-none"
+    >
+      <SearchIcon className="size-[18px] shrink-0 text-muted-foreground" />
+      <input
+        ref={inputRef}
+        value={value}
+        onChange={(event) => setValue(event.target.value)}
+        placeholder="Search or enter a URL"
+        aria-label="Search or enter a URL"
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        className="min-w-0 flex-1 bg-transparent text-[15px] text-foreground outline-none placeholder:text-muted-foreground"
+        data-preview-new-tab-input
+      />
+    </form>
   );
 }
