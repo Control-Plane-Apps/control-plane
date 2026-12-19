@@ -16,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -1057,6 +1058,35 @@ it.effect("owner recovery leaves an earlier held delivery intact", () =>
     expect(yield* queries.hasHeldDelivery(f.shell)).toBe(true);
     expect(yield* heldReceipt).toEqual(before);
     expect(yield* f.userMessages(f.shell)).toEqual([{ id, text: "Held" }]);
+  }).pipe(Effect.provide(recoveryLayer)),
+);
+
+it.effect("owner recovery runs the launch check before taking the write lock", () =>
+  Effect.gen(function* () {
+    const f = yield* recoveryFixture;
+    const sql = yield* SqlClient.SqlClient;
+    const held = yield* host.hold();
+    const send = yield* f.sendFirst.pipe(
+      Effect.ensuring(Effect.sync(held.release)),
+      Effect.forkChild,
+    );
+    yield* Effect.promise(() => held.reached);
+    // The reading is in flight. A write from outside the engine must not wait
+    // on it, which it would if the check ran inside the engine's transaction.
+    const outcome = yield* Effect.raceFirst(
+      sql`UPDATE orchestration_command_receipts SET status = status WHERE 0`.pipe(
+        Effect.as("written" as const),
+      ),
+      // A real timer: the test clock never advances on its own.
+      // @effect-diagnostics-next-line globalTimers:off
+      Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1000))).pipe(
+        Effect.as("blocked" as const),
+      ),
+    );
+    held.release();
+    yield* Fiber.join(send);
+    expect(outcome).toBe("written");
+    yield* f.check("accepted");
   }).pipe(Effect.provide(recoveryLayer)),
 );
 

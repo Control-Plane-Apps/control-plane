@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads /proc and runs sysctl with a hard timeout, outside any service.
-// @effect-diagnostics globalTimers:off - the swap sample waits inside a plain Promise reader.
+// @effect-diagnostics globalTimers:off - a cold swap sample waits inside a plain Promise reader.
 /**
  * The one capacity check for starting an agent. It runs on the machine that
- * will run the agent, right before launch, and reads live kernel state only:
- * no reservations, no ledgers, no samples kept between calls.
+ * will run the agent, right before launch (outside any write transaction),
+ * and reads live kernel state only: no reservations and no ledgers. The only
+ * thing kept between calls is the last swap counter reading, so a warm check
+ * never sleeps.
  *
  * Refuse only when the machine is under memory pressure, is swapping right
  * now, or would drop below a fixed free-memory cushion. Anything unexpected
@@ -58,6 +60,12 @@ const PSI_SOME_LIMIT = 40;
 // page a little; 4 MiB/s sustained is real swapping.
 const SWAP_BYTES_PER_SECOND = 4 * 1024 * 1024;
 const SWAP_INTERVAL_MS = 500;
+// A swap counter reading this recent is the baseline for the next check, so
+// the hot path reads the counters once and never sleeps. Older baselines are
+// dropped and a fresh pair of readings is taken.
+const SWAP_BASELINE_MAX_AGE_MS = 10_000;
+// Windows shorter than this are too noisy to rate; reuse the last rate.
+const SWAP_MIN_WINDOW_MS = 250;
 
 export type Pressure = "normal" | "warn" | "critical";
 
@@ -190,7 +198,52 @@ export async function cgroupHeadroom(
 }
 
 const readText = (path: string) => NodeFSP.readFile(path, "utf8");
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export interface SwapSamplerOptions {
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly interval?: number;
+}
+
+/**
+ * Swap traffic per second from cumulative counters. Compares this reading with
+ * the previous one when it is at most 10 seconds old, so a warm call reads the
+ * counters once. Only a cold call (first, or after 10 quiet seconds) waits
+ * `interval` for a second reading.
+ */
+export function makeSwapSampler(options: SwapSamplerOptions = {}) {
+  const now = options.now ?? Date.now;
+  const wait = options.sleep ?? sleep;
+  const interval = options.interval ?? SWAP_INTERVAL_MS;
+  let baseline: { readonly at: number; readonly bytes: number } | undefined;
+  let lastRate = 0;
+  return async <T>(
+    read: () => Promise<T>,
+    swapBytes: (sample: T) => number,
+  ): Promise<{ readonly sample: T; readonly bytesPerSecond: number }> => {
+    const at = now();
+    const sample = await read();
+    const bytes = swapBytes(sample);
+    const age = baseline ? at - baseline.at : Number.POSITIVE_INFINITY;
+    if (baseline && age >= 0 && age <= SWAP_BASELINE_MAX_AGE_MS) {
+      if (age < SWAP_MIN_WINDOW_MS) return { sample, bytesPerSecond: lastRate };
+      lastRate = Math.max(0, ((bytes - baseline.bytes) * 1000) / age);
+      baseline = { at, bytes };
+      return { sample, bytesPerSecond: lastRate };
+    }
+    await wait(interval);
+    const after = await read();
+    const afterBytes = swapBytes(after);
+    lastRate = Math.max(0, ((afterBytes - bytes) * 1000) / interval);
+    baseline = { at: now(), bytes: afterBytes };
+    return { sample: after, bytesPerSecond: lastRate };
+  };
+}
+export type SwapSampler = ReturnType<typeof makeSwapSampler>;
+
+const linuxSwap = makeSwapSampler();
+const macSwap = makeSwapSampler();
 
 /**
  * Linux reads only meminfo, memory PSI, vmstat and the cgroup files on this
@@ -198,17 +251,18 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 export async function readLinux(
   read: (path: string) => Promise<string> = readText,
-  interval = SWAP_INTERVAL_MS,
+  swap: SwapSampler = linuxSwap,
 ): Promise<HostMemory> {
-  const [meminfo, psi, before] = await Promise.all([
+  const [meminfo, psi, swapRate, headroom] = await Promise.all([
     read("/proc/meminfo").then(parseMeminfo),
     // Kernels without PSI cannot report pressure; swap and the cushion still apply.
     read("/proc/pressure/memory").then(parsePsi, () => undefined),
-    read("/proc/vmstat").then(parseVmstatSwap),
+    swap(
+      () => read("/proc/vmstat").then(parseVmstatSwap),
+      (pages) => pages * 4096,
+    ),
+    cgroupHeadroom(read),
   ]);
-  const headroom = await cgroupHeadroom(read);
-  await sleep(interval);
-  const after = parseVmstatSwap(await read("/proc/vmstat"));
   return {
     kind: "linux",
     totalBytes: meminfo.totalBytes,
@@ -216,7 +270,7 @@ export async function readLinux(
       headroom === undefined ? meminfo.availableBytes : Math.min(meminfo.availableBytes, headroom),
     pressure: psi ? psiPressure(psi) : "normal",
     ...(psi ? { pressureDetail: `PSI some ${psi.some}%, full ${psi.full}%` } : {}),
-    swapBytesPerSecond: ((after - before) * 4096 * 1000) / interval,
+    swapBytesPerSecond: swapRate.bytesPerSecond,
   };
 }
 
@@ -258,22 +312,41 @@ const run = (file: string, args: readonly string[]) =>
     ),
   );
 
-async function readMac(): Promise<HostMemory> {
-  const [sysctl, before] = await Promise.all([
-    run("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level", "hw.model"]),
-    run("/usr/bin/vm_stat", []).then(parseVmStat),
+// The model never changes while the server runs, so read it once.
+let macKind: Promise<MachineKind> | undefined;
+const cachedMacKind = () =>
+  (macKind ??= run("/usr/sbin/sysctl", ["-n", "hw.model"]).then(
+    (model) => (isMacMini(model) ? "mac-mini" : "mac"),
+    () => {
+      macKind = undefined;
+      return "mac" as const;
+    },
+  ));
+
+/** One sysctl and one vm_stat when warm; a cold call adds a second vm_stat. */
+export async function readMac(
+  exec: (file: string, args: readonly string[]) => Promise<string> = run,
+  swap: SwapSampler = macSwap,
+  kind: () => Promise<MachineKind> = cachedMacKind,
+): Promise<HostMemory> {
+  const [level, vm, machine] = await Promise.all([
+    exec("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]).then((out) =>
+      out.trim(),
+    ),
+    swap(
+      () => exec("/usr/bin/vm_stat", []).then(parseVmStat),
+      (sample) => sample.swapBytes,
+    ),
+    kind(),
   ]);
-  const [level = "", model = ""] = sysctl.trim().split("\n");
-  await sleep(SWAP_INTERVAL_MS);
-  const after = parseVmStat(await run("/usr/bin/vm_stat", []));
   const pressure = macPressure(Number(level));
   return {
-    kind: isMacMini(model) ? "mac-mini" : "mac",
+    kind: machine,
     totalBytes: NodeOS.totalmem(),
-    availableBytes: after.availableBytes,
+    availableBytes: vm.sample.availableBytes,
     pressure,
-    ...(pressure === "normal" ? {} : { pressureDetail: `level ${level.trim()}` }),
-    swapBytesPerSecond: ((after.swapBytes - before.swapBytes) * 1000) / SWAP_INTERVAL_MS,
+    ...(pressure === "normal" ? {} : { pressureDetail: `level ${level}` }),
+    swapBytesPerSecond: vm.bytesPerSecond,
   };
 }
 
@@ -290,10 +363,7 @@ export const machineKind = (platform: NodeJS.Platform): Promise<MachineKind> =>
   platform === "linux"
     ? Promise.resolve("linux")
     : platform === "darwin"
-      ? run("/usr/sbin/sysctl", ["-n", "hw.model"]).then(
-          (model) => (isMacMini(model) ? "mac-mini" : "mac"),
-          () => "mac" as const,
-        )
+      ? cachedMacKind()
       : Promise.resolve("linux");
 
 export interface LaunchCheckInput {

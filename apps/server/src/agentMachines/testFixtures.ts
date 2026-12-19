@@ -38,15 +38,38 @@ export const pressuredHost: HostMemory = { ...roomyHost, pressure: "critical" };
 /** A fake host reading for the launch check. `set` changes what the next check sees. */
 export function fixtureHost(initial: HostMemory = roomyHost) {
   let current = initial;
+  let gate: { reached: () => void; released: Promise<void> } | undefined;
   return {
     layer: Layer.mergeAll(
       Layer.succeed(HostProcessEnvironment, {}),
       Layer.succeed(HostProcessHostname, "fixture.invalid"),
-      Layer.succeed(HostMemoryReader, () => Promise.resolve(current)),
+      Layer.succeed(HostMemoryReader, async () => {
+        const held = gate;
+        if (held) {
+          held.reached();
+          await held.released;
+        }
+        return current;
+      }),
     ),
     set: (next: HostMemory) =>
       Effect.sync(() => {
         current = next;
+      }),
+    /** Hold the next readings until `release`. `reached` settles once a reading starts. */
+    hold: () =>
+      Effect.sync(() => {
+        let reached!: () => void;
+        let release!: () => void;
+        const started = new Promise<void>((resolve) => (reached = resolve));
+        gate = { reached, released: new Promise<void>((resolve) => (release = resolve)) };
+        return {
+          reached: started,
+          release: () => {
+            gate = undefined;
+            release();
+          },
+        };
       }),
   };
 }

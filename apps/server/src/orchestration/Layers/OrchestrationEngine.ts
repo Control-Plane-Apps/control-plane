@@ -184,6 +184,22 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const deliveries = makeAgentPushQueries(sql);
   const lineage = yield* makeAgentLineage;
   const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
+  // Whether a turn start goes to an agent thread, and whether that thread is mid-turn.
+  const agentDestination = (threadId: string) => sql<{
+    project_id: string;
+    agent: number;
+    active: number;
+  }>`
+    SELECT t.project_id,
+      CASE WHEN p.assistant_json IS NOT NULL
+        AND coalesce(json_extract(p.assistant_json, '$.scope'), 'project') <> 'global'
+        AND json_extract(p.assistant_json, '$.coordinatorThreadId') <> t.thread_id
+        THEN 1 ELSE 0 END AS agent,
+      CASE WHEN s.status = 'running' AND s.active_turn_id IS NOT NULL
+        THEN 1 ELSE 0 END AS active
+    FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+    WHERE t.thread_id=${threadId}`;
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
@@ -570,6 +586,42 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     : {}),
                 },
               }));
+        // The one launch check: live memory on this machine, right now. It runs
+        // before the write transaction so a slow reading never holds the writer
+        // lock. Only the first agent start that is not steering is checked,
+        // matching the transactional step, which then just uses this decision.
+        const launchDecisions = new Map<string, string | null>();
+        if (admission) {
+          const command = envelope.command;
+          const firstAgentTurn =
+            command.type === "thread.turn.start" &&
+            command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
+          const phaseTurn =
+            command.type === "thread.turn.start" &&
+            command.message.messageId.startsWith(phasePrefix);
+          for (const start of eventBases) {
+            if (start.type !== "thread.turn-start-requested") continue;
+            const thread = commandReadModel.threads.find((t) => t.id === start.aggregateId);
+            if (!thread) continue;
+            if (!firstAgentTurn && !phaseTurn) {
+              const [destination] = yield* agentDestination(start.aggregateId).pipe(
+                Effect.orElseSucceed(() => []),
+              );
+              if (destination && (!destination.agent || destination.active)) continue;
+            }
+            const phaseEstimate =
+              phaseTurn &&
+              command.type === "thread.turn.start" &&
+              command.message.source?.kind === "agent"
+                ? command.message.source.backlog?.nextPhase
+                : undefined;
+            launchDecisions.set(
+              thread.id,
+              yield* admission.launch(thread.id, envelope.agentEstimate, phaseEstimate),
+            );
+            break;
+          }
+        }
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
@@ -912,7 +964,6 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
               }
               let phaseClaim: PhaseClaim | undefined;
-              let phaseEstimate: AgentWorkloadEstimate | undefined;
               if (phaseTurn) {
                 if (!envelope.managerPhaseStart)
                   return yield* new AgentCapacityDeferred({
@@ -942,10 +993,6 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new AgentCapacityDeferred({
                     detail: "Unverified phase route or admission",
                   });
-                phaseEstimate =
-                  command.message.source?.kind === "agent"
-                    ? command.message.source.backlog?.nextPhase
-                    : undefined;
                 if (admission.environmentId !== grant.destination_id)
                   return yield* new AgentCapacityDeferred({
                     detail: "Approved destination unavailable",
@@ -975,21 +1022,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   )
                 )
                   continue;
-                const [destination] = yield* sql<{
-                  project_id: string;
-                  agent: number;
-                  active: number;
-                }>`
-                  SELECT t.project_id,
-                    CASE WHEN p.assistant_json IS NOT NULL
-                      AND coalesce(json_extract(p.assistant_json, '$.scope'), 'project') <> 'global'
-                      AND json_extract(p.assistant_json, '$.coordinatorThreadId') <> t.thread_id
-                      THEN 1 ELSE 0 END AS agent,
-                    CASE WHEN s.status = 'running' AND s.active_turn_id IS NOT NULL
-                      THEN 1 ELSE 0 END AS active
-                  FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
-                  LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
-                  WHERE t.thread_id=${start.aggregateId}`;
+                const [destination] = yield* agentDestination(start.aggregateId);
                 // Active steering and clarification answers share the running turn.
                 if (
                   !firstAgentTurn &&
@@ -1022,10 +1055,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       detail: "The agent was stopped before its first turn.",
                     });
                 }
-                // The one launch check: live memory on this machine, right now.
+                // The launch check ran before the transaction; only use its decision here.
                 const refusal =
                   admission && thread
-                    ? yield* admission.launch(thread.id, envelope.agentEstimate, phaseEstimate)
+                    ? launchDecisions.has(thread.id)
+                      ? (launchDecisions.get(thread.id) ?? null)
+                      : yield* Effect.logWarning(
+                          "agent launch check did not run before the transaction, launching anyway",
+                          { threadId: thread.id },
+                        ).pipe(Effect.as(null))
                     : null;
                 if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
                 checked = true;

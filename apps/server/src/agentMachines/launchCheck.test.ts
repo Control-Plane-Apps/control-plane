@@ -14,12 +14,14 @@ import {
   isMacMini,
   launchCheck,
   macPressure,
+  makeSwapSampler,
   parseMeminfo,
   parsePsi,
   parseVmStat,
   parseVmstatSwap,
   psiPressure,
   readLinux,
+  readMac,
 } from "./launchCheck.ts";
 
 const GiB = 1024 ** 3;
@@ -183,7 +185,7 @@ describe("readers", () => {
           label: "Office-1",
           env,
           estimateBytes: GiB / 2,
-          read: () => readLinux(read, 1),
+          read: () => readLinux(read, makeSwapSampler({ interval: 1 })),
         });
 
         for (const _ of [1, 2, 3]) {
@@ -221,6 +223,115 @@ describe("readers", () => {
     assert.strictEqual(macPressure(1), "normal");
     assert.strictEqual(macPressure(2), "warn");
     assert.strictEqual(macPressure(4), "critical");
+  });
+});
+
+describe("swap sampling", () => {
+  const clock = () => {
+    let now = 1_000_000;
+    const sleeps: number[] = [];
+    return {
+      now: () => now,
+      advance: (ms: number) => (now += ms),
+      sleeps,
+      sleep: (ms: number) => {
+        sleeps.push(ms);
+        now += ms;
+        return Promise.resolve();
+      },
+    };
+  };
+
+  it("sleeps only when there is no recent baseline", async () => {
+    const time = clock();
+    const sample = makeSwapSampler(time);
+    let counter = 0;
+    const read = () => Promise.resolve(counter);
+    const swap = (bytes: number) => bytes;
+
+    // Cold: two readings 0.5 s apart.
+    const first = sample(read, swap);
+    counter = 0;
+    assert.strictEqual((await first).bytesPerSecond, 0);
+    assert.deepStrictEqual(time.sleeps, [500]);
+
+    // Warm: one reading against the cached baseline, no sleep.
+    time.advance(2_000);
+    counter = 16 * 1024 ** 2;
+    assert.strictEqual((await sample(read, swap)).bytesPerSecond, 8 * 1024 ** 2);
+    time.advance(5_000);
+    assert.strictEqual((await sample(read, swap)).bytesPerSecond, 0);
+    assert.deepStrictEqual(time.sleeps, [500]);
+
+    // Very short window: reuse the last rate rather than a noisy one.
+    time.advance(10);
+    counter += 1024 ** 2;
+    assert.strictEqual((await sample(read, swap)).bytesPerSecond, 0);
+
+    // Stale baseline: take a fresh pair again.
+    time.advance(11_000);
+    assert.strictEqual((await sample(read, swap)).bytesPerSecond, 0);
+    assert.deepStrictEqual(time.sleeps, [500, 500]);
+  });
+
+  it("reads /proc/vmstat once on a warm Linux check", async () => {
+    const time = clock();
+    const sample = makeSwapSampler(time);
+    let vmstatReads = 0;
+    const files: Record<string, string> = {
+      "/proc/meminfo": "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
+      "/proc/pressure/memory":
+        "some avg10=0.40 avg60=0 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=1\n",
+    };
+    const read = (path: string) => {
+      if (path === "/proc/vmstat") {
+        vmstatReads++;
+        return Promise.resolve(`pswpin ${vmstatReads * 2048}\npswpout 0\n`);
+      }
+      return path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
+    };
+    await readLinux(read, sample);
+    assert.strictEqual(vmstatReads, 2);
+    time.advance(1_000);
+    const warm = await readLinux(read, sample);
+    assert.strictEqual(vmstatReads, 3);
+    assert.deepStrictEqual(time.sleeps, [500]);
+    // 2048 pages of 4 KiB in one second.
+    assert.strictEqual(warm.swapBytesPerSecond, 8 * 1024 ** 2);
+    assert.strictEqual(warm.pressure, "normal");
+  });
+
+  it("runs one sysctl and one vm_stat on a warm Mac check", async () => {
+    const time = clock();
+    const sample = makeSwapSampler(time);
+    const calls: string[] = [];
+    let swapins = 0;
+    const exec = (file: string) => {
+      calls.push(file);
+      if (file === "/usr/sbin/sysctl") return Promise.resolve("1\n");
+      swapins += 10;
+      return Promise.resolve(
+        [
+          "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+          "Pages free:                               1000.",
+          "Pages inactive:                           2000.",
+          "Pages speculative:                         500.",
+          "Pages purgeable:                           100.",
+          `Swapins:                                  ${swapins}.`,
+          "Swapouts:                                    0.",
+        ].join("\n"),
+      );
+    };
+    const kind = () => Promise.resolve("mac" as const);
+    await readMac(exec, sample, kind);
+    assert.deepStrictEqual(calls, ["/usr/sbin/sysctl", "/usr/bin/vm_stat", "/usr/bin/vm_stat"]);
+    calls.length = 0;
+    time.advance(1_000);
+    const warm = await readMac(exec, sample, kind);
+    assert.deepStrictEqual(calls, ["/usr/sbin/sysctl", "/usr/bin/vm_stat"]);
+    assert.deepStrictEqual(time.sleeps, [500]);
+    assert.strictEqual(warm.swapBytesPerSecond, 10 * 16384);
+    assert.strictEqual(warm.availableBytes, 3600 * 16384);
   });
 });
 
