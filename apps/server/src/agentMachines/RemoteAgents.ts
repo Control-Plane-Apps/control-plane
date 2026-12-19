@@ -62,6 +62,7 @@ import type { AgentPhase } from "./agentPhase.ts";
 import {
   agentPeerMessageId,
   type agentCreateIds,
+  answerPrefix,
   isContinuation,
 } from "../orchestration/agentProtocol.ts";
 
@@ -734,7 +735,7 @@ const make = Effect.gen(function* () {
             live.latestTurn.turnId === input.answerTurnId
           : !isThreadBusy(live) &&
             (!input.revisionOf ||
-              !isContinuation(input.text) ||
+              (!isContinuation(input.text) && !input.text.startsWith(answerPrefix)) ||
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
                 (!live.session || live.session.status === "ready")));
@@ -2038,7 +2039,7 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if (
         input.revisionOf &&
-        isContinuation(input.text) &&
+        (input.text.startsWith(answerPrefix) || isContinuation(input.text)) &&
         (!isActivePlacement(latest) ||
           latest.inFlight ||
           latest.queuedSends.length ||

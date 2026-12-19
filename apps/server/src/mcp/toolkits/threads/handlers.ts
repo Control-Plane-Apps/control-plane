@@ -65,6 +65,7 @@ import {
 } from "../../../orchestration/agentPeers.ts";
 import {
   AGENT_CONTINUATION_PREFIX,
+  assignmentAnswer,
   agentCreateIds,
   agentDeliveryStartId,
   agentPushId,
@@ -224,12 +225,14 @@ const make = Effect.gen(function* () {
     title: string,
     {
       managedRequest,
+      message,
       peer,
       directTarget,
       intent,
       explicit,
     }: {
       managedRequest?: "local" | RemoteAgentRecord | undefined;
+      message?: string;
       peer?: PeerTarget;
       directTarget?: OrchestrationThreadShell | undefined;
       explicit?: boolean;
@@ -308,9 +311,10 @@ const make = Effect.gen(function* () {
     // Binding does not send a request. The exact owner, target, action and
     // unused grant are checked atomically by bind, including after a result.
     if (valid && intent === "bind") return { route: { replyPath } };
+    const owned = managedRequest ?? (peer?.kind === "remote" ? peer.record : undefined);
     const child =
-      managedRequest && managedRequest !== "local" && agent?.linkedResult
-        ? managerReport(managedRequest, agent.linkedResult.requestId)
+      owned && owned !== "local" && agent?.linkedResult
+        ? managerReport(owned, agent.linkedResult.requestId)
         : undefined;
     const direct = path.at(-2) === sender.id;
     const report = child && path.at(-2) === child && path.at(-3) === target;
@@ -323,16 +327,28 @@ const make = Effect.gen(function* () {
       !sender.hasPendingUserInput &&
       !sender.archivedAt &&
       !sender.settledAt;
+    // Peer messages can only answer. For ordinary sends distinguish a question
+    // from an unsolicited revision. Neither text nor a path proves ownership.
+    const answering =
+      !intent &&
+      !explicit &&
+      ((peer && !managedRequest) ||
+        (message &&
+          (agent?.linkedQuestions ||
+            trigger?.text.includes("?") ||
+            /^(answer|decision):/i.test(message.trim()))));
+    const placedAnswer =
+      answering && (peer?.kind === "home" ? peer.manager : !managedRequest && !peer);
     if (
       resume &&
-      intent === "placed-resume" &&
+      (intent === "placed-resume" || placedAnswer) &&
       messageId &&
       messageId.startsWith(
         `cp-remote-send:${sender.id}:result:${encodeURIComponent(agentPushId(target, ""))}`,
       ) &&
       (yield* claimReply(sender.id, target, active, { result: messageId }))
     )
-      return { route: { replyPath } };
+      return { completedAnswer: !!placedAnswer, route: { replyPath } };
     if (explicit && (!resume || intent !== "resume" || !push)) return yield* followUpDenied();
     // Legacy results can lack the outbound edge. Never turn a missing path
     // into permission to send the assignment back to its source.
@@ -482,6 +498,41 @@ const make = Effect.gen(function* () {
         return { parent, route: { replyPath: [sender.id] } };
       }
       return { parent, route: { replyPath } };
+    }
+    if (resume && answering && push && messageId && !agent?.replyTo && (direct || report)) {
+      const prefix = agentPushId(target, "");
+      const request = messageId.startsWith(prefix) ? messageId.slice(prefix.length) : "";
+      const local = directTarget ?? (peer?.kind === "local" ? peer.thread : undefined);
+      const binding = agent?.linkedResult;
+      let completed: TurnId | undefined;
+      if (request && !isRemotePeerRequestId(request) && !request.endsWith(":lost")) {
+        if (
+          owned &&
+          owned !== "local" &&
+          binding &&
+          binding.requestId === request &&
+          binding.recipient === sender.id &&
+          owned.threadId === target &&
+          owned.creatorThreadId === sender.id &&
+          owned.homeProjectId === sender.projectId &&
+          (yield* remote.verifyRevision(owned, binding, true))
+        ) {
+          completed = binding.turnId;
+        } else if (
+          sql &&
+          local?.id === target &&
+          local.projectId === sender.projectId &&
+          (yield* toSendFailure(lineage.creatorOf(target))) === sender.id &&
+          (yield* toSendFailure(completedAssignment(sql, sender.id, local, request)))
+        ) {
+          completed = local.latestTurn?.turnId;
+        }
+      }
+      if (
+        completed &&
+        (yield* claimReply(sender.id, target, active, { editTurn: completed, resume: true }))
+      )
+        return { completedAnswer: true, route: { replyPath, revisionOf: completed } };
     }
     if (
       valid &&
@@ -793,6 +844,7 @@ const make = Effect.gen(function* () {
     const target = { kind: "remote", record } as const;
     const reply = yield* resolveReply(sender, ThreadId.make(record.threadId), record.title, {
       managedRequest: record,
+      message: input.message,
       explicit: !!input.followUp,
       ...(manager ? { peer: target } : {}),
       intent:
@@ -807,7 +859,10 @@ const make = Effect.gen(function* () {
     const { queued } = yield* remote
       .send(record, {
         ...reply.route,
-        text: input.message,
+        ...(reply.completedAnswer
+          ? { peer: true, peerMessageLimits: project?.assistant?.peerMessageLimits }
+          : {}),
+        text: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
         sender: { id: sender.id, title: sender.title },
         replyTo: sender.id,
         runtimeMode: record.runtimeMode,
@@ -1070,6 +1125,35 @@ const make = Effect.gen(function* () {
   ) {
     const { sender, coordinatorId } = scope;
     if (target.kind === "home") {
+      const reply = yield* resolveReply(sender, target.peer.threadId, target.peer.title, {
+        peer: target,
+      });
+      if (reply.completedAnswer) {
+        const manager = sql && (yield* verifiedRemoteManager(sql, sender.id));
+        if (!manager) return yield* followUpDenied();
+        const sent = yield* callManagerHome(
+          reach,
+          sender,
+          manager,
+          {
+            op: "send",
+            input: {
+              threadId: target.peer.threadId,
+              message: assignmentAnswer(message),
+              replyPath: reply.route.replyPath ?? [sender.id],
+            },
+          },
+          ThreadSendResult,
+        ).pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
+        return {
+          threadId: sent.threadId,
+          title: sent.threadTitle,
+          queued: sent.queued,
+          duplicate: false,
+          coordinatorNotified: false,
+          machine: target.machine.label,
+        };
+      }
       const result = yield* homeCall(
         target.machine,
         sender,
@@ -1078,7 +1162,7 @@ const make = Effect.gen(function* () {
           thread: target.peer.threadId,
           message,
           notify,
-          ...(yield* replyRoute(sender, target.peer.threadId, target.peer.title, { peer: target })),
+          ...reply.route,
         },
         AgentMessageResult,
         target.direct,
@@ -1115,7 +1199,7 @@ const make = Effect.gen(function* () {
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
           ...reply.route,
-          text,
+          text: reply.completedAnswer ? assignmentAnswer(text) : text,
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
           runtimeMode: record.runtimeMode,
@@ -1173,7 +1257,12 @@ const make = Effect.gen(function* () {
     }
 
     const recipient = target.thread;
-    const text = formatPeerMessage({ ...header, resultReturns: false });
+    const reply = yield* resolveReply(sender, toId, recipient.title, { peer: target });
+    const text = formatPeerMessage({
+      ...header,
+      resultReturns: false,
+      ...(reply.completedAnswer ? { message: assignmentAnswer(message) } : {}),
+    });
     const history = yield* messageRows
       .listByThreadId({ threadId: recipient.id, users: "all" })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
@@ -1220,7 +1309,7 @@ const make = Effect.gen(function* () {
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
-      ...(yield* replyRoute(sender, toId, recipient.title, { peer: target })),
+      ...reply.route,
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(
@@ -1594,7 +1683,8 @@ const make = Effect.gen(function* () {
                 return yield* new ThreadSendTargetAmbiguousError({ title: ref });
               threadId = matches[0]!.threadId;
             }
-            const route = yield* replyRoute(sender.value, threadId, ref, {
+            const reply = yield* resolveReply(sender.value, threadId, ref, {
+              message: input.message,
               explicit: !!input.followUp,
               intent:
                 input.threadId === threadId &&
@@ -1610,8 +1700,8 @@ const make = Effect.gen(function* () {
                 op: "send",
                 input: {
                   threadId,
-                  message: input.message,
-                  replyPath: route.replyPath ?? [sender.value.id],
+                  message: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
+                  replyPath: reply.route.replyPath ?? [sender.value.id],
                 },
               },
               ThreadSendResult,
@@ -1708,6 +1798,7 @@ const make = Effect.gen(function* () {
         }
         const reply = yield* resolveReply(sender.value, target.id, target.title, {
           managedRequest: route?.replyTo === sender.value.id ? "local" : undefined,
+          message: input.message,
           directTarget: workerId === null ? target : undefined,
           explicit: !!input.followUp,
           intent:
@@ -1724,7 +1815,9 @@ const make = Effect.gen(function* () {
           threadTitle: sender.value.title,
           ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
-          ...(!answer && route?.replyTo !== undefined ? { replyTo: route.replyTo } : {}),
+          ...(!answer && !reply.completedAnswer && route?.replyTo !== undefined
+            ? { replyTo: route.replyTo }
+            : {}),
         };
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
@@ -1808,7 +1901,12 @@ const make = Effect.gen(function* () {
         // Keep the parent receipt stable across busy/idle retries. Only new
         // queued sends opt in to the parent-scoped delivery lookup.
         const messageId = queued && parent ? agentSendId(target.id, `managed-v2:${commandId}`) : id;
-        const message = { messageId: MessageId.make(messageId), text, attachments: [], source };
+        const message = {
+          messageId: MessageId.make(messageId),
+          text: reply.completedAnswer ? assignmentAnswer(text) : text,
+          attachments: [],
+          source,
+        };
         const receipt = yield* toSendFailure(
           engine.dispatch(
             queued

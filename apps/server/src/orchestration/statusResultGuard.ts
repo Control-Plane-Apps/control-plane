@@ -207,9 +207,15 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       extra ||
       !isActiveManager(manager, actorThreadId) ||
       manager.homeProjectId !== projectId ||
-      manager.inFlight ||
+      // The bridge appends the result before clearing its request and refreshing
+      // the phase. Only that exact returning request may still occupy the slot.
+      (manager.inFlight &&
+        (manager.inFlight.messageId !== binding.requestId ||
+          manager.inFlight.replyTo !== actorThreadId ||
+          manager.inFlight.noResult ||
+          manager.inFlight.answeredPeerMessageId)) ||
       manager.queuedSends.length ||
-      manager.lastPhase !== "completed" ||
+      !["completed", "idle", "running", "starting"].includes(manager.lastPhase) ||
       manager.machineId !== binding.machineId ||
       manager.peerProjectId !== binding.projectId ||
       (manager.peerCreatedAt ?? manager.createdAt) !== binding.peerCreatedAt
@@ -299,7 +305,13 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
         !live ||
         duplicate ||
         current.some((r) => r.threadId === actorThreadId) ||
-        !NodeUtil.isDeepStrictEqual(live, manager)
+        (!NodeUtil.isDeepStrictEqual(live, manager) &&
+          !NodeUtil.isDeepStrictEqual(live, {
+            ...manager,
+            inFlight: null,
+            lastPhase: "completed",
+            lastActivityAt: live.lastActivityAt,
+          }))
       )
         return false;
       if (childId) {

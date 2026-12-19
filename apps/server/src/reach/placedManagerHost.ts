@@ -13,7 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
-import { isActivePlacement } from "../agentMachines/remoteAgentState.ts";
+import { isActivePlacement, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -33,6 +33,7 @@ import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
 import { completedAssignment, recoveredDelivery } from "../orchestration/managedContinuation.ts";
 import {
   agentPushId,
+  answerPrefix,
   agentSendId,
   isContinuation,
   isFollowUp,
@@ -212,6 +213,10 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
       );
       const assignment = result?.slice(prefix.length);
+      const answer =
+        !!manager?.inFlight &&
+        target.message.startsWith(answerPrefix) &&
+        managerReport(manager, manager.inFlight.messageId) === target.threadId;
       const managerRecovered =
         manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
       const adopted = manager?.inFlight?.replyPath;
@@ -224,7 +229,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         return yield* denied;
       if (
         repeated &&
-        (!isContinuation(target.message) ||
+        ((!answer && !isContinuation(target.message)) ||
           !assignment ||
           !manager ||
           !isActivePlacement(manager) ||
@@ -262,7 +267,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
           if (
-            (!managerRecovered && record.recoveredRequestId !== assignment) ||
+            (!answer && !managerRecovered && record.recoveredRequestId !== assignment) ||
             !prior ||
             prior.threadId !== record.threadId ||
             prior.machineId !== record.machineId ||
@@ -293,6 +298,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           runtimeMode: record.runtimeMode,
           receiptId: result ?? request.requestId,
           ...(result && worker.latestTurn ? { revisionOf: worker.latestTurn.turnId } : {}),
+          ...(answer ? { peer: true } : {}),
           managedOneOff: true,
         };
         const { queued } = yield* remote.send(record, delivery);
@@ -316,7 +322,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         (pending ||
           !idle ||
           (result && manager?.resultPlacements?.[result]) ||
-          (!managerRecovered && !(yield* recoveredDelivery(sql, thread.id, assignment))) ||
+          (!answer &&
+            !managerRecovered &&
+            !(yield* recoveredDelivery(sql, thread.id, assignment))) ||
           !(yield* completedAssignment(sql, caller.id, thread, assignment)))
       )
         return yield* denied;
@@ -334,7 +342,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           threadId: caller.id,
           threadTitle: caller.title,
           replyPath: target.replyPath,
-          replyTo: caller.id,
+          ...(!answer ? { replyTo: caller.id } : {}),
         },
       };
       const base = {
