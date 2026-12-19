@@ -332,11 +332,6 @@ export function AssistantStatusBoard(props: {
                 })}
               </SummarySection>
             ) : null}
-            {props.state.remoteBoardsNotice ? (
-              <p role="status" className="m-0 text-(--text-3)">
-                {props.state.remoteBoardsNotice}
-              </p>
-            ) : null}
           </div>
         )}
       </ScrollArea>

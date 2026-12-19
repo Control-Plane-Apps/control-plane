@@ -68,7 +68,6 @@ export interface AssistantNeedsYouState {
   readonly items: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly loading: boolean;
   readonly failed: boolean;
-  readonly remoteBoardsNotice?: string;
   readonly machines: AssistantNeedsYouResult["machines"];
   readonly refresh: () => void;
   readonly liveEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -120,14 +119,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
           : aggregate.machines,
     [aggregate, failed, homeUnavailable],
   );
-  // 0.0.104 can forward decision answers, but only returns remote decision rows.
-  const remoteBoardsNotice =
-    aggregate &&
-    aggregate.boards === undefined &&
-    aggregate.machines.some((machine) => !liveEnvironmentIds.has(machine.environmentId)) &&
-    home
-      ? `Update Control Plane on ${home.serverConfig?.environment?.label ?? home.label} to see full boards from other machines.`
-      : undefined;
   const boards = useMemo(
     () =>
       mergeAssistantStatusBoards({
@@ -193,7 +184,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
             machine.statusQuestions === true,
         };
       }) ?? [],
-    ...(remoteBoardsNotice ? { remoteBoardsNotice } : {}),
     refresh,
     liveEnvironmentIds,
   };
