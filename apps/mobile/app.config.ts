@@ -20,9 +20,9 @@ const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
-// Android layers are rendered by scripts/export-android-icons.ts from the jet SVGs. The jet
-// sits inside the adaptive safe zone over a clay background, matching the iOS tiles.
-const androidAdaptiveBackgroundColor = "#b04f26";
+// Android layers are rendered by scripts/export-android-icons.ts from the mark SVGs. The mark
+// sits inside the adaptive safe zone over a warm cream background, matching the light iOS tile.
+const androidAdaptiveBackgroundColor = "#FBF7F0";
 
 if (
   isIosPersonalTeamBuild &&
@@ -38,8 +38,10 @@ const RELEASE_ASSETS = {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
   iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
   splashIcon: "./assets/ios-splash-icon-prod.png",
+  splashDarkIcon: "./assets/ios-splash-icon-dark-prod.png",
   androidAdaptiveForeground: "./assets/android-icon-foreground-prod.png",
   androidSplashIcon: "./assets/android-splash-icon-prod.png",
+  androidSplashDarkIcon: "./assets/android-splash-icon-dark-prod.png",
   androidMonochromeIcon: "./assets/android-icon-mark.png",
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#FFFFFF",
@@ -355,23 +357,23 @@ const config: ExpoConfig = {
       "expo-splash-screen",
       {
         // iOS draws the splash image unmasked over backgroundColor, so it must be the
-        // transparent jet. The square app icon tile shows as a white box on the dark splash.
+        // transparent mark. The square app icon tile shows as a box on the splash screen.
         image: RELEASE_ASSETS.splashIcon,
         resizeMode: "contain",
         backgroundColor: "#ffffff",
         imageWidth: 220,
         dark: {
-          image: RELEASE_ASSETS.splashIcon,
+          image: RELEASE_ASSETS.splashDarkIcon,
           backgroundColor: "#0a0a0a",
         },
         android: {
           // Android 12+ masks the splash icon to a circle over the central two thirds of
           // its 288dp canvas, so the iOS export's corners get cut. The launcher foreground
-          // rendered at the full splash canvas puts the jet in the same frame the launcher
+          // rendered at the full splash canvas puts the mark in the same frame the launcher
           // icon uses.
           image: RELEASE_ASSETS.androidSplashIcon,
           imageWidth: 288,
-          dark: { image: RELEASE_ASSETS.androidSplashIcon },
+          dark: { image: RELEASE_ASSETS.androidSplashDarkIcon },
         },
       },
     ],

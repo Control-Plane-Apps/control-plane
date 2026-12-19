@@ -5,9 +5,9 @@ import { withUniwind } from "uniwind";
 const ThemedPath = withUniwind(Path);
 
 /**
- * Monochrome Control Plane mark, matching the web ControlPlaneMark
- * (source: assets/prod/control-plane-mark.svg). The viewBox is a tight square,
- * so width equals height. The body sits at reduced opacity so the shape reads at icon sizes.
+ * One-color Control Plane mark, matching the web ControlPlaneMark
+ * (source: assets/prod/control-plane-mark-mono.svg). The viewBox is a tight square,
+ * so width equals height.
  */
 export function ControlPlaneMark(props: {
   readonly height: number;
@@ -20,12 +20,20 @@ export function ControlPlaneMark(props: {
       accessibilityLabel="Control Plane"
       height={props.height}
       width={props.height}
-      viewBox="151 151 721 721"
+      viewBox="2.2 2 20 20"
     >
-      <ThemedPath d="M509 151L430 444L592 445Z" {...paint} />
-      <ThemedPath d="M509 359L761 611V652L509 826L262 652V607Z" fillOpacity={0.55} {...paint} />
-      <ThemedPath d="M450 660L326 782L324 842L394 872L452 812V662Z" {...paint} />
-      <ThemedPath d="M566 660L564 812L624 872L694 842V786L568 660Z" {...paint} />
+      <ThemedPath
+        d="M3.1 2.42A9.6 9.6 0 0 1 3.1 21.58A.9 .9 0 0 1 2.2 20.68V3.32A.9 .9 0 0 1 3.1 2.42Z"
+        {...paint}
+      />
+      <ThemedPath
+        d="M7.75 2.41A9.6 9.6 0 0 1 7.75 21.59V21.27A10.8 10.8 0 0 0 7.75 2.73Z"
+        {...paint}
+      />
+      <ThemedPath
+        d="M12.95 2.41A9.6 9.6 0 0 1 12.95 21.59V21.27A10.8 10.8 0 0 0 12.95 2.73Z"
+        {...paint}
+      />
     </Svg>
   );
 }
