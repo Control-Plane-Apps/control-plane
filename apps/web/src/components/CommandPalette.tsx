@@ -193,6 +193,8 @@ import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
 import { ThreadRowLeadingStatus, ThreadRowTrailingStatus } from "./ThreadStatusIndicators";
 import { primaryServerKeybindingsAtom, primaryServerProvidersAtom } from "../state/server";
 import { openTaskQuickAdd } from "./tasks/QuickAddDialog";
+import { useTasksAskStore } from "./tasks/askAssistantStore";
+import { useHasAssistant } from "./tasks/handToAssistant";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../providerInstances";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
@@ -652,6 +654,7 @@ function OpenCommandPaletteDialog(props: {
   const navigate = useNavigate();
   const { open: openAssistant } = useOpenAssistant();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const hasAssistantForTasks = useHasAssistant();
   const { clearOpenIntent, openIntent, openOverlayMode, setOpen } = props;
   const [query, setQuery] = useState(openIntent?.kind === "search" ? openIntent.query : "");
   const [linkedThreadSearch, setLinkedThreadSearch] = useState(
@@ -2014,6 +2017,21 @@ function OpenCommandPaletteDialog(props: {
       await navigate({ to: "/tasks/$view", params: { view: "today" } });
     },
   });
+
+  if (hasAssistantForTasks) {
+    actionItems.push({
+      kind: "action",
+      value: "action:ask-assistant-tasks",
+      searchTerms: ["ask", "assistant", "tasks", "plan", "today", "what can wait"],
+      title: "Ask the Assistant about tasks",
+      icon: <AssistantMark className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        useTasksAskStore.getState().requestFocus();
+        if (!pathname.startsWith("/tasks/"))
+          await navigate({ to: "/tasks/$view", params: { view: "today" } });
+      },
+    });
+  }
 
   actionItems.push({
     kind: "action",

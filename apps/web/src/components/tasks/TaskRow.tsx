@@ -52,6 +52,8 @@ export interface TaskRowContext {
   readonly actions: TaskActions;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly onHandToAssistant: (task: Task) => void;
+  /** Tags the task in the Tasks ask box. Absent where there is no box. */
+  readonly onAskAbout?: (task: Task) => void;
 }
 
 function chipClass(active = false) {
@@ -381,6 +383,26 @@ export function TaskRow(props: {
               >
                 <CalendarIcon aria-hidden className="size-3.5" />
               </TaskMoveMenu>
+            ) : null}
+            {!expanded && context.onAskAbout !== undefined ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="Ask about this task"
+                      className="absolute right-8.5 top-1/2 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-(--selected) opacity-0 outline-none group-hover/task:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        context.onAskAbout?.(task);
+                      }}
+                    >
+                      <AssistantMark className="size-3.5 shrink-0" />
+                    </button>
+                  }
+                />
+                <TooltipPopup side="top">Ask the Assistant</TooltipPopup>
+              </Tooltip>
             ) : null}
             <TaskCheckbox
               checked={completed}
