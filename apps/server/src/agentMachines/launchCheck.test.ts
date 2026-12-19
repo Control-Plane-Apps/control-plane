@@ -5,7 +5,7 @@ import { TestClock } from "effect/testing";
 
 import {
   capacityWake,
-  cgroupHeadroom,
+  readCgroupMemory,
   cgroupMarginBytes,
   cushionBytes,
   decideLaunch,
@@ -286,11 +286,13 @@ describe("readers", () => {
     };
     const read = (path: string) =>
       path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
-    assert.deepStrictEqual(await cgroupHeadroom(read), {
+    assert.deepStrictEqual((await readCgroupMemory(read)).cgroup, {
       limitBytes: 4 * GiB,
       headroomBytes: GiB,
     });
-    assert.isUndefined(await cgroupHeadroom(() => Promise.resolve("0::/\n")));
+    assert.deepStrictEqual(await readCgroupMemory(() => Promise.resolve("0::/\n")), {
+      pressure: "normal",
+    });
 
     // Ancestor with the same headroom but a larger 5% margin is tighter.
     const nested: Record<string, string> = {
@@ -301,11 +303,45 @@ describe("readers", () => {
       "/sys/fs/cgroup/system.slice/memory.current": String(38 * GiB),
     };
     assert.deepStrictEqual(
-      await cgroupHeadroom((path) =>
-        path in nested ? Promise.resolve(nested[path]!) : Promise.reject(new Error(path)),
-      ),
+      (
+        await readCgroupMemory((path) =>
+          path in nested ? Promise.resolve(nested[path]!) : Promise.reject(new Error(path)),
+        )
+      ).cgroup,
       { limitBytes: 40 * GiB, headroomBytes: 2 * GiB },
     );
+  });
+
+  it("admits a quiet service despite 89% system PSI and honors pressure on its path", async () => {
+    const service = "/system.slice/agent.service";
+    const leaf = `/sys/fs/cgroup${service}/memory.pressure`;
+    const parent = "/sys/fs/cgroup/system.slice/memory.pressure";
+    const busy = "some avg10=89.00\nfull avg10=0.00\n";
+    const files: Record<string, string> = {
+      "/proc/meminfo": "MemTotal: 67108864 kB\nMemAvailable: 45088768 kB\n",
+      "/proc/vmstat": "pswpin 0\npswpout 0\n",
+      "/proc/self/cgroup": `0::${service}\n`,
+      "/proc/pressure/memory": busy,
+      "/sys/fs/cgroup/memory.pressure": busy,
+      [leaf]: "some avg10=0.00\nfull avg10=0.00\n",
+    };
+    const read = (path: string) =>
+      path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
+    const sample = () => readLinux(read, makeSwapSampler({ sleep: () => Promise.resolve() }));
+    const quiet = await sample();
+    assert.isTrue(decideLaunch(quiet, "Office-1", GiB).ok);
+    assert.strictEqual(quiet.pressureDetail, `${service} PSI some 0%, full 0%`);
+
+    files[leaf] = busy;
+    assert.strictEqual((await sample()).pressure, "warn");
+    files[parent] = "some avg10=22.03\nfull avg10=21.34\n";
+    const critical = await sample();
+    assert.strictEqual(critical.pressure, "critical");
+    assert.strictEqual(critical.pressureDetail, "/system.slice PSI some 22.03%, full 21.34%");
+
+    delete files[leaf];
+    delete files[parent];
+    assert.strictEqual((await sample()).pressure, "normal");
   });
 
   it.effect(
@@ -318,7 +354,7 @@ describe("readers", () => {
         const files: Record<string, () => string> = {
           // 31.2 GiB total (~7.8 GB host cushion), 29.7 GiB MemAvailable.
           "/proc/meminfo": () => "MemTotal:       32715571 kB\nMemAvailable:   31142707 kB\n",
-          "/proc/pressure/memory": () =>
+          [`/sys/fs/cgroup${service}/memory.pressure`]: () =>
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
           "/proc/vmstat": () => "pswpin 0\npswpout 0\n",
           "/proc/self/cgroup": () => `0::${service}\n`,
@@ -366,7 +402,7 @@ describe("readers", () => {
         const windowsSample = "/mnt/c/ProgramData/control-plane/capacity.json";
         const files: Record<string, () => string> = {
           "/proc/meminfo": () => "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
-          "/proc/pressure/memory": () =>
+          [`/sys/fs/cgroup${service}/memory.pressure`]: () =>
             "some avg10=0.40 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
           "/proc/vmstat": () => "pswpin 120\npswpout 80\n",
           "/proc/self/cgroup": () => `0::${service}\n`,
@@ -399,10 +435,7 @@ describe("readers", () => {
         }
         assert.notInclude(reads, windowsSample);
         for (const path of reads)
-          assert.match(
-            path,
-            /^\/proc\/(meminfo|pressure\/memory|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//,
-          );
+          assert.match(path, /^\/proc\/(meminfo|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//);
       }),
   );
 
@@ -481,7 +514,8 @@ describe("swap sampling", () => {
     let vmstatReads = 0;
     const files: Record<string, string> = {
       "/proc/meminfo": "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
-      "/proc/pressure/memory":
+      "/proc/self/cgroup": "0::/agent.service\n",
+      "/sys/fs/cgroup/agent.service/memory.pressure":
         "some avg10=0.40 avg60=0 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=1\n",
     };
     const read = (path: string) => {
