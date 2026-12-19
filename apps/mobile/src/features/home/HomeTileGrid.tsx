@@ -5,7 +5,6 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { useMemo, type ReactElement, type ReactNode } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
-import { SymbolView } from "../../components/AppSymbol";
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { RaisedCard, StatusDot } from "../../components/FoundationSurfaces";
 import { AppText as Text } from "../../components/AppText";
@@ -72,24 +71,17 @@ function Tile(props: {
   );
 }
 
-function TileGlyph(props: { readonly name: AppGlyphName; readonly muted?: boolean }) {
+function TileGlyph(props: {
+  readonly name: AppGlyphName;
+  readonly muted?: boolean;
+  readonly strokeWidth?: number;
+}) {
   return (
     <AppGlyph
       name={props.name}
       size={props.muted ? 24 : 26}
+      {...(props.strokeWidth === undefined ? {} : { strokeWidth: props.strokeWidth })}
       colorClassName={props.muted ? "accent-foreground-muted" : "accent-foreground-secondary"}
-    />
-  );
-}
-
-/** Accounts has no glyph in the set; the platform symbol stands in. */
-function AccountsSymbol() {
-  return (
-    <SymbolView
-      name="person.crop.circle"
-      size={26}
-      tintColorClassName="accent-foreground-secondary"
-      type="monochrome"
     />
   );
 }
@@ -210,7 +202,7 @@ export function HomeTileGrid(props: {
           params: { screen: "SettingsUsage" },
         })
       }
-      icon={<AccountsSymbol />}
+      icon={<TileGlyph name="accounts" strokeWidth={1.2} />}
     />,
     ...projectTiles.map((tile) => (
       <ProjectTile

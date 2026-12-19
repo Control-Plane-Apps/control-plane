@@ -52,6 +52,8 @@ export const APP_GLYPH_PATHS = {
   "side-panel": "M3 8Q3 4 7 4H17Q21 4 21 8V16.5Q21 20.5 17 20.5H7Q3 20.5 3 16.5ZM14.7 4V20.5",
   "composer-options":
     "M3 5H7M11 5H21M3 12H14M18 12H21M3 19H7M11 19H21M11 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
+  /** Main screen Accounts tile (icons/panel/accounts.svg): an open ring and a small one. */
+  accounts: "M19.16 9.78A7.5 7.5 0 1 1 14.22 4.84M19.8 6.7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z",
 } as const;
 
 export type AppGlyphName = keyof typeof APP_GLYPH_PATHS;

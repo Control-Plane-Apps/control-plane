@@ -5,6 +5,7 @@ export function quotaWindows(limits?: ServerProviderUsageLimits) {
   if (!limits || limitsNotice(limits)) return [];
   return limits.windows.map((window) => ({
     id: window.id,
+    kind: window.kind,
     label: window.label,
     remaining: remainingPercent(window),
     reset: window.resetsAt,
