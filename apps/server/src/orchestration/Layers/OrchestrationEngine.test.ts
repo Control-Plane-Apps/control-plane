@@ -12,6 +12,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   MessageId,
+  OrchestrationProposedPlanId,
   ProjectId,
   ThreadId,
   TurnId,
@@ -2863,6 +2864,246 @@ describe("OrchestrationEngine", () => {
 
     expect(withOrigin?.metadata.origin).toEqual({ surface: "mobile", appVersion: "1.2.3" });
     expect(withoutOrigin?.metadata.origin).toBeUndefined();
+
+    await system.dispose();
+  });
+
+  it("enforces approval settle-blocking, proposed-plan validation across archive/unarchive, and SQLite projection fidelity with lean command read model", async () => {
+    const createdAt = now();
+    const system = await createOrchestrationSystem();
+    const { engine } = system;
+    const projectId = asProjectId("project-lean-invariants");
+    const threadId = ThreadId.make("thread-lean-invariants");
+    const planId = OrchestrationProposedPlanId.make("plan-lean-1");
+    const fullPlanMarkdown = ("# Implementation Plan\n\n" + "- Step details\n".repeat(200)).trim();
+
+    await system.run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-lean-project"),
+        projectId,
+        title: "Lean Project",
+        workspaceRoot: "/tmp/project-lean",
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-lean-thread"),
+        threadId,
+        projectId,
+        title: "Lean Thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      }),
+    );
+
+    // 1. Open approval request blocks thread.settle; resolving unblocks it.
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-approval-open"),
+        threadId,
+        activity: {
+          id: EventId.make("act-approval-open"),
+          tone: "approval",
+          kind: "approval.requested",
+          summary: "Run shell command",
+          payload: { requestId: ApprovalRequestId.make("req-lean-1"), command: "rm -rf /tmp/x" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await expect(
+      system.run(
+        engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cmd-lean-settle-blocked"),
+          threadId,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-approval-resolved"),
+        threadId,
+        activity: {
+          id: EventId.make("act-approval-resolved"),
+          tone: "info",
+          kind: "approval.resolved",
+          summary: "Approved",
+          payload: { requestId: ApprovalRequestId.make("req-lean-1"), decision: "accept" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("cmd-lean-settle-ok"),
+        threadId,
+      }),
+    );
+
+    // 2. Large assistant stream, raw tool activity, checkpoint with files, and proposed plan.
+    await system.run(
+      engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-lean-assistant-delta"),
+        threadId,
+        messageId: asMessageId("msg-lean-assistant"),
+        delta: "Full assistant response text preserved in SQLite.",
+        turnId: TurnId.make("turn-lean-1"),
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-lean-assistant-complete"),
+        threadId,
+        messageId: asMessageId("msg-lean-assistant"),
+        turnId: TurnId.make("turn-lean-1"),
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-tool-activity"),
+        threadId,
+        activity: {
+          id: EventId.make("act-tool-1"),
+          tone: "tool",
+          kind: "tool.completed",
+          summary: "Ran tests",
+          payload: { stdout: "all green" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-lean-checkpoint"),
+        threadId,
+        turnId: TurnId.make("turn-lean-1"),
+        completedAt: createdAt,
+        checkpointRef: CheckpointRef.make("refs/t3/checkpoints/thread-lean-invariants/turn/1"),
+        status: "ready",
+        files: [{ path: "src/app.ts", kind: "modified", additions: 12, deletions: 3 }],
+        checkpointTurnCount: 1,
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-lean-plan-upsert"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: TurnId.make("turn-lean-1"),
+          planMarkdown: fullPlanMarkdown,
+          implementedAt: null,
+          implementationThreadId: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+
+    // 3. Archive -> unarchive still preserves proposedPlan id so implementing the plan succeeds.
+    await system.run(
+      engine.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("cmd-lean-archive"),
+        threadId,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make("cmd-lean-unarchive"),
+        threadId,
+      }),
+    );
+    await expect(
+      system.run(
+        engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-lean-bad-plan"),
+          threadId,
+          message: {
+            messageId: asMessageId("msg-lean-bad-plan"),
+            role: "user",
+            text: "Implement missing plan",
+            attachments: [],
+          },
+          sourceProposedPlan: {
+            threadId,
+            planId: OrchestrationProposedPlanId.make("plan-does-not-exist"),
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await system.run(
+      engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-lean-good-plan"),
+        threadId,
+        message: {
+          messageId: asMessageId("msg-lean-good-plan"),
+          role: "user",
+          text: "Implement plan",
+          attachments: [],
+        },
+        sourceProposedPlan: {
+          threadId,
+          planId,
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      }),
+    );
+
+    // 4. SQLite read model (UI snapshot) still retains full data untouched.
+    const fullSnapshot = await system.readModel();
+    const thread = fullSnapshot.threads.find((t) => t.id === threadId);
+    expect(thread?.messages.find((m) => m.id === "msg-lean-assistant")?.text).toBe(
+      "Full assistant response text preserved in SQLite.",
+    );
+    expect(thread?.activities.some((a) => a.id === "act-tool-1")).toBe(true);
+    expect(thread?.checkpoints[0]?.files).toEqual([
+      { path: "src/app.ts", kind: "modified", additions: 12, deletions: 3 },
+    ]);
+    expect(thread?.proposedPlans[0]?.planMarkdown).toBe(fullPlanMarkdown);
 
     await system.dispose();
   });
