@@ -10,6 +10,7 @@ import {
   FILL_PREVIEW_VIEWPORT,
   type PreviewAnnotationPayload,
   type PreviewViewportSetting,
+  type ProjectId,
   type ProjectScript,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -32,7 +33,6 @@ import {
   useThreadPreviewState,
 } from "~/previewStateStore";
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
-import { useThreadShell } from "~/state/entities";
 import { useEnvironmentHttpBaseUrl } from "~/state/environments";
 import { previewEnvironment } from "~/state/preview";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -84,7 +84,9 @@ interface Props {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => void;
-  /** Runs one of this thread's Project scripts ("Start it" on a stopped server). */
+  /** The Project of this thread (or draft), for "Start it" on a stopped server. */
+  projectId?: ProjectId | null | undefined;
+  /** Runs one of that Project's scripts. */
   onRunScript?: ((script: ProjectScript) => void) | undefined;
 }
 
@@ -107,9 +109,9 @@ export function PreviewView({
   configuredUrls,
   visible,
   onSendAnnotation,
+  projectId,
   onRunScript,
 }: Props) {
-  const threadProjectId = useThreadShell(threadRef)?.projectId ?? null;
   const [focusUrlNonce, setFocusUrlNonce] = useState<number | undefined>(undefined);
   const [pickActive, setPickActive] = useState(false);
   const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
@@ -827,7 +829,7 @@ export function PreviewView({
               url={navStatus.url}
               description={navStatus.description}
               environmentId={threadRef.environmentId}
-              threadProjectId={threadProjectId}
+              threadProjectId={projectId ?? null}
               onReload={handleRefresh}
               onOpenUrl={(next) => void handleSubmitUrl(next)}
               onRunScript={onRunScript}

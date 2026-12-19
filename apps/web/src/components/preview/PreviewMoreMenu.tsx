@@ -180,10 +180,16 @@ export function PreviewMoreMenu({
         <MenuItem onClick={() => onCapture(true)} disabled={captureDisabled && !recording}>
           {recording ? "Stop recording" : "Record"}
         </MenuItem>
-        <MenuCheckboxItem checked={floating} onCheckedChange={onFloat} disabled={floatDisabled}>
+        <MenuCheckboxItem
+          variant="switch"
+          checked={floating}
+          onCheckedChange={onFloat}
+          disabled={floatDisabled}
+        >
           Float over chat
         </MenuCheckboxItem>
         <MenuCheckboxItem
+          variant="switch"
           checked={deviceToolbarVisible}
           onCheckedChange={onToggleDeviceToolbar}
           disabled={tabDisabled}

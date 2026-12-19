@@ -1,4 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { GlobeIcon } from "~/icons";
 
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
@@ -23,7 +24,12 @@ export function PreviewLocalServerCard({ threadRef, server, project, onOpen }: P
         project ? (
           <ProjectFavicon project={project} className="size-4 shrink-0" />
         ) : (
-          <PreviewFaviconIcon threadRef={threadRef} url={server.requestedUrl} label={address} />
+          <PreviewFaviconIcon
+            threadRef={threadRef}
+            url={server.requestedUrl}
+            label={address}
+            fallback={<GlobeIcon className="size-4 shrink-0 text-muted-foreground" />}
+          />
         )
       }
       name={project ? project.title : address}

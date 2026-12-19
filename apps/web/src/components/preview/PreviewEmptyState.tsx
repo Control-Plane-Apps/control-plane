@@ -1,7 +1,9 @@
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";
+import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { SearchIcon } from "~/icons";
 import { useProjects, useThreadShells } from "~/state/entities";
 
@@ -43,9 +45,14 @@ export function PreviewEmptyState({
   const servers = useDiscoveredLocalServers({ environmentId, configuredUrls });
   const allProjects = useProjects();
   const allThreads = useThreadShells();
+  const settings = useEnvironmentSettings(environmentId);
+  // Actions live in settings; the Project record only holds legacy scripts.
   const projects = useMemo(
-    () => allProjects.filter((project) => project.environmentId === environmentId),
-    [allProjects, environmentId],
+    () =>
+      allProjects
+        .filter((project) => project.environmentId === environmentId)
+        .map((project) => ({ ...project, scripts: resolveProjectScripts(settings, project) })),
+    [allProjects, environmentId, settings],
   );
   const threads = useMemo(
     () => allThreads.filter((thread) => thread.environmentId === environmentId),
@@ -53,10 +60,10 @@ export function PreviewEmptyState({
   );
   const running = useMemo(
     () =>
-      servers.map((server) => ({
-        server,
-        project: projectForLocalServer(server, projects, threads),
-      })),
+      servers
+        .map((server) => ({ server, project: projectForLocalServer(server, projects, threads) }))
+        // Servers that belong to a Project first; the discovery order holds within each.
+        .toSorted((a, b) => Number(b.project !== null) - Number(a.project !== null)),
     [servers, projects, threads],
   );
   useEffect(() => {

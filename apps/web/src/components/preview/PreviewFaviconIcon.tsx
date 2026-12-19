@@ -66,13 +66,15 @@ export function PreviewFaviconIcon(props: {
   url: string;
   /** Text whose first letter stands in when the site has no saved favicon. */
   label: string;
+  /** Replaces the letter when a letter would not mean anything (a bare address). */
+  fallback?: ReactNode;
   className?: string | undefined;
 }) {
   const source = useFaviconForThreadUrl(props.threadRef, props.url);
   return (
     <FaviconImage
       sources={[source]}
-      fallback={<FaviconLetter label={props.label} className={props.className} />}
+      fallback={props.fallback ?? <FaviconLetter label={props.label} className={props.className} />}
       className={cn("size-4 shrink-0 rounded-[4px] object-contain", props.className)}
     />
   );

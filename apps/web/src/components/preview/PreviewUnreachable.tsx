@@ -1,7 +1,8 @@
 import type { EnvironmentId, ProjectId, ProjectScript } from "@t3tools/contracts";
 import { useMemo } from "react";
 
-import { useClientSettings } from "~/hooks/useSettings";
+import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
+import { useClientSettings, useEnvironmentSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { useProjects } from "~/state/entities";
 
@@ -33,11 +34,15 @@ export function PreviewUnreachable({
 }: Props) {
   const engine = useClientSettings((settings) => settings.browserSearchEngine);
   const allProjects = useProjects();
+  const settings = useEnvironmentSettings(environmentId);
   const failure = useMemo(() => classifyUnreachable({ url, description }), [url, description]);
 
   const stopped = useMemo(() => {
     if (failure.kind !== "stopped") return null;
-    const projects = allProjects.filter((project) => project.environmentId === environmentId);
+    // Actions live in settings; the Project record only holds legacy scripts.
+    const projects = allProjects
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => ({ ...project, scripts: resolveProjectScripts(settings, project) }));
     const rememberedId = rememberedServerProjectId(failure.address);
     const withScript = projects.filter((project) => scriptForPort(project, failure.port));
     const project =
@@ -50,7 +55,7 @@ export function PreviewUnreachable({
         ? scriptForPort(project, failure.port)
         : null;
     return { name: project?.title ?? failure.address, address: failure.address, script };
-  }, [allProjects, environmentId, failure, onRunScript, threadProjectId]);
+  }, [allProjects, environmentId, failure, onRunScript, settings, threadProjectId]);
 
   let heading: string;
   let subtitle: string | null = null;
