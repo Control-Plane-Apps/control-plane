@@ -1,5 +1,5 @@
 import { SettingsGroup } from "./SettingsGroup";
-import { InfoIcon, Undo2Icon } from "~/icons";
+import { ChevronRightIcon, InfoIcon, Undo2Icon } from "~/icons";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import { useLocation, useNavigate } from "@tanstack/react-router";
@@ -10,6 +10,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useState,
 } from "react";
@@ -19,8 +20,10 @@ import {
   usePrimarySettingsAvailable,
 } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { WorkspacePageContainer, type WorkspacePageWidth } from "../WorkspacePageContainer";
+import type { WorkspacePageWidth } from "../WorkspacePageContainer";
 import { Button } from "../ui/button";
+import { SwitchVariantProvider } from "../ui/switch";
+import { SETTINGS_PILL_PICKER_TRIGGER_CLASSNAME, SettingsTextButton } from "./SettingsControls";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import {
@@ -138,11 +141,10 @@ export function SettingsSearchTarget({
 
 /**
  * Trigger classes for the composer model/traits pickers when they sit in a
- * settings row: match the `sm` control box (the composer pins them to 28px at
- * every breakpoint) and drop the composer's max-width.
+ * settings row: the settings filled pill (32px, no border) without the
+ * composer's max-width.
  */
-export const SETTINGS_PICKER_TRIGGER_CLASSNAME =
-  "h-8 min-h-8 min-w-0 max-w-none shrink-0 text-foreground/90 hover:text-foreground sm:h-7 sm:min-h-7";
+export const SETTINGS_PICKER_TRIGGER_CLASSNAME = SETTINGS_PILL_PICKER_TRIGGER_CLASSNAME;
 
 /** Info affordance explaining how a setting interacts with the shared background policy. */
 export function PolicyTooltip({ children }: { readonly children: string }) {
@@ -173,13 +175,18 @@ export function useRelativeTimeTick(intervalMs = 1_000) {
   return nowMs;
 }
 
-/** Muted section headings have no descriptions; explanatory copy belongs to individual settings. */
+/**
+ * A settings section: a 16/22 medium heading on a hairline, then flat rows
+ * each ending in the same hairline (Settings-*.dc.html). A section without a
+ * visible heading draws the hairline above its first row instead.
+ */
 export function SettingsSection({
   title,
   hideTitle = false,
   icon,
   headerAction,
   variant = "grouped",
+  topRule,
   children,
   className,
   ...sectionProps
@@ -189,6 +196,11 @@ export function SettingsSection({
   icon?: ReactNode;
   headerAction?: ReactNode;
   variant?: "grouped" | "plain";
+  /**
+   * Hairline above the first row of a section without a visible heading.
+   * Defaults on (Providers, Project); Appearance and Browser start flush.
+   */
+  topRule?: boolean;
   children: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLElement>(sectionProps.id);
@@ -198,25 +210,30 @@ export function SettingsSection({
       {...sectionProps}
       ref={targetRef}
       tabIndex={sectionProps.id ? -1 : sectionProps.tabIndex}
-      className={cn(!hideTitle && "space-y-2.5", className)}
+      className={className}
     >
       {hideTitle ? (
         <h2 className="sr-only">{title}</h2>
       ) : (
         <div
           data-settings-scroll-target
-          className="flex min-h-7 items-start justify-between gap-4 px-3 sm:px-4"
+          data-slot="settings-section-header"
+          className="flex min-h-8 items-center justify-between gap-4 border-b border-settings-divider pb-2"
         >
-          <div className="min-w-0">
-            <h2 className="flex min-h-7 items-center gap-2 text-sm font-normal tracking-[-0.005em] text-foreground/70">
-              {icon}
-              {title}
-            </h2>
-          </div>
-          <div className="flex min-h-7 min-w-7 items-center justify-end">{headerAction}</div>
+          <h2 className="flex min-w-0 items-center gap-2 text-[16px] leading-[22px] font-medium tracking-[-0.005em] text-foreground">
+            {icon}
+            {title}
+          </h2>
+          {headerAction ? (
+            <div className="flex shrink-0 items-center justify-end gap-2">{headerAction}</div>
+          ) : null}
         </div>
       )}
-      <SettingsGroup data-settings-scroll-target={hideTitle ? "" : undefined} variant={variant}>
+      <SettingsGroup
+        data-settings-scroll-target={hideTitle ? "" : undefined}
+        variant={variant}
+        topRule={(topRule ?? true) && hideTitle && variant === "grouped"}
+      >
         {children}
       </SettingsGroup>
     </section>
@@ -233,8 +250,8 @@ export function SettingsUnavailableGroup({
   if (message === undefined) return children;
 
   return (
-    <div className="border-border/60 bg-muted/20 py-1.5">
-      <div className="flex items-start gap-2 px-3 py-2 text-[12px] leading-relaxed text-muted-foreground sm:px-4">
+    <div className="py-1.5">
+      <div className="flex items-start gap-2 py-2 text-[13px] leading-[18px] text-settings-muted">
         <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-warning" />
         <p>{message}</p>
       </div>
@@ -433,15 +450,16 @@ export function SettingsRow({
       tabIndex={rowProps.id ? -1 : rowProps.tabIndex}
       data-slot="settings-row"
       className={cn(
-        "@container/settings-row rounded-xl px-3 sm:px-4 aria-disabled:opacity-50 aria-disabled:[&_*]:text-muted-foreground",
-        children ? "pt-3 pb-1" : "py-3",
+        "@container/settings-row flex min-h-[60px] flex-col justify-center py-3 aria-disabled:opacity-50 aria-disabled:[&_*]:text-muted-foreground",
         className,
       )}
     >
-      <div className="flex flex-col gap-3 @min-[32rem]/settings-row:grid @min-[32rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[32rem]/settings-row:items-center @min-[32rem]/settings-row:gap-8">
-        <div className="min-w-0 flex-1 space-y-1">
+      <div className="flex flex-col gap-3 @min-[32rem]/settings-row:grid @min-[32rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[32rem]/settings-row:items-center @min-[32rem]/settings-row:gap-5">
+        <div className="min-w-0 flex-1">
           <div className="flex min-h-5 items-center gap-1.5">
-            <h3 className="text-sm font-medium tracking-[-0.005em] text-foreground">{title}</h3>
+            <h3 className="text-sm leading-5 font-medium tracking-[-0.005em] text-foreground">
+              {title}
+            </h3>
             {renderedInheritance ? (
               <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
                 {renderedInheritance}
@@ -452,16 +470,18 @@ export function SettingsRow({
             </span>
           </div>
           {description ? (
-            <p className="max-w-xl text-[13px] leading-[1.45] text-muted-foreground/80">
+            <p className="max-w-xl pt-px text-[13px] leading-[18px] text-settings-muted">
               {description}
             </p>
           ) : null}
           {renderedStatus ? (
-            <div className="pt-0.5 text-xs text-muted-foreground">{renderedStatus}</div>
+            <div className="pt-0.5 text-[13px] leading-[18px] text-settings-muted">
+              {renderedStatus}
+            </div>
           ) : null}
         </div>
         {renderedControl ? (
-          <div className="flex w-full min-w-0 shrink-0 items-center gap-2 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:justify-end">
+          <div className="flex w-full min-w-0 shrink-0 items-center gap-2.5 @min-[32rem]/settings-row:w-auto @min-[32rem]/settings-row:justify-end">
             {renderedControl}
           </div>
         ) : null}
@@ -511,16 +531,75 @@ export function SettingResetButton({
   );
 }
 
+interface SettingsPageChromeValue {
+  /** Page title from the nav label; a page may pass its own (the Project name). */
+  readonly title: string | null;
+  /** Scope pickers for the header's right cluster; null on device-only pages. */
+  readonly scopeControls: ReactNode;
+  /** Remounts the page after "Restore device defaults" so local state rereads. */
+  readonly onDeviceDefaultsRestored: () => void;
+}
+
+const SettingsPageChromeContext = createContext<SettingsPageChromeValue | null>(null);
+
+export function SettingsPageChromeProvider({
+  value,
+  children,
+}: {
+  value: SettingsPageChromeValue;
+  children: ReactNode;
+}) {
+  return <SettingsPageChromeContext value={value}>{children}</SettingsPageChromeContext>;
+}
+
+export function useSettingsPageChrome(): SettingsPageChromeValue | null {
+  return useContext(SettingsPageChromeContext);
+}
+
+/** Page `h1` (26/34, regular) with a right-aligned control cluster. */
+export function SettingsPageHeader({ title, actions }: { title: ReactNode; actions?: ReactNode }) {
+  return (
+    <div
+      data-slot="settings-page-header"
+      className="flex min-h-[34px] items-center justify-between gap-4"
+    >
+      <h1 className="m-0 flex min-w-0 items-center gap-3 truncate text-[26px] leading-[34px] font-normal tracking-[-0.015em] text-foreground">
+        {title}
+      </h1>
+      {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+    </div>
+  );
+}
+
+const SETTINGS_PAGE_WIDTH_CLASS: Record<WorkspacePageWidth, string> = {
+  // The design's 600px column plus the 24px gutters on each side.
+  readable: "max-w-[648px]",
+  wide: "max-w-5xl",
+  expanded: "max-w-6xl",
+};
+
+/**
+ * The settings page frame: a centred 600px column 64px from the top, with the
+ * page title and scope pickers first. Switches inside take the settings
+ * variant. `header={false}` drops the title row for pages that draw their own.
+ */
 export function SettingsPageContainer({
   children,
   className,
   width = "readable",
+  title,
+  headerActions,
+  header = true,
 }: {
   children: ReactNode;
   className?: string;
   width?: WorkspacePageWidth;
+  title?: ReactNode;
+  headerActions?: ReactNode;
+  header?: boolean;
 }) {
   const navigate = useNavigate();
+  const chrome = useSettingsPageChrome();
   const hash = useLocation({ select: (location) => location.hash });
   const highlightTarget = useLocation({
     select: (location) => location.state.settingsTargetHighlight !== false,
@@ -535,6 +614,15 @@ export function SettingsPageContainer({
       state: { settingsTargetHighlight: true },
     });
   }, [navigate]);
+  const resolvedTitle = title ?? chrome?.title ?? null;
+  const scopeControls = chrome?.scopeControls ?? null;
+  const actions =
+    headerActions || scopeControls ? (
+      <>
+        {headerActions}
+        {scopeControls}
+      </>
+    ) : null;
 
   return (
     <SettingsSearchTargetProvider
@@ -542,15 +630,82 @@ export function SettingsPageContainer({
       highlightTarget={highlightTarget}
       onTargetHandled={clearTargetHash}
     >
-      <div
-        className="topbar-scroll-fade scrollbar-gutter-both flex-1 overflow-y-auto"
-        data-settings-page-scroll
-      >
-        <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
-          {children}
-        </WorkspacePageContainer>
-      </div>
+      <SwitchVariantProvider value="settings">
+        <div className="scrollbar-gutter-both flex-1 overflow-y-auto" data-settings-page-scroll>
+          <div
+            className={cn(
+              "mx-auto flex w-full flex-col gap-6 px-6 pt-16 pb-16",
+              SETTINGS_PAGE_WIDTH_CLASS[width],
+              className,
+            )}
+          >
+            {header && resolvedTitle !== null ? (
+              <SettingsPageHeader title={resolvedTitle} actions={actions} />
+            ) : null}
+            {children}
+          </div>
+        </div>
+      </SwitchVariantProvider>
     </SettingsSearchTargetProvider>
+  );
+}
+
+/**
+ * The per-page footer: "Advanced ›" on the left discloses the page's
+ * secondary rows below it; an optional action sits on the right ("Restore
+ * device defaults" on General). Controlled through `open`/`onOpenChange`
+ * when a settings-search jump must force it open, uncontrolled otherwise.
+ */
+export function SettingsAdvancedFooter({
+  open: openProp,
+  defaultOpen = false,
+  onOpenChange,
+  label = "Advanced",
+  trailing,
+  children,
+}: {
+  open?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  label?: string;
+  trailing?: ReactNode;
+  children?: ReactNode;
+}) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const open = openProp ?? uncontrolledOpen;
+  const panelId = useId();
+  const hasPanel = children !== undefined && children !== null && children !== false;
+  const toggle = () => {
+    const next = !open;
+    if (openProp === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
+
+  return (
+    <div data-slot="settings-advanced-footer" className="flex flex-col gap-6">
+      <div className="flex min-h-8 items-center justify-between gap-4 text-settings-secondary">
+        {hasPanel ? (
+          <SettingsTextButton aria-expanded={open} aria-controls={panelId} onClick={toggle}>
+            {label}
+            <ChevronRightIcon
+              aria-hidden
+              className={cn(
+                "size-3.5 text-settings-muted motion-safe:transition-transform",
+                open && "rotate-90",
+              )}
+            />
+          </SettingsTextButton>
+        ) : (
+          <span />
+        )}
+        {trailing ? <div className="flex items-center gap-2">{trailing}</div> : null}
+      </div>
+      {hasPanel && open ? (
+        <div id={panelId} className="flex flex-col gap-6">
+          {children}
+        </div>
+      ) : null}
+    </div>
   );
 }
 

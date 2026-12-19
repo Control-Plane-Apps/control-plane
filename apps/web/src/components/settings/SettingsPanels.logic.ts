@@ -115,6 +115,8 @@ export type BrowserDefaultSettings = Pick<
   | "browserRecordingFrameRate"
   | "browserLinkTarget"
   | "browserAutoShowFloatingPreview"
+  | "browserSearchEngine"
+  | "browserDownloadsFolder"
 >;
 
 /**
@@ -155,7 +157,13 @@ export function getChangedBrowserSettingLabels(settings: BrowserDefaultSettings)
       ? ["Recording frame rate"]
       : []),
     ...(settings.browserLinkTarget !== DEFAULT_UNIFIED_SETTINGS.browserLinkTarget
-      ? ["Open links in"]
+      ? ["Open links from chats in"]
+      : []),
+    ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine
+      ? ["Search with"]
+      : []),
+    ...(settings.browserDownloadsFolder !== DEFAULT_UNIFIED_SETTINGS.browserDownloadsFolder
+      ? ["Save downloads to"]
       : []),
     ...(settings.browserAutoShowFloatingPreview !==
     DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview

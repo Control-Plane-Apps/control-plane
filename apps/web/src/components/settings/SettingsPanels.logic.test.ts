@@ -270,13 +270,17 @@ describe("getChangedBrowserSettingLabels", () => {
         browserRecordingFrameRate: 60,
         browserLinkTarget: "app",
         browserAutoShowFloatingPreview: !DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview,
+        browserSearchEngine: "duckduckgo",
+        browserDownloadsFolder: "/Users/me/Desktop",
       }),
     ).toEqual([
       "Browser viewport",
       "Browser zoom",
       "Browser appearance",
       "Recording frame rate",
-      "Open links in",
+      "Open links from chats in",
+      "Search with",
+      "Save downloads to",
       "Floating preview",
     ]);
   });

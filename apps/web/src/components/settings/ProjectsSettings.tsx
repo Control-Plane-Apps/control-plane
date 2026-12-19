@@ -22,10 +22,10 @@ export function ProjectsSettings() {
           checkoutKey={value.checkout ?? null}
         />
       ) : scope.kind === "unavailable" ? (
-        <p className="p-8 text-sm text-muted-foreground">{scope.message}</p>
+        <p className="p-8 text-sm text-settings-muted">{scope.message}</p>
       ) : (
         <SettingsScopeNotice target="project">
-          Choose a workspace to manage its name, icon, checkouts and actions.
+          Choose a Project to manage its name, icon, agents and actions.
         </SettingsScopeNotice>
       )}
     </div>

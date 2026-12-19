@@ -65,3 +65,16 @@ it("keeps a failed edit visible and resets a saved override with null", async ()
   expect(save).toHaveBeenLastCalledWith(null);
   expect(input().props.value).toBe("10");
 });
+
+it("saves when focus leaves the pill and offers Reset only for an override", async () => {
+  const { save, edit } = await render();
+  expect(renderer.root.findAllByType("button")).toHaveLength(0);
+  await edit("12");
+  await act(async () => {
+    renderer.root.findByType("form").props.onBlur({
+      currentTarget: { contains: () => false },
+      relatedTarget: null,
+    });
+  });
+  expect(save).toHaveBeenCalledWith(12);
+});

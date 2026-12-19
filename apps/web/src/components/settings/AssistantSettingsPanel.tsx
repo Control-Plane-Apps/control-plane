@@ -5,17 +5,13 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
 import {
-  DEFAULT_MAX_CONCURRENT_AGENTS,
-  DEFAULT_PEER_MESSAGE_LIMITS,
   isArchivedAssistant,
   isGlobalAssistant,
-  resolveProjectMark,
   type ProjectIconOverride,
   type ProjectMarkId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { useNavigate } from "@tanstack/react-router";
-import { ArchiveIcon, ArchiveX, ClockIcon, FolderOpenIcon, Trash2Icon } from "~/icons";
 import { lazy, Suspense, useRef, useState } from "react";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -35,10 +31,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { openDeleteProject } from "../assistants/assistantDialogStore";
 import { useAssistantActions } from "../assistants/useAssistantActions";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
-import { ProjectMarkPicker } from "../ProjectMarkPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { Button } from "../ui/button";
-import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   SETTINGS_PICKER_TRIGGER_CLASSNAME,
@@ -46,6 +39,8 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
+import { SettingsPillButton, SettingsTextInput } from "./SettingsControls";
+import { abbreviateHomePath } from "./ProjectSettingsPanel.logic";
 import { ProjectPeerLimits } from "./ProjectPeerLimits";
 import { ProjectAgentLimit } from "./ProjectAgentLimit";
 import { CoordinatorPlacementRow } from "./CoordinatorPlacementRow";
@@ -58,7 +53,7 @@ const ProjectIconPickerDialog = lazy(() =>
 );
 
 /**
- * Project settings (mock frame 7). A Project is a single workspace, so every
+ * Project settings (Settings-Project.dc.html). A Project is a single workspace, so every
  * edit targets its one project record; its default model is the project's
  * settings override, the same value the composer uses for new agents.
  */
@@ -92,10 +87,6 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
   const canOpenFolder = actions.canOpenFolder(project.environmentId);
   const isArchived = isArchivedAssistant(project);
 
-  const selectedMark =
-    project.mark || (!project.projectIcon && !project.faviconPath)
-      ? resolveProjectMark(project)
-      : null;
   const saveArtwork = async (
     projectIcon: ProjectIconOverride | null,
     mark: ProjectMarkId | null,
@@ -131,18 +122,17 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
     useRightPanelStore.getState().openFile(threadRef, "AGENTS.md");
   };
 
+  // Settings-Project: Name, Icon and Folder under a top rule; an Agents
+  // section; then the Archive and Delete buttons on their own row.
   return (
     <>
-      <SettingsPageContainer className="gap-6">
+      <SettingsPageContainer>
         <SettingsSection id="project-overview" title="Project" hideTitle>
           <SettingsRow
             title="Name"
-            description="The Project name. Its coordinator thread always carries it."
             control={
-              <Input
+              <SettingsTextInput
                 key={`${group.projectKey}:${project.title}`}
-                size="sm"
-                className="w-full sm:w-64"
                 aria-label="Project name"
                 defaultValue={project.title}
                 onChange={() => {
@@ -159,66 +149,72 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
               />
             }
           />
-          <SettingsRow title="Mark">
-            <div className="w-full max-w-[492px]">
-              <ProjectMarkPicker
-                value={selectedMark}
-                disabled={artworkSaving}
-                onSelect={(mark) => void saveArtwork(null, mark)}
-              />
-            </div>
-          </SettingsRow>
           <SettingsRow
-            title="Custom icon"
+            title="Icon"
             control={
-              <div className="flex items-center gap-2">
+              <>
                 <ProjectFavicon project={project} className="size-6" />
-                <Button
-                  size="sm"
-                  variant="outline"
+                <SettingsPillButton
                   type="button"
                   aria-label="Choose a Project icon"
                   disabled={artworkSaving}
                   onClick={() => setIconPickerOpen(true)}
                 >
                   Choose icon
-                </Button>
-              </div>
+                </SettingsPillButton>
+              </>
             }
           />
           <SettingsRow
             title="Folder"
-            description={project.workspaceRoot}
+            description={abbreviateHomePath(project.workspaceRoot)}
             control={
               canOpenFolder ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  onClick={() => void actions.openFolder(project)}
-                >
-                  <FolderOpenIcon />
+                <SettingsPillButton type="button" onClick={() => void actions.openFolder(project)}>
                   Open folder
-                </Button>
+                </SettingsPillButton>
               ) : null
             }
           />
-          {!isGlobalAssistant(project) && coordinatorThreadId !== null && (
+        </SettingsSection>
+        <SettingsSection id="project-agents" title="Agents">
+          {!isGlobalAssistant(project) && coordinatorThreadId !== null ? (
+            <CoordinatorPlacementRow environmentId={project.environmentId} projectId={project.id} />
+          ) : null}
+          <SettingsRow
+            title="Default model for new agents"
+            control={
+              selection ? (
+                <ProviderModelPicker
+                  activeInstanceId={selection.instanceId}
+                  model={selection.model}
+                  lockedProvider={null}
+                  instanceEntries={entries}
+                  modelOptionsByInstance={modelOptions}
+                  triggerVariant="outline"
+                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                  onInstanceModelChange={(instanceId, model) =>
+                    updateSettings({
+                      defaultModelSelection: createModelSelection(instanceId, model),
+                    })
+                  }
+                />
+              ) : (
+                <span className="text-sm text-settings-muted">No providers available</span>
+              )
+            }
+          />
+          {!isGlobalAssistant(project) && coordinatorThreadId !== null ? (
             <>
-              <CoordinatorPlacementRow
-                environmentId={project.environmentId}
-                projectId={project.id}
-              />
               <SettingsRow
                 title="Max concurrent agents"
-                description={`Local and linked agents share this limit. The coordinator doesn’t count. Lowering it lets running agents finish. Default is ${DEFAULT_MAX_CONCURRENT_AGENTS}.`}
                 control={
                   environment?.connection.phase !== "connected" ? (
-                    <span className="text-sm text-muted-foreground">
+                    <span className="text-sm text-settings-muted">
                       Connect to change this limit.
                     </span>
                   ) : !environment.serverConfig?.projectAgentLimit ? (
-                    <span className="text-sm text-muted-foreground">
+                    <span className="text-sm text-settings-muted">
                       Update Control Plane on {environment.label} to change this limit.
                     </span>
                   ) : (
@@ -242,14 +238,13 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
               />
               <SettingsRow
                 title="Incoming peer messages"
-                description={`Each thread can receive this many messages from other agents between user or manager instructions. Queued messages count. Defaults are ${DEFAULT_PEER_MESSAGE_LIMITS.total} total and ${DEFAULT_PEER_MESSAGE_LIMITS.perSender} per sender.`}
                 control={
                   environment?.connection.phase !== "connected" ? (
-                    <span className="text-sm text-muted-foreground">
+                    <span className="text-sm text-settings-muted">
                       Connect to change these limits.
                     </span>
                   ) : !environment.serverConfig?.projectPeerMessageLimits ? (
-                    <span className="text-sm text-muted-foreground">
+                    <span className="text-sm text-settings-muted">
                       Update Control Plane on {environment.label} to change these limits.
                     </span>
                   ) : (
@@ -274,44 +269,18 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
                 }
               />
             </>
-          )}
-          <SettingsRow
-            title="Default model for new agents"
-            description="The coordinator's own model is changed in its composer."
-            control={
-              selection ? (
-                <ProviderModelPicker
-                  activeInstanceId={selection.instanceId}
-                  model={selection.model}
-                  lockedProvider={null}
-                  instanceEntries={entries}
-                  modelOptionsByInstance={modelOptions}
-                  triggerVariant="outline"
-                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                  onInstanceModelChange={(instanceId, model) =>
-                    updateSettings({
-                      defaultModelSelection: createModelSelection(instanceId, model),
-                    })
-                  }
-                />
-              ) : (
-                <span className="text-sm text-muted-foreground">No providers available</span>
-              )
-            }
-          />
+          ) : null}
           <SettingsRow
             title="Shared instructions"
-            description="AGENTS.md, read by the coordinator and every agent."
+            description="AGENTS.md"
             control={
-              <Button
-                size="sm"
-                variant="outline"
+              <SettingsPillButton
                 type="button"
                 disabled={coordinatorThreadId === null}
                 onClick={() => void openSharedInstructions()}
               >
                 Open
-              </Button>
+              </SettingsPillButton>
             }
           />
           {actions.canSchedule(project.environmentId) ? (
@@ -319,70 +288,35 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
               title="Schedules"
               description={summarizeSchedules(project.assistant)}
               control={
-                <Button
-                  size="sm"
-                  variant="outline"
+                <SettingsPillButton
                   type="button"
                   disabled={coordinatorThreadId === null}
                   onClick={() => void actions.openSchedules(project)}
                 >
-                  <ClockIcon />
                   Manage
-                </Button>
+                </SettingsPillButton>
               }
             />
           ) : null}
         </SettingsSection>
-        <SettingsSection title="Danger zone">
+        <div className="flex flex-wrap gap-2">
           {isArchived ? (
-            <SettingsRow
-              title="Unarchive Project"
-              description="Returns it to the sidebar and the command palette."
-              control={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  onClick={() => void actions.unarchive(projectRef)}
-                >
-                  <ArchiveX />
-                  Unarchive
-                </Button>
-              }
-            />
+            <SettingsPillButton type="button" onClick={() => void actions.unarchive(projectRef)}>
+              Unarchive Project
+            </SettingsPillButton>
           ) : (
-            <SettingsRow
-              title="Archive Project"
-              description="Stops its agents and hides it from the sidebar. Files stay."
-              control={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  onClick={() => void actions.archive(projectRef)}
-                >
-                  <ArchiveIcon />
-                  Archive
-                </Button>
-              }
-            />
+            <SettingsPillButton type="button" onClick={() => void actions.archive(projectRef)}>
+              Archive Project
+            </SettingsPillButton>
           )}
-          <SettingsRow
-            title="Delete Project"
-            description="Deletes the coordinator and all agent threads. Files on disk stay."
-            control={
-              <Button
-                size="sm"
-                variant="destructive-outline"
-                type="button"
-                onClick={() => openDeleteProject(projectRef)}
-              >
-                <Trash2Icon />
-                Delete
-              </Button>
-            }
-          />
-        </SettingsSection>
+          <SettingsPillButton
+            type="button"
+            tone="danger"
+            onClick={() => openDeleteProject(projectRef)}
+          >
+            Delete Project
+          </SettingsPillButton>
+        </div>
       </SettingsPageContainer>
       {iconPickerOpen ? (
         <Suspense fallback={null}>
@@ -394,6 +328,7 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
             open
             onOpenChange={setIconPickerOpen}
             onSelect={(icon) => void saveArtwork(icon, null)}
+            onSelectMark={(mark) => void saveArtwork(null, mark)}
             onClear={() => void saveArtwork(null, null)}
           />
         </Suspense>

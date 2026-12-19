@@ -6,8 +6,10 @@ import {
   type CoordinatorMoveStatus,
 } from "@t3tools/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { randomUUID } from "~/lib/utils";
+import { ChevronDownIcon } from "~/icons";
+import { cn, randomUUID } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { SETTINGS_PILL_FILL_CLASSNAME } from "./SettingsControls";
 import { agentMachinesErrorMessage } from "./AgentMachinesSettings.logic";
 
 export type CoordinatorMoveRequest = Omit<CoordinatorMoveInput, "action" | "projectId">;
@@ -26,17 +28,24 @@ type CheckoutChoice = {
 type PendingCheck = { progressId: string; choice: CheckoutChoice | null };
 const checks = new Map<string, PendingCheck>();
 
-function MoveProgress({progress}: {progress: CoordinatorMoveProgress}) {
-  const {step, completed, total} = progress;
+function MoveProgress({ progress }: { progress: CoordinatorMoveProgress }) {
+  const { step, completed, total } = progress;
   const known = completed !== undefined && total !== undefined && total > 0;
   return (
     <div className="w-full space-y-1">
       <div className="flex justify-between gap-3 text-xs text-muted-foreground">
         <span role="status">{step}…</span>
-        {known && <span className="shrink-0 tabular-nums">{completed.toLocaleString()} of {total.toLocaleString()}</span>}
+        {known && (
+          <span className="shrink-0 tabular-nums">
+            {completed.toLocaleString()} of {total.toLocaleString()}
+          </span>
+        )}
       </div>
-      <progress aria-label={step} className="block h-1.5 w-full overflow-hidden rounded-full accent-primary"
-        {...(known ? {value:completed,max:total} : {})} />
+      <progress
+        aria-label={step}
+        className="block h-1.5 w-full overflow-hidden rounded-full accent-primary"
+        {...(known ? { value: completed, max: total } : {})}
+      />
     </div>
   );
 }
@@ -95,7 +104,7 @@ export function CoordinatorPlacementPicker({
   const [pending, setPending] = useState<CoordinatorMoveRequest | null>({ operation: "status" });
   const [error, setError] = useState("");
   const requestId = useRef(0);
-  const [progress,setProgress] = useState<CoordinatorMoveProgress>();
+  const [progress, setProgress] = useState<CoordinatorMoveProgress>();
   const supportsProgress = useRef(false);
   const currentChoice = useRef<CheckoutChoice | null>(null);
 
@@ -110,10 +119,18 @@ export function CoordinatorPlacementPicker({
       if (request.operation === "options" || request.operation === "status") setChoice(null);
       let tracking: PendingCheck | undefined;
       const track = (action: CoordinatorMoveRequest) => {
-        if (!supportsProgress.current || action.operation === "options" || action.operation === "status") return action;
-        tracking = {progressId:randomUUID(), choice:action.operation === "preflight" ? currentChoice.current : null};
-        checks.set(receiptKey,tracking);
-        return {...action,progressId:tracking.progressId};
+        if (
+          !supportsProgress.current ||
+          action.operation === "options" ||
+          action.operation === "status"
+        )
+          return action;
+        tracking = {
+          progressId: randomUUID(),
+          choice: action.operation === "preflight" ? currentChoice.current : null,
+        };
+        checks.set(receiptKey, tracking);
+        return { ...action, progressId: tracking.progressId };
       };
       try {
         // Keep the original request identity across a reload or a lost acknowledgement.
@@ -133,14 +150,18 @@ export function CoordinatorPlacementPicker({
           tracking = checks.get(receiptKey);
           if (tracking && supportsProgress.current) {
             const saved = tracking.choice;
-            if (saved && (response.phase === "idle" || response.phase === "rolled-back") && !response.incoming) {
+            if (
+              saved &&
+              (response.phase === "idle" || response.phase === "rolled-back") &&
+              !response.incoming
+            ) {
               currentChoice.current = saved;
               setChoice(saved);
               destination = saved.machine;
               request = preflight(saved);
               setPending(request);
             }
-            response = await run({operation:"status",progressId:tracking.progressId});
+            response = await run({ operation: "status", progressId: tracking.progressId });
             if (sequence !== requestId.current) return;
           }
         }
@@ -185,7 +206,11 @@ export function CoordinatorPlacementPicker({
         const message = agentMachinesErrorMessage(cause);
         // A socket close may arrive just before the row unmounts. Preserve
         // the read-only token so Refresh status can rejoin the same job.
-        if (tracking && !/disconnect|socket|network|connection|transport|timeout|timed out/i.test(message)) checks.delete(receiptKey);
+        if (
+          tracking &&
+          !/disconnect|socket|network|connection|transport|timeout|timed out/i.test(message)
+        )
+          checks.delete(receiptKey);
         setError(
           request.operation === "options"
             ? message +
@@ -245,10 +270,14 @@ export function CoordinatorPlacementPicker({
   return (
     <div className="flex w-full min-w-0 max-w-md flex-col items-start gap-2 text-sm">
       {canPick ? (
-        <label className="flex flex-col gap-1">
+        // Settings-Project: a filled pill select with the 14px chevron.
+        <label className="relative inline-flex self-end">
           <select
             aria-label="Coordinator runs on"
-            className="rounded-md border bg-background px-2 py-1.5"
+            className={cn(
+              SETTINGS_PILL_FILL_CLASSNAME,
+              "cursor-pointer appearance-none pr-[31px] pl-3.5 outline-none hover:bg-settings-pill-hover focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-64",
+            )}
             disabled={busy || machines.length === 0}
             value={pending?.destinationId ?? choice?.machine.id ?? LOCAL_AGENT_MACHINE}
             onChange={(event) => {
@@ -267,6 +296,10 @@ export function CoordinatorPlacementPicker({
               </option>
             ))}
           </select>
+          <ChevronDownIcon
+            aria-hidden
+            className="pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2 text-settings-muted"
+          />
         </label>
       ) : (
         status && <strong>{paused ? "Coordinator paused" : ownerLabel}</strong>
@@ -335,18 +368,22 @@ export function CoordinatorPlacementPicker({
           )}
         </div>
       )}
-      {progress ? <MoveProgress progress={progress}/> : <p className="whitespace-pre-line text-xs text-muted-foreground" role="status">
-        {pending
-          ? {
-              status: "Checking placement…",
-              options: "Loading registered checkouts…",
-              preflight: "Checking destination readiness…",
-              move: "Moving coordinator…",
-              retry: "Verifying the move…",
-              rollback: "Rolling back the move…",
-            }[pending.operation]
-          : error || review?.check.detail || (choice ? "" : status?.detail)}
-      </p>}
+      {progress ? (
+        <MoveProgress progress={progress} />
+      ) : (
+        <p className="whitespace-pre-line text-xs text-muted-foreground" role="status">
+          {pending
+            ? {
+                status: "Checking placement…",
+                options: "Loading registered checkouts…",
+                preflight: "Checking destination readiness…",
+                move: "Moving coordinator…",
+                retry: "Verifying the move…",
+                rollback: "Rolling back the move…",
+              }[pending.operation]
+            : error || review?.check.detail || (choice ? "" : status?.detail)}
+        </p>
+      )}
       {canPick && machines.length === 0 && (
         <p className="text-xs text-muted-foreground">
           Link a machine in Settings to move this coordinator.
@@ -391,9 +428,17 @@ export function CoordinatorPlacementPicker({
       {canPick && choice && !review && !busy && (
         <div className="flex flex-wrap gap-2">
           {error && choice.targetId && (
-            <Button size="xs" variant="outline" onClick={() =>
-              checks.has(receiptKey) ? void execute({operation:"status"}) : selectCheckout(choice)
-            }>{checks.has(receiptKey) ? "Refresh status" : "Check again"}</Button>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() =>
+                checks.has(receiptKey)
+                  ? void execute({ operation: "status" })
+                  : selectCheckout(choice)
+              }
+            >
+              {checks.has(receiptKey) ? "Refresh status" : "Check again"}
+            </Button>
           )}
           <Button
             size="xs"

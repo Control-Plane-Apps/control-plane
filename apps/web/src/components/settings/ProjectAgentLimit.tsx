@@ -1,8 +1,7 @@
 import { DEFAULT_MAX_CONCURRENT_AGENTS } from "@t3tools/contracts";
 import { useId, useState } from "react";
 
-import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { SettingsNumberInput, SettingsTextButton } from "./SettingsControls";
 
 export function ProjectAgentLimit({
   value,
@@ -38,26 +37,45 @@ export function ProjectAgentLimit({
     }
   }
 
+  const submitIfChanged = () => {
+    if (valid && limit !== current) void commit(limit);
+  };
+
+  // Settings-Project: a 56px number pill that saves on Enter or when focus
+  // leaves it. Reset only shows once an override exists.
   return (
     <form
-      className="flex flex-col gap-1.5"
+      className="flex flex-col items-end gap-1.5"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (valid && limit !== current) void commit(limit);
+        submitIfChanged();
+      }}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        submitIfChanged();
       }}
     >
-      <div className="flex items-center gap-2">
-        <Input
+      <div className="flex items-center gap-2.5">
+        {value !== undefined || draft !== String(current) ? (
+          <SettingsTextButton
+            type="button"
+            disabled={saving || (value === undefined && draft === String(current))}
+            onClick={() => {
+              if (value !== undefined) void commit(null);
+              else {
+                setDraft(String(current));
+                setFailed(false);
+              }
+            }}
+          >
+            Reset
+          </SettingsTextButton>
+        ) : null}
+        <SettingsNumberInput
           nativeInput
           aria-label="Max concurrent agents"
-          type="number"
-          inputMode="numeric"
-          min={1}
-          max={Number.MAX_SAFE_INTEGER}
-          step={1}
-          size="sm"
-          className="w-24"
+          width="wide"
           aria-invalid={!valid}
           aria-describedby={error ? errorId : undefined}
           disabled={saving}
@@ -67,27 +85,13 @@ export function ProjectAgentLimit({
             setFailed(false);
           }}
         />
-        <Button size="sm" type="submit" disabled={saving || !valid || limit === current}>
-          Save
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          type="button"
-          disabled={saving || (value === undefined && draft === String(current))}
-          onClick={() => {
-            if (value !== undefined) void commit(null);
-            else {
-              setDraft(String(current));
-              setFailed(false);
-            }
-          }}
-        >
-          Reset
-        </Button>
       </div>
       {error && (
-        <p id={errorId} role="alert" className="max-w-60 text-xs text-destructive">
+        <p
+          id={errorId}
+          role="alert"
+          className="max-w-60 text-right text-[13px] leading-[18px] text-destructive"
+        >
           {error}
         </p>
       )}
