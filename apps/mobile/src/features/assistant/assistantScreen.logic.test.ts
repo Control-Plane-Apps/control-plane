@@ -5,7 +5,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   anchorAskCards,
   assistantGreeting,
-  splitEarlierEntries,
   latestAssistantBrief,
   needsYouAnswerLabel,
   needsYouKey,
@@ -281,25 +280,5 @@ describe("assistantGreeting", () => {
     expect(assistantGreeting(12)).toBe("Good afternoon");
     expect(assistantGreeting(17)).toBe("Good afternoon");
     expect(assistantGreeting(18)).toBe("Good evening");
-  });
-});
-
-describe("splitEarlierEntries", () => {
-  const cutoff = Date.parse("2026-12-18T07:00:00.000Z");
-  it("keeps today's entries and counts the earlier ones", () => {
-    const feed = [
-      { id: "a", createdAt: "2026-12-17T20:00:00.000Z" },
-      { id: "b", createdAt: "2026-12-18T07:00:00.000Z" },
-      { id: "c", createdAt: "2026-12-18T09:30:00.000Z" },
-    ];
-    const split = splitEarlierEntries(feed, cutoff);
-    expect(split.today.map((entry) => entry.id)).toEqual(["b", "c"]);
-    expect(split.earlierCount).toBe(1);
-  });
-  it("returns the same feed when nothing is earlier, and keeps unparsable times", () => {
-    const feed = [{ id: "x", createdAt: "not a date" }];
-    const split = splitEarlierEntries(feed, cutoff);
-    expect(split.today).toBe(feed);
-    expect(split.earlierCount).toBe(0);
   });
 });

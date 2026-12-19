@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { Platform } from "react-native";
 
 import {
   CODE_FONT_SIZE_STEP,
@@ -14,6 +15,9 @@ import {
 } from "../components/AppearancePreviews";
 import { FontSizeSliderRow } from "../components/FontSizeSliderRow";
 
+// The iPhone (Phone-Settings-Appearance) drops the preview and row icons.
+const SHOWS_PREVIEW = Platform.OS === "android";
+
 export function CodeAppearanceSection() {
   const { isReady, appearance, setCodeFontSize, setCodeWordBreak } = useAppearancePreferences();
   const custom = appearance.isCodeFontSizeCustom;
@@ -27,14 +31,17 @@ export function CodeAppearanceSection() {
 
   return (
     <SettingsSection card title="Code & Diffs">
-      <CodeAppearancePreview
-        fontSize={appearance.codeFontSize}
-        wordBreak={appearance.codeWordBreak}
-      />
-      <AppearancePreviewSeparator />
+      {SHOWS_PREVIEW ? (
+        <CodeAppearancePreview
+          fontSize={appearance.codeFontSize}
+          wordBreak={appearance.codeWordBreak}
+        />
+      ) : null}
+      {SHOWS_PREVIEW ? <AppearancePreviewSeparator /> : null}
       <SettingsSwitchRow
+        accessibilityLabel="Custom code font size"
         disabled={!isReady}
-        icon="chevron.left.forwardslash.chevron.right"
+        icon={SHOWS_PREVIEW ? "chevron.left.forwardslash.chevron.right" : undefined}
         label="Custom font size"
         onValueChange={handleToggleCustom}
         value={custom}
@@ -42,7 +49,7 @@ export function CodeAppearanceSection() {
       {custom ? (
         <FontSizeSliderRow
           disabled={!isReady}
-          icon="textformat.size"
+          icon={SHOWS_PREVIEW ? "textformat.size" : undefined}
           label="Font size"
           max={MAX_CODE_FONT_SIZE}
           min={MIN_CODE_FONT_SIZE}
@@ -50,11 +57,12 @@ export function CodeAppearanceSection() {
           step={CODE_FONT_SIZE_STEP}
           value={appearance.codeFontSize}
           valueLabel={`${appearance.codeFontSize} pt`}
+          inlineValue={`${appearance.codeFontSize}`}
         />
       ) : null}
       <SettingsSwitchRow
         disabled={!isReady}
-        icon="text.word.spacing"
+        icon={SHOWS_PREVIEW ? "text.word.spacing" : undefined}
         label="Word break"
         onValueChange={setCodeWordBreak}
         value={appearance.codeWordBreak}

@@ -173,6 +173,8 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
   presentation: "fullScreenModal",
 };
 
+const SETTINGS_TITLE_STYLE = { fontSize: 17, fontWeight: "600" } as const;
+
 const SettingsContentStack = createNativeStackNavigator({
   initialRouteName: "Settings",
   screenOptions: {
@@ -186,6 +188,8 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "",
       options: {
         title: "Settings",
+        // Phone-Settings: a 600 weight centered title on the native sheet header.
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsEnvironments: createNativeStackScreen({
@@ -254,6 +258,7 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "appearance",
       options: {
         title: "Appearance",
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsProjectGrouping: createNativeStackScreen({
