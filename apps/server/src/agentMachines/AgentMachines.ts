@@ -616,7 +616,30 @@ const make = Effect.gen(function* () {
                 const projects = project.manager
                   ? snapshot.projects.filter((peer) => peer.assistant == null)
                   : snapshot.projects;
-                const match = matchPeerProject(project, projects, settings.mode === "priority");
+                let match = matchPeerProject(project, projects, settings.mode === "priority");
+                if (match.kind === "ambiguous") {
+                  // A coordinator move can name a separate source checkout. Only trust
+                  // the latest move, on its original machine, while this home owns it.
+                  const [binding] = yield* sql<{ checkout: string; root: string | null }>`
+                    SELECT COALESCE(json_extract(requirements, '$.checkoutSelection.sourceProjectId'),
+                                    peer_project_id) AS checkout,
+                           json_extract(requirements, '$.checkoutSelection.sourceRoot') AS root
+                    FROM project_move_receipts
+                    WHERE rowid=(SELECT MAX(rowid) FROM project_move_receipts WHERE project_id=${project.id})
+                      AND peer_id=${id} AND role='target' AND phase='active'
+                      AND COALESCE(json_extract(requirements, '$.checkoutSelection.destinationRoot'),
+                                   ${project.workspaceRoot})=${project.workspaceRoot}
+                  `.pipe(Effect.orElseSucceed(() => []));
+                  const checkout = projects.find((peer) => peer.id === binding?.checkout);
+                  if (
+                    binding &&
+                    checkout &&
+                    (binding.root === null || binding.root === checkout.workspaceRoot)
+                  ) {
+                    const bound = matchPeerProject(project, [checkout], true);
+                    if (bound.kind === "matched") match = bound;
+                  }
+                }
                 if (match.kind === "matched") peerProjectIds.set(id, match.projectId);
                 let capacity: Offer | null = null;
                 let reason = ineligibleReason(match, project.title);

@@ -146,3 +146,36 @@ describe("matchPeerProject and archived Projects", () => {
     ).toEqual({ kind: "matched", projectId: "live" });
   });
 });
+
+describe("duplicate Project identity", () => {
+  it("uses a shared ID only among eligible twins, independent of list order", () => {
+    const other = project("other", home.title, "/srv/control-plane", withRepo(REPO));
+    for (const candidates of [
+      [home, other],
+      [other, home],
+    ]) {
+      expect(matchPeerProject(home, candidates, true)).toEqual({
+        kind: "matched",
+        projectId: home.id,
+      });
+      expect(matchPeerProject(homeNoRepo, candidates)).toEqual({
+        kind: "matched",
+        projectId: home.id,
+      });
+    }
+    const retired = { ...home, assistant: { retiredAt: "2026-09-01T00:00:00.000Z" } };
+    expect(matchPeerProject(home, [retired, other])).toEqual({
+      kind: "matched",
+      projectId: other.id,
+    });
+    expect(matchPeerProject(homeNoRepo, [retired])).toEqual({ kind: "missing" });
+  });
+
+  it("a conflicting repository cannot win a title and folder tie by ID", () => {
+    const conflict = { ...home, ...withRepo("different") };
+    expect(matchPeerProject(home, [conflict, { ...conflict, id: "other" }])).toEqual({
+      kind: "ambiguous",
+      count: 2,
+    });
+  });
+});
