@@ -14,6 +14,7 @@ import {
 import { cn } from "../lib/cn";
 import { AppText as Text } from "./AppText";
 import { SymbolView } from "./AppSymbol";
+import { AppGlyph, type AppGlyphName } from "./AppSymbolGlyph";
 
 const COMPOSER_TOOLBAR_GAP = 8;
 const COMPOSER_TOOLBAR_FADE_WIDTH = 18;
@@ -243,9 +244,13 @@ export function ComposerActionButton(props: {
   readonly size?: number;
   readonly disabled?: boolean;
   readonly icon: ComponentProps<typeof SymbolView>["name"];
+  /** A design glyph drawn instead of `icon` (Send). */
+  readonly glyph?: AppGlyphName;
   readonly onPress: () => void;
   readonly variant?: "primary" | "danger";
 }) {
+  const iconColorClassName =
+    props.variant === "danger" ? "accent-danger-foreground" : "accent-primary-foreground";
   return (
     <Pressable
       accessibilityLabel={props.accessibilityLabel}
@@ -270,15 +275,23 @@ export function ComposerActionButton(props: {
               : "bg-primary",
         )}
       >
-        <SymbolView
-          name={props.icon}
-          size={actionIconSize(props.icon === "stop.fill", props.size)}
-          weight="semibold"
-          tintColorClassName={
-            props.variant === "danger" ? "accent-danger-foreground" : "accent-primary-foreground"
-          }
-          type="monochrome"
-        />
+        {props.glyph ? (
+          // Phone-Typing: a 20pt Send glyph in a 38pt circle, 1.5pt pen.
+          <AppGlyph
+            name={props.glyph}
+            size={Math.round((props.size ?? 30) * (20 / 38))}
+            strokeWidth={1.8}
+            colorClassName={iconColorClassName}
+          />
+        ) : (
+          <SymbolView
+            name={props.icon}
+            size={actionIconSize(props.icon === "stop.fill", props.size)}
+            weight="semibold"
+            tintColorClassName={iconColorClassName}
+            type="monochrome"
+          />
+        )}
       </View>
     </Pressable>
   );

@@ -34,10 +34,13 @@ import {
   shouldFollowWorkGroupAppend,
   shouldHighlightCommand,
   shouldPreserveAssistantLineBreaks,
+  toolGroupSummaryIconName,
   type MessagesTimelineRow,
   type MessagesTimelineRowsProjection,
   WORKTREE_SETUP_ROW_ID,
   workEntryDisplayLabel,
+  workEntryIconName,
+  workToneIconName,
 } from "./MessagesTimeline.logic";
 import {
   createMessageAttachmentPreviewProjector,
@@ -3984,5 +3987,71 @@ describe("resolveTimelineScrolledUp", () => {
     ).toBe(false);
     expect(resolveTimelineScrolledUp({ isAtEnd: false })).toBe(true);
     expect(resolveTimelineScrolledUp(undefined)).toBeUndefined();
+  });
+});
+
+describe("chat row glyphs (Icons board, In a chat)", () => {
+  const entry = (overrides: Partial<WorkLogEntry>): WorkLogEntry => ({
+    id: "entry",
+    createdAt: "2026-12-18T00:00:00.000Z",
+    label: "Tool call",
+    tone: "tool",
+    ...overrides,
+  });
+
+  it.each([
+    ["read", "eye"],
+    ["code-search", "search"],
+    ["command", "terminal"],
+    ["edit", "square-pen"],
+    ["search", "globe"],
+    ["browser", "browser"],
+    ["pull-request", "pull-request"],
+    ["agent-tool", "agent-messages"],
+    ["other", "tools"],
+    ["dynamic-tool", "tools"],
+    ["tone-tool", "tools"],
+    ["update", "tools"],
+    ["mixed", "tools"],
+  ] as const)("draws a %s group as %s", (kind, glyph) => {
+    expect(toolGroupSummaryIconName(kind)).toBe(glyph);
+  });
+
+  it("splits Messaged <agent> from questions", () => {
+    expect(
+      workEntryIconName(
+        entry({
+          label: "MCP tool call",
+          itemType: "mcp_tool_call",
+          toolLifecycleStatus: "completed",
+          toolData: {
+            server: "cplane",
+            tool: "cp_thread_send",
+            arguments: { threadTitle: "Site" },
+          },
+        }),
+      ),
+    ).toBe("agent-messages");
+    expect(workEntryIconName(entry({ sourceActivityKind: "user-input.requested" }))).toBe(
+      "message-circle",
+    );
+  });
+
+  it("draws generic tools as Tools, never the Fast Mode bolt", () => {
+    expect(workEntryIconName(entry({ itemType: "mcp_tool_call", label: "lookup" }))).toBe("tools");
+    expect(workEntryIconName(entry({ itemType: "dynamic_tool_call", label: "lookup" }))).toBe(
+      "tools",
+    );
+    expect(workEntryIconName(entry({ label: "something" }))).toBe("tools");
+    expect(workToneIconName("tool")).toBe("tools");
+  });
+
+  it("draws subagent rows as Agent messages", () => {
+    expect(workEntryIconName(entry({ itemType: "collab_agent_tool_call", label: "x" }))).toBe(
+      "agent-messages",
+    );
+    expect(workEntryIconName(entry({ taskId: "task-1", label: "Subagent finished" }))).toBe(
+      "agent-messages",
+    );
   });
 });

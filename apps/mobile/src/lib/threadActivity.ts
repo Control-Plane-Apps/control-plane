@@ -31,6 +31,7 @@ import {
   workEntryIndicatesToolSuccess,
   workLogEntryIsToolLike,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
   type WorkLogToolLifecycleStatus,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
@@ -69,6 +70,7 @@ export interface ThreadFeedActivity {
     | "globe"
     | "hammer"
     | "message"
+    | "search"
     | "warning"
     | "wrench"
     | "zap";
@@ -171,11 +173,7 @@ export type ThreadFeedEntry =
       readonly toolSurface?: WorkLogEntry["toolSurface"];
       readonly toolIcon?: WorkLogEntry["toolIcon"];
       readonly summaryToolIcon?:
-        | "browser"
-        | "device"
-        | "t3-code"
-        | "pull-request"
-        | "message-circle"
+        | WorkEntryToolPresentation["icon"]
         /** Thinking and Thought rows: text only, no icon. */
         | "none";
       readonly hasFailure: boolean;
@@ -986,7 +984,9 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   if (entry.requestKind === "file-change") return "edit";
   if (entry.itemType === "command_execution" || entry.command) return "command";
   if (entry.itemType === "file_change" || (entry.changedFiles?.length ?? 0) > 0) return "edit";
-  if (entry.itemType === "web_search") return "globe";
+  if (entry.itemType === "web_search") {
+    return toolGroupAction(entry) === "code-search" ? "search" : "globe";
+  }
   if (entry.itemType === "image_view") return "eye";
   if (entry.itemType === "mcp_tool_call") return "wrench";
   if (entry.itemType === "dynamic_tool_call" || entry.itemType === "collab_agent_tool_call") {

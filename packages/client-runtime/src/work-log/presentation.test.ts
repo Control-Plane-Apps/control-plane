@@ -230,7 +230,7 @@ describe("resolveWorkEntryToolPresentation", () => {
   it.each([
     ["cplane_preview_click", { displayName: "Clicked in the preview browser", icon: "browser" }],
     ["t3-code_preview_click", { displayName: "Clicked in the preview browser", icon: "browser" }],
-    ["cplane_cp_thread_send", { displayName: "messaged agent", icon: "message-circle" }],
+    ["cplane_cp_thread_send", { displayName: "messaged agent", icon: "agent-messages" }],
   ])("recognizes OpenCode's %s tool title, which carries no server field", (tool, expected) => {
     expect(
       resolveWorkEntryToolPresentation({
@@ -364,7 +364,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         }),
       ).toEqual({
         displayName: "messaged agent",
-        icon: "message-circle",
+        icon: "agent-messages",
         linkThreadId: "5f13b410-5497-44d6-af9c-6bfad3804593",
       });
     },
@@ -444,7 +444,7 @@ describe("resolveWorkEntryToolPresentation", () => {
       });
       expect(presentation).toEqual({
         displayName: "Failed to message Sales",
-        icon: "message-circle",
+        icon: "agent-messages",
       });
     });
   });
@@ -524,7 +524,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         toolLifecycleStatus: "completed",
         toolData: { server, tool, arguments: { threadTitle: "Reviewer" } },
       }),
-    ).toEqual({ displayName: "messaged Reviewer", icon: "message-circle" });
+    ).toEqual({ displayName: "messaged Reviewer", icon: "agent-messages" });
   });
 
   it("does not brand unknown tools or another server's matching tool name", () => {

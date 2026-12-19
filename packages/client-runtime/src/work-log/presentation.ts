@@ -153,7 +153,17 @@ const PR_TOOL_ACTIONS: Readonly<Record<string, ToolGroupAction>> = {
 
 export interface WorkEntryToolPresentation {
   readonly displayName: string;
-  readonly icon: "message-circle" | "browser" | "device" | "pull-request" | "t3-code";
+  /**
+   * Semantic icon. `agent-messages` marks a message to another agent
+   * (`cp_thread_send`); `message-circle` stays for questions.
+   */
+  readonly icon:
+    | "agent-messages"
+    | "message-circle"
+    | "browser"
+    | "device"
+    | "pull-request"
+    | "t3-code";
   readonly action?: ToolGroupAction | undefined;
   /**
    * The thread a `cp_thread_send`, `cp_agent_create` or `cp_agent_stop`
@@ -212,7 +222,7 @@ function resolveT3McpToolPresentation(
     const linkThreadId = sentThreadIdFromToolData(payload, input);
     return {
       displayName,
-      icon: "message-circle" as const,
+      icon: "agent-messages" as const,
       action: undefined,
       ...(linkThreadId ? { linkThreadId } : {}),
     };

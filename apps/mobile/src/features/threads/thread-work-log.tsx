@@ -6,6 +6,7 @@ import {
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { type AppSymbolName, SymbolView } from "../../components/AppSymbol";
+import { AppGlyph, isAppGlyphName } from "../../components/AppSymbolGlyph";
 import { MaskedView } from "@expo/ui/community/masked-view";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
@@ -56,10 +57,19 @@ import {
 import {
   resolveWorkEntryToolPresentation,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
   toolGroupAction,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
+import {
+  WORK_LOG_GLYPH_SIZE,
+  WORK_LOG_GLYPH_STROKE,
+  presentationGlyphName,
+  toolGroupSummaryGlyphName,
+  workRowGlyphName,
+  type WorkLogGlyph,
+} from "./workLogGlyphs";
 import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import Animated, {
@@ -82,13 +92,14 @@ export const THREAD_DISCLOSURE_TRANSITION_MS = 180;
 const WORK_LOG_LAYOUT_TRANSITION = LinearTransition.duration(THREAD_DISCLOSURE_TRANSITION_MS);
 const WORK_LOG_DETAIL_ENTER_TRANSITION = FadeIn.duration(140);
 const WORK_LOG_DETAIL_EXIT_TRANSITION = FadeOut.duration(120);
-type WorkContentIcon =
-  | AppSymbolName
-  | "browser"
-  | "device"
-  | "t3-code"
-  | "pull-request"
-  | "message-circle";
+/**
+ * A design glyph (or the Control Plane mark) for chat rows. Other callers of
+ * the shimmer row still pass SF Symbols; a name in the design set wins.
+ */
+type WorkContentIcon = WorkLogGlyph | AppSymbolName;
+
+/** Phone chat rows: an 18pt glyph slot, 8pt (gap-2) from the label. */
+const WORK_ICON_SLOT_CLASS_NAME = "h-[18px] w-[18px] shrink-0 items-center justify-center";
 
 function WorkLogIcon(props: {
   readonly icon: WorkContentIcon;
@@ -105,23 +116,23 @@ function WorkLogIcon(props: {
       />
     );
   }
+  if (typeof props.icon === "object" || !isAppGlyphName(props.icon)) {
+    return (
+      <SymbolView
+        name={props.icon}
+        size={16}
+        weight="regular"
+        {...(colorClassName ? { tintColorClassName: colorClassName } : { tintColor: props.color })}
+        type="monochrome"
+      />
+    );
+  }
   return (
-    <SymbolView
-      name={
-        props.icon === "pull-request"
-          ? "arrow.triangle.pull"
-          : props.icon === "browser"
-            ? { ios: "globe", android: "public" }
-            : props.icon === "device"
-              ? { ios: "iphone", android: "smartphone" }
-              : props.icon === "message-circle"
-                ? { ios: "bubble.left", android: "chat_bubble" }
-                : props.icon
-      }
-      size={16}
-      weight="regular"
-      {...(colorClassName ? { tintColorClassName: colorClassName } : { tintColor: props.color })}
-      type="monochrome"
+    <AppGlyph
+      name={props.icon}
+      size={WORK_LOG_GLYPH_SIZE}
+      strokeWidth={WORK_LOG_GLYPH_STROKE}
+      {...(colorClassName ? { colorClassName } : { color: props.color })}
     />
   );
 }
@@ -173,7 +184,7 @@ function WorkContentIconSlot(props: {
   readonly toolIcon?: ToolActivityIcon;
 }) {
   return (
-    <View className="h-6 w-6 shrink-0 items-center justify-center">
+    <View className={WORK_ICON_SLOT_CLASS_NAME}>
       {props.toolIcon && props.environmentId ? (
         <ToolActivityIconView
           environmentId={props.environmentId}
@@ -201,7 +212,8 @@ export function ShimmeringWorkContent(props: {
   /** Secondary line: no icon slot, caption size. */
   readonly compact?: boolean;
   readonly environmentId?: EnvironmentId;
-  readonly icon: WorkContentIcon;
+  /** Omit for text-only rows (Thinking, Thought, subagent status). */
+  readonly icon?: WorkContentIcon;
   readonly iconSubtleColor: ColorValue;
   readonly label: string;
   readonly showIcon: boolean;
@@ -270,8 +282,8 @@ export function ShimmeringWorkContent(props: {
   }));
 
   return (
-    <View className={cn("min-w-0 flex-1 flex-row items-center gap-1.5", props.className)}>
-      {props.showIcon ? (
+    <View className={cn("min-w-0 flex-1 flex-row items-center gap-2", props.className)}>
+      {props.showIcon && props.icon !== undefined ? (
         <WorkContentIconSlot
           environmentId={props.environmentId}
           icon={props.icon}
@@ -334,39 +346,6 @@ export function ShimmeringWorkContent(props: {
       </View>
     </View>
   );
-}
-
-function workRowSymbolName(icon: ThreadFeedActivity["icon"]): AppSymbolName {
-  switch (icon) {
-    case "agent":
-      return { ios: "sparkles", android: "auto_awesome" };
-    case "alert":
-      return { ios: "exclamationmark.triangle", android: "error" };
-    case "browser":
-      return { ios: "safari", android: "public" };
-    case "check":
-      return { ios: "checkmark", android: "check" };
-    case "command":
-      return { ios: "terminal", android: "terminal" };
-    case "computer":
-      return { ios: "desktopcomputer", android: "desktop_windows" };
-    case "edit":
-      return { ios: "square.and.pencil", android: "edit" };
-    case "eye":
-      return { ios: "eye", android: "visibility" };
-    case "globe":
-      return { ios: "globe", android: "public" };
-    case "hammer":
-      return { ios: "hammer", android: "construction" };
-    case "message":
-      return { ios: "bubble.left", android: "chat_bubble" };
-    case "warning":
-      return { ios: "xmark", android: "close" };
-    case "wrench":
-      return { ios: "wrench", android: "build" };
-    case "zap":
-      return { ios: "bolt", android: "bolt" };
-  }
 }
 
 // Entering fades only for rows created moments ago: rows remount whenever the
@@ -790,7 +769,9 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
   const iconIsDestructive = row.icon === "alert" || row.icon === "warning";
   const failed = row.status === "failure";
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
-  const icon = toolPresentation?.icon ?? workRowSymbolName(row.icon);
+  const icon = toolPresentation
+    ? presentationGlyphName(toolPresentation.icon)
+    : workRowGlyphName(row.icon);
 
   return (
     <Animated.View
@@ -823,7 +804,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
         className="rounded-md px-0.5 py-0 active:bg-subtle"
       >
-        <View className="min-h-8 flex-row items-center gap-2.5">
+        <View className={cn("min-h-8 flex-row items-center", workLabel ? "gap-2.5" : "gap-2")}>
           {workLabel ? (
             <Text className="w-[58px] shrink-0 text-[13.5px] leading-[21px] text-foreground-muted">
               {workLabel}
@@ -843,7 +824,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
           ) : (
             <>
               {workLabel === null ? (
-                <View className="h-6 w-6 shrink-0 items-center justify-center">
+                <View className={WORK_ICON_SLOT_CLASS_NAME}>
                   {toolIcon ? (
                     <ToolActivityIconView
                       environmentId={props.environmentId}
@@ -909,12 +890,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
                 accessibilityElementsHidden
                 importantForAccessibility="no-hide-descendants"
               >
-                <SymbolView
-                  name="xmark"
-                  size={11}
-                  tintColorClassName="accent-danger-foreground/40"
-                  type="monochrome"
-                />
+                <AppGlyph name="close" size={11} colorClassName="accent-danger-foreground/40" />
               </View>
             ) : null}
             <View className="h-4 w-4 items-center justify-center">
@@ -974,13 +950,7 @@ export function ThreadWorkGroupToggle(props: {
   readonly iconSubtleColor: import("react-native").ColorValue;
   readonly summary: string;
   readonly summaryKind: ToolGroupSummaryKind;
-  readonly summaryToolIcon?:
-    | "browser"
-    | "device"
-    | "t3-code"
-    | "pull-request"
-    | "message-circle"
-    | "none";
+  readonly summaryToolIcon?: WorkEntryToolPresentation["icon"] | "none";
   readonly themeAppearance: "light" | "dark";
   readonly toolSurface?: import("@t3tools/contracts").ToolActivitySurface;
   readonly toolIcon?: ToolActivityIcon;
@@ -994,10 +964,11 @@ export function ThreadWorkGroupToggle(props: {
   // Thinking and Thought rows are text only, as on the boards.
   const showIcon = props.summaryToolIcon !== "none";
   const icon =
-    (props.summaryToolIcon === "none" ? undefined : props.summaryToolIcon) ??
-    (props.toolSurface
-      ? workRowSymbolName(props.toolSurface)
-      : toolGroupSummarySymbolName(props.summaryKind));
+    props.summaryToolIcon !== undefined && props.summaryToolIcon !== "none"
+      ? presentationGlyphName(props.summaryToolIcon)
+      : props.toolSurface
+        ? workRowGlyphName(props.toolSurface)
+        : toolGroupSummaryGlyphName(props.summaryKind);
 
   return (
     <View className="-mx-1 px-1 py-0">
@@ -1011,7 +982,7 @@ export function ThreadWorkGroupToggle(props: {
           void Haptics.selectionAsync();
           props.onToggle();
         }}
-        className="min-h-8 flex-row items-center gap-1.5 rounded-md px-0.5 py-0 active:bg-subtle"
+        className="min-h-8 flex-row items-center gap-2 rounded-md px-0.5 py-0 active:bg-subtle"
         style={{ minHeight: props.rowSizing.estimatedRowHeight }}
       >
         {props.shimmer ? (
@@ -1028,7 +999,7 @@ export function ThreadWorkGroupToggle(props: {
         ) : (
           <>
             {showIcon ? (
-              <View className="h-6 w-6 items-center justify-center">
+              <View className={WORK_ICON_SLOT_CLASS_NAME}>
                 <ToolActivityIconView
                   environmentId={props.environmentId}
                   icon={props.toolIcon}
@@ -1104,14 +1075,8 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
         className="rounded-xl border border-adaptive-neutral-200-a80-white-a8 bg-card px-2.5 py-2 active:bg-subtle"
       >
         <View className="flex-row items-center gap-2">
-          <View className="h-6 w-6 shrink-0 items-center justify-center">
-            <SymbolView
-              name={{ ios: "sparkles", android: "auto_awesome" }}
-              size={14}
-              weight="medium"
-              tintColor={props.iconSubtleColor}
-              type="monochrome"
-            />
+          <View className={WORK_ICON_SLOT_CLASS_NAME}>
+            <WorkLogIcon icon="agent-messages" color={props.iconSubtleColor} />
           </View>
           <View className="min-w-0 flex-1 gap-0.5">
             <Text
@@ -1132,7 +1097,6 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
                 <ShimmeringWorkContent
                   key={props.rowSizing.textSizeKey}
                   compact
-                  icon="brain"
                   iconSubtleColor={props.iconSubtleColor}
                   label={summary.status}
                   showIcon={false}
@@ -1206,7 +1170,6 @@ export function ThreadThinkingRow(props: {
       {/* Text only, as on the boards: no brain icon on Thinking. */}
       <ShimmeringWorkContent
         key={props.rowSizing.textSizeKey}
-        icon="brain"
         iconSubtleColor={props.iconSubtleColor}
         label="Thinking"
         showIcon={false}
@@ -1248,7 +1211,6 @@ export function ThreadReasoningRow(props: {
         {props.streaming ? (
           <ShimmeringWorkContent
             key={props.rowSizing.textSizeKey}
-            icon="brain"
             iconSubtleColor={props.iconSubtleColor}
             label={props.label}
             showIcon={false}
@@ -1396,37 +1358,4 @@ function ToolActivityImage(props: {
       ) : null}
     </View>
   );
-}
-
-function toolGroupSummarySymbolName(kind: ToolGroupSummaryKind): AppSymbolName {
-  switch (kind) {
-    case "pull-request":
-    case "link-pr":
-    case "unlink-pr":
-    case "list-prs":
-      return "arrow.triangle.pull";
-    case "read":
-      return { ios: "eye", android: "visibility" };
-    case "edit":
-      return { ios: "square.and.pencil", android: "edit" };
-    case "command":
-      return { ios: "terminal", android: "terminal" };
-    case "device":
-      return { ios: "iphone", android: "smartphone" };
-    case "browser":
-    case "search":
-      return { ios: "globe", android: "public" };
-    case "code-search":
-      return "magnifyingglass";
-    case "other":
-      return { ios: "wrench", android: "build" };
-    case "agent-tool":
-      return { ios: "sparkles", android: "auto_awesome" };
-    case "tone-tool":
-      return { ios: "bolt", android: "bolt" };
-    case "dynamic-tool":
-    case "update":
-    case "mixed":
-      return { ios: "hammer", android: "construction" };
-  }
 }

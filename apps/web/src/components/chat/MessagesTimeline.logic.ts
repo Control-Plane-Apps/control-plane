@@ -13,6 +13,7 @@ import {
   toolGroupAction,
   toolGroupSummaryKind,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
 } from "@t3tools/client-runtime/work-log/presentation";
 export {
   normalizeCompactToolLabel,
@@ -417,7 +418,7 @@ export type MessagesTimelineRow =
       summaryKind: ToolGroupSummaryKind;
       toolSurface?: WorkLogEntry["toolSurface"];
       toolIcon?: WorkLogEntry["toolIcon"];
-      summaryToolIcon?: "browser" | "device" | "t3-code" | "pull-request" | "message-circle";
+      summaryToolIcon?: WorkEntryToolPresentation["icon"];
       hasFailure: boolean;
     }
   | {
@@ -1732,4 +1733,103 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       );
     }
   }
+}
+
+/**
+ * The glyph a work row draws when no app, site or logo icon applies. Names
+ * follow the design set on the Icons board ("In a chat"): Read, Search,
+ * Commands, Edit, Web, Browser, Pull request, Agent messages, Tools; plus the
+ * existing semantic names the shared presentation layer and tool surfaces
+ * produce. `brain` is only reachable for the thinking tone, which the live
+ * row owns and draws without an icon.
+ */
+export type WorkEntryIconName =
+  | "agent-messages"
+  | "brain"
+  | "browser"
+  | "check"
+  | "circle-alert"
+  | "computer"
+  | "device"
+  | "eye"
+  | "globe"
+  | "message-circle"
+  | "search"
+  | "square-pen"
+  | "terminal"
+  | "pull-request"
+  | "t3-code"
+  | "tools"
+  | "x";
+
+export function toolGroupSummaryIconName(kind: ToolGroupSummaryKind): WorkEntryIconName {
+  switch (kind) {
+    case "pull-request":
+    case "link-pr":
+    case "unlink-pr":
+    case "list-prs":
+      return "pull-request";
+    case "read":
+      return "eye";
+    case "edit":
+      return "square-pen";
+    case "command":
+      return "terminal";
+    case "browser":
+      return "browser";
+    case "device":
+      return "device";
+    case "search":
+      return "globe";
+    case "code-search":
+      return "search";
+    case "agent-tool":
+      return "agent-messages";
+    // The design draws every generic tool call as Tools (plug) and keeps the
+    // bolt for Fast Mode, so MCP, dynamic, tone-only and mixed groups share it.
+    case "other":
+    case "dynamic-tool":
+    case "tone-tool":
+    case "update":
+    case "mixed":
+      return "tools";
+  }
+}
+
+export function workToneIconName(tone: WorkLogEntry["tone"]): WorkEntryIconName {
+  if (tone === "error") return "circle-alert";
+  if (tone === "thinking") return "brain";
+  if (tone === "info") return "check";
+  return "tools";
+}
+
+export function workEntryIconName(workEntry: WorkLogEntry): WorkEntryIconName {
+  if (
+    workEntry.questionAnswer ||
+    workEntry.sourceActivityKind === "user-input.requested" ||
+    workEntry.sourceActivityKind === "user-input.resolved"
+  ) {
+    return "message-circle";
+  }
+  if (workEntry.toolSurface) return workEntry.toolSurface;
+  const toolPresentation = resolveWorkEntryToolPresentation(workEntry);
+  if (toolPresentation) return toolPresentation.icon;
+  const action = toolGroupAction(workEntry);
+  if (action !== "other") return toolGroupSummaryIconName(action);
+
+  switch (workEntry.itemType) {
+    case "mcp_tool_call":
+    case "dynamic_tool_call":
+      return "tools";
+    case "collab_agent_tool_call":
+      return "agent-messages";
+  }
+
+  // Subagent lifecycle rows (grouped by taskId) use Agent messages until the
+  // subagent marks land.
+  if (workEntry.taskId) {
+    return "agent-messages";
+  }
+
+  return workToneIconName(workEntry.tone);
 }

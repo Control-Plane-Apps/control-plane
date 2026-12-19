@@ -1,16 +1,16 @@
-import { RefreshCwIcon } from "~/icons";
+import { RefreshIcon as RefreshGlyph } from "~/icons";
 
 import { cn } from "~/lib/utils";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 
-/** Keep the refresh glyph in place while its owning action is running. */
+/** The design Refresh glyph; spins in place while its owning action runs. */
 export function RefreshIcon({
   refreshing = false,
   className,
   ...props
-}: React.ComponentPropsWithoutRef<typeof RefreshCwIcon> & { refreshing?: boolean }) {
+}: React.ComponentPropsWithoutRef<typeof RefreshGlyph> & { refreshing?: boolean }) {
   return (
-    <RefreshCwIcon
+    <RefreshGlyph
       aria-hidden
       ref={refreshing ? observeVisibleAnimation : undefined}
       className={cn(refreshing && "motion-safe:visible-animate-spin", className)}

@@ -8,7 +8,7 @@ import {
 import { createContext, use, useCallback, useMemo, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { useThreadShells } from "../../state/entities";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { clearReplyContext, type ReplyContext } from "./replyContextStore";
@@ -91,12 +91,7 @@ export function ReplyBar({
       className="h-11 flex-row items-center gap-2 border-b border-border bg-secondary pl-3"
       onAccessibilityEscape={empty ? onClear : undefined}
     >
-      <SymbolView
-        name="arrowshape.turn.up.left"
-        size={14}
-        tintColorClassName="accent-icon-muted"
-        type="monochrome"
-      />
+      <AppGlyph name="reply" size={16} colorClassName="accent-icon-muted" />
       <Text className="min-w-0 flex-1 text-[13px] text-foreground-muted" numberOfLines={1}>
         {asking ? "Asking about" : "Replying to"}{" "}
         <Text className="font-t3-medium text-foreground">{label}</Text>
@@ -108,12 +103,7 @@ export function ReplyBar({
         className="size-11 items-center justify-center"
         onPress={onClear}
       >
-        <SymbolView
-          name="xmark"
-          size={13}
-          tintColorClassName="accent-icon-muted"
-          type="monochrome"
-        />
+        <AppGlyph name="close" size={16} colorClassName="accent-icon-muted" />
       </Pressable>
     </View>
   );

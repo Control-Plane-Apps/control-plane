@@ -1003,6 +1003,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   <ComposerActionButton
                     accessibilityLabel={sendBlockedReason ?? sendLabel}
                     icon="arrow.up"
+                    glyph="send"
                     variant="primary"
                     disabled={!canSend}
                     onPress={handleSend}
@@ -1099,6 +1100,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel={sendBlockedReason ?? sendLabel}
                       icon="arrow.up"
+                      glyph="send"
                       size={phoneComposer ? 38 : undefined}
                       variant="primary"
                       disabled={!canSend}
