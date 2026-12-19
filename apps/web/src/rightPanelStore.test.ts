@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
@@ -191,20 +191,59 @@ describe("rightPanelStore", () => {
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe("diff");
   });
 
-  it("opens Overview and Status as singleton tabs that survive a restart", () => {
+  it("opens Summary as a singleton tab that survives a restart", () => {
     const store = useRightPanelStore.getState();
-    store.open(refA, "overview");
     store.open(refA, "status");
-    store.open(refA, "overview");
+    store.open(refA, "status");
     const state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-    expect(state.surfaces.map((surface) => surface.id)).toEqual(["overview", "status"]);
-    expect(state.activeSurfaceId).toBe("overview");
+    expect(state.surfaces.map((surface) => surface.id)).toEqual(["status"]);
     const restored = migratePersistedRightPanelState({
       byThreadKey: useRightPanelStore.getState().byThreadKey,
     });
     expect(
       selectThreadRightPanelState(restored.byThreadKey, refA).surfaces.map((s) => s.kind),
-    ).toEqual(["overview", "status"]);
+    ).toEqual(["status"]);
+  });
+
+  it("turns a saved Overview tab into Summary", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: true,
+          surfaces: [
+            { id: "diff", kind: "diff" },
+            { id: "overview", kind: "overview" },
+          ],
+          activeSurfaceId: "overview",
+        },
+      },
+    });
+    const state = selectThreadRightPanelState(restored.byThreadKey, refA);
+    expect(state.surfaces).toEqual([
+      { id: "diff", kind: "diff" },
+      { id: "status", kind: "status" },
+    ]);
+    expect(state.activeSurfaceId).toBe("status");
+    expect(state.isOpen).toBe(true);
+  });
+
+  it("keeps one Summary when Overview and Summary were both open", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: true,
+          surfaces: [
+            { id: "overview", kind: "overview" },
+            { id: "files", kind: "files" },
+            { id: "status", kind: "status" },
+          ],
+          activeSurfaceId: "files",
+        },
+      },
+    });
+    const state = selectThreadRightPanelState(restored.byThreadKey, refA);
+    expect(state.surfaces.map((surface) => surface.id)).toEqual(["status", "files"]);
+    expect(state.activeSurfaceId).toBe("files");
   });
 
   it("keeps manual choices scoped to their thread and environment", () => {

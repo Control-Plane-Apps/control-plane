@@ -15,7 +15,9 @@ export type HomeCard<T extends HomeProjectItem> =
 /**
  * Project decisions first, the Assistant's own card last. The Assistant card
  * shows waiting questions; with none it shows the morning brief, but only when
- * a slot is free so a decision never gives way to it.
+ * a slot is free so a decision never gives way to it. With nothing waiting at
+ * all there are no cards (the "Nothing needs you" board), so the brief never
+ * stands alone under the greeting.
  */
 export function homeCards<T extends HomeProjectItem>(
   items: ReadonlyArray<T>,
@@ -27,6 +29,7 @@ export function homeCards<T extends HomeProjectItem>(
       { kind: "questions", count: questions },
     ];
   }
+  if (items.length === 0) return [];
   const projects = items
     .slice(0, HOME_CARD_LIMIT)
     .map((item) => ({ kind: "project" as const, item }));

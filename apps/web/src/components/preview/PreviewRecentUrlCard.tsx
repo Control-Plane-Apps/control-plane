@@ -1,53 +1,35 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { X } from "~/icons";
 
-import { isValidHistoryTimestamp, type BrowserHistoryEntry } from "~/browserHistoryStore";
-import { useNowMinute } from "~/hooks/useNowMinute";
-import { formatRelativeTimeLabel } from "~/timestampFormat";
-
 import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
+import { PreviewNewTabRow } from "./PreviewNewTabRow";
+import type { RecentRow } from "./previewNewTabLogic";
 
 interface Props {
   threadRef: ScopedThreadRef;
-  entry: BrowserHistoryEntry;
+  row: RecentRow;
   onOpen: () => void;
   onRemove: () => void;
 }
 
-export function PreviewRecentUrlCard({ threadRef, entry, onOpen, onRemove }: Props) {
-  const parsed = new URL(entry.url);
-  const path = parsed.pathname === "/" ? "" : parsed.pathname;
-  const label = `${parsed.host}${path}${parsed.search}${parsed.hash}`;
-  const visitedAt = isValidHistoryTimestamp(entry.lastVisitedAt)
-    ? formatRelativeTimeLabel(new Date(entry.lastVisitedAt).toISOString())
-    : "";
-  useNowMinute();
+/** One Recent row: favicon, page name, and the domain on the right. */
+export function PreviewRecentUrlCard({ threadRef, row, onOpen, onRemove }: Props) {
   return (
-    <div className="group relative flex w-full items-center">
-      <button
-        type="button"
-        onClick={onOpen}
-        className="flex w-full items-center gap-3 px-3 py-3 pr-10 text-left hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-      >
-        <PreviewFaviconIcon threadRef={threadRef} url={entry.url} />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-sm font-medium text-foreground">
-            {entry.title ?? label}
-          </span>
-          <span className="truncate text-xs text-muted-foreground">
-            {entry.title ? `${label} · ` : ""}
-            {visitedAt}
-          </span>
-        </div>
-      </button>
-      <button
-        type="button"
-        aria-label={`Remove ${label} from history`}
-        onClick={onRemove}
-        className="absolute right-3 rounded p-1 text-muted-foreground opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
-      >
-        <X className="size-3.5" />
-      </button>
-    </div>
+    <PreviewNewTabRow
+      icon={<PreviewFaviconIcon threadRef={threadRef} url={row.url} label={row.domain} />}
+      name={row.name}
+      detail={row.domain}
+      onOpen={onOpen}
+      trailing={
+        <button
+          type="button"
+          aria-label={`Remove ${row.name} from Recent`}
+          onClick={onRemove}
+          className="absolute -right-1 top-1/2 hidden -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:flex focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:flex"
+        >
+          <X className="size-3.5" />
+        </button>
+      }
+    />
   );
 }

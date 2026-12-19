@@ -1,12 +1,5 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import {
-  ArrowLeft,
-  ArrowRight,
-  Camera,
-  ExternalLink,
-  MousePointerClick,
-  PictureInPicture2,
-} from "~/icons";
+import { ArrowLeft, ArrowRight, Camera, ExternalLink, MousePointerClick } from "~/icons";
 import {
   type FormEvent,
   type KeyboardEvent,
@@ -58,9 +51,6 @@ interface Props {
   onCapture?: ((record: boolean) => void) | undefined;
   captureDisabled?: boolean | undefined;
   recording?: boolean | undefined;
-  onPictureInPicture?: (() => void) | undefined;
-  pictureInPicture?: boolean | undefined;
-  pictureInPictureDisabled?: boolean | undefined;
   /**
    * When provided, renders an annotation-mode toggle button to the right of
    * the URL input. Pressed while annotation mode is active (button shows in `pressed`
@@ -107,9 +97,6 @@ export function PreviewChromeRow({
   onCapture,
   captureDisabled,
   recording,
-  onPictureInPicture,
-  pictureInPicture,
-  pictureInPictureDisabled,
   onPickElement,
   pickActive,
   pickDisabled,
@@ -123,6 +110,10 @@ export function PreviewChromeRow({
   // Only text the user typed gets suggestions, not the URL shown on focus.
   const [edited, setEdited] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  // The last text sent from the bar. Kept in view while an error explains why
+  // it did not open, so the user can fix it instead of typing it again.
+  const [submittedText, setSubmittedText] = useState<string | null>(null);
+  const shownUrl = error && submittedText !== null ? submittedText : url;
   const listId = useId();
   const typing = inputFocused && edited && getSuggestions !== undefined;
   const searchSuggestions = useSearchSuggestions(
@@ -155,6 +146,7 @@ export function PreviewChromeRow({
     }
     const next = draft.trim();
     if (next.length === 0) return;
+    setSubmittedText(next);
     onSubmit(next);
     inputRef.current?.blur();
   };
@@ -164,10 +156,12 @@ export function PreviewChromeRow({
       case "typed":
       case "search":
         // A suggestion goes through the same address rules as typed text.
+        setSubmittedText(suggestion.text);
         onSubmit(suggestion.text);
         break;
       case "bookmark":
       case "history":
+        setSubmittedText(suggestion.page.url);
         onSubmit(suggestion.page.url);
         break;
       case "ask":
@@ -247,7 +241,7 @@ export function PreviewChromeRow({
                 render={
                   <InputGroupInput
                     ref={inputRef}
-                    value={inputFocused ? draft : url}
+                    value={inputFocused ? draft : shownUrl}
                     className={cn(
                       onOpenInBrowser &&
                         !inputFocused &&
@@ -260,7 +254,7 @@ export function PreviewChromeRow({
                       onEdit?.();
                     }}
                     onFocus={() => {
-                      setDraft(url);
+                      setDraft(shownUrl);
                       setEdited(false);
                       setInputFocused(true);
                       queueMicrotask(() => inputRef.current?.select());
@@ -329,25 +323,6 @@ export function PreviewChromeRow({
               </InputGroupAddon>
             ) : null}
           </InputGroup>
-          {suggestionsOpen ? (
-            <PreviewAddressSuggestions
-              id={listId}
-              suggestions={suggestions}
-              activeIndex={highlightedIndex}
-              query={draft.trim()}
-              renderPageIcon={renderPageIcon}
-              onHover={setActiveIndex}
-              onChoose={choose}
-            />
-          ) : null}
-          {error && !suggestionsOpen ? (
-            <p
-              role="alert"
-              className="absolute inset-x-0 top-full z-50 mt-1 rounded-lg bg-popover px-3 py-2 text-xs text-destructive shadow-md ring-1 ring-border/60"
-            >
-              {error}
-            </p>
-          ) : null}
         </div>
 
         {onPickElement ? (
@@ -401,32 +376,29 @@ export function PreviewChromeRow({
             </TooltipPopup>
           </Tooltip>
         ) : null}
-        {onPictureInPicture ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant={pictureInPicture ? "secondary" : "ghost"}
-                  size="icon-xs"
-                  onClick={onPictureInPicture}
-                  aria-label={
-                    pictureInPicture ? "Close floating preview" : "Float preview over chat"
-                  }
-                  aria-pressed={pictureInPicture ? "true" : "false"}
-                  type="button"
-                  disabled={pictureInPictureDisabled}
-                />
-              }
-            >
-              <PictureInPicture2 className={cn(pictureInPicture && "text-primary")} />
-            </TooltipTrigger>
-            <TooltipPopup>
-              {pictureInPicture ? "Close floating preview" : "Float preview over chat"}
-            </TooltipPopup>
-          </Tooltip>
-        ) : null}
         {trailingActions}
       </form>
+      {/* As wide as the chrome row, not the address box, so page titles and
+          the Ask row fit in a docked panel. */}
+      {suggestionsOpen ? (
+        <PreviewAddressSuggestions
+          id={listId}
+          suggestions={suggestions}
+          activeIndex={highlightedIndex}
+          query={draft.trim()}
+          renderPageIcon={renderPageIcon}
+          onHover={setActiveIndex}
+          onChoose={choose}
+        />
+      ) : null}
+      {error && !suggestionsOpen ? (
+        <p
+          role="alert"
+          className="absolute inset-x-2 top-full z-50 mt-1 rounded-lg bg-popover px-3 py-2 text-xs text-destructive shadow-md ring-1 ring-border/60"
+        >
+          {error}
+        </p>
+      ) : null}
       <div
         aria-hidden
         data-loading={loading}

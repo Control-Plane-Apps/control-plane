@@ -162,6 +162,10 @@
       "types": "./src/state/preview.ts",
       "default": "./src/state/preview.ts"
     },
+    "./state/assistantSummary": {
+      "types": "./src/state/assistantSummary.ts",
+      "default": "./src/state/assistantSummary.ts"
+    },
     "./state/projectSummary": {
       "types": "./src/state/projectSummary.ts",
       "default": "./src/state/projectSummary.ts"

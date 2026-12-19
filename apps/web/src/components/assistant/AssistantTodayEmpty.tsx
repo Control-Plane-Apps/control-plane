@@ -133,7 +133,11 @@ export function AssistantTodayEmpty(props: AssistantTodayEmptyProps) {
   );
 }
 
-/** One raised card: 128px tall, 20px corners, meta row on top, title and line below. */
+/**
+ * One raised card: 128px tall, 20px corners, meta row on top, title and line
+ * below. Cards share the row equally up to 360px each, so three fill the
+ * column and one or two stay a readable width instead of a narrow tall tile.
+ */
 function HomeCard(props: {
   readonly mark: ReactNode;
   readonly label: string;
@@ -145,7 +149,7 @@ function HomeCard(props: {
   return (
     <button
       type="button"
-      className="surface-card flex min-h-32 w-full cursor-pointer flex-col justify-between gap-[18px] rounded-card px-4 pt-4 pb-[15px] text-start sm:w-[calc((100%-24px)/3)]"
+      className="surface-card flex min-h-32 w-full cursor-pointer flex-col justify-between gap-[18px] rounded-card px-4 pt-4 pb-[15px] text-start sm:w-auto sm:max-w-[360px] sm:min-w-0 sm:flex-1"
       onClick={props.onClick}
     >
       <span className="type-meta flex min-w-0 items-center gap-2 text-(--text-3)">

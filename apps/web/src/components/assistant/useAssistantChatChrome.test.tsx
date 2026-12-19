@@ -48,7 +48,6 @@ vi.mock("@t3tools/client-runtime/state/assistant-home", async (importOriginal) =
 }));
 vi.mock("./AssistantHeader", () => ({ AssistantHeader: () => null }));
 vi.mock("./AssistantInbox", () => ({ AssistantInbox: () => null }));
-vi.mock("./AssistantOverview", () => ({ AssistantOverview: () => null }));
 vi.mock("./AssistantStatusBoard", () => ({ AssistantStatusBoard: () => null }));
 vi.mock("./AssistantTodayEmpty", () => ({ AssistantTodayEmpty: () => null }));
 

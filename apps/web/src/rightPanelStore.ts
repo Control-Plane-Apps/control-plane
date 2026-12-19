@@ -33,7 +33,6 @@ const RIGHT_PANEL_KINDS = [
   "add-action",
   "open-in",
   "status",
-  "overview",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -96,16 +95,14 @@ export type RightPanelSurface =
   | { id: "add-action"; kind: "add-action" }
   | { id: "open-in"; kind: "open-in" }
   /** A Project's Status board, opened beside its coordinator. */
-  | { id: "status"; kind: "status" }
-  /** The Assistant's Needs you / Working on / Today overview. */
-  | { id: "overview"; kind: "overview" };
+  | { id: "status"; kind: "status" };
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
 // v9 removed the "plan" surface kind (plans render inline in the transcript).
 // v10 keys pull-request surfaces by reference instead of a singleton tab.
 // v11 stops persisting the pull-request list's shared panel, so a restart opens the page fresh.
 // v12 adds the device surface.
-const RIGHT_PANEL_STORAGE_VERSION = 13;
+const RIGHT_PANEL_STORAGE_VERSION = 14;
 
 /** A fixed workspace-level ref: each PR surface carries its own real environment. */
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
@@ -212,8 +209,6 @@ const singletonSurface = (
       return { id: "schedules", kind };
     case "status":
       return { id: "status", kind };
-    case "overview":
-      return { id: "overview", kind };
     case "device":
       return { id: "device", kind };
   }
@@ -385,11 +380,14 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
             .map(([threadKey, threadState]) => {
               const validThreadState =
                 threadState && typeof threadState === "object" ? threadState : null;
-              const surfaces = Array.isArray(validThreadState?.surfaces)
+              const migratedSurfaces = Array.isArray(validThreadState?.surfaces)
                 ? validThreadState.surfaces.flatMap<RightPanelSurface>((surface) => {
                     // Dropped surface kind: plans now render inline in the
                     // transcript (v9).
                     if ((surface as { kind?: string }).kind === "plan") return [];
+                    // The Assistant's Overview became Summary (v14).
+                    if ((surface as { kind?: string }).kind === "overview")
+                      return [{ id: "status", kind: "status" }];
                     if (surface.kind === "file") {
                       const revealLine =
                         typeof surface.revealLine === "number" &&
@@ -457,7 +455,16 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                     ];
                   })
                 : [];
-              const rawActiveSurfaceId = validThreadState?.activeSurfaceId;
+              // An Overview tab next to Summary would now be a second Summary.
+              const surfaces = migratedSurfaces.filter(
+                (surface, index) =>
+                  migratedSurfaces.findIndex((entry) => entry.id === surface.id) === index,
+              );
+              const storedActiveSurfaceId = validThreadState?.activeSurfaceId;
+              const rawActiveSurfaceId =
+                (storedActiveSurfaceId as string | null | undefined) === "overview"
+                  ? "status"
+                  : storedActiveSurfaceId;
               const persistedActiveSurfaceId = surfaces.some(
                 (surface) => surface.id === rawActiveSurfaceId,
               )
