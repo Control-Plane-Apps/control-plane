@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { Pressable, View } from "react-native";
+import { Pressable, View, type LayoutChangeEvent } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { StrokeIcon } from "../../components/StrokeIcon";
-import { userMessageFolds } from "./userMessageFold.logic";
+import { nextUserMessageFoldMeasurement, userMessageFolds } from "./userMessageFold.logic";
 
 // Fork-owned. Long messages (board Long-Phone): the phone folds a sent message after 6 lines.
 // Show more sits inside the bubble, bottom left, as plain text and a caret, and the cut line
@@ -14,19 +14,32 @@ export const USER_MESSAGE_FOLD_LINES = 6;
 
 export function UserMessageFold(props: {
   readonly lineHeight: number;
+  readonly resetKey?: string;
   readonly children: ReactNode;
 }) {
-  const [contentHeight, setContentHeight] = useState(0);
+  const measurementKey = `${props.lineHeight}:${props.resetKey ?? ""}`;
+  const [measurement, setMeasurement] = useState({ key: measurementKey, height: 0 });
   const [open, setOpen] = useState(false);
+  const contentHeight = measurement.key === measurementKey ? measurement.height : 0;
   const limit = props.lineHeight * USER_MESSAGE_FOLD_LINES;
   const folds = userMessageFolds(contentHeight, props.lineHeight, USER_MESSAGE_FOLD_LINES);
   const clipped = folds && !open;
+
+  const handleContentLayout = (event: LayoutChangeEvent) => {
+    const measuredHeight = event.nativeEvent.layout.height;
+    setMeasurement((current) =>
+      nextUserMessageFoldMeasurement(current, {
+        key: measurementKey,
+        measuredHeight,
+        clipped,
+      }),
+    );
+  };
+
   return (
     <View>
       <View style={clipped ? { maxHeight: limit, overflow: "hidden" } : undefined}>
-        <View onLayout={(event) => setContentHeight(event.nativeEvent.layout.height)}>
-          {props.children}
-        </View>
+        <View onLayout={handleContentLayout}>{props.children}</View>
         {clipped ? (
           <View
             pointerEvents="none"
