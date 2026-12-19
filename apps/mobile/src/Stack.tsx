@@ -645,7 +645,12 @@ export const RootStack = createNativeStackNavigator({
     Thread: createNativeStackScreen({
       screen: ThreadRouteScreen,
       linking: THREAD_LINKING_PREFIX,
-      options: GLASS_HEADER_OPTIONS,
+      // The iPhone tab bar opens the Assistant as a tab: it snaps in with no push slide.
+      // The screen keeps animation off once it knows it is the Assistant, so leaving snaps too.
+      options: ({ route }) =>
+        (route.params as { readonly tab?: string } | undefined)?.tab === "assistant"
+          ? { ...GLASS_HEADER_OPTIONS, animation: "none", gestureEnabled: false }
+          : GLASS_HEADER_OPTIONS,
     }),
     // Personal tasks (Today, Week, Month, Year, all Tasks). "Plan" in code to
     // stay apart from the thread list's workspace folders.

@@ -200,6 +200,7 @@ import {
   THREAD_DISCLOSURE_TRANSITION_MS,
   WORK_GROUP_TOGGLE_HEIGHT,
 } from "./thread-work-log";
+import { UserMessageFold } from "./UserMessageFold";
 import { CheckpointCard, PlanCard, indexTurnResults } from "./TurnResultCards";
 import { appendPendingThreadMessages, type PendingThreadFeedEntry } from "./pending-thread-feed";
 import {
@@ -676,6 +677,8 @@ const MARKDOWN_MONO_FONT = Platform.select({
 interface MarkdownStyleSets {
   readonly user: MarkdownStyleSet;
   readonly assistant: MarkdownStyleSet;
+  /** Line height of message body text, for folding long messages by lines. */
+  readonly bodyLineHeight: number;
 }
 
 interface MarkdownStyleSet {
@@ -1330,6 +1333,7 @@ function useMarkdownStyles(
     };
 
     return {
+      bodyLineHeight: markdownFontSizes.bodyLineHeight,
       user: {
         theme: userTheme,
         styles: userStyles,
@@ -1913,17 +1917,19 @@ function renderFeedEntry(
                   <MarkdownImageAvailableWidthContext
                     value={props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2}
                   >
-                    <UserMessageContent
-                      text={body}
-                      environmentId={props.environmentId}
-                      context={message.context}
-                      hiddenImageAttachmentIds={imageIdsAbove}
-                      markdownStyles={styles}
-                      reviewCommentColors={props.reviewCommentColors}
-                      skills={props.skills}
-                      linkHandlers={props.markdownLinkHandlers}
-                      renderImage={props.renderMarkdownImage}
-                    />
+                    <UserMessageFold lineHeight={markdownStyles.bodyLineHeight}>
+                      <UserMessageContent
+                        text={body}
+                        environmentId={props.environmentId}
+                        context={message.context}
+                        hiddenImageAttachmentIds={imageIdsAbove}
+                        markdownStyles={styles}
+                        reviewCommentColors={props.reviewCommentColors}
+                        skills={props.skills}
+                        linkHandlers={props.markdownLinkHandlers}
+                        renderImage={props.renderMarkdownImage}
+                      />
+                    </UserMessageFold>
                   </MarkdownImageAvailableWidthContext>
                 ) : null}
               </Pressable>

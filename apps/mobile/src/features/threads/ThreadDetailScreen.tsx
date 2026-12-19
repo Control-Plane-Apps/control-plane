@@ -114,6 +114,7 @@ import {
   COMPOSER_TRANSITION_DURATION_MS,
   ThreadComposer,
 } from "./ThreadComposer";
+import { chatComposerPlaceholder } from "./composerPlaceholder";
 import { ThreadFeed, type ThreadFeedProps } from "./ThreadFeed";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
@@ -1145,7 +1146,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   placeholder={
                     props.composerPlaceholder ??
                     (Platform.OS === "ios" && !Platform.isPad
-                      ? "Ask anything"
+                      ? chatComposerPlaceholder(props.selectedThreadFeed)
                       : props.assistantTimeline?.role === "coordinator"
                         ? "Message the coordinator"
                         : "Ask anything")
