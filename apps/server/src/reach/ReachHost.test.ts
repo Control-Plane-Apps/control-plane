@@ -296,7 +296,7 @@ describe("ReachHost", () => {
           value: {
             environmentId: SELF,
             label: "MacBook",
-            assistant: { threadId: ASSISTANT, projectId: HOME },
+            assistant: { threadId: ASSISTANT, projectId: HOME, createdAt: AT },
             linked: ["env-mini", "env-linked-peer"],
           },
         });

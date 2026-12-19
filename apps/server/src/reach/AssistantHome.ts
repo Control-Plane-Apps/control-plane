@@ -2288,7 +2288,10 @@ export const make = Effect.gen(function* () {
   const unansweredLinkHolder = Effect.gen(function* () {
     const linked = new Set((yield* reach.machines).map((machine) => machine.id));
     const sessions = yield* auth.listSessions().pipe(Effect.orElseSucceed(() => []));
-    return unlinkedLinkHolders(sessions.map((session) => session.subject), linked)[0];
+    return unlinkedLinkHolders(
+      sessions.map((session) => session.subject),
+      linked,
+    )[0];
   });
 
   /**
