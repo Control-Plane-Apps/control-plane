@@ -1,8 +1,13 @@
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
+import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
 import {
   type DesktopPendingSnapShot,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type ScopedProjectRef,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import { useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef } from "react";
 
 import {
@@ -10,9 +15,9 @@ import {
   type PersistedComposerImageAttachment,
   useComposerDraftStore,
 } from "../../composerDraftStore";
-import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
-import { readThreadShell } from "../../state/entities";
+import { readProjects, readThreadShell } from "../../state/entities";
 import { compressImageToByteLimit, dataUrlToFile } from "../../lib/imageCompression";
 import { resolveThreadActionProjectRef } from "../../lib/chatThreadActions";
 import {
@@ -31,10 +36,34 @@ import {
   getDesktopSnapShotBridge,
   type DesktopSnapShotBridge,
 } from "../../lib/desktopSnapShot";
+import { getProjectOrderKey } from "../../logicalProject";
+import { resolveThreadRouteTarget } from "../../threadRoutes";
+import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../../uiStateStore";
+import { orderItemsByPreferredIds } from "../Sidebar.logic";
 import { readFileAsDataUrl } from "../ChatView.logic";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 
 type CaptureTarget = DraftId | ScopedThreadRef;
+
+function readDefaultWorkspaceProjectRef(): ScopedProjectRef | null {
+  const projects = selectWorkspaceProjects(readProjects());
+  if (projects.length === 0) return null;
+  const projectOrder = useUiStateStore.getState().projectOrder;
+  const orderedProjects = orderProjectsByKey(projects, (keyless) =>
+    orderItemsByPreferredIds({
+      items: keyless,
+      preferredIds: projectOrder,
+      getId: getProjectOrderKey,
+      getPreferenceIds: (project) => [
+        getProjectOrderKey(project),
+        legacyProjectCwdPreferenceKey(project.workspaceRoot),
+      ],
+    }),
+  );
+  return orderedProjects[0]
+    ? scopeProjectRef(orderedProjects[0].environmentId, orderedProjects[0].id)
+    : null;
+}
 
 export function resolveExistingSnapShotTarget(
   target: CaptureTarget,
@@ -195,14 +224,13 @@ export async function deliverSnapShot(
 }
 
 export function SnapShotCoordinator() {
-  const {
-    activeDraftThread,
-    activeThread,
-    defaultProjectRef,
-    handleNewThread,
-    routeDraftId,
-    routeThreadRef,
-  } = useHandleNewThread();
+  const routeTarget = useParams({
+    strict: false,
+    select: (params) => resolveThreadRouteTarget(params),
+  });
+  const routeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : null;
+  const routeDraftId = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
+  const handleNewThread = useNewThreadHandler();
   const captureSound = useClientSettings((settings) =>
     settings.snapShotPlaySound ? settings.snapShotSound : null,
   );
@@ -212,50 +240,84 @@ export function SnapShotCoordinator() {
   const targetResolutionRef = useRef<Promise<CaptureTarget | null> | null>(null);
   const drainingRef = useRef<Promise<void> | null>(null);
   const rerunRequestedRef = useRef(false);
+  const needsFocusDrainRef = useRef(false);
   const soundedCaptureIdsRef = useRef(new Set<string>());
   const pendingAnimationStartsRef = useRef(new Set<string>());
 
   const currentTarget = routeThreadRef ?? routeDraftId;
-  if (currentTarget) lastTargetRef.current = currentTarget;
+
+  // Keep volatile values in a ref so the IPC subscription and window/document
+  // listeners mount once instead of tearing down and polling on every route
+  // change, streaming token, or setting update.
+  const latestRef = useRef({
+    routeThreadRef,
+    routeDraftId,
+    handleNewThread,
+    captureSound,
+    animateCaptures,
+  });
+  useEffect(() => {
+    if (currentTarget) {
+      lastTargetRef.current = currentTarget;
+    }
+    latestRef.current = {
+      routeThreadRef,
+      routeDraftId,
+      handleNewThread,
+      captureSound,
+      animateCaptures,
+    };
+  }, [currentTarget, routeThreadRef, routeDraftId, handleNewThread, captureSound, animateCaptures]);
 
   const resolveTarget = useCallback(async (): Promise<CaptureTarget | null> => {
+    const {
+      routeThreadRef: currentRouteThreadRef,
+      routeDraftId: currentRouteDraftId,
+      handleNewThread: createNewThread,
+    } = latestRef.current;
     const lastTarget = lastTargetRef.current;
     if (lastTarget) {
-      const existingTarget = resolveExistingSnapShotTarget(lastTarget, routeThreadRef);
+      const existingTarget = resolveExistingSnapShotTarget(lastTarget, currentRouteThreadRef);
       if (existingTarget) {
         lastTargetRef.current = existingTarget;
         return existingTarget;
       }
       lastTargetRef.current = null;
     }
+
+    const composerStore = useComposerDraftStore.getState();
+    const activeThread = currentRouteThreadRef ? readThreadShell(currentRouteThreadRef) : null;
+    const activeDraftThread = currentRouteThreadRef
+      ? composerStore.getDraftThread(currentRouteThreadRef)
+      : currentRouteDraftId
+        ? composerStore.getDraftSession(currentRouteDraftId)
+        : null;
     const projectRef = resolveThreadActionProjectRef({
       activeDraftThread,
       activeThread: activeThread ?? undefined,
-      defaultProjectRef,
-      handleNewThread,
+      defaultProjectRef: readDefaultWorkspaceProjectRef(),
+      handleNewThread: createNewThread,
     });
     if (!projectRef) return null;
-    const created = await handleNewThread(projectRef);
+    const created = await createNewThread(projectRef);
     if (!created) return null;
     lastTargetRef.current = created.draftId;
     return created.draftId;
-  }, [activeDraftThread, activeThread, defaultProjectRef, handleNewThread, routeThreadRef]);
+  }, []);
 
   const resolveCaptureTarget = useCallback(
     () => resolveSnapShotTargetOnce(targetResolutionRef, resolveTarget),
     [resolveTarget],
   );
 
-  const playCaptureSound = useCallback(
-    (id: string) => {
-      if (!captureSound || soundedCaptureIdsRef.current.has(id)) return;
-      soundedCaptureIdsRef.current.add(id);
-      try {
-        playSnapShotSound(captureSound);
-      } catch {}
-    },
-    [captureSound],
-  );
+  const playCaptureSound = useCallback((id: string) => {
+    const sound = latestRef.current.captureSound;
+    if (!sound || soundedCaptureIdsRef.current.has(id)) return;
+    soundedCaptureIdsRef.current.add(id);
+    try {
+      playSnapShotSound(sound);
+    } catch {}
+  }, []);
 
   const drain = useCallback(async () => {
     const bridge = getDesktopSnapShotBridge();
@@ -268,7 +330,22 @@ export function SnapShotCoordinator() {
     const operation = (async () => {
       do {
         rerunRequestedRef.current = false;
+        needsFocusDrainRef.current = false;
         const pending = await bridge.listPendingSnapShots();
+        const pendingIds = new Set(pending.map((item) => item.id));
+        // Drop stale entries for captures that were cancelled or acknowledged
+        // elsewhere so target/sound maps cannot accumulate over long sessions.
+        for (const id of captureTargetsRef.current.keys()) {
+          if (!pendingIds.has(id) && !pendingAnimationStartsRef.current.has(id)) {
+            captureTargetsRef.current.delete(id);
+          }
+        }
+        for (const id of soundedCaptureIdsRef.current) {
+          if (!pendingIds.has(id) && !pendingAnimationStartsRef.current.has(id)) {
+            soundedCaptureIdsRef.current.delete(id);
+          }
+        }
+
         for (const item of pending) {
           playCaptureSound(item.id);
           const capturedTarget = await resolveSnapShotDeliveryTarget(
@@ -277,9 +354,11 @@ export function SnapShotCoordinator() {
             resolveCaptureTarget,
           );
           const target = capturedTarget
-            ? resolveExistingSnapShotTarget(capturedTarget, routeThreadRef)
+            ? resolveExistingSnapShotTarget(capturedTarget, latestRef.current.routeThreadRef)
             : null;
           if (!target) {
+            needsFocusDrainRef.current = true;
+            captureTargetsRef.current.delete(item.id);
             await dismissSnapShotAnimation(item.id);
             soundedCaptureIdsRef.current.delete(item.id);
             toastManager.add(
@@ -297,6 +376,7 @@ export function SnapShotCoordinator() {
             captureTargetsRef.current.delete(item.id);
             soundedCaptureIdsRef.current.delete(item.id);
           } catch (error) {
+            needsFocusDrainRef.current = true;
             await dismissSnapShotAnimation(item.id);
             soundedCaptureIdsRef.current.delete(item.id);
             toastManager.add(
@@ -313,6 +393,7 @@ export function SnapShotCoordinator() {
       } while (rerunRequestedRef.current);
     })()
       .catch((error: unknown) => {
+        needsFocusDrainRef.current = true;
         dismissAllSnapShotAnimations();
         toastManager.add(
           stackedThreadToast({
@@ -327,7 +408,7 @@ export function SnapShotCoordinator() {
       });
     drainingRef.current = operation;
     return operation;
-  }, [playCaptureSound, resolveCaptureTarget, routeThreadRef]);
+  }, [playCaptureSound, resolveCaptureTarget]);
 
   useEffect(() => {
     const bridge = getDesktopSnapShotBridge();
@@ -336,8 +417,13 @@ export function SnapShotCoordinator() {
     const unsubscribe = bridge.onSnapShotEvent((event) => {
       switch (event.type) {
         case "requested": {
+          if (document.visibilityState === "hidden" || !document.hasFocus()) {
+            needsFocusDrainRef.current = true;
+          }
           const current = lastTargetRef.current;
-          const target = current ? resolveExistingSnapShotTarget(current, routeThreadRef) : null;
+          const target = current
+            ? resolveExistingSnapShotTarget(current, latestRef.current.routeThreadRef)
+            : null;
           // Creating a new draft would navigate the renderer before a self-capture finishes.
           // Pin existing drafts now; create a destination after acquisition when none exists.
           if (target) {
@@ -348,8 +434,14 @@ export function SnapShotCoordinator() {
           return;
         }
         case "started": {
+          if (document.visibilityState === "hidden" || !document.hasFocus()) {
+            needsFocusDrainRef.current = true;
+          }
           playCaptureSound(event.id);
-          if (animateCaptures && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          if (
+            latestRef.current.animateCaptures &&
+            !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ) {
             void beginSnapShotAnimationWhenReady(
               event.id,
               resolveSnapShotDeliveryTarget(
@@ -387,25 +479,34 @@ export function SnapShotCoordinator() {
           return;
       }
     });
-    return unsubscribe;
-  }, [animateCaptures, drain, playCaptureSound, resolveCaptureTarget, routeThreadRef]);
+    return () => {
+      unsubscribe();
+      captureTargetsRef.current.clear();
+      soundedCaptureIdsRef.current.clear();
+      pendingAnimationStartsRef.current.clear();
+    };
+  }, [drain, playCaptureSound, resolveCaptureTarget]);
 
   useEffect(() => {
     const dismissOnBlur = () => {
       pendingAnimationStartsRef.current.clear();
       dismissAllSnapShotAnimations();
     };
-    const drainOnFocus = () => void drain();
+    const drainIfNeeded = () => {
+      if (needsFocusDrainRef.current) {
+        void drain();
+      }
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") dismissOnBlur();
-      else void drain();
+      else drainIfNeeded();
     };
     window.addEventListener("blur", dismissOnBlur);
-    window.addEventListener("focus", drainOnFocus);
+    window.addEventListener("focus", drainIfNeeded);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       window.removeEventListener("blur", dismissOnBlur);
-      window.removeEventListener("focus", drainOnFocus);
+      window.removeEventListener("focus", drainIfNeeded);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [drain]);

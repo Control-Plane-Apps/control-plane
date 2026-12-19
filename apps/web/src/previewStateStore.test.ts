@@ -14,6 +14,7 @@ import {
   applyPreviewServerSnapshot,
   beginPreviewSessionClose,
   cancelPreviewSessionClose,
+  PREVIEW_STATE_IDLE_TTL_MS,
   previewStateAtom,
   readThreadPreviewState,
   reconcilePreviewServerSessions,
@@ -607,5 +608,16 @@ describe("previewStateStore (single-tab)", () => {
     expect(state.recentlySeenUrls[0]).toBe(
       `http://localhost:${5000 + __testing.RECENT_URL_LIMIT + 4}/`,
     );
+  });
+
+  it("uses a finite idle TTL instead of keepAlive on per-thread preview atoms", () => {
+    const atom = previewStateAtom(scopedThreadKey(ref));
+    expect(atom.keepAlive).toBe(false);
+    expect(atom.idleTTL).toBe(PREVIEW_STATE_IDLE_TTL_MS);
+
+    rememberPreviewUrl(ref, "http://localhost:3000/");
+    expect(readThreadPreviewState(ref).recentlySeenUrls).toEqual(["http://localhost:3000/"]);
+    resetPreviewStateForTests();
+    expect(readThreadPreviewState(ref)).toEqual(__testing.EMPTY_THREAD_PREVIEW_STATE);
   });
 });

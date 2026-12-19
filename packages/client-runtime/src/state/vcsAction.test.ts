@@ -29,6 +29,7 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { AtomCommandResult } from "./runtime.ts";
 import {
+  VCS_ACTION_STATE_IDLE_TTL_MS,
   applyVcsActionProgressEvent,
   beginVcsActionState,
   consumeVcsActionProgress,
@@ -43,7 +44,7 @@ import {
   VcsActionTargetKeyParseError,
   VcsActionUnavailableError,
 } from "./vcsAction.ts";
-import { vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
+import { VCS_REF_INVALIDATION_IDLE_TTL_MS, vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
 
 const actionId = "action-123";
 const action = "commit_push" as const;
@@ -685,4 +686,19 @@ describe("vcsActionState", () => {
       }),
     ),
   );
+
+  it("uses finite idle TTLs instead of Atom.keepAlive on per-target VCS state atoms", () => {
+    const runtime = Atom.runtime(Layer.empty) as unknown as Atom.AtomRuntime<
+      EnvironmentRegistry.EnvironmentRegistry | Persistence.EnvironmentCacheStore,
+      never
+    >;
+    const manager = createVcsActionManager(runtime);
+    const stateAtom = manager.stateAtom({ environmentId, cwd });
+    const refInvalidationAtom = vcsRefsCacheStateAtom({ environmentId });
+
+    expect(stateAtom.keepAlive).toBe(false);
+    expect(stateAtom.idleTTL).toBe(VCS_ACTION_STATE_IDLE_TTL_MS);
+    expect(refInvalidationAtom.keepAlive).toBe(false);
+    expect(refInvalidationAtom.idleTTL).toBe(VCS_REF_INVALIDATION_IDLE_TTL_MS);
+  });
 });

@@ -4,6 +4,9 @@ import { Atom } from "effect/unstable/reactivity";
 import { createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 
+const ORCHESTRATION_DIFF_IDLE_TTL_MS = 30_000;
+const ARCHIVED_SHELL_SNAPSHOT_IDLE_TTL_MS = 60_000;
+
 export function createOrchestrationEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
 ) {
@@ -11,6 +14,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     turnDiff: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:turn-diff",
       tag: ORCHESTRATION_WS_METHODS.getTurnDiff,
+      idleTtlMs: ORCHESTRATION_DIFF_IDLE_TTL_MS,
     }),
     workflowScript: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:workflow-script",
@@ -22,6 +26,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     fullThreadDiff: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:full-thread-diff",
       tag: ORCHESTRATION_WS_METHODS.getFullThreadDiff,
+      idleTtlMs: ORCHESTRATION_DIFF_IDLE_TTL_MS,
     }),
     threadSearch: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-search",
@@ -32,6 +37,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     archivedShellSnapshot: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:archived-shell-snapshot",
       tag: ORCHESTRATION_WS_METHODS.getArchivedShellSnapshot,
+      idleTtlMs: ARCHIVED_SHELL_SNAPSHOT_IDLE_TTL_MS,
     }),
   };
 }
