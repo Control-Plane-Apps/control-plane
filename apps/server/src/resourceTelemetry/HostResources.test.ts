@@ -12,7 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
 
 import type { HostMemory } from "../agentMachines/launchCheck.ts";
-import { ServerConfig } from "../config.ts";
+import { layerTest, ServerConfig } from "../config.ts";
 import * as HostResources from "./HostResources.ts";
 
 const HEALTHY_LINUX_MEMORY: HostMemory = {
@@ -192,8 +192,9 @@ describe("HostResources service", () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseTmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-host-res-wt-" });
-      const stateDir = path.join(baseTmp, "state");
-      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const config = yield* Effect.service(ServerConfig).pipe(
+        Effect.provide(layerTest(baseTmp, baseTmp)),
+      );
       const worktreesParent = path.join(baseTmp, "work-volume");
       yield* fs.makeDirectory(worktreesParent, { recursive: true });
       // worktreesDir itself does not exist yet, so it should walk up to worktreesParent.
@@ -215,12 +216,7 @@ describe("HostResources service", () => {
             };
           }),
       }).pipe(
-        Effect.provide(
-          Layer.mock(ServerConfig)({
-            worktreesDir: missingWorktreesDir,
-            stateDir,
-          }),
-        ),
+        Effect.provideService(ServerConfig, { ...config, worktreesDir: missingWorktreesDir }),
       );
 
       const snapshot = yield* hostResources.read;
