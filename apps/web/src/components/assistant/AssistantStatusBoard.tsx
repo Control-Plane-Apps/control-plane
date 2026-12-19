@@ -191,6 +191,7 @@ function AllProjectDecisions(props: {
           onAnswer={(status) => void answer(current, recommendationButtonLabel(status.decision!))}
           onOther={() => actions.other(current)}
           onClose={() => setRound(null)}
+          inPanelClassName="pt-3"
         />
       ) : null}
     </>

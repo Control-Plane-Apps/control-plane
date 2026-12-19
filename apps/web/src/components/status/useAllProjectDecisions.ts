@@ -11,6 +11,9 @@ import { useCallback, useMemo } from "react";
 import { useProjects } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { setComposerReply } from "../chat/composerReplyContext";
 import {
@@ -51,6 +54,7 @@ export function useDecisionEntryActions(
   const home = useAssistantHomeEnvironment();
   const assistant = useGlobalAssistantProject();
   const relay = useAtomCommand(serverEnvironment.assistantNeedsYouReply, { reportFailure: false });
+  const panelIsSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
 
   const localProjectOf = useCallback(
     (entry: AssistantNeedsYouEntry) =>
@@ -101,9 +105,11 @@ export function useDecisionEntryActions(
         kind: "status",
         tag: local ? statusReplyTagFor(entry.status) : remoteStatusReplyTagFor(entry),
       });
+      // A right panel sheet would cover the composer the reply goes to.
+      if (panelIsSheet) useRightPanelStore.getState().close(ref);
       void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
     },
-    [assistant, localProjectOf, navigate],
+    [assistant, localProjectOf, navigate, panelIsSheet],
   );
 
   return { answer, other };

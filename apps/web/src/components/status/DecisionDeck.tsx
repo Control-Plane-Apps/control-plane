@@ -4,13 +4,17 @@ import { useCallback, useState } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
 import { ProjectMark } from "../ProjectMark";
 import { recommendationButtonLabel } from "./projectStatus.logic";
 
 // "Make decisions": one question at a time in a card above the composer.
 // The Summary panel owns the flow and renders the card into the slot the
-// chat column exposes, so ChatView only places an empty element.
+// chat column exposes, so ChatView only places an empty element. Where the
+// right panel is a sheet over the chat (narrow windows, phones), the slot is
+// covered, so the card renders in place inside the panel instead.
 
 const useDecisionDeckSlotStore = create<{
   readonly slot: HTMLElement | null;
@@ -47,8 +51,18 @@ export function DecisionDeck(props: {
   readonly onAnswer: (status: ProjectStatus) => void;
   readonly onOther: (status: ProjectStatus) => void;
   readonly onClose: () => void;
+  /** Wraps the card when it renders in place, in the right panel sheet. */
+  readonly inPanelClassName?: string;
 }) {
   const slot = useDecisionDeckSlotStore((state) => state.slot);
+  const inSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  if (inSheet) {
+    return (
+      <div data-decision-deck-in-panel className={cn("shrink-0", props.inPanelClassName)}>
+        <DecisionCard key={props.status.id} {...props} />
+      </div>
+    );
+  }
   if (slot === null) return null;
   return createPortal(<DecisionCard key={props.status.id} {...props} />, slot);
 }
