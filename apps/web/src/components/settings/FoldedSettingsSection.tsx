@@ -29,11 +29,16 @@ export function FoldedSettingsSection({
   const targetRef = useSettingsSearchTarget<HTMLElement>(id);
   // A search jump lands inside the fold, so open it before the scroll runs.
   const [openedForTarget, setOpenedForTarget] = useState<string | null>(null);
-  if (searchTargetId === id && openedForTarget !== id) {
-    setOpenedForTarget(id);
+  if (
+    searchTargetId &&
+    (searchTargetId === id || searchTargetId.startsWith(id + "/")) &&
+    openedForTarget !== searchTargetId
+  ) {
+    setOpenedForTarget(searchTargetId);
     if (!open) setOpen(true);
   }
 
+  if (!searchTargetId && openedForTarget) setOpenedForTarget(null);
   return (
     <section id={id} ref={targetRef} tabIndex={-1} className="outline-none">
       <Collapsible

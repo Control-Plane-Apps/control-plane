@@ -725,7 +725,12 @@ export function AgentMachinesView({
           />
         </SettingLine>
       )}
-      <EnvironmentRow kind={localKind} label={environmentLabel} subtitle={localSubtitle}>
+      <EnvironmentRow
+        targetId={"agent-machines/" + LOCAL_AGENT_MACHINE}
+        kind={localKind}
+        label={environmentLabel}
+        subtitle={localSubtitle}
+      >
         <PreferenceSelect
           label={environmentLabel}
           value={placement.localPreference}
@@ -746,6 +751,7 @@ export function AgentMachinesView({
         return (
           <EnvironmentRow
             key={machine.id}
+            targetId={"agent-machines/" + machine.id}
             kind={machineKind(machine.id)}
             label={machine.label}
             dimmed={!machine.enabled}
