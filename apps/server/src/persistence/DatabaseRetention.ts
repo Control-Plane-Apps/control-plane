@@ -33,6 +33,8 @@ import {
   computeRetentionCutoffIso,
   resolveDatabaseRetentionPolicy,
   type DatabaseRetentionPolicy,
+  allowsPinnedEventCompaction,
+  pinnedEventCompactionCeiling,
 } from "./DatabaseRetentionPolicy.ts";
 import {
   ATTACHMENT_CLEANUP_PROJECTOR_NAME,
@@ -2291,7 +2293,12 @@ const make = Effect.gen(function* () {
               // window, so no statement scans a whole thread or deletes more than batchRows.
               if (safeMaxSequence > 0 && !(yield* overBudget())) {
                 const bCursor = passCursors.live;
-                const pinnedIdList = Array.from(pinnedThreads.keys());
+                // Threads pinned only because they are busy or always-on (coordinators,
+                // running sessions) stay candidates: their old raw events are compacted
+                // below the latest turn, their projections are left alone.
+                const pinnedIdList = Array.from(pinnedThreads.entries())
+                  .filter(([, reasons]) => !allowsPinnedEventCompaction(reasons))
+                  .map(([threadId]) => threadId);
                 const liveCandidateFilter = sql`
                   t.deleted_at IS NULL
                   AND t.archived_at IS NULL
@@ -2369,9 +2376,12 @@ const make = Effect.gen(function* () {
                     bStopped = true;
                     break;
                   }
-                  const snapshot = pinnedThreads.has(candidate.threadId)
-                    ? null
-                    : yield* loadThreadSnapshotForHistory(candidate.threadId);
+                  const candidatePins = pinnedThreads.get(candidate.threadId);
+                  const eventsOnly = candidatePins !== undefined;
+                  const snapshot =
+                    candidatePins !== undefined && !allowsPinnedEventCompaction(candidatePins)
+                      ? null
+                      : yield* loadThreadSnapshotForHistory(candidate.threadId);
                   if (!snapshot) {
                     if (liveEventResume?.threadId === candidate.threadId) liveEventResume = null;
                     bCursor.after = candidate.threadId;
@@ -2388,11 +2398,15 @@ const make = Effect.gen(function* () {
                   const anchors =
                     resume?.anchors ?? (yield* loadLiveThreadEventAnchors(candidate.threadId));
                   let afterSequence = resume?.afterSequence ?? 0;
+                  const threadMaxSequence = eventsOnly
+                    ? Math.min(safeMaxSequence, pinnedEventCompactionCeiling(anchors))
+                    : safeMaxSequence;
                   for (;;) {
+                    if (threadMaxSequence <= 0) break;
                     const window = yield* readLiveThreadEventWindow({
                       threadId: candidate.threadId,
                       afterSequence,
-                      safeMaxSequence,
+                      safeMaxSequence: threadMaxSequence,
                       cutoffIso,
                       limit: policy.batchRows,
                       anchors,
@@ -2414,7 +2428,9 @@ const make = Effect.gen(function* () {
                   }
 
                   // Prune old non-handoff, non-unresolved-user-input, non-suppression activities.
+                  // Busy pinned threads keep every projection row.
                   while (!threadMoreRemaining) {
+                    if (eventsOnly) break;
                     const oldActivities = yield* sql<{ readonly activityId: string }>`
                       SELECT a.activity_id AS "activityId"
                       FROM projection_thread_activities AS a
@@ -2475,10 +2491,9 @@ const make = Effect.gen(function* () {
                     }
                   }
 
-                  const stripped = yield* maybeStripImportedTranscripts(
-                    candidate.threadId,
-                    cutoffIso,
-                  );
+                  const stripped = eventsOnly
+                    ? false
+                    : yield* maybeStripImportedTranscripts(candidate.threadId, cutoffIso);
                   if (stripped) {
                     strippedImportedTranscripts += 1;
                     threadDidWork = true;

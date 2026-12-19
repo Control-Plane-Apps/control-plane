@@ -95,3 +95,41 @@ export function computeRetentionCutoffIso(
         : DateTime.makeUnsafe(now.getTime());
   return DateTime.formatIso(DateTime.subtract(nowUtc, { days }));
 }
+
+/**
+ * Pin reasons that only say a thread is busy or long-lived (an always-on coordinator,
+ * a running session). A thread pinned for these reasons alone keeps its projections
+ * untouched, but its old raw orchestration_events are still compacted below its
+ * latest turn. Without this, an always-on coordinator keeps every event it ever
+ * wrote and the database grows without bound.
+ */
+export const EVENT_COMPACTABLE_PIN_REASONS: ReadonlySet<string> = new Set([
+  "active_session",
+  "active_runtime",
+  "active_coordinator",
+]);
+
+export function allowsPinnedEventCompaction(reasons: Iterable<string>): boolean {
+  let any = false;
+  for (const reason of reasons) {
+    if (!EVENT_COMPACTABLE_PIN_REASONS.has(reason)) return false;
+    any = true;
+  }
+  return any;
+}
+
+/**
+ * Highest sequence that may be compacted on an event-compactable pinned thread:
+ * strictly below its latest turn start and latest user message, so the current turn
+ * and everything after it is never touched. Returns 0 (nothing) when neither anchor exists.
+ */
+export function pinnedEventCompactionCeiling(anchors: {
+  readonly latestTurnStart: number | null;
+  readonly latestUserMessage: number | null;
+}): number {
+  const values = [anchors.latestTurnStart, anchors.latestUserMessage].filter(
+    (value): value is number => typeof value === "number" && Number.isFinite(value),
+  );
+  if (values.length === 0) return 0;
+  return Math.max(0, Math.min(...values) - 1);
+}
