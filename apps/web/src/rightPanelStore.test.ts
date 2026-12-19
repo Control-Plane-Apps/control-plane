@@ -102,6 +102,61 @@ describe("rightPanelStore", () => {
     },
   );
 
+  it("keeps a closed pull requests tab closed on revisits and after a restart", () => {
+    const store = useRightPanelStore.getState();
+    const pullRequests = { id: "pull-requests", kind: "pull-requests" } as const;
+    const reload = () => {
+      const persisted = JSON.parse(
+        JSON.stringify({ byThreadKey: useRightPanelStore.getState().byThreadKey }),
+      );
+      useRightPanelStore.setState({
+        ...migratePersistedRightPanelState(persisted),
+        userActionRevisionByThreadKey: {},
+      });
+    };
+    store.open(refA, "status");
+    store.setProactivePullRequestsKey(refA, "prs-1");
+    expect(store.openProactive(refA, pullRequests, store.getUserActionRevision(refA))).toBe(true);
+    store.closeSurface(refA, "pull-requests");
+    reload();
+
+    // The app already offered these pull requests, so a revisit does not try again.
+    expect(store.getProactivePullRequestsKey(refA)).toBe("prs-1");
+    // Even a newly linked pull request respects the close.
+    expect(store.openProactive(refA, pullRequests, store.getUserActionRevision(refA))).toBe(false);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.map(
+        (surface) => surface.id,
+      ),
+    ).toEqual(["status"]);
+
+    // The new tab sheet still opens it, and that lifts the dismissal.
+    store.open(refA, "pull-requests");
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "pull-requests",
+    );
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA)
+        .dismissedSurfaceIds ?? [],
+    ).not.toContain("pull-requests");
+  });
+
+  it("reads dismissals saved under the old device-only field", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: false,
+          activeSurfaceId: null,
+          surfaces: [],
+          dismissedDeviceSurfaceIds: ["device:nucbox:emulator-5580"],
+        },
+      },
+    });
+    expect(restored.byThreadKey[scopedThreadKey(refA)]?.dismissedSurfaceIds).toEqual([
+      "device:nucbox:emulator-5580",
+    ]);
+  });
+
   const completedDiff = { id: "diff", kind: "diff" } as const;
   const linkedPullRequest = pullRequestSurface({
     projectId: "project-a",
