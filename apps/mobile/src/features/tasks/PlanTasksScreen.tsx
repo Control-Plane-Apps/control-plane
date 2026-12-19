@@ -675,7 +675,11 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         ) : (
           <>
             {narrowed ? (
-              <TextLink label="Show all tasks" align="left" onPress={() => setBacklogFilter("all")} />
+              <TextLink
+                label="Show all tasks"
+                align="left"
+                onPress={() => setBacklogFilter("all")}
+              />
             ) : null}
             <ProposedTasks
               showHome
@@ -1071,7 +1075,10 @@ function DayDropZone(props: {
         <SectionLabel
           trailing={
             props.hovering ? (
-              <View className="rounded-full px-2.5 py-1" style={{ backgroundColor: palette.accent }}>
+              <View
+                className="rounded-full px-2.5 py-1"
+                style={{ backgroundColor: palette.accent }}
+              >
                 <Text
                   className="text-[12px] font-t3-medium"
                   style={{ color: palette.accentForeground }}
