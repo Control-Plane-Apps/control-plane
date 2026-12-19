@@ -278,7 +278,8 @@ describe("DesktopClientSettings", () => {
         yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
         yield* fileSystem.writeFileString(environment.clientSettingsPath, "{}\n");
 
-        assert.deepEqual(yield* settings.get, Option.some(yield* decodeClientSettingsJson("{}")));
+        // A document saved before features turned on by default takes the new defaults.
+        assert.deepEqual(yield* settings.get, Option.some(DEFAULT_CLIENT_SETTINGS));
       }),
     ),
   );

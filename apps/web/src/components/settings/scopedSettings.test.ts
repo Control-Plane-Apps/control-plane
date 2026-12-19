@@ -131,14 +131,14 @@ describe("scoped settings targets", () => {
   it("resolves each member's effective settings and source at project scope", () => {
     const overridden = environment("Server", {
       settings: {
-        defaultAutoPull: false,
-        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true } },
+        defaultAutoPull: true,
+        projectSettingsOverrides: { [projectId]: { defaultAutoPull: false } },
       },
     });
     const targets = resolveScopedSettingsTargets(project, [laptop, overridden]);
     expect(targets.map((target) => [target.projectId, target.settings.defaultAutoPull])).toEqual([
-      [projectId, true],
-      [laptopProjectId, false],
+      [projectId, false],
+      [laptopProjectId, true],
     ]);
     expect(scopedSettingsSource(targets, ["defaultAutoPull"])).toBe("mixed");
     expect(scopedSettingsSource([targets[0]!], ["defaultAutoPull"])).toBe("project");

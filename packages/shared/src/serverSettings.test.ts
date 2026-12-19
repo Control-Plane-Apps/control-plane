@@ -135,9 +135,11 @@ describe("serverSettings helpers", () => {
 
   it("inherits automatic pull while preserving legacy opt-ins and explicit overrides", () => {
     const projectId = ProjectId.make("project-pull");
-    expect(resolveProjectAutoPull(DEFAULT_SERVER_SETTINGS, projectId, false)).toBe(false);
-    expect(resolveProjectAutoPull(DEFAULT_SERVER_SETTINGS, projectId, true)).toBe(true);
-    const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { defaultAutoPull: true });
+    expect(resolveProjectAutoPull(DEFAULT_SERVER_SETTINGS, projectId, false)).toBe(true);
+    const off = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { defaultAutoPull: false });
+    expect(resolveProjectAutoPull(off, projectId, false)).toBe(false);
+    expect(resolveProjectAutoPull(off, projectId, true)).toBe(true);
+    const enabled = applyServerSettingsPatch(off, { defaultAutoPull: true });
     expect(resolveProjectAutoPull(enabled, projectId, false)).toBe(true);
     const overridden = applyServerSettingsPatch(enabled, {
       projectAutoPullOverrides: { [projectId]: false },
