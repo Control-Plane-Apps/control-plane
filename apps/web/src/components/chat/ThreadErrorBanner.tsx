@@ -54,7 +54,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
           <Tooltip>
             <TooltipTrigger render={<div className="line-clamp-3 text-[0.84375rem] leading-5" />}>
               <span className="me-2 font-medium text-(--bad-text)">Failed</span>
-              <span className="font-mono text-[0.78125rem]">{error}</span>
+              <span>{error}</span>
             </TooltipTrigger>
             <TooltipPopup side="top" className="max-w-96 whitespace-pre-wrap">
               {error}
