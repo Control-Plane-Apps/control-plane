@@ -31,12 +31,12 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { ServerConfig } from "../../config.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
+import { makeKeyedSemaphore, pushBoundedTurn } from "./adapterMemoryBounds.ts";
 import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import type { AntigravityAuth } from "../AntigravityAuth.ts";
 import {
@@ -167,6 +167,39 @@ interface OpenCommand {
   readonly toolCall: AcpToolCallState;
   readonly turnId: TurnId | undefined;
   readonly promoted: boolean;
+}
+
+const MAX_SETTLED_SUBAGENT_MARKERS = 256;
+
+function pruneSettledSubagents(subagents: Map<string, OpenSubagent | "finished" | "mcp">): void {
+  let settledCount = 0;
+  for (const value of subagents.values()) {
+    if (value === "finished" || value === "mcp") {
+      settledCount += 1;
+    }
+  }
+  if (settledCount <= MAX_SETTLED_SUBAGENT_MARKERS) {
+    return;
+  }
+  for (const [id, value] of subagents) {
+    if (settledCount <= MAX_SETTLED_SUBAGENT_MARKERS) {
+      return;
+    }
+    if (value === "finished" || value === "mcp") {
+      subagents.delete(id);
+      settledCount -= 1;
+    }
+  }
+}
+
+function markSettledSubagent(
+  subagents: Map<string, OpenSubagent | "finished" | "mcp">,
+  id: string,
+  marker: "finished" | "mcp",
+): void {
+  subagents.delete(id);
+  subagents.set(id, marker);
+  pruneSettledSubagents(subagents);
 }
 
 interface OpenSubagent {
@@ -334,8 +367,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const ownerScope = yield* Effect.scope;
   const makeNativeLoggers = yield* makeAcpNativeLoggerFactory();
   const sessions = new Map<ThreadId, SessionContext>();
-  const locks = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
-  const turnQueues = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
+  const locks = makeKeyedSemaphore<ThreadId>();
+  const turnQueues = makeKeyedSemaphore<ThreadId>();
   const events = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const randomId = crypto.randomUUIDv4.pipe(
@@ -356,23 +389,11 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const emit = (event: ProviderRuntimeEvent) => PubSub.publish(events, event).pipe(Effect.asVoid);
 
   const withThreadLock = <A, E, R>(threadId: ThreadId, task: Effect.Effect<A, E, R>) =>
-    SynchronizedRef.modifyEffect(locks, (current) => {
-      const existing = current.get(threadId);
-      if (existing) return Effect.succeed([existing, current] as const);
-      return Semaphore.make(1).pipe(
-        Effect.map((lock) => [lock, new Map(current).set(threadId, lock)] as const),
-      );
-    }).pipe(Effect.flatMap((lock) => lock.withPermit(task)));
+    locks.withPermit(threadId, task);
 
   /** One turn per thread at a time; later sends wait in arrival order. */
   const withTurnQueue = <A, E, R>(threadId: ThreadId, task: Effect.Effect<A, E, R>) =>
-    SynchronizedRef.modifyEffect(turnQueues, (current) => {
-      const existing = current.get(threadId);
-      if (existing) return Effect.succeed([existing, current] as const);
-      return Semaphore.make(1).pipe(
-        Effect.map((queue) => [queue, new Map(current).set(threadId, queue)] as const),
-      );
-    }).pipe(Effect.flatMap((queue) => queue.withPermit(task)));
+    turnQueues.withPermit(threadId, task);
 
   const requireSession = (threadId: ThreadId) => {
     const context = sessions.get(threadId);
@@ -450,6 +471,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           });
           context.subagents.set(id, "finished");
         }
+        pruneSettledSubagents(context.subagents);
       }),
     );
 
@@ -481,6 +503,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             context.disconnected ? "Antigravity process stopped." : undefined,
           );
           context.subagents.clear();
+          context.turns.length = 0;
           yield* emit({
             type: "session.exited",
             ...(yield* stamp),
@@ -665,7 +688,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             if (tracked === "finished") return;
             const kind = classifyAntigravitySubagentToolCall(toolCall, event.rawPayload);
             const isMcp = tracked === "mcp" || kind === "mcp";
-            if (isMcp) context.subagents.set(toolCall.toolCallId, "mcp");
+            if (isMcp) markSettledSubagent(context.subagents, toolCall.toolCallId, "mcp");
             const subagent = tracked === "mcp" ? undefined : tracked;
             if (!isMcp && (subagent || kind === "subagent")) {
               const turnId = subagent?.turnId ?? context.activeTurnId;
@@ -692,7 +715,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                     ...(summary ? { summary } : {}),
                   },
                 });
-                context.subagents.set(toolCall.toolCallId, "finished");
+                markSettledSubagent(context.subagents, toolCall.toolCallId, "finished");
               } else if (context.activeTurnId === undefined && toolCall.status === "completed") {
                 yield* emit({
                   type: "task.updated",
@@ -707,7 +730,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                     timelineBypass: true,
                   },
                 });
-                context.subagents.set(toolCall.toolCallId, "finished");
+                markSettledSubagent(context.subagents, toolCall.toolCallId, "finished");
               } else {
                 // start_subagent returns after launching a batch. Its output is
                 // the launch description, not a child result or completion.
@@ -1217,9 +1240,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           threadId: input.threadId,
         });
       }
-      const record = context.turns.find((turn) => turn.id === launch.turn.turnId);
-      if (record) record.items.push(result);
-      else context.turns.push({ id: launch.turn.turnId, items: [result] });
+      if (!context.turns.some((turn) => turn.id === launch.turn.turnId)) {
+        pushBoundedTurn(context.turns, { id: launch.turn.turnId, items: [] });
+      }
       yield* context.promptLock.withPermit(
         finishTurn(launch.turn, {
           state: result.stopReason === "cancelled" ? "cancelled" : "completed",
