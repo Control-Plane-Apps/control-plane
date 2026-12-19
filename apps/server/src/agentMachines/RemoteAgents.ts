@@ -67,7 +67,7 @@ import {
 
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
-  capacityDeferred: Schema.optional(Schema.Literals([true, "publication"])),
+  capacityDeferred: Schema.optional(Schema.Literal(true)),
   lifecycleRefused: Schema.optionalKey(Schema.Literal(true)),
   turnRefused: Schema.optionalKey(Schema.Literal(true)),
   /**

@@ -121,7 +121,7 @@ const readFailed = (cause: unknown) =>
 
 // A launch refused for memory. The caller can retry the same create later.
 class CapacityWait extends AgentToolFailedError {}
-const capacityFailure = (detail: string, wake?: true | "publication") =>
+const capacityFailure = (detail: string, wake?: true) =>
   wake ? new CapacityWait({ detail }) : new AgentToolFailedError({ detail });
 const isCapacityWait = Schema.is(Schema.instanceOf(CapacityWait));
 

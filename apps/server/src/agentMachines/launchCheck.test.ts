@@ -19,6 +19,7 @@ import {
   parseVmStat,
   parseVmstatSwap,
   psiPressure,
+  readLinux,
 } from "./launchCheck.ts";
 
 const GiB = 1024 ** 3;
@@ -149,6 +150,41 @@ describe("readers", () => {
       path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
     assert.strictEqual(await cgroupHeadroom(read), GiB);
     assert.isUndefined(await cgroupHeadroom(() => Promise.resolve("0::/\n")));
+  });
+
+  it("admits a roomy Linux host from meminfo, PSI, vmstat and its cgroup alone", async () => {
+    // Office-1 on December 18: 47 GB MemAvailable, quiet PSI, Windows showing 9 GB free.
+    const service = "/system.slice/control-plane-agent.service";
+    const files: Record<string, string> = {
+      "/proc/meminfo": "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
+      "/proc/pressure/memory":
+        "some avg10=0.40 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+      "/proc/vmstat": "pswpin 120\npswpout 80\n",
+      "/proc/self/cgroup": `0::${service}\n`,
+      [`/sys/fs/cgroup${service}/memory.max`]: String(55 * GiB),
+      [`/sys/fs/cgroup${service}/memory.current`]: String(6 * GiB),
+      "/sys/fs/cgroup/system.slice/memory.max": "max\n",
+    };
+    const reads: string[] = [];
+    const read = (path: string) => {
+      reads.push(path);
+      return path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
+    };
+    const memory = await readLinux(read, 1);
+    assert.deepStrictEqual(memory, {
+      kind: "linux",
+      totalBytes: 65536000 * 1024,
+      availableBytes: 49283072 * 1024,
+      pressure: "normal",
+      pressureDetail: "PSI some 0.4%, full 0%",
+      swapBytesPerSecond: 0,
+    });
+    assert.isTrue(decideLaunch(memory, "Office-1", GiB / 2).ok);
+    for (const path of reads)
+      assert.match(
+        path,
+        /^\/proc\/(meminfo|pressure\/memory|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//,
+      );
   });
 
   it("parses macOS vm_stat and pressure levels", () => {

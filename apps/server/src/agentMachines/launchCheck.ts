@@ -190,16 +190,23 @@ export async function cgroupHeadroom(
 const readText = (path: string) => NodeFSP.readFile(path, "utf8");
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function readLinux(): Promise<HostMemory> {
+/**
+ * Linux reads only meminfo, memory PSI, vmstat and the cgroup files on this
+ * process's path. Nothing from Windows or any published sample is consulted.
+ */
+export async function readLinux(
+  read: (path: string) => Promise<string> = readText,
+  interval = SWAP_INTERVAL_MS,
+): Promise<HostMemory> {
   const [meminfo, psi, before] = await Promise.all([
-    readText("/proc/meminfo").then(parseMeminfo),
+    read("/proc/meminfo").then(parseMeminfo),
     // Kernels without PSI cannot report pressure; swap and the cushion still apply.
-    readText("/proc/pressure/memory").then(parsePsi, () => undefined),
-    readText("/proc/vmstat").then(parseVmstatSwap),
+    read("/proc/pressure/memory").then(parsePsi, () => undefined),
+    read("/proc/vmstat").then(parseVmstatSwap),
   ]);
-  const headroom = await cgroupHeadroom();
-  await sleep(SWAP_INTERVAL_MS);
-  const after = parseVmstatSwap(await readText("/proc/vmstat"));
+  const headroom = await cgroupHeadroom(read);
+  await sleep(interval);
+  const after = parseVmstatSwap(await read("/proc/vmstat"));
   return {
     kind: "linux",
     totalBytes: meminfo.totalBytes,
@@ -207,7 +214,7 @@ async function readLinux(): Promise<HostMemory> {
       headroom === undefined ? meminfo.availableBytes : Math.min(meminfo.availableBytes, headroom),
     pressure: psi ? psiPressure(psi) : "normal",
     ...(psi ? { pressureDetail: `PSI some ${psi.some}%, full ${psi.full}%` } : {}),
-    swapBytesPerSecond: ((after - before) * 4096 * 1000) / SWAP_INTERVAL_MS,
+    swapBytesPerSecond: ((after - before) * 4096 * 1000) / interval,
   };
 }
 
