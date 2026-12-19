@@ -275,6 +275,10 @@
       "types": "./src/relayTracing.ts",
       "import": "./src/relayTracing.ts"
     },
+    "./browserAddress": {
+      "types": "./src/browserAddress.ts",
+      "import": "./src/browserAddress.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"
