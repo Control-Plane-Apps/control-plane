@@ -493,10 +493,7 @@ export function ComposerSettings(props: {
               }}
             >
               <span className={labelClass}>Branch</span>
-              <span
-                className={cn(valueClass, "font-mono text-[13px]")}
-                title={checkout.branch ?? undefined}
-              >
+              <span className={cn(valueClass, "font-mono text-[13px]")}>
                 {checkout.branch ?? (checkout.onOpenBranch ? "Choose branch" : "Unavailable")}
               </span>
               <RowChevron disabled={!checkout.onOpenBranch} />
