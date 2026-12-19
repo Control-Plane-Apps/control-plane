@@ -113,10 +113,14 @@ const macbook: ScriptedMachine = {
           startedNow: true,
         };
       case "thread.find":
+        if ((input as { ref: string }).ref === "office-worker")
+          return { matches: [{ threadId: "office-worker", title: "Worker" }] };
         return (input as { ref: string }).ref === "Hometrace"
           ? { matches: [{ threadId: "ht-coord", title: "Hometrace" }] }
           : { matches: [] };
       case "thread.send":
+        if ((input as { threadId: string }).threadId === "office-worker")
+          return { threadId: "office-worker", threadTitle: "Worker", queued: false };
         return (input as { threadId: string }).threadId === "remote-assistant"
           ? { threadId: "remote-assistant", threadTitle: "Assistant", queued: false }
           : { threadId: "ht-coord", threadTitle: "Hometrace", queued: true };
@@ -440,6 +444,25 @@ describe("the Assistant across servers", () => {
           },
         ]);
         expect(tracked).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("resolves an uncached exact linked worker id only for the Assistant", () =>
+    run(
+      Effect.gen(function* () {
+        yield* adoptHuman(LOCAL_COORD);
+        yield* adoptHuman(ASSISTANT);
+        const input = { threadId: "office-worker", message: "Status?" };
+        yield* send(LOCAL_COORD, input).pipe(Effect.flip);
+        expect(scripted.calls).toEqual([]);
+        yield* send(ASSISTANT, { ...input, threadId: "Hometrace" }).pipe(Effect.flip);
+        expect(yield* send(ASSISTANT, input)).toMatchObject({ threadId: "office-worker" });
+        expect(scripted.calls.map((c) => c.op)).toEqual([
+          "thread.find",
+          "thread.find",
+          "thread.send",
+        ]);
       }),
     ),
   );

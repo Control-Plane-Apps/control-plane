@@ -76,7 +76,7 @@ export const ThreadSendInput = Schema.Struct({
   followUp: Schema.optional(
     Schema.String.check(Schema.isPattern(followUpPattern)).annotate({
       description:
-        "Only after a fresh completed result, with exact threadId and the standard continuation message. Report capacity-ready, review-ready, verification-ready or missing-field:fieldName (e.g. missing-field:firstMessageId). Never adds permission.",
+        "Use the exact managed threadId and include your follow-up content after a verified report. Report capacity-ready, review-ready, verification-ready or missing-field:fieldName (e.g. missing-field:firstMessageId). Never adds permission.",
     }),
   ),
   approvedPhaseId: Schema.optional(
@@ -234,7 +234,7 @@ const SubmitBacklogTool = Tool.make("cp_agent_submit_backlog", {
   .annotate(Tool.OpenWorld, false);
 
 const SendThreadMessageTool = Tool.make("cp_thread_send", {
-  description: `Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. Coordinator requests for managed workers go to their manager. Use cp_agent_message for peer coordination only. Only after a verified child report or a delivery that recovered from a capacity refusal, if already approved work remains, use the exact threadId and message "${resumeAssignment}" once per verified result. For new evidence or another resolved wait set followUp. An observation or generic reply alone never authorizes continuation. Check receipts first. Never retry an uncertain send. threadTitle "Assistant" reaches the user's Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.`,
+  description: `Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. Coordinator requests for managed workers go to their manager. Answer a managed child once on its verified report using normal wording. Send follow-up content with the exact threadId and followUp for new evidence. To resume after a recovered wait without additional content use "${resumeAssignment}". Replies stay within the current assignment and grant no new permissions. Check receipts first. Never retry an uncertain send. threadTitle "Assistant" reaches the user's Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.`,
   parameters: ThreadSendInput,
   success: ThreadSendResult,
   failure: ThreadSendToolError,

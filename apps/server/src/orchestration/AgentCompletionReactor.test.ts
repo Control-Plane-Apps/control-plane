@@ -3662,7 +3662,7 @@ describe("Causal agent replies", () => {
         yield* f.finishTurn(f.worker, T("edit"), "Edited");
         yield* f.withReactor(() => Effect.void);
         yield* f.beginTurn(COORDINATOR, T("result"));
-        yield* f.send(COORDINATOR, f.worker, "Revise").pipe(Effect.flip);
+        yield* f.send(COORDINATOR, f.worker, "Edit").pipe(Effect.flip);
         yield* f.edit(T("edit"));
         yield* f.send(COORDINATOR, f.worker, "Revise");
         yield* f.endTurn(COORDINATOR, T("result"), "Sent");

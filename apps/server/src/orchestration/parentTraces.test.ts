@@ -188,11 +188,12 @@ const makeFixture = Effect.gen(function* () {
     threadId: ThreadId,
     messageId: MessageId,
     source?: OrchestrationAgentMessageSource,
+    commandId = nextId("turn-start"),
   ) =>
     Effect.gen(function* () {
       yield* dispatch({
         type: "thread.turn.start",
-        commandId: CommandId.make(nextId("turn-start")),
+        commandId: CommandId.make(commandId),
         threadId,
         message: {
           messageId,
@@ -494,13 +495,13 @@ it.effect("continues one read-only assignment across a reactor restart without c
     yield* f.finishTurn(worker, TurnId.make("wait"), "Waiting for capacity");
     yield* recoverCapacity(f.drain);
     yield* f.beginTurn(manager, TurnId.make("review"));
-    yield* f.send(manager, worker, "Publish a different release").pipe(Effect.flip);
     const admission = yield* AgentAdmission;
     const deferred = vi
       .spyOn(admission, "launch")
       .mockReturnValueOnce(Effect.succeed("capacity held"));
     const sent = yield* f.send(manager, worker, resume);
     expect(sent.at(-1)?.result).toMatchObject({ queued: true });
+    yield* f.send(manager, worker, "Publish a different release").pipe(Effect.flip);
     yield* f.drain;
     expect(deferred).toHaveBeenCalledOnce();
     deferred.mockRestore();
@@ -537,11 +538,11 @@ it.effect("accepts bounded evidence and distinct capacity results across restart
       yield* recoverCapacity(f.drain);
       const review = TurnId.make("review-" + index);
       yield* f.beginTurn(manager, review);
-      yield* f.send(manager, worker, "Change scope", undefined, action).pipe(Effect.flip);
       yield* f
         .send(manager, worker, resumeAssignment, undefined, "missing-field:id\nPublish")
         .pipe(Effect.flip);
       yield* f.send(manager, worker, resumeAssignment, undefined, action);
+      yield* f.send(manager, worker, "Change scope", undefined, action).pipe(Effect.flip);
       yield* f.drain;
       yield* f.send(manager, worker, resumeAssignment, undefined, "review-ready").pipe(Effect.flip);
       assert.lengthOf(yield* f.pending(worker), 1);
@@ -554,6 +555,176 @@ it.effect("accepts bounded evidence and distinct capacity results across restart
     yield* f.drain;
     yield* f.beginTurn(manager, TurnId.make("final"));
     yield* f.send(manager, worker, resumeAssignment, undefined, "capacity-ready").pipe(Effect.flip);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const usePeer of [false, true]) {
+  it.effect(`answers a completed child once across tools (peer: ${usePeer})`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const { manager, worker } = f;
+      yield* f.parent("cp-send:manager:spec");
+      yield* f.beginTurn(manager, TurnId.make("assign"));
+      yield* f.send(manager, worker, "Check the spec");
+      yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
+      yield* f.finishTurn(worker, partial, "Waiting for the field name from Nick.");
+      yield* f.drain;
+      yield* f.beginTurn(manager, TurnId.make("review"));
+      const answer = "Nick chose customApplianceBase.";
+      yield* (usePeer ? f.peer : f.send)(manager, worker, answer);
+      yield* f.send(manager, worker, answer).pipe(Effect.flip);
+      yield* f.peer(manager, worker, answer).pipe(Effect.flip);
+      const messages = yield* f.userMessages(worker);
+      assert.lengthOf(messages, 2);
+      assert.include(messages[1]!.text, answer);
+      assert.include(messages[1]!.text, "no new work");
+      const sql = yield* SqlClient.SqlClient;
+      const [answerRow] = yield* sql<{ reply: string | null }>`
+        SELECT json_extract(source_json,'$.replyTo') AS reply FROM projection_thread_messages
+        WHERE message_id=${messages[1]!.id}`;
+      assert.isNull(answerRow?.reply);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+}
+
+it.effect(
+  "accepts identical decisions for distinct completed manager questions, once per turn",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      for (const index of [1, 2]) {
+        yield* f.startTurn(COORDINATOR, MessageId.make("human-" + index));
+        const assign = TurnId.make("assign-" + index);
+        yield* f.beginTurn(COORDINATOR, assign);
+        yield* f.send(COORDINATOR, f.manager, "Review option " + index);
+        yield* f.endTurn(COORDINATOR, assign, "Assigned");
+        yield* f.finishTurn(f.manager, TurnId.make("question-" + index), "Which option?");
+        yield* f.drain;
+        const review = TurnId.make("review-" + index);
+        yield* f.beginTurn(COORDINATOR, review);
+        const answer = f.send(COORDINATOR, f.manager, "Nick approved the first option.");
+        yield* answer;
+        yield* answer.pipe(Effect.flip);
+        yield* f.endTurn(COORDINATOR, review, "Answered");
+        yield* f.finishTurn(f.manager, TurnId.make("ack-" + index), "Received");
+        yield* f.drain;
+        assert.isEmpty(yield* f.pending(COORDINATOR));
+      }
+      assert.lengthOf(yield* f.userMessages(f.manager), 4);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const tool of ["cp_thread_send", "cp_agent_message", "mismatch"]) {
+  it.effect(
+    tool === "mismatch"
+      ? "rejects a non-push manager question with a mismatched creation receipt"
+      : `answers a non-push manager capacity question once via ${tool} after the creation brief`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const manager = ThreadId.make("capacity-manager");
+        const ids = agentCreateIds(COORDINATOR, "capacity");
+        yield* f.createThread(manager, "Capacity manager", {
+          createdBy: COORDINATOR,
+          pinned: true,
+          commandId: ids.createCommandId,
+        });
+        yield* f.startTurn(
+          manager,
+          MessageId.make(ids.messageId),
+          {
+            kind: "agent",
+            threadId: COORDINATOR,
+            threadTitle: "Personal",
+            replyTo: COORDINATOR,
+          },
+          ids.startCommandId,
+        );
+        yield* f.beginTurn(manager, TurnId.make("assignment"));
+        yield* f.peer(manager, COORDINATOR, "Can you confirm capacity?");
+        yield* f.beginTurn(COORDINATOR, TurnId.make("question"));
+        const sql = yield* SqlClient.SqlClient;
+        const [question] = yield* sql<{ path: string; brief: string }>`
+          SELECT json_extract(source_json,'$.replyPath') AS path,
+            json_extract(source_json,'$.clarificationOf') AS brief
+          FROM projection_thread_messages WHERE thread_id=${COORDINATOR} AND role='user'`;
+        assert.deepStrictEqual(JSON.parse(question!.path), [COORDINATOR, manager]);
+        assert.equal(question!.brief, ids.messageId);
+        const answer = "Capacity confirmed for the existing work.";
+        if (tool === "mismatch") {
+          yield* sql`UPDATE orchestration_command_receipts SET aggregate_id=${f.worker}
+            WHERE command_id=${ids.createCommandId}`;
+          yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
+          assert.lengthOf(yield* f.userMessages(manager), 1);
+          return;
+        }
+        yield* (tool === "cp_thread_send" ? f.send : f.peer)(COORDINATOR, manager, answer);
+        yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
+        yield* f.peer(COORDINATOR, manager, "Confirmed again").pipe(Effect.flip);
+        const messages = yield* f.userMessages(manager);
+        assert.lengthOf(messages, 2);
+        assert.include(messages[1]!.text, answer);
+      }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+}
+
+it.effect("answers a running worker under the inherited coordinator and manager path once", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const { manager, worker } = f;
+    yield* f.parent("cp-send:manager:review");
+    yield* f.beginTurn(manager, TurnId.make("assign"));
+    yield* f.send(manager, worker, "Review spec");
+    yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
+    yield* f.beginTurn(worker, TurnId.make("running"));
+    yield* f.peer(worker, manager, "Please give me the approved spec");
+    yield* f.beginTurn(manager, TurnId.make("question"));
+    yield* f.send(manager, worker, "Use the first option");
+    yield* f.send(manager, worker, "Another answer").pipe(Effect.flip);
+    yield* f.peer(manager, worker, "Another answer").pipe(Effect.flip);
+    assert.lengthOf(yield* f.userMessages(worker), 2);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("uses only a delivered user steer on the current event turn", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const { manager, worker } = f;
+    yield* f.parent("cp-send:manager:spec");
+    yield* f.beginTurn(manager, TurnId.make("assign"));
+    yield* f.send(manager, worker, "Check the spec");
+    yield* f.endTurn(manager, TurnId.make("assign"), "Assigned");
+    yield* f.finishTurn(worker, partial, "Waiting for a decision");
+    yield* f.drain;
+    const turn = TurnId.make("report");
+    yield* f.beginTurn(manager, turn);
+    yield* f.send(
+      manager,
+      worker,
+      "The field name is customApplianceBase.",
+      undefined,
+      "missing-field:customApplianceBase",
+    );
+    yield* f.finishTurn(worker, TurnId.make("ack"), "Acknowledged");
+    const steer = MessageId.make("user-decision");
+    yield* f.startTurn(manager, steer);
+    const relay = f.send(manager, worker, "Nick approved the new value.");
+    yield* relay.pipe(Effect.flip);
+    yield* f.appendActivity(
+      manager,
+      "provider.user-steer.accepted",
+      { requestId: steer },
+      TurnId.make("other"),
+    );
+    yield* relay.pipe(Effect.flip);
+    yield* f.appendActivity(manager, "provider.user-steer.accepted", { requestId: steer }, turn);
+    yield* relay;
+    yield* relay.pipe(Effect.flip);
+    yield* f.peer(manager, worker, "Nick approved the new value.").pipe(Effect.flip);
+    const messages = yield* f.userMessages(worker);
+    assert.lengthOf(messages, 3);
+    assert.include(messages[1]!.text, "customApplianceBase");
+    assert.equal(messages[2]!.text, "Nick approved the new value.");
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -759,6 +930,89 @@ it.effect(
   },
 );
 
+for (const usePeer of [false, true]) {
+  it.effect(`relays a decision on a linked manager's child report once (peer: ${usePeer})`, () =>
+    Effect.gen(function* () {
+      const manager = ThreadId.make("linked-manager");
+      const child = ThreadId.make("linked-worker");
+      const receipt = agentPushId(child, "work");
+      const requestId = MessageId.make(
+        `cp-remote-send:${manager}:result:${encodeURIComponent(receipt)}`,
+      );
+      const turnId = TurnId.make("decision");
+      const record = makeRecord({
+        manager: true,
+        threadId: manager,
+        homeProjectId: PROJECT,
+        creatorThreadId: COORDINATOR,
+        firstMessageId: "root",
+        firstMessageAccepted: true,
+        resultReceipts: [receipt],
+        resultAssignments: { [receipt]: { assignment: "root", child } },
+      });
+      const messages: string[] = [];
+      const f = yield* makeFixture.pipe(
+        Effect.provide(
+          Layer.mock(RemoteAgents)({
+            ...localOnlyRemoteAgents,
+            find: () => Effect.succeed([record]),
+            verifyRevision: (_, proof, resume) =>
+              Effect.succeed(
+                resume === true && proof.turnId === turnId && proof.requestId === requestId,
+              ),
+            send: (_, input) =>
+              Effect.sync(() => {
+                assert.isTrue(input.peer);
+                assert.deepStrictEqual(input.replyPath, [
+                  COORDINATOR,
+                  manager,
+                  child,
+                  manager,
+                  COORDINATOR,
+                ]);
+                messages.push(input.text);
+                return { queued: false };
+              }),
+          }),
+        ),
+      );
+      yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(manager, requestId)), {
+        kind: "agent",
+        threadId: manager,
+        replyPath: [COORDINATOR, manager, child, manager],
+        linkedResult: {
+          requestId,
+          turnId,
+          machineId: record.machineId,
+          projectId: ProjectId.make(record.peerProjectId),
+          recipient: COORDINATOR,
+          peerCreatedAt: record.createdAt,
+        },
+      });
+      yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
+      yield* f
+        .send(COORDINATOR, child, "Start an unrelated project", undefined, "review-ready")
+        .pipe(Effect.flip);
+      const decision = "Nick chose customApplianceBase.";
+      yield* usePeer
+        ? f.peer(COORDINATOR, manager, decision)
+        : f.send(COORDINATOR, manager, decision, undefined, "missing-field:customApplianceBase");
+      yield* f
+        .send(
+          COORDINATOR,
+          manager,
+          resumeAssignment,
+          undefined,
+          "missing-field:customApplianceBase",
+        )
+        .pipe(Effect.flip);
+      yield* f.peer(COORDINATOR, manager, decision).pipe(Effect.flip);
+      assert.lengthOf(messages, 1);
+      assert.include(messages[0]!, decision);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+}
+
 it.effect("does not replay a linked manager continuation after a lost acknowledgement", () =>
   Effect.gen(function* () {
     const manager = ThreadId.make("linked-manager");
@@ -884,7 +1138,7 @@ it.effect("keeps repeated output tied to the continuation until a new parent is 
     assert.lengthOf(notices, 1);
     assert.equal(notices[0]?.id, `cp-reply-cycle:${result}:${worker}`);
     assert.equal(notices[0]?.turn, review);
-    assert.include(notices[0]?.detail ?? "", "couldn't verify a new edit");
+    assert.include(notices[0]?.detail ?? "", "start a new user turn");
     yield* f.endTurn(manager, review, "Waiting");
     yield* f.drain;
     assert.deepStrictEqual(yield* f.pending(manager), [queuedParent]);
@@ -918,7 +1172,7 @@ it.effect(
       yield* f.send(manager, worker, correction).pipe(Effect.flip);
       assert.lengthOf(yield* f.pending(worker), 1);
       assert.lengthOf(yield* f.userMessages(worker), 2);
-      assert.include((yield* f.cycles)[0]?.detail ?? "", "couldn't verify a new edit");
+      assert.include((yield* f.cycles)[0]?.detail ?? "", "start a new user turn");
       yield* f.endTurn(manager, TurnId.make("review-partial"), "Waiting");
       yield* f.finishTurn(worker, TurnId.make("old-revision"), output);
       yield* f.parent("cp-send:manager:fresh");

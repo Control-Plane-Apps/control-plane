@@ -2676,6 +2676,35 @@ const make = Effect.gen(function* () {
       }),
       "provider",
     ).pipe(
+      Effect.tap((accepted) => {
+        // A same-turn steer leaves projection_turns.pending_message_id on
+        // the original prompt. Record only an acknowledged user message.
+        if (
+          !thread.session?.activeTurnId ||
+          accepted.turnId !== thread.session.activeTurnId ||
+          accepted.threadId !== thread.id ||
+          message.source?.kind === "agent"
+        )
+          return Effect.void;
+        return Effect.gen(function* () {
+          const createdAt = DateTime.formatIso(yield* DateTime.now);
+          yield* orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: yield* serverCommandId("user-steer"),
+            threadId: thread.id,
+            createdAt,
+            activity: {
+              id: yield* serverEventId(),
+              kind: "provider.user-steer.accepted",
+              tone: "info",
+              summary: "User message delivered to the active turn",
+              turnId: accepted.turnId,
+              createdAt,
+              payload: { requestId: message.id },
+            },
+          });
+        }).pipe(Effect.ignore({ log: true, message: "Failed to record user steer" }));
+      }),
       Effect.tap(
         () =>
           sendTurnRequest.value.acknowledgeRotation?.pipe(

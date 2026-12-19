@@ -30,6 +30,7 @@ import { AgentListResult } from "../mcp/toolkits/agents/tools.ts";
 import { unlinkedReach, type ReachShape } from "./Reach.ts";
 import {
   agentDeliveryStartId,
+  assignmentAnswer,
   capacityWaitId,
   followUpMessage,
 } from "../orchestration/agentProtocol.ts";
@@ -301,6 +302,53 @@ it.effect("requires the local worker wait and later admission for the exact assi
     yield* receipt(agentDeliveryStartId(assignment), 5);
     yield* send;
     expect(f.commands).toMatchObject([{ type: "thread.message.user.append", threadId: child.id }]);
+  }),
+);
+
+it.effect("checks the placed manager's assignment before answering a completed worker", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    f.finishWorker();
+    const threadId = ThreadId.make("linked-child");
+    const push = "cp-push:linked-child:assignment";
+    const send = f.call(
+      request({
+        op: "send",
+        input: {
+          threadId,
+          message: assignmentAnswer("Nick chose customApplianceBase."),
+          replyPath: [manager.id, threadId, manager.id],
+        },
+      }),
+    );
+    f.change({
+      firstMessageId: "root",
+      firstMessageAccepted: true,
+      inFlight: {
+        messageId: "cp-remote-send:manager:result:" + encodeURIComponent(push),
+        replyTo: "coordinator",
+        sentAt: TEST_NOW,
+        baselineTurnId: null,
+        suppressed: false,
+        replyPath: [manager.id, threadId],
+      },
+      resultReceipts: [push],
+      resultPlacements: {
+        [push]: {
+          threadId,
+          machineId: "linked-worker",
+          peerProjectId: "peer-project",
+          createdAt: TEST_NOW,
+          peerCreatedAt: TEST_NOW,
+        },
+      },
+    });
+    expect((yield* Effect.result(send))._tag).toBe("Failure");
+    f.change({ resultAssignments: { [push]: { assignment: "root", child: threadId } } });
+    yield* send;
+    f.change({ waitId: "hold" });
+    expect((yield* Effect.result(send))._tag).toBe("Failure");
+    expect(f.sent).toEqual([threadId]);
   }),
 );
 

@@ -725,6 +725,7 @@ for (const { manager, answered } of [
 
 for (const variant of [
   "direct",
+  "bridge finishing",
   "child",
   "ABA",
   "recreated",
@@ -742,7 +743,11 @@ for (const variant of [
     const child = variant === "child";
     const retry = variant.endsWith("retry");
     const mixed = variant.startsWith("mixed");
-    const delayed = variant !== "direct" && !child && variant !== "single retry";
+    const delayed =
+      variant !== "bridge finishing" &&
+      variant !== "direct" &&
+      !child &&
+      variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
     let afterRead: Effect.Effect<void> = Effect.void;
     const machines = {
@@ -982,6 +987,21 @@ for (const variant of [
           mixed ? "multiple results" : "Cannot verify this result",
         );
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
+        return;
+      }
+      if (variant === "bridge finishing") {
+        yield* store.put({ ...initial, inFlight: { ...initial.inFlight!, messageId: "new-work" } });
+        yield* Effect.flip(remove);
+        yield* store.put(initial);
+        afterRead = store
+          .put({ ...initial, inFlight: null, lastPhase: "completed" })
+          .pipe(Effect.orDie);
+        yield* core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          { id: "work", kind: "done" },
+          "finished",
+        );
+        assert.isEmpty((yield* core.list(PROJECT)).statuses);
         return;
       }
       const original = Option.getOrThrow(yield* store.get(manager));
