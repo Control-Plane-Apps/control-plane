@@ -43,6 +43,10 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   { key: "mod++", command: "preview.zoomIn", when: "previewFocus" },
   { key: "mod+-", command: "preview.zoomOut", when: "previewFocus" },
   { key: "mod+0", command: "preview.resetZoom", when: "previewFocus" },
+  // Listed after diff.toggle and rightPanel.toggle so they win while the
+  // browser has focus; the later matching rule takes the key.
+  { key: "mod+d", command: "preview.bookmark", when: "previewFocus" },
+  { key: "mod+alt+b", command: "preview.bookmarks", when: "previewFocus" },
   { key: "mod+k", command: "commandPalette.toggle", when: "!terminalFocus" },
   { key: "mod+p", command: "filePicker.toggle", when: "!terminalFocus" },
   { key: "mod+shift+f", command: "projectSearch.toggle", when: "!terminalFocus" },

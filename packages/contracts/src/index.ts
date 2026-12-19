@@ -45,6 +45,7 @@ export * from "./agentSessions.ts";
 export * from "./assets.ts";
 export * from "./review.ts";
 export * from "./browserImport.ts";
+export * from "./browserBookmarks.ts";
 export * from "./browserProfile.ts";
 export * from "./agentPlacement.ts";
 export * from "./globalInstructions.ts";

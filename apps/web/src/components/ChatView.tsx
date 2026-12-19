@@ -210,6 +210,7 @@ import {
 import { previewRuntimeTabId } from "../browser/previewRuntimeTabId";
 import { BrowserSettingsReadError } from "../browser/openFileInPreview";
 import { addBrowserSurface } from "./preview/addBrowserSurface";
+import { BookmarksSurface } from "./preview/bookmarks/BookmarksPage";
 import { closePreviewSession } from "./preview/closePreviewSession";
 import { ThreadPreviewMiniPlayer } from "./preview/ThreadPreviewMiniPlayer";
 import { subscribePreviewAction } from "./preview/previewActionBus";
@@ -10352,6 +10353,8 @@ export default function ChatView(props: ChatViewProps) {
       renderedRightPanelSurface?.kind === "open-in" ||
       (renderedRightPanelSurface?.kind === "add-action" && !projectTools) ? (
       <p className="p-4 text-muted-foreground text-sm">Unavailable in this workspace.</p>
+    ) : renderedRightPanelSurface?.kind === "bookmarks" && activeThreadRef ? (
+      <BookmarksSurface threadRef={activeThreadRef} />
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
     ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
