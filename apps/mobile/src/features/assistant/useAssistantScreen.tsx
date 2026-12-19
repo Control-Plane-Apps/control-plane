@@ -25,6 +25,7 @@ import { ProjectMark } from "../../components/ProjectMark";
 import { formatElapsed } from "../status/projectStatus.logic";
 import { AssistantMark } from "./AssistantMark";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
+import { phoneMenuHeaderItem } from "../layout/phone-menu-header-item";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { AssistantBoardSections } from "./AssistantBoardSections";
 import {
@@ -294,11 +295,8 @@ export function useAssistantScreen<
     }
     const iosLeftItems: NativeStackHeaderItem[] = isIPhone
       ? [
-          withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
-            type: "button",
-            label: "",
+          phoneMenuHeaderItem({
             accessibilityLabel: "Assistant menu",
-            icon: { type: "sfSymbol", name: "line.3.horizontal" },
             identifier: "assistant-menu",
             onPress: () => setMenuOpen(true),
           }),
