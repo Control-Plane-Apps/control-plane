@@ -8,7 +8,7 @@ import { cardAge, homeCards } from "./assistantTodayHome.logic";
 // Today it is the Assistant home (Desk-Assistant board): a centered greeting
 // and up to three cards for what needs the user, with the morning brief in
 // the Assistant's card when no questions wait. It also covers the Today
-// conversation each time it opens, until Show earlier chats.
+// conversation when the user opens it after being away (showsTodayHome).
 
 export interface AssistantTodayEmptyProps {
   /** Today (the coordinator thread) or another channel. */

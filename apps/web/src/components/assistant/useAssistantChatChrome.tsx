@@ -18,7 +18,7 @@ import {
 } from "@t3tools/contracts";
 import { describeCadence } from "@t3tools/shared/schedules";
 import { useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { setComposerReply } from "../chat/composerReplyContext";
@@ -108,15 +108,29 @@ export function useAssistantChatChrome(input: {
     [enabled, input.activities],
   );
   const { unreadCount, onOpenChange } = useAssistantInboxState(inboxKey, pings);
-  // Each time a thread opens, the home covers Today until Show earlier chats.
-  const [homeView, setHomeView] = useState(() => ({
-    key: inboxKey,
-    openedAt: Date.now(),
-    dismissed: false,
-  }));
+  // Taken once when a thread opens: the home only covers Today when the user
+  // has been away (see showsTodayHome), never re-evaluated on a timer.
+  const [homeView, setHomeView] = useState(() => openHomeView(inboxKey));
   if (homeView.key !== inboxKey) {
-    setHomeView(() => ({ key: inboxKey, openedAt: Date.now(), dismissed: false }));
+    setHomeView(() => openHomeView(inboxKey));
   }
+  // Remember when this client last saw the channel: on open, when the window
+  // hides, and when the user leaves it.
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") return;
+    const remember = () => writeLastViewed(inboxKey, Date.now());
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") remember();
+    };
+    remember();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", remember);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", remember);
+      remember();
+    };
+  }, [enabled, inboxKey]);
   const hiddenMessageIds = useMemo(
     () => (asks.length > 0 ? askAnswerMessageIds(asks) : EMPTY_IDS),
     [asks],
@@ -247,6 +261,7 @@ export function useAssistantChatChrome(input: {
       today: threadId === coordinatorId,
       dismissed: homeView.key === inboxKey && homeView.dismissed,
       openedAt: homeView.openedAt,
+      lastViewedAt: homeView.lastViewedAt,
       messages: input.messages,
     });
 
@@ -295,4 +310,27 @@ function channelLabelFor(
   threadId: string,
 ): string {
   return channels.find((channel) => channel.id === threadId)?.title ?? "Channel";
+}
+
+const LAST_VIEWED_PREFIX = "assistant:lastViewedAt:";
+
+function openHomeView(key: string) {
+  return { key, openedAt: Date.now(), lastViewedAt: readLastViewed(key), dismissed: false };
+}
+
+function readLastViewed(key: string): number | null {
+  try {
+    const value = Number(window.localStorage.getItem(LAST_VIEWED_PREFIX + key));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastViewed(key: string, at: number): void {
+  try {
+    window.localStorage.setItem(LAST_VIEWED_PREFIX + key, String(at));
+  } catch {
+    // Storage can be unavailable (private mode); the message time still counts.
+  }
 }

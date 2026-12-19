@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cardAge, homeCards, showsTodayHome } from "./assistantTodayHome.logic";
+import { TODAY_HOME_AWAY_MS, cardAge, homeCards, showsTodayHome } from "./assistantTodayHome.logic";
 
 const item = (key: string) => ({ key });
 
@@ -23,20 +23,43 @@ describe("homeCards", () => {
 
 describe("showsTodayHome", () => {
   const openedAt = Date.parse("2026-12-18T12:00:00.000Z");
-  const old = [{ createdAt: "2026-12-17T09:00:00.000Z" }];
+  const at = (msBeforeOpen: number) => ({
+    createdAt: new Date(openedAt - msBeforeOpen).toISOString(),
+  });
+  const base = { today: true, dismissed: false, openedAt, lastViewedAt: null };
+  const away = [at(TODAY_HOME_AWAY_MS + 60_000)];
+  const recent = [at(TODAY_HOME_AWAY_MS - 60_000)];
 
-  it("covers earlier Today chats until dismissed", () => {
-    expect(showsTodayHome({ today: true, dismissed: false, openedAt, messages: old })).toBe(true);
-    expect(showsTodayHome({ today: true, dismissed: true, openedAt, messages: old })).toBe(false);
+  it("shows over an empty Today chat", () => {
+    expect(showsTodayHome({ ...base, messages: [] })).toBe(true);
   });
 
-  it("gives way to the conversation once a message arrives after opening", () => {
-    const messages = [...old, { createdAt: "2026-12-18T12:00:05.000Z" }];
-    expect(showsTodayHome({ today: true, dismissed: false, openedAt, messages })).toBe(false);
+  it("lands in the conversation after recent activity", () => {
+    expect(showsTodayHome({ ...base, messages: recent })).toBe(false);
+  });
+
+  it("shows after six hours or more without activity", () => {
+    expect(showsTodayHome({ ...base, messages: [at(TODAY_HOME_AWAY_MS)] })).toBe(true);
+    expect(showsTodayHome({ ...base, messages: away })).toBe(true);
+  });
+
+  it("counts a recent view in this client as activity", () => {
+    const lastViewedAt = openedAt - 60_000;
+    expect(showsTodayHome({ ...base, lastViewedAt, messages: away })).toBe(false);
+    expect(
+      showsTodayHome({ ...base, lastViewedAt: openedAt - TODAY_HOME_AWAY_MS, messages: away }),
+    ).toBe(true);
+  });
+
+  it("gives way once a message arrives after opening or it is dismissed", () => {
+    const after = { createdAt: new Date(openedAt + 5_000).toISOString() };
+    expect(showsTodayHome({ ...base, messages: [...away, after] })).toBe(false);
+    expect(showsTodayHome({ ...base, messages: [after] })).toBe(false);
+    expect(showsTodayHome({ ...base, dismissed: true, messages: away })).toBe(false);
   });
 
   it("never covers other channels", () => {
-    expect(showsTodayHome({ today: false, dismissed: false, openedAt, messages: old })).toBe(false);
+    expect(showsTodayHome({ ...base, today: false, messages: away })).toBe(false);
   });
 });
 
