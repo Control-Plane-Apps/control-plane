@@ -1,15 +1,9 @@
-import {
-  CommandId,
-  MessageId,
-  type EnvironmentId,
-  type Task,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { useSyncExternalStore } from "react";
 
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
-import { askAssistantMessageText, type AskContext } from "./askAssistant";
+import type { AskTask } from "./askAssistant";
 
 // Fork-owned. The ask you last sent from Tasks, so the reply sheet over the
 // list (Ask-Phone-Sheet) can follow it, wherever the composer was opened:
@@ -21,9 +15,7 @@ export interface AskSession {
   readonly messageId: string;
   /** What you typed, shown as your bubble until the thread has it. */
   readonly text: string;
-  readonly context: AskContext | null;
-  /** The list when you sent, to see what the Assistant changed. */
-  readonly baseline: ReadonlyArray<Task>;
+  readonly task: AskTask | null;
 }
 
 let session: AskSession | null = null;
@@ -49,15 +41,18 @@ export function useAskSession(): AskSession | null {
 }
 
 /**
- * Sends the ask to the Assistant's thread through the same outbox the
- * composer uses (it waits out a dropped connection) and opens the sheet on it.
+ * Sends the finished message text (task tag included) to the Assistant's
+ * thread through the same outbox the composer uses, so it waits out a dropped
+ * connection, and opens the reply sheet on it.
  */
-export async function sendAsk(input: {
+export async function sendAskMessage(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  /** The text the Assistant gets. */
+  readonly message: string;
+  /** What you typed, for your bubble. */
   readonly text: string;
-  readonly context: AskContext | null;
-  readonly baseline: ReadonlyArray<Task>;
+  readonly task: AskTask | null;
 }): Promise<void> {
   const metadata = makeQueuedMessageMetadata();
   await enqueueThreadOutboxMessage({
@@ -65,7 +60,7 @@ export async function sendAsk(input: {
     threadId: input.threadId,
     messageId: MessageId.make(metadata.messageId),
     commandId: CommandId.make(metadata.commandId),
-    text: askAssistantMessageText(input.text, input.context),
+    text: input.message,
     attachments: [],
     createdAt: metadata.createdAt,
   });
@@ -74,8 +69,7 @@ export async function sendAsk(input: {
     threadId: input.threadId,
     messageId: metadata.messageId,
     text: input.text.trim(),
-    context: input.context,
-    baseline: input.baseline,
+    task: input.task,
   };
   emit();
 }

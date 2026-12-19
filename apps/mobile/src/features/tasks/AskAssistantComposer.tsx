@@ -5,25 +5,25 @@ import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { GlassSurface } from "../../components/GlassSurface";
 import { T3KeyboardCommands } from "../../native/T3KeyboardCommands";
-import type { AskContext } from "./askAssistant";
+import type { AskTask } from "./askAssistant";
 
 // Fork-owned. Boards Ask-Phone-Type and Ask-Phone-Task-Type: the glass
-// composer over the keyboard, with the Tasks view or the one task tagged as a
-// chip you can remove. A tagged task sent with no message is handed over, as
-// Hand to Assistant does.
+// composer over the keyboard. Asked from one task, the task is tagged as a
+// chip you can remove; sent with no message, it is handed over, as Hand to
+// Assistant does.
 
 export function AskAssistantComposer(props: {
-  readonly context: AskContext | null;
+  readonly task: AskTask | null;
   readonly onClose: () => void;
   /** False keeps the composer open (the send failed and said so). */
-  readonly onSend: (text: string, context: AskContext | null) => Promise<boolean>;
+  readonly onSend: (text: string, task: AskTask | null) => Promise<boolean>;
 }) {
   const [text, setText] = useState("");
-  const [context, setContext] = useState(props.context);
+  const [task, setTask] = useState(props.task);
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const trimmed = text.trim();
-  const handsOver = trimmed.length === 0 && context?.kind === "task";
+  const handsOver = trimmed.length === 0 && task !== null;
   const canSend = !sending && (trimmed.length > 0 || handsOver);
 
   const send = async () => {
@@ -31,7 +31,7 @@ export function AskAssistantComposer(props: {
     busy.current = true;
     setSending(true);
     try {
-      if (await props.onSend(trimmed, context)) props.onClose();
+      if (await props.onSend(trimmed, task)) props.onClose();
     } finally {
       busy.current = false;
       setSending(false);
@@ -63,27 +63,21 @@ export function AskAssistantComposer(props: {
               className="gap-2 pb-0.5 pt-3"
               style={{ borderRadius: 28 }}
             >
-              {context !== null ? (
+              {task !== null ? (
                 <View className="flex-row px-3">
                   <View className="h-8 max-w-full flex-row items-center gap-2 rounded-full bg-subtle-strong pl-3 pr-2.5">
-                    <AppGlyph
-                      name={context.kind === "task" ? "done" : "tasks"}
-                      size={16}
-                      colorClassName="accent-foreground-secondary"
-                    />
+                    <AppGlyph name="done" size={16} colorClassName="accent-foreground-secondary" />
                     <Text
                       className="shrink text-[15px] leading-[20px] text-foreground-secondary"
                       numberOfLines={1}
                     >
-                      {context.kind === "task" ? context.title : context.label}
+                      {task.title}
                     </Text>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={
-                        context.kind === "task" ? "Remove the task" : "Remove the view"
-                      }
+                      accessibilityLabel="Remove the task"
                       hitSlop={10}
-                      onPress={() => setContext(null)}
+                      onPress={() => setTask(null)}
                     >
                       <AppGlyph name="close" size={13} colorClassName="accent-foreground-muted" />
                     </Pressable>
@@ -92,7 +86,7 @@ export function AskAssistantComposer(props: {
               ) : null}
               <AppTextInput
                 accessibilityLabel="Ask the Assistant"
-                placeholder={context?.kind === "task" ? "Ask about this task" : "Ask anything"}
+                placeholder={task !== null ? "Ask about this task" : "Ask anything"}
                 autoFocus
                 multiline
                 value={text}

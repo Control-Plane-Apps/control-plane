@@ -5,7 +5,12 @@ import {
   requestKindFromRequestType,
   type PendingApproval,
 } from "@t3tools/client-runtime/pending-requests";
-import { UserInputAttachmentAnswerPayload, isToolLifecycleItemType } from "@t3tools/contracts";
+import {
+  ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
+  ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
+  UserInputAttachmentAnswerPayload,
+  isToolLifecycleItemType,
+} from "@t3tools/contracts";
 import type {
   OrchestrationLatestTurn,
   OrchestrationThread,
@@ -452,6 +457,9 @@ function deriveWorkLogEntries(
     if (activity.kind === "task.updated" && !isTerminalTaskUpdate(activity)) continue;
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
+    // The Assistant's task log and its undo records feed the Tasks reply's Undo, not the chat.
+    if (activity.kind === ASSISTANT_TASK_CHANGE_ACTIVITY_KIND) continue;
+    if (activity.kind === ASSISTANT_TASK_UNDO_ACTIVITY_KIND) continue;
     if (activity.summary === "Checkpoint captured") continue;
     if (isNoContentRuntimeWarning(activity)) continue;
     if (isPlanBoundaryToolActivity(activity)) continue;

@@ -91,7 +91,7 @@ import {
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { HOME_SEARCH_PILL_HEIGHT } from "../home/HomeSearchPill";
 import { TasksAddPill } from "./TasksAddPill";
-import type { AskContext } from "./askAssistant";
+import type { AskTask } from "./askAssistant";
 import { useAskSession } from "./askAssistantStore";
 import { AskAssistantComposer } from "./AskAssistantComposer";
 import { AskAssistantSheet } from "./AskAssistantSheet";
@@ -181,8 +181,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const handToAssistant = useHandToAssistant();
   const askAssistant = useAskAssistant();
   const askSession = useAskSession();
-  /** The ask composer's chip while it is open; undefined when closed. */
-  const [asking, setAsking] = useState<AskContext | null | undefined>(undefined);
+  /** The ask composer's task chip while it is open; undefined when closed. */
+  const [asking, setAsking] = useState<AskTask | null | undefined>(undefined);
   const undo = useUndoNotice();
   const showUndo = undo.show;
 
@@ -949,15 +949,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           <TasksAddPill
             bottom={addPillBottom}
             onPress={() => openQuickAdd(quickAddHorizon)}
-            {...(askAssistant.available
-              ? {
-                  onAsk: () =>
-                    setAsking({
-                      kind: "view",
-                      label: RANGES.find((range) => range.view === view)?.label ?? "Today",
-                    }),
-                }
-              : {})}
+            {...(askAssistant.available ? { onAsk: () => setAsking(null) } : {})}
           />
         </>
       ) : null}
@@ -966,8 +958,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         <AskAssistantSheet
           key={askSession.messageId}
           session={askSession}
-          tasks={storeTasks}
-          actions={actions}
           bottomInset={insets.bottom}
           onOpenChat={() => {
             const params = {
@@ -977,12 +967,12 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             if (usesSplitView) navigation.navigate("Thread", params);
             else navigation.dispatch(StackActions.push("Thread", params));
           }}
-          onAskAgain={() => setAsking(askSession.context)}
+          onAskAgain={() => setAsking(askSession.task)}
         />
       ) : null}
       {asking !== undefined ? (
         <AskAssistantComposer
-          context={asking}
+          task={asking}
           onClose={() => setAsking(undefined)}
           onSend={askAssistant.send}
         />

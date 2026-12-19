@@ -164,10 +164,10 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
       </View>
       {asking && task !== undefined ? (
         <AskAssistantComposer
-          context={{ kind: "task", taskId: task.id, title: task.title }}
+          task={{ taskId: task.id, title: task.title }}
           onClose={() => setAsking(false)}
-          onSend={async (text, askContext) => {
-            const sent = await askAssistant.send(text, askContext);
+          onSend={async (text, askTask) => {
+            const sent = await askAssistant.send(text, askTask);
             // The reply opens over the task list, so the sheet steps aside.
             if (sent && text.length > 0) close();
             return sent;

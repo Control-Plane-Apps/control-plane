@@ -3840,3 +3840,36 @@ it("keeps attachment-only question answers expandable outside mobile work groups
   expect(running[1]).toBe(group);
   expect(running[2]?.type).toBe("work-toggle");
 });
+
+describe("Assistant task log activities", () => {
+  it("stay out of the chat feed", () => {
+    const feed = buildThreadFeed({
+      messages: [],
+      activities: [
+        makeActivity({
+          id: EventId.make("task-change"),
+          kind: "assistant.task-change",
+          summary: "Moved 4 tasks",
+          createdAt: "2026-12-19T12:00:01.000Z",
+        }),
+        makeActivity({
+          id: EventId.make("task-undo"),
+          kind: "assistant.task-undo",
+          summary: "Undid 4 task changes",
+          createdAt: "2026-12-19T12:00:02.000Z",
+        }),
+        makeActivity({
+          id: EventId.make("tool"),
+          kind: "tool.completed",
+          summary: "Run checks",
+          createdAt: "2026-12-19T12:00:03.000Z",
+          payload: { itemType: "command_execution", command: "vp test" },
+        }),
+      ],
+    });
+    const ids = feed.flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities.map((activity) => activity.id) : [],
+    );
+    expect(ids).toEqual(["tool"]);
+  });
+});
