@@ -387,6 +387,7 @@ export const make = Effect.gen(function* () {
             outcome: "missed",
             reason: "not-home",
             threadId,
+            ...(home.machine === undefined ? {} : { machine: home.machine }),
           });
           return "missed" as const;
         }

@@ -76,6 +76,8 @@ export const ProjectScheduleRun = Schema.Struct({
   threadId: Schema.optional(ThreadId),
   /** Set only on `"failed"`. */
   turnId: Schema.optional(TurnId),
+  /** On a `"not-home"` skip: the linked machine that also runs the Assistant. */
+  machine: Schema.optional(Schema.String),
 });
 export type ProjectScheduleRun = typeof ProjectScheduleRun.Type;
 
