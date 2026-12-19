@@ -267,6 +267,21 @@ export function checkFullVacuumDiskSpace(input: {
 }
 
 /**
+ * True while a backlog is still draining: the sweep ran, did work or found work
+ * left for later, and did not finish a clean pass. Blocked, skipped and failed
+ * sweeps count as no backlog, so they fall back to the steady-state cadence.
+ */
+export function isBacklogDraining(result: DatabaseRetentionSweepResult | null): boolean {
+  return (
+    result !== null &&
+    result.enabled &&
+    result.skippedReason === null &&
+    result.ticksExecuted > 0 &&
+    !result.exhausted
+  );
+}
+
+/**
  * Delay before the next background sweep: the short backlog interval while a
  * backlog is still draining, the regular interval once a sweep is exhausted,
  * blocked, skipped or failed.
@@ -275,16 +290,18 @@ export function nextSweepDelayMs(
   policy: Pick<DatabaseRetentionPolicy, "sweepIntervalMs" | "backlogSweepIntervalMs">,
   result: DatabaseRetentionSweepResult | null,
 ): number {
-  if (
-    result !== null &&
-    result.enabled &&
-    result.skippedReason === null &&
-    result.ticksExecuted > 0 &&
-    !result.exhausted
-  ) {
-    return policy.backlogSweepIntervalMs;
-  }
-  return policy.sweepIntervalMs;
+  return isBacklogDraining(result) ? policy.backlogSweepIntervalMs : policy.sweepIntervalMs;
+}
+
+/**
+ * Batch size for the next background sweep: backlogBatchRows while a backlog is
+ * draining, batchRows in steady state.
+ */
+export function nextSweepBatchRows(
+  policy: Pick<DatabaseRetentionPolicy, "batchRows" | "backlogBatchRows">,
+  result: DatabaseRetentionSweepResult | null,
+): number {
+  return isBacklogDraining(result) ? policy.backlogBatchRows : policy.batchRows;
 }
 
 export function isProtectedCommandReceiptId(commandId: string): boolean {
@@ -325,6 +342,13 @@ export interface DatabaseRetentionRunOptions {
   readonly skipReclamation?: boolean | undefined;
   /** Override free disk bytes check for testing Stage 2 VACUUM disk guard. */
   readonly freeDiskBytesOverride?: number | null | undefined;
+  /**
+   * The caller holds the database exclusively with the server stopped (offline prune).
+   * Reclamation then drops the gates that only protect a running server: the live-size
+   * limit and the active provider work check for the full VACUUM, and the batch cap on
+   * incremental_vacuum. Deletion eligibility is unchanged.
+   */
+  readonly offline?: boolean | undefined;
 }
 
 export interface DatabaseRetentionSweepResult {
@@ -386,7 +410,7 @@ export class DatabaseRetention extends Context.Service<DatabaseRetention, Databa
   "t3/persistence/DatabaseRetention",
 ) {}
 
-function emptyDeletedRows() {
+export function emptyDeletedRows() {
   return {
     orchestrationEvents: 0,
     orchestrationCommandReceipts: 0,
@@ -2603,9 +2627,9 @@ const make = Effect.gen(function* () {
             ) {
               if (!exhausted) {
                 fullVacuumSkippedReason = "backlog_not_drained";
-              } else if (liveBytes > policy.fullVacuumMaxLiveBytes) {
+              } else if (!options.offline && liveBytes > policy.fullVacuumMaxLiveBytes) {
                 fullVacuumSkippedReason = "live_bytes_exceed_full_vacuum_limit";
-              } else if ((yield* countActiveProviderWork()) > 0) {
+              } else if (!options.offline && (yield* countActiveProviderWork()) > 0) {
                 fullVacuumSkippedReason = "active_sessions_in_progress";
               } else {
                 const preVacuumBlockers = yield* checkGlobalBlockers(serverConfig.baseDir);
@@ -2656,7 +2680,11 @@ const make = Effect.gen(function* () {
             // Stage 3: Steady-state incremental_vacuum + wal_checkpoint
             if (autoVacuumModeAfter === 2) {
               const currentFreelist = yield* readPragmaInt("freelist_count");
-              if (currentFreelist > 0) {
+              if (currentFreelist > 0 && options.offline) {
+                yield* sql.unsafe("PRAGMA incremental_vacuum").pipe(Effect.orDie);
+                ranIncrementalVacuum = true;
+                incrementalVacuumBatches += 1;
+              } else if (currentFreelist > 0) {
                 const maxBatches = options.drainAll
                   ? Math.min(200, Math.ceil(currentFreelist / policy.incrementalVacuumPages) + 1)
                   : 1;
@@ -2679,7 +2707,7 @@ const make = Effect.gen(function* () {
 
             // After a full VACUUM the WAL holds a copy of the database: truncate it.
             // Otherwise a PASSIVE checkpoint never waits on readers or writers.
-            if (ranFullVacuum) {
+            if (ranFullVacuum || options.offline) {
               yield* runWalCheckpoint("TRUNCATE");
               ranWalCheckpoint = true;
             } else if (ranIncrementalVacuum || ticksExecuted > 0) {
@@ -2730,45 +2758,52 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const tick: Effect.Effect<DatabaseRetentionSweepResult | null> = runSweep().pipe(
-      Effect.tap((result) =>
-        result.deletedRows.orchestrationEvents > 0 ||
-        result.softDeletedThreadsPurged > 0 ||
-        result.archivedOrSettledThreadsCompacted > 0 ||
-        result.liveThreadsCompacted > 0 ||
-        result.reclamation.ranFullVacuum ||
-        result.reclamation.ranIncrementalVacuum
-          ? Effect.logInfo("database retention sweep completed", {
-              cutoffIso: result.cutoffIso,
-              prunedThroughSequenceAfter: result.prunedThroughSequenceAfter,
-              deletedEvents: result.deletedRows.orchestrationEvents,
-              softDeletedThreadsPurged: result.softDeletedThreadsPurged,
-              archivedOrSettledThreadsCompacted: result.archivedOrSettledThreadsCompacted,
-              liveThreadsCompacted: result.liveThreadsCompacted,
-              exhausted: result.exhausted,
-              ranFullVacuum: result.reclamation.ranFullVacuum,
-              fullVacuumSkippedReason: result.reclamation.fullVacuumSkippedReason,
-              ranIncrementalVacuum: result.reclamation.ranIncrementalVacuum,
-            })
-          : Effect.void,
-      ),
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.failCause(cause);
-        }
-        return Effect.logWarning("database retention sweep failed", {
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(null));
-      }),
-    );
+    const tick = (batchRows: number): Effect.Effect<DatabaseRetentionSweepResult | null> =>
+      runSweep({ policyOverride: { batchRows } }).pipe(
+        Effect.tap((result) =>
+          result.deletedRows.orchestrationEvents > 0 ||
+          result.deletedRows.orchestrationCommandReceipts > 0 ||
+          result.softDeletedThreadsPurged > 0 ||
+          result.archivedOrSettledThreadsCompacted > 0 ||
+          result.liveThreadsCompacted > 0 ||
+          result.reclamation.ranFullVacuum ||
+          result.reclamation.ranIncrementalVacuum
+            ? Effect.logInfo("database retention sweep completed", {
+                cutoffIso: result.cutoffIso,
+                prunedThroughSequenceAfter: result.prunedThroughSequenceAfter,
+                batchRows,
+                deletedEvents: result.deletedRows.orchestrationEvents,
+                deletedReceipts: result.deletedRows.orchestrationCommandReceipts,
+                softDeletedThreadsPurged: result.softDeletedThreadsPurged,
+                archivedOrSettledThreadsCompacted: result.archivedOrSettledThreadsCompacted,
+                liveThreadsCompacted: result.liveThreadsCompacted,
+                exhausted: result.exhausted,
+                ranFullVacuum: result.reclamation.ranFullVacuum,
+                fullVacuumSkippedReason: result.reclamation.fullVacuumSkippedReason,
+                ranIncrementalVacuum: result.reclamation.ranIncrementalVacuum,
+              })
+            : Effect.void,
+        ),
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) {
+            return Effect.failCause(cause);
+          }
+          return Effect.logWarning("database retention sweep failed", {
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as(null));
+        }),
+      );
 
-    // Sweep every sweepIntervalMs, or every backlogSweepIntervalMs while a backlog drains.
+    // Sweep every sweepIntervalMs with batchRows, or every backlogSweepIntervalMs with
+    // backlogBatchRows while a backlog drains.
     const loop = Effect.gen(function* () {
       let delayMs = policy.sweepIntervalMs;
+      let batchRows = policy.batchRows;
       for (;;) {
         yield* Effect.sleep(Duration.millis(delayMs));
-        const result = yield* tick;
+        const result = yield* tick(batchRows);
         delayMs = nextSweepDelayMs(policy, result);
+        batchRows = nextSweepBatchRows(policy, result);
       }
     });
 

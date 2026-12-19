@@ -982,6 +982,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
                     T3CODE_DB_RETENTION_ENABLED: "true",
                     T3CODE_DB_RETENTION_DAYS: "7",
                     T3CODE_DB_RETENTION_BATCH_ROWS: "250",
+                    T3CODE_DB_RETENTION_BACKLOG_BATCH_ROWS: "8000",
                     T3CODE_DB_RETENTION_THREAD_BATCH_SIZE: "15",
                     T3CODE_DB_RETENTION_INCREMENTAL_VACUUM_PAGES: "500",
                     T3CODE_DB_RETENTION_BACKLOG_SWEEP_INTERVAL_MS: "2000",
@@ -996,6 +997,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(configured.dbRetention?.enabled).toBe(true);
         expect(configured.dbRetention?.retentionDays).toBe(7);
         expect(configured.dbRetention?.batchRows).toBe(250);
+        expect(configured.dbRetention?.backlogBatchRows).toBe(8000);
         expect(configured.dbRetention?.threadBatchSize).toBe(15);
         expect(configured.dbRetention?.incrementalVacuumPages).toBe(500);
         expect(configured.dbRetention?.backlogSweepIntervalMs).toBe(2000);
