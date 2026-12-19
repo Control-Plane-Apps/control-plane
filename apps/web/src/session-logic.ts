@@ -1,4 +1,9 @@
-import { ASSISTANT_ASK_ACTIVITY_KIND, ASSISTANT_PING_ACTIVITY_KIND } from "@t3tools/contracts";
+import {
+  ASSISTANT_ASK_ACTIVITY_KIND,
+  ASSISTANT_PING_ACTIVITY_KIND,
+  ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
+  ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
+} from "@t3tools/contracts";
 import {
   requestKindFromRequestType,
   type PendingApproval,
@@ -497,6 +502,14 @@ export function deriveWorkLogEntries(
     // collapse into the batch's single CTA row, never render standalone.
     if (activity.kind === "task.started" && !isAgentTaskStartedActivity(activity)) continue;
     if (activity.kind === "task.updated") continue;
+    // The Assistant's task change log backs the Tasks reply's Undo; the tool
+    // call row already shows the write.
+    if (
+      activity.kind === ASSISTANT_TASK_CHANGE_ACTIVITY_KIND ||
+      activity.kind === ASSISTANT_TASK_UNDO_ACTIVITY_KIND
+    ) {
+      continue;
+    }
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
     if (activity.kind === "turn.plan.updated") continue;

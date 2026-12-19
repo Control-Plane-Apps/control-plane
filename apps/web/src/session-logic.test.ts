@@ -2020,6 +2020,33 @@ describe("deriveWorkLogEntries context window handling", () => {
     expect(entries[0]?.label).toBe("Ran command");
   });
 
+  it("excludes the Assistant's task change and undo log", () => {
+    const entries = deriveWorkLogEntries([
+      makeActivity({
+        turnId: "turn-1",
+        kind: "assistant.task-change",
+        summary: "Moved 1 task",
+        tone: "info",
+        payload: { changes: [] },
+      }),
+      makeActivity({
+        turnId: "turn-1",
+        kind: "assistant.task-undo",
+        summary: "Undid 1 task change",
+        tone: "info",
+        payload: { turnId: "turn-1", reverted: [], skipped: [] },
+      }),
+      makeActivity({
+        turnId: "turn-1",
+        kind: "tool.completed",
+        summary: "Ran command",
+        tone: "tool",
+      }),
+    ]);
+
+    expect(entries.map((entry) => entry.label)).toEqual(["Ran command"]);
+  });
+
   it("keeps context compaction activities as normal work log entries", () => {
     const entries = deriveWorkLogEntries([
       makeActivity({
