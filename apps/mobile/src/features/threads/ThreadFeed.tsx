@@ -1,3 +1,4 @@
+import { feedRevealAction, initialFeedOpacity } from "./thread-feed-fade";
 import { LaunchFeedReady } from "../../lib/initialLaunchIntent";
 import { AssistantLinkedBrief } from "../assistant/AssistantLinkedBrief";
 import { ChatLoadingLines } from "../connection/ChatLoadingLines";
@@ -117,7 +118,14 @@ import { isPdfFile } from "../../lib/filePreview";
 import { flattenThemeColor } from "../../lib/mobileTheme";
 import { PresentationSource } from "../../components/NativePresentation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import Animated, { FadeIn, type SharedValue } from "react-native-reanimated";
+import Animated, {
+  FadeIn,
+  ReduceMotion,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from "react-native-reanimated";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { IOS_NAV_BAR_HEIGHT } from "../../lib/layoutMetrics";
 import { useFontFamily } from "../../lib/useFontFamily";
@@ -1986,7 +1994,7 @@ function renderFeedEntry(
     // bubbles: wide markdown blocks cause children to be positioned at
     // intrinsic width before the container is clamped, overlapping the
     // timestamp/copy button row. Pinning the width removes that pass.
-    const enterAnimated = isFreshTimestamp(message.createdAt);
+    const enterAnimated = Platform.OS !== "ios" && isFreshTimestamp(message.createdAt);
     const copyAssistantMessage = () => {
       if (renderedText.trim().length === 0) return;
       copyTextWithHaptic(renderedText, { target: "thread-message", feedback: "selection" });
@@ -2850,6 +2858,30 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     hasListHeader,
     listHeaderVisible,
   });
+  // ThreadDetailScreen keys this feed by thread. Keep the fade outside the
+  // empty/filled list remount and its recycled rows.
+  const reduceMotion = useReducedMotion();
+  const contentKind = props.contentPresentation.kind;
+  const startOpacity = initialFeedOpacity(
+    Platform.OS === "ios" && contentKind === "loading",
+    reduceMotion,
+  );
+  const feedOpacity = useSharedValue(startOpacity);
+  const fadePending = useRef(startOpacity < 1);
+  useLayoutEffect(() => {
+    const action = feedRevealAction(
+      fadePending.current,
+      contentKind,
+      showFillSkeleton,
+      reduceMotion,
+    );
+    if (action === "none") return;
+    fadePending.current = false;
+    feedOpacity.set(
+      action === "fade" ? withTiming(1, { duration: 160, reduceMotion: ReduceMotion.System }) : 1,
+    );
+  }, [contentKind, showFillSkeleton, reduceMotion, feedOpacity]);
+
   const launchFeedReady = useContext(LaunchFeedReady);
   useEffect(() => {
     if (!showFillSkeleton) launchFeedReady?.(props.environmentId, props.threadId);
@@ -3448,7 +3480,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       <QuoteReplyHighlightContext.Provider value={quoteHighlight}>
         <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
           <View className="flex-1" onLayout={handleViewportLayout}>
-            <View className="flex-1">
+            <Animated.View style={{ flex: 1, opacity: feedOpacity }}>
               <KeyboardAwareLegendList
                 ref={props.listRef}
                 // The empty↔filled key remounts the list when messages first
@@ -3621,7 +3653,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                   paddingHorizontal: contentHorizontalPadding,
                 }}
               />
-            </View>
+            </Animated.View>
             {presentedFeed.length === 0 &&
             !resultsByAnchor.has(null) &&
             props.listHeader == null &&
