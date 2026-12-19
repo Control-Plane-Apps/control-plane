@@ -39,14 +39,20 @@ function resolve(
 ): ProjectMatch | null {
   if (!matches.length) return null;
   if (matches.length === 1) return { kind: "matched", projectId: matches[0]!.id };
-  const sameId = matches.find((peer) => peer.id === home.id);
+  // Never infer identity from a shared suffix or resolve a remote path locally.
+  const absolute = /^(?:\/|[A-Za-z]:[\\/])/.test(home.workspaceRoot);
+  const identities = matches.filter(
+    (peer) => peer.id === home.id || (absolute && peer.workspaceRoot === home.workspaceRoot),
+  );
+  const [peer] = identities;
   if (
-    sameId &&
+    identities.length === 1 &&
+    peer &&
     (!home.repositoryIdentity ||
-      !sameId.repositoryIdentity ||
-      sameId.repositoryIdentity.canonicalKey === home.repositoryIdentity.canonicalKey)
+      !peer.repositoryIdentity ||
+      peer.repositoryIdentity.canonicalKey === home.repositoryIdentity.canonicalKey)
   ) {
-    return { kind: "matched", projectId: sameId.id };
+    return { kind: "matched", projectId: peer.id };
   }
   return { kind: "ambiguous", count: matches.length };
 }
@@ -54,7 +60,8 @@ function resolve(
 /**
  * The same repository (`canonicalKey`) wins when the home Project has one,
  * narrowed by title if several peers share it. Otherwise the same title and
- * the same folder name. A shared ID breaks ties. Archived and retired Projects never match. Nothing is created.
+ * the same folder name. A shared ID or exact absolute workspace root breaks ties.
+ * Archived and retired Projects never match. Nothing is created.
  */
 export function matchPeerProject(
   home: MatchableProject,
