@@ -1340,7 +1340,7 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("messaged Coordinator");
+    expect(markup).toContain("Messaged Coordinator");
     expect(markup).toContain('data-agent-message="true"');
     expect(markup).not.toContain("data-user-message-bubble");
     expect(markup).not.toContain("Show full message");
@@ -1367,8 +1367,8 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("messaged agent");
-    expect(markup).not.toContain("messaged 5f13b410-5497-44d6-af9c-6bfad3804593");
+    expect(markup).toContain("Messaged an agent");
+    expect(markup).not.toContain("Messaged 5f13b410-5497-44d6-af9c-6bfad3804593");
   });
 
   it("preserves arbitrary XML-like tags and comparisons in rendered user messages", async () => {
@@ -1617,8 +1617,83 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("Changed 1 file");
+    expect(markup).toContain("Edited 1 file");
     expect(markup).not.toContain("C:/Users/mike/dev-stuff/t3code/apps/web/src/session-logic.ts");
+  });
+
+  it.each([
+    [
+      "a Claude Grep call with a path",
+      {
+        label: "Tool call",
+        toolTitle: "Tool call",
+        itemType: "dynamic_tool_call" as const,
+        detail: 'Grep: {"pattern":"settings-row","path":"apps/web/src"}',
+        changedFiles: ["apps/web/src"],
+        toolData: { toolName: "Grep", input: { pattern: "settings-row", path: "apps/web/src" } },
+      },
+    ],
+    [
+      "an rg command",
+      {
+        label: "Command run",
+        itemType: "command_execution" as const,
+        command: 'rg -n "settings-row" apps/web/src',
+      },
+    ],
+  ])("shows %s as Searched code with the search glyph", (_case, entry) => {
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-1",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            entry: {
+              id: "work-1",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              tone: "tool",
+              toolLifecycleStatus: "completed",
+              ...entry,
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(markup).toContain("Searched code");
+    expect(markup).toContain("lucide-search");
+    expect(markup).not.toContain("Edited");
+    expect(markup).not.toContain(">Ran<");
+  });
+
+  it("keeps the command glyph in the icon column and the verb in the label", () => {
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-1",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            entry: {
+              id: "work-1",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              label: "Command run",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "pnpm test",
+              toolLifecycleStatus: "completed",
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(markup).toContain("lucide-terminal");
+    expect(markup).toMatch(/Ran <\/span>pnpm test/);
+    expect(markup).not.toContain("w-14");
   });
 
   it("keeps mixed-success tool groups neutral", () => {

@@ -39,6 +39,7 @@ import {
   resolveViewedImageAsset,
   workEntryViewedImagePath,
   summarizeToolGroup,
+  workEntryRowToolIcon,
   omitSupersededLifecycleMarkers,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
@@ -3057,7 +3058,7 @@ function ActivityGroupTimelineRow({
           label={label}
           // Thinking and Thought rows carry no icon (Icons board, "While it works").
           iconName={iconWork ? workEntryIconName(iconWork) : undefined}
-          toolIcon={iconWork?.toolIcon ?? iconWork?.toolSource?.icon}
+          toolIcon={iconWork ? workEntryRowToolIcon(iconWork) : undefined}
           failed={failed}
           active={
             thinking || (liveWork !== undefined && shouldHighlightCommand(liveWork, row.active))
@@ -3544,7 +3545,7 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
           )
         }
         iconName={workEntryIconName(row.entry)}
-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
+        toolIcon={workEntryRowToolIcon(row.entry)}
         failed={failed}
         active={shouldHighlightCommand(row.entry, row.active)}
       />
@@ -5122,9 +5123,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   const entryIconName =
     showWarningIndicator || showDestructiveRowStyle ? "circle-alert" : workEntryIconName(workEntry);
   const entryToolIcon =
-    showWarningIndicator || showDestructiveRowStyle
-      ? undefined
-      : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
+    showWarningIndicator || showDestructiveRowStyle ? undefined : workEntryRowToolIcon(workEntry);
   const previewText = displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot);
   const actionLabel = toolActionLabel(workEntry, previewText, showFailedIndicator);
   const { isWorking, unsettledTurnId } = use(TimelineRowActivityCtx);
@@ -5214,29 +5213,19 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
       {...rowToggleProps}
     >
       <div className="flex select-none items-center gap-1.5 transition-[opacity,translate] duration-200">
-        {actionLabel ? (
-          <span
-            className={cn(
-              "w-14 shrink-0 text-[0.8125rem]",
-              showFailedIndicator ? "text-destructive" : "text-muted-foreground",
-            )}
-          >
-            {actionLabel}
-          </span>
-        ) : (
-          <span
-            className={iconWrapperClass}
-            role={showFailedIndicator ? "img" : undefined}
-            aria-label={showFailedIndicator ? "Tool call failed" : undefined}
-          >
-            <ToolActivityIconView
-              icon={entryToolIcon}
-              fallbackName={entryIconName}
-              className="block size-4 shrink-0"
-              muted
-            />
-          </span>
-        )}
+        {/* Every row keeps its glyph in the icon column (Icons board, "In a chat"). */}
+        <span
+          className={iconWrapperClass}
+          role={showFailedIndicator ? "img" : undefined}
+          aria-label={showFailedIndicator ? "Tool call failed" : undefined}
+        >
+          <ToolActivityIconView
+            icon={entryToolIcon}
+            fallbackName={entryIconName}
+            className="block size-4 shrink-0"
+            muted
+          />
+        </span>
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <div className="min-w-0 flex-1 overflow-hidden">
             <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
@@ -5245,11 +5234,15 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                   answerPreview ? "shrink-0" : "min-w-0 flex-1",
                   expanded ? "whitespace-pre-wrap break-words select-text" : "truncate",
                   headingClass,
-                  actionLabel && "font-mono text-[0.78125rem] leading-5",
                 )}
                 onClick={expanded ? stopRowToggleWhileSelectingText : undefined}
                 onPointerDown={expanded ? stopRowToggle : undefined}
               >
+                {actionLabel ? (
+                  <span className={showFailedIndicator ? "text-destructive" : undefined}>
+                    {actionLabel}{" "}
+                  </span>
+                ) : null}
                 {handoffLink !== null && assistantTimeline ? (
                   <button
                     type="button"

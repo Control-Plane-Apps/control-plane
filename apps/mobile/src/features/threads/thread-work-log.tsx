@@ -59,6 +59,7 @@ import {
   type ToolGroupSummaryKind,
   type WorkEntryToolPresentation,
   toolGroupAction,
+  workEntryRowToolIcon,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
@@ -768,10 +769,12 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
   const accessiblePreview = [workLabel, previewText, answerPreview].filter(Boolean).join(": ");
   const iconIsDestructive = row.icon === "alert" || row.icon === "warning";
   const failed = row.status === "failure";
-  const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
+  const toolIcon = workEntryRowToolIcon(row.workEntry);
   const icon = toolPresentation
     ? presentationGlyphName(toolPresentation.icon)
-    : workRowGlyphName(row.icon);
+    : action === "open-pr"
+      ? "pull-request"
+      : workRowGlyphName(row.icon);
 
   return (
     <Animated.View
@@ -804,58 +807,51 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
         className="rounded-md px-0.5 py-0 active:bg-subtle"
       >
-        <View className={cn("min-h-8 flex-row items-center", workLabel ? "gap-2.5" : "gap-2")}>
-          {workLabel ? (
-            <Text className="w-[58px] shrink-0 text-[13.5px] leading-[21px] text-foreground-muted">
-              {workLabel}
-            </Text>
-          ) : null}
+        {/* Every row keeps its glyph in the icon column (Icons board, "In a chat"). */}
+        <View className="min-h-8 flex-row items-center gap-2">
           {row.live && !expanded ? (
             <ShimmeringWorkContent
               environmentId={props.environmentId}
               icon={icon}
               iconSubtleColor={props.iconSubtleColor}
-              label={displayText}
-              showIcon={workLabel === null}
-              {...(workLabel ? { textClassName: "font-mono text-[12.5px]" } : {})}
+              label={workLabel ? `${workLabel} ${displayText}` : displayText}
+              showIcon
               themeAppearance={props.themeAppearance}
               toolIcon={toolIcon}
             />
           ) : (
             <>
-              {workLabel === null ? (
-                <View className={WORK_ICON_SLOT_CLASS_NAME}>
-                  {toolIcon ? (
-                    <ToolActivityIconView
-                      environmentId={props.environmentId}
-                      icon={toolIcon}
-                      fallback={icon}
-                      fallbackColor={props.iconSubtleColor}
-                      themeAppearance={props.themeAppearance}
-                    />
-                  ) : (
-                    <WorkLogIcon
-                      icon={icon}
-                      color={props.iconSubtleColor}
-                      colorClassName={
-                        iconIsDestructive
-                          ? "accent-adaptive-rose-600-400"
-                          : failed
-                            ? "accent-danger-foreground/40"
-                            : undefined
-                      }
-                    />
-                  )}
-                </View>
-              ) : null}
+              <View className={WORK_ICON_SLOT_CLASS_NAME}>
+                {toolIcon ? (
+                  <ToolActivityIconView
+                    environmentId={props.environmentId}
+                    icon={toolIcon}
+                    fallback={icon}
+                    fallbackColor={props.iconSubtleColor}
+                    themeAppearance={props.themeAppearance}
+                  />
+                ) : (
+                  <WorkLogIcon
+                    icon={icon}
+                    color={props.iconSubtleColor}
+                    colorClassName={
+                      iconIsDestructive
+                        ? "accent-adaptive-rose-600-400"
+                        : failed
+                          ? "accent-danger-foreground/40"
+                          : undefined
+                    }
+                  />
+                )}
+              </View>
               <Text
                 className={cn(
                   "min-w-0 flex-1 text-base text-foreground-muted",
-                  workLabel && "font-mono text-[12.5px] leading-[21px]",
                   iconIsDestructive && "font-t3-medium text-adaptive-rose-600-400",
                 )}
                 numberOfLines={expanded ? undefined : 1}
               >
+                {workLabel ? `${workLabel} ` : null}
                 {openHandoff ? (
                   <Text className="text-foreground" onPress={openHandoff} suppressHighlighting>
                     {displayText}

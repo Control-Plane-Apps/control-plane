@@ -326,7 +326,7 @@ export const ChatHeader = memo(function ChatHeader({
             doesn't answer it. */}
         {activeProject && coordinatorProject === null ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -349,7 +349,7 @@ export const ChatHeader = memo(function ChatHeader({
         ) : null}
         {managerRef && managerTitle !== null && onOpenManager ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -369,7 +369,10 @@ export const ChatHeader = memo(function ChatHeader({
             <WorkspaceBreadcrumbSeparator />
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1">
+        {/* The current title keeps its room: its content-sized basis and the
+            crumbs' far larger shrink weight mean the project and manager
+            crumbs truncate first on a narrow window. */}
+        <WorkspaceBreadcrumbItem current className="min-w-10 flex-[1_1_auto] gap-1">
           {coordinatorProject ? (
             <CoordinatorCrumb key={activeThreadId} project={coordinatorProject} />
           ) : renamingTitle !== null ? (

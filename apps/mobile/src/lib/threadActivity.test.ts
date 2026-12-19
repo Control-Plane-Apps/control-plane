@@ -1317,7 +1317,7 @@ describe("buildThreadFeed", () => {
       title: "Call MCP tool",
       item: { server: "cplane", tool: "cp_thread_send" },
       status: "inProgress",
-      displayName: "messaging agent",
+      displayName: "Messaging an agent",
       icon: "agent-messages",
     },
     {
@@ -1688,8 +1688,8 @@ describe("buildThreadFeed", () => {
   );
 
   it.each([
-    [0, "Used browser 3 times", "browser"],
-    [2, "Ran 2 commands and used browser 3 times", "mixed"],
+    [0, "Used the browser", "browser"],
+    [2, "Ran 2 commands and used the browser", "mixed"],
   ] as const)(
     "separates browser counts from %s completed commands",
     (commandCount, summary, summaryKind) => {
@@ -1725,6 +1725,74 @@ describe("buildThreadFeed", () => {
       ).toMatchObject([{ type: "work-toggle", summary, summaryKind, live: false }]);
     },
   );
+
+  it.each([
+    [
+      "a Claude Grep call with a path",
+      {
+        itemType: "dynamic_tool_call",
+        title: "Tool call",
+        detail: 'Grep: {"pattern":"settings-row","path":"apps/web/src"}',
+        data: { toolName: "Grep", input: { pattern: "settings-row", path: "apps/web/src" } },
+      },
+    ],
+    [
+      "an rg command",
+      {
+        itemType: "command_execution",
+        data: { item: { command: "/bin/zsh -lc 'rg -n settings-row apps/web/src'" } },
+      },
+    ],
+  ] as const)("shows %s as Searched code with the search glyph", (_case, payload) => {
+    const thread = makeThread({
+      id: ThreadId.make("thread-code-search"),
+      projectId: ProjectId.make("project-1"),
+      title: "Code search",
+      activities: [
+        makeActivity({
+          id: EventId.make("code-search-1"),
+          createdAt: "2026-04-01T00:00:01.000Z",
+          kind: "tool.completed",
+          tone: "tool",
+          summary: "Tool call",
+          payload: { toolCallId: "code-search-1", status: "completed", ...payload },
+        }),
+      ],
+    });
+    const feed = buildThreadFeed(thread);
+    const group = feed[0];
+    expect(group?.type === "activity-group" ? group.activities[0]?.icon : null).toBe("search");
+    expect(deriveThreadFeedPresentation(feed, null, new Set(), new Set())).toMatchObject([
+      { type: "work-toggle", summary: "Searched code", summaryKind: "code-search" },
+    ]);
+  });
+
+  it("keeps the Browser glyph instead of the page favicon on a browser group", () => {
+    const thread = makeThread({
+      id: ThreadId.make("thread-browser-favicon"),
+      projectId: ProjectId.make("project-1"),
+      title: "Browser favicon",
+      activities: [0, 1].map((index) =>
+        makeActivity({
+          id: EventId.make(`browser-favicon-${index}`),
+          createdAt: new Date(Date.UTC(2026, 3, 1, 0, 0, index)).toISOString(),
+          kind: "tool.completed",
+          tone: "tool",
+          summary: "MCP tool call",
+          payload: {
+            toolCallId: `browser-favicon-${index}`,
+            status: "completed",
+            itemType: "mcp_tool_call",
+            toolIcon: { _tag: "website", pageUrl: "http://localhost:5173/" },
+            data: { item: { server: "cplane", tool: "preview_navigate" } },
+          },
+        }),
+      ),
+    });
+    const [row] = deriveThreadFeedPresentation(buildThreadFeed(thread), null, new Set(), new Set());
+    expect(row).toMatchObject({ type: "work-toggle", summary: "Used the browser" });
+    expect(row).not.toHaveProperty("toolIcon");
+  });
 
   it("defers large tool output expansion until a work row is opened or copied", () => {
     let serializedToolOutputs = 0;

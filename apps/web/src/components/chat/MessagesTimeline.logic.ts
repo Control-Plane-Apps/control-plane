@@ -9,6 +9,7 @@ import {
   normalizeCompactToolLabel,
   omitSupersededLifecycleMarkers,
   resolveWorkEntryToolPresentation,
+  singleEntryUsesSummaryLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
@@ -48,6 +49,7 @@ const TIMELINE_MINIMAP_PERSISTENT_GUTTER = 48;
 function singleToolCallLabel(entry: WorkLogEntry): string {
   const toolPresentation = resolveWorkEntryToolPresentation(entry, "completed");
   if (toolPresentation) return toolPresentation.displayName;
+  if (singleEntryUsesSummaryLabel(entry)) return summarizeToolGroup([entry]);
   const command = entry.command?.trim();
   if (command) return command;
   const heading = normalizeCompactToolLabel(entry.toolTitle || entry.label);
@@ -1372,9 +1374,12 @@ export function deriveMessagesTimelineRows(input: {
           const groupToolSurface =
             primarySourceEntry?.toolSurface ??
             visibleGroupedEntries.findLast((entry) => entry.toolSurface !== undefined)?.toolSurface;
+          // Browser groups always draw the Browser glyph, never a page favicon.
           const groupToolIcon =
-            primarySourceIcon ??
-            visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
+            summaryKind === "browser" || groupToolSurface === "browser"
+              ? undefined
+              : (primarySourceIcon ??
+                visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon);
           const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
           const singleEntry =
             visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
@@ -1765,6 +1770,7 @@ export type WorkEntryIconName =
 export function toolGroupSummaryIconName(kind: ToolGroupSummaryKind): WorkEntryIconName {
   switch (kind) {
     case "pull-request":
+    case "open-pr":
     case "link-pr":
     case "unlink-pr":
     case "list-prs":

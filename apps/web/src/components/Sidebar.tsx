@@ -60,6 +60,7 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   ClockIcon,
+  EditIcon,
   EyeIcon,
   FolderIcon,
   FolderPlusIcon,
@@ -753,11 +754,12 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
         onClick={handleActivate}
         onKeyDown={handleKeyDown}
       >
-        <div className="flex h-8 min-w-0 items-center gap-2 px-2">
+        {/* Same type, height and inset as a thread row, with the design Edit glyph. */}
+        <div className="workbench-sidebar-thread-type flex min-w-0 items-center gap-2 pl-2.5 pr-[var(--sidebar-row-content-inset)]">
           <span className="flex size-4 shrink-0 items-center justify-center">
-            <SquarePenIcon aria-hidden className={draftPenClassName} />
+            <EditIcon aria-hidden className={draftPenClassName} />
           </span>
-          <span className="min-w-0 flex-1 truncate text-[length:1em] leading-tight">{preview}</span>
+          <span className="min-w-0 flex-1 truncate leading-tight">{preview}</span>
           <Tooltip>
             <TooltipTrigger
               render={
@@ -1478,7 +1480,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           />
         }
       >
-        <SquarePenIcon aria-hidden className={draftPenClassName} />
+        <EditIcon aria-hidden className={draftPenClassName} />
       </TooltipTrigger>
       <TooltipPopup side="top">Unsent draft</TooltipPopup>
     </Tooltip>

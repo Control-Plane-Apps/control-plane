@@ -296,7 +296,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                     ? `settings-search-result-${results[activeResultIndex].id}`
                     : undefined
                 }
-                className="min-w-0 flex-1 [&_[data-slot=input]]:h-auto [&_[data-slot=input]]:p-0 [&_[data-slot=input]]:leading-normal [&_[data-slot=input]]:text-[length:1em] [&_[data-slot=input]]:font-normal [&_[data-slot=input]]:text-foreground [&_[data-slot=input]]:placeholder:text-settings-muted"
+                className="min-w-0 flex-1 [&_[data-slot=input]]:h-auto [&_[data-slot=input]]:p-0 [&_[data-slot=input]]:leading-normal [&_[data-slot=input]]:text-[14px] [&_[data-slot=input]]:font-normal [&_[data-slot=input]]:text-foreground [&_[data-slot=input]]:placeholder:text-settings-muted"
               />
               {isSearching ? (
                 <Button

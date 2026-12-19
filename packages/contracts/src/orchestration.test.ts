@@ -348,11 +348,19 @@ it("labels agent messages with a thread title, never a thread id", () => {
   );
   assert.equal(
     agentMessageToolLabel({ kind: "agent", threadTitle: "Coordinator" }),
-    "messaged Coordinator",
+    "Messaged Coordinator",
   );
   assert.equal(
     agentMessageToolLabel({ kind: "agent", threadTitle: "Coordinator" }, "inProgress"),
-    "messaging Coordinator",
+    "Messaging Coordinator",
+  );
+  assert.equal(
+    agentMessageToolLabel({
+      kind: "agent",
+      threadId: ThreadId.make("5f13b410-5497-44d6-af9c-6bfad3804593"),
+      threadTitle: "5f13b410-5497-44d6-af9c-6bfad3804593",
+    }),
+    "Messaged an agent",
   );
   assert.equal(isAgentOriginatedUserMessage({ role: "user", source: { kind: "agent" } }), true);
   assert.equal(isAgentOriginatedUserMessage({ role: "user" }), false);

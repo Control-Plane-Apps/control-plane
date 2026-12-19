@@ -24,6 +24,7 @@ import {
   normalizeCompactToolLabel,
   omitSupersededLifecycleMarkers,
   resolveWorkEntryToolPresentation,
+  singleEntryUsesSummaryLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
@@ -979,14 +980,14 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   }
   if (entry.sourceActivityKind === "runtime.warning") return "warning";
   if (entry.toolSurface) return entry.toolSurface;
+  // Grep with a `path` and `rg` commands are searches, not edits or commands.
+  if (toolGroupAction(entry) === "code-search") return "search";
   if (entry.requestKind === "command") return "command";
   if (entry.requestKind === "file-read") return "eye";
   if (entry.requestKind === "file-change") return "edit";
   if (entry.itemType === "command_execution" || entry.command) return "command";
   if (entry.itemType === "file_change" || (entry.changedFiles?.length ?? 0) > 0) return "edit";
-  if (entry.itemType === "web_search") {
-    return toolGroupAction(entry) === "code-search" ? "search" : "globe";
-  }
+  if (entry.itemType === "web_search") return "globe";
   if (entry.itemType === "image_view") return "eye";
   if (entry.itemType === "mcp_tool_call") return "wrench";
   if (entry.itemType === "dynamic_tool_call" || entry.itemType === "collab_agent_tool_call") {
@@ -1208,6 +1209,9 @@ function workEntryHeading(workEntry: WorkLogEntry): string {
 function singleToolCallLabel(activity: ThreadFeedActivity): string {
   const presentation = resolveWorkEntryToolPresentation(activity.workEntry, "completed");
   if (presentation) return presentation.displayName;
+  if (singleEntryUsesSummaryLabel(activity.workEntry)) {
+    return summarizeToolGroup([activity.workEntry]);
+  }
   const command = activity.workEntry.command?.trim();
   return command || activity.summary;
 }
@@ -2248,11 +2252,15 @@ function appendToolGroupRows(
     latestActivity.workEntry.toolSurface ??
     activities.findLast((activity) => activity.workEntry.toolSurface !== undefined)?.workEntry
       .toolSurface;
+  // Browser groups always draw the Browser glyph, never a page favicon.
   const groupToolIcon =
-    primarySourceIcon ??
-    latestActivity.workEntry.toolIcon ??
-    activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
-      .toolIcon;
+    groupToolSurface === "browser" ||
+    activities.every((activity) => toolGroupAction(activity.workEntry) === "browser")
+      ? undefined
+      : (primarySourceIcon ??
+        latestActivity.workEntry.toolIcon ??
+        activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
+          .toolIcon);
   const summaryToolIcon = live
     ? resolveWorkEntryToolPresentation(latestActivity.workEntry)?.icon
     : singleActivity !== null &&

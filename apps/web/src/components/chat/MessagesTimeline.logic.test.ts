@@ -801,7 +801,7 @@ describe("work entry labels", () => {
     ["t3-code", "preview_click", "Clicked in the preview browser"],
     ["t3-code", "task_status", "Got delegated task status"],
     ["cplane", "preview_click", "Clicked in the preview browser"],
-    ["cplane", "cp_thread_send", "messaged agent"],
+    ["cplane", "cp_thread_send", "Messaged an agent"],
   ] as const)(
     "renders a settled %s %s MCP call directly with its completed presentation",
     (server, tool, label) => {
@@ -2752,7 +2752,7 @@ describe("deriveMessagesTimelineRows", () => {
             createdAt: "2026-01-01T00:00:05Z",
             turnId: "turn-1" as never,
             label: "Running rg",
-            command: "rg toolCall",
+            command: "pnpm toolCall",
             requestKind: "command",
             tone: "tool" as const,
             toolLifecycleStatus: "inProgress" as const,
@@ -2826,7 +2826,7 @@ describe("deriveMessagesTimelineRows", () => {
             createdAt: "2026-01-01T00:00:05Z",
             turnId: "turn-1" as never,
             label: "Ran rg",
-            command: "rg toolCall",
+            command: "pnpm toolCall",
             requestKind: "command",
             tone: "tool" as const,
             toolLifecycleStatus: "completed" as const,
@@ -2876,9 +2876,9 @@ describe("deriveMessagesTimelineRows", () => {
 
     expect(rows.map((row) => row.kind)).toEqual(["work", "message", "work-live"]);
     expect(rows.find((row) => row.kind === "work")).toMatchObject({
-      groupedEntries: [{ id: "completed-command", command: "rg toolCall" }],
+      groupedEntries: [{ id: "completed-command", command: "pnpm toolCall" }],
       isExpandedToolGroup: false,
-      displayLabel: "rg toolCall",
+      displayLabel: "pnpm toolCall",
     });
   });
 
@@ -2896,7 +2896,7 @@ describe("deriveMessagesTimelineRows", () => {
             turnId,
             toolCallId: "call-1",
             label: "Running rg",
-            command: "rg toolCall",
+            command: "pnpm toolCall",
             tone: "tool" as const,
             itemType: "command_execution" as const,
             toolLifecycleStatus: "inProgress" as const,
@@ -2912,7 +2912,7 @@ describe("deriveMessagesTimelineRows", () => {
             turnId,
             toolCallId: "call-1",
             label: "Ran rg",
-            command: "rg toolCall",
+            command: "pnpm toolCall",
             tone: "tool" as const,
             itemType: "command_execution" as const,
             toolLifecycleStatus: "completed" as const,
@@ -2929,7 +2929,7 @@ describe("deriveMessagesTimelineRows", () => {
     expect(rows.find((row) => row.kind === "work")).toMatchObject({
       groupedEntries: [{ id: "command-completed", toolCallId: "call-1" }],
       isExpandedToolGroup: false,
-      displayLabel: "rg toolCall",
+      displayLabel: "pnpm toolCall",
     });
     expect(rows.some((row) => row.kind === "work-toggle")).toBe(false);
   });
@@ -3176,7 +3176,7 @@ describe("deriveMessagesTimelineRows", () => {
                     createdAt: "2026-01-01T00:00:05Z",
                     turnId: "turn-1" as never,
                     label: toolLifecycleStatus === "inProgress" ? "Running rg" : "Ran rg",
-                    command: "rg toolCall",
+                    command: "pnpm toolCall",
                     requestKind: "command",
                     tone: "tool" as const,
                     toolLifecycleStatus,
@@ -3433,8 +3433,9 @@ describe("deriveMessagesTimelineRows", () => {
       expanded: false,
       summary,
       toolSurface: "browser",
-      toolIcon: { _tag: "website", pageUrl: "https://example.com/checkout" },
     });
+    // Browser groups draw the Browser glyph, never the page favicon.
+    expect(collapsedRows.find((row) => row.kind === "work-toggle")).not.toHaveProperty("toolIcon");
     expect(expandedRows.map((row) => row.id)).toEqual([
       "work-toggle:work-entry-1",
       "work-group:work-entry-1:details",
@@ -3526,7 +3527,7 @@ describe("deriveMessagesTimelineRows", () => {
     });
   });
 
-  it("deduplicates integration sources and uses the first source icon for the group", () => {
+  it("deduplicates integration sources and keeps the browser glyph for the group", () => {
     const chromeSource = {
       key: "browser-use:chrome",
       name: "Chrome",
@@ -3597,11 +3598,9 @@ describe("deriveMessagesTimelineRows", () => {
       kind: "work-toggle",
       summary: "Used Chrome integration and ran 1 command",
       toolSurface: "browser",
-      toolIcon: {
-        _tag: "website",
-        pageUrl: "https://www.mathworks.com/help/matlab/",
-      },
     });
+    // Browser groups draw the Browser glyph, never the page favicon.
+    expect(row).not.toHaveProperty("toolIcon");
   });
 
   it.each([true, false])(

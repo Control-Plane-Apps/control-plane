@@ -561,12 +561,14 @@ export function SettingsPageHeader({ title, actions }: { title: ReactNode; actio
   return (
     <div
       data-slot="settings-page-header"
-      className="flex min-h-[34px] items-center justify-between gap-4"
+      // On a narrow window the scope pickers wrap below the title rather than
+      // squeezing it: the title only truncates when it alone overflows the row.
+      className="flex min-h-[34px] flex-wrap items-center justify-between gap-x-4 gap-y-2"
     >
-      <h1 className="m-0 flex min-w-0 items-center gap-3 truncate text-[26px] leading-[34px] font-normal tracking-[-0.015em] text-foreground">
+      <h1 className="m-0 flex max-w-full min-w-0 shrink-0 items-center gap-3 truncate text-[26px] leading-[34px] font-normal tracking-[-0.015em] text-foreground">
         {title}
       </h1>
-      {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+      {actions ? <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div> : null}
     </div>
   );
 }

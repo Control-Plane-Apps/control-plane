@@ -1,5 +1,4 @@
 import {
-  agentMessageDisplayName,
   agentMessageToolLabel,
   agentThreadNameFromUnknown,
   isOpaqueThreadId,
@@ -7,10 +6,12 @@ import {
   type AssetResource,
   type RuntimeItemStatus,
   ThreadId,
+  type ToolActivityIcon,
   type ToolActivitySource,
   type ToolLifecycleItemType,
 } from "@t3tools/contracts";
 import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
+import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
 import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -50,6 +51,7 @@ export interface WorkLogPresentationEntry {
 }
 
 export type ToolGroupAction =
+  | "open-pr"
   | "link-pr"
   | "unlink-pr"
   | "list-prs"
@@ -206,12 +208,13 @@ function resolveT3McpToolPresentation(
   const input =
     asRecord(payload?.arguments) ?? asRecord(payload?.input) ?? asRecord(payload?.rawInput);
   if (name === "cp_thread_send" || name === "t3_thread_send") {
-    const threadTitle = agentThreadNameFromUnknown(data);
+    // A call by thread id carries no name in its arguments; the result names it.
+    const threadTitle = agentThreadNameFromUnknown(data) ?? sentThreadTitleFromToolData(payload);
     const source = { kind: "agent" as const, ...(threadTitle ? { threadTitle } : {}) };
-    const peer = agentMessageDisplayName(source);
+    const peer = threadTitle ?? "an agent";
     const displayName =
       status === "inProgress"
-        ? `messaging ${peer}`
+        ? agentMessageToolLabel(source, "inProgress")
         : status === "failed"
           ? `Failed to message ${peer}`
           : status === "declined"
@@ -308,6 +311,33 @@ function nonEmptyString(value: unknown): string | null {
 // The server slims MCP results to their first line, which can cut the JSON
 // short, so the id is matched rather than parsed.
 const SENT_THREAD_ID_PATTERN = /"threadId"\s*:\s*"([^"\\]+)"/;
+// Only a complete string: a title the slimming cut short has no closing quote.
+const SENT_THREAD_TITLE_PATTERN = /"threadTitle"\s*:\s*("(?:[^"\\]|\\.)*")/;
+
+/** The title a `cp_thread_send` result reports for the thread it reached. */
+function sentThreadTitleFromToolData(payload: Record<string, unknown> | null): string | undefined {
+  const item = asRecord(payload?.item);
+  const state = asRecord(payload?.state);
+  for (const result of [item?.result, payload?.result, state?.output, payload?.rawOutput]) {
+    const record = asRecord(result);
+    let title =
+      nonEmptyString(asRecord(record?.structuredContent)?.threadTitle) ??
+      nonEmptyString(record?.threadTitle);
+    if (title === null) {
+      const quoted = SENT_THREAD_TITLE_PATTERN.exec(commandResultContent(result) ?? "")?.[1];
+      if (quoted) {
+        try {
+          title = nonEmptyString(JSON.parse(quoted));
+        } catch {
+          title = null;
+        }
+      }
+    }
+    const trimmed = title?.trim();
+    if (trimmed && !isOpaqueThreadId(trimmed)) return trimmed;
+  }
+  return undefined;
+}
 
 /**
  * The thread a `cp_thread_send`, `cp_agent_create` or `cp_agent_stop`
@@ -559,10 +589,40 @@ export function workEntryIndicatesToolSuccess(entry: WorkLogPresentationEntry): 
   );
 }
 
+const CODE_SEARCH_TOOL_NAMES = new Set(["grep", "glob"]);
+const CODE_SEARCH_PROGRAMS = new Set(["rg", "grep", "egrep", "fgrep", "ag", "ack", "git-grep"]);
+
+function entryCommandText(entry: WorkLogPresentationEntry): string | null {
+  return nonEmptyString(entry.command)?.trim() ?? null;
+}
+
+/**
+ * A code search: a Grep or Glob tool call (Claude's carries a `path`, which
+ * must not read as an edited file), an `rg` or `grep` command, or a provider
+ * search item named grep.
+ */
 function workLogEntryIsLocalCodeSearch(entry: WorkLogPresentationEntry): boolean {
+  const toolName = nonEmptyString(asRecord(entry.toolData)?.toolName)?.trim().toLowerCase();
+  if (toolName && CODE_SEARCH_TOOL_NAMES.has(toolName)) return true;
+  const detailTool = /^(grep|glob):/i.exec(entry.detail?.trim() ?? "")?.[1];
+  if (detailTool && entry.itemType === "dynamic_tool_call") return true;
+  const command = entryCommandText(entry);
+  if (command) {
+    const program = commandProgramName(command)?.toLowerCase();
+    if (program && CODE_SEARCH_PROGRAMS.has(program)) return true;
+    if (program === "git" && /\bgit\s+grep\b/.test(command)) return true;
+  }
   return (
     entry.itemType === "web_search" &&
     /\bgrep\b/i.test(normalizeCompactToolLabel(entry.toolTitle ?? entry.label))
+  );
+}
+
+/** `gh pr create`: the row the Icons board calls "Opened a pull request". */
+function workLogEntryOpensPullRequest(entry: WorkLogPresentationEntry): boolean {
+  const command = entryCommandText(entry);
+  return (
+    command !== null && commandProgramName(command) === "gh" && /\bgh\s+pr\s+create\b/.test(command)
   );
 }
 
@@ -578,6 +638,8 @@ export function toolGroupAction(entry: WorkLogPresentationEntry): ToolGroupActio
   if (presentation?.action !== undefined) return presentation.action;
   if (presentation?.icon === "browser") return "browser";
   if (presentation?.icon === "device") return "device";
+  if (workLogEntryIsLocalCodeSearch(entry)) return "code-search";
+  if (workLogEntryOpensPullRequest(entry)) return "open-pr";
   if (
     entry.requestKind === "file-read" ||
     entry.itemType === "image_view" ||
@@ -597,7 +659,6 @@ export function toolGroupAction(entry: WorkLogPresentationEntry): ToolGroupActio
   if (entry.requestKind === "command" || entry.itemType === "command_execution" || entry.command) {
     return "command";
   }
-  if (workLogEntryIsLocalCodeSearch(entry)) return "code-search";
   if (entry.itemType === "web_search") return "search";
   return workLogEntryIsToolLike(entry) ? "other" : "update";
 }
@@ -671,6 +732,8 @@ function toolGroupActionCount(
 
 function toolGroupActionLabel(action: ToolGroupAction, count: number): string {
   switch (action) {
+    case "open-pr":
+      return count === 1 ? "Opened a pull request" : `Opened ${count} pull requests`;
     case "link-pr":
       return `Linked ${count} ${count === 1 ? "pull request" : "pull requests"}`;
     case "unlink-pr":
@@ -682,17 +745,17 @@ function toolGroupActionLabel(action: ToolGroupAction, count: number): string {
     case "read":
       return `Read ${count} ${count === 1 ? "file" : "files"}`;
     case "edit":
-      return `Changed ${count} ${count === 1 ? "file" : "files"}`;
+      return `Edited ${count} ${count === 1 ? "file" : "files"}`;
     case "command":
       return `Ran ${count} ${count === 1 ? "command" : "commands"}`;
     case "device":
       return `Used device controls ${count} ${count === 1 ? "time" : "times"}`;
     case "browser":
-      return `Used browser ${count} ${count === 1 ? "time" : "times"}`;
+      return "Used the browser";
     case "search":
-      return `Searched the web ${count} ${count === 1 ? "time" : "times"}`;
+      return "Searched the web";
     case "code-search":
-      return `Searched code ${count} ${count === 1 ? "time" : "times"}`;
+      return "Searched code";
     case "other":
       return `Used ${count} ${count === 1 ? "tool" : "tools"}`;
     case "update":
@@ -802,4 +865,34 @@ export function toolGroupSummaryKind(
     }),
   );
   return fallbackKinds.size === 1 ? fallbackKinds.values().next().value! : "mixed";
+}
+
+const SUMMARY_LABELED_ACTIONS: ReadonlySet<ToolGroupAction> = new Set([
+  "edit",
+  "code-search",
+  "search",
+  "open-pr",
+]);
+
+/**
+ * A lone tool call that reads as its group summary on the Icons board
+ * ("Edited 1 file", "Searched code", "Searched the web", "Opened a pull
+ * request") rather than as its raw command or tool title.
+ */
+export function singleEntryUsesSummaryLabel(entry: WorkLogPresentationEntry): boolean {
+  return SUMMARY_LABELED_ACTIONS.has(toolGroupAction(entry));
+}
+
+/**
+ * Browser rows always draw the Browser glyph (Icons board, "Used the
+ * browser"), never the open page's favicon or the browser app's logo.
+ */
+export function workEntryRowToolIcon(
+  entry: WorkLogPresentationEntry & {
+    readonly toolSurface?: string | undefined;
+    readonly toolIcon?: ToolActivityIcon | undefined;
+  },
+): ToolActivityIcon | undefined {
+  if (entry.toolSurface === "browser" || toolGroupAction(entry) === "browser") return undefined;
+  return entry.toolIcon ?? entry.toolSource?.icon;
 }

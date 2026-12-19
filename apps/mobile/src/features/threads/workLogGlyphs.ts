@@ -77,6 +77,7 @@ export function workRowGlyphName(icon: ThreadFeedActivity["icon"]): AppGlyphName
 export function toolGroupSummaryGlyphName(kind: ToolGroupSummaryKind): AppGlyphName {
   switch (kind) {
     case "pull-request":
+    case "open-pr":
     case "link-pr":
     case "unlink-pr":
     case "list-prs":
