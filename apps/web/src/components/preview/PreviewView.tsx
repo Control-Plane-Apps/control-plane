@@ -56,6 +56,8 @@ import { subscribePreviewAction } from "./previewActionBus";
 import { openPreviewSession } from "./openPreviewSession";
 import { PreviewChromeRow } from "./PreviewChromeRow";
 import { PreviewEmptyState } from "./PreviewEmptyState";
+import { NewTabDeviceFrame } from "./NewTabDeviceFrame";
+import { viewportForDeviceSizeChoice } from "~/browser/deviceSizeChoice";
 import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
 import { appendAskText, buildAddressSuggestions } from "./addressSuggestions";
 import { useBookmarkPages } from "~/browser/browserBookmarksStore";
@@ -210,6 +212,7 @@ export function PreviewView({
   const navUrl = navStatus._tag === "Success" ? navStatus.url : null;
   const navTitle = navStatus._tag === "Success" ? navStatus.title : null;
   const [bookmarkEditorOpen, setBookmarkEditorOpen] = useState(false);
+  const [newTabAspectRatio, setNewTabAspectRatio] = useState<number | null>(null);
   const bookmarkablePage = useMemo(
     () => (navUrl && !isUnreachable ? { url: navUrl, title: navTitle ?? "" } : null),
     [isUnreachable, navTitle, navUrl],
@@ -406,22 +409,24 @@ export function PreviewView({
     [resize, tabId, threadRef],
   );
 
-  const handleToggleDeviceToolbar = () => {
+  const handleSelectDeviceSize = (value: string) => {
     if (!runtimeTabId) return;
-    if (viewport._tag !== "fill") {
-      void commitBrowserViewportChange(runtimeTabId, FILL_PREVIEW_VIEWPORT).catch(() => undefined);
-      return;
-    }
-
-    void commitBrowserViewportChange(
-      runtimeTabId,
+    const next = viewportForDeviceSizeChoice(value, viewport, () =>
       browserResponsiveViewportForToggle({
         defaults: browserDefaults,
         panelRect,
         zoomFactor: desktopOverlay?.zoomFactor,
       }),
-    ).catch(() => undefined);
+    );
+    if (!next) return;
+    void commitBrowserViewportChange(runtimeTabId, next).catch(() => undefined);
   };
+
+  const handleNewTabViewportChange = useCallback(
+    (next: PreviewViewportSetting) =>
+      runtimeTabId ? commitBrowserViewportChange(runtimeTabId, next) : Promise.resolve(),
+    [runtimeTabId],
+  );
 
   useEffect(() => {
     if (!runtimeTabId) return;
@@ -935,8 +940,8 @@ export function PreviewView({
               hasWebContents={desktopOverlay?.hasWebContents ?? false}
               zoomFactor={desktopOverlay?.zoomFactor ?? 1}
               colorScheme={desktopOverlay?.colorScheme ?? "system"}
-              deviceToolbarVisible={viewport._tag !== "fill"}
-              onToggleDeviceToolbar={handleToggleDeviceToolbar}
+              viewport={viewport}
+              onSelectDeviceSize={handleSelectDeviceSize}
               nativePictureInPicture={desktopOverlay?.pictureInPicture ?? false}
               onNativePictureInPicture={handleNativePictureInPicture}
               onCapture={handleCapture}
@@ -966,7 +971,30 @@ export function PreviewView({
             className="absolute inset-0 h-full w-full"
           />
         ) : null}
-        {showEmptyState ? (
+        {showEmptyState && viewport._tag !== "fill" ? (
+          <NewTabDeviceFrame
+            viewport={viewport}
+            aspectRatio={newTabAspectRatio}
+            onAspectRatioChange={setNewTabAspectRatio}
+            onChange={handleNewTabViewportChange}
+          >
+            <PreviewEmptyState
+              threadRef={threadRef}
+              environmentId={threadRef.environmentId}
+              configuredUrls={configuredUrls}
+              recentEntries={recentHistoryEntries}
+              onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
+              onOpenUrl={(next) => void handleOpenServerUrl(next)}
+              onSubmitInput={(next) => void handleSubmitUrl(next)}
+              tiles={
+                <BookmarkTiles
+                  threadRef={threadRef}
+                  onOpenUrl={(next) => void handleSubmitUrl(next)}
+                />
+              }
+            />
+          </NewTabDeviceFrame>
+        ) : showEmptyState ? (
           <PreviewEmptyState
             threadRef={threadRef}
             environmentId={threadRef.environmentId}

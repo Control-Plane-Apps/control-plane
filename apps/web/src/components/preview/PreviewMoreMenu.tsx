@@ -1,6 +1,10 @@
 "use client";
 
-import type { DesktopPreviewColorScheme, EnvironmentId } from "@t3tools/contracts";
+import type {
+  DesktopPreviewColorScheme,
+  EnvironmentId,
+  PreviewViewportSetting,
+} from "@t3tools/contracts";
 import {
   BookmarkIcon,
   Camera,
@@ -43,6 +47,14 @@ import { useAtomValue } from "@effect/atom-react";
 import { shortcutLabelForCommand } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 
+import {
+  DEVICE_SIZE_GROUPS,
+  DEVICE_SIZE_OFF,
+  DEVICE_SIZE_RESPONSIVE,
+  deviceSizeChoiceLabel,
+  deviceSizeChoiceValue,
+} from "~/browser/deviceSizeChoice";
+
 import { previewBridge } from "./previewBridge";
 
 const COLOR_SCHEME_OPTIONS: ReadonlyArray<{
@@ -67,10 +79,10 @@ interface Props {
   zoomFactor: number;
   /** Emulated `prefers-color-scheme` for the guest page. */
   colorScheme: DesktopPreviewColorScheme;
-  /** Fixed viewport modes expose the device toolbar and resize rails. */
-  deviceToolbarVisible: boolean;
-  /** Switches between fill-panel mode and a fixed responsive viewport. */
-  onToggleDeviceToolbar: () => void;
+  /** The tab's viewport: fill, or a device size that shows the device bar. */
+  viewport: PreviewViewportSetting;
+  /** Picks a device size: `off`, `responsive` or a preset id (see deviceSizeChoice). */
+  onSelectDeviceSize: (value: string) => void;
   /** Whether the separate native always-on-top preview window is open. */
   nativePictureInPicture: boolean;
   /** Toggles the optional native always-on-top preview window. */
@@ -110,8 +122,8 @@ export function PreviewMoreMenu({
   hasWebContents,
   zoomFactor,
   colorScheme,
-  deviceToolbarVisible,
-  onToggleDeviceToolbar,
+  viewport,
+  onSelectDeviceSize,
   nativePictureInPicture,
   onNativePictureInPicture,
   environmentId,
@@ -235,14 +247,42 @@ export function PreviewMoreMenu({
         >
           <SwitchLabel icon={<PictureInPicture2 />}>Float over chat</SwitchLabel>
         </MenuCheckboxItem>
-        <MenuCheckboxItem
-          variant="switch"
-          checked={deviceToolbarVisible}
-          onCheckedChange={onToggleDeviceToolbar}
-          disabled={tabDisabled}
-        >
-          <SwitchLabel icon={<SmartphoneIcon />}>Device size</SwitchLabel>
-        </MenuCheckboxItem>
+        <MenuSub>
+          <MenuSubTrigger disabled={!tabId}>
+            <SmartphoneIcon />
+            <span className="flex-1">Device size</span>
+            <span className="text-xs text-muted-foreground">{deviceSizeChoiceLabel(viewport)}</span>
+          </MenuSubTrigger>
+          <MenuSubPopup className="max-h-[min(32rem,var(--available-height))] min-w-56 overflow-y-auto">
+            <MenuRadioGroup
+              value={deviceSizeChoiceValue(viewport)}
+              onValueChange={(value) => onSelectDeviceSize(String(value))}
+            >
+              <MenuRadioItem value={DEVICE_SIZE_OFF} closeOnClick>
+                Fill panel
+              </MenuRadioItem>
+              <MenuRadioItem value={DEVICE_SIZE_RESPONSIVE} closeOnClick>
+                Responsive
+              </MenuRadioItem>
+              {DEVICE_SIZE_GROUPS.map((group) => (
+                <MenuGroup key={group.label}>
+                  <MenuSeparator />
+                  <MenuGroupLabel>{group.label}</MenuGroupLabel>
+                  {group.presets.map((preset) => (
+                    <MenuRadioItem key={preset.id} value={preset.id} closeOnClick>
+                      <span className="flex w-full items-center justify-between gap-5">
+                        <span>{preset.label}</span>
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {preset.detail}
+                        </span>
+                      </span>
+                    </MenuRadioItem>
+                  ))}
+                </MenuGroup>
+              ))}
+            </MenuRadioGroup>
+          </MenuSubPopup>
+        </MenuSub>
         <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
           <Code2 />
           Developer tools

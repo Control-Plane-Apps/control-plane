@@ -36,7 +36,8 @@ const SELECT_ITEMS = [
 
 interface Props {
   readonly setting: Exclude<PreviewViewportSetting, { readonly _tag: "fill" }>;
-  readonly width: number;
+  /** Pixel width of the panel, or a CSS width such as 100%. */
+  readonly width: number | string;
   readonly aspectRatio: number | null;
   readonly onAspectRatioChange: (aspectRatio: number | null) => void;
   readonly onChange: (setting: PreviewViewportSetting) => Promise<void>;
