@@ -16,6 +16,7 @@ import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
 import {
   Bot,
   BrainIcon,
+  ChevronLeftIcon,
   ExternalLinkIcon,
   ListPlusIcon,
   Smartphone,
@@ -78,9 +79,12 @@ import { previewBridge } from "./preview/previewBridge";
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+import { useSummaryBackStore } from "./status/summaryBackStore";
 
 interface RightPanelTabsProps {
   mode: PreviewPanelMode;
+  /** The thread this panel belongs to: a Summary page's way back shows in its title. */
+  threadKey?: string | null;
   maximized?: boolean;
   open?: boolean;
   /** Forwarded to PreviewPanelShell so this surface persists its own width. */
@@ -1221,6 +1225,21 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
   // The Summary surface on its own reads as a titled panel, not a tab strip.
   const plainTitleSurface =
     props.surfaces.length === 1 && activeSurface?.kind === "status" ? activeSurface : null;
+  // A Summary page turns that title into the way back.
+  const hasPlainTitle = plainTitleSurface !== null;
+  const panelThreadKey = props.threadKey ?? null;
+  useEffect(() => {
+    if (!hasPlainTitle || panelThreadKey === null) return;
+    const store = useSummaryBackStore.getState();
+    store.setTitleThreadKey(panelThreadKey);
+    return () => {
+      if (useSummaryBackStore.getState().titleThreadKey === panelThreadKey)
+        useSummaryBackStore.getState().setTitleThreadKey(null);
+    };
+  }, [hasPlainTitle, panelThreadKey]);
+  const summaryBack = useSummaryBackStore((state) =>
+    panelThreadKey !== null && state.back?.threadKey === panelThreadKey ? state.back : null,
+  );
 
   return (
     <PreviewPanelShell
@@ -1274,6 +1293,23 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
               const audioRuntimeTabId = previewTabId
                 ? (props.previewRuntimeTabId?.(previewTabId) ?? null)
                 : null;
+              if (surface === plainTitleSurface && summaryBack !== null) {
+                return (
+                  <button
+                    key={surface.id}
+                    type="button"
+                    aria-label={`Back to ${summaryBack.label}`}
+                    onClick={summaryBack.onBack}
+                    className={cn(
+                      "-ms-0.5 flex h-8 min-w-0 cursor-pointer items-center gap-1 rounded-pill ps-1 pe-3 text-sm leading-5 font-medium text-(--text-2) hover:bg-(--hover) hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
+                    )}
+                  >
+                    <ChevronLeftIcon aria-hidden className="size-4 shrink-0" />
+                    <span className="min-w-0 truncate">{summaryBack.label}</span>
+                  </button>
+                );
+              }
               if (surface === plainTitleSurface) {
                 return (
                   <h1
