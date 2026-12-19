@@ -221,6 +221,7 @@ import {
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { MenuItem } from "./ui/menu";
 import { stackedThreadToast, toastManager } from "./ui/toast";
+import { addSidebarNotice } from "../sidebarNotices";
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import {
@@ -2320,12 +2321,8 @@ export default function Sidebar() {
     reportFailure: false,
   });
   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
-    onCopy: ({ path }) => {
-      toastManager.add({
-        type: "success",
-        title: "Path copied",
-        description: path,
-      });
+    onCopy: () => {
+      addSidebarNotice({ id: "path-copied", kind: "info", title: "Path copied" });
     },
     onError: (error) => {
       toastManager.add(
