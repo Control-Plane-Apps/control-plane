@@ -83,6 +83,8 @@ export default defineConfig({
       "apps/mobile/ios/**",
       "apps/mobile/uniwind-types.d.ts",
       "*.icon/**",
+      // Deliberately broken JSON for the bookmark import error test.
+      "apps/desktop/src/preview/BrowserImport/fixtures/chrome-bookmarks-malformed.json",
     ],
     sortPackageJson: {},
     overrides: [

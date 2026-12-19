@@ -13,6 +13,7 @@ import type {
   DesktopPreviewColorScheme,
   DesktopPreviewFavicon,
   DesktopPreviewPointerEvent,
+  DesktopPreviewGuestShortcut,
   PreviewAnnotationPayload,
   PreviewAnnotationRect,
   PreviewAnnotationSubmissionResult,
@@ -62,7 +63,10 @@ import * as Scope from "effect/Scope";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
-import { PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL } from "../ipc/channels.ts";
+import {
+  PREVIEW_GUEST_SHORTCUT_CHANNEL,
+  PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL,
+} from "../ipc/channels.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import {
   ANNOTATION_CAPTURED_CHANNEL,
@@ -563,6 +567,20 @@ export const isPreviewRefreshShortcut = (input: Electron.Input): boolean =>
   (input.meta || input.control) &&
   !input.shift &&
   !input.alt;
+
+/**
+ * Browser shortcuts the page would otherwise swallow while it has focus:
+ * Cmd/Ctrl+D bookmarks the page, Cmd/Ctrl+Alt+B opens the Bookmarks page.
+ */
+export const previewGuestShortcut = (
+  input: Electron.Input,
+): DesktopPreviewGuestShortcut["action"] | null => {
+  if (input.type !== "keyDown" || !(input.meta || input.control) || input.shift) return null;
+  // `code` because Option changes `key` on macOS (Option+B types "∫").
+  if (input.code === "KeyD" && !input.alt) return "bookmark";
+  if (input.code === "KeyB" && input.alt) return "bookmarks";
+  return null;
+};
 
 export const isPreviewEditingShortcut = (
   input: Electron.Input,
@@ -2061,6 +2079,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           ).pipe(Effect.ignore),
         );
         return;
+      }
+      const shortcut = previewGuestShortcut(input);
+      if (shortcut !== null && wc.hostWebContents) {
+        event.preventDefault();
+        wc.hostWebContents.send(PREVIEW_GUEST_SHORTCUT_CHANNEL, {
+          tabId,
+          action: shortcut,
+        } satisfies DesktopPreviewGuestShortcut);
       }
     };
     yield* Scope.addFinalizer(

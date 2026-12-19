@@ -20,7 +20,7 @@ import {
   browserSearchUrl,
   resolveBrowserAddress,
 } from "@t3tools/shared/browserAddress";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BROWSER_HISTORY_MAX_ENTRIES_PER_PROJECT,
@@ -58,6 +58,9 @@ import { PreviewChromeRow } from "./PreviewChromeRow";
 import { PreviewEmptyState } from "./PreviewEmptyState";
 import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
 import { appendAskText, buildAddressSuggestions } from "./addressSuggestions";
+import { useBookmarkPages } from "~/browser/browserBookmarksStore";
+import { BookmarkStar, bookmarkCurrentPage } from "./bookmarks/BookmarkStar";
+import { BookmarkTiles, BookmarksBar } from "./bookmarks/BookmarkTiles";
 import { PreviewMoreMenu } from "./PreviewMoreMenu";
 import {
   commitBrowserViewportChange,
@@ -204,6 +207,18 @@ export function PreviewView({
 
   const navUrl = navStatus._tag === "Success" ? navStatus.url : null;
   const navTitle = navStatus._tag === "Success" ? navStatus.title : null;
+  const [bookmarkEditorOpen, setBookmarkEditorOpen] = useState(false);
+  const bookmarkablePage = useMemo(
+    () => (navUrl && !isUnreachable ? { url: navUrl, title: navTitle ?? "" } : null),
+    [isUnreachable, navTitle, navUrl],
+  );
+  const handleBookmarkPage = useCallback(() => {
+    if (!bookmarkablePage || !bookmarkCurrentPage(bookmarkablePage)) return;
+    setBookmarkEditorOpen(true);
+  }, [bookmarkablePage]);
+  const handleOpenBookmarks = useCallback(() => {
+    useRightPanelStore.getState().open(threadRef, "bookmarks");
+  }, [threadRef]);
   const latestHistoryUrl = recentHistoryEntries[0]?.url;
   const threadKey = scopedThreadKey(threadRef);
   useEffect(() => {
@@ -303,10 +318,16 @@ export function PreviewView({
     [navigateToResolvedUrl, showAddressError, threadRef],
   );
 
+  const bookmarkPages = useBookmarkPages();
   const getAddressSuggestions = useCallback(
     (text: string) =>
-      buildAddressSuggestions({ text, engine: searchEngine, history: recentHistoryEntries }),
-    [recentHistoryEntries, searchEngine],
+      buildAddressSuggestions({
+        text,
+        engine: searchEngine,
+        history: recentHistoryEntries,
+        bookmarks: bookmarkPages,
+      }),
+    [bookmarkPages, recentHistoryEntries, searchEngine],
   );
 
   // "Ask Control Plane about ...": hand the text to this thread's composer
@@ -776,6 +797,17 @@ export function PreviewView({
     };
   }, [runtimeTabId]);
 
+  // Cmd+D and Cmd+Alt+B pressed while the page itself has focus arrive from
+  // the desktop main process instead of as key events.
+  useEffect(() => {
+    if (!visible || !previewBridge || !runtimeTabId) return;
+    return previewBridge.onGuestShortcut((shortcut) => {
+      if (shortcut.tabId !== runtimeTabId) return;
+      if (shortcut.action === "bookmark") handleBookmarkPage();
+      else handleOpenBookmarks();
+    });
+  }, [handleBookmarkPage, handleOpenBookmarks, runtimeTabId, visible]);
+
   // Subscribe only while visible; `toggle-panel` is owned by ChatView's
   // URL-aware handler regardless of whether the panel is currently mounted.
   useEffect(() => {
@@ -797,11 +829,25 @@ export function PreviewView({
         case "reset-zoom":
           handleResetZoom();
           return;
+        case "bookmark":
+          handleBookmarkPage();
+          return;
+        case "bookmarks":
+          handleOpenBookmarks();
+          return;
         case "toggle-panel":
           return;
       }
     });
-  }, [handleRefresh, handleResetZoom, handleZoomIn, handleZoomOut, visible]);
+  }, [
+    handleBookmarkPage,
+    handleOpenBookmarks,
+    handleRefresh,
+    handleResetZoom,
+    handleZoomIn,
+    handleZoomOut,
+    visible,
+  ]);
 
   return (
     <div
@@ -825,6 +871,16 @@ export function PreviewView({
         renderPageIcon={renderAddressPageIcon}
         error={addressError}
         onEdit={() => showAddressError(null)}
+        addressActions={
+          bookmarkablePage ? (
+            <BookmarkStar
+              url={bookmarkablePage.url}
+              title={bookmarkablePage.title}
+              open={bookmarkEditorOpen}
+              onOpenChange={setBookmarkEditorOpen}
+            />
+          ) : null
+        }
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
         // Screenshot lives in the "..." menu; the row only keeps a way to stop
         // a recording that is running.
@@ -879,10 +935,17 @@ export function PreviewView({
               onFloat={handlePictureInPicture}
               floating={miniPlayerTabId === tabId}
               floatDisabled={!tabId || !desktopOverlay?.hasWebContents || isUnreachable}
+              onBookmarkPage={bookmarkablePage ? handleBookmarkPage : undefined}
+              onOpenBookmarks={handleOpenBookmarks}
             />
           ) : null
         }
       />
+
+      {/* Only when the browser fills the window. */}
+      <div className="hidden in-data-[preview-panel-maximized=true]:block">
+        <BookmarksBar threadRef={threadRef} onOpenUrl={(next) => void handleSubmitUrl(next)} />
+      </div>
 
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && !showEmptyState ? (
@@ -902,6 +965,12 @@ export function PreviewView({
             onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
             onOpenUrl={(next) => void handleOpenServerUrl(next)}
             onSubmitInput={(next) => void handleSubmitUrl(next)}
+            tiles={
+              <BookmarkTiles
+                threadRef={threadRef}
+                onOpenUrl={(next) => void handleSubmitUrl(next)}
+              />
+            }
           />
         ) : null}
         {snapshot && desktopOverlay ? (

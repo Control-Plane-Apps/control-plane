@@ -1,0 +1,9 @@
+{
+  "checksum": "00000000000000000000000000000000",
+  "roots": {
+    "bookmark_bar": { "children": [], "id": "1", "name": "Bookmarks bar", "type": "folder" },
+    "other": { "children": [], "id": "2", "name": "Other bookmarks", "type": "folder" },
+    "synced": { "children": [], "id": "3", "name": "Mobile bookmarks", "type": "folder" }
+  },
+  "version": 1
+}
