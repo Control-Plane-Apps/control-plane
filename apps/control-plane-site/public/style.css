@@ -89,7 +89,6 @@ header {
   text-decoration: none;
   white-space: nowrap;
 }
-.brand svg,
 .brand img {
   display: block;
   flex-shrink: 0;
@@ -114,6 +113,7 @@ nav a {
   text-align: center;
 }
 h1 {
+  text-wrap: balance;
   font-size: clamp(40px, 6vw, 80px);
   letter-spacing: -3.4px;
   line-height: 1.03;
@@ -305,25 +305,13 @@ h2 {
   line-height: 1.45;
   color: var(--muted);
 }
-.soon {
-  color: var(--accent);
-  font-weight: 600;
-  white-space: nowrap;
-}
 .card-shot {
-  position: absolute;
-  left: 24px;
-  top: 106px;
+  width: max-content;
+  margin: 18px 0 0 24px;
   border-radius: 12px;
   border: 1px solid var(--line);
   box-shadow: var(--shadow);
   overflow: hidden;
-}
-.card.tall .card-shot {
-  top: 118px;
-}
-.card-shot.low {
-  top: 126px;
 }
 
 /* Tailscale steps */
@@ -349,24 +337,6 @@ h2 {
   color: var(--accent);
   font-size: 22px;
   margin-bottom: 8px;
-}
-
-/* Letter */
-.letter {
-  margin: 0;
-  max-width: 720px;
-}
-.letter blockquote {
-  margin: 0;
-  font-size: 20px;
-  line-height: 1.65;
-}
-.letter p {
-  margin: 0 0 20px;
-}
-.letter figcaption {
-  color: var(--muted);
-  font-size: 14px;
 }
 
 /* Closing */
@@ -409,7 +379,7 @@ footer nav a {
   align-items: center;
   gap: 8px;
 }
-.footer-brand svg {
+.footer-brand img {
   display: block;
   flex-shrink: 0;
   color: var(--accent);
@@ -552,9 +522,6 @@ footer nav a {
   }
   .card.tall {
     height: 300px;
-  }
-  .letter blockquote {
-    font-size: 18px;
   }
 }
 @media (max-width: 400px) {
