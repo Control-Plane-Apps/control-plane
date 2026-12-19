@@ -92,6 +92,9 @@ import {
   toolGroupConsumesUpwardNavigation,
   waitForRevertedMessage,
   prepareRevertedMessageAttachments,
+  isComposerPromptEditorDisabled,
+  resolveEnvironmentUnavailableSubmit,
+  shouldEnvironmentExpandComposerChrome,
 } from "./ChatView.logic";
 
 describe("agent browser close confirmation", () => {
@@ -2669,5 +2672,99 @@ describe("worktree setup visibility", () => {
       ...settledDone,
       sequence: 9,
     });
+  });
+});
+
+describe("resolveEnvironmentUnavailableSubmit", () => {
+  it("sends normally while the environment is connected", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: false,
+        isQueuedMessage: false,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("send");
+  });
+
+  it("queues the live draft instead of rejecting it while reconnecting", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: false,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("queue");
+  });
+
+  it("holds an already queued message and a direct annotation until reconnected", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: true,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("hold");
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: false,
+        hasDirectAnnotation: true,
+      }),
+    ).toBe("hold");
+  });
+});
+
+describe("shouldEnvironmentExpandComposerChrome", () => {
+  it("does not resize the composer for a reconnect inside the warning grace", () => {
+    for (const phase of ["connecting", "reconnecting"] as const) {
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: false })).toBe(
+        false,
+      );
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: true })).toBe(
+        true,
+      );
+    }
+  });
+
+  it("expands for lasting failures and never while connected", () => {
+    expect(
+      shouldEnvironmentExpandComposerChrome({ phase: "connected", reconnectGraceElapsed: true }),
+    ).toBe(false);
+    expect(
+      shouldEnvironmentExpandComposerChrome({ phase: null, reconnectGraceElapsed: true }),
+    ).toBe(false);
+    for (const phase of ["offline", "error", "unsupported", "available"] as const) {
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: false })).toBe(
+        true,
+      );
+    }
+  });
+});
+
+describe("isComposerPromptEditorDisabled", () => {
+  it("keeps the editor typeable when only the workspace is missing", () => {
+    expect(
+      isComposerPromptEditorDisabled({
+        isConnecting: false,
+        isComposerApprovalState: false,
+        isChoiceOnlyPendingQuestion: false,
+        activePendingIsResponding: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("stays read-only for approvals, choice-only questions and in-flight answers", () => {
+    const base = {
+      isConnecting: false,
+      isComposerApprovalState: false,
+      isChoiceOnlyPendingQuestion: false,
+      activePendingIsResponding: false,
+    };
+    expect(isComposerPromptEditorDisabled({ ...base, isComposerApprovalState: true })).toBe(true);
+    expect(isComposerPromptEditorDisabled({ ...base, isChoiceOnlyPendingQuestion: true })).toBe(
+      true,
+    );
+    expect(isComposerPromptEditorDisabled({ ...base, activePendingIsResponding: true })).toBe(true);
+    expect(isComposerPromptEditorDisabled({ ...base, isConnecting: true })).toBe(true);
   });
 });

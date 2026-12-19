@@ -261,6 +261,10 @@ import {
   type DraftSessionState,
 } from "../composerDraftStore";
 import { SidebarTasksSection } from "./tasks/SidebarTasksSection";
+import {
+  sidebarVcsStatusAdmission,
+  useSidebarVcsStatusAdmission,
+} from "./sidebarVcsStatusAdmission";
 
 function compactSidebarTimeLabel(label: string): string {
   if (label === "just now") return "now";
@@ -1032,11 +1036,17 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   );
 
   const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
-  const gitStatus = useEnvironmentQuery(
-    variant === "card" &&
+  const gitStatusAdmitted = useSidebarVcsStatusAdmission({
+    environmentId: thread.environmentId,
+    cwd: gitCwd,
+    wanted:
+      variant === "card" &&
       leaseLiveStatus &&
-      (thread.branch != null || thread.worktreePath !== null) &&
-      gitCwd !== null
+      (thread.branch != null || thread.worktreePath !== null),
+    immediate: props.isActive,
+  });
+  const gitStatus = useEnvironmentQuery(
+    gitStatusAdmitted && gitCwd !== null
       ? vcsEnvironment.status({
           environmentId: thread.environmentId,
           input: { cwd: gitCwd },
@@ -1878,8 +1888,14 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   // Same details tooltip as the regular rows: a search hit is still a thread,
   // and the hover card is how you disambiguate identically-titled results.
   const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
+  const gitStatusAdmitted = useSidebarVcsStatusAdmission({
+    environmentId: thread.environmentId,
+    cwd: gitCwd,
+    wanted: leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null),
+    immediate: props.isRouteActive,
+  });
   const gitStatus = useEnvironmentQuery(
-    leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null) && gitCwd !== null
+    gitStatusAdmitted && gitCwd !== null
       ? vcsEnvironment.status({
           environmentId: thread.environmentId,
           input: { cwd: gitCwd },
@@ -2365,6 +2381,15 @@ export default function Sidebar() {
     [],
   );
   const { environments } = useEnvironments();
+  // Background git status streams start only once their environment is live,
+  // and restart staggered after each reconnect.
+  useEffect(() => {
+    sidebarVcsStatusAdmission.setConnectedEnvironments(
+      environments
+        .filter((env) => env.connection.phase === "connected")
+        .map((env) => env.environmentId),
+    );
+  }, [environments]);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
