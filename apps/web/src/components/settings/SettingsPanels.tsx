@@ -122,13 +122,16 @@ import {
   PolicyTooltip,
   SETTINGS_PICKER_TRIGGER_CLASSNAME,
   SettingResetButton,
+  SettingsAdvancedFooter,
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
+  useSettingsPageChrome,
   useSettingsSearchTarget,
   useSettingsSearchTargetId,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { SettingsPillButton, SettingsSelectTrigger, SettingsTextButton } from "./SettingsControls";
 import { ProjectMark } from "../ProjectMark";
 import { ArchivedProjectsSection } from "../assistants/ArchivedProjectsSection";
 
@@ -216,9 +219,8 @@ function backgroundActivityProfileSettings(profile: BackgroundActivityProfile) {
 
 function AboutVersionTitle() {
   return (
-    <span className="inline-flex items-baseline gap-2">
-      <span>Version</span>
-      <code className="text-[11px] font-medium text-muted-foreground">{APP_VERSION}</code>
+    <span>
+      Version <span className="font-normal text-settings-muted">{APP_VERSION}</span>
     </span>
   );
 }
@@ -362,28 +364,21 @@ function AboutVersionSection() {
   };
   const buttonLabel =
     actionLabel[action] ?? statusLabel[updateState?.status ?? ""] ?? "Check for Updates";
-  const description =
-    action === "download" || action === "install"
-      ? "Update available."
-      : "Current version of the application.";
 
   return (
     <>
       <SettingsRow
         title={<AboutVersionTitle />}
-        description={description}
         control={
           <Tooltip>
             <TooltipTrigger
               render={
-                <Button
-                  size="sm"
-                  variant="outline"
+                <SettingsPillButton
                   disabled={buttonDisabled || isUpdateActionPending}
                   onClick={handleButtonClick}
                 >
                   {buttonLabel}
-                </Button>
+                </SettingsPillButton>
               }
             />
             {buttonTooltip ? <TooltipPopup>{buttonTooltip}</TooltipPopup> : null}
@@ -393,7 +388,6 @@ function AboutVersionSection() {
       {hasDesktopBridge ? (
         <SettingsRow
           title="Update track"
-          description="Use stable releases or nightly builds. Switch back anytime."
           control={
             <Select
               value={selectedUpdateChannel}
@@ -401,16 +395,11 @@ function AboutVersionSection() {
                 handleUpdateChannelChange(value as DesktopUpdateChannel);
               }}
             >
-              <SelectTrigger
-                size="sm"
-                className="w-full sm:w-40"
-                aria-label="Update track"
-                disabled={isChangingUpdateChannel}
-              >
+              <SettingsSelectTrigger aria-label="Update track" disabled={isChangingUpdateChannel}>
                 <SelectValue>
                   {selectedUpdateChannel === "nightly" ? "Nightly" : "Stable"}
                 </SelectValue>
-              </SelectTrigger>
+              </SettingsSelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
                 <SelectItem hideIndicator value="latest">
                   Stable
@@ -425,7 +414,6 @@ function AboutVersionSection() {
       ) : selectedHostedAppChannel ? (
         <SettingsRow
           title="Update track"
-          description="Switches the hosted app release channel."
           control={
             <Select
               value={selectedHostedAppChannel}
@@ -436,9 +424,9 @@ function AboutVersionSection() {
                 );
               }}
             >
-              <SelectTrigger size="sm" className="w-full sm:w-40" aria-label="Update track">
+              <SettingsSelectTrigger aria-label="Update track">
                 <SelectValue>{HOSTED_APP_CHANNEL_LABEL}</SelectValue>
-              </SelectTrigger>
+              </SettingsSelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
                 <SelectItem hideIndicator value="latest">
                   Latest
@@ -476,7 +464,7 @@ export function useSettingsRestore(onRestored?: () => void) {
         ? ["Time format"]
         : []),
       ...(settings.notificationMode !== DEFAULT_UNIFIED_SETTINGS.notificationMode
-        ? ["Thread notifications"]
+        ? ["Notifications"]
         : []),
       ...(settings.inAppNotificationsEnabled !== DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled
         ? ["In-app notifications"]
@@ -486,7 +474,7 @@ export function useSettingsRestore(onRestored?: () => void) {
         : []),
       ...(settings.sidebarProjectGroupingMode !==
       DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode
-        ? ["Workspace Grouping"]
+        ? ["Project grouping"]
         : []),
       ...(settings.sidebarAutoSettleAfterDays !==
       DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays
@@ -549,13 +537,13 @@ export function useSettingsRestore(onRestored?: () => void) {
         ? ["Unpin confirmation"]
         : []),
       ...(settings.confirmThreadArchive !== DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive
-        ? ["Archive confirmation"]
+        ? ["Confirm before archiving"]
         : []),
       ...(settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete
-        ? ["Delete confirmation"]
+        ? ["Confirm before deleting"]
         : []),
       ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? ["Quit shortcut"] : []),
-      ...(isTextGenerationModelDirty ? ["Text generation model"] : []),
+      ...(isTextGenerationModelDirty ? ["Model for thread titles"] : []),
       ...getChangedBrowserSettingLabels(settings),
       ...(settings.enableAgentBrowserAccess !== DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess
         ? ["Agent browser access"]
@@ -1055,6 +1043,66 @@ function AutoSettleDaysInput({
   );
 }
 
+/** Day presets for "Settle finished threads after"; a custom value set elsewhere stays listed. */
+const SETTLE_DAY_PRESETS: readonly number[] = [1, 2, 3, 5, 7, 14, 30, 60, 90];
+
+function formatSettleDays(days: number): string {
+  return days === 1 ? "1 day" : `${days} days`;
+}
+
+function SettleDaysSelect({
+  value,
+  onCommit,
+}: {
+  value: number;
+  onCommit: (days: number) => void;
+}) {
+  const options = SETTLE_DAY_PRESETS.includes(value)
+    ? SETTLE_DAY_PRESETS
+    : [...SETTLE_DAY_PRESETS, value].toSorted((left, right) => left - right);
+  return (
+    <Select
+      value={String(value)}
+      onValueChange={(next) => {
+        const days = Number(next);
+        if (
+          Number.isInteger(days) &&
+          days >= MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS &&
+          days <= MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS
+        ) {
+          onCommit(days);
+        }
+      }}
+    >
+      <SettingsSelectTrigger aria-label="Days before a finished thread settles">
+        <SelectValue>{formatSettleDays(value)}</SelectValue>
+      </SettingsSelectTrigger>
+      <SelectPopup align="end" alignItemWithTrigger={false}>
+        {options.map((days) => (
+          <SelectItem hideIndicator key={days} value={String(days)}>
+            {formatSettleDays(days)}
+          </SelectItem>
+        ))}
+      </SelectPopup>
+    </Select>
+  );
+}
+
+function RestoreDeviceDefaultsButton() {
+  const chrome = useSettingsPageChrome();
+  const { changedSettingLabels, restoreDefaults } = useSettingsRestore(
+    chrome?.onDeviceDefaultsRestored,
+  );
+  return (
+    <SettingsTextButton
+      disabled={changedSettingLabels.length === 0}
+      onClick={() => void restoreDefaults()}
+    >
+      Restore device defaults
+    </SettingsTextButton>
+  );
+}
+
 // The legacy rows sit behind the fold, so a settings-search jump has to
 // expand the section before its target can mount and scroll.
 const LEGACY_FEATURE_TARGET_IDS: ReadonlySet<string> = new Set([
@@ -1091,10 +1139,10 @@ function LegacyFeaturesSection() {
   }, [searchTargetId]);
 
   return (
-    <section id="legacy-features" ref={targetRef} tabIndex={-1} className="space-y-2.5">
+    <section id="legacy-features" ref={targetRef} tabIndex={-1}>
       <Collapsible open={open} onOpenChange={setOpen}>
-        <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-2 px-3 sm:px-4">
-          <h2 className="text-sm font-normal tracking-[-0.005em] text-foreground/70 transition-colors group-hover:text-foreground">
+        <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-2 border-b border-settings-divider pb-2">
+          <h2 className="text-[16px] leading-[22px] font-medium tracking-[-0.005em] text-foreground">
             Legacy features
           </h2>
           <ChevronRightIcon className="size-4 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
@@ -1245,21 +1293,18 @@ export function GeneralSettingsPanel() {
   );
 
   return (
-    <SettingsPageContainer className="general-settings max-w-3xl gap-7 [&_[data-slot=settings-row]]:min-h-[68px] [&_section>div:first-child]:px-0 [&_section>div:last-child]:bg-card [&_section>div:last-child]:border-border">
-      <h1 className="text-xl font-semibold tracking-tight">General</h1>
+    <SettingsPageContainer>
       <SettingsSection title="Behavior">
         <OpenAtLoginSetting />
         {supportsAutoSettlement ? (
           <SettingsRow
-            title="Days before a finished thread settles"
+            title="Settle finished threads after"
             serverScoped
             settingKeys={["sidebarAutoSettleAfterDays"]}
             control={
-              <div className="flex items-center gap-3">
-                {settings.sidebarAutoSettleAfterDays === null ? (
-                  <span className="text-sm text-muted-foreground">Off</span>
-                ) : (
-                  <AutoSettleDaysInput
+              <>
+                {settings.sidebarAutoSettleAfterDays === null ? null : (
+                  <SettleDaysSelect
                     value={settings.sidebarAutoSettleAfterDays}
                     onCommit={(days) => updateSettings({ sidebarAutoSettleAfterDays: days })}
                   />
@@ -1272,18 +1317,17 @@ export function GeneralSettingsPanel() {
                       sidebarAutoSettleAfterDays: checked ? AUTO_SETTLE_DEFAULT_DAYS : null,
                     })
                   }
-                  aria-label="Settle finished threads automatically"
+                  aria-label="Settle finished threads"
                 />
-              </div>
+              </>
             }
           />
         ) : null}
         <NotificationSettings />
       </SettingsSection>
-      <SettingsSection title="Workspaces and threads">
+      <SettingsSection id="text-generation" title="Projects and threads">
         <SettingsRow
           {...searchableSetting("archive-confirmation")}
-          description="Require a second click on the inline archive action before a thread is archived."
           resetAction={
             settings.confirmThreadArchive !== DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive ? (
               <SettingResetButton
@@ -1302,13 +1346,12 @@ export function GeneralSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ confirmThreadArchive: Boolean(checked) })
               }
-              aria-label="Confirm thread archiving"
+              aria-label="Confirm before archiving"
             />
           }
         />
         <SettingsRow
           {...searchableSetting("delete-confirmation")}
-          description="Ask before deleting a thread and its chat history."
           resetAction={
             settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete ? (
               <SettingResetButton
@@ -1327,17 +1370,14 @@ export function GeneralSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ confirmThreadDelete: Boolean(checked) })
               }
-              aria-label="Confirm thread deletion"
+              aria-label="Confirm before deleting"
             />
           }
         />
-      </SettingsSection>
-      <SettingsSection id="text-generation" title="Text generation">
         <SettingsRow
           serverScoped
           settingKeys={["textGenerationModelSelection"]}
           {...searchableSetting("text-generation-model")}
-          description="Used for thread titles and other generated text on connected devices with this provider. Source control can override it."
           resetAction={
             hasServerTargets && isTextGenerationModelDirty ? (
               <SettingResetButton
@@ -1353,11 +1393,11 @@ export function GeneralSettingsPanel() {
           }
           control={
             !hasServerTargets ? (
-              <span className="text-sm text-muted-foreground">
+              <span className="text-[13px] leading-[18px] text-settings-muted">
                 Connect an environment to choose its text generation model.
               </span>
             ) : !hasTextGenerationProvider ? (
-              <span className="text-sm text-muted-foreground">
+              <span className="text-[13px] leading-[18px] text-settings-muted">
                 No text generation providers available.
               </span>
             ) : (
@@ -1443,25 +1483,18 @@ export function GeneralSettingsPanel() {
           }
         />
       </SettingsSection>
-
       <SettingsSection id="about" title="About">
         {isElectron || HOSTED_APP_CHANNEL ? (
           <AboutVersionSection />
         ) : (
-          <SettingsRow
-            title={<AboutVersionTitle />}
-            description="Current version of the application."
-          />
+          <SettingsRow title={<AboutVersionTitle />} />
         )}
       </SettingsSection>
-      <details
+      <SettingsAdvancedFooter
         open={advancedSettingsOpen}
-        onToggle={(event) => setAdvancedSettingsOpen(event.currentTarget.open)}
-        className="space-y-7"
+        onOpenChange={setAdvancedSettingsOpen}
+        trailing={<RestoreDeviceDefaultsButton />}
       >
-        <summary className="cursor-pointer text-sm text-muted-foreground">
-          Advanced general settings
-        </summary>
         <ProjectDefaultsSettings category="general" />
         <GlobalInstructionsSettings />
         <SettingsSection id="organization" title="Organization">
@@ -1497,7 +1530,7 @@ export function GeneralSettingsPanel() {
                     ),
                   });
                 }}
-                aria-label="Workspace grouping"
+                aria-label="Project grouping"
               />
             }
           />
@@ -2179,7 +2212,7 @@ export function GeneralSettingsPanel() {
           />
         </SettingsSection>
 
-        <SettingsSection id="projects-and-threads" title="Workspaces & threads">
+        <SettingsSection id="projects-and-threads" title="Projects & threads">
           <SettingsRow
             serverScoped
             settingKeys={["newWorktreesStartFromOrigin"]}
@@ -2351,7 +2384,7 @@ export function GeneralSettingsPanel() {
         </SettingsSection>
 
         <LegacyFeaturesSection />
-      </details>
+      </SettingsAdvancedFooter>
     </SettingsPageContainer>
   );
 }
