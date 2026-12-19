@@ -232,6 +232,16 @@ export function runStream<TTag extends EnvironmentStreamCommandRpcTag>(
   );
 }
 
+/**
+ * Retry delay for durable subscriptions after an expected failure: 250 ms,
+ * doubling per consecutive failure, capped at 4 s. Fast enough to recover from
+ * a one-off error, slow enough not to hammer a server that keeps failing.
+ */
+export function expectedFailureRetryDelay(consecutiveFailures: number): Duration.Input {
+  const exponent = Math.max(0, Math.min(consecutiveFailures - 1, 4));
+  return Math.min(250 * 2 ** exponent, 4_000);
+}
+
 interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   /** Reports protocol or programming defects without changing their recovery policy. */
   readonly onDefect?: (
@@ -240,7 +250,14 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   readonly onExpectedFailure?: (
     cause: Cause.Cause<EnvironmentRpcStreamFailure<TTag>>,
   ) => Effect.Effect<void, never, never>;
-  readonly retryExpectedFailureAfter?: Duration.Input;
+  /**
+   * Delay before retrying after an expected failure. A function receives the
+   * number of consecutive failures on the current session (1 for the first)
+   * and can back off; the count resets once a retry delivers a value.
+   */
+  readonly retryExpectedFailureAfter?:
+    | Duration.Input
+    | ((consecutiveFailures: number) => Duration.Input);
   /** Reopen a terminated subscription on the current session without replaying requests. */
   readonly restartAfter?: Duration.Input;
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
@@ -284,8 +301,11 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                 EnvironmentRpcStreamValue<TTag>,
                 EnvironmentRpcStreamFailure<TTag>
               >;
-              const subscribeToSession = (): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> =>
-                Stream.suspend(() =>
+              const subscribeToSession = (
+                previousFailures = 0,
+              ): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> => {
+                let consecutiveFailures = previousFailures;
+                return Stream.suspend(() =>
                   Stream.unwrap(
                     Effect.gen(function* () {
                       const input = yield* makeInput(session);
@@ -295,6 +315,11 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                         input,
                       });
                       return mapStream(session, method(input)).pipe(
+                        Stream.onFirst(() =>
+                          Effect.sync(() => {
+                            consecutiveFailures = 0;
+                          }),
+                        ),
                         Stream.ensuring(completeObservation),
                       );
                     }),
@@ -344,22 +369,27 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                         const handled = Stream.fromEffect(options.onExpectedFailure(cause)).pipe(
                           Stream.drain,
                         );
-                        if (options.retryExpectedFailureAfter === undefined) {
+                        const retryAfter = options.retryExpectedFailureAfter;
+                        if (retryAfter === undefined) {
                           return handled;
                         }
+                        consecutiveFailures += 1;
+                        const delay =
+                          typeof retryAfter === "function"
+                            ? retryAfter(consecutiveFailures)
+                            : retryAfter;
                         return handled.pipe(
+                          Stream.concat(Stream.fromEffect(Effect.sleep(delay)).pipe(Stream.drain)),
                           Stream.concat(
-                            Stream.fromEffect(Effect.sleep(options.retryExpectedFailureAfter)).pipe(
-                              Stream.drain,
-                            ),
+                            Stream.suspend(() => subscribeToSession(consecutiveFailures)),
                           ),
-                          Stream.concat(subscribeToSession()),
                         );
                       }
                       return Stream.failCause(cause);
                     }),
                   ),
                 );
+              };
               const restartAfter = options?.restartAfter;
               if (restartAfter === undefined) return subscribeToSession();
               const restartSubscription = (): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> =>

@@ -24,6 +24,7 @@ import * as RpcClientError from "effect/unstable/rpc/RpcClientError";
 import * as RpcSerialization from "effect/unstable/rpc/RpcSerialization";
 import * as Socket from "effect/unstable/socket/Socket";
 
+import { makeSocketLiveness } from "./liveness.ts";
 import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "./protocol.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import type {
@@ -53,6 +54,11 @@ export interface RpcSession {
   readonly ready: Effect.Effect<void, ConnectionAttemptError>;
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
+  /**
+   * Clock time of the last frame received on this session's socket, or null
+   * before it opens. Optional so test doubles can omit it.
+   */
+  readonly lastInboundAt?: Effect.Effect<number | null>;
 }
 
 export interface RpcSessionOptions {
@@ -191,9 +197,13 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Effect.asVoid,
       ),
     });
-    const socketLayer = Socket.layerWebSocket(connection.socketUrl, {
+    const liveness = yield* Socket.makeWebSocket(connection.socketUrl, {
       openTimeout: SOCKET_OPEN_TIMEOUT,
-    }).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)));
+    }).pipe(
+      Effect.provideService(Socket.WebSocketConstructor, webSocketConstructor),
+      Effect.flatMap((socket) => makeSocketLiveness(socket)),
+    );
+    const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
     const protocolLayer = Layer.effect(
       RpcClient.Protocol,
       RpcClient.makeProtocolSocket({
@@ -394,6 +404,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Deferred.await(disconnected),
         Deferred.await(configSubscriptionClosed),
       ),
+      lastInboundAt: liveness.lastInboundAt,
     } satisfies RpcSession;
   });
 

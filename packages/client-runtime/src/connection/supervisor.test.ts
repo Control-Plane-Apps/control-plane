@@ -128,6 +128,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
   readonly ready?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
+  readonly lastInboundAt?: (attempt: number) => Effect.Effect<number | null>;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -180,6 +181,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
         ready: options?.ready?.(attempt) ?? Effect.void,
         probe: options?.probe?.(attempt) ?? Effect.void,
         closed: Deferred.await(closed),
+        ...(options?.lastInboundAt === undefined
+          ? {}
+          : { lastInboundAt: options.lastInboundAt(attempt) }),
       } satisfies RpcSession.RpcSession),
       () => Ref.update(releaseCount, (count) => count + 1),
     );
@@ -431,7 +435,7 @@ describe("EnvironmentSupervisor", () => {
         supervisor.state,
         (state) => state.phase === "connecting" && state.stage === "synchronizing",
       );
-      yield* TestClock.adjust("14 seconds");
+      yield* TestClock.adjust("29 seconds");
       expect((yield* SubscriptionRef.get(supervisor.state)).stage).toBe("synchronizing");
 
       yield* TestClock.adjust("1 second");
@@ -463,7 +467,9 @@ describe("EnvironmentSupervisor", () => {
         supervisor.state,
         (state) => state.phase === "connecting" && state.stage === "preparing",
       );
-      yield* TestClock.adjust("15 seconds");
+      yield* TestClock.adjust("29 seconds");
+      expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("connecting");
+      yield* TestClock.adjust("1 second");
       const retrying = yield* eventuallyState(
         supervisor.state,
         (state) => state.phase === "backoff" && state.attempt === 1,
@@ -492,7 +498,7 @@ describe("EnvironmentSupervisor", () => {
         }).pipe(Effect.provide(harness.dependencies));
 
         yield* awaitState(supervisor.state, (state) => state.phase === "connecting");
-        yield* TestClock.adjust("15 seconds");
+        yield* TestClock.adjust("30 seconds");
         const failed = yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
         expect(failed.lastFailure?.message).toBe(
           `Test environment did not respond during connection setup. ${NETWORK_BLOCKING_HINT}`,
@@ -713,7 +719,7 @@ describe("EnvironmentSupervisor", () => {
 
       expect(yield* Ref.get(harness.prepareCount)).toBe(1);
 
-      yield* TestClock.adjust("15 seconds");
+      yield* TestClock.adjust("30 seconds");
       const retrying = yield* eventuallyState(
         supervisor.state,
         (state) => state.phase === "backoff" && state.attempt === 1,
@@ -757,7 +763,7 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("retries a dropped stable session almost at once and says when it was lost", () =>
+  it.effect("retries a dropped stable session after two seconds and says when it was lost", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
       const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
@@ -773,9 +779,11 @@ describe("EnvironmentSupervisor", () => {
         (state) => state.phase === "backoff" && state.attempt === 1,
       );
       expect(dropped.sessionLostAt).toBe(30_000);
-      expect(dropped.retryAt).toBe(30_500);
+      expect(dropped.retryAt).toBe(32_000);
 
-      yield* TestClock.adjust("500 millis");
+      yield* TestClock.adjust("1999 millis");
+      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      yield* TestClock.adjust("1 milli");
       const replaced = yield* awaitState(
         supervisor.state,
         (state) => state.phase === "connected" && state.generation === 2,
@@ -802,14 +810,14 @@ describe("EnvironmentSupervisor", () => {
         supervisor.state,
         (state) => state.phase === "backoff" && state.attempt === 1,
       );
-      yield* TestClock.adjust("500 millis");
+      yield* TestClock.adjust("2 seconds");
       const second = yield* awaitState(
         supervisor.state,
         (state) => state.phase === "backoff" && state.attempt === 2,
       );
       // Still counted from the session that was lost, not from the failed retry.
       expect(second.sessionLostAt).toBe(30_000);
-      expect(second.retryAt).toBe(30_500 + 4_000);
+      expect(second.retryAt).toBe(32_000 + 4_000);
 
       yield* TestClock.adjust("4 seconds");
       yield* awaitState(
@@ -1048,14 +1056,9 @@ describe("EnvironmentSupervisor", () => {
     }),
   );
 
-  it.effect("reconnects immediately when the foreground liveness probe fails", () =>
+  it.effect("reconnects after a short delay when the foreground liveness probe fails", () =>
     Effect.gen(function* () {
-      const allowReconnect = yield* Deferred.make<void>();
       const harness = yield* makeHarness({
-        prepare: (attempt) =>
-          attempt === 2
-            ? Deferred.await(allowReconnect).pipe(Effect.as(PREPARED_CONNECTION))
-            : Effect.succeed(PREPARED_CONNECTION),
         probe: (attempt) =>
           attempt === 1 ? Effect.fail(transient("The live session is stale.")) : Effect.void,
       });
@@ -1065,18 +1068,20 @@ describe("EnvironmentSupervisor", () => {
 
       yield* awaitState(supervisor.state, (state) => state.phase === "connected");
       yield* harness.wake("application-active");
-      const reconnecting = yield* awaitState(
+      const backoff = yield* awaitState(
         supervisor.state,
-        (state) => state.phase === "connecting",
+        (state) => state.phase === "backoff" && state.attempt === 1,
       );
-      expect(reconnecting.attempt).toBe(1);
+      // Shorter than the first ladder rung, but not an instant retry.
+      expect(backoff.retryAt).toBe(2_000);
       expect(Option.isNone(yield* SubscriptionRef.get(supervisor.session))).toBe(true);
 
-      // No TestClock advance: a failed wake probe skips the first backoff rung.
-      yield* Deferred.succeed(allowReconnect, undefined);
+      yield* TestClock.adjust("1999 millis");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+      yield* TestClock.adjust("1 milli");
       yield* awaitState(
         supervisor.state,
-        (state) => state.phase === "connected" && state.generation === 2 && state.attempt === 1,
+        (state) => state.phase === "connected" && state.generation === 2 && state.attempt === 2,
       );
 
       expect(yield* Ref.get(harness.sessionCount)).toBe(2);
@@ -1084,7 +1089,7 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("keeps normal backoff when a reconnect after a failed wake probe also fails", () =>
+  it.effect("keeps climbing the ladder when a reconnect after a failed wake probe fails", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         prepare: (attempt) =>
@@ -1098,13 +1103,19 @@ describe("EnvironmentSupervisor", () => {
 
       yield* awaitState(supervisor.state, (state) => state.phase === "connected");
       yield* harness.wake("application-active");
-      // The immediate follow-up attempt fails: only the first attempt after
-      // the wake probe skips the ladder, so this failure backs off normally.
       yield* awaitState(
         supervisor.state,
         (state) => state.phase === "backoff" && state.attempt === 1,
       );
-      yield* TestClock.adjust("2999 millis");
+      yield* TestClock.adjust("2 seconds");
+      // The failed wake probe did not reset the ladder, so the next failure
+      // waits for the second rung.
+      const second = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 2,
+      );
+      expect(second.retryAt).toBe(2_000 + 4_000);
+      yield* TestClock.adjust("3999 millis");
       expect(yield* Ref.get(harness.prepareCount)).toBe(2);
       yield* TestClock.adjust("1 milli");
       yield* eventuallyState(
@@ -1127,15 +1138,58 @@ describe("EnvironmentSupervisor", () => {
 
       yield* awaitState(supervisor.state, (state) => state.phase === "connected");
       yield* harness.wake("application-active");
-      yield* TestClock.adjust("14999 millis");
+      yield* TestClock.adjust("24999 millis");
       expect(yield* Ref.get(harness.sessionCount)).toBe(1);
       yield* TestClock.adjust("1 milli");
+      const backoff = yield* awaitState(
+        supervisor.state,
+        (state) => state.phase === "backoff" && state.attempt === 1,
+      );
+      expect(backoff.lastFailure?.reason).toBe("timeout");
+      yield* TestClock.adjust("2 seconds");
       yield* awaitState(
         supervisor.state,
-        (state) => state.phase === "connected" && state.generation === 2 && state.attempt === 1,
+        (state) => state.phase === "connected" && state.generation === 2,
       );
 
       expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("skips the desktop wake probe when a frame arrived in the last ten seconds", () =>
+    Effect.gen(function* () {
+      const probeCount = yield* Ref.make(0);
+      const lastInboundAt = yield* Ref.make<number | null>(0);
+      const harness = yield* makeHarness({
+        probe: () => Ref.update(probeCount, (count) => count + 1),
+        lastInboundAt: () => Ref.get(lastInboundAt),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      yield* TestClock.adjust("9999 millis");
+      yield* harness.wake("application-active");
+      for (let index = 0; index < 20; index += 1) yield* Effect.yieldNow;
+      expect(yield* Ref.get(probeCount)).toBe(0);
+
+      yield* TestClock.adjust("1 milli");
+      yield* harness.wake("application-active");
+      for (let index = 0; index < 20 && (yield* Ref.get(probeCount)) === 0; index += 1) {
+        yield* Effect.yieldNow;
+      }
+      for (let index = 0; index < 20; index += 1) yield* Effect.yieldNow;
+      expect(yield* Ref.get(probeCount)).toBe(1);
+
+      // Mobile wakes still probe however recent the last frame was.
+      yield* Ref.set(lastInboundAt, 10_000);
+      yield* harness.wake("network-path-changed");
+      for (let index = 0; index < 20 && (yield* Ref.get(probeCount)) === 1; index += 1) {
+        yield* Effect.yieldNow;
+      }
+      expect(yield* Ref.get(probeCount)).toBe(2);
+      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -1210,12 +1264,18 @@ describe("EnvironmentSupervisor", () => {
 
         yield* awaitState(supervisor.state, (state) => state.phase === "connected");
         yield* harness.wake(reason);
-        yield* TestClock.adjust("3 seconds");
-        // The timed-out wake probe reconnects immediately without a backoff
-        // sleep: no further clock advance is needed.
+        yield* TestClock.adjust("9999 millis");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+        yield* TestClock.adjust("1 milli");
+        // The timed-out wake probe retries after the short stable delay.
         yield* awaitState(
           supervisor.state,
-          (state) => state.phase === "connected" && state.generation === 2 && state.attempt === 1,
+          (state) => state.phase === "backoff" && state.attempt === 1,
+        );
+        yield* TestClock.adjust("2 seconds");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
         );
 
         expect(yield* Ref.get(harness.sessionCount)).toBe(2);
