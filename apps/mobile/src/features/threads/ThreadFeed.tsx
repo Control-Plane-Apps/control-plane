@@ -1924,7 +1924,10 @@ function renderFeedEntry(
                   <MarkdownImageAvailableWidthContext
                     value={props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2}
                   >
-                    <UserMessageFold lineHeight={markdownStyles.bodyLineHeight}>
+                    <UserMessageFold
+                      lineHeight={markdownStyles.bodyLineHeight}
+                      resetKey={`${props.userBubbleMaxWidth}:${body}`}
+                    >
                       <UserMessageContent
                         text={body}
                         environmentId={props.environmentId}
