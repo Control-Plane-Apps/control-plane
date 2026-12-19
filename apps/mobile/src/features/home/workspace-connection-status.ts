@@ -53,3 +53,14 @@ export function workspaceConnectionStatusPresentation(
       (state.connectingEnvironments.length > 0 || state.hasPendingShellSnapshot),
   };
 }
+
+// Retrying environments carry their last error through backoff. Only blocked
+// connections need attention before the foreground grace period expires.
+export function shouldShowWorkspaceStatusImmediately(state: WorkspaceState): boolean {
+  return (
+    state.networkStatus === "offline" ||
+    state.failedEnvironments.some(
+      ({ connectionState }) => connectionState === "error" || connectionState === "unsupported",
+    )
+  );
+}

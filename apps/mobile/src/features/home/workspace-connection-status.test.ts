@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { WorkspaceState } from "../../state/workspaceModel";
-import { workspaceConnectionStatusPresentation } from "./workspace-connection-status";
+import {
+  shouldShowWorkspaceStatusImmediately,
+  workspaceConnectionStatusPresentation,
+} from "./workspace-connection-status";
 
 function workspaceState(overrides: Partial<WorkspaceState> = {}): WorkspaceState {
   return {
@@ -30,6 +33,7 @@ describe("workspace connection status", () => {
 
   it("surfaces offline snapshots", () => {
     const state = workspaceState({ networkStatus: "offline", hasReadyEnvironment: false });
+    expect(shouldShowWorkspaceStatusImmediately(state)).toBe(true);
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
       label: "You are offline",
@@ -81,6 +85,15 @@ describe("workspace connection status", () => {
       connectingEnvironments: [failed],
     });
 
+    expect(shouldShowWorkspaceStatusImmediately(state)).toBe(false);
+    for (const connectionState of ["error", "unsupported"] as const) {
+      expect(
+        shouldShowWorkspaceStatusImmediately({
+          ...state,
+          failedEnvironments: [failed, { ...failed, connectionState }],
+        }),
+      ).toBe(true);
+    }
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
       label: "MacBook Pro unreachable",
       showsProgress: false,
