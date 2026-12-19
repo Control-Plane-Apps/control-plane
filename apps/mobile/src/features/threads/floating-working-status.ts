@@ -1,12 +1,12 @@
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 
 /**
- * What the floating pill says. Connection, syncing, and working share one
+ * What the floating pill says. Connection, syncing, and compaction share one
  * element so the label swaps in place instead of one pill fading out for
- * another. The connection variant is tappable and triggers a reconnect.
+ * another. The connection variant is tappable and triggers a reconnect. There
+ * is no working variant: a running turn shows only its live row in the feed.
  */
 export type FloatingWorkingStatus =
-  | { readonly kind: "working"; readonly startedAt: string }
   | { readonly kind: "syncing"; readonly label: string }
   | { readonly kind: "compacting" }
   // A task whose thread the server has not created yet: the worktree may
@@ -21,7 +21,7 @@ export type FloatingWorkingStatus =
 
 /**
  * The pill's connection variant, or null once the environment is connected and
- * the pill is free to report sync and working state instead.
+ * the pill is free to report sync and compaction state instead.
  */
 export function connectionFloatingStatus(input: {
   readonly connectionError: string | null;

@@ -2,7 +2,7 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { Platform, Pressable } from "react-native";
 
 import type { ComposerMediaSource } from "../lib/composerImages";
-import { SymbolView } from "./AppSymbol";
+import { AppGlyph } from "./AppSymbolGlyph";
 import { ControlPillMenu } from "./ControlPill";
 
 const PHOTO_ACTIONS: MenuAction[] = [
@@ -37,13 +37,7 @@ export function ComposerAttachmentButton(props: {
       disabled={props.disabled}
       onPress={showMenu ? undefined : () => void props.onPickMedia("library")}
     >
-      <SymbolView
-        name="plus"
-        size={props.chat ? 22 : 20}
-        weight="regular"
-        tintColorClassName="accent-icon"
-        type="monochrome"
-      />
+      <AppGlyph name="add" size={props.chat ? 22 : 20} colorClassName="accent-icon" />
     </Pressable>
   );
 

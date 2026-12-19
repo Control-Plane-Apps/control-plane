@@ -1784,6 +1784,7 @@ export function NewTaskDraftScreen(props: {
                   }
                   disabled={!canStart}
                   icon={queuesInsteadOfStarting ? "tray.and.arrow.up" : "arrow.up"}
+                  {...(queuesInsteadOfStarting ? {} : { glyph: "send" as const })}
                   onPress={() => void handleStart()}
                   variant="primary"
                 />

@@ -1,18 +1,19 @@
 import {
   GitMergeIcon,
-  GitPullRequestArrowIcon,
   GitPullRequestClosedIcon,
   GitPullRequestDraftIcon,
   LayersIcon,
   Link2Icon,
+  PullRequestIcon,
   Unlink2Icon,
   TriangleAlertIcon,
 } from "~/icons";
 import type { PullRequestState } from "@t3tools/contracts";
 
+// The design names one Pull request glyph app-wide (Icons board).
 export const PullRequestGlyph = {
-  pullRequest: GitPullRequestArrowIcon,
-  reopen: GitPullRequestArrowIcon,
+  pullRequest: PullRequestIcon,
+  reopen: PullRequestIcon,
   draft: GitPullRequestDraftIcon,
   closed: GitPullRequestClosedIcon,
   merged: GitMergeIcon,

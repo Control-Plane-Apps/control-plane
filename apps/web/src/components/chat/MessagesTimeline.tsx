@@ -79,7 +79,6 @@ import {
   use,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -121,30 +120,34 @@ import { PREFERRED_HIGHLIGHTER } from "../../lib/syntaxHighlighting";
 import ChatMarkdown, { ChatMarkdownAssetImage } from "../ChatMarkdown";
 import { ControlPlaneMark } from "../ControlPlaneMark";
 import {
+  AgentMessagesIcon,
   ArrowLeftRightIcon,
-  BotIcon,
   BrainIcon,
-  CheckIcon,
+  BrowserIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ChevronUpIcon,
-  CircleAlertIcon,
+  CloseIcon,
+  CommandsIcon,
+  ComputerIcon,
+  DoneIcon,
   DownloadIcon,
+  EditIcon,
   EyeIcon,
-  GlobeIcon,
-  HammerIcon,
   MessageCircleIcon,
   Minimize2Icon,
   MousePointerClickIcon,
   PaintbrushIcon,
+  PhoneIcon,
+  ProblemIcon,
+  PullRequestIcon,
+  QuestionsIcon,
+  ReadIcon,
   SearchIcon,
-  SmartphoneIcon,
-  SquarePenIcon,
-  TerminalIcon,
+  ToolsIcon,
   Undo2Icon,
-  WrenchIcon,
+  WebIcon,
   XIcon,
-  ZapIcon,
 } from "~/icons";
 import type {
   ComposerContextId,
@@ -198,6 +201,7 @@ import {
   deriveMessagesTimelineRowsWithState,
   deriveUnsettledTurnId,
   type MessagesTimelineRowsProjection,
+  liveActivityLabel,
   liveWorkEntryLabel,
   shouldHighlightCommand,
   workEntryIsActiveTurnActivity,
@@ -215,11 +219,15 @@ import {
   shouldFollowWorkGroupAppend,
   shouldPreserveAssistantLineBreaks,
   toolGroupAction,
+  toolGroupSummaryIconName,
   workEntryDisplayLabel,
+  workEntryIconName,
   workEntryIsVisibleInGroup,
   worktreeSetupAgentStarted,
   type StableMessagesTimelineRowsState,
   type MessagesTimelineRow,
+  type WorkEntryIconName,
+  workToneIconName,
   TIMELINE_MINIMAP_MIN_ITEMS,
   type TimelineLatestTurn,
   type WorkGroupScrollAnchor,
@@ -1856,7 +1864,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
           ? "pb-1"
           : isExpandedToolGroupHeader
             ? "pb-0"
-            : row.kind === "turn-fold" || row.kind === "working"
+            : row.kind === "turn-fold" || row.kind === "background-setup"
               ? "pb-1.5"
               : (row.kind === "message" &&
                     row.message.role === "assistant" &&
@@ -1906,8 +1914,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       ) : null}
       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
       {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
-      {row.kind === "working" ? <WorkingTimelineRow /> : null}
-      {row.kind === "thinking" ? <ThinkingTimelineRow /> : null}
+      {row.kind === "background-setup" ? <BackgroundSetupTimelineRow /> : null}
+      {row.kind === "thinking" ? <ThinkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "queued-message" ? <QueuedMessageTimelineRow row={row} /> : null}
     </div>
@@ -2907,32 +2915,16 @@ function ProposedPlanTimelineRow({
   );
 }
 
-function WorkingTimelineRow() {
-  const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
-    use(TimelineRowActivityCtx);
-  // One span for every label so the setup-to-working handoff swaps text in
-  // place instead of remounting the row.
-  const label = isPreparingWorktree ? (
-    "Setting up worktree…"
-  ) : isCompacting ? (
-    <CompactingLabel />
-  ) : (
-    // Loading-Flow drops the elapsed timer; the separate thinking row says "Thinking".
-    "Working"
-  );
+/**
+ * Head of a turn whose setup script outlived the handoff. The design has no
+ * "Working" row, so this holds only the chip; the live row stays at the tail.
+ */
+function BackgroundSetupTimelineRow() {
+  const { backgroundWorktreeSetup } = use(TimelineRowActivityCtx);
+  if (!backgroundWorktreeSetup) return null;
   return (
-    <div className="pt-1">
-      <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
-        <span
-          ref={observeVisibleAnimation}
-          className="live-tool-shine shrink-0 overflow-hidden whitespace-nowrap"
-        >
-          {label}
-        </span>
-        {backgroundWorktreeSetup ? (
-          <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
-        ) : null}
-      </div>
+    <div className="flex h-6 min-w-0 items-center pt-1">
+      <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
     </div>
   );
 }
@@ -3063,7 +3055,8 @@ function ActivityGroupTimelineRow({
       >
         <LiveActivityRow
           label={label}
-          iconName={iconWork ? workEntryIconName(iconWork) : "brain"}
+          // Thinking and Thought rows carry no icon (Icons board, "While it works").
+          iconName={iconWork ? workEntryIconName(iconWork) : undefined}
           toolIcon={iconWork?.toolIcon ?? iconWork?.toolSource?.icon}
           failed={failed}
           active={
@@ -3076,14 +3069,20 @@ function ActivityGroupTimelineRow({
   );
 }
 
-function ThinkingTimelineRow() {
+function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const { isCompacting, isPreparingWorktree } = use(TimelineRowActivityCtx);
-  // Reserve the activity row during setup so the handoff keeps the same height.
+  // One row and one label span for every phase, so setup, compaction and
+  // thinking swap text in place with no height change.
   return (
     <div className="min-h-7">
-      {isPreparingWorktree || isCompacting ? null : (
-        <LiveActivityRow label="Thinking" iconName="brain" active />
-      )}
+      <LiveActivityRow
+        label={liveActivityLabel({
+          settingUp: row.settingUp === true,
+          isPreparingWorktree,
+          isCompacting,
+        })}
+        active
+      />
     </div>
   );
 }
@@ -3129,14 +3128,11 @@ function ReasoningTraceBlock({
           type="button"
           aria-expanded={expanded}
           onClick={() => ctx.onToggleReasoning(first.id, !expanded, anchorKey)}
-          className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 text-start text-sm leading-relaxed transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+          className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md text-start text-sm leading-5 transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
-          <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-            <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
-          </span>
           <span
             ref={streaming ? observeVisibleAnimation : undefined}
-            className={cn("min-w-0 truncate text-secondary-label", streaming && "live-tool-shine")}
+            className={cn("min-w-0 truncate", streaming ? "text-shimmer" : "text-(--text-3)")}
           >
             {headerText}
           </span>
@@ -3203,11 +3199,8 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
         onClick={toggle}
         className="flex cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 py-0.5 text-start transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
-        <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
-        </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="relative min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
+          <span className="relative min-w-0 flex-1 truncate text-(--text-3) text-sm leading-5">
             Thought
           </span>
           <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>
@@ -3238,15 +3231,6 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
     </div>
   );
 });
-
-function CompactingLabel() {
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <Minimize2Icon aria-hidden="true" className="size-3" />
-      Compacting…
-    </span>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Self-ticking labels — update their own text nodes so elapsed-time display
@@ -3459,13 +3443,10 @@ const workEntryKey = (entry: TimelineWorkEntry) => entry.id;
 
 const failedToolIconClassName = "text-tool-error-icon/40";
 
-/** Image icons and the gradient computer-use mark cannot take a currentColor
- *  tint, so failed rows using them get a trailing x instead. */
-function toolIconAcceptsTint(
-  iconName: WorkEntryIconName,
-  toolIcon: ToolActivityIcon | undefined,
-): boolean {
-  return toolIcon === undefined && iconName !== "computer";
+/** Image icons cannot take a currentColor tint, so failed rows using them
+ *  get a trailing x instead. Every design glyph takes the tint. */
+function toolIconAcceptsTint(toolIcon: ToolActivityIcon | undefined): boolean {
+  return toolIcon === undefined;
 }
 
 function LiveActivityRow({
@@ -3476,29 +3457,30 @@ function LiveActivityRow({
   active = false,
 }: {
   label: ReactNode;
-  iconName?: WorkEntryIconName;
+  iconName?: WorkEntryIconName | undefined;
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
 }) {
   const animated = active && !failed;
   const showTrailingFailureMark =
-    failed && iconName !== undefined && !toolIconAcceptsTint(iconName, toolIcon);
+    failed && iconName !== undefined && !toolIconAcceptsTint(toolIcon);
 
   return (
     <div
       ref={animated ? observeVisibleAnimation : undefined}
       className={cn(
-        "flex min-h-6 min-w-0 items-center gap-1.5 py-0.5",
-        iconName ? "px-0.5" : "px-1",
-        "w-fit max-w-full overflow-hidden rounded-md text-sm leading-relaxed text-secondary-label",
+        // Desk-Agent live row: 16px icon, 8px gap, 14/20, --text-3. The icon
+        // stays still; only the label shimmers.
+        "flex min-h-6 min-w-0 items-center gap-2 py-0.5",
+        "w-fit max-w-full overflow-hidden rounded-md text-sm leading-5 text-(--text-3)",
       )}
     >
       {iconName ? (
         <span
           className={cn(
-            "flex size-6 shrink-0 items-center justify-center",
-            failed ? failedToolIconClassName : "text-icon-muted",
+            "flex size-4 shrink-0 items-center justify-center",
+            failed ? failedToolIconClassName : "text-(--text-3)",
           )}
           role={failed ? "img" : undefined}
           aria-label={failed ? "Tool call failed" : undefined}
@@ -3511,7 +3493,7 @@ function LiveActivityRow({
           />
         </span>
       ) : null}
-      <span className={cn("min-w-0 flex-1 truncate", animated && "live-tool-shine")}>{label}</span>
+      <span className={cn("min-w-0 flex-1 truncate", animated && "text-shimmer")}>{label}</span>
       {showTrailingFailureMark ? (
         <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
       ) : null}
@@ -3568,43 +3550,6 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
       />
     </button>
   );
-}
-
-function toolGroupSummaryIconName(
-  kind: Extract<TimelineRow, { kind: "work-toggle" }>["summaryKind"],
-): WorkEntryIconName {
-  switch (kind) {
-    case "pull-request":
-    case "link-pr":
-    case "unlink-pr":
-    case "list-prs":
-      return "pull-request";
-    case "read":
-      return "eye";
-    case "edit":
-      return "square-pen";
-    case "command":
-      return "terminal";
-    case "browser":
-      return "browser";
-    case "device":
-      return "device";
-    case "search":
-      return "globe";
-    case "code-search":
-      return "search";
-    case "other":
-      return "wrench";
-    case "dynamic-tool":
-      return "hammer";
-    case "agent-tool":
-      return "bot";
-    case "tone-tool":
-      return "zap";
-    case "update":
-    case "mixed":
-      return "hammer";
-  }
 }
 
 function WorkGroupToggleTimelineRow({
@@ -4486,71 +4431,6 @@ function useStableRows(rows: MessagesTimelineRow[], identity: string): MessagesT
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-type WorkEntryIconName =
-  | "bot"
-  | "brain"
-  | "browser"
-  | "check"
-  | "circle-alert"
-  | "computer"
-  | "device"
-  | "eye"
-  | "globe"
-  | "hammer"
-  | "message-circle"
-  | "search"
-  | "square-pen"
-  | "terminal"
-  | "pull-request"
-  | "t3-code"
-  | "wrench"
-  | "x"
-  | "zap";
-
-function BrowserAppIcon({ className }: { className: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <path d="M8.5 19H7.2C4.4 19 3 17.5 3 14.6V7.4C3 4.5 4.5 3 7.4 3h8.2C18.5 3 20 4.5 20 7.4v2.4" />
-      <circle cx="7.4" cy="7.2" r="0.75" fill="currentColor" stroke="none" />
-      <path d="M11.2 7.2h4.3" />
-      <path d="m12.4 11.4 7.5 2.6-3.4 1.6-1.5 3.6z" fill="currentColor" stroke="none" />
-    </svg>
-  );
-}
-
-function ComputerUseAppIcon({ className }: { className: string }) {
-  const gradientId = `${useId().replaceAll(":", "")}-computer-use-app-gradient`;
-  return (
-    <svg viewBox="0 0 24 24" className={className} aria-hidden>
-      <defs>
-        <linearGradient id={gradientId} x1="2" y1="2" x2="22" y2="22">
-          <stop offset="0" stopColor="#00dff0" />
-          <stop offset="0.42" stopColor="#3b9cff" />
-          <stop offset="0.72" stopColor="#b044f5" />
-          <stop offset="1" stopColor="#ff78b6" />
-        </linearGradient>
-      </defs>
-      <rect x="1" y="1" width="22" height="22" rx="5" fill={`url(#${gradientId})`} />
-      <path
-        d="m7.2 6.2 10.5 4.1-4.2 2.1-2 4.7z"
-        fill="white"
-        stroke="#315cff"
-        strokeWidth="1.1"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function ToolActivityIconView(props: {
   icon: ToolActivityIcon | undefined;
   fallbackName: WorkEntryIconName;
@@ -4707,43 +4587,39 @@ function ToolActivityImageIcon(props: {
 function WorkEntryIcon({ name, className }: { name: WorkEntryIconName; className: string }) {
   switch (name) {
     case "pull-request":
-      return <PullRequestGlyph.pullRequest className={className} aria-hidden />;
-    case "bot":
-      return <BotIcon className={className} aria-hidden />;
+      return <PullRequestIcon className={className} aria-hidden />;
+    case "agent-messages":
+      return <AgentMessagesIcon className={className} aria-hidden />;
     case "brain":
       return <BrainIcon className={className} aria-hidden />;
     case "browser":
-      return <BrowserAppIcon className={className} />;
+      return <BrowserIcon className={className} aria-hidden />;
     case "computer":
-      return <ComputerUseAppIcon className={className} />;
+      return <ComputerIcon className={className} aria-hidden />;
     case "device":
-      return <SmartphoneIcon className={className} aria-hidden />;
+      return <PhoneIcon className={className} aria-hidden />;
     case "t3-code":
       return <ControlPlaneMark className={className} aria-hidden />;
     case "check":
-      return <CheckIcon className={className} aria-hidden />;
+      return <DoneIcon className={className} aria-hidden />;
     case "circle-alert":
-      return <CircleAlertIcon className={className} aria-hidden />;
+      return <ProblemIcon className={className} aria-hidden />;
     case "eye":
-      return <EyeIcon className={className} aria-hidden />;
+      return <ReadIcon className={className} aria-hidden />;
     case "globe":
-      return <GlobeIcon className={className} aria-hidden />;
-    case "hammer":
-      return <HammerIcon className={className} aria-hidden />;
+      return <WebIcon className={className} aria-hidden />;
+    case "tools":
+      return <ToolsIcon className={className} aria-hidden />;
     case "message-circle":
-      return <MessageCircleIcon className={className} aria-hidden />;
+      return <QuestionsIcon className={className} aria-hidden />;
     case "search":
       return <SearchIcon className={className} aria-hidden />;
     case "square-pen":
-      return <SquarePenIcon className={className} aria-hidden />;
+      return <EditIcon className={className} aria-hidden />;
     case "terminal":
-      return <TerminalIcon className={className} aria-hidden />;
-    case "wrench":
-      return <WrenchIcon className={className} aria-hidden />;
+      return <CommandsIcon className={className} aria-hidden />;
     case "x":
-      return <XIcon className={className} aria-hidden />;
-    case "zap":
-      return <ZapIcon className={className} aria-hidden />;
+      return <CloseIcon className={className} aria-hidden />;
   }
 }
 
@@ -4751,27 +4627,9 @@ function workToneIcon(tone: TimelineWorkEntry["tone"]): {
   iconName: WorkEntryIconName;
   className: string;
 } {
-  if (tone === "error") {
-    return {
-      iconName: "circle-alert",
-      className: "text-foreground",
-    };
-  }
-  if (tone === "thinking") {
-    return {
-      iconName: "brain",
-      className: "text-foreground",
-    };
-  }
-  if (tone === "info") {
-    return {
-      iconName: "check",
-      className: "text-icon-muted",
-    };
-  }
   return {
-    iconName: "zap",
-    className: "text-foreground",
+    iconName: workToneIconName(tone),
+    className: tone === "info" ? "text-icon-muted" : "text-foreground",
   };
 }
 
@@ -4835,37 +4693,6 @@ function buildToolCallExpandedBody(
 
 const toolCallExpandedBodyClassName =
   "max-h-64 cursor-text overflow-auto whitespace-pre-wrap break-words font-mono text-secondary-label text-[length:var(--font-size-code,0.6875rem)] leading-relaxed select-text";
-
-function workEntryIconName(workEntry: TimelineWorkEntry): WorkEntryIconName {
-  if (
-    workEntry.questionAnswer ||
-    workEntry.sourceActivityKind === "user-input.requested" ||
-    workEntry.sourceActivityKind === "user-input.resolved"
-  ) {
-    return "message-circle";
-  }
-  if (workEntry.toolSurface) return workEntry.toolSurface;
-  const toolPresentation = resolveWorkEntryToolPresentation(workEntry);
-  if (toolPresentation) return toolPresentation.icon;
-  const action = toolGroupAction(workEntry);
-  if (action !== "other") return toolGroupSummaryIconName(action);
-
-  switch (workEntry.itemType) {
-    case "mcp_tool_call":
-      return "wrench";
-    case "dynamic_tool_call":
-      return "hammer";
-    case "collab_agent_tool_call":
-      return "bot";
-  }
-
-  // Subagent lifecycle rows (grouped by taskId) get agent identity chrome.
-  if (workEntry.taskId) {
-    return "bot";
-  }
-
-  return workToneIcon(workEntry.tone).iconName;
-}
 
 const stopRowToggle = (e: { stopPropagation: () => void }) => e.stopPropagation();
 
@@ -4931,7 +4758,7 @@ const AgentSpawnRow = memo(function AgentSpawnRow(props: {
       >
         <LiveActivityRow
           label={workflowName ? `${lead} · ${workflowName}` : lead}
-          iconName="bot"
+          iconName="agent-messages"
           active={live && props.active !== false}
           failed={failed}
         />
@@ -5160,7 +4987,7 @@ const AgentMessageTimelineRow = memo(function AgentMessageTimelineRow({
       <MessageAuthorHeading>Agent</MessageAuthorHeading>
       <div className="flex select-none items-center gap-1.5">
         <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <WorkEntryIcon name="bot" className="block size-4 shrink-0 opacity-70" />
+          <WorkEntryIcon name="agent-messages" className="block size-4 shrink-0 opacity-70" />
         </span>
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <p className="min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
@@ -5441,10 +5268,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                 ) : highlightCommand ? (
                   <span
                     ref={observeVisibleAnimation}
-                    className={cn(
-                      "live-tool-shine block w-fit max-w-full",
-                      !expanded && "truncate",
-                    )}
+                    className={cn("text-shimmer block w-fit max-w-full", !expanded && "truncate")}
                   >
                     {previewText}
                   </span>
@@ -5470,7 +5294,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           </div>
           {showFailedIndicator &&
           !showDestructiveRowStyle &&
-          !toolIconAcceptsTint(entryIconName, entryToolIcon) ? (
+          !toolIconAcceptsTint(entryToolIcon) ? (
             <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
           ) : null}
           <TimelineRowTimestamp createdAt={workEntry.createdAt} timestampFormat={timestampFormat} />

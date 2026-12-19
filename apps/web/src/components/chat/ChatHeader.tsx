@@ -448,7 +448,7 @@ function ChatConnectionNoticeLabel({
         onClick={onRetry}
         className="ml-1 inline-flex min-w-0 shrink cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <span ref={observeVisibleAnimation} className={cn("live-tool-shine", textClassName)}>
+        <span ref={observeVisibleAnimation} className={cn("text-shimmer", textClassName)}>
           {notice.text}
         </span>
       </button>

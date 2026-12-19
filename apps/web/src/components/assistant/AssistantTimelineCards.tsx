@@ -64,7 +64,7 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
           </span>
           <span
             ref={card.answeredCount < count ? observeVisibleAnimation : undefined}
-            className={cn("shrink-0 tabular-nums", card.answeredCount < count && "live-tool-shine")}
+            className={cn("shrink-0 tabular-nums", card.answeredCount < count && "text-shimmer")}
           >
             {card.answeredCount === 0 && count > 0 ? "Waiting" : `${card.answeredCount} answered`}
           </span>

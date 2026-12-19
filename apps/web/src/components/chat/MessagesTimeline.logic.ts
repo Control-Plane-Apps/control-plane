@@ -13,6 +13,7 @@ import {
   toolGroupAction,
   toolGroupSummaryKind,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
 } from "@t3tools/client-runtime/work-log/presentation";
 export {
   normalizeCompactToolLabel,
@@ -333,6 +334,22 @@ export type TimelineLatestTurn = Pick<
 >;
 
 const LIVE_ACTIVITY_ROW_ID = "live-activity-row";
+const BACKGROUND_SETUP_ROW_ID = "background-setup-row";
+
+/**
+ * The single live row's text. Worktree setup and compaction take the
+ * "Thinking" slot instead of a second row (Loading-Flow: both shimmer in the
+ * chat, and no board shows a "Working" row).
+ */
+export function liveActivityLabel(input: {
+  settingUp: boolean;
+  isPreparingWorktree: boolean;
+  isCompacting: boolean;
+}): "Setting up worktree…" | "Compacting…" | "Thinking" {
+  if (input.settingUp || input.isPreparingWorktree) return "Setting up worktree…";
+  if (input.isCompacting) return "Compacting…";
+  return "Thinking";
+}
 
 type ActivityEntry = Extract<TimelineEntry, { kind: "message" | "work" }>;
 
@@ -401,7 +418,7 @@ export type MessagesTimelineRow =
       summaryKind: ToolGroupSummaryKind;
       toolSurface?: WorkLogEntry["toolSurface"];
       toolIcon?: WorkLogEntry["toolIcon"];
-      summaryToolIcon?: "browser" | "device" | "t3-code" | "pull-request" | "message-circle";
+      summaryToolIcon?: WorkEntryToolPresentation["icon"];
       hasFailure: boolean;
     }
   | {
@@ -446,14 +463,20 @@ export type MessagesTimelineRow =
       proposedPlan: ProposedPlan;
     }
   | {
-      kind: "working";
+      /** Holds only the chip for a setup script that outlived the handoff. */
+      kind: "background-setup";
       id: string;
       createdAt: string | null;
     }
   | {
+      /**
+       * The one live row at the tail: "Thinking", or "Setting up worktree…"
+       * above a running setup card, or "Compacting…".
+       */
       kind: "thinking";
       id: string;
       createdAt: string | null;
+      settingUp?: boolean;
     }
   | {
       kind: "worktree-setup";
@@ -1108,18 +1131,30 @@ export function deriveMessagesTimelineRows(input: {
   const activeWorkEntryIds = new Set(
     activeWorkRow !== null || latestToolFailed ? activeToolEntries.map((entry) => entry.id) : [],
   );
-  const appendWorkingRow = () => {
-    const latestUserMessage = input.timelineEntries[lastUserMessageIndex(input.timelineEntries)];
-    const visualResponseStartedAt =
-      activeVisualResponseTurnIds.size > 1 &&
-      latestUserMessage?.kind === "message" &&
-      latestUserMessage.message.role === "user"
-        ? latestUserMessage.message.createdAt
-        : input.activeTurnStartedAt;
+  // Until the agent's turn is live, the setup card sits under the send with
+  // the live row above it reading "Setting up worktree…". "Live" means the
+  // turn is in the timeline, not just that the server dispatched it: the card
+  // must not vanish in the gap between. Once the turn is live the stage list
+  // leaves the timeline; a script that is still running keeps a chip at the
+  // head of the turn. A failed or cancelled setup stays under the send so its
+  // outcome and actions remain reachable.
+  const setupHandedOff =
+    input.worktreeSetup !== null &&
+    input.worktreeSetup !== undefined &&
+    worktreeSetupAgentStarted(input.worktreeSetup) &&
+    input.latestTurn?.startedAt != null;
+  const setupRunning = !setupHandedOff && input.worktreeSetup?.phase === "running";
+  const backgroundSetupRunning = setupHandedOff && input.worktreeSetup?.phase === "running";
+  // The design has no "Working" row: the turn shows one live row at its tail.
+  // The head of the turn only keeps a slot for a background setup chip.
+  let hasBackgroundSetupRow = false;
+  const appendBackgroundSetupRow = () => {
+    if (!backgroundSetupRunning || hasBackgroundSetupRow) return;
+    hasBackgroundSetupRow = true;
     nextRows.push({
-      kind: "working",
-      id: "working-indicator-row",
-      createdAt: visualResponseStartedAt,
+      kind: "background-setup",
+      id: BACKGROUND_SETUP_ROW_ID,
+      createdAt: input.worktreeSetup?.startedAt ?? input.activeTurnStartedAt,
     });
   };
   let hasActivityRow = false;
@@ -1145,7 +1180,7 @@ export function deriveMessagesTimelineRows(input: {
     }
 
     if (input.isWorking && index === activeTurnHeaderIndex) {
-      appendWorkingRow();
+      appendBackgroundSetupRow();
     }
 
     if (timelineEntry.id === activeWorkPlacementEntryId) {
@@ -1429,20 +1464,6 @@ export function deriveMessagesTimelineRows(input: {
     });
   }
 
-  // Until the agent's turn is live, the setup card sits under the send with
-  // the working header above it (the header reads "Setting up worktree…" and
-  // later swaps its text in place, so nothing moves at the handoff). "Live"
-  // means the turn is in the timeline, not just that the server dispatched
-  // it: the card must not vanish in the gap between. Once the turn is live
-  // the stage list leaves the timeline; a script that is still running is
-  // surfaced by the working header itself. A failed or cancelled setup stays
-  // under the send so its outcome and actions remain reachable.
-  const setupHandedOff =
-    input.worktreeSetup !== null &&
-    input.worktreeSetup !== undefined &&
-    worktreeSetupAgentStarted(input.worktreeSetup) &&
-    input.latestTurn?.startedAt != null;
-  const setupRunning = !setupHandedOff && input.worktreeSetup?.phase === "running";
   if (input.worktreeSetup && (!setupHandedOff || input.worktreeSetup.phase !== "running")) {
     const setupRow = {
       kind: "worktree-setup",
@@ -1454,35 +1475,31 @@ export function deriveMessagesTimelineRows(input: {
     const firstUserRowIndex = nextRows.findIndex(
       (row) => row.kind === "message" && row.message.role === "user",
     );
-    // While the setup runs, the working header leads the card in the same
-    // slot it keeps once the agent's own turn takes over. The main pass may
-    // already have placed that header (a bootstrap counts as working).
-    const workingRowIndex = setupRunning ? nextRows.findIndex((row) => row.kind === "working") : -1;
-    if (workingRowIndex >= 0) {
-      nextRows.splice(workingRowIndex + 1, 0, setupRow);
-    } else {
-      const insertAt = firstUserRowIndex >= 0 ? firstUserRowIndex + 1 : nextRows.length;
-      nextRows.splice(
-        insertAt,
-        0,
-        ...(setupRunning
-          ? [
-              {
-                kind: "working",
-                id: "working-indicator-row",
-                createdAt: input.worktreeSetup.startedAt,
-              } as const,
-              setupRow,
-            ]
-          : [setupRow]),
-      );
-    }
+    // While the setup runs, the live row leads the card. It keeps the live
+    // row's id, so the handoff to "Thinking" swaps its text in place.
+    const insertAt = firstUserRowIndex >= 0 ? firstUserRowIndex + 1 : nextRows.length;
+    const setupLeadsWithLiveRow =
+      setupRunning && !nextRows.some((row) => row.id === LIVE_ACTIVITY_ROW_ID);
+    nextRows.splice(
+      insertAt,
+      0,
+      ...(setupLeadsWithLiveRow
+        ? [
+            {
+              kind: "thinking",
+              id: LIVE_ACTIVITY_ROW_ID,
+              createdAt: input.worktreeSetup.startedAt,
+              settingUp: true,
+            } as const,
+            setupRow,
+          ]
+        : [setupRow]),
+    );
   }
-  // A running setup owns the working slot above its card and shows no
-  // activity row of its own; every other state gets the usual tail.
-  const hasWorkingRow = nextRows.some((row) => row.kind === "working");
-  if (input.isWorking && !hasWorkingRow && activeTurnHeaderIndex === input.timelineEntries.length) {
-    appendWorkingRow();
+  // A running setup owns the live row above its card; every other state gets
+  // the usual tail.
+  if (input.isWorking && activeTurnHeaderIndex === input.timelineEntries.length) {
+    appendBackgroundSetupRow();
   }
   if (input.isWorking && !setupRunning && (!hasActivityRow || latestToolFailed)) {
     nextRows.push({
@@ -1631,9 +1648,10 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.entries.every((entry, index) => entry === group.entries[index])
       );
     }
-    case "working":
-    case "thinking":
+    case "background-setup":
       return a.createdAt === (b as typeof a).createdAt;
+    case "thinking":
+      return a.createdAt === (b as typeof a).createdAt && a.settingUp === (b as typeof a).settingUp;
     case "worktree-setup":
       return a.snapshot === (b as typeof a).snapshot;
 
@@ -1715,4 +1733,103 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       );
     }
   }
+}
+
+/**
+ * The glyph a work row draws when no app, site or logo icon applies. Names
+ * follow the design set on the Icons board ("In a chat"): Read, Search,
+ * Commands, Edit, Web, Browser, Pull request, Agent messages, Tools; plus the
+ * existing semantic names the shared presentation layer and tool surfaces
+ * produce. `brain` is only reachable for the thinking tone, which the live
+ * row owns and draws without an icon.
+ */
+export type WorkEntryIconName =
+  | "agent-messages"
+  | "brain"
+  | "browser"
+  | "check"
+  | "circle-alert"
+  | "computer"
+  | "device"
+  | "eye"
+  | "globe"
+  | "message-circle"
+  | "search"
+  | "square-pen"
+  | "terminal"
+  | "pull-request"
+  | "t3-code"
+  | "tools"
+  | "x";
+
+export function toolGroupSummaryIconName(kind: ToolGroupSummaryKind): WorkEntryIconName {
+  switch (kind) {
+    case "pull-request":
+    case "link-pr":
+    case "unlink-pr":
+    case "list-prs":
+      return "pull-request";
+    case "read":
+      return "eye";
+    case "edit":
+      return "square-pen";
+    case "command":
+      return "terminal";
+    case "browser":
+      return "browser";
+    case "device":
+      return "device";
+    case "search":
+      return "globe";
+    case "code-search":
+      return "search";
+    case "agent-tool":
+      return "agent-messages";
+    // The design draws every generic tool call as Tools (plug) and keeps the
+    // bolt for Fast Mode, so MCP, dynamic, tone-only and mixed groups share it.
+    case "other":
+    case "dynamic-tool":
+    case "tone-tool":
+    case "update":
+    case "mixed":
+      return "tools";
+  }
+}
+
+export function workToneIconName(tone: WorkLogEntry["tone"]): WorkEntryIconName {
+  if (tone === "error") return "circle-alert";
+  if (tone === "thinking") return "brain";
+  if (tone === "info") return "check";
+  return "tools";
+}
+
+export function workEntryIconName(workEntry: WorkLogEntry): WorkEntryIconName {
+  if (
+    workEntry.questionAnswer ||
+    workEntry.sourceActivityKind === "user-input.requested" ||
+    workEntry.sourceActivityKind === "user-input.resolved"
+  ) {
+    return "message-circle";
+  }
+  if (workEntry.toolSurface) return workEntry.toolSurface;
+  const toolPresentation = resolveWorkEntryToolPresentation(workEntry);
+  if (toolPresentation) return toolPresentation.icon;
+  const action = toolGroupAction(workEntry);
+  if (action !== "other") return toolGroupSummaryIconName(action);
+
+  switch (workEntry.itemType) {
+    case "mcp_tool_call":
+    case "dynamic_tool_call":
+      return "tools";
+    case "collab_agent_tool_call":
+      return "agent-messages";
+  }
+
+  // Subagent lifecycle rows (grouped by taskId) use Agent messages until the
+  // subagent marks land.
+  if (workEntry.taskId) {
+    return "agent-messages";
+  }
+
+  return workToneIconName(workEntry.tone);
 }

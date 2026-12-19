@@ -405,9 +405,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (props.isCompacting && contentPresentationKind === "ready") {
       return { kind: "compacting" };
     }
-    if (props.activeWorkStartedAt !== null && contentPresentationKind === "ready") {
-      return { kind: "working", startedAt: props.activeWorkStartedAt };
-    }
+    // No "Working for" pill (Loading-Flow: Gone). The feed's live row says
+    // what the agent is doing.
     return null;
   })();
   const showWorkingControl = floatingStatus !== null;

@@ -366,10 +366,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   box-shadow: var(--card-shadow);
 }
 
-/* "Thinking" and live activity labels. One band sweep every 2.2s; still under
-   reduced motion. Set --shimmer-base to override the resting color. */
+/* "Thinking" and live activity labels. A light band sweeps for 70% of 2.2s,
+   then rests. Still under reduced motion and forced colors. Elements observed
+   by observeVisibleAnimation pause off screen; others always run. Set
+   --shimmer-base to override the resting color. */
 @utility text-shimmer {
   color: transparent;
+  /* Wins over any text color utility on the same element. */
+  -webkit-text-fill-color: transparent;
   background-image: linear-gradient(
     90deg,
     var(--shimmer-base, var(--text-3)) 42%,
@@ -381,10 +385,19 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   -webkit-background-clip: text;
   background-clip: text;
   animation: text-shimmer 2.2s linear infinite;
+  animation-play-state: var(--visible-animation-state, running);
 
   @media (prefers-reduced-motion: reduce) {
     animation: none;
     color: var(--shimmer-base, var(--text-3));
+    -webkit-text-fill-color: var(--shimmer-base, var(--text-3));
+    background-image: none;
+  }
+
+  @media (forced-colors: active) {
+    animation: none;
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
     background-image: none;
   }
 }
@@ -580,34 +593,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   mask-size:
     calc(100% - var(--app-scrollbar-width)) 100%,
     var(--app-scrollbar-width) 100%;
-}
-
-@keyframes live-tool-shine {
-  from {
-    background-position: -100% 0;
-  }
-  to {
-    background-position: 250% 0;
-  }
-}
-
-@utility live-tool-shine {
-  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    /* Keep the sweep proportional to the visible label, including truncated commands. */
-    background-color: color-mix(in srgb, var(--contrast-foreground) 65%, transparent);
-    background-image: linear-gradient(
-      to right,
-      transparent,
-      var(--contrast-foreground) 40% 60%,
-      transparent
-    );
-    background-size: 50% 200%;
-    background-repeat: no-repeat;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: live-tool-shine 2s steps(48, end) infinite;
-    animation-play-state: var(--visible-animation-state, paused);
-  }
 }
 
 @utility visible-animate-spin {

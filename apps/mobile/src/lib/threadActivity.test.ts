@@ -1318,7 +1318,7 @@ describe("buildThreadFeed", () => {
       item: { server: "cplane", tool: "cp_thread_send" },
       status: "inProgress",
       displayName: "messaging agent",
-      icon: "message-circle",
+      icon: "agent-messages",
     },
     {
       source: "renamed provider-qualified title",
@@ -2361,7 +2361,13 @@ describe("buildThreadFeed", () => {
     const feed = buildThreadFeed(thread);
     const rows = deriveThreadFeedPresentation(feed, thread.latestTurn, new Set(), new Set(), "now");
     expect(rows).toMatchObject([
-      { type: "work-toggle", id: "live-activity-row", summary: "Thinking", hiddenCount: 4 },
+      {
+        type: "work-toggle",
+        id: "live-activity-row",
+        summary: "Thinking",
+        summaryToolIcon: "none",
+        hiddenCount: 4,
+      },
     ]);
     expect(rows).toHaveLength(1);
     expect(
@@ -2375,7 +2381,7 @@ describe("buildThreadFeed", () => {
     };
     // Reasoning alone stays visible, including a streaming flag left behind on settlement.
     expect(deriveThreadFeedPresentation(feed, settledTurn, new Set())).toMatchObject([
-      { type: "work-toggle", summary: "Thought (×4)", hiddenCount: 4 },
+      { type: "work-toggle", summary: "Thought (×4)", summaryToolIcon: "none", hiddenCount: 4 },
     ]);
     const completedMessages = messages.map((message) => ({ ...message, streaming: false }));
     const waiting = deriveThreadFeedPresentation(

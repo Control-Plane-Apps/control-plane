@@ -65,6 +65,8 @@ import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3too
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
+import { WORK_LOG_GLYPH_SIZE, WORK_LOG_GLYPH_STROKE } from "./workLogGlyphs";
 import { HeaderHeightContext } from "@react-navigation/elements";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import {
@@ -1485,7 +1487,12 @@ function ThreadAgentMessageRow(props: {
         }
         className="min-h-11 flex-row items-center gap-2"
       >
-        <SymbolView name="text.bubble" size={14} tintColor={props.iconSubtleColor} />
+        <AppGlyph
+          name="agent-messages"
+          size={WORK_LOG_GLYPH_SIZE}
+          strokeWidth={WORK_LOG_GLYPH_STROKE}
+          color={props.iconSubtleColor}
+        />
         <Text
           className="min-w-0 flex-1 font-t3-medium text-sm text-foreground-muted"
           numberOfLines={1}
@@ -1644,15 +1651,14 @@ function renderFeedEntry(
       >
         <View className="h-px flex-1 bg-adaptive-neutral-200-a80-white-a8" />
         <View className="shrink-0 flex-row items-center gap-1.5">
-          <SymbolView
+          <AppGlyph
             name={
               activity.workEntry.sourceActivityKind === "provider.switched"
-                ? "arrow.left.arrow.right"
-                : "arrow.down.right.and.arrow.up.left"
+                ? "provider-switched"
+                : "compacted"
             }
             size={12}
-            tintColor={iconSubtleColor}
-            type="monochrome"
+            color={iconSubtleColor}
           />
           <Text className="font-t3-medium text-xs text-foreground-muted">{label}</Text>
         </View>

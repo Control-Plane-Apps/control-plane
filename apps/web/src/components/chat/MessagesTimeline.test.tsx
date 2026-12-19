@@ -1844,9 +1844,11 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("Working");
-    expect(markup).not.toContain("Working for");
+    // One live row: the tool label, with no "Working" header above it.
+    expect(markup).not.toContain("Working");
     expect(markup).toContain("Running pnpm");
+    expect(markup.match(/text-shimmer/g)).toHaveLength(1);
+    expect(markup).not.toContain("live-tool-shine");
   });
 
   it("scopes a live row failure to the tool named by the row", () => {
@@ -1923,8 +1925,11 @@ describe("MessagesTimeline", () => {
     );
 
     expect(markup).toContain("Thinking");
-    expect(markup).toContain("lucide-brain");
+    // The design's Thinking row is text only, with the band shimmer.
+    expect(markup).not.toContain("lucide-brain");
+    expect(markup).not.toContain("Working");
     expect(markup).toContain('data-timeline-row-id="live-activity-row"');
+    expect(markup).toMatch(/<span class="[^"]*text-shimmer[^"]*">Thinking<\/span>/);
   });
 
   it("keeps the completed command in the shared activity row with a present-tense label", () => {
