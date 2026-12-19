@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   HIDDEN_BROWSER_WEBVIEW_OFFSET,
+  resolveHostedBrowserHiddenSize,
   resolveHostedBrowserWebviewWrapperStyle,
 } from "./hostedBrowserWebviewStyle";
 
@@ -100,5 +101,37 @@ describe("resolveHostedBrowserWebviewWrapperStyle", () => {
       pointerEvents: "none",
       visibility: "visible",
     });
+  });
+});
+
+describe("resolveHostedBrowserHiddenSize", () => {
+  it("renders a hidden agent tab at 1280 x 800 when no size was ever set", () => {
+    expect(
+      resolveHostedBrowserHiddenSize({
+        viewport: { _tag: "fill" },
+        zoomFactor: 1,
+        lastContentSize: null,
+        lastRect: null,
+      }),
+    ).toEqual({ width: 1280, height: 800 });
+  });
+
+  it("reuses the last panel size for a fill tab and honours a fixed size", () => {
+    expect(
+      resolveHostedBrowserHiddenSize({
+        viewport: { _tag: "fill" },
+        zoomFactor: 1,
+        lastContentSize: null,
+        lastRect: { width: 680, height: 760 },
+      }),
+    ).toEqual({ width: 680, height: 760 });
+    expect(
+      resolveHostedBrowserHiddenSize({
+        viewport: { _tag: "freeform", width: 402, height: 874 },
+        zoomFactor: 2,
+        lastContentSize: { width: 680, height: 760 },
+        lastRect: null,
+      }),
+    ).toEqual({ width: 804, height: 1748 });
   });
 });

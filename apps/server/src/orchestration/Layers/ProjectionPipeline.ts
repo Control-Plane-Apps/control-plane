@@ -1803,7 +1803,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isSome(existingTurn)) {
             yield* projectionTurnRepository.upsertByTurnId({
               ...existingTurn.value,
-              assistantMessageId: event.payload.assistantMessageId,
+              // thread.message-sent records the actual reply. A checkpoint can
+              // carry only a guessed id that never became a message.
+              assistantMessageId:
+                existingTurn.value.assistantMessageId ?? event.payload.assistantMessageId,
               state:
                 turnStillRunning || existingTurn.value.state === "interrupted"
                   ? existingTurn.value.state

@@ -6,7 +6,12 @@ import {
 } from "@t3tools/contracts";
 import { expect, it, vi } from "vitest";
 import { makeDemoServerConfig } from "../demo/demoFixtures";
-import { findPlanTarget, MobilePlanSelection, planInput } from "./mobileClaudePlans";
+import {
+  claudePlanMachinesLine,
+  findPlanTarget,
+  MobilePlanSelection,
+  planInput,
+} from "./mobileClaudePlans";
 
 const base = makeDemoServerConfig(0);
 const ownerId = base.environment.environmentId;
@@ -121,4 +126,32 @@ it("reloads a conflicting revision and asks for a retry", async () => {
   ).rejects.toThrow("Try again");
   expect(read).toHaveBeenCalledOnce();
   expect(selection.getSnapshot()).toMatchObject({ pending: false, state: next });
+});
+
+it("names only the machines still behind on a plan switch, in one line", () => {
+  const machine = (id: string, status: ClaudePlanState["machines"][number]["status"]) => ({
+    environmentId: EnvironmentId.make(id),
+    role: "projects" as const,
+    revision: 1,
+    status,
+    runningOnPreviousAccount: null,
+  });
+  const label = (id: string) => id;
+  expect(claudePlanMachinesLine([machine("mini", "switched")], label)).toBeNull();
+  expect(
+    claudePlanMachinesLine(
+      [machine("Office-1", "waiting"), { ...machine("Office-1", "waiting"), role: "assistant" }],
+      label,
+    ),
+  ).toBe("Office-1 is still switching");
+  expect(
+    claudePlanMachinesLine(
+      [
+        machine("Office-1", "waiting"),
+        machine("Office-2", "waiting"),
+        machine("MacBook", "needsSignIn"),
+      ],
+      label,
+    ),
+  ).toBe("Office-1 and Office-2 are still switching, MacBook needs sign-in");
 });

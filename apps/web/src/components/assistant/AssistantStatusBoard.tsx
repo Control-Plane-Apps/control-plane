@@ -1,30 +1,52 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  summaryAgeShort,
+  summaryDecisionQueueAcrossProjects,
+  summaryWorking,
+} from "@t3tools/client-runtime/state/projectSummary";
 import {
   type AssistantNeedsYouEntry,
   type AssistantStatusBoard as StatusBoard,
   countStatusesNeedingUser,
+  statusKindSince,
+  type ProjectStatus,
+  type Task,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 
-import { useThreadShellsForProjectRefs } from "~/state/entities";
+import { MemoryIcon } from "~/icons";
+import { cn } from "../../lib/utils";
+import { useTaskToday, useTasks } from "../../state/tasks";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectMark } from "../ProjectMark";
 import { DecisionDeck } from "../status/DecisionDeck";
-import { MakeDecisionsButton, ProjectSummary } from "../status/ProjectSummary";
+import { useMinuteNow } from "../status/ProjectStatusPanel";
+import {
+  MakeDecisionsButton,
+  SummaryMeta,
+  SummaryRow,
+  SummarySection,
+  ViewAllRow,
+} from "../status/ProjectSummary";
 import { recommendationButtonLabel } from "../status/projectStatus.logic";
 import { decisionEntryKey, useDecisionEntryActions } from "../status/useAllProjectDecisions";
+import { YourMoveActions } from "../status/YourMoveActions";
+import { TaskCheckbox, useTaskCompletion } from "../tasks/TaskRow";
+import { useTaskActions, type TaskActions } from "../tasks/useTaskActions";
 import { ScrollArea } from "../ui/scroll-area";
+import { railTodayTasks } from "./assistantRailTasks.logic";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
-import { summaryDecisionQueueAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
 
-// Fork-owned. The Summary tab in the Assistant: every Project at once, no
-// picker. One "Make decisions" steps through all of their questions, each
-// answered by its own coordinator, and each Project's Summary follows under
-// its name, the Project with the most waiting on the user first.
+// Fork-owned. Summary on the Assistant: what needs you across every Project.
+// Make decisions, your moves, memories to review, today's tasks, then each
+// Project with how much is working; a Project opens its own Summary.
+// Sections with nothing in them are left out, heading and all.
+
+const TODAY_TASKS_SHOWN = 5;
 
 const boardKey = (board: Pick<StatusBoard, "environmentId" | "projectId">) =>
   `${board.environmentId}:${board.projectId}`;
@@ -32,8 +54,13 @@ const boardKey = (board: Pick<StatusBoard, "environmentId" | "projectId">) =>
 export function AssistantStatusBoard(props: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly state: AssistantNeedsYouState;
+  /** Today's tasks once the Tasks feature is available; null hides them. */
+  readonly tasks?: { readonly onOpen: () => void } | null;
+  /** Memory proposals waiting for Keep or Drop; hidden at zero. */
+  readonly memoryInbox?: { readonly count: number; readonly onOpen: () => void } | null;
 }) {
   const { boards, liveEnvironmentIds } = props.state;
+  const now = useMinuteNow();
   const ordered = useMemo(
     () =>
       boards
@@ -46,60 +73,50 @@ export function AssistantStatusBoard(props: {
     [boards],
   );
   const localProjects = useMemo(() => {
-    const byKey = new Map<string, EnvironmentProject>();
+    const keys = new Set<string>();
     for (const board of ordered) {
       if (!liveEnvironmentIds.has(board.environmentId)) continue;
-      const project = props.projects.find(
-        (item) => item.id === board.projectId && item.environmentId === board.environmentId,
-      );
-      if (project) byKey.set(boardKey(board), project);
+      if (
+        props.projects.some(
+          (item) => item.id === board.projectId && item.environmentId === board.environmentId,
+        )
+      )
+        keys.add(boardKey(board));
     }
-    return byKey;
+    return keys;
   }, [liveEnvironmentIds, ordered, props.projects]);
-  const projectRefs = useMemo(
-    () =>
-      [...localProjects.values()].map((project) =>
-        scopeProjectRef(project.environmentId, project.id),
-      ),
-    [localProjects],
-  );
-  const threads = useThreadShellsForProjectRefs(projectRefs);
-  const threadsByBoard = useMemo(() => {
-    const byKey = new Map<string, (typeof threads)[number][]>();
-    for (const thread of threads) {
-      const key = boardKey({ environmentId: thread.environmentId, projectId: thread.projectId });
-      const list = byKey.get(key);
-      if (list) list.push(thread);
-      else byKey.set(key, [thread]);
-    }
-    return byKey;
-  }, [threads]);
 
-  // Overview's rows open this tab on their Project: bring it into view.
+  // Older links (the Assistant's home) open this tab on a Project: bring it into view.
   const focusKey = useAssistantOverviewStore((state) => state.statusProjectKey);
   useEffect(() => {
     if (focusKey === null) return;
     document
       .querySelector(`[data-summary-project="${CSS.escape(focusKey)}"]`)
-      ?.scrollIntoView({ block: "start" });
+      ?.scrollIntoView({ block: "nearest" });
   }, [focusKey]);
 
   const navigate = useNavigate();
-  const openProjectBoard = (board: StatusBoard) => {
+  const openProjectSummary = (board: StatusBoard) => {
     const ref = scopeThreadRef(board.environmentId, board.coordinatorThreadId);
     useRightPanelStore.getState().open(ref, "status");
     void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
   };
+  const supportsActions = (board: StatusBoard) =>
+    props.state.machines.find((machine) => machine.environmentId === board.environmentId)
+      ?.statusActions;
+  const [openMove, setOpenMove] = useState<string | null>(null);
 
   if (ordered.length === 0) {
     return (
-      <p className="px-3 py-4 text-sm text-muted-foreground">
+      <p className="px-5 py-4 text-sm text-muted-foreground">
         {props.state.remoteBoardsNotice ??
-          "No Projects with a coordinator yet. Create one and its Status board shows here."}
+          "No Projects with a coordinator yet. Create one and its Summary shows here."}
       </p>
     );
   }
 
+  const moves = props.state.moves;
+  const memories = props.memoryInbox?.count ?? 0;
   return (
     <section
       aria-label="Summary"
@@ -107,43 +124,176 @@ export function AssistantStatusBoard(props: {
       data-testid="assistant-status-board"
     >
       <ScrollArea className="min-h-0 flex-1">
-        <div className="px-5 pt-2">
+        <div className="flex flex-col gap-5 px-5 pt-2 pb-5 text-[13px] leading-5">
           <AllProjectDecisions boards={ordered} liveEnvironmentIds={liveEnvironmentIds} />
-        </div>
-        {props.state.remoteBoardsNotice ? (
-          <p role="status" className="px-5 pt-3 text-xs text-muted-foreground">
-            {props.state.remoteBoardsNotice}
-          </p>
-        ) : null}
-        {ordered.map((board) => {
-          const key = boardKey(board);
-          const local = localProjects.get(key);
-          return (
-            <div key={key} data-summary-project={key}>
-              <div className="flex min-w-0 items-center gap-2 px-5 pt-4 text-[13px] leading-5 font-medium text-(--text)">
-                <ProjectMark
-                  project={{ id: board.projectId, title: board.projectTitle, mark: board.mark }}
-                  className="size-4 shrink-0"
-                />
-                <span className="min-w-0 truncate">{board.projectTitle}</span>
-                {local ? null : (
-                  <span className="shrink-0 font-normal text-(--text-3)">
-                    {board.machineLabel}
-                    {board.stale ? " · last known" : ""}
+          {moves.length > 0 || memories > 0 ? (
+            <SummarySection title="Your move" count={moves.length}>
+              {moves.map(({ board, status }) => {
+                const key = JSON.stringify([board.environmentId, board.projectId, status.id]);
+                const expanded = openMove === key;
+                return (
+                  <MoveRow
+                    key={key}
+                    board={board}
+                    status={status}
+                    now={now}
+                    expanded={expanded}
+                    onToggle={() => setOpenMove(expanded ? null : key)}
+                  >
+                    <YourMoveActions
+                      environmentId={board.environmentId}
+                      projectId={board.projectId}
+                      coordinatorThreadId={board.coordinatorThreadId}
+                      status={status}
+                      peerSupportsActions={supportsActions(board)}
+                      machineLabel={board.machineLabel}
+                      stale={board.stale}
+                      onChanged={props.state.refresh}
+                    />
+                  </MoveRow>
+                );
+              })}
+              {memories > 0 && props.memoryInbox ? (
+                <SummaryRow onClick={props.memoryInbox.onOpen}>
+                  <span className="flex w-[17px] shrink-0 justify-center text-(--text-2)">
+                    <MemoryIcon aria-hidden className="size-4" />
                   </span>
-                )}
-              </div>
-              <ProjectSummary
-                statuses={board.statuses}
-                coordinatorThreadId={board.coordinatorThreadId}
-                threads={threadsByBoard.get(key) ?? []}
-                {...(local ? { onOpenBoard: () => openProjectBoard(board) } : {})}
-              />
-            </div>
-          );
-        })}
+                  <span className="min-w-0 flex-1 truncate">
+                    Review {memories} {memories === 1 ? "memory" : "memories"}
+                  </span>
+                </SummaryRow>
+              ) : null}
+            </SummarySection>
+          ) : null}
+          {props.tasks ? <TodaySection onOpenTasks={props.tasks.onOpen} /> : null}
+          <SummarySection title="Projects">
+            {ordered.map((board) => {
+              const key = boardKey(board);
+              const working = summaryWorking(board.statuses).length;
+              const local = localProjects.has(key);
+              return (
+                <div key={key} data-summary-project={key}>
+                  <SummaryRow onClick={local ? () => openProjectSummary(board) : undefined}>
+                    <ProjectMark
+                      project={{ id: board.projectId, title: board.projectTitle, mark: board.mark }}
+                      className="size-[17px] shrink-0"
+                    />
+                    <span className="min-w-0 flex-1 truncate">{board.projectTitle}</span>
+                    <SummaryMeta>
+                      {[
+                        local ? null : board.machineLabel,
+                        board.stale ? "last known" : null,
+                        working > 0 ? `${working} working` : null,
+                      ]
+                        .filter((part) => part !== null)
+                        .join(" · ")}
+                    </SummaryMeta>
+                  </SummaryRow>
+                </div>
+              );
+            })}
+          </SummarySection>
+          {props.state.remoteBoardsNotice ? (
+            <p role="status" className="m-0 text-xs text-muted-foreground">
+              {props.state.remoteBoardsNotice}
+            </p>
+          ) : null}
+        </div>
       </ScrollArea>
     </section>
+  );
+}
+
+/** One of your moves: a click opens what to do, with Done, the link and Add to Tasks. */
+function MoveRow(props: {
+  readonly board: StatusBoard;
+  readonly status: ProjectStatus;
+  readonly now: number;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly children: ReactNode;
+}) {
+  const { board, status } = props;
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={props.expanded}
+        onClick={props.onToggle}
+        className="-mx-2 flex min-h-8 w-[calc(100%+1rem)] cursor-pointer items-center gap-2.5 rounded-row px-2 text-start text-(--text) hover:bg-(--hover) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        <ProjectMark
+          project={{ id: board.projectId, title: board.projectTitle, mark: board.mark }}
+          className="size-[17px] shrink-0"
+        />
+        <span className={cn("min-w-0 flex-1 truncate", props.expanded && "font-medium")}>
+          {status.title}
+        </span>
+        <SummaryMeta>{summaryAgeShort(statusKindSince(status), props.now)}</SummaryMeta>
+      </button>
+      {props.expanded ? (
+        <div className="ps-[27px] pb-2.5">
+          <p className="m-0 text-[13px] leading-[19px] text-pretty text-(--text-2)">
+            {status.action ?? status.summary}
+          </p>
+          <div className="mt-2.5">{props.children}</div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/** Today's tasks, checked off in place; View all opens Tasks. */
+function TodaySection(props: { readonly onOpenTasks: () => void }) {
+  const today = useTaskToday();
+  const { environmentId, tasks } = useTasks();
+  const { setCompleted } = useTaskActions(environmentId);
+  const { shown, total } = useMemo(
+    () => railTodayTasks(tasks, today, TODAY_TASKS_SHOWN),
+    [tasks, today],
+  );
+  if (total === 0) return null;
+  return (
+    <SummarySection title="Today" count={total}>
+      <ul aria-label="Today's tasks" className="m-0 list-none p-0">
+        {shown.map((task) => (
+          <TodayTask key={task.id} task={task} setCompleted={setCompleted} />
+        ))}
+      </ul>
+      {total > shown.length ? <ViewAllRow onClick={props.onOpenTasks} /> : null}
+    </SummarySection>
+  );
+}
+
+function TodayTask(props: {
+  readonly task: Task;
+  readonly setCompleted: TaskActions["setCompleted"];
+}) {
+  const { task } = props;
+  const { completed, completing, toggleCompleted } = useTaskCompletion(task, props.setCompleted);
+  return (
+    <li data-task-id={task.id} className="flex min-h-8 min-w-0 items-center gap-2.5">
+      <span className="flex w-[17px] shrink-0 justify-center">
+        <TaskCheckbox
+          checked={completed}
+          completing={completing}
+          label={`Complete ${task.title}`}
+          onToggle={toggleCompleted}
+        />
+      </span>
+      <Link
+        to="/tasks/$view"
+        params={{ view: "today" }}
+        search={{ expand: task.id }}
+        className={cn(
+          "min-w-0 flex-1 truncate rounded-sm text-(--text) outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring",
+          completed && "text-(--text-3) line-through",
+          completing && "opacity-50",
+        )}
+      >
+        {task.title}
+      </Link>
+    </li>
   );
 }
 

@@ -8,7 +8,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { PillNotice } from "../../components/PillNotice";
-import { cn } from "../../lib/cn";
 
 // Fork-owned. Small pieces shared by the Tasks and Status screens.
 
@@ -38,7 +37,6 @@ export interface TaskPalette {
   readonly done: string;
   readonly doneText: string;
   readonly queued: string;
-  readonly overdue: string;
   readonly warningSurface: string;
   readonly warningBorder: string;
   readonly warningText: string;
@@ -84,7 +82,6 @@ export function useTaskPalette(): TaskPalette {
   const card = colorOf(useResolveClassNames("bg-card"), "backgroundColor");
   const ink = colorOf(useResolveClassNames("bg-foreground"), "backgroundColor");
   const paper = colorOf(useResolveClassNames("text-screen"), "color");
-  const danger = colorOf(useResolveClassNames("text-danger-foreground"), "color");
   return {
     accent: primary,
     accentForeground: onPrimary,
@@ -93,7 +90,6 @@ export function useTaskPalette(): TaskPalette {
     done: success,
     doneText: success,
     queued: tertiary,
-    overdue: danger,
     warningSurface,
     warningBorder,
     warningText,
@@ -201,24 +197,24 @@ export function TaskChip(props: {
   );
 }
 
+/**
+ * Parts-Spec section label: 15/20 regular grey with its count. `trailing`
+ * sits at the right edge (Upcoming's date). Tasks use no red anywhere.
+ */
 export function SectionLabel(props: {
   readonly children: ReactNode;
-  readonly tone?: "muted" | "warning";
+  readonly count?: number;
   readonly trailing?: ReactNode;
 }) {
-  const palette = useTaskPalette();
   return (
-    <View className="flex-row items-center gap-1.5 px-5 pt-5 pb-2">
-      <Text
-        className={cn(
-          "text-[13px] font-t3-medium",
-          props.tone !== "warning" && "text-foreground-muted",
-        )}
-        style={props.tone === "warning" ? { color: palette.warningText } : undefined}
-      >
+    <View className="flex-row items-center gap-1.5 px-5 pb-1">
+      <Text accessibilityRole="header" className="text-detail text-settings-section-title">
         {props.children}
       </Text>
-      {props.trailing}
+      {props.count !== undefined && props.count > 0 ? (
+        <Text className="text-detail tabular-nums text-foreground-muted">{props.count}</Text>
+      ) : null}
+      {props.trailing !== undefined ? <View className="ml-auto">{props.trailing}</View> : null}
     </View>
   );
 }

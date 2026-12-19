@@ -4,6 +4,7 @@ import { Platform, View } from "react-native";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
+import { GlassRoundButton } from "../../components/PhoneHeader";
 import {
   CircleButton,
   PillButton,
@@ -43,6 +44,14 @@ export function HeaderCircleButton(props: {
         type="monochrome"
       />
     ) : null);
+  // Board Parts-Spec: on iPhone and iPad the round buttons are the composer's native glass.
+  if (Platform.OS === "ios") {
+    return (
+      <GlassRoundButton label={props.label} onPress={props.onPress} disabled={props.disabled}>
+        {content}
+      </GlassRoundButton>
+    );
+  }
   // Without onPress this is the face of a menu trigger that owns the press.
   if (props.onPress === undefined) {
     return (

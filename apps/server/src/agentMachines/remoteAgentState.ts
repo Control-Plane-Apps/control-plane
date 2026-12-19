@@ -286,7 +286,11 @@ export function remoteResultText(input: {
       ? input.latestTurn
       : null;
   if (latest?.assistantMessageId) {
-    const final = window.find((m) => m.role === "assistant" && m.id === latest.assistantMessageId);
+    // Older peers could name a guessed `assistant:<turnId>` that never
+    // became a message. The completed turn's own last reply is then the answer.
+    const final =
+      window.find((m) => m.role === "assistant" && m.id === latest.assistantMessageId) ??
+      window.findLast((m) => m.role === "assistant" && m.turnId === latest.turnId);
     if (!final || final.streaming || (final.turnId && final.turnId !== latest.turnId)) {
       return undefined;
     }

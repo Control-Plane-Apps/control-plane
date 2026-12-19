@@ -14,7 +14,7 @@ import {
   type ProjectScript,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { normalizePreviewUrl } from "@t3tools/shared/preview";
+import { browserSearchQueryFromUrl, resolveBrowserAddress } from "@t3tools/shared/browserAddress";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -27,6 +27,8 @@ import {
 import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
 import { ensureLocalApi } from "~/localApi";
+import { useClientSettings } from "~/hooks/useSettings";
+import { dispatchSnapShotComposerFocus } from "~/lib/desktopSnapShot";
 import {
   rememberPreviewUrl,
   updatePreviewServerSnapshot,
@@ -44,10 +46,13 @@ import {
 import { useRightPanelStore } from "~/rightPanelStore";
 
 import { previewBridge } from "./previewBridge";
+import { useSearchSuggestionsLoader } from "./searchSuggestions";
 import { subscribePreviewAction } from "./previewActionBus";
 import { openPreviewSession } from "./openPreviewSession";
 import { PreviewChromeRow } from "./PreviewChromeRow";
 import { PreviewEmptyState } from "./PreviewEmptyState";
+import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
+import { buildAddressSuggestions } from "./addressSuggestions";
 import { PreviewMoreMenu } from "./PreviewMoreMenu";
 import {
   commitBrowserViewportChange,
@@ -114,6 +119,12 @@ export function PreviewView({
 }: Props) {
   const [focusUrlNonce, setFocusUrlNonce] = useState<number | undefined>(undefined);
   const [pickActive, setPickActive] = useState(false);
+  // Tied to the page it happened on, so it goes away once another page loads.
+  const [addressFailure, setAddressFailure] = useState<{
+    readonly message: string;
+    readonly pageUrl: string;
+  } | null>(null);
+  const searchEngine = useClientSettings((settings) => settings.browserSearchEngine);
   const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
   const pickActiveRef = useRef(false);
   const isMountedRef = useRef(true);
@@ -178,6 +189,10 @@ export function PreviewView({
   // as "every profile".
   const activeProfileId = snapshot?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
   const activeProfileName = previewProfileName(browserDefaults.profiles, activeProfileId);
+  const loadSearchSuggestions = useSearchSuggestionsLoader(
+    browserDefaults.profiles,
+    activeProfileId,
+  );
   const panelRect = useBrowserSurfaceStore((state) =>
     runtimeTabId ? (state.byTabId[runtimeTabId]?.rect ?? null) : null,
   );
@@ -210,39 +225,89 @@ export function PreviewView({
             title: "Unable to open browser",
             description: error.message,
           });
+          return false;
         }
+        throw error;
       }
       return result._tag === "Success";
     },
     [open, runtimeTabId, threadRef],
   );
 
+  // Read when a failure lands, which can be after the submit that caused it.
+  const currentUrlRef = useRef(url);
+  useEffect(() => {
+    currentUrlRef.current = url;
+  }, [url]);
+  const addressError = addressFailure?.pageUrl === url ? addressFailure.message : null;
+  const showAddressError = useCallback(
+    (message: string | null) =>
+      setAddressFailure(message === null ? null : { message, pageUrl: currentUrlRef.current }),
+    [],
+  );
+
+  // Typed text from the address bar (and, through it, the new tab page):
+  // open it as a site or search for it. Pages that fail to load show the
+  // unreachable view; failures before that are shown under the address bar.
   const handleSubmitUrl = useCallback(
     async (next: string) => {
+      const target = resolveBrowserAddress(next, searchEngine);
+      if (target === null) return;
+      if (target._tag === "Invalid") {
+        showAddressError(target.message);
+        return;
+      }
+      showAddressError(null);
       try {
-        const normalized = normalizePreviewUrl(next);
-        if (await navigateToResolvedUrl(normalized)) {
-          recordVisitForThread(threadRef, normalized);
+        // Searches stay out of the Recently used list.
+        if ((await navigateToResolvedUrl(target.url)) && target._tag === "Open") {
+          recordVisitForThread(threadRef, target.url);
         }
-      } catch {
-        // Server-side `failed` event renders the unreachable view.
+      } catch (error) {
+        showAddressError(openFailureMessage(target.url, error));
       }
     },
-    [navigateToResolvedUrl, threadRef],
+    [navigateToResolvedUrl, searchEngine, showAddressError, threadRef],
   );
 
   const handleOpenServerUrl = useCallback(
     async (next: string) => {
+      showAddressError(null);
       try {
         const resolved = resolveDiscoveredServerUrl(threadRef.environmentId, next);
         if (await navigateToResolvedUrl(resolved)) {
           recordVisitForThread(threadRef, next);
         }
-      } catch {
-        // Server-side `failed` event renders the unreachable view.
+      } catch (error) {
+        showAddressError(openFailureMessage(next, error));
       }
     },
-    [navigateToResolvedUrl, threadRef],
+    [navigateToResolvedUrl, showAddressError, threadRef],
+  );
+
+  const getAddressSuggestions = useCallback(
+    (text: string) =>
+      buildAddressSuggestions({ text, engine: searchEngine, history: recentHistoryEntries }),
+    [recentHistoryEntries, searchEngine],
+  );
+
+  // "Ask Control Plane about ...": hand the text to this thread's composer
+  // without sending it, after anything already drafted.
+  const handleAsk = useCallback(
+    (text: string) => {
+      const store = useComposerDraftStore.getState();
+      const current = store.getComposerDraft(threadRef)?.prompt.trimEnd() ?? "";
+      store.setPrompt(threadRef, current.length > 0 ? `${current}\n\n${text}` : text);
+      dispatchSnapShotComposerFocus();
+    },
+    [threadRef],
+  );
+
+  const renderAddressPageIcon = useCallback(
+    (pageUrl: string) => (
+      <PreviewFaviconIcon threadRef={threadRef} url={pageUrl} className="size-4" />
+    ),
+    [threadRef],
   );
 
   const handleRefresh = useCallback(() => {
@@ -719,7 +784,7 @@ export function PreviewView({
       data-thread-key={scopedThreadKey(threadRef)}
     >
       <PreviewChromeRow
-        url={url}
+        url={browserSearchQueryFromUrl(url) ?? url}
         loading={loading}
         canGoBack={canGoBack}
         canGoForward={canGoForward}
@@ -729,6 +794,12 @@ export function PreviewView({
         onForward={handleForward}
         onRefresh={handleRefresh}
         onSubmit={(next) => void handleSubmitUrl(next)}
+        getSuggestions={getAddressSuggestions}
+        loadSearchSuggestions={loadSearchSuggestions}
+        onAsk={handleAsk}
+        renderPageIcon={renderAddressPageIcon}
+        error={addressError}
+        onEdit={() => showAddressError(null)}
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
         // Screenshot lives in the "..." menu; the row only keeps a way to stop
         // a recording that is running.
@@ -839,4 +910,9 @@ export function PreviewView({
       </div>
     </div>
   );
+}
+
+function openFailureMessage(url: string, error: unknown): string {
+  const reason = error instanceof Error && error.message ? error.message : String(error);
+  return `Couldn't open ${url}: ${reason}`;
 }

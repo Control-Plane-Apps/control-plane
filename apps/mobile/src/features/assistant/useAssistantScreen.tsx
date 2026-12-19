@@ -46,6 +46,7 @@ import { readAssistantLastViewed, writeAssistantLastViewed } from "./assistantLa
 import { useComposerDecisions } from "./MakeDecisions";
 import { useMobileStatusOverview, type NeedsYouItem } from "./useMobileNeedsYou";
 import { useNeedsYouActions, useOpenThread } from "./useNeedsYouActions";
+import { chatComposerPlaceholder } from "../threads/composerPlaceholder";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
 // thread is the cross-Project Assistant's coordinator: its compact header,
@@ -416,7 +417,7 @@ export function useAssistantScreen<
     feed,
     listHeader,
     renderEntryAccessory,
-    composerPlaceholder: "Ask anything",
+    composerPlaceholder: chatComposerPlaceholder(feed),
     iosRightItems: header.iosRightItems,
     iosLeftItems: header.iosLeftItems,
     menu,

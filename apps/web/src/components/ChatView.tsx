@@ -407,11 +407,7 @@ import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSki
 import { vcsEnvironment } from "../state/vcs";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useProjectClone } from "../state/projectClones";
-import {
-  projectCloneDisplayName,
-  projectCloneProgressSummary,
-  STATUS_REFRESH_PROMPT,
-} from "@t3tools/contracts";
+import { projectCloneDisplayName, projectCloneProgressSummary } from "@t3tools/contracts";
 import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
 import {
   useProject,
@@ -4814,8 +4810,8 @@ export default function ChatView(props: ChatViewProps) {
   const openStatusSurface = useCallback(() => {
     if (activeThreadRef) useRightPanelStore.getState().open(activeThreadRef, "status");
   }, [activeThreadRef]);
-  // Overview (Needs you, Working on, Today) is the Assistant's; Status is a
-  // coordinator's own board, or in the Assistant a picker over every Project's.
+  // Summary is the Assistant's one panel (decisions, your moves, Today and every
+  // Project). Overview stays only as the fallback on servers without Status.
   const overviewSurfaceAvailable = globalAssistantChrome !== null;
   // Any other agent thread gets its own Summary (changes, pull request, subagents).
   const agentSummaryAvailable =
@@ -4904,23 +4900,6 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadKey, sentStatusRecommendations, threadActivities],
   );
-  // The Status header's refresh icon queues a plain message the same way, so a
-  // busy coordinator reads it at its next boundary. The draft is left alone.
-  const requestStatusRefresh = useCallback(() => {
-    if (!activeThreadKey) return false;
-    useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-      prompt: STATUS_REFRESH_PROMPT,
-      images: [],
-      files: [],
-      terminalContexts: [],
-      previewAnnotations: [],
-      reviewComments: [],
-      submissionIntent: "foreground",
-      queuedAfterToolActivityId: latestCompletedToolActivityId(threadActivities),
-      createdAt: new Date().toISOString(),
-    });
-    return true;
-  }, [activeThreadKey, threadActivities]);
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
   const startQuoteReply = useCallback(
     (request: QuoteReplyRequest) => {
@@ -10404,7 +10383,6 @@ export default function ChatView(props: ChatViewProps) {
         onAskForUpdate={askStatusUpdate}
         onGoWithRecommendation={sendStatusAnswer}
         sentRecommendations={sentStatusRecommendations}
-        onRequestRefresh={requestStatusRefresh}
       />
     ) : renderedRightPanelSurface?.kind === "agents" ? (
       <AgentsPanel
@@ -11213,6 +11191,7 @@ export default function ChatView(props: ChatViewProps) {
       {rightPanelPresent && !shouldUseRightPanelSheet && activeThreadRef ? (
         <RightPanelTabs
           mode="inline"
+          threadKey={activeThreadKey}
           widthStorageKey={`t3code:preview-panel-width:${activeThreadKey}`}
           open={rightPanelOpen}
           maximized={rightPanelMaximized}
@@ -11254,7 +11233,7 @@ export default function ChatView(props: ChatViewProps) {
           pullRequestsAvailable={pullRequestsSurfaceAvailable}
           agentsAvailable
           deviceAvailable={activeThreadRef !== null}
-          overviewAvailable={overviewSurfaceAvailable}
+          overviewAvailable={overviewSurfaceAvailable && !statusSurfaceAvailable}
           statusAvailable={statusSurfaceAvailable}
           liveAgentCount={agentPanelModel.liveCount}
         >
@@ -11270,6 +11249,7 @@ export default function ChatView(props: ChatViewProps) {
         >
           <RightPanelTabs
             mode="sheet"
+            threadKey={activeThreadKey}
             // Same effective inset as the closed-state titlebar controls
             // (pr-3 in the tab bar plus this pixel equals the absolute
             // right inset plus mr-px), so the cluster does not creep when
@@ -11317,7 +11297,7 @@ export default function ChatView(props: ChatViewProps) {
             pullRequestsAvailable={pullRequestsSurfaceAvailable}
             agentsAvailable
             deviceAvailable={activeThreadRef !== null}
-            overviewAvailable={overviewSurfaceAvailable}
+            overviewAvailable={overviewSurfaceAvailable && !statusSurfaceAvailable}
             statusAvailable={statusSurfaceAvailable}
             liveAgentCount={agentPanelModel.liveCount}
           >

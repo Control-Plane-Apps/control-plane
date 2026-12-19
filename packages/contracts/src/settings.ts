@@ -267,6 +267,7 @@ export const BROWSER_SEARCH_ENGINES = ["google", "duckduckgo", "bing", "brave"] 
 export const BrowserSearchEngine = Schema.Literals(BROWSER_SEARCH_ENGINES);
 export type BrowserSearchEngine = typeof BrowserSearchEngine.Type;
 export const DEFAULT_BROWSER_SEARCH_ENGINE: BrowserSearchEngine = "google";
+export const DEFAULT_BROWSER_SEARCH_SUGGESTIONS = true;
 /**
  * Where the in-app browser saves downloads (Settings > Browser > Save
  * downloads to). `null` is the system Downloads folder.
@@ -321,6 +322,13 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   browserSearchEngine: BrowserSearchEngine.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSER_SEARCH_ENGINE)),
+  ),
+  /**
+   * Live Google suggestions under the address bar while typing. Off means the
+   * typed text is never sent anywhere before the user submits it.
+   */
+  browserSearchSuggestions: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSER_SEARCH_SUGGESTIONS)),
   ),
   browserDownloadsFolder: BrowserDownloadsFolder.pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
@@ -1581,6 +1589,7 @@ export const ClientSettingsPatch = Schema.Struct({
   browserLinkTarget: Schema.optionalKey(BrowserLinkTarget),
   browserAutoShowFloatingPreview: Schema.optionalKey(Schema.Boolean),
   browserSearchEngine: Schema.optionalKey(BrowserSearchEngine),
+  browserSearchSuggestions: Schema.optionalKey(Schema.Boolean),
   browserDownloadsFolder: Schema.optionalKey(BrowserDownloadsFolder),
   browserProfiles: Schema.optionalKey(Schema.Array(BrowserProfile)),
   browserDefaultProfileId: Schema.optionalKey(BrowserProfileId),

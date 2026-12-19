@@ -37,6 +37,7 @@ import { ProjectStatusRouteScreen } from "./features/status/ProjectStatusRouteSc
 import { ControlPlanePushWorker } from "./features/push/ControlPlanePush";
 import { ThreadPrefetchWorker } from "./features/threads/ThreadPrefetchWorker";
 import { PlanTasksScreen } from "./features/tasks/PlanTasksScreen";
+import { TaskDetailSheet } from "./features/tasks/TaskDetailSheet";
 import { TaskMoveSheet } from "./features/tasks/TaskMoveSheet";
 import { TaskQuickAddSheet } from "./features/tasks/TaskQuickAddSheet";
 import { GitBranchesSheet } from "./features/threads/git/GitBranchesSheet";
@@ -511,6 +512,7 @@ const WORKSPACE_OVERLAY_ROUTES = new Set([
   "ProjectSheet",
   "ProjectStatus",
   "SettingsLegal",
+  "TaskDetail",
   "TaskMove",
   "TaskQuickAdd",
   "SettingsSheet",
@@ -643,7 +645,12 @@ export const RootStack = createNativeStackNavigator({
     Thread: createNativeStackScreen({
       screen: ThreadRouteScreen,
       linking: THREAD_LINKING_PREFIX,
-      options: GLASS_HEADER_OPTIONS,
+      // The iPhone tab bar opens the Assistant as a tab: it snaps in with no push slide.
+      // The screen keeps animation off once it knows it is the Assistant, so leaving snaps too.
+      options: ({ route }) =>
+        (route.params as { readonly tab?: string } | undefined)?.tab === "assistant"
+          ? { ...GLASS_HEADER_OPTIONS, animation: "none", gestureEnabled: false }
+          : GLASS_HEADER_OPTIONS,
     }),
     // Personal tasks (Today, Week, Month, Year, all Tasks). "Plan" in code to
     // stay apart from the thread list's workspace folders.
@@ -651,6 +658,21 @@ export const RootStack = createNativeStackNavigator({
       screen: PlanTasksScreen,
       linking: "tasks",
       options: { headerShown: false, title: "Tasks" },
+    }),
+    // Tasks-Open: a tapped task opens as a sheet over its list.
+    TaskDetail: createNativeStackScreen({
+      screen: TaskDetailSheet,
+      options: {
+        headerShown: false,
+        gestureEnabled: true,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [0.56, 0.92],
+              sheetGrabberVisible: false,
+            }),
+      },
     }),
     TaskMove: createNativeStackScreen({
       screen: TaskMoveSheet,

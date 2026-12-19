@@ -81,6 +81,19 @@ export function groupProjectManagers<T extends ManagedThread>(
   });
 }
 
+/**
+ * A manager row's dot: working while it or any of its workers is working,
+ * otherwise its own state. Finished workers do not light the manager.
+ */
+export function managerRunState<T>(
+  own: AgentRunState,
+  workers: ReadonlyArray<T>,
+  stateOf: (thread: T) => AgentRunState,
+): AgentRunState {
+  if (own === "working") return own;
+  return workers.some((worker) => stateOf(worker) === "working") ? "working" : own;
+}
+
 /** The workers an open manager shows, and how many sit behind "N more". */
 export function visibleWorkers<T>(
   workers: ReadonlyArray<T>,

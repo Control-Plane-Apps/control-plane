@@ -77,6 +77,7 @@ describe("BrowserSettingsPanel", () => {
       "Bring over from Chrome",
       "Open links from chats in",
       "Search with",
+      "Search suggestions",
       "Profile",
       "Save downloads to",
     ]);

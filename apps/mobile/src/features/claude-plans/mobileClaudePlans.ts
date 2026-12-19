@@ -100,3 +100,39 @@ export class MobilePlanSelection {
     }
   }
 }
+
+const MACHINE_PLAN_PHRASE = {
+  waiting: ["is still switching", "are still switching"],
+  needsSignIn: ["needs sign-in", "need sign-in"],
+  updateRequired: ["needs an update", "need an update"],
+} as const;
+
+/**
+ * Settings > Accounts: one line naming the machines still behind on a Claude
+ * plan switch, or null once every machine has switched.
+ */
+export function claudePlanMachinesLine(
+  machines: ClaudePlanState["machines"],
+  machineLabel: (environmentId: EnvironmentId) => string,
+): string | null {
+  const behind = new Map<EnvironmentId, keyof typeof MACHINE_PLAN_PHRASE>();
+  for (const machine of machines) {
+    if (machine.status === "switched" || behind.has(machine.environmentId)) continue;
+    behind.set(machine.environmentId, machine.status);
+  }
+  if (behind.size === 0) return null;
+  const byStatus = new Map<keyof typeof MACHINE_PLAN_PHRASE, string[]>();
+  for (const [environmentId, status] of behind) {
+    byStatus.set(status, [...(byStatus.get(status) ?? []), machineLabel(environmentId)]);
+  }
+  return [...byStatus]
+    .map(([status, names]) => {
+      const [one, many] = MACHINE_PLAN_PHRASE[status];
+      const list =
+        names.length === 1
+          ? names[0]
+          : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+      return `${list} ${names.length === 1 ? one : many}`;
+    })
+    .join(", ");
+}
