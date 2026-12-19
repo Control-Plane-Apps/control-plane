@@ -186,7 +186,10 @@ export function PhoneBottomBand(props: {
 export function PhoneTopBand(props: {
   readonly headerHeight: number;
   readonly variant?: "band" | "fade";
+  /** The page color under it: `settings-page` for the Settings sheet's #f7f7f7. */
+  readonly surface?: "screen" | "settings-page";
 }) {
+  const sheet = props.surface === "settings-page";
   const insets = useSafeAreaInsets();
   // Only a transparent glass header lets content run under it. An opaque native header already
   // covers the top, and the band would cover the first rows below it. `fade` is for pages
@@ -198,9 +201,18 @@ export function PhoneTopBand(props: {
   return (
     <View pointerEvents="none" className="absolute inset-x-0 top-0" style={{ height: fadeEnd }}>
       {props.variant === "fade" ? null : (
-        <View className="bg-screen" style={{ height: buttonMiddle }} />
+        <View
+          className={sheet ? "bg-settings-page" : "bg-screen"}
+          style={{ height: buttonMiddle }}
+        />
       )}
-      <View className="flex-1 bg-linear-to-b from-screen to-screen/0" />
+      <View
+        className={
+          sheet
+            ? "flex-1 bg-linear-to-b from-settings-page to-settings-page/0"
+            : "flex-1 bg-linear-to-b from-screen to-screen/0"
+        }
+      />
     </View>
   );
 }

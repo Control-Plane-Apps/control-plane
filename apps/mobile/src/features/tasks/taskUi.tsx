@@ -3,7 +3,6 @@ import type { SFSymbol } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import Animated, { FadeInDown, FadeOutDown } from "react-native-reanimated";
-import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
@@ -219,30 +218,6 @@ export function SectionLabel(props: {
         <Text className="text-detail tabular-nums text-foreground-muted">{props.count}</Text>
       ) : null}
       {props.trailing !== undefined ? <View className="ml-auto">{props.trailing}</View> : null}
-    </View>
-  );
-}
-
-/**
- * Content fades out under a fixed header: solid page color at the top edge,
- * gone `height` points below it.
- */
-export function TopFade(props: { readonly height?: number }) {
-  const screen = colorOf(useResolveClassNames("bg-screen"), "backgroundColor");
-  return (
-    <View
-      pointerEvents="none"
-      style={{ position: "absolute", left: 0, right: 0, top: 0, height: props.height ?? 16 }}
-    >
-      <Svg width="100%" height="100%">
-        <Defs>
-          <LinearGradient id="tasks-top-fade" x1="0%" x2="0%" y1="0%" y2="100%">
-            <Stop offset="0%" stopColor={screen} stopOpacity={1} />
-            <Stop offset="100%" stopColor={screen} stopOpacity={0} />
-          </LinearGradient>
-        </Defs>
-        <Rect width="100%" height="100%" fill="url(#tasks-top-fade)" />
-      </Svg>
     </View>
   );
 }

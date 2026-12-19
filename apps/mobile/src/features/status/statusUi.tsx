@@ -4,7 +4,7 @@ import { Platform, View } from "react-native";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
-import { GlassRoundButton } from "../../components/GlassRoundButton";
+import { GlassRoundButton } from "../../components/PhoneHeader";
 import {
   CircleButton,
   PillButton,

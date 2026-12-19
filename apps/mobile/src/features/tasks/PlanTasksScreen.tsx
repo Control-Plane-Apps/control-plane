@@ -72,7 +72,6 @@ import { useHandToAssistant } from "./taskHandoff";
 import {
   SectionLabel,
   symbol,
-  TopFade,
   UndoBanner,
   useTaskPalette,
   useUndoNotice,
@@ -80,14 +79,16 @@ import {
 } from "./taskUi";
 import { cloudTaskStore } from "./cloudTasks";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
-import { GlassRoundButton } from "../../components/GlassRoundButton";
+import { GlassRoundButton, PhoneHeader } from "../../components/PhoneHeader";
 import { isIPhone } from "../../lib/isIPhone";
 import {
   PHONE_TAB_BAR_PILL_GAP,
   PhoneBottomBand,
   PhoneTabBar,
+  PhoneTopBand,
   usePhoneTabBarInset,
 } from "../layout/PhoneTabBar";
+import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { HOME_SEARCH_PILL_HEIGHT } from "../home/HomeSearchPill";
 import { TasksAddPill } from "./TasksAddPill";
 
@@ -160,6 +161,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const tabBarInset = usePhoneTabBarInset();
+  /** Height of the phone header and range chips that sit over the top of the list. */
+  const [chromeHeight, setChromeHeight] = useState(0);
   const { width } = useWindowDimensions();
   const workspace = useAdaptiveWorkspaceLayout();
   const { usesSplitView } = workspace.layout;
@@ -362,12 +365,14 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   // row stays visible as it travels over them.
   const [liftedDate, setLiftedDate] = useState<string | null>(null);
   const scrollRef = useRef<ScrollView>(null);
+  // The phone's header and chips cover the list's top `chromeHeight` points:
+  // drag edges and drop targets measure from below them.
   const measureScroll = useCallback(() => {
     (scrollRef.current as unknown as View | null)?.measureInWindow((_x, y, _w, height) => {
-      scrollMetrics.current.top = y;
-      scrollMetrics.current.viewport = height;
+      scrollMetrics.current.top = y + chromeHeight;
+      scrollMetrics.current.viewport = height - chromeHeight;
     });
-  }, []);
+  }, [chromeHeight]);
   const setDragActive = useCallback(
     (active: boolean, task: Task | null) => {
       setReordering(active);
@@ -734,36 +739,28 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   ) : (
     // Tasks-Today: the title centered on one 44pt round button, 16pt from the
     // edge. The dots tab goes back to the Main screen, so there is no back button.
-    <View className="min-h-[44px] flex-row items-center px-4">
-      {usesSplitView ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            workspace.panes.primarySidebarVisible ? "Hide thread sidebar" : "Show thread sidebar"
-          }
-          onPress={workspace.togglePrimarySidebar}
-          className="size-11 items-center justify-center"
-        >
-          <SymbolView
-            name="sidebar.left"
-            size={19}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-          />
-        </Pressable>
-      ) : (
-        <View className="size-11" />
-      )}
-      {!wide ? (
-        <Text
-          accessibilityRole="header"
-          className="flex-1 px-3 text-center text-[17px] leading-[22px] font-t3-semibold text-foreground"
-          numberOfLines={1}
-        >
-          Tasks
-        </Text>
-      ) : null}
-      <View className="ml-auto flex-row items-center">
+    <PhoneHeader
+      title={wide ? undefined : "Tasks"}
+      left={
+        usesSplitView ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              workspace.panes.primarySidebarVisible ? "Hide thread sidebar" : "Show thread sidebar"
+            }
+            onPress={workspace.togglePrimarySidebar}
+            className="size-11 items-center justify-center"
+          >
+            <SymbolView
+              name="sidebar.left"
+              size={19}
+              tintColorClassName="accent-foreground"
+              type="monochrome"
+            />
+          </Pressable>
+        ) : undefined
+      }
+      right={
         <ControlPillMenu
           title="Tasks"
           actions={[
@@ -836,8 +833,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             ) : null}
           </View>
         </ControlPillMenu>
-      </View>
-    </View>
+      }
+    />
   );
 
   const heading = (
@@ -874,13 +871,17 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           scrollMetrics.current.offset = event.nativeEvent.contentOffset.y;
         }}
         onContentSizeChange={(_width, height) => {
-          scrollMetrics.current.content = height;
+          scrollMetrics.current.content = height - chromeHeight;
         }}
         onLayout={measureScroll}
         scrollEventThrottle={16}
         refreshControl={
           selecting ? undefined : (
-            <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} />
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => void refresh()}
+              progressViewOffset={chromeHeight}
+            />
           )
         }
         keyboardShouldPersistTaps="handled"
@@ -888,7 +889,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         contentContainerStyle={{
           // Parts-Spec: 22pt between sections; the bottom clears the add pill.
           gap: 22,
-          paddingTop: 12,
+          paddingTop: chromeHeight + 12,
           paddingBottom: showAddPill
             ? addPillBottom + HOME_SEARCH_PILL_HEIGHT + 24
             : insets.bottom + (selecting ? 72 : 48),
@@ -911,7 +912,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           content
         )}
       </ScrollView>
-      {!wide ? <TopFade /> : null}
       {selecting ? (
         <SelectionBar
           count={selectedIds.size}
@@ -949,37 +949,64 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     </View>
   );
 
-  return (
-    <View
-      className="flex-1 bg-screen"
-      style={{ paddingTop: !wide && !usesSplitView ? Math.max(54, insets.top) : insets.top }}
-      onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
-    >
-      {header}
-      {!wide && !selecting ? (
-        <RangeChips
-          view={view}
-          counts={counts}
-          dropHover={dropHover}
-          dropLabelFor={(target) => dropLabel(target, today)}
-          frames={chipFrames.current}
-          onSelect={(next) => {
-            setView(next);
-            if (next !== "all") setBacklogFilter("all");
-          }}
-        />
-      ) : null}
-      {wide ? (
+  if (wide) {
+    return (
+      <View
+        className="flex-1 bg-screen"
+        style={{ paddingTop: insets.top }}
+        onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
+      >
+        {header}
         <View className="flex-1 flex-row">
           <ViewsColumn view={view} counts={counts} onSelect={setView} />
           {main}
         </View>
-      ) : (
-        <>{main}</>
-      )}
+      </View>
+    );
+  }
+
+  // Phone: the list runs under the header and range chips. PhoneTopBand keeps
+  // the page color solid to the middle of the chips (the Tasks-Today board's
+  // band) and fades the list out below them; no opaque header, no line.
+  const chipsMiddle = chromeHeight - CHIPS_PADDING_BOTTOM - CHIPS_HEIGHT / 2;
+  const bandHeaderHeight = selecting
+    ? chromeHeight
+    : insets.top + 2 * Math.max(chipsMiddle - insets.top, 0);
+  return (
+    <View
+      className="flex-1 bg-screen"
+      onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
+    >
+      {main}
+      {chromeHeight > 0 ? <PhoneTopBand headerHeight={bandHeaderHeight} /> : null}
+      <View
+        pointerEvents="box-none"
+        // Without native glass PhoneTopBand draws nothing, so the chrome keeps its own page color.
+        className={cn("absolute inset-x-0 top-0", !NATIVE_LIQUID_GLASS_SUPPORTED && "bg-screen")}
+        style={{ paddingTop: usesSplitView ? insets.top : Math.max(54, insets.top) }}
+        onLayout={(event) => setChromeHeight(event.nativeEvent.layout.height)}
+      >
+        {header}
+        {!selecting ? (
+          <RangeChips
+            view={view}
+            counts={counts}
+            dropHover={dropHover}
+            dropLabelFor={(target) => dropLabel(target, today)}
+            frames={chipFrames.current}
+            onSelect={(next) => {
+              setView(next);
+              if (next !== "all") setBacklogFilter("all");
+            }}
+          />
+        ) : null}
+      </View>
     </View>
   );
 }
+
+const CHIPS_HEIGHT = 36;
+const CHIPS_PADDING_BOTTOM = 8;
 
 function TextLink(props: {
   readonly label: string;
@@ -1137,7 +1164,12 @@ function RangeChips(props: {
         onScroll={measure}
         scrollEventThrottle={64}
         onLayout={measure}
-        contentContainerStyle={{ gap: 2, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8 }}
+        contentContainerStyle={{
+          gap: 2,
+          paddingHorizontal: 16,
+          paddingTop: 16,
+          paddingBottom: CHIPS_PADDING_BOTTOM,
+        }}
       >
         {RANGES.map((range) => {
           const active = props.view === range.view;
@@ -1159,7 +1191,7 @@ function RangeChips(props: {
               style={({ pressed }) => ({
                 opacity: pressed ? 0.7 : 1,
                 // Tasks-Today chips: 36pt, 14pt padding when on, 10 when off.
-                height: 36,
+                height: CHIPS_HEIGHT,
                 paddingHorizontal: active ? 14 : 10,
                 borderRadius: 18,
                 flexDirection: "row",
