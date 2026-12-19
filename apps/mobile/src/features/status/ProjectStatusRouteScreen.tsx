@@ -1,4 +1,4 @@
-import { ScrollView } from "react-native";
+import { Platform, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { LinkedBoard } from "../assistant/AssistantBoardSections";
 import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
 import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
@@ -20,7 +20,7 @@ import {
   type SummaryPage,
 } from "@t3tools/client-runtime/state/projectSummary";
 import { useCallback, useState } from "react";
-import { View } from "react-native";
+
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/AppText";
@@ -33,7 +33,14 @@ import { setStatusReplyTag } from "./statusReplyStore";
 import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
 import { FloatingHeader, HeaderCircleButton } from "./statusUi";
 
-// Fork-owned. Status, full screen over the coordinator thread (phone).
+import {
+  SUMMARY_SHEET_TOP,
+  clampSummarySheetDragOffset,
+  shouldDismissSummarySheet,
+  computeSummarySheetBackdropOpacity,
+} from "./summarySheet.logic";
+
+export const isSummarySheet = Platform.OS === "ios" && !Platform.isPad;
 
 type ProjectStatusRouteParams = {
   readonly environmentId: string;
@@ -99,18 +106,20 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
     [navigation, project],
   );
 
-  // Full screen, not a sheet: a downward swipe on the header closes it, and
-  // the screen follows the finger until it lets go.
   const dragY = useSharedValue(0);
+  const { height } = useWindowDimensions();
+  const backdrop = useAnimatedStyle(() => ({
+    opacity: computeSummarySheetBackdropOpacity(dragY.value, height - SUMMARY_SHEET_TOP),
+  }));
   const close = useCallback(() => navigation.goBack(), [navigation]);
   const swipeToClose = Gesture.Pan()
     .activeOffsetY(12)
     .failOffsetX([-20, 20])
     .onUpdate((event) => {
-      dragY.value = Math.max(0, event.translationY);
+      dragY.value = clampSummarySheetDragOffset(event.translationY);
     })
-    .onEnd((event) => {
-      if (event.translationY > 90 || event.velocityY > 900) {
+    .onEnd((event, success) => {
+      if (success && shouldDismissSummarySheet(event.translationY, event.velocityY)) {
         runOnJS(close)();
       } else {
         dragY.value = withSpring(0);
@@ -120,8 +129,18 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
   // One row opens one thing; the left button leads back while a page is open.
   const [page, setPage] = useState<SummaryPage | null>(null);
 
-  return (
-    <Animated.View className="flex-1 bg-screen" style={[{ paddingTop: insets.top }, followFinger]}>
+  const content = (
+    <Animated.View
+      className={
+        isSummarySheet ? "flex-1 overflow-hidden rounded-t-[38px] bg-screen" : "flex-1 bg-screen"
+      }
+      style={[
+        isSummarySheet ? { marginTop: SUMMARY_SHEET_TOP } : { paddingTop: insets.top },
+        followFinger,
+      ]}
+      accessibilityViewIsModal={isSummarySheet}
+      onAccessibilityEscape={isSummarySheet ? close : undefined}
+    >
       {linked && (project === null || !overview.directIds?.has(linked.environmentId)) ? (
         <ScrollView>
           <FloatingHeader
@@ -130,7 +149,14 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
           />
           <LinkedBoard board={linked} actions={actions} overview={overview} />
         </ScrollView>
-      ) : project === null ? null : (
+      ) : project === null ? (
+        isSummarySheet ? (
+          <FloatingHeader
+            left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
+            title="Summary"
+          />
+        ) : null
+      ) : (
         <>
           <GestureDetector gesture={swipeToClose}>
             <View>
@@ -189,6 +215,24 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
           />
         </>
       )}
+      {isSummarySheet && (
+        <View
+          pointerEvents="none"
+          className="absolute inset-0 rounded-t-[38px] border border-hairline"
+        />
+      )}
     </Animated.View>
+  );
+  if (!isSummarySheet) return content;
+  return (
+    <View className="flex-1">
+      <Animated.View
+        className="absolute inset-0"
+        style={[{ backgroundColor: "rgba(0,0,0,0.18)" }, backdrop]}
+      >
+        <Pressable accessible={false} className="flex-1" onPress={close} />
+      </Animated.View>
+      {content}
+    </View>
   );
 }

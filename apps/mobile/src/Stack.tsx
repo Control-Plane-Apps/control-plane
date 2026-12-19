@@ -33,7 +33,10 @@ import {
 import { ReviewCommentComposerSheet } from "./features/review/ReviewCommentComposerSheet";
 import { ReviewSheet } from "./features/review/ReviewSheet";
 import { ThreadTerminalRouteScreen } from "./features/terminal/ThreadTerminalRouteScreen";
-import { ProjectStatusRouteScreen } from "./features/status/ProjectStatusRouteScreen";
+import {
+  ProjectStatusRouteScreen,
+  isSummarySheet,
+} from "./features/status/ProjectStatusRouteScreen";
 import { ControlPlanePushWorker } from "./features/push/ControlPlanePush";
 import { ThreadPrefetchWorker } from "./features/threads/ThreadPrefetchWorker";
 import { PlanTasksScreen } from "./features/tasks/PlanTasksScreen";
@@ -712,14 +715,23 @@ export const RootStack = createNativeStackNavigator({
             }),
       },
     }),
-    // The coordinator's Status board, full screen over its thread (phone).
+    // Keep the coordinator visible behind the iPhone Summary sheet.
     ProjectStatus: createNativeStackScreen({
       screen: ProjectStatusRouteScreen,
       linking: "projects/:environmentId/:projectId/status",
       options: {
         headerShown: false,
-        gestureEnabled: true,
-        presentation: Platform.OS === "android" ? ("card" as const) : ("fullScreenModal" as const),
+        gestureEnabled: !isSummarySheet,
+        ...(isSummarySheet
+          ? {
+              presentation: "transparentModal" as const,
+              animation: "fade" as const,
+              contentStyle: { backgroundColor: "transparent" },
+            }
+          : {
+              presentation:
+                Platform.OS === "android" ? ("card" as const) : ("fullScreenModal" as const),
+            }),
       },
     }),
     Settled: createNativeStackScreen({
