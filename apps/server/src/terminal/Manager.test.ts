@@ -238,6 +238,7 @@ interface CreateManagerOptions {
   subprocessPollIntervalMs?: number;
   processKillGraceMs?: number;
   maxRetainedInactiveSessions?: number;
+  onThreadLockKeysChange?: (threadIds: ReadonlyArray<string>) => void;
   historyByteLimit?: number;
   ptyAdapter?: FakePtyAdapter;
   resolveProviderInstanceEnvironment?: Parameters<
@@ -287,6 +288,9 @@ const createManager = (
         processKillGraceMs: options.processKillGraceMs ?? 1,
         ...(options.maxRetainedInactiveSessions !== undefined
           ? { maxRetainedInactiveSessions: options.maxRetainedInactiveSessions }
+          : {}),
+        ...(options.onThreadLockKeysChange !== undefined
+          ? { onThreadLockKeysChange: options.onThreadLockKeysChange }
           : {}),
         ...(options.resolveProviderInstanceEnvironment !== undefined
           ? { resolveProviderInstanceEnvironment: options.resolveProviderInstanceEnvironment }
@@ -2725,5 +2729,171 @@ it.layer(
       assert.equal(process.killSignals[0], "SIGTERM");
       expect(process.killSignals).toContain("SIGKILL");
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it("uses bounded memory defaults for history bytes, inactive retention, and control sequences", () => {
+    expect(TerminalManager.DEFAULT_HISTORY_BYTE_LIMIT).toBe(2 * 1024 * 1024);
+    expect(TerminalManager.DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS).toBe(16);
+    expect(TerminalManager.MAX_PENDING_HISTORY_CONTROL_SEQUENCE_LENGTH).toBe(4 * 1024);
+
+    const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+    const chunk = `${"x".repeat(16 * 1024 - 1)}\n`;
+    for (let i = 0; i < 200; i += 1) {
+      history.append(chunk);
+    }
+    const snapshot = history.value();
+    expect(Buffer.byteLength(snapshot)).toBeLessThanOrEqual(
+      TerminalManager.DEFAULT_HISTORY_BYTE_LIMIT,
+    );
+    expect("cachedValue" in history).toBe(false);
+    expect(history.value()).toBe(snapshot);
+  });
+
+  it("caps pendingHistoryControlSequence at 4 KiB while keeping normal output and valid split escapes", () => {
+    // Valid split escape sequence under 4 KiB still reassembles and strips query replies.
+    const split1 = TerminalManager.sanitizeTerminalHistoryChunk("", "before\u001b[6");
+    expect(split1.visibleText).toBe("before");
+    expect(split1.pendingControlSequence).toBe("\u001b[6");
+    const split2 = TerminalManager.sanitizeTerminalHistoryChunk(
+      split1.pendingControlSequence,
+      "nafter",
+    );
+    expect(split2.visibleText).toBe("after");
+    expect(split2.pendingControlSequence).toBe("");
+
+    // Malformed unterminated OSC sequence across chunks stops buffering once > 4 KiB.
+    const cap = TerminalManager.MAX_PENDING_HISTORY_CONTROL_SEQUENCE_LENGTH;
+    const partA = TerminalManager.sanitizeTerminalHistoryChunk("", `\u001b]0;${"a".repeat(3_000)}`);
+    expect(partA.pendingControlSequence.length).toBeLessThanOrEqual(cap);
+    const partB = TerminalManager.sanitizeTerminalHistoryChunk(
+      partA.pendingControlSequence,
+      `${"b".repeat(2_000)}\u001b[6nnormal\n`,
+    );
+    expect(partB.pendingControlSequence).toBe("");
+    expect(partB.visibleText).toContain("normal\n");
+    expect(partB.visibleText).not.toContain("\u001b[6n");
+
+    // Malformed unterminated CSI sequence > 4 KiB is bounded and does not grow unboundedly.
+    const badCsi = TerminalManager.sanitizeTerminalHistoryChunk(
+      "",
+      `\u001b[${"0".repeat(cap + 500)}`,
+    );
+    expect(badCsi.pendingControlSequence.length).toBeLessThanOrEqual(cap);
+
+    // Pathological repeated ESC ] burst finishes in linear time and stays bounded.
+    const repeatedEsc = TerminalManager.sanitizeTerminalHistoryChunk("", "\u001b]".repeat(cap));
+    expect(repeatedEsc.pendingControlSequence.length).toBeLessThanOrEqual(cap);
+  });
+
+  it.effect(
+    "bounds default inactive terminal retention to 16 and prunes evicted thread locks",
+    () =>
+      Effect.gen(function* () {
+        let currentLockKeys: ReadonlyArray<string> = [];
+        const { manager, ptyAdapter, getEvents } = yield* createManager(5, {
+          onThreadLockKeysChange: (keys) => {
+            currentLockKeys = keys;
+          },
+        });
+
+        const totalThreads = TerminalManager.DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS + 4;
+        for (let index = 0; index < totalThreads; index += 1) {
+          const threadId = `thread-inactive-${String(index).padStart(2, "0")}`;
+          yield* manager.open(openInput({ threadId }));
+          const proc = ptyAdapter.processes[index];
+          expect(proc).toBeDefined();
+          proc?.emitExit({ exitCode: 0, signal: 0 });
+          yield* waitFor(
+            Effect.map(
+              getEvents,
+              (events) => events.filter((event) => event.type === "exited").length === index + 1,
+            ),
+          );
+          yield* Effect.sleep(Duration.millis(2));
+        }
+
+        let trackedCount = -1;
+        const unsubscribe = yield* manager.subscribeMetadata((event) =>
+          Effect.sync(() => {
+            if (event.type === "snapshot") {
+              trackedCount = event.terminals.length;
+            }
+          }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+
+        expect(trackedCount).toBe(TerminalManager.DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS);
+        expect(currentLockKeys).toHaveLength(
+          TerminalManager.DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS,
+        );
+
+        // The 4 oldest exited threads were evicted and their locks pruned.
+        for (let index = 0; index < 4; index += 1) {
+          const evictedThreadId = `thread-inactive-${String(index).padStart(2, "0")}`;
+          expect(currentLockKeys).not.toContain(evictedThreadId);
+        }
+      }),
+  );
+
+  it.effect("prunes idle threadLocksRef entries on close without deleting in-use locks", () =>
+    Effect.gen(function* () {
+      let currentLockKeys: ReadonlyArray<string> = [];
+      const gate = yield* Deferred.make<void>();
+      const spawnStarted = yield* Deferred.make<void>();
+      let blockNextSpawn = false;
+
+      const baseAdapter = new FakePtyAdapter();
+      const gatedAdapter: PtyAdapter.PtyAdapter["Service"] = {
+        spawn: (input) =>
+          Effect.gen(function* () {
+            if (blockNextSpawn) {
+              blockNextSpawn = false;
+              yield* Deferred.succeed(spawnStarted, undefined);
+              yield* Deferred.await(gate);
+            }
+            return yield* baseAdapter.spawn(input);
+          }),
+      };
+
+      const { manager } = yield* createManager(5, {
+        ptyAdapter: gatedAdapter as unknown as FakePtyAdapter,
+        onThreadLockKeysChange: (keys) => {
+          currentLockKeys = keys;
+        },
+      });
+
+      // Thread with two terminals keeps its lock until the last terminal is closed.
+      yield* manager.open(openInput({ threadId: "thread-lock-a", terminalId: "term-1" }));
+      yield* manager.open(openInput({ threadId: "thread-lock-a", terminalId: "term-2" }));
+      expect(currentLockKeys).toContain("thread-lock-a");
+
+      yield* manager.close({ threadId: "thread-lock-a", terminalId: "term-1" });
+      expect(currentLockKeys).toContain("thread-lock-a");
+
+      yield* manager.close({ threadId: "thread-lock-a", terminalId: "term-2" });
+      expect(currentLockKeys).not.toContain("thread-lock-a");
+
+      // Concurrent operations on the same thread keep the lock alive while another fiber waits.
+      blockNextSpawn = true;
+      const openFiber = yield* manager
+        .open(openInput({ threadId: "thread-lock-race" }))
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(spawnStarted);
+      expect(currentLockKeys).toContain("thread-lock-race");
+
+      // Close queues behind the in-progress open on the same thread lock.
+      const closeFiber = yield* manager
+        .close({ threadId: "thread-lock-race" })
+        .pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      expect(currentLockKeys).toContain("thread-lock-race");
+
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(openFiber);
+      yield* Fiber.join(closeFiber);
+
+      // Once both fibers complete and no tracked terminals remain, the lock is pruned.
+      expect(currentLockKeys).not.toContain("thread-lock-race");
+    }),
   );
 });
