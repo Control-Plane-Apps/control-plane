@@ -6,7 +6,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollVie
 import { AccountsList } from "../claude-plans/AccountsSheet";
 import { ClaudePlansSection } from "../claude-plans/ClaudePlansSection";
 import { useUsageMeter } from "../usage/useUsageMeter";
-import { SettingsScreen } from "./components/SettingsScreen";
+import { SettingsScreen, SettingsTopBand } from "./components/SettingsScreen";
 
 /**
  * Settings > Accounts: the Accounts sheet's list as a Settings page, because
@@ -34,6 +34,7 @@ export function SettingsAccountsRouteScreen() {
             onChooseClaude={(accountId) => plans.choose("projects", accountId, true)}
           />
         </ScrollView>
+        <SettingsTopBand />
         {/* The app-root pill host sits under this sheet; no tab bar to clear here. */}
         <PillNoticeHost bottomOffset={16} />
       </View>

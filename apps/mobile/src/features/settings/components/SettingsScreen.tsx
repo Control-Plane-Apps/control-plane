@@ -1,10 +1,13 @@
 import { useNavigation } from "@react-navigation/native";
-import type { ComponentProps, ReactNode } from "react";
+import { HeaderHeightContext } from "@react-navigation/elements";
+import { useContext, type ComponentProps, type ReactNode } from "react";
 import { Platform, View } from "react-native";
+import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AndroidScreenHeader } from "../../../components/AndroidScreenHeader";
 import { MaterialScreenContent as SettingsScreenContent } from "../../../components/MaterialScreenContent";
 import { NativeStackScreenOptions } from "../../../native/StackHeader";
+import { PhoneTopBand } from "../../layout/PhoneTabBar";
 import { AndroidWorkspaceSidebarButton } from "../../layout/workspace-sidebar-toolbar";
 
 export { SettingsScreenContent };
@@ -39,5 +42,22 @@ export function SettingsScreen(
         <SettingsScreenContent>{props.children}</SettingsScreenContent>
       )}
     </View>
+  );
+}
+
+/**
+ * The shared PhoneTopBand for a Settings sheet page: the page color stays solid to the middle of
+ * the header buttons and fades out 16pt below them, so rows scroll away behind the buttons with no
+ * divider. The sheet starts below the status bar, so its top inset is zeroed here. Place it after
+ * the page's scroll view.
+ */
+export function SettingsTopBand() {
+  const headerHeight = useContext(HeaderHeightContext) ?? 0;
+  const insets = useSafeAreaInsets();
+  if (Platform.OS !== "ios" || headerHeight === 0) return null;
+  return (
+    <SafeAreaInsetsContext.Provider value={{ ...insets, top: 0 }}>
+      <PhoneTopBand headerHeight={headerHeight} surface="settings-page" />
+    </SafeAreaInsetsContext.Provider>
   );
 }

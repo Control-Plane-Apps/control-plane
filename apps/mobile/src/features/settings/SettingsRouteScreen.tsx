@@ -13,7 +13,7 @@ import { useSavedRemoteConnections } from "../../state/use-remote-environment-re
 import { SettingsRow } from "./components/SettingsRow";
 import { TaskSyncSettingsRow } from "../tasks/TaskSyncSettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
-import { SettingsScreen } from "./components/SettingsScreen";
+import { SettingsScreen, SettingsTopBand } from "./components/SettingsScreen";
 import {
   AndroidSettingsEnvironmentFilter,
   ServerSettingsScopeMenu,
@@ -99,6 +99,7 @@ function ConfiguredSettingsRouteScreen() {
 
         <SettingsIndexSections />
       </ScrollView>
+      <SettingsTopBand />
     </View>
   );
 }
@@ -144,6 +145,7 @@ function LocalSettingsRouteScreen() {
 
         <SettingsIndexSections />
       </ScrollView>
+      <SettingsTopBand />
     </View>
   );
 }
