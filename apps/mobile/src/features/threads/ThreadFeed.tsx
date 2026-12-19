@@ -7,7 +7,11 @@ import {
   WorktreeSetupCard,
   type WorktreeSetupCardProps,
 } from "./worktree-setup-card";
-import { nativeEndVisible, threadFeedHeaderVisible } from "./thread-feed-header-reveal";
+import {
+  nativeEndVisible,
+  shouldShowThreadFeedFillSkeleton,
+  threadFeedHeaderVisible,
+} from "./thread-feed-header-reveal";
 import * as Haptics from "expo-haptics";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
@@ -2818,19 +2822,34 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     landed: false,
     userScroll: false,
   });
-  if (props.listHeader != null && header.key !== listMountKey) {
+  if (header.key !== listMountKey) {
     setHeader({ key: listMountKey, loaded: false, fits: false, landed: false, userScroll: false });
   }
   const hasListHeader = props.listHeader != null;
+  const activeHeader =
+    header.key === listMountKey
+      ? header
+      : { key: listMountKey, loaded: false, fits: false, landed: false, userScroll: false };
   const listHeaderVisible = threadFeedHeaderVisible({
-    ...header,
+    ...activeHeader,
     empty: presentedFeed.length === 0,
     awaitingSync: props.awaitingEmptyFeedSync === true,
   });
+  const showFillSkeleton = shouldShowThreadFeedFillSkeleton({
+    loadingLines: props.loadingLines ?? null,
+    contentKind: props.contentPresentation.kind,
+    presentedFeedLength: presentedFeed.length,
+    listLoaded: activeHeader.loaded,
+    hasListHeader,
+    listHeaderVisible,
+  });
   const handleListLoad = useCallback(() => {
-    if (!hasListHeader) return;
     const state = props.listRef.current?.getState();
-    const fits = !!state && state.contentLength > 0 && state.contentLength <= state.scrollLength;
+    const fits =
+      hasListHeader &&
+      !!state &&
+      state.contentLength > 0 &&
+      state.contentLength <= state.scrollLength;
     setHeader((current) =>
       current.key === listMountKey ? { ...current, loaded: true, fits } : current,
     );
@@ -3608,7 +3627,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 />
               </View>
             ) : null}
-            {props.loadingLines === "fill" ? (
+            {showFillSkeleton ? (
               <View
                 pointerEvents="none"
                 className="bg-thread-canvas"

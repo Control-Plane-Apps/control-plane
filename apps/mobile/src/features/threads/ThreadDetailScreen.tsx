@@ -108,12 +108,11 @@ import {
   USER_INPUT_TOGGLE_DURATION_MS,
 } from "./pendingUserInputLayout";
 import {
-  COMPOSER_COLLAPSED_CHROME,
-  COMPOSER_EXPANDED_CHROME,
   COMPOSER_LAYOUT_TRANSITION,
   COMPOSER_TRANSITION_DURATION_MS,
   ThreadComposer,
 } from "./ThreadComposer";
+import { estimateComposerChromeHeight } from "./composerChrome";
 import { chatComposerPlaceholder } from "./composerPlaceholder";
 import { ThreadFeed, type ThreadFeedProps } from "./ThreadFeed";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
@@ -439,12 +438,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
           entry.message.text.trim().toLowerCase() !== "/compact"),
     ) ||
     (Boolean(props.loadEarlier) && props.selectedThread.latestUserMessageAt !== null);
-  const composerChrome =
-    Platform.OS === "ios" && !Platform.isPad
-      ? 108
-      : composerExpanded
-        ? COMPOSER_EXPANDED_CHROME
-        : COMPOSER_COLLAPSED_CHROME;
+  const approvalInComposer =
+    phoneComposer &&
+    props.activePendingUserInput === null &&
+    props.creationState?.kind !== "failed";
+  const composerChrome = estimateComposerChromeHeight({
+    phoneComposer,
+    expanded: composerExpanded,
+    hasDraftContent: props.draftMessage.trim().length > 0 || props.draftAttachments.length > 0,
+    hasReplyBar: reply != null,
+    hasApprovalPanel: approvalInComposer && props.activePendingApproval !== null,
+  });
   const composerOverlapHeight = composerChrome + composerBottomInset;
   // While a user-input request is pending, the questionnaire owns the
   // composer slot outright: expanded it is the full card, collapsed it is a
@@ -911,11 +915,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     feedTouchStartRef.current = null;
   }, []);
 
-  const approvalInComposer =
-    Platform.OS === "ios" &&
-    !Platform.isPad &&
-    props.activePendingUserInput === null &&
-    props.creationState?.kind !== "failed";
   const approvalPanel = props.activePendingApproval ? (
     <PendingApprovalCard
       approval={props.activePendingApproval}
