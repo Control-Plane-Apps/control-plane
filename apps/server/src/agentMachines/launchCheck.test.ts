@@ -152,55 +152,56 @@ describe("readers", () => {
     assert.isUndefined(await cgroupHeadroom(() => Promise.resolve("0::/\n")));
   });
 
-  it("admits a roomy Linux host while Windows memory is low and its sample keeps changing", async () => {
-    // Office-1 on December 18: 47 GB MemAvailable in WSL, quiet PSI, Windows
-    // reporting a few GB free and a different figure on every read.
-    const service = "/system.slice/control-plane-agent.service";
-    let windowsFree = 3 * GiB;
-    const windowsSample = "/mnt/c/ProgramData/control-plane/capacity.json";
-    const files: Record<string, () => string> = {
-      "/proc/meminfo": () => "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
-      "/proc/pressure/memory": () =>
-        "some avg10=0.40 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
-      "/proc/vmstat": () => "pswpin 120\npswpout 80\n",
-      "/proc/self/cgroup": () => `0::${service}\n`,
-      [`/sys/fs/cgroup${service}/memory.max`]: () => String(55 * GiB),
-      [`/sys/fs/cgroup${service}/memory.current`]: () => String(6 * GiB),
-      "/sys/fs/cgroup/system.slice/memory.max": () => "max\n",
-      [windowsSample]: () => JSON.stringify({ windowsFreeBytes: (windowsFree -= GiB / 2) }),
-    };
-    const reads: string[] = [];
-    const read = (path: string) => {
-      reads.push(path);
-      const file = files[path];
-      return file ? Promise.resolve(file()) : Promise.reject(new Error(path));
-    };
-    const env = { T3CODE_AGENT_CAPACITY_CONTROLLER: windowsSample };
-    const check = () =>
-      Effect.runPromise(
-        launchCheck({
+  it.effect(
+    "admits a roomy Linux host while Windows memory is low and its sample keeps changing",
+    () =>
+      Effect.gen(function* () {
+        // Office-1 on December 18: 47 GB MemAvailable in WSL, quiet PSI, Windows
+        // reporting a few GB free and a different figure on every read.
+        const service = "/system.slice/control-plane-agent.service";
+        let windowsFree = 3 * GiB;
+        const windowsSample = "/mnt/c/ProgramData/control-plane/capacity.json";
+        const files: Record<string, () => string> = {
+          "/proc/meminfo": () => "MemTotal:       65536000 kB\nMemAvailable:   49283072 kB\n",
+          "/proc/pressure/memory": () =>
+            "some avg10=0.40 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+          "/proc/vmstat": () => "pswpin 120\npswpout 80\n",
+          "/proc/self/cgroup": () => `0::${service}\n`,
+          [`/sys/fs/cgroup${service}/memory.max`]: () => String(55 * GiB),
+          [`/sys/fs/cgroup${service}/memory.current`]: () => String(6 * GiB),
+          "/sys/fs/cgroup/system.slice/memory.max": () => "max\n",
+          [windowsSample]: () => `{"windowsFreeBytes":${(windowsFree -= GiB / 2)}}`,
+        };
+        const reads: string[] = [];
+        const read = (path: string) => {
+          reads.push(path);
+          const file = files[path];
+          return file ? Promise.resolve(file()) : Promise.reject(new Error(path));
+        };
+        const env = { T3CODE_AGENT_CAPACITY_CONTROLLER: windowsSample };
+        const check = launchCheck({
           label: "Office-1",
           env,
           estimateBytes: GiB / 2,
           read: () => readLinux(read, 1),
-        }),
-      );
+        });
 
-    for (const _ of [1, 2, 3]) {
-      assert.deepStrictEqual(await check(), {
-        ok: true,
-        kind: "linux",
-        spareBytes: 49283072 * 1024 - 8 * GiB,
-      });
-      windowsFree = Math.max(0, windowsFree - GiB);
-    }
-    assert.notInclude(reads, windowsSample);
-    for (const path of reads)
-      assert.match(
-        path,
-        /^\/proc\/(meminfo|pressure\/memory|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//,
-      );
-  });
+        for (const _ of [1, 2, 3]) {
+          assert.deepStrictEqual(yield* check, {
+            ok: true,
+            kind: "linux",
+            spareBytes: 49283072 * 1024 - 8 * GiB,
+          });
+          windowsFree = Math.max(0, windowsFree - GiB);
+        }
+        assert.notInclude(reads, windowsSample);
+        for (const path of reads)
+          assert.match(
+            path,
+            /^\/proc\/(meminfo|pressure\/memory|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//,
+          );
+      }),
+  );
 
   it("parses macOS vm_stat and pressure levels", () => {
     const text = [
