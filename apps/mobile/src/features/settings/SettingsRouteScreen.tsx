@@ -1,4 +1,4 @@
-import { ClaudePlansSection } from "../claude-plans/ClaudePlansSection";
+import { useClaudeProjectsPlanLabel } from "../claude-plans/ClaudePlansSection";
 import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAuth, useUser } from "@clerk/expo";
@@ -16,6 +16,7 @@ import { SettingsSection } from "./components/SettingsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
 import {
   AndroidSettingsEnvironmentFilter,
+  ServerSettingsScopeMenu,
   SettingsEnvironmentFilterHeader,
 } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
@@ -69,14 +70,7 @@ function ConfiguredSettingsRouteScreen() {
       >
         <SettingsSection title="Connections">
           {/* Phone-Settings: Accounts leads Connections and opens the Accounts list (N7 default). */}
-          {isIPhone ? (
-            <SettingsRow
-              glyph="account"
-              icon="person.crop.circle"
-              label="Accounts"
-              target="SettingsAccounts"
-            />
-          ) : null}
+          {isIPhone ? <AccountsSettingsRow /> : null}
           <SettingsRow
             glyph="account"
             icon="person.crop.circle"
@@ -127,14 +121,7 @@ function LocalSettingsRouteScreen() {
       >
         <SettingsSection title="Connections">
           {/* Phone-Settings: Accounts leads Connections and opens the Accounts list (N7 default). */}
-          {isIPhone ? (
-            <SettingsRow
-              glyph="account"
-              icon="person.crop.circle"
-              label="Accounts"
-              target="SettingsAccounts"
-            />
-          ) : null}
+          {isIPhone ? <AccountsSettingsRow /> : null}
           <SettingsRow
             glyph="environments"
             icon="desktopcomputer"
@@ -161,6 +148,21 @@ function LocalSettingsRouteScreen() {
   );
 }
 
+/** Accounts leads Connections; it names the Claude plan Projects run on (Set-Main). */
+function AccountsSettingsRow() {
+  const planLabel = useClaudeProjectsPlanLabel();
+  return (
+    <SettingsRow
+      glyph="account"
+      icon="person.crop.circle"
+      label="Accounts"
+      value={planLabel}
+      valuePosition="trailing"
+      target="SettingsAccounts"
+    />
+  );
+}
+
 function SettingsIndexSections() {
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
   const noServerTargets = selectedTargets.length === 0;
@@ -180,7 +182,6 @@ function SettingsIndexSections() {
       : (selectedProject?.label ?? (isIPhone ? "Unavailable Project" : "Unavailable workspace"));
   return (
     <>
-      {isIPhone && <ClaudePlansSection />}
       <SettingsSection title="Interface">
         <SettingsRow
           glyph="appearance"
@@ -198,7 +199,7 @@ function SettingsIndexSections() {
         ) : null}
       </SettingsSection>
 
-      <SettingsSection title={isIPhone ? "Projects & threads" : "Workspaces & threads"}>
+      <SettingsSection title={isIPhone ? "Projects and threads" : "Workspaces & threads"}>
         {selectedProjectKey !== null ? (
           <SettingsRow
             icon="folder"
@@ -219,7 +220,10 @@ function SettingsIndexSections() {
         <SettingsRow glyph="archive" icon="archivebox" label="Archived" target="SettingsArchive" />
       </SettingsSection>
 
-      <SettingsSection title="Server settings">
+      <SettingsSection
+        title="Server settings"
+        trailing={Platform.OS === "ios" ? <ServerSettingsScopeMenu /> : undefined}
+      >
         <SettingsRow
           glyph="thread"
           icon="text.bubble"

@@ -18,7 +18,7 @@ import { mobileRadii } from "../../lib/mobileFoundations";
 // share one raised card, round button, pill and working dot.
 
 // Matches FoundationSurfaces: iOS gets the soft lift, Android keeps the flat hairline.
-const RAISED_SHADOW_CLASS =
+export const RAISED_SHADOW_CLASS =
   Platform.OS === "android" ? undefined : "shadow-[0_6px_24px] shadow-card-shadow";
 
 /** A 44pt round header control: close, refresh, filter. */

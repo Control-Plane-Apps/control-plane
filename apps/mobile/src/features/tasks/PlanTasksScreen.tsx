@@ -13,7 +13,6 @@ import {
   formatTaskRange,
   formatTaskShortDate,
   formatTaskWeekday,
-  formatUpcomingOffset,
   formatTaskDayTitle,
   homeForMove,
   decodeTaskHighlight,
@@ -33,16 +32,15 @@ import {
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
-  TASK_TITLE_MAX,
-  type ProjectId,
   type ProjectStatus,
   type Task,
+  taskDaysBetween,
   type TaskHorizon,
   type ThreadId,
 } from "@t3tools/contracts";
+import { allTasksSections } from "./taskRowMeta";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Keyboard,
   Platform,
   Pressable,
   RefreshControl,
@@ -72,20 +70,17 @@ import { ProposedTasks } from "./ProposedTasks";
 import { useOptimisticTaskHomes } from "./useOptimisticTaskHomes";
 import { useHandToAssistant } from "./taskHandoff";
 import {
-  RowSeparator,
   SectionLabel,
   symbol,
-  TaskCard,
-  TaskCheckbox,
+  TopFade,
   UndoBanner,
   useTaskPalette,
   useUndoNotice,
   BARE_INPUT_STYLE,
 } from "./taskUi";
-import { defaultQuickAddHome } from "./quickAddHome";
 import { cloudTaskStore } from "./cloudTasks";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
-import { HeaderCircleButton } from "../status/statusUi";
+import { HeaderCircleButton, RAISED_SHADOW_CLASS } from "../status/statusUi";
 
 // Fork-owned. Personal tasks on phone and iPad: Today, Week, Month, Year,
 // Upcoming and All tasks in one view switched by a chip row (the same model as
@@ -169,7 +164,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const undo = useUndoNotice();
   const showUndo = undo.show;
 
-  const [editingRow, setEditingRow] = useState<string | null>(null);
   const [view, setViewState] = useState<PlanTasksView>(route.params?.view ?? "today");
   const [dropHover, setDropHover] = useState<string | null>(null);
   const chipFrames = useRef(
@@ -194,7 +188,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   }, []);
   const [projectFilter, setProjectFilter] = useState<ProjectFilter>(null);
   const [backlogFilter, setBacklogFilter] = useState<TaskBacklogFilter>("all");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const preferences = useAtomValue(mobilePreferencesAtom);
@@ -212,11 +205,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       };
     });
   };
-  const setView = useCallback((next: PlanTasksView) => {
-    setEditingRow(null);
-    setViewState(next);
-    setExpandedId(null);
-  }, []);
+  const setView = useCallback((next: PlanTasksView) => setViewState(next), []);
 
   // Opened again from a chat (the screen may already be mounted): switch to
   // the asked range and light up the tasks it names for a moment.
@@ -309,7 +298,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       onMove: (task: Task, mode?: "schedule") =>
         navigation.navigate("TaskMove", { taskIds: task.id, ...(mode ? { mode } : {}) }),
       onEnterSelect: (task: Task) => {
-        setExpandedId(null);
         setSelecting(true);
         setSelectedIds(new Set([task.id]));
       },
@@ -343,9 +331,10 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     [projectFilter, projects],
   );
 
-  const toggleExpanded = useCallback(
-    (id: string) => setExpandedId((current) => (current === id ? null : id)),
-    [],
+  /** Tasks-Open: a tap opens the task as a sheet, in place of the row growing. */
+  const openTask = useCallback(
+    (taskId: string) => navigation.navigate("TaskDetail", { taskId }),
+    [navigation],
   );
   const toggleSelected = useCallback(
     (id: string) =>
@@ -446,10 +435,11 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const renderList = (
     list: ReadonlyArray<Task>,
     options?: {
-      hidePeriod?: boolean;
+      /** The list already names a period or backlog home. */
+      hideHome?: boolean;
       /** Rows already sit under their day's label (Upcoming). */
       hideDay?: boolean;
-      trailing?: boolean;
+      repeatsAsText?: boolean;
       reorderable?: boolean;
     },
   ) => (
@@ -459,43 +449,36 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       onReorder={reorder}
       onDragActiveChange={setDragActive}
       dropTargets={!wide || view === "upcoming" ? dropTargets : undefined}
-      renderRow={(listed, index) => {
+      renderRow={(listed) => {
         // A lingering row is listed as open but renders the real, checked task.
         const task = taskById.get(listed.id) ?? listed;
         return (
-          <>
-            {index > 0 ? <RowSeparator /> : null}
-            <PlanTaskRow
-              task={task}
-              state={taskAgentState(task, threads, lifecycleProjects)}
-              context={context}
-              expanded={expandedId === task.id}
-              onToggleExpanded={toggleExpanded}
-              selecting={selecting}
-              selected={selectedIds.has(task.id)}
-              onToggleSelected={toggleSelected}
-              hidePeriod={options?.hidePeriod}
-              hideDay={options?.hideDay}
-              metaPlacement={options?.trailing ? "trailing" : "below"}
-              highlighted={highlightIds.has(task.id)}
-            />
-          </>
+          <PlanTaskRow
+            task={task}
+            state={taskAgentState(task, threads, lifecycleProjects)}
+            context={context}
+            onOpen={openTask}
+            selecting={selecting}
+            selected={selectedIds.has(task.id)}
+            onToggleSelected={toggleSelected}
+            hideHome={options?.hideHome}
+            hideDay={options?.hideDay}
+            repeatsAsText={options?.repeatsAsText}
+            highlighted={highlightIds.has(task.id)}
+          />
         );
       }}
     />
   );
 
+  /** Completed tasks show under their list when the ... menu turns them on. */
   const renderCompleted = (completed: ReadonlyArray<Task>) => {
     const done = visible(completed).filter((task) => !lingering.has(task.id));
-    return done.length > 0 ? (
-      <>
-        <TextLink
-          label={showCompleted ? "Hide completed" : `Show completed · ${done.length}`}
-          onPress={toggleCompleted}
-          align="left"
-        />
-        {showCompleted ? <TaskCard>{renderList(done)}</TaskCard> : null}
-      </>
+    return showCompleted && done.length > 0 ? (
+      <View>
+        <SectionLabel count={done.length}>Completed</SectionLabel>
+        {renderList(done)}
+      </View>
     ) : null;
   };
 
@@ -517,73 +500,41 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         ? "backlog"
         : "today";
 
-  const addRow = (label: string, horizon: "today" | TaskHorizon | "backlog", date?: string) => {
-    if (Platform.OS !== "ios" || Platform.isPad) {
-      return <AddTaskRow label={label} onPress={() => openQuickAdd(horizon, date)} />;
-    }
-    const row = date ?? horizon;
-    if (editingRow !== row) {
-      return (
-        <AddTaskRow
-          label={label}
-          onPress={() => {
-            setExpandedId(null);
-            setEditingRow(row);
-          }}
-        />
-      );
-    }
-    const backlog =
-      backlogFilter === "week" || backlogFilter === "month" || backlogFilter === "year"
-        ? backlogFilter
-        : undefined;
-    return (
-      <InlineTaskEntry
-        key={row}
-        label={label}
-        onLayout={(rowView) => {
-          const keyboard = Keyboard.metrics();
-          if (!keyboard) return;
-          rowView.measureInWindow((_x, y, _width, height) => {
-            const overlap = y + height + 4 - keyboard.screenY;
-            if (overlap > 0) {
-              scrollRef.current?.scrollTo({ y: scrollMetrics.current.offset + overlap });
-            }
-          });
-        }}
-        onDismiss={() => setEditingRow((current) => (current === row ? null : current))}
-        onAdd={(title) =>
-          actions.create({
-            title,
-            home: defaultQuickAddHome(horizon, today, backlog, date),
-            ...(projectFilter !== null && projectFilter !== "none"
-              ? { links: { projectId: projectFilter as ProjectId } }
-              : {}),
-          })
-        }
-      />
-    );
-  };
-
   const counts = taskCounts(tasks, today);
   const selectedTasks = tasks.filter((task) => selectedIds.has(task.id));
 
   let title: string;
   let subtitle: string | null = null;
   let content: ReactNode;
+  /** What the ... menu's Completed counts for the range on screen. */
+  let completedCount = 0;
   switch (view) {
     case "today": {
       title = formatTaskDayTitle(today);
       const open = visible(todayTasks(listTasks, today));
+      // By date, not status: a late row just checked off keeps its place.
+      const isLate = (task: Task) => task.home.kind === "date" && task.home.date < today;
+      const late = open.filter(isLate);
+      const dueToday = open.filter((task) => !isLate(task));
       const proposals = visible(proposedTasksForView(tasks, "today", today));
       const done = visible(completedToday(tasks, today));
+      completedCount = done.length;
       content = (
         <>
-          <TaskCard>
-            {renderList(open, { reorderable: true })}
-            {open.length > 0 ? <RowSeparator /> : null}
-            {addRow("Add a task", "today")}
-          </TaskCard>
+          {late.length > 0 ? (
+            <View>
+              <SectionLabel tone="late" count={late.length}>
+                Late
+              </SectionLabel>
+              {renderList(late, { reorderable: true })}
+            </View>
+          ) : null}
+          {dueToday.length > 0 ? (
+            <View>
+              <SectionLabel count={dueToday.length}>Today</SectionLabel>
+              {renderList(dueToday, { reorderable: true })}
+            </View>
+          ) : null}
           {open.length === 0 && proposals.length === 0 && tasks.length > 0 ? (
             <View className="items-center gap-1 pt-28">
               <Text className="pb-3 text-[17px] text-foreground-muted">
@@ -614,25 +565,25 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         horizon === "week"
           ? `Week of ${formatTaskShortDate(period.startsOn)}`
           : formatTaskPeriodTitle(horizon, period.startsOn);
-      subtitle = formatTaskRange(period.startsOn, period.endsOn);
       const committed = visible(committedTasks(listTasks, horizon, today));
       const backlog = backlogTasks(tasks, horizon).length;
       const intent = taskIntentFor(intents, horizon, today);
       const proposals = visible(proposedTasksForView(tasks, horizon, today));
+      const done = committedTasks(tasks, horizon, today, "completed");
+      completedCount = visible(done).length;
+      // Tasks-Week: the dates, then the intent as plain text you tap to edit, then the list.
       content = (
         <>
-          <View className="pt-3">
-            <TaskCard>
-              <View className="px-4 pb-3 pt-2.5">
-                <Text className="pb-0.5 text-[13px] text-foreground-muted">Intent</Text>
-                <IntentLine
-                  key={`${horizon}:${period.startsOn}:${intent?.text ?? ""}`}
-                  value={intent?.text ?? ""}
-                  placeholder={`Set this ${horizon}'s intent`}
-                  onCommit={(text) => void actions.setIntent(horizon, period.startsOn, text)}
-                />
-              </View>
-            </TaskCard>
+          <View className="px-5">
+            <Text className="text-detail text-settings-section-title">
+              {formatTaskRange(period.startsOn, period.endsOn)}
+            </Text>
+            <IntentLine
+              key={`${horizon}:${period.startsOn}:${intent?.text ?? ""}`}
+              value={intent?.text ?? ""}
+              placeholder={`Set this ${horizon}'s intent`}
+              onCommit={(text) => void actions.setIntent(horizon, period.startsOn, text)}
+            />
           </View>
           <ProposedTasks
             tasks={proposals}
@@ -641,21 +592,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             actions={actions}
             highlightIds={highlightIds}
           />
-          <SectionLabel>Committed</SectionLabel>
-          <TaskCard>
-            {renderList(committed, { hidePeriod: true, reorderable: true })}
-            {committed.length > 0 ? <RowSeparator /> : null}
-            {addRow("Add a commitment", horizon)}
-          </TaskCard>
-          {renderCompleted(committedTasks(tasks, horizon, today, "completed"))}
-          <TextLink
-            label={`${horizon[0]!.toUpperCase()}${horizon.slice(1)} backlog · ${backlog}`}
-            align="left"
-            onPress={() => {
-              setView("all");
-              setBacklogFilter(horizon);
-            }}
-          />
+          {committed.length > 0 ? (
+            <View>{renderList(committed, { hideHome: true, reorderable: true })}</View>
+          ) : null}
+          {renderCompleted(done)}
+          {backlog > 0 ? (
+            <TextLink
+              label={`${horizon[0]!.toUpperCase()}${horizon.slice(1)} backlog · ${backlog}`}
+              align="left"
+              onPress={() => {
+                setView("all");
+                setBacklogFilter(horizon);
+              }}
+            />
+          ) : null}
         </>
       );
       break;
@@ -670,16 +620,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         tasks: visible(group.tasks),
         proposals: visible(proposedTasksOnDate(tasks, group.date)),
       }));
+      completedCount = groups.reduce((sum, group) => sum + visible(group.done).length, 0);
       content = (
         <>
           {groups.map((group) => (
             <DayDropZone
               key={group.date}
               date={group.date}
-              title={formatTaskDayTitle(group.date)}
+              title={
+                taskDaysBetween(today, group.date) === 1
+                  ? "Tomorrow"
+                  : formatTaskWeekday(group.date)
+              }
               weekday={formatTaskWeekday(group.date)}
-              offset={formatUpcomingOffset(group.date, today)}
-              count={group.tasks.length}
+              shortDate={formatTaskShortDate(group.date)}
               hovering={dropHover === `${DAY_TARGET_PREFIX}${group.date}`}
               lifted={liftedDate === group.date}
               dragging={reordering}
@@ -694,12 +648,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
                 highlightIds={highlightIds}
                 inline
               />
-              {group.proposals.length > 0 && group.tasks.length > 0 ? (
-                <RowSeparator inset={0} />
-              ) : null}
               {renderList(group.tasks, { reorderable: true, hideDay: true })}
-              {group.tasks.length > 0 ? <RowSeparator /> : null}
-              {addRow("Add a task", "today", group.date)}
               {renderCompleted(group.done)}
             </DayDropZone>
           ))}
@@ -711,61 +660,46 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       title = "All tasks";
       const result = allTasks(visible(listTasks), backlogFilter);
       const proposals = visible(proposedTasksForView(tasks, "all", today, backlogFilter));
-      content = (
-        <>
-          <BacklogFilters
-            value={backlogFilter}
-            completed={result.completed}
-            onChange={setBacklogFilter}
-          />
-          {backlogFilter === "completed" ? (
-            <View className="pt-1">
-              {result.done.length > 0 ? (
-                <TaskCard>{renderList(result.done, { trailing: true })}</TaskCard>
-              ) : (
-                <Text className="px-9 pt-4 text-[15px] text-foreground-muted">
-                  Nothing completed yet.
-                </Text>
-              )}
-            </View>
-          ) : (
-            <>
-              <ProposedTasks
-                showHome
-                tasks={proposals}
-                projects={projects}
-                today={today}
-                actions={actions}
-                highlightIds={highlightIds}
-              />
-              <View className="pt-1">
-                <TaskCard>
-                  {backlogFilter !== "recurring" ? addRow("Add to backlog", "backlog") : null}
-                  {result.open.length > 0 && backlogFilter !== "recurring" ? (
-                    <RowSeparator />
-                  ) : null}
-                  {renderList(result.open, {
-                    trailing: true,
-                    reorderable: backlogFilter !== "all",
-                  })}
-                  {backlogFilter === "recurring"
-                    ? renderList(result.recurring, { trailing: true, reorderable: true })
-                    : null}
-                </TaskCard>
+      completedCount = allTasks(visible(tasks), "completed").completed;
+      const narrowed = backlogFilter !== "all" && backlogFilter !== "completed";
+      content =
+        backlogFilter === "completed" ? (
+          <View>
+            <SectionLabel count={result.done.length}>Completed</SectionLabel>
+            {result.done.length > 0 ? (
+              renderList(result.done)
+            ) : (
+              <Text className="px-5 pt-2 text-[15px] text-foreground-muted">
+                Nothing completed yet.
+              </Text>
+            )}
+          </View>
+        ) : (
+          <>
+            {narrowed ? (
+              <TextLink label="Show all tasks" align="left" onPress={() => setBacklogFilter("all")} />
+            ) : null}
+            <ProposedTasks
+              showHome
+              tasks={proposals}
+              projects={projects}
+              today={today}
+              actions={actions}
+              highlightIds={highlightIds}
+            />
+            {allTasksSections(result.open, result.recurring, today).map((section) => (
+              <View key={section.key}>
+                <SectionLabel count={section.tasks.length}>{section.label}</SectionLabel>
+                {renderList(section.tasks, {
+                  hideHome: true,
+                  repeatsAsText: section.repeats,
+                  // Rows of one home share an order; Scheduled spans days.
+                  reorderable: section.label !== "Scheduled",
+                })}
               </View>
-              {renderCompleted(allTasks(tasks, backlogFilter).done)}
-              {result.recurring.length > 0 && backlogFilter === "all" ? (
-                <>
-                  <SectionLabel>Recurring</SectionLabel>
-                  <TaskCard>
-                    {renderList(result.recurring, { trailing: true, reorderable: true })}
-                  </TaskCard>
-                </>
-              ) : null}
-            </>
-          )}
-        </>
-      );
+            ))}
+          </>
+        );
       break;
     }
   }
@@ -776,6 +710,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       : projectFilter === "none"
         ? "No project"
         : (projects.find((project) => project.id === projectFilter)?.title ?? "All projects");
+  const completedShown = view === "all" ? backlogFilter === "completed" : showCompleted;
 
   const header = selecting ? (
     <View className="min-h-11 flex-row items-center px-2">
@@ -795,18 +730,10 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       </Text>
     </View>
   ) : (
+    // Tasks-Today: the title centered on one 44pt round button, 16pt from the
+    // edge. The dots tab goes back to the Main screen, so there is no back button.
     <View className="min-h-[44px] flex-row items-center px-4">
-      {!usesSplitView ? (
-        <HeaderCircleButton
-          label="Back to Home"
-          icon="chevron.left"
-          onPress={() =>
-            navigation.canGoBack()
-              ? navigation.goBack()
-              : navigation.dispatch(StackActions.replace("Home"))
-          }
-        />
-      ) : (
+      {usesSplitView ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={
@@ -822,6 +749,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             type="monochrome"
           />
         </Pressable>
+      ) : (
+        <View className="size-11" />
       )}
       {!wide ? (
         <Text
@@ -834,47 +763,75 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       ) : null}
       <View className="ml-auto flex-row items-center">
         <ControlPillMenu
-          title={filterLabel}
+          title="Tasks"
           actions={[
-            { id: "add-task", title: "Add a task" },
+            { id: "select", title: "Select", image: "checkmark.circle" },
             {
-              id: "all",
-              title: "All projects",
-              state: projectFilter === null ? "on" : undefined,
+              id: "project",
+              title: "Project",
+              subtitle: filterLabel,
+              image: "folder",
+              subactions: [
+                {
+                  id: "project:all",
+                  title: "All projects",
+                  state: projectFilter === null ? ("on" as const) : ("off" as const),
+                },
+                ...selectTaskProjectOptions(projects).map((project) => ({
+                  id: `project:${project.id}`,
+                  title: project.title,
+                  state: projectFilter === project.id ? ("on" as const) : ("off" as const),
+                })),
+                {
+                  id: "project:none",
+                  title: "No project",
+                  state: projectFilter === "none" ? ("on" as const) : ("off" as const),
+                },
+              ],
             },
-            ...selectTaskProjectOptions(projects).map((project) => ({
-              id: project.id,
-              title: project.title,
-              state: projectFilter === project.id ? ("on" as const) : undefined,
-            })),
             {
-              id: "none",
-              title: "No project",
-              state: projectFilter === "none" ? "on" : undefined,
+              id: "completed",
+              title: "Completed",
+              subtitle: String(completedCount),
+              image: "checkmark",
+              state: completedShown ? ("on" as const) : ("off" as const),
             },
+            { id: "add-task", title: "Add a task", image: "plus" },
           ]}
           onPressAction={({ nativeEvent }) => {
-            if (nativeEvent.event === "add-task") openQuickAdd(quickAddHorizon);
-            else setProjectFilter(nativeEvent.event === "all" ? null : nativeEvent.event);
+            const event = nativeEvent.event;
+            if (event === "add-task") openQuickAdd(quickAddHorizon);
+            else if (event === "select") {
+              setSelecting(true);
+              setSelectedIds(new Set());
+            } else if (event === "completed") {
+              if (view === "all") setBacklogFilter(completedShown ? "all" : "completed");
+              else toggleCompleted();
+            } else if (event.startsWith("project:")) {
+              const id = event.slice("project:".length);
+              setProjectFilter(id === "all" ? null : id);
+            }
           }}
         >
           <View
             accessible
             accessibilityRole="button"
-            accessibilityLabel={`Filter tasks, ${filterLabel}`}
+            accessibilityLabel={`Select, filter and completed. ${filterLabel}`}
           >
-            <HeaderCircleButton label={`Filter tasks, ${filterLabel}`}>
+            <HeaderCircleButton label="Select, filter and completed">
               <SymbolView
-                name={
-                  projectFilter === null
-                    ? "line.3.horizontal.decrease"
-                    : "line.3.horizontal.decrease.circle.fill"
-                }
-                size={19}
+                name={symbol("ellipsis", "more_vert")}
+                size={20}
                 tintColorClassName="accent-foreground"
                 type="monochrome"
               />
             </HeaderCircleButton>
+            {projectFilter !== null ? (
+              <View
+                pointerEvents="none"
+                className="absolute right-0.5 top-0.5 size-2.5 rounded-full bg-foreground"
+              />
+            ) : null}
           </View>
         </ControlPillMenu>
       </View>
@@ -902,7 +859,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       <ScrollView
         ref={scrollRef}
         automaticallyAdjustKeyboardInsets={Platform.OS === "ios" && !Platform.isPad}
-        onScrollBeginDrag={() => setEditingRow(null)}
         scrollEnabled={!reordering}
         onScroll={(event) => {
           scrollMetrics.current.offset = event.nativeEvent.contentOffset.y;
@@ -920,7 +876,10 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         contentContainerStyle={{
-          paddingBottom: insets.bottom + (selecting ? 72 : 48),
+          // Parts-Spec: 22pt between sections; the bottom clears the add pill.
+          gap: 22,
+          paddingTop: 12,
+          paddingBottom: insets.bottom + (selecting ? 72 : 96),
           maxWidth: wide ? 640 : undefined,
           width: "100%",
           alignSelf: "center",
@@ -940,6 +899,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           content
         )}
       </ScrollView>
+      {!wide ? <TopFade /> : null}
       {selecting ? (
         <SelectionBar
           count={selectedIds.size}
@@ -959,14 +919,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           }}
         />
       ) : null}
-      <UndoBanner notice={undo.notice} onDismiss={undo.dismiss} bottomOffset={0} />
+      {!selecting && available ? (
+        <AddTaskPill bottomInset={insets.bottom} onPress={() => openQuickAdd(quickAddHorizon)} />
+      ) : null}
+      <UndoBanner
+        notice={undo.notice}
+        onDismiss={undo.dismiss}
+        bottomOffset={!selecting && available ? ADD_PILL_HEIGHT + 8 : 0}
+      />
     </View>
   );
 
   return (
     <View
       className="flex-1 bg-screen"
-      onTouchStart={editingRow === null ? undefined : () => setEditingRow(null)}
       style={{ paddingTop: !wide && !usesSplitView ? Math.max(54, insets.top) : insets.top }}
       onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}
     >
@@ -984,11 +950,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           }}
         />
       ) : null}
-      {!wide && !selecting && subtitle !== null ? (
-        <Text className="-mt-2 px-[22px] pb-1 text-[15px] leading-[20px] text-foreground-muted">
-          {subtitle}
-        </Text>
-      ) : null}
       {wide ? (
         <View className="flex-1 flex-row">
           <ViewsColumn view={view} counts={counts} onSelect={setView} />
@@ -1001,72 +962,35 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   );
 }
 
-function InlineTaskEntry(props: {
-  readonly label: string;
-  readonly onLayout: (view: View) => void;
-  readonly onDismiss: () => void;
-  readonly onAdd: (title: string) => Promise<string | null>;
-}) {
-  const [text, setText] = useState("");
-  const rowRef = useRef<View>(null);
+const ADD_PILL_HEIGHT = 48;
+
+/**
+ * Tasks-Today: "Add a task" in a pill at the bottom, 20pt from each side.
+ * Opens quick add for the range on screen.
+ */
+function AddTaskPill(props: { readonly bottomInset: number; readonly onPress: () => void }) {
   return (
     <View
-      ref={rowRef}
-      collapsable={false}
-      onLayout={() => {
-        if (rowRef.current) props.onLayout(rowRef.current);
-      }}
-      className="min-h-12 flex-row items-center gap-1 pl-1 pr-4"
-      onTouchStart={(event) => event.stopPropagation()}
+      pointerEvents="box-none"
+      className="absolute left-5 right-5"
+      style={{ bottom: Math.max(props.bottomInset, 12) + 8 }}
     >
-      <TaskCheckbox checked={false} disabled label="New task" onPress={() => undefined} />
-      <AppTextInput
-        autoFocus
-        accessibilityLabel="Task title"
-        className="min-h-11 flex-1 rounded-none border-0 bg-transparent p-0 text-[16px] text-foreground"
-        style={{ ...BARE_INPUT_STYLE, minHeight: 44 }}
-        maxLength={TASK_TITLE_MAX}
-        placeholder={props.label}
-        returnKeyType="done"
-        submitBehavior="submit"
-        value={text}
-        onChangeText={setText}
-        onBlur={props.onDismiss}
-        onSubmitEditing={({ nativeEvent }) => {
-          const title = nativeEvent.text.trim();
-          if (!title) {
-            props.onDismiss();
-            return;
-          }
-          setText("");
-          void props.onAdd(title).then((id) => {
-            if (id === null) setText((draft) => draft || title);
-          });
-        }}
-      />
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Add a task"
+        onPress={props.onPress}
+        className={cn(
+          "flex-row items-center rounded-full border border-hairline bg-card",
+          RAISED_SHADOW_CLASS,
+        )}
+        style={({ pressed }) => ({ height: ADD_PILL_HEIGHT, opacity: pressed ? 0.85 : 1 })}
+      >
+        <View className="w-[46px] items-center">
+          <SymbolView name="plus" size={22} tintColorClassName="accent-foreground" type="monochrome" />
+        </View>
+        <Text className="flex-1 text-[17px] leading-[22px] text-foreground-muted">Add a task</Text>
+      </Pressable>
     </View>
-  );
-}
-
-function AddTaskRow(props: { readonly label: string; readonly onPress: () => void }) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.label}
-      onPress={props.onPress}
-      className="min-h-12 flex-row items-center gap-3.5 px-4 py-3"
-      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-    >
-      <View className="w-[22px] items-center">
-        <SymbolView
-          name="plus"
-          size={17}
-          tintColorClassName="accent-foreground-muted"
-          type="monochrome"
-        />
-      </View>
-      <Text className="text-[16px] text-foreground-muted">{props.label}</Text>
-    </Pressable>
   );
 }
 
@@ -1097,7 +1021,7 @@ function IntentLine(props: {
     <AppTextInput
       accessibilityLabel={props.placeholder}
       style={BARE_INPUT_STYLE}
-      className="mt-0.5 min-h-0 rounded-none border-0 bg-transparent p-0 text-[17px] leading-[23px] text-foreground"
+      className="mt-1.5 min-h-0 rounded-none border-0 bg-transparent p-0 text-[20px] leading-[28px] font-t3-medium text-foreground"
       placeholder={props.placeholder}
       value={value}
       maxLength={TASK_INTENT_MAX}
@@ -1111,79 +1035,22 @@ function IntentLine(props: {
   );
 }
 
-/** All tasks filters: the backlogs, Recurring, and Completed with its count. */
-function BacklogFilters(props: {
-  readonly value: TaskBacklogFilter;
-  readonly completed: number;
-  readonly onChange: (value: TaskBacklogFilter) => void;
-}) {
-  const entries: ReadonlyArray<{ readonly value: TaskBacklogFilter; readonly label: string }> = [
-    { value: "all", label: "All" },
-    { value: "week", label: "Week backlog" },
-    { value: "month", label: "Month backlog" },
-    { value: "year", label: "Year backlog" },
-    { value: "recurring", label: "Recurring" },
-    { value: "completed", label: `Completed · ${props.completed}` },
-  ];
-  const palette = useTaskPalette();
-  return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{ gap: 8, paddingHorizontal: 16, paddingVertical: 8 }}
-    >
-      {entries.map((entry) => {
-        const active = props.value === entry.value;
-        return (
-          <Pressable
-            key={entry.value}
-            accessibilityRole="button"
-            accessibilityLabel={`Show ${entry.label}`}
-            accessibilityState={{ selected: active }}
-            onPress={() => props.onChange(entry.value)}
-            style={({ pressed }) => ({
-              opacity: pressed ? 0.7 : 1,
-              minHeight: 36,
-              paddingHorizontal: 14,
-              borderRadius: 18,
-              justifyContent: "center",
-              borderWidth: 1,
-              borderColor: active ? "transparent" : palette.dashed,
-              backgroundColor: active ? palette.chip : "transparent",
-            })}
-          >
-            <Text
-              className={cn(
-                "text-[14px]",
-                active ? "font-t3-medium text-foreground" : "text-foreground-muted",
-              )}
-            >
-              {entry.label}
-            </Text>
-          </Pressable>
-        );
-      })}
-    </ScrollView>
-  );
-}
-
 /**
- * One day of Upcoming as a card, the same as desktop: the day, its tasks and
- * an add row. Every day shows, empty or not, so any day can take a drop.
- * While a lifted task from another day hovers it, a dashed outline and a
- * "Move to {day}" label show where it will land.
+ * One day of Upcoming (Tasks-Upcoming): "Tomorrow" or the weekday, its date
+ * at the right, then its tasks. Every day shows, empty or not, so any day can
+ * take a drop. While a lifted task from another day hovers it, a dashed
+ * outline and a "Move to {day}" label show where it will land.
  */
 function DayDropZone(props: {
   readonly date: string;
   readonly title: string;
   /** "Tuesday": the drop label stays short enough for the header. */
   readonly weekday: string;
-  readonly offset: string;
-  readonly count: number;
+  readonly shortDate: string;
   readonly hovering: boolean;
   /** A row of this day is lifted: stack above the other days. */
   readonly lifted: boolean;
-  /** Any row is lifted: the card must not clip a row passing over it. */
+  /** Any row is lifted: the section must not clip a row passing over it. */
   readonly dragging: boolean;
   readonly refs: Map<string, View | null>;
   readonly onMeasure: () => void;
@@ -1196,12 +1063,12 @@ function DayDropZone(props: {
         props.refs.set(props.date, node);
       }}
       // Never let Fabric flatten this view: overflow flips while a row is
-      // lifted, and a flattened card re-parents the row mid-gesture, which
+      // lifted, and a flattened section re-parents the row mid-gesture, which
       // cancels the drag on iOS (the #110 bug).
       collapsable={false}
       onLayout={props.onMeasure}
       accessibilityLabel={props.hovering ? `Move to ${props.weekday}` : undefined}
-      className="mx-4 mt-3 rounded-2xl bg-card"
+      className="mx-2 rounded-2xl"
       style={{
         zIndex: props.lifted ? 50 : 0,
         overflow: props.dragging ? "visible" : "hidden",
@@ -1217,28 +1084,27 @@ function DayDropZone(props: {
           style={{ backgroundColor: palette.accent, opacity: 0.07 }}
         />
       ) : null}
-      <View className="flex-row items-center gap-2 pl-4 pr-4 pt-3 pb-1">
-        <Text className="shrink text-[16px] font-t3-bold text-foreground" numberOfLines={1}>
+      <View className="-mx-2">
+        <SectionLabel
+          trailing={
+            props.hovering ? (
+              <View className="rounded-full px-2.5 py-1" style={{ backgroundColor: palette.accent }}>
+                <Text
+                  className="text-[12px] font-t3-medium"
+                  style={{ color: palette.accentForeground }}
+                >
+                  {`Move to ${props.weekday}`}
+                </Text>
+              </View>
+            ) : (
+              <Text className="text-detail text-foreground-muted">{props.shortDate}</Text>
+            )
+          }
+        >
           {props.title}
-        </Text>
-        <Text className="text-[13px] text-foreground-tertiary">{props.offset}</Text>
-        <View className="flex-1" />
-        {props.hovering ? (
-          <View className="rounded-full px-2.5 py-1" style={{ backgroundColor: palette.accent }}>
-            <Text
-              className="text-[12px] font-t3-medium"
-              style={{ color: palette.accentForeground }}
-            >
-              {`Move to ${props.weekday}`}
-            </Text>
-          </View>
-        ) : props.count > 0 ? (
-          <Text className="text-[13px] tabular-nums text-foreground-tertiary">
-            {`${props.count} ${props.count === 1 ? "task" : "tasks"}`}
-          </Text>
-        ) : null}
+        </SectionLabel>
+        {props.children}
       </View>
-      {props.children}
     </View>
   );
 }
@@ -1281,7 +1147,7 @@ function RangeChips(props: {
         onScroll={measure}
         scrollEventThrottle={64}
         onLayout={measure}
-        contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14 }}
+        contentContainerStyle={{ gap: 2, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8 }}
       >
         {RANGES.map((range) => {
           const active = props.view === range.view;
@@ -1295,16 +1161,17 @@ function RangeChips(props: {
               }}
               onLayout={measure}
               className={active ? "bg-thread-selected" : "bg-transparent"}
-              hitSlop={{ top: 5, bottom: 5 }}
+              hitSlop={{ top: 4, bottom: 4 }}
               accessibilityRole="tab"
               accessibilityLabel={count > 0 ? `${range.label}, ${count}` : range.label}
               accessibilityState={{ selected: active }}
               onPress={() => props.onSelect(range.view)}
               style={({ pressed }) => ({
                 opacity: pressed ? 0.7 : 1,
-                minHeight: 44,
-                paddingHorizontal: active ? 16 : 11,
-                borderRadius: 22,
+                // Tasks-Today chips: 36pt, 14pt padding when on, 10 when off.
+                height: 36,
+                paddingHorizontal: active ? 14 : 10,
+                borderRadius: 18,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 6,

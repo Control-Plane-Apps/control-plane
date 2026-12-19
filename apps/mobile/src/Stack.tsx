@@ -37,6 +37,7 @@ import { ProjectStatusRouteScreen } from "./features/status/ProjectStatusRouteSc
 import { ControlPlanePushWorker } from "./features/push/ControlPlanePush";
 import { ThreadPrefetchWorker } from "./features/threads/ThreadPrefetchWorker";
 import { PlanTasksScreen } from "./features/tasks/PlanTasksScreen";
+import { TaskDetailSheet } from "./features/tasks/TaskDetailSheet";
 import { TaskMoveSheet } from "./features/tasks/TaskMoveSheet";
 import { TaskQuickAddSheet } from "./features/tasks/TaskQuickAddSheet";
 import { GitBranchesSheet } from "./features/threads/git/GitBranchesSheet";
@@ -511,6 +512,7 @@ const WORKSPACE_OVERLAY_ROUTES = new Set([
   "ProjectSheet",
   "ProjectStatus",
   "SettingsLegal",
+  "TaskDetail",
   "TaskMove",
   "TaskQuickAdd",
   "SettingsSheet",
@@ -651,6 +653,21 @@ export const RootStack = createNativeStackNavigator({
       screen: PlanTasksScreen,
       linking: "tasks",
       options: { headerShown: false, title: "Tasks" },
+    }),
+    // Tasks-Open: a tapped task opens as a sheet over its list.
+    TaskDetail: createNativeStackScreen({
+      screen: TaskDetailSheet,
+      options: {
+        headerShown: false,
+        gestureEnabled: true,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [0.56, 0.92],
+              sheetGrabberVisible: false,
+            }),
+      },
     }),
     TaskMove: createNativeStackScreen({
       screen: TaskMoveSheet,
