@@ -69,6 +69,8 @@ function TabButton(props: {
   readonly label: string;
   readonly current: boolean;
   readonly busy?: boolean;
+  /** Pressable even while current, e.g. Main screen from a page under it. */
+  readonly pressable?: boolean;
   readonly onPress: () => void;
   readonly children: React.ReactNode;
 }) {
@@ -77,19 +79,28 @@ function TabButton(props: {
       accessibilityRole="tab"
       accessibilityLabel={props.label}
       accessibilityState={{ selected: props.current, busy: props.busy === true }}
-      onPress={props.current ? undefined : props.onPress}
+      onPress={props.current && !props.pressable ? undefined : props.onPress}
       className={cn(
         "h-11 w-[72px] items-center justify-center rounded-full",
         props.current && "bg-thread-selected",
       )}
-      style={({ pressed }) => ({ opacity: pressed && !props.current ? 0.6 : 1 })}
+      style={({ pressed }) => ({
+        opacity: pressed && (!props.current || props.pressable) ? 0.6 : 1,
+      })}
     >
       {props.children}
     </Pressable>
   );
 }
 
-export function PhoneTabBar({ current }: { readonly current: "assistant" | "main" }) {
+export function PhoneTabBar({
+  current,
+  onMainRoot = true,
+}: {
+  readonly current: "assistant" | "main";
+  /** False on pages under the Main screen (Tasks): Main stays highlighted and goes back to it. */
+  readonly onMainRoot?: boolean;
+}) {
   const insets = useSafeAreaInsets();
   const navigation = useAppNavigation();
   const openThread = useCallback(
@@ -129,7 +140,12 @@ export function PhoneTabBar({ current }: { readonly current: "assistant" | "main
         >
           <AssistantGlyph current={current === "assistant"} />
         </TabButton>
-        <TabButton label="Main screen" current={current === "main"} onPress={openMain}>
+        <TabButton
+          label="Main screen"
+          current={current === "main"}
+          pressable={current === "main" && !onMainRoot}
+          onPress={openMain}
+        >
           <MainScreenGlyph current={current === "main"} />
         </TabButton>
       </View>
@@ -162,20 +178,28 @@ export function PhoneBottomBand(props: {
 }
 
 /**
- * Page color under the header's round buttons: solid to their middle, gone 16pt below
- * them. `headerHeight` includes the status bar, as the navigator reports it.
+ * Page color under the header's round buttons. `band` (Assistant, Main screen): solid to their
+ * middle, gone 16pt below them. `fade` (board Parts-Spec, Tasks and Settings): no band, the
+ * content fades out behind the buttons, clear 16pt below them. `headerHeight` includes the
+ * status bar, as the navigator reports it; pages with their own header pass its bottom edge.
  */
-export function PhoneTopBand(props: { readonly headerHeight: number }) {
+export function PhoneTopBand(props: {
+  readonly headerHeight: number;
+  readonly variant?: "band" | "fade";
+}) {
   const insets = useSafeAreaInsets();
-  // Only a transparent glass header lets content run under it. An opaque header already
-  // covers the top, and the band would cover the first rows below it.
-  if (!NATIVE_LIQUID_GLASS_SUPPORTED) return null;
+  // Only a transparent glass header lets content run under it. An opaque native header already
+  // covers the top, and the band would cover the first rows below it. `fade` is for pages
+  // that draw their own buttons over the content, so it always shows.
+  if (props.variant !== "fade" && !NATIVE_LIQUID_GLASS_SUPPORTED) return null;
   const bar = Math.max(props.headerHeight - insets.top, PHONE_TAB_BAR_HEIGHT);
   const buttonMiddle = insets.top + bar / 2;
   const fadeEnd = buttonMiddle + PHONE_TAB_BAR_HEIGHT / 2 + 16;
   return (
     <View pointerEvents="none" className="absolute inset-x-0 top-0" style={{ height: fadeEnd }}>
-      <View className="bg-screen" style={{ height: buttonMiddle }} />
+      {props.variant === "fade" ? null : (
+        <View className="bg-screen" style={{ height: buttonMiddle }} />
+      )}
       <View className="flex-1 bg-linear-to-b from-screen to-screen/0" />
     </View>
   );
