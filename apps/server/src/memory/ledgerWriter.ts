@@ -28,6 +28,7 @@ import {
   parseMemoryFile,
   serializeMemory,
 } from "./schema.ts";
+import { acquireWriterLock } from "./writerLock.ts";
 import { scrubSecrets } from "./secrets.ts";
 
 // Fork-owned. The only code that changes the Memory Ledger. One writer per
@@ -42,16 +43,7 @@ const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 export const LEDGER_GIT_NAME = "Control Plane Memory Ledger";
 export const LEDGER_GIT_EMAIL = "memory-ledger@control-plane.local";
-const LOCK_FILE = "ledger-writer.lock";
-
-export class LedgerLockedError extends Error {
-  readonly holder: string;
-  constructor(holder: string) {
-    super(`Another Memory Ledger writer holds the lock (${holder}).`);
-    this.holder = holder;
-    this.name = "LedgerLockedError";
-  }
-}
+export { LedgerLockedError } from "./writerLock.ts";
 
 export class LedgerConflictError extends Error {
   constructor(message: string) {
@@ -136,7 +128,8 @@ export class LedgerWriter {
   private readonly indexBudgetBytes: number | undefined;
   private readonly onCommit: ((commit: string) => void) | undefined;
   private queue: Promise<unknown> = Promise.resolve();
-  private lockPath: string | null = null;
+  private lock: Awaited<ReturnType<typeof acquireWriterLock>> | null = null;
+  private closed = false;
 
   constructor(options: LedgerWriterOptions) {
     this.root = options.root;
@@ -150,36 +143,61 @@ export class LedgerWriter {
     return this.root;
   }
 
-  /** Creates the repo when missing and takes the writer lock. */
+  /** Explicit sessions are for batch callers. Services lease per queued operation. */
   async open(): Promise<void> {
-    await NodeFSP.mkdir(this.root, { recursive: true });
-    const hasRepo = await NodeFSP.stat(NodePath.join(this.root, ".git")).then(
-      () => true,
-      () => false,
-    );
-    if (!hasRepo) {
-      await this.git(["init", "-q", "-b", "main"]);
-    }
-    await this.acquireLock();
-    if (!hasRepo) {
-      await this.writeFile("README.md", README);
-      await this.writeFile(
-        NodePath.posix.join(indexDirOf("global"), INDEX_FILE),
-        renderIndex("global", [], this.indexBudgetBytes),
-      );
-      await this.commit("memory: create ledger", []);
-    } else {
-      // A crash can leave a change half applied; the last commit is the truth.
-      await this.rollback();
+    this.closed = false;
+    const run = this.queue.then(async () => {
+      if (!this.lock) await this.start();
+    });
+    this.queue = run.catch(() => undefined);
+    await run;
+  }
+
+  private async start() {
+    const lock = await acquireWriterLock(this.root);
+    try {
+      const head = NodePath.join(this.root, ".git", "HEAD");
+      await NodeFSP.access(head).catch(async (error) => {
+        if (error.code !== "ENOENT") throw error;
+        await this.git(["init", "-q", "-b", "main"]);
+      });
+      const ref = await NodeFSP.readFile(head, "utf8");
+      const unborn =
+        ref.trim() === "ref: refs/heads/main" &&
+        !(await this.git(["show-ref", "--verify", "--quiet", "refs/heads/main"]).then(
+          () => true,
+          (error) => {
+            if (error.code !== 1) throw error;
+            return false;
+          },
+        ));
+      if (unborn) {
+        await this.writeFile("README.md", README);
+        await this.writeFile(
+          NodePath.posix.join(indexDirOf("global"), INDEX_FILE),
+          renderIndex("global", [], this.indexBudgetBytes),
+        );
+        await this.commit("memory: create ledger", []);
+      } else if ((await this.git(["status", "--porcelain"])).trim()) {
+        await this.rollback();
+      }
+      this.lock = lock;
+    } catch (error) {
+      await lock.release();
+      throw error;
     }
   }
 
   async close(): Promise<void> {
-    await this.queue.catch(() => undefined);
-    if (this.lockPath) {
-      await NodeFSP.rm(this.lockPath, { force: true });
-      this.lockPath = null;
-    }
+    this.closed = true;
+    await this.queue;
+    await this.finish();
+  }
+
+  private async finish() {
+    const lock = this.lock;
+    this.lock = null;
+    await lock?.release();
   }
 
   /** Saves a memory: current goes live (applying supersedes), proposed goes to inbox/. */
@@ -597,7 +615,19 @@ export class LedgerWriter {
   // Internals
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(fn, fn);
+    if (this.closed) return Promise.reject(new Error("Memory Ledger writer closed"));
+    const run = this.queue.then(async () => {
+      if (this.lock) {
+        await this.lock.check();
+        return fn();
+      }
+      await this.start();
+      try {
+        return await fn();
+      } finally {
+        await this.finish();
+      }
+    });
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -812,37 +842,6 @@ export class LedgerWriter {
       await NodeFSP.rmdir(full).catch(() => undefined);
       dir = NodePath.dirname(dir);
     }
-  }
-
-  private async acquireLock() {
-    const lockPath = NodePath.join(this.root, ".git", LOCK_FILE);
-    const me = JSON.stringify({ pid: process.pid, host: NodeOS.hostname() });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await NodeFSP.writeFile(lockPath, me, { flag: "wx" });
-        this.lockPath = lockPath;
-        return;
-      } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
-        const holder = await NodeFSP.readFile(lockPath, "utf8").catch(() => "");
-        if (!isStaleLock(holder)) throw new LedgerLockedError(holder);
-        await NodeFSP.rm(lockPath, { force: true });
-      }
-    }
-    throw new LedgerLockedError("unknown");
-  }
-}
-
-function isStaleLock(holder: string): boolean {
-  try {
-    const parsed = JSON.parse(holder) as { pid?: number; host?: string };
-    if (parsed.host !== NodeOS.hostname() || typeof parsed.pid !== "number") return false;
-    if (parsed.pid === process.pid) return false;
-    process.kill(parsed.pid, 0);
-    return false;
-  } catch (cause) {
-    // ESRCH: the holder is gone. Unparseable: a torn write from a crash.
-    return (cause as NodeJS.ErrnoException).code === "ESRCH" || cause instanceof SyntaxError;
   }
 }
 
