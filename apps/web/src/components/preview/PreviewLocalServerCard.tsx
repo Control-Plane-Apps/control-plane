@@ -1,28 +1,23 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
-import { DiscoveryListRow } from "../ui/discovery-list";
-
-import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
+import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
+import { PreviewNewTabRow } from "./PreviewNewTabRow";
+import { serverAddress } from "./previewNewTabLogic";
 import type { PreviewableServer } from "./useDiscoveredLocalServers";
 
 interface Props {
-  threadRef: ScopedThreadRef;
   server: PreviewableServer;
+  /** The Project the server runs from. */
+  project: ProjectFaviconProject;
   onOpen: () => void;
 }
 
-export function PreviewLocalServerCard({ threadRef, server, onOpen }: Props) {
-  const subtitle = describeServer(server);
+/** One Running row: the Project's name and icon, its address on the right. */
+export function PreviewLocalServerCard({ server, project, onOpen }: Props) {
   return (
-    <DiscoveryListRow
-      onClick={onOpen}
-      icon={<PreviewFaviconIcon threadRef={threadRef} url={server.requestedUrl} />}
-      title={subtitle}
-      description={`${server.host}:${server.port}`}
+    <PreviewNewTabRow
+      icon={<ProjectFavicon project={project} className="size-4 shrink-0" />}
+      name={project.title}
+      detail={serverAddress(server)}
+      onOpen={onOpen}
     />
   );
-}
-
-function describeServer(server: PreviewableServer): string {
-  if (server.processName) return server.processName;
-  return "Listening";
 }
