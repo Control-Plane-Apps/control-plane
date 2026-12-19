@@ -224,6 +224,29 @@ const parseLsofOutput = (
   return Array.from(seen.values()).toSorted((a, b) => a.port - b.port);
 };
 
+/**
+ * Parses `lsof -a -d cwd -p <pids> -F pn` into pid -> working directory.
+ * Only absolute paths are kept.
+ */
+export const parseLsofCwdOutput = (raw: string): ReadonlyMap<number, string> => {
+  const cwdByPid = new Map<number, string>();
+  let pid: number | null = null;
+  for (const line of raw.split("\n")) {
+    if (line.length === 0) continue;
+    const tag = line.charAt(0);
+    const value = line.slice(1);
+    if (tag === "p") {
+      const parsed = Number.parseInt(value, 10);
+      pid = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+      continue;
+    }
+    if (tag === "n" && pid !== null && value.startsWith("/") && !cwdByPid.has(pid)) {
+      cwdByPid.set(pid, value.trim());
+    }
+  }
+  return cwdByPid;
+};
+
 const parsePortFromLsofName = (name: string): number | null => {
   // Examples: "*:5173", "127.0.0.1:5173", "[::1]:5173", "localhost:5173",
   //           "192.168.1.10:5173 (LISTEN)" — we only care if the host part is local.
@@ -281,7 +304,8 @@ const serversEqual = (
       a.processName !== b.processName ||
       a.pid !== b.pid ||
       a.terminal?.threadId !== b.terminal?.threadId ||
-      a.terminal?.terminalId !== b.terminal?.terminalId
+      a.terminal?.terminalId !== b.terminal?.terminalId ||
+      a.cwd !== b.cwd
     ) {
       return false;
     }
@@ -532,8 +556,43 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
           ProcessTimeoutError: recoverLsofProbeFailure,
         }),
       );
-    if (lsofResult !== null) return yield* probeWebServers(lsofResult, configuredUrls);
+    if (lsofResult !== null) {
+      return yield* attachProcessCwds(yield* probeWebServers(lsofResult, configuredUrls));
+    }
     return yield* probeWebServers(yield* probeCommonPorts(), configuredUrls);
+  });
+
+  // Clients name a server by the Project folder it runs in, so only the few
+  // published web servers pay for this lookup. Failure just leaves cwd unset.
+  const attachProcessCwds = Effect.fn("PortDiscovery.attachProcessCwds")(function* (
+    snapshot: WebProbeSnapshot,
+  ) {
+    const servers = [...snapshot.discovered, ...snapshot.configured.values()];
+    const pids = [
+      ...new Set(servers.flatMap((server) => (server.pid === null ? [] : [server.pid]))),
+    ];
+    if (pids.length === 0) return snapshot;
+    const cwdByPid = yield* processRunner
+      .run({
+        command: "lsof",
+        args: ["-a", "-d", "cwd", "-p", pids.join(","), "-F", "pn"],
+        timeout: Duration.millis(LSOF_TIMEOUT_MS),
+        maxOutputBytes: 256 * 1024,
+        outputMode: "truncate",
+      })
+      .pipe(
+        Effect.map((result) => parseLsofCwdOutput(result.stdout)),
+        Effect.orElseSucceed((): ReadonlyMap<number, string> => new Map()),
+      );
+    if (cwdByPid.size === 0) return snapshot;
+    const withCwd = (server: DiscoveredLocalServer): DiscoveredLocalServer => {
+      const cwd = server.pid === null ? undefined : cwdByPid.get(server.pid);
+      return cwd ? { ...server, cwd } : server;
+    };
+    return {
+      discovered: snapshot.discovered.map(withCwd),
+      configured: new Map([...snapshot.configured].map(([key, server]) => [key, withCwd(server)])),
+    } satisfies WebProbeSnapshot;
   });
 
   const scanSnapshot = Effect.fn("PortDiscovery.scanSnapshot")(

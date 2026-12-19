@@ -1,6 +1,6 @@
 "use client";
 
-import type { PreviewAnnotationPayload, ScopedThreadRef } from "@t3tools/contracts";
+import type { PreviewAnnotationPayload, ProjectScript, ScopedThreadRef } from "@t3tools/contracts";
 
 import type { ComposerImageAttachment } from "~/composerDraftStore";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
@@ -18,6 +18,7 @@ interface Props {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => void;
+  onRunScript?: ((script: ProjectScript) => void) | undefined;
 }
 
 export function PreviewPanel({
@@ -27,6 +28,7 @@ export function PreviewPanel({
   configuredUrls,
   visible,
   onSendAnnotation,
+  onRunScript,
 }: Props) {
   if (!isPreviewSupportedInRuntime()) {
     return (
@@ -48,6 +50,7 @@ export function PreviewPanel({
         configuredUrls={configuredUrls}
         visible={visible}
         {...(onSendAnnotation ? { onSendAnnotation } : {})}
+        onRunScript={onRunScript}
       />
     </PreviewPanelShell>
   );

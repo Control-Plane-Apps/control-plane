@@ -10286,6 +10286,7 @@ export default function ChatView(props: ChatViewProps) {
           tabId={renderedRightPanelSurface.resourceId}
           configuredUrls={configuredPreviewUrls}
           visible={rightPanelOpen}
+          onRunScript={(script) => void runProjectScript(script)}
           onSendAnnotation={(annotation, image) => {
             void onSend(undefined, "foreground", { annotation, image });
           }}

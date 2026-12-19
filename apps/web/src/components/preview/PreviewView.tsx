@@ -10,6 +10,7 @@ import {
   FILL_PREVIEW_VIEWPORT,
   type PreviewAnnotationPayload,
   type PreviewViewportSetting,
+  type ProjectScript,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { browserSearchQueryFromUrl, resolveBrowserAddress } from "@t3tools/shared/browserAddress";
@@ -33,6 +34,7 @@ import {
   useThreadPreviewState,
 } from "~/previewStateStore";
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import { useThreadShell } from "~/state/entities";
 import { useEnvironmentHttpBaseUrl } from "~/state/environments";
 import { previewEnvironment } from "~/state/preview";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -52,7 +54,7 @@ import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
 import { buildAddressSuggestions } from "./addressSuggestions";
 import { useBookmarkPages } from "~/browser/browserBookmarksStore";
 import { BookmarkStar, bookmarkCurrentPage } from "./bookmarks/BookmarkStar";
-import { BookmarksBar } from "./bookmarks/BookmarkTiles";
+import { BookmarkTiles, BookmarksBar } from "./bookmarks/BookmarkTiles";
 import { PreviewMoreMenu } from "./PreviewMoreMenu";
 import {
   commitBrowserViewportChange,
@@ -89,6 +91,8 @@ interface Props {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => void;
+  /** Runs one of this thread's Project scripts ("Start it" on a stopped server). */
+  onRunScript?: ((script: ProjectScript) => void) | undefined;
 }
 
 function previewProfileName(
@@ -110,7 +114,9 @@ export function PreviewView({
   configuredUrls,
   visible,
   onSendAnnotation,
+  onRunScript,
 }: Props) {
+  const threadProjectId = useThreadShell(threadRef)?.projectId ?? null;
   const [focusUrlNonce, setFocusUrlNonce] = useState<number | undefined>(undefined);
   const [pickActive, setPickActive] = useState(false);
   // Tied to the page it happened on, so it goes away once another page loads.
@@ -313,7 +319,12 @@ export function PreviewView({
 
   const renderAddressPageIcon = useCallback(
     (pageUrl: string) => (
-      <PreviewFaviconIcon threadRef={threadRef} url={pageUrl} className="size-4" />
+      <PreviewFaviconIcon
+        threadRef={threadRef}
+        url={pageUrl}
+        label={URL.canParse(pageUrl) ? new URL(pageUrl).hostname : pageUrl}
+        className="size-4"
+      />
     ),
     [threadRef],
   );
@@ -843,12 +854,10 @@ export function PreviewView({
           ) : null
         }
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
-        onCapture={previewBridge && tabId ? handleCapture : undefined}
-        captureDisabled={!desktopOverlay || isUnreachable}
+        // Screenshot lives in the "..." menu; the row only keeps a way to stop
+        // a recording that is running.
+        onCapture={previewBridge && tabId && recordingRuntimeTabId ? handleCapture : undefined}
         recording={recordingRuntimeTabId !== null}
-        onPictureInPicture={previewBridge && tabId ? handlePictureInPicture : undefined}
-        pictureInPicture={miniPlayerTabId === tabId}
-        pictureInPictureDisabled={!desktopOverlay?.hasWebContents || isUnreachable}
         onPickElement={previewBridge && tabId ? handlePickElement : undefined}
         pickActive={pickActive}
         // Disable when there's no tab (nothing to pick on) OR the page
@@ -894,6 +903,12 @@ export function PreviewView({
               onNativePictureInPicture={handleNativePictureInPicture}
               onBookmarkPage={bookmarkablePage ? handleBookmarkPage : undefined}
               onOpenBookmarks={handleOpenBookmarks}
+              onCapture={handleCapture}
+              captureDisabled={!tabId || !desktopOverlay || isUnreachable}
+              recording={recordingRuntimeTabId !== null}
+              onFloat={handlePictureInPicture}
+              floating={miniPlayerTabId === tabId}
+              floatDisabled={!tabId || !desktopOverlay?.hasWebContents || isUnreachable}
             />
           ) : null
         }
@@ -921,6 +936,13 @@ export function PreviewView({
             recentEntries={recentHistoryEntries}
             onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
             onOpenUrl={(next) => void handleOpenServerUrl(next)}
+            onSubmitInput={(next) => void handleSubmitUrl(next)}
+            tiles={
+              <BookmarkTiles
+                threadRef={threadRef}
+                onOpenUrl={(next) => void handleOpenServerUrl(next)}
+              />
+            }
           />
         ) : null}
         {snapshot && desktopOverlay ? (
@@ -942,9 +964,12 @@ export function PreviewView({
           <div className="absolute inset-0 z-10 bg-background">
             <PreviewUnreachable
               url={navStatus.url}
-              code={navStatus.code}
               description={navStatus.description}
+              environmentId={threadRef.environmentId}
+              threadProjectId={threadProjectId}
               onReload={handleRefresh}
+              onOpenUrl={(next) => void handleSubmitUrl(next)}
+              onRunScript={onRunScript}
             />
           </div>
         ) : null}

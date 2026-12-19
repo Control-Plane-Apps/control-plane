@@ -6,6 +6,7 @@ import { Minus, MoreVertical, Plus as PlusIcon, RotateCcw } from "~/icons";
 import { Button } from "~/components/ui/button";
 import {
   Menu,
+  MenuCheckboxItem,
   MenuItem,
   MenuPopup,
   MenuRadioGroup,
@@ -73,11 +74,19 @@ interface Props {
   onBookmarkPage?: (() => void) | undefined;
   /** Opens the Bookmarks page. */
   onOpenBookmarks: () => void;
+  /** Takes a screenshot, or starts a recording when `record` is true. */
+  onCapture: (record: boolean) => void;
+  captureDisabled: boolean;
+  recording: boolean;
+  /** Floats this tab over the chat (the in-app mini player). */
+  onFloat: () => void;
+  floating: boolean;
+  floatDisabled: boolean;
 }
 
 /**
- * Three-dot menu in the chrome row. Wires Hard reload, DevTools, zoom
- * controls, and storage-clearing actions. Only mounted by `PreviewView`
+ * Three-dot menu in the chrome row: zoom, screenshot and recording, floating,
+ * device size, developer tools, reload, appearance and storage clearing. Only mounted by `PreviewView`
  * when the desktop bridge is present, so we can call it unconditionally.
  */
 export function PreviewMoreMenu({
@@ -94,6 +103,12 @@ export function PreviewMoreMenu({
   profileName,
   onBookmarkPage,
   onOpenBookmarks,
+  onCapture,
+  captureDisabled,
+  recording,
+  onFloat,
+  floating,
+  floatDisabled,
 }: Props) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   if (!previewBridge) return null;
@@ -132,41 +147,6 @@ export function PreviewMoreMenu({
           Bookmarks
           <MenuShortcut>{previewShortcut("preview.bookmarks")}</MenuShortcut>
         </MenuItem>
-        <MenuSeparator />
-        <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
-          Hard reload
-        </MenuItem>
-        <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
-          Open DevTools
-        </MenuItem>
-        <MenuItem onClick={onNativePictureInPicture} disabled={tabDisabled}>
-          {nativePictureInPicture
-            ? "Close separate preview window"
-            : "Open separate preview window"}
-        </MenuItem>
-        <MenuItem onClick={onToggleDeviceToolbar} disabled={tabDisabled}>
-          {deviceToolbarVisible ? "Hide device toolbar" : "Show device toolbar"}
-        </MenuItem>
-        <MenuSub>
-          <MenuSubTrigger disabled={tabDisabled}>Appearance</MenuSubTrigger>
-          <MenuSubPopup className="min-w-32">
-            <MenuRadioGroup
-              value={colorScheme}
-              onValueChange={(value) => {
-                if (!tabId) return;
-                void bridge
-                  .setColorScheme(tabId, value as DesktopPreviewColorScheme)
-                  .catch(() => undefined);
-              }}
-            >
-              {COLOR_SCHEME_OPTIONS.map((option) => (
-                <MenuRadioItem key={option.value} value={option.value}>
-                  {option.label}
-                </MenuRadioItem>
-              ))}
-            </MenuRadioGroup>
-          </MenuSubPopup>
-        </MenuSub>
         <MenuSeparator />
         {/*
           Zoom row: label + inline control cluster. `closeOnClick=false`
@@ -216,6 +196,55 @@ export function PreviewMoreMenu({
             </Button>
           </span>
         </MenuItem>
+        <MenuSeparator />
+        <MenuItem onClick={() => onCapture(false)} disabled={captureDisabled || recording}>
+          Screenshot
+        </MenuItem>
+        <MenuItem onClick={() => onCapture(true)} disabled={captureDisabled && !recording}>
+          {recording ? "Stop recording" : "Record"}
+        </MenuItem>
+        <MenuCheckboxItem checked={floating} onCheckedChange={onFloat} disabled={floatDisabled}>
+          Float over chat
+        </MenuCheckboxItem>
+        <MenuCheckboxItem
+          checked={deviceToolbarVisible}
+          onCheckedChange={onToggleDeviceToolbar}
+          disabled={tabDisabled}
+        >
+          Device size
+        </MenuCheckboxItem>
+        <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
+          Developer tools
+        </MenuItem>
+        <MenuSeparator />
+        <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
+          Hard reload
+        </MenuItem>
+        <MenuItem onClick={onNativePictureInPicture} disabled={tabDisabled}>
+          {nativePictureInPicture
+            ? "Close separate preview window"
+            : "Open separate preview window"}
+        </MenuItem>
+        <MenuSub>
+          <MenuSubTrigger disabled={tabDisabled}>Appearance</MenuSubTrigger>
+          <MenuSubPopup className="min-w-32">
+            <MenuRadioGroup
+              value={colorScheme}
+              onValueChange={(value) => {
+                if (!tabId) return;
+                void bridge
+                  .setColorScheme(tabId, value as DesktopPreviewColorScheme)
+                  .catch(() => undefined);
+              }}
+            >
+              {COLOR_SCHEME_OPTIONS.map((option) => (
+                <MenuRadioItem key={option.value} value={option.value}>
+                  {option.label}
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+          </MenuSubPopup>
+        </MenuSub>
         <MenuSeparator />
         {/*
           Grouped so the heading has a `MenuGroup` ancestor — `MenuGroupLabel`

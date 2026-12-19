@@ -313,6 +313,8 @@ export const DiscoveredLocalServer = Schema.Struct({
       terminalId: TrimmedNonEmptyString,
     }),
   ),
+  /** Working directory of the listening process, when the host can read it. */
+  cwd: Schema.optional(TrimmedNonEmptyString),
 });
 export type DiscoveredLocalServer = typeof DiscoveredLocalServer.Type;
 
