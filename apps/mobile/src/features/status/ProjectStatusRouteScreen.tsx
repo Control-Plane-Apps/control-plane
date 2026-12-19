@@ -14,7 +14,12 @@ import { StackActions, useNavigation, type StaticScreenProps } from "@react-navi
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts";
-import { useCallback } from "react";
+import {
+  summaryPageBackLabel,
+  summaryPageParent,
+  type SummaryPage,
+} from "@t3tools/client-runtime/state/projectSummary";
+import { useCallback, useState } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -22,7 +27,7 @@ import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
 import { getComposerDraftSnapshot, setComposerDraftText } from "../../state/use-composer-drafts";
-import { ProjectStatusPanel } from "./ProjectStatusPanel";
+import { ProjectSummaryPhone } from "./ProjectSummaryPhone";
 import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
 import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
@@ -112,6 +117,8 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       }
     });
   const followFinger = useAnimatedStyle(() => ({ transform: [{ translateY: dragY.value }] }));
+  // One row opens one thing; the left button leads back while a page is open.
+  const [page, setPage] = useState<SummaryPage | null>(null);
 
   return (
     <Animated.View className="flex-1 bg-screen" style={[{ paddingTop: insets.top }, followFinger]}>
@@ -128,22 +135,44 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
           <GestureDetector gesture={swipeToClose}>
             <View>
               <FloatingHeader
-                left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
-                title={
-                  <Text
-                    accessibilityRole="header"
-                    accessibilityLabel={`${projectSourceLabel(project)} Summary`}
-                    className="text-[17px] leading-[22px] font-t3-semibold"
-                  >
-                    Summary
-                  </Text>
+                left={
+                  page === null ? (
+                    <HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />
+                  ) : (
+                    <HeaderCircleButton
+                      label={`Back to ${summaryPageBackLabel(page)}`}
+                      icon="chevron.left"
+                      onPress={() => setPage(summaryPageParent(page))}
+                    />
+                  )
                 }
-                right={<ProjectStatusRefreshButton project={project} variant="circle" />}
+                title={
+                  page === null ? (
+                    <Text
+                      accessibilityRole="header"
+                      accessibilityLabel={`${projectSourceLabel(project)} Summary`}
+                      className="text-[17px] leading-[22px] font-t3-semibold"
+                    >
+                      Summary
+                    </Text>
+                  ) : (
+                    ""
+                  )
+                }
+                right={
+                  page === null ? (
+                    <ProjectStatusRefreshButton project={project} variant="circle" />
+                  ) : (
+                    <HeaderCircleButton label="Close" glyph="close" onPress={close} />
+                  )
+                }
               />
             </View>
           </GestureDetector>
-          <ProjectStatusPanel
+          <ProjectSummaryPhone
             project={project}
+            page={page}
+            onOpen={setPage}
             onReply={(tag, draft) => {
               const threadId = prepareStatusReply(project, tag, draft);
               if (threadId !== null) returnToThread(threadId);
