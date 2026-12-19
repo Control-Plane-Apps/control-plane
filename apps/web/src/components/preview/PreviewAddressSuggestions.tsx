@@ -41,7 +41,7 @@ export function PreviewAddressSuggestions({
       id={id}
       role="listbox"
       aria-label="Suggestions"
-      className="absolute inset-x-0 top-full z-50 mt-1 rounded-2xl bg-popover p-1.5 text-popover-foreground shadow-lg ring-1 ring-border/60"
+      className="@container absolute inset-x-2 top-full z-50 mt-1 rounded-2xl bg-popover p-1.5 text-popover-foreground shadow-lg ring-1 ring-border/60"
     >
       {suggestions.map((suggestion, index) => (
         <div
@@ -49,10 +49,8 @@ export function PreviewAddressSuggestions({
           id={suggestionOptionId(id, index)}
           role="option"
           aria-selected={index === activeIndex}
-          // Keep focus in the address bar so typing continues after a hover.
-          onMouseDown={(event) => event.preventDefault()}
+          onMouseDown={(event) => chooseOnMouseDown(event, () => onChoose(suggestion))}
           onMouseEnter={() => onHover(index)}
-          onClick={() => onChoose(suggestion)}
           className={cn(
             "flex h-9 cursor-default items-center gap-2.5 rounded-lg px-3 text-[0.8125rem]",
             index === activeIndex && "bg-accent text-accent-foreground",
@@ -63,7 +61,8 @@ export function PreviewAddressSuggestions({
           </span>
           <span className="min-w-0 flex-1 truncate">{suggestionLabel(suggestion, query)}</span>
           {suggestionHint(suggestion) ? (
-            <span className="shrink-0 truncate text-muted-foreground">
+            // The title matters more than the domain, so a narrow panel drops the hint.
+            <span className="hidden shrink-0 text-muted-foreground @min-[22rem]:inline">
               {suggestionHint(suggestion)}
             </span>
           ) : null}
@@ -71,6 +70,20 @@ export function PreviewAddressSuggestions({
       ))}
     </div>
   );
+}
+
+/**
+ * Rows commit on mouse down, like browser address bars. The address bar keeps
+ * focus (no blur closes the list first), and a click never depends on the
+ * mouse up landing on the same row, which a list that reorders as live
+ * suggestions arrive, or a page view under the list, can break.
+ */
+function chooseOnMouseDown(
+  event: { button: number; preventDefault: () => void },
+  choose: () => void,
+): void {
+  event.preventDefault();
+  if (event.button === 0) choose();
 }
 
 function suggestionKey(suggestion: AddressSuggestion): string {

@@ -161,3 +161,14 @@ export function splitMatch(
     after: text.slice(index + needle.length),
   };
 }
+
+/**
+ * The composer draft after "Ask Control Plane about ...": the text follows
+ * the draft after one space, or on the next line when the draft ends a line.
+ */
+export function appendAskText(draft: string, text: string): string {
+  if (draft.trim().length === 0) return text;
+  const trimmed = draft.trimEnd();
+  const endsLine = /\n[ \t]*$/.test(draft);
+  return `${trimmed}${endsLine ? "\n" : " "}${text}`;
+}

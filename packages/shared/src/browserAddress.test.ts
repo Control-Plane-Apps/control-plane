@@ -82,6 +82,10 @@ describe("resolveBrowserAddress", () => {
 
   it("reports other schemes and broken addresses instead of failing silently", () => {
     expect(resolve("file:///etc/passwd")).toMatchObject({ _tag: "Invalid" });
+    expect(resolve("ftp://example.com")).toEqual({
+      _tag: "Invalid",
+      message: "The browser only opens http and https addresses, not ftp addresses.",
+    });
     expect(resolve("https://exa mple.com")).toMatchObject({ _tag: "Invalid" });
   });
 
