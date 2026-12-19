@@ -769,10 +769,26 @@ function dropSupersededToolUpdatedActivities(
   });
 }
 
+const projectedActivityLists = new WeakSet<ReadonlyArray<OrchestrationThreadActivity>>();
+
+/**
+ * Mark an activity array whose elements have already passed through
+ * `projectActivityPayload` (e.g. `ProjectionSnapshotQuery.listProjectedThreadActivities`)
+ * so `projectThreadDetailSnapshot` does not run a redundant second projection pass.
+ */
+export function markActivitiesProjected(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): void {
+  projectedActivityLists.add(activities);
+}
+
 export function projectThreadDetailSnapshot(
   snapshot: OrchestrationThreadDetailSnapshot,
   reasoningMessages = true,
 ): OrchestrationThreadDetailSnapshot {
+  const filteredActivities = dropSupersededToolUpdatedActivities(
+    dropStaleContextWindowActivities(snapshot.thread.activities),
+  );
   return {
     ...snapshot,
     thread: {
@@ -782,9 +798,9 @@ export function projectThreadDetailSnapshot(
         : snapshot.thread.messages.map((message) =>
             message.role === "reasoning" ? { ...message, role: "system" as const } : message,
           ),
-      activities: dropSupersededToolUpdatedActivities(
-        dropStaleContextWindowActivities(snapshot.thread.activities),
-      ).map(projectActivityPayload),
+      activities: projectedActivityLists.has(snapshot.thread.activities)
+        ? filteredActivities
+        : filteredActivities.map(projectActivityPayload),
     },
   };
 }

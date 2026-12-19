@@ -1120,12 +1120,14 @@ const makeWsRpcLayer = (
         !SHELL_UNTHROTTLED_THREAD_EVENTS.has(value.event.type)
           ? value.event.aggregateId
           : undefined;
+      // Catch-up replay streams are finite SQLite reads, so batch by chunk size
+      // without waiting on a timer window (`batchShellLiveQueue` handles live coalescing).
       const coalesceShellStream = <E, R>(
         stream: Stream.Stream<OrchestrationEvent, E, R>,
       ): Stream.Stream<OrchestrationShellStreamEvent, E, R> =>
         stream.pipe(
           Stream.map(toShellEvent),
-          Stream.groupedWithin(SHELL_COALESCE_MAX_CHUNK, SHELL_COALESCE_WINDOW),
+          Stream.grouped(SHELL_COALESCE_MAX_CHUNK),
           Stream.mapEffect(coalesceShellEvents),
           Stream.flatMap((items) => Stream.fromIterable(items)),
         );
@@ -1900,14 +1902,26 @@ const makeWsRpcLayer = (
           );
           const environment = yield* serverEnvironment.getDescriptor;
           const auth = yield* serverAuth.getDescriptor();
-          const availableEditors: ReadonlyArray<EditorId> = yield* resolveAvailableEditorsForConfig(
-            externalLauncher.resolveAvailableEditors(),
-          );
-          const fileManagerRevealKind = availableEditors.includes("file-manager")
-            ? yield* resolveFileManagerRevealKindForConfig(
-                externalLauncher.resolveFileManagerRevealKind(),
-              )
-            : undefined;
+          // Overlap editor discovery and remote-open-target resolution on cold
+          // server.getConfig calls; both degrade to empty lists on timeout.
+          const [{ availableEditors, fileManagerRevealKind }, resolvedRemoteOpenTargets] =
+            yield* Effect.all(
+              [
+                Effect.gen(function* () {
+                  const editors: ReadonlyArray<EditorId> = yield* resolveAvailableEditorsForConfig(
+                    externalLauncher.resolveAvailableEditors(),
+                  );
+                  const revealKind = editors.includes("file-manager")
+                    ? yield* resolveFileManagerRevealKindForConfig(
+                        externalLauncher.resolveFileManagerRevealKind(),
+                      )
+                    : undefined;
+                  return { availableEditors: editors, fileManagerRevealKind: revealKind };
+                }),
+                resolveAvailableEditorsForConfig(remoteOpenTargets.resolveTargets()),
+              ],
+              { concurrency: "unbounded" },
+            );
 
           return {
             environment,
@@ -1918,11 +1932,7 @@ const makeWsRpcLayer = (
             issues: keybindingsConfig.issues,
             providers,
             availableEditors,
-            // Same discovery-with-timeout treatment as editors: a slow probe
-            // must not stall server.getConfig, so it degrades to no targets.
-            remoteOpenTargets: yield* resolveAvailableEditorsForConfig(
-              remoteOpenTargets.resolveTargets(),
-            ),
+            remoteOpenTargets: resolvedRemoteOpenTargets,
             observability: {
               logsDirectoryPath: config.logsDir,
               localTracingEnabled: true,

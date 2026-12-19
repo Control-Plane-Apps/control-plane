@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -4053,3 +4054,116 @@ projectionSnapshotLayer("ProjectionSnapshotQuery activities by kind", (it) => {
       }),
   );
 });
+
+it.effect("getShellSnapshot skips repository identity resolution for soft-deleted projects", () => {
+  const resolvedRoots: Array<string> = [];
+  const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provide(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provide(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: (workspaceRoot) =>
+          Effect.sync(() => {
+            resolvedRoots.push(workspaceRoot);
+            return null;
+          }),
+      }),
+    ),
+    Layer.provideMerge(SqlitePersistenceMemory),
+  );
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const query = yield* ProjectionSnapshotQuery;
+    yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at)
+      VALUES
+        ('project-active', 'Active', '/repo/active', '[]', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z', NULL),
+        ('project-deleted', 'Deleted', '/repo/deleted', '[]', '2026-09-09T00:00:00Z', '2026-09-10T00:00:00Z', '2026-09-10T00:00:00Z')`;
+
+    const shell = yield* query.getShellSnapshot();
+    assert.deepEqual(
+      shell.projects.map((project) => project.id),
+      ["project-active"],
+    );
+    // Soft-deleted project's updatedAt still advances shell.updatedAt, while
+    // repository identity resolution only runs for active projects.
+    assert.equal(shell.updatedAt, "2026-09-10T00:00:00Z");
+    assert.deepEqual(resolvedRoots, ["/repo/active"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "getThreadDetailSnapshot short-circuits missing threads and resolves PR repo identity outside SQLite transaction",
+  () => {
+    const timeline: Array<string> = [];
+    const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+      Layer.provide(ThreadBackgroundLiveness.layer),
+      Layer.provide(ThreadPlanProgress.layer),
+      Layer.provide(
+        Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+          resolve: (workspaceRoot) =>
+            Effect.sync(() => {
+              timeline.push(`resolve:${workspaceRoot}`);
+              return {
+                canonicalKey: "github.com/acme/web",
+                provider: "github" as const,
+                displayName: "acme/web",
+                locator: {
+                  source: "git-remote" as const,
+                  remoteName: "origin",
+                  remoteUrl: "https://github.com/acme/web.git",
+                },
+              };
+            }),
+        }),
+      ),
+      Layer.provideMerge(SqlitePersistenceMemory),
+    );
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const query = yield* ProjectionSnapshotQuery;
+
+      // 1. Missing thread short-circuits immediately without scanning child tables.
+      const missingCounter = makeSqlStatementCounter();
+      const missing = yield* query
+        .getThreadDetailSnapshot(ThreadId.make("thread-does-not-exist"))
+        .pipe(Effect.withTracer(missingCounter.tracer));
+      assert.isTrue(Option.isNone(missing));
+      // Transaction BEGIN + SELECT thread + COMMIT (no messages/activities/plans/PRs/checkpoints/session).
+      assert.isAtMost(missingCounter.count(), 3);
+      assert.deepEqual(timeline, []);
+
+      // 2. Thread with linked PR resolves repository identity after the transaction commits.
+      yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('project-pr', 'PR Project', '/repo/pr', '[]', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z')`;
+      yield* sql`INSERT INTO projection_threads (thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode, created_at, updated_at)
+      VALUES ('thread-pr', 'project-pr', 'PR Thread', '{"provider":"codex","model":"gpt-5"}', 'full-access', 'default', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z')`;
+      yield* sql`INSERT INTO projection_thread_pull_requests (thread_id, host, repository, number, url, source, linked_at)
+      VALUES ('thread-pr', 'github.com', 'acme/web', 7, 'https://github.com/acme/web/pull/7', 'manual', '2026-09-09T00:00:00Z')`;
+
+      const counter = makeSqlStatementCounter();
+      const baseTracer = counter.tracer;
+      const recordingTracer = Tracer.make({
+        span(options) {
+          if (options.name === "sql.execute") {
+            timeline.push("sql.execute");
+          }
+          return baseTracer.span(options);
+        },
+      });
+      const snapshot = yield* query
+        .getThreadDetailSnapshot(ThreadId.make("thread-pr"))
+        .pipe(Effect.withTracer(recordingTracer));
+      if (Option.isNone(snapshot)) {
+        assert.fail("expected thread detail snapshot");
+      }
+      assert.equal(
+        snapshot.value.thread.linkedPullRequest?.url,
+        "https://github.com/acme/web/pull/7",
+      );
+      const resolveIndex = timeline.indexOf("resolve:/repo/pr");
+      const lastSqlIndex = timeline.lastIndexOf("sql.execute");
+      assert.isAbove(resolveIndex, -1);
+      assert.isAbove(resolveIndex, lastSqlIndex);
+    }).pipe(Effect.provide(layer));
+  },
+);
