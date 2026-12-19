@@ -298,8 +298,6 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
         .get()
     )
       throw blocked("unresolved phase acceptance");
-    if (has("agent_admission") && db.prepare("SELECT 1 FROM agent_admission LIMIT 1").get())
-      throw blocked("unresolved admission");
     const hash = NodeCrypto.createHash("sha256");
     let protectedState = false;
     const include = (table: string, query: string, sensitive = false) => {

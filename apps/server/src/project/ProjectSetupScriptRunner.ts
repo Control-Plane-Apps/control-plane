@@ -15,7 +15,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { officeLaunch } from "../agentMachines/officeLaunch.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -77,13 +76,7 @@ export class ProjectSetupScriptOperationError extends Schema.TaggedError<Project
     projectId: Schema.optional(Schema.String),
     projectCwd: Schema.optional(Schema.String),
     worktreePath: Schema.String,
-    operation: Schema.Literals([
-      "resolveProject",
-      "readSettings",
-      "admitSetup",
-      "openTerminal",
-      "writeCommand",
-    ]),
+    operation: Schema.Literals(["resolveProject", "readSettings", "openTerminal", "writeCommand"]),
     cause: Schema.Defect(),
   },
 ) {
@@ -156,18 +149,6 @@ function stripTerminalControl(text: string): string {
 
 type CompletionShell = "posix" | "fish" | "powershell";
 
-// Transport argv as one opaque word. Even line editor controls, newlines and shell
-// syntax in a project script must only reach the child after broker admission.
-function terminalLaunchCommand(
-  launch: { readonly executable: string; readonly args: readonly string[] },
-  shell: CompletionShell,
-): string {
-  const argv = Buffer.from(JSON.stringify([launch.executable, ...launch.args])).toString("base64");
-  const exec =
-    "import base64,json,os,sys; a=json.loads(base64.b64decode(sys.argv[1])); os.execv(a[0],a)";
-  return `${shell === "powershell" ? "& " : ""}/usr/bin/python3 -IB -c '${exec}' '${argv}'`;
-}
-
 /**
  * Predicts the shell TerminalManager will spawn for the setup terminal. The
  * manager takes `$SHELL` on POSIX and PowerShell on Windows, falling back to
@@ -216,7 +197,6 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const env = yield* HostProcessEnvironment;
   const completionShell = resolveCompletionShell(yield* HostProcessPlatform, env);
-  const setupShell = env.SHELL?.trim() || "/bin/bash";
 
   /**
    * Watches the setup terminal for the completion sentinel. Terminal output is
@@ -362,18 +342,7 @@ export const make = Effect.gen(function* () {
       } as const;
     }
 
-    const launch = yield* officeLaunch(
-      "setup",
-      setupShell,
-      ["-c", script.command],
-      project.id,
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProjectSetupScriptOperationError({ ...errorContext, operation: "admitSetup", cause }),
-      ),
-    );
-    const command = launch ? terminalLaunchCommand(launch, completionShell) : script.command;
+    const command = script.command;
     const terminalId = input.preferredTerminalId ?? `setup-${script.id}`;
     const cwd = input.worktreePath;
     const env = projectScriptRuntimeEnv({

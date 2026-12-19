@@ -8,14 +8,8 @@ import type {
   TurnoverCompletion,
   TurnoverStart,
 } from "../agentMachines/turnoverEvidence.ts";
-import { AgentAdmission } from "../agentMachines/admission.ts";
-import { isCapacityShortage } from "../agentMachines/admissionRefill.ts";
+import { isCapacityShortage } from "../agentMachines/launchCheck.ts";
 import { TurnoverReader } from "../agentMachines/turnoverReport.ts";
-import {
-  readPhaseObservation,
-  type CapacityObservation,
-  type PhaseCapacitySource,
-} from "./managerPhaseCapacity.ts";
 import { agentPushId } from "./agentProtocol.ts";
 
 interface Phase extends Omit<TurnoverAttempt, "attempt"> {
@@ -73,7 +67,8 @@ function wait(p: Phase): TurnoverCompletion["wait"] {
     p.blocker === "No free worker capacity" ||
     p.blocker === "capacity controller: hold" ||
     p.blocker === "capacity controller: unsafe" ||
-    p.blocker === "capacity controller: drain"
+    p.blocker === "capacity controller: drain" ||
+    isCapacityShortage(p.blocker)
   )
     return "capacity";
 }
@@ -93,11 +88,7 @@ function delivery(value: string | null): value is TurnoverCompletion["delivery"]
 
 // Count the scoped journal before joining current owners. A failed join must
 // invalidate a mixed sample instead of silently dropping one handoff.
-export function makeManagerPhaseTurnover(
-  sql: SqlClient.SqlClient,
-  capacitySource?: (completionId: string, requestId: string) => PhaseCapacitySource | undefined,
-  readCapacity?: (typeof AgentAdmission.Service)["phaseCapacitySource"],
-) {
+export function makeManagerPhaseTurnover(sql: SqlClient.SqlClient) {
   const reader = {
     read: ({ destinationId, projects, asOf }) =>
       Effect.gen(function* () {
@@ -222,7 +213,6 @@ export function makeManagerPhaseTurnover(
           return;
         const owners = [];
         const completions: TurnoverCompletion[] = [];
-        const capacityObservations: CapacityObservation[] = [];
         const starts: TurnoverStart[] = [];
         const rows = [];
         for (const p of phases) {
@@ -266,40 +256,6 @@ export function makeManagerPhaseTurnover(
           if (!previous) return;
           owners.push({ projectId: p.projectId, peerProjectId, owner: p.owner });
           const reason = wait(p);
-          const pending = {
-            projectId: p.projectId,
-            peerProjectId,
-            owner: p.owner,
-            assignmentId: p.assignmentId,
-            phaseId: p.phaseId,
-            destinationId,
-            decisionId: p.decisionId,
-            requestId: p.requestId,
-            workerId: p.worker,
-          };
-          const eligible =
-            p.completionDelivery === "original" &&
-            (reason === "capacity" ||
-              (!p.accepted &&
-                !p.requestOccupied &&
-                !reason &&
-                p.adoptedSequence === null &&
-                p.startedAt === null &&
-                isCapacityShortage(p.blocker)));
-          const evidence = eligible
-            ? readCapacity
-              ? yield* readCapacity(pending)
-              : capacitySource?.(p.completionId, p.requestId)
-            : undefined;
-          const observation =
-            evidence && (yield* readPhaseObservation(sql, pending, evidence, asOf));
-          if (
-            observation &&
-            observation.reason === p.blocker &&
-            observation.observedAt >= DateTime.toEpochMillis(DateTime.makeUnsafe(p.completedAt))
-          ) {
-            capacityObservations.push(observation.receipt);
-          }
           completions.push({
             ...previous,
             eventId: p.completionId,
@@ -338,7 +294,6 @@ export function makeManagerPhaseTurnover(
         return {
           destinationId,
           sampledAt: asOf,
-          ...(capacityObservations.length ? { capacityObservations } : {}),
           owners,
           rows,
           completions,
@@ -352,8 +307,6 @@ export function makeManagerPhaseTurnover(
 export const ManagerPhaseTurnoverLive = Layer.effect(
   TurnoverReader,
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const admission = yield* AgentAdmission;
-    return makeManagerPhaseTurnover(sql, undefined, admission.phaseCapacitySource);
+    return makeManagerPhaseTurnover(yield* SqlClient.SqlClient);
   }),
 );

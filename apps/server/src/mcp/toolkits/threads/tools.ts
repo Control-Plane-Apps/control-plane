@@ -1,4 +1,3 @@
-import { PhaseRequest } from "../../../agentMachines/phaseDemand.ts";
 import { followUpPattern, resumeAssignment } from "../../../orchestration/agentProtocol.ts";
 import {
   ManagerBacklogRequirements,
@@ -323,23 +322,7 @@ const PeerReadTool = Tool.make("cp_agent_peer_read", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, false);
 
-const PhaseTool = Tool.make("cp_agent_phase", {
-  description:
-    "Check status for this running turn’s requestId. Before builds, installs or tests reserve additional demand above the existing reservation, listing nested workers separately. Keep phaseId and inputs stable on retries. Start only on reserved:true. Release by requestId and phaseId after confirmed drain. Use a new phaseId for the next phase. Host safeguards and memcap still apply.",
-  parameters: PhaseRequest,
-  success: Schema.Struct({
-    reason: Schema.optionalKey(Schema.String),
-    requestId: Schema.optionalKey(Schema.String),
-    bytes: Schema.optionalKey(Schema.Int),
-    millicores: Schema.optionalKey(Schema.Int),
-    reserved: Schema.optionalKey(Schema.Boolean),
-    released: Schema.optionalKey(Schema.Boolean),
-  }),
-  failure: Schema.Union([McpCapabilityUnavailableError, ThreadSendFailedError]),
-  dependencies,
-});
 export const ThreadsToolkit = Toolkit.make(
-  PhaseTool,
   SubmitBacklogTool,
   SendThreadMessageTool,
   AgentMessageTool,

@@ -2,6 +2,7 @@ import { managerPhases } from "./managerPhases.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
   CommandId,
+  EnvironmentId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -251,20 +252,11 @@ const makeFixture = Effect.gen(function* () {
 it.effect(
   "preserves a scoped Stop issued during a capacity wait across late completion and reactor recovery",
   () => {
-    let available = false;
+    // The worker result reaches the manager first; the launch check then refuses the phase.
+    let refusal: string | null = null;
     const admission = Layer.mock(AgentAdmission)({
-      refill: { notify: Effect.void, retry: (attempt) => attempt },
-      inspect: () =>
-        Effect.sync(() =>
-          available
-            ? {
-                offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
-                peak: { bytes: 1, millicores: 1 },
-              }
-            : { reason: "Capacity held" },
-        ),
-      reserve: () => Effect.succeed(() => Effect.succeed(null)),
-      reconcile: () => Effect.succeed(false),
+      environmentId: EnvironmentId.make("local"),
+      launch: () => Effect.sync(() => refusal),
     });
     return Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -333,6 +325,7 @@ it.effect(
         Effect.gen(function* () {
           yield* f.finishTurn(worker, TurnId.make("worker-turn"), "Finished");
           yield* drain;
+          refusal = "Capacity held";
           yield* f.finishTurn(manager, TurnId.make("manager-turn"), "Result received");
           yield* drain;
           assert.deepStrictEqual(
@@ -341,7 +334,7 @@ it.effect(
           );
           yield* phases.stop(id, "Operator stopped verification");
           assert.deepStrictEqual(yield* phases.waiting(PROJECT), []);
-          available = true;
+          refusal = null;
           // Re-deliver the terminal session with a fresh command ID so the reactor sees it again.
           yield* f.setSession(worker, "ready", null);
           yield* drain;

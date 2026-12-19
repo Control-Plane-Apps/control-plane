@@ -648,7 +648,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.deepStrictEqual(linux.extraResources, [
         ...DESKTOP_EXTRA_RESOURCES,
         ...LINUX_CAPTURE_EXTRA_RESOURCES,
-        { from: "apps/server/dist/linux-owner", to: "linux-owner" },
         { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
       ]);
       assert.deepStrictEqual(win.extraResources, [
@@ -715,8 +714,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       "!**/node_modules/node-pty/third_party/conpty/**/*",
     ]);
     assert.deepStrictEqual(LINUX_FILE_EXCLUSIONS, [
-      "!apps/server/dist/linux-owner",
-      "!apps/server/dist/linux-owner/**/*",
       ...MAC_FILE_EXCLUSIONS,
       "!**/node_modules/node-pty/prebuilds/darwin-*/**/*",
     ]);

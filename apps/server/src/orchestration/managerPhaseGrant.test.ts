@@ -1,5 +1,3 @@
-import { makeCapacityWaits } from "../agentMachines/capacityWaits.ts";
-import { MEMORY_SHORTAGE } from "../agentMachines/admissionRefill.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { makeFakePeer, MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
@@ -35,7 +33,7 @@ import * as HttpRouter from "effect/unstable/http/HttpRouter";
 import * as HttpApi from "effect/unstable/httpapi/HttpApi";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { AgentAdmission } from "../agentMachines/admission.ts";
+import { allowAllAdmission } from "../agentMachines/admission.testHelper.ts";
 import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
@@ -68,15 +66,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-const EngineLayer = BaseEngineLayer.pipe(
-  Layer.provideMerge(
-    Layer.mock(AgentAdmission)({
-      refill: { notify: Effect.void, retry: (attempt) => attempt },
-      reserve: () => Effect.succeed(() => Effect.succeed(null)),
-      reconcile: () => Effect.succeed(false),
-    }),
-  ),
-);
+const EngineLayer = BaseEngineLayer.pipe(Layer.provideMerge(allowAllAdmission()));
 
 const NOW = "2026-09-28T12:00:00.000Z";
 const PROJECT = ProjectId.make("project-personal");
@@ -307,24 +297,22 @@ function offers(now: number, first: number, expires: number): PlacementInputs {
     ]),
   };
 }
-it("selects only fresh approved candidates and honors pinned placement", () => {
-  for (const inputs of [offers(100, 10, 99), offers(100, 0.4, 200)]) {
-    assert.strictEqual(selectLinkedHost(inputs, ["a", "b"], requirements, 100)?.machineId, "b");
-    assert.strictEqual(selectLinkedHost(inputs, ["a"], requirements, 100), null);
-    assert.strictEqual(
-      selectLinkedHost(inputs, ["a", "b"], { ...requirements, capabilities: ["darwin"] }, 100),
-      null,
-    );
-    assert.strictEqual(
-      selectLinkedHost(
-        { ...inputs, settings: { ...inputs.settings, mode: "single", singleMachineId: "a" } },
-        ["a", "b"],
-        requirements,
-        100,
-      ),
-      null,
-    );
-  }
+it("selects only approved candidates and honors pinned placement", () => {
+  const inputs = offers(100, 1, 200);
+  assert.strictEqual(selectLinkedHost(inputs, ["a", "b"], requirements)?.machineId, "b");
+  assert.strictEqual(selectLinkedHost(inputs, ["a"], requirements)?.machineId, "a");
+  assert.strictEqual(
+    selectLinkedHost(inputs, ["a", "b"], { ...requirements, capabilities: ["darwin"] }),
+    null,
+  );
+  assert.strictEqual(
+    selectLinkedHost(
+      { ...inputs, settings: { ...inputs.settings, mode: "single", singleMachineId: "a" } },
+      ["b"],
+      requirements,
+    ),
+    null,
+  );
 });
 
 it.effect("pins a lost linked start across fresh offers, holds, restart and receipt recovery", () =>
@@ -363,15 +351,14 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     );
     assert.deepStrictEqual(yield* phases.waiting(PROJECT), []);
     const now = DateTime.toEpochMillis(yield* DateTime.now);
-    let inputs = offers(now, 10, now - 1);
+    let inputs = offers(now, 1, now + 1000);
     let stored: RemoteAgentRecord | null = null;
     const starts: string[] = [];
     let reconciled = 0;
-    const linkedWaits = makeCapacityWaits();
     const pass = () =>
       linkedBacklog(
         sql,
-        { linkedWaits, placementInputs: () => Effect.succeed(inputs) },
+        { placementInputs: () => Effect.succeed(inputs) },
         {
           homeLabel: Effect.succeed("home"),
           get: () => Effect.succeed(stored ? Option.some(stored) : Option.none()),
@@ -425,28 +412,16 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
       candidates: healthy.candidates.map((c) => ({
         ...c,
         capacity: null,
-        ineligibleReason: MEMORY_SHORTAGE,
-        capacityMeasurement: "Memory shortfall",
+        ineligibleReason: "Not enough memory on b: 2 GB available, 8 GB cushion",
       })),
     };
     yield* pass();
-    const report = linkedWaits.read(sql, "a", new Map([[PROJECT, "peerA"]]));
-    assert.deepStrictEqual(yield* report, [
-      {
-        projectId: PROJECT,
-        assignmentId: grant.assignmentId,
-        phaseId: grant.phaseId,
-        measurement: "Memory shortfall",
-      },
+    assert.deepStrictEqual(starts, []);
+    assert.deepStrictEqual(yield* sql`SELECT blocker FROM manager_phases`, [
+      { blocker: "Waiting for fresh eligible linked capacity" },
     ]);
-    assert.deepStrictEqual(yield* linkedWaits.read(sql, "a", new Map([[PROJECT, "peerB"]])), []);
-    assert.deepStrictEqual(
-      yield* linkedWaits.read(sql, "outside", new Map([[PROJECT, "peerOutside"]])),
-      [],
-    );
     inputs = healthy;
     yield* phases.hold(id, "hold");
-    assert.deepStrictEqual(yield* report, []);
     yield* pass();
     assert.deepStrictEqual(starts, []);
     yield* phases.hold(id, null);

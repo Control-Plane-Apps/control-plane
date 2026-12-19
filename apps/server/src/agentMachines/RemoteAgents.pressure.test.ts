@@ -70,7 +70,7 @@ for (const stop of [false, true]) {
         expect(refused).toEqual([]);
         peer.threads.set(record.threadId, idle);
         const retry = remote.startQueued(queued, idle);
-        expect((yield* Effect.flip(retry)).capacityDeferred).toBe("publication");
+        expect((yield* Effect.flip(retry)).capacityDeferred).toBe(true);
         expect(yield* send).toMatchObject({ queued: true, duplicate: true, messageId });
         expect(refused).toEqual([messageId]);
         const parked = yield* read;

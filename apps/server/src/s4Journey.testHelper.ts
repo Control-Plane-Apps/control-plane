@@ -86,9 +86,8 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
 const EngineLayer = BaseEngineLayer.pipe(
   Layer.provideMerge(
     Layer.mock(AgentAdmission)({
-      refill: { notify: Effect.void, retry: (attempt) => attempt },
-      reserve: () => Effect.succeed(() => Effect.succeed(null)),
-      reconcile: () => Effect.succeed(false),
+      environmentId: EnvironmentId.make("s4-journey"),
+      launch: () => Effect.succeed(null),
     }),
   ),
 );

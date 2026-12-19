@@ -10,7 +10,6 @@ import {
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
-import { AutomaticCheckout, officeHost } from "../../agentMachines/officeLaunch.ts";
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
   linkedResultInput,
@@ -619,14 +618,12 @@ const make = Effect.gen(function* () {
     });
     // A directory deleted without `git worktree remove` leaves an admin entry
     // that makes `git worktree add` refuse the path; prune clears it.
-    const guarded = yield* officeHost;
     yield* gitWorkflow.pruneWorktrees({ cwd }).pipe(
       Effect.andThen(() =>
         gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath }),
       ),
-      Effect.provideService(AutomaticCheckout, { projectId: thread.projectId }),
       Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause) || guarded
+        Cause.hasInterruptsOnly(cause)
           ? Effect.failCause(cause)
           : Effect.logWarning("provider command reactor failed to recreate worktree", {
               threadId: thread.id,

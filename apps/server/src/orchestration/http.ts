@@ -6,7 +6,6 @@ import {
 } from "../agentMachines/linkToken.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
-import { CapacityMeasurement } from "../agentMachines/admissionRefill.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
 import {
   type AgentWorkloadEstimate,
@@ -394,21 +393,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             ...(estimate ? { estimate } : {}),
             ...(selection && readiness.provider ? { modelSelection: selection } : {}),
           };
-          // Model resolution follows placement. The turn still reserves capacity at dispatch.
+          // Model resolution follows placement. The turn checks capacity again at dispatch.
           if (args.payload.purpose === "model") return result;
-          const observed: { value?: string } = {};
-          const capacity = yield* inspect(
-            project.value.id,
-            estimate,
-            holder &&
-              LINK_HOLDER_ID_PATTERN.test(holder) &&
-              args.payload.linkedRequestId &&
-              readiness.checkout &&
-              readiness.provider &&
-              selection
-              ? { homeId: holder, requestId: args.payload.linkedRequestId }
-              : undefined,
-          ).pipe(Effect.provideService(CapacityMeasurement, observed));
+          const capacity = yield* inspect(project.value.id, estimate);
           return "offer" in capacity
             ? {
                 ...result,
@@ -418,11 +405,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
                   architecture: yield* HostProcessArchitecture,
                 },
               }
-            : {
-                ...result,
-                capacityReason: capacity.reason,
-                ...(observed.value ? { capacityMeasurement: observed.value } : {}),
-              };
+            : { ...result, capacityReason: capacity.reason };
         }),
       )
       .handle(

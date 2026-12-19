@@ -12,7 +12,6 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as NodeCrypto from "node:crypto";
 import {
-  type AgentCapacityWait,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   supportsAssistantStatusActions,
@@ -89,8 +88,7 @@ import { normalizeMachineLabel, type PlacementCandidate } from "./placement.ts";
 import { TurnoverReader, turnoverForReport } from "./turnoverReport.ts";
 import { buildNativeReport } from "./nativeActivity.ts";
 import { matchPeerProject, type ProjectMatch } from "./projectMatch.ts";
-import { makeCapacityWaits } from "./capacityWaits.ts";
-import { AgentAdmission, inspectAdmission, type Offer } from "./admission.ts";
+import { inspectAdmission, type Offer } from "./admission.ts";
 import { isThreadBusy } from "./remoteAgentState.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
@@ -140,10 +138,6 @@ export interface PlacementInputs {
 }
 
 export interface AgentMachinesShape {
-  readonly linkedWaits?: ReturnType<typeof makeCapacityWaits>;
-  readonly localWaits?: (
-    projects: readonly string[],
-  ) => Effect.Effect<readonly AgentCapacityWait[]>;
   readonly syncClaudePlans?: Effect.Effect<void>;
   readonly manage: (
     input: AgentMachinesInput,
@@ -505,17 +499,6 @@ const make = Effect.gen(function* () {
     });
 
   const inspect = yield* inspectAdmission;
-  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
-  const linkedWaits = makeCapacityWaits();
-  const localWaits = (projects: readonly string[]) =>
-    Effect.gen(function* () {
-      if (!admission?.refill.waits?.active()) return [];
-      return yield* admission.refill.waits.read(
-        sql,
-        yield* environment.getEnvironmentId,
-        new Map(projects.map((id) => [id, id])),
-      );
-    });
 
   const ineligibleReason = (match: ProjectMatch, projectTitle: string): string | null => {
     switch (match.kind) {
@@ -762,14 +745,6 @@ const make = Effect.gen(function* () {
         } satisfies AgentMachineStatus;
       }
       const { snapshot, atMs, reportedAt, report, resources } = outcome.success;
-      const linked =
-        report && linkedWaits.active()
-          ? yield* linkedWaits.read(
-              sql,
-              machineId,
-              new Map(report.projects.map((p) => [p.projectId, p.peerProjectId])),
-            )
-          : [];
       const turnover =
         report && turnoverReader
           ? yield* turnoverForReport(turnoverReader, machineId, report.projects, atMs)
@@ -787,9 +762,6 @@ const make = Effect.gen(function* () {
                 ...report.activity,
                 reportedAt,
                 ...resources,
-                ...(linked.length
-                  ? { capacityWaits: [...(resources?.capacityWaits ?? []), ...linked] }
-                  : {}),
                 ...(turnover && { turnover }),
               },
             }
@@ -2048,8 +2020,6 @@ const make = Effect.gen(function* () {
         ),
       ),
     workspace,
-    linkedWaits,
-    localWaits,
     placementInputs,
     shell,
     thread: (machineId, threadId, turnLimit, beforeCursor) =>

@@ -847,7 +847,6 @@ describe("DatabaseRetention", () => {
         yield* seedProject(sql, "proj-pins", oldIso);
         const pinnedIds = [
           "t-pin-runtime",
-          "t-pin-admission",
           "t-pin-approval",
           "t-pin-user-input",
           "t-pin-rotation",
@@ -882,13 +881,6 @@ describe("DatabaseRetention", () => {
             thread_id, provider_name, adapter_key, runtime_mode, status, last_seen_at
           )
           VALUES ('t-pin-runtime', 'claudeAgent', 'claudeAgent', 'full-access', 'running', ${nowIso})
-        `;
-        // 2. agent_admission
-        yield* sql`
-          INSERT INTO agent_admission (
-            thread_id, request_id, peak_bytes, peak_millicores, running
-          )
-          VALUES ('t-pin-admission', 'adm-req-1', 1024, 500, 1)
         `;
         // 3. pending_approval
         yield* sql`

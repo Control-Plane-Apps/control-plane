@@ -10,7 +10,6 @@
  * archive stem):
  *
  *   t3 | t3.exe          the single-executable
- *   linux-owner/         optional offline Office integration files (Linux only)
  *   client/              web app served by the server
  *   resource-monitor/    per-platform Rust helper, same paths as the npm package
  *   node_modules/        runtime externals (node-pty, msgpackr-extract, fff)
@@ -517,16 +516,6 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     arch: input.arch,
     version: input.version,
   });
-
-  if (input.platform === "linux") {
-    yield* runCommand(
-      ChildProcess.make(process.execPath, [
-        path.join(repoRoot, "scripts/stage-linux-owner.mjs"),
-        contentDir,
-      ]),
-      "stage Linux owner",
-    );
-  }
 
   const executablePath = path.join(contentDir, executableName);
   if (input.platform === "mac") {
