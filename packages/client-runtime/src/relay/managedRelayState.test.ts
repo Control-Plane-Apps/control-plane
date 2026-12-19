@@ -10,12 +10,15 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { afterEach, vi } from "vite-plus/test";
 
 import { DPOP_UNKNOWN_HINT } from "./errorPresentation.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import {
+  awaitManagedRelaySessionReady,
+  beginManagedRelaySessionBootstrap,
   createManagedRelayQueryManager,
   createManagedRelaySession,
   deregisterManagedRelayEnvironment,
@@ -23,6 +26,7 @@ import {
   type ManagedRelayQueryEvent,
   ManagedRelaySessionError,
   managedRelaySessionAtom,
+  managedRelaySessionBootstrapAtom,
   readManagedRelaySnapshotState,
   setManagedRelaySession,
 } from "./managedRelayState.ts";
@@ -446,4 +450,101 @@ describe("createManagedRelayQueryManager", () => {
       );
     });
   });
+
+  it.effect("returns immediately from awaitManagedRelaySessionReady when bootstrap is ready", () =>
+    Effect.gen(function* () {
+      expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("ready");
+      expect(yield* awaitManagedRelaySessionReady(registry)).toBeNull();
+
+      setManagedRelaySession(registry, {
+        accountId: "account-1",
+        readClerkToken: () => Promise.resolve("token-1"),
+      });
+      beginManagedRelaySessionBootstrap(registry);
+      expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("ready");
+      expect((yield* awaitManagedRelaySessionReady(registry))?.accountId).toBe("account-1");
+    }),
+  );
+
+  it.effect(
+    "waits for pending bootstrap to hydrate without emitting a spurious account change",
+    () =>
+      Effect.gen(function* () {
+        beginManagedRelaySessionBootstrap(registry);
+        expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("pending");
+
+        const changes = yield* managedRelayAccountChanges(registry).pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.promise(() =>
+          vi.waitFor(() => {
+            expect(
+              registry.getNodes().get(managedRelaySessionAtom)?.listeners.size,
+            ).toBeGreaterThan(0);
+          }),
+        );
+        const pending = yield* awaitManagedRelaySessionReady(registry).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        setManagedRelaySession(registry, {
+          accountId: "account-1",
+          readClerkToken: () => Promise.resolve("token-1"),
+        });
+        const hydrated = yield* Fiber.join(pending);
+        expect(hydrated?.accountId).toBe("account-1");
+        expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("ready");
+
+        // A later sign-out still emits an account change after initial hydration.
+        setManagedRelaySession(registry, null);
+        expect(Array.from(yield* Fiber.join(changes))).toEqual([null]);
+      }),
+  );
+
+  it.effect("settles pending bootstrap immediately when the account resolves signed out", () =>
+    Effect.gen(function* () {
+      beginManagedRelaySessionBootstrap(registry);
+      const pending = yield* awaitManagedRelaySessionReady(registry).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+
+      setManagedRelaySession(registry, null);
+      expect(yield* Fiber.join(pending)).toBeNull();
+      expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("ready");
+    }),
+  );
+
+  it.effect(
+    "times out a stalled bootstrap and allows late hydration to emit an account change",
+    () =>
+      Effect.gen(function* () {
+        beginManagedRelaySessionBootstrap(registry);
+        const changes = yield* managedRelayAccountChanges(registry).pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.promise(() =>
+          vi.waitFor(() => {
+            expect(
+              registry.getNodes().get(managedRelaySessionAtom)?.listeners.size,
+            ).toBeGreaterThan(0);
+          }),
+        );
+        const pending = yield* awaitManagedRelaySessionReady(registry, { timeoutMs: 1_000 }).pipe(
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(pending)).toBeNull();
+        expect(registry.get(managedRelaySessionBootstrapAtom)).toBe("ready");
+
+        setManagedRelaySession(registry, {
+          accountId: "account-late",
+          readClerkToken: () => Promise.resolve("late-token"),
+        });
+        expect(Array.from(yield* Fiber.join(changes))).toEqual(["account-late"]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

@@ -1,6 +1,11 @@
 import { ClerkProvider, useAuth } from "@clerk/expo";
 import { tokenCache } from "@clerk/expo/token-cache";
-import { ManagedRelay, setManagedRelaySession } from "@t3tools/client-runtime/relay";
+import {
+  beginManagedRelaySessionBootstrap,
+  finishManagedRelaySessionBootstrap,
+  ManagedRelay,
+  setManagedRelaySession,
+} from "@t3tools/client-runtime/relay";
 import {
   reportAtomCommandResult,
   settleAsyncResult,
@@ -8,7 +13,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -162,6 +167,9 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
       })();
       accountTransitionRef.current = activation;
       void settlePromise(() => activation).then((result) => {
+        if (result._tag !== "Success" && !cancelled) {
+          finishManagedRelaySessionBootstrap(appAtomRegistry);
+        }
         reportAtomCommandResult(result, { label: "cloud account activation" });
       });
     };
@@ -204,6 +212,15 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
   const publishableKey = config.clerk.publishableKey;
   const relayUrl = config.relay.url;
   const cloudEnabled = hasCloudPublicConfig();
+  // Mark cold-start cloud auth hydration pending synchronously on initial mount
+  // before child components mount and start relay supervisors, so relay
+  // connections wait cleanly for Clerk instead of failing with ConnectionBlockedError.
+  useState(() => {
+    if (cloudEnabled && publishableKey && relayUrl) {
+      beginManagedRelaySessionBootstrap(appAtomRegistry);
+    }
+    return true;
+  });
 
   useEffect(() => {
     if (!cloudEnabled || !publishableKey || !relayUrl) {
