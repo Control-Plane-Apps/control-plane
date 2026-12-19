@@ -1,13 +1,17 @@
 import type {
   OrchestrationEvent,
   OrchestrationProject,
+  OrchestrationProposedPlan,
   OrchestrationReadModel,
+  OrchestrationThreadActivity,
+  ProjectId,
   ThreadId,
   ThreadLinkedPullRequest,
   ThreadPullRequestKey,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import {
+  isAgentPushMessageId,
   isImportedAgentSessionMessageId,
   OrchestrationCheckpointSummary,
   OrchestrationMessage,
@@ -29,6 +33,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 
+import { isPeerDelivery } from "./agentPeers.ts";
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
 import {
   MessageSentPayloadSchema,
@@ -61,9 +66,18 @@ import {
 import { withStatus } from "./statusDecider.ts";
 import { withTask } from "./taskDecider.ts";
 
-type ThreadPatch = Partial<Omit<OrchestrationThread, "id" | "projectId">>;
+type ProjectionMode = "full" | "command";
+
 const MAX_THREAD_MESSAGES = 2_000;
 const MAX_THREAD_CHECKPOINTS = 500;
+const MAX_THREAD_PROPOSED_PLANS = 200;
+
+const MAX_COMMAND_THREAD_MESSAGES = 32;
+const MAX_COMMAND_THREAD_CHECKPOINTS = 64;
+const MAX_COMMAND_THREAD_PROPOSED_PLANS = 200;
+const MAX_COMMAND_HANDOFF_RELEASES = 16;
+
+const HANDOFF_RELEASE_ID_PREFIX = "cp-handoff-release:";
 
 // Async questions can stay open while the agent produces more activity.
 // Match the database snapshot's pending-question retention.
@@ -91,6 +105,257 @@ function retainThreadActivities(activities: OrchestrationThread["activities"]) {
       // setup script can outlast a chatty first turn.
       activity.kind === WORKTREE_SETUP_ACTIVITY_KIND,
   );
+}
+
+function isStaleRequestFailureDetail(payload: Record<string, unknown> | null): boolean {
+  const detail = typeof payload?.detail === "string" ? payload.detail.toLowerCase() : null;
+  if (detail === null) return false;
+  return (
+    detail.includes("stale pending approval request") ||
+    detail.includes("unknown pending approval request") ||
+    detail.includes("unknown pending permission request") ||
+    detail.includes("stale pending user-input request") ||
+    detail.includes("unknown pending user-input request") ||
+    detail.includes("unknown pending user input request") ||
+    detail.includes("unknown pending codex user input request")
+  );
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return Predicate.isObject(value) ? (value as Record<string, unknown>) : null;
+}
+
+function retainCommandThreadMessages(
+  messages: ReadonlyArray<OrchestrationMessage>,
+): ReadonlyArray<OrchestrationMessage> {
+  let lastReleaseIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (
+      message.role === "user" &&
+      !isPeerDelivery(message.id) &&
+      !isAgentPushMessageId(message.id)
+    ) {
+      lastReleaseIndex = index;
+      break;
+    }
+  }
+
+  const recentStart = Math.max(0, messages.length - MAX_COMMAND_THREAD_MESSAGES);
+  const retained: OrchestrationMessage[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    const isPending = message.turnId === null;
+    const inActivePeerWindow =
+      lastReleaseIndex === -1 ? isPeerDelivery(message.id) : index >= lastReleaseIndex;
+    if (!isPending && !inActivePeerWindow && index < recentStart) {
+      continue;
+    }
+
+    // Peer delivery text and source are only needed while pending adoption or
+    // inside the active peer budget window (after the latest normal user turn).
+    if (
+      !isPending &&
+      !inActivePeerWindow &&
+      (message.text.length > 0 || message.source !== undefined)
+    ) {
+      retained.push({
+        id: message.id,
+        role: message.role,
+        text: "",
+        turnId: message.turnId,
+        streaming: false,
+        createdAt: message.createdAt,
+        updatedAt: message.updatedAt,
+      });
+      continue;
+    }
+
+    retained.push(message);
+  }
+  return retained;
+}
+
+function projectCommandThreadMessage(
+  thread: OrchestrationThread,
+  event: OrchestrationEvent,
+  payload: Schema.Schema.Type<typeof MessageSentPayloadSchema>,
+): ReadonlyArray<OrchestrationMessage> {
+  // Imported transcripts and non-user (assistant/system) messages are never
+  // consulted by command invariants at runtime (and startup command snapshots
+  // already start with messages: []).
+  if (event.metadata?.historyImport === true || payload.role !== "user") {
+    return thread.messages;
+  }
+
+  const peerDelivery = isPeerDelivery(payload.messageId);
+  const existingIndex = thread.messages.findIndex((entry) => entry.id === payload.messageId);
+  let nextMessages: OrchestrationMessage[];
+
+  if (existingIndex !== -1) {
+    const existing = thread.messages[existingIndex]!;
+    const nextText = peerDelivery
+      ? payload.streaming
+        ? `${existing.text}${payload.text}`
+        : payload.text.length > 0
+          ? payload.text
+          : existing.text
+      : "";
+    const nextSource = peerDelivery ? (payload.source ?? existing.source) : undefined;
+    const updated: OrchestrationMessage = {
+      id: existing.id,
+      role: "user",
+      text: nextText,
+      ...(nextSource !== undefined ? { source: nextSource } : {}),
+      turnId: payload.turnId,
+      streaming: false,
+      createdAt: existing.createdAt,
+      updatedAt: payload.updatedAt,
+    };
+    nextMessages = thread.messages.slice();
+    nextMessages[existingIndex] = updated;
+  } else {
+    const created: OrchestrationMessage = {
+      id: payload.messageId,
+      role: "user",
+      text: peerDelivery ? payload.text : "",
+      ...(peerDelivery && payload.source !== undefined ? { source: payload.source } : {}),
+      turnId: payload.turnId,
+      streaming: false,
+      createdAt: payload.createdAt,
+      updatedAt: payload.updatedAt,
+    };
+    nextMessages = [...thread.messages, created];
+  }
+
+  return retainCommandThreadMessages(nextMessages);
+}
+
+function projectCommandThreadActivity(
+  thread: OrchestrationThread,
+  activity: OrchestrationThreadActivity,
+): ReadonlyArray<OrchestrationThreadActivity> {
+  const payload = asRecord(activity.payload);
+
+  if (activity.kind === "approval.requested" || activity.kind === "user-input.requested") {
+    const requestId = typeof payload?.requestId === "string" ? payload.requestId : null;
+    const responseMode =
+      typeof payload?.responseMode === "string" ? payload.responseMode : undefined;
+    const leanActivity: OrchestrationThreadActivity = {
+      id: activity.id,
+      tone: activity.tone,
+      kind: activity.kind,
+      summary: "",
+      payload:
+        requestId !== null
+          ? {
+              requestId,
+              ...(responseMode !== undefined ? { responseMode } : {}),
+            }
+          : {},
+      turnId: activity.turnId,
+      ...(activity.sequence !== undefined ? { sequence: activity.sequence } : {}),
+      createdAt: activity.createdAt,
+    };
+    return [
+      ...thread.activities.filter((entry) => entry.id !== leanActivity.id),
+      leanActivity,
+    ].toSorted(compareThreadActivities);
+  }
+
+  if (
+    activity.kind === "approval.resolved" ||
+    activity.kind === "user-input.resolved" ||
+    ((activity.kind === "provider.approval.respond.failed" ||
+      activity.kind === "provider.user-input.respond.failed") &&
+      isStaleRequestFailureDetail(payload))
+  ) {
+    const requestId = typeof payload?.requestId === "string" ? payload.requestId : null;
+    if (requestId === null || thread.activities.length === 0) {
+      return thread.activities;
+    }
+    let removed = false;
+    const remaining = thread.activities.filter((entry) => {
+      if (entry.kind !== "approval.requested" && entry.kind !== "user-input.requested") {
+        return true;
+      }
+      const entryPayload = asRecord(entry.payload);
+      if (entryPayload?.requestId === requestId) {
+        removed = true;
+        return false;
+      }
+      return true;
+    });
+    return removed ? remaining : thread.activities;
+  }
+
+  if (activity.kind === "agent.handoff.fenced" || activity.kind === "agent.handoff.held") {
+    const leanActivity: OrchestrationThreadActivity = {
+      id: activity.id,
+      tone: activity.tone,
+      kind: activity.kind,
+      summary: "",
+      payload: activity.payload,
+      turnId: activity.turnId,
+      ...(activity.sequence !== undefined ? { sequence: activity.sequence } : {}),
+      createdAt: activity.createdAt,
+    };
+    return [
+      ...thread.activities.filter((entry) => entry.id !== leanActivity.id),
+      leanActivity,
+    ].toSorted(compareThreadActivities);
+  }
+
+  if (activity.kind === "agent.handoff.released") {
+    const waitId = activity.id.startsWith(HANDOFF_RELEASE_ID_PREFIX)
+      ? activity.id.slice(HANDOFF_RELEASE_ID_PREFIX.length)
+      : null;
+    const leanRelease: OrchestrationThreadActivity = {
+      id: activity.id,
+      tone: activity.tone,
+      kind: activity.kind,
+      summary: "",
+      payload: {},
+      turnId: null,
+      ...(activity.sequence !== undefined ? { sequence: activity.sequence } : {}),
+      createdAt: activity.createdAt,
+    };
+    const filtered = thread.activities.filter((entry) => {
+      if (entry.id === leanRelease.id) return false;
+      if (
+        waitId !== null &&
+        (entry.kind === "agent.handoff.fenced" || entry.kind === "agent.handoff.held")
+      ) {
+        const entryPayload = asRecord(entry.payload);
+        if (entryPayload?.waitId === waitId) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const sorted = [...filtered, leanRelease].toSorted(compareThreadActivities);
+    let releaseCount = 0;
+    for (const entry of sorted) {
+      if (entry.kind === "agent.handoff.released") {
+        releaseCount += 1;
+      }
+    }
+    if (releaseCount <= MAX_COMMAND_HANDOFF_RELEASES) {
+      return sorted;
+    }
+    let toDrop = releaseCount - MAX_COMMAND_HANDOFF_RELEASES;
+    return sorted.filter((entry) => {
+      if (toDrop > 0 && entry.kind === "agent.handoff.released") {
+        toDrop -= 1;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  // All other activity kinds (tool calls, reasoning, context, errors, etc.)
+  // are never inspected by command invariants.
+  return thread.activities;
 }
 
 function checkpointStatusToLatestTurnState(status: "ready" | "missing" | "error") {
@@ -122,26 +387,18 @@ function settledTurnStateForSessionStatus(
   }
 }
 
-function updateThread(
-  threads: ReadonlyArray<OrchestrationThread>,
-  threadId: ThreadId,
-  patch: ThreadPatch,
-): OrchestrationThread[] {
-  return threads.map((thread) => (thread.id === threadId ? { ...thread, ...patch } : thread));
-}
-
 /** Patch that swaps a thread's links and re-derives the legacy single-PR field from them. */
 function pullRequestsPatch(
   thread: Pick<OrchestrationThread, "projectId">,
   pullRequests: ReadonlyArray<ThreadPullRequestLink>,
-  projects: OrchestrationReadModel["projects"],
+  project: OrchestrationProject | undefined,
 ): Pick<OrchestrationThread, "pullRequests" | "linkedPullRequest"> {
   return {
     pullRequests,
     linkedPullRequest: legacyLinkedPullRequestOf(
       pullRequests,
       thread.projectId,
-      projects.find((project) => project.id === thread.projectId)?.repositoryIdentity,
+      project?.repositoryIdentity,
     ),
   };
 }
@@ -318,23 +575,36 @@ function compareThreadActivities(
   return left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id);
 }
 
-export function createEmptyReadModel(nowIso: string): OrchestrationReadModel {
-  return {
-    snapshotSequence: 0,
-    projects: [],
-    threads: [],
-    updatedAt: nowIso,
-  };
+interface ReadModelLookup {
+  readonly getProject: (projectId: ProjectId) => OrchestrationProject | undefined;
+  readonly getThread: (threadId: ThreadId) => OrchestrationThread | undefined;
+  readonly getTasks: () => OrchestrationReadModel["tasks"];
+  readonly getTaskIntents: () => OrchestrationReadModel["taskIntents"];
 }
 
-export function projectEvent(
-  model: OrchestrationReadModel,
+interface ReadModelPatch {
+  readonly snapshotSequence: number;
+  readonly updatedAt: string;
+  readonly project?: OrchestrationProject;
+  readonly thread?: OrchestrationThread;
+  readonly tasks?: OrchestrationReadModel["tasks"];
+  readonly taskIntents?: OrchestrationReadModel["taskIntents"];
+}
+
+function reduceOrchestrationEvent(
+  lookup: ReadModelLookup,
   event: OrchestrationEvent,
-): Effect.Effect<OrchestrationReadModel, OrchestrationProjectorDecodeError> {
-  if (event.type === "thread.history-restored")
-    return projectEvent(model, { ...event.payload.event, sequence: event.sequence });
-  const nextBase: OrchestrationReadModel = {
-    ...model,
+  mode: ProjectionMode,
+): Effect.Effect<ReadModelPatch, OrchestrationProjectorDecodeError> {
+  if (event.type === "thread.history-restored") {
+    return reduceOrchestrationEvent(
+      lookup,
+      { ...event.payload.event, sequence: event.sequence },
+      mode,
+    );
+  }
+
+  const basePatch: ReadModelPatch = {
     snapshotSequence: event.sequence,
     updatedAt: event.occurredAt,
   };
@@ -343,8 +613,7 @@ export function projectEvent(
     case "project.created":
       return decodeForEvent(ProjectCreatedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => {
-          const existing = nextBase.projects.find((entry) => entry.id === payload.projectId);
-          const nextProject = {
+          const nextProject: OrchestrationProject = {
             id: payload.projectId,
             title: payload.title,
             workspaceRoot: payload.workspaceRoot,
@@ -360,68 +629,63 @@ export function projectEvent(
             updatedAt: payload.updatedAt,
             deletedAt: null,
           };
-
           return {
-            ...nextBase,
-            projects: existing
-              ? nextBase.projects.map((entry) =>
-                  entry.id === payload.projectId ? nextProject : entry,
-                )
-              : [...nextBase.projects, nextProject],
+            ...basePatch,
+            project: nextProject,
           };
         }),
       );
 
     case "project.meta-updated":
       return decodeForEvent(ProjectMetaUpdatedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          projects: nextBase.projects.map((project) =>
-            project.id === payload.projectId
-              ? {
-                  ...project,
-                  ...(payload.title !== undefined ? { title: payload.title } : {}),
-                  ...(payload.workspaceRoot !== undefined
-                    ? { workspaceRoot: payload.workspaceRoot }
-                    : {}),
-                  ...(payload.defaultModelSelection !== undefined
-                    ? { defaultModelSelection: payload.defaultModelSelection }
-                    : {}),
-                  ...(payload.defaultThreadEnvMode !== undefined
-                    ? { defaultThreadEnvMode: payload.defaultThreadEnvMode }
-                    : {}),
-                  ...(payload.autoPull !== undefined ? { autoPull: payload.autoPull } : {}),
-                  ...(payload.faviconPath !== undefined
-                    ? { faviconPath: payload.faviconPath }
-                    : {}),
-                  ...(payload.mark !== undefined ? { mark: payload.mark } : {}),
-                  ...(payload.projectIcon !== undefined
-                    ? { projectIcon: payload.projectIcon }
-                    : {}),
-                  ...(payload.orderKey !== undefined ? { orderKey: payload.orderKey } : {}),
-                  ...(payload.scripts !== undefined ? { scripts: payload.scripts } : {}),
-                  ...(payload.assistant !== undefined ? { assistant: payload.assistant } : {}),
-                  updatedAt: payload.updatedAt,
-                }
-              : project,
-          ),
-        })),
+        Effect.map((payload) => {
+          const project = lookup.getProject(payload.projectId);
+          if (!project) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            project: {
+              ...project,
+              ...(payload.title !== undefined ? { title: payload.title } : {}),
+              ...(payload.workspaceRoot !== undefined
+                ? { workspaceRoot: payload.workspaceRoot }
+                : {}),
+              ...(payload.defaultModelSelection !== undefined
+                ? { defaultModelSelection: payload.defaultModelSelection }
+                : {}),
+              ...(payload.defaultThreadEnvMode !== undefined
+                ? { defaultThreadEnvMode: payload.defaultThreadEnvMode }
+                : {}),
+              ...(payload.autoPull !== undefined ? { autoPull: payload.autoPull } : {}),
+              ...(payload.faviconPath !== undefined ? { faviconPath: payload.faviconPath } : {}),
+              ...(payload.mark !== undefined ? { mark: payload.mark } : {}),
+              ...(payload.projectIcon !== undefined ? { projectIcon: payload.projectIcon } : {}),
+              ...(payload.orderKey !== undefined ? { orderKey: payload.orderKey } : {}),
+              ...(payload.scripts !== undefined ? { scripts: payload.scripts } : {}),
+              ...(payload.assistant !== undefined ? { assistant: payload.assistant } : {}),
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "project.deleted":
       return decodeForEvent(ProjectDeletedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          projects: nextBase.projects.map((project) =>
-            project.id === payload.projectId
-              ? {
-                  ...project,
-                  deletedAt: payload.deletedAt,
-                  updatedAt: payload.deletedAt,
-                }
-              : project,
-          ),
-        })),
+        Effect.map((payload) => {
+          const project = lookup.getProject(payload.projectId);
+          if (!project) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            project: {
+              ...project,
+              deletedAt: payload.deletedAt,
+              updatedAt: payload.deletedAt,
+            },
+          };
+        }),
       );
 
     case "project.schedule-run-recorded":
@@ -431,58 +695,62 @@ export function projectEvent(
         event.type,
         "payload",
       ).pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
+        Effect.map((payload) => {
+          const project = lookup.getProject(payload.projectId);
+          if (!project || project.assistant == null) {
+            return basePatch;
+          }
           // The Project's updatedAt stays, so a run never reorders the sidebar.
-          projects: nextBase.projects.map((project) =>
-            project.id === payload.projectId && project.assistant != null
-              ? {
-                  ...project,
-                  assistant: {
-                    ...project.assistant,
-                    scheduleRuns: {
-                      ...project.assistant.scheduleRuns,
-                      [payload.scheduleId]: payload.run,
-                    },
-                  },
-                }
-              : project,
-          ),
-        })),
+          return {
+            ...basePatch,
+            project: {
+              ...project,
+              assistant: {
+                ...project.assistant,
+                scheduleRuns: {
+                  ...project.assistant.scheduleRuns,
+                  [payload.scheduleId]: payload.run,
+                },
+              },
+            },
+          };
+        }),
       );
 
     case "project.status-updated":
       return decodeForEvent(ProjectStatusUpdatedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
+        Effect.map((payload) => {
+          const project = lookup.getProject(payload.projectId);
+          if (!project || project.assistant == null) {
+            return basePatch;
+          }
           // The Project's updatedAt stays, so a status write never reorders the sidebar.
-          projects: nextBase.projects.map((project) =>
-            project.id === payload.projectId && project.assistant != null
-              ? {
-                  ...project,
-                  assistant: withStatus(project.assistant, payload.statusId, payload.status),
-                }
-              : project,
-          ),
-        })),
+          return {
+            ...basePatch,
+            project: {
+              ...project,
+              assistant: withStatus(project.assistant, payload.statusId, payload.status),
+            },
+          };
+        }),
       );
 
     case "task.updated":
       return decodeForEvent(TaskRecordUpdatedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => ({
-          ...nextBase,
-          tasks: withTask(nextBase.tasks, payload.taskId, payload.task),
+          ...basePatch,
+          tasks: withTask(lookup.getTasks(), payload.taskId, payload.task),
         })),
       );
 
     case "task.intent-updated":
       return decodeForEvent(TaskIntentUpdatedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => {
-          const others = (nextBase.taskIntents ?? []).filter(
+          const others = (lookup.getTaskIntents() ?? []).filter(
             (intent) => intent.horizon !== payload.horizon || intent.startsOn !== payload.startsOn,
           );
           return {
-            ...nextBase,
+            ...basePatch,
             taskIntents: payload.intent === null ? others : [...others, payload.intent],
           };
         }),
@@ -528,168 +796,252 @@ export function projectEvent(
           event.type,
           "thread",
         );
-        const existing = nextBase.threads.find((entry) => entry.id === thread.id);
         return {
-          ...nextBase,
-          threads: existing
-            ? nextBase.threads.map((entry) => (entry.id === thread.id ? thread : entry))
-            : [...nextBase.threads, thread],
+          ...basePatch,
+          thread,
         };
       });
 
     case "thread.deleted":
       return decodeForEvent(ThreadDeletedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            deletedAt: payload.deletedAt,
-            updatedAt: payload.deletedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              deletedAt: payload.deletedAt,
+              updatedAt: payload.deletedAt,
+              ...(mode === "command"
+                ? {
+                    messages: [],
+                    activities: [],
+                    checkpoints: [],
+                    proposedPlans: [],
+                  }
+                : {}),
+            },
+          };
+        }),
       );
 
     case "thread.archived":
       return decodeForEvent(ThreadArchivedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            archivedAt: payload.archivedAt,
-            titleRegeneration: null,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              archivedAt: payload.archivedAt,
+              titleRegeneration: null,
+              updatedAt: payload.updatedAt,
+              ...(mode === "command"
+                ? {
+                    messages: [],
+                    activities: [],
+                    checkpoints: [],
+                  }
+                : {}),
+            },
+          };
+        }),
       );
 
     case "thread.unarchived":
       return decodeForEvent(ThreadUnarchivedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            archivedAt: null,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              archivedAt: null,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.settled":
       return decodeForEvent(ThreadSettledPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            settledOverride: "settled",
-            settledAt: payload.settledAt,
-            unsettledAt: null,
-            activeOrderKey: null,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              settledOverride: "settled",
+              settledAt: payload.settledAt,
+              unsettledAt: null,
+              activeOrderKey: null,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.unsettled":
       return decodeForEvent(ThreadUnsettledPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => {
-          const existing = nextBase.threads.find((thread) => thread.id === payload.threadId);
+          const existing = lookup.getThread(payload.threadId);
+          if (!existing) {
+            return basePatch;
+          }
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...existing,
               settledOverride: payload.reason === "user" ? "active" : null,
               settledAt: null,
               // Re-entry stamp for active-list ordering. A thread already
               // pinned active keeps its stamp: the activity reset that clears
               // the pin is not a re-entry and must not reorder the list.
               unsettledAt:
-                existing?.settledOverride === "active"
+                existing.settledOverride === "active"
                   ? (existing.unsettledAt ?? null)
                   : payload.updatedAt,
               updatedAt: payload.updatedAt,
-            }),
+            },
           };
         }),
       );
 
     case "thread.snoozed":
       return decodeForEvent(ThreadSnoozedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            snoozedUntil: payload.snoozedUntil,
-            snoozedAt: payload.snoozedAt,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              snoozedUntil: payload.snoozedUntil,
+              snoozedAt: payload.snoozedAt,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.unsnoozed":
       return decodeForEvent(ThreadUnsnoozedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            snoozedUntil: null,
-            snoozedAt: null,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              snoozedUntil: null,
+              snoozedAt: null,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.pinned":
       return decodeForEvent(ThreadPinnedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            pinnedAt: payload.pinnedAt,
-            ...(payload.pinOrderKey !== undefined ? { pinOrderKey: payload.pinOrderKey } : {}),
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              pinnedAt: payload.pinnedAt,
+              ...(payload.pinOrderKey !== undefined ? { pinOrderKey: payload.pinOrderKey } : {}),
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.unpinned":
       return decodeForEvent(ThreadUnpinnedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            pinnedAt: null,
-            // Unpin clears the slot: re-pinning is "pin again", not "restore
-            // an ancient position".
-            pinOrderKey: null,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              pinnedAt: null,
+              // Unpin clears the slot: re-pinning is "pin again", not "restore
+              // an ancient position".
+              pinOrderKey: null,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.pin-reordered":
       return decodeForEvent(ThreadPinReorderedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            pinOrderKey: payload.orderKey,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              pinOrderKey: payload.orderKey,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.meta-updated":
       return decodeForEvent(ThreadMetaUpdatedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          const project = lookup.getProject(thread.projectId);
           // Legacy single-link events replay into the link array so the
           // derived linkedPullRequest and pullRequests never disagree.
           const legacyLinkPatch =
-            thread !== undefined && payload.linkedPullRequest !== undefined
+            payload.linkedPullRequest !== undefined
               ? pullRequestsPatch(
                   thread,
                   legacyLinkToPullRequests(
                     thread,
-                    nextBase.projects.find((project) => project.id === thread.projectId),
+                    project,
                     payload.linkedPullRequest,
                     payload.updatedAt,
                   ),
-                  nextBase.projects,
+                  project,
                 )
               : {};
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...thread,
               ...(payload.title !== undefined ? { title: payload.title } : {}),
               ...(payload.titleState !== undefined ? { titleState: payload.titleState } : {}),
               ...(payload.titleRegeneration !== undefined
@@ -708,7 +1060,7 @@ export function projectEvent(
                 : {}),
               ...legacyLinkPatch,
               updatedAt: payload.updatedAt,
-            }),
+            },
           };
         }),
       );
@@ -721,20 +1073,21 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
           if (!thread) {
-            return nextBase;
+            return basePatch;
           }
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...thread,
               ...pullRequestsPatch(
                 thread,
                 upsertPullRequestLink(thread.pullRequests, payload.link),
-                nextBase.projects,
+                lookup.getProject(thread.projectId),
               ),
               updatedAt: payload.updatedAt,
-            }),
+            },
           };
         }),
       );
@@ -747,20 +1100,21 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
           if (!thread) {
-            return nextBase;
+            return basePatch;
           }
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...thread,
               ...pullRequestsPatch(
                 thread,
                 removePullRequestLink(thread.pullRequests, payload),
-                nextBase.projects,
+                lookup.getProject(thread.projectId),
               ),
               updatedAt: payload.updatedAt,
-            }),
+            },
           };
         }),
       );
@@ -773,13 +1127,13 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
           // A sync for a link the user removed in the meantime is stale; drop it.
           if (
             !thread ||
             !thread.pullRequests.some((link) => threadPullRequestKeysEqual(link, payload))
           ) {
-            return nextBase;
+            return basePatch;
           }
           const pullRequests = thread.pullRequests.map((link) =>
             threadPullRequestKeysEqual(link, payload)
@@ -787,24 +1141,32 @@ export function projectEvent(
               : link,
           );
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
-              ...pullRequestsPatch(thread, pullRequests, nextBase.projects),
+            ...basePatch,
+            thread: {
+              ...thread,
+              ...pullRequestsPatch(thread, pullRequests, lookup.getProject(thread.projectId)),
               updatedAt: payload.updatedAt,
-            }),
+            },
           };
         }),
       );
 
     case "thread.runtime-mode-set":
       return decodeForEvent(ThreadRuntimeModeSetPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            runtimeMode: payload.runtimeMode,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              runtimeMode: payload.runtimeMode,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.interaction-mode-set":
@@ -814,13 +1176,20 @@ export function projectEvent(
         event.type,
         "payload",
       ).pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            interactionMode: payload.interactionMode,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const thread = lookup.getThread(payload.threadId);
+          if (!thread) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              interactionMode: payload.interactionMode,
+              updatedAt: payload.updatedAt,
+            },
+          };
+        }),
       );
 
     case "thread.message-sent":
@@ -831,9 +1200,24 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+        const thread = lookup.getThread(payload.threadId);
         if (!thread) {
-          return nextBase;
+          return basePatch;
+        }
+
+        if (mode === "command") {
+          const nextMessages = projectCommandThreadMessage(thread, event, payload);
+          if (nextMessages === thread.messages && thread.updatedAt === event.occurredAt) {
+            return basePatch;
+          }
+          return {
+            ...basePatch,
+            thread: {
+              ...thread,
+              messages: nextMessages,
+              updatedAt: event.occurredAt,
+            },
+          };
         }
 
         const message: OrchestrationMessage = yield* decodeForEvent(
@@ -880,11 +1264,12 @@ export function projectEvent(
         const cappedMessages = messages.slice(-MAX_THREAD_MESSAGES);
 
         return {
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          ...basePatch,
+          thread: {
+            ...thread,
             messages: cappedMessages,
             updatedAt: event.occurredAt,
-          }),
+          },
         };
       });
 
@@ -896,9 +1281,9 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+        const thread = lookup.getThread(payload.threadId);
         if (!thread) {
-          return nextBase;
+          return basePatch;
         }
 
         const session: OrchestrationSession = yield* decodeForEvent(
@@ -912,8 +1297,9 @@ export function projectEvent(
         // a still-running latest turn so its duration reflects the whole turn.
         const settledTurnState = settledTurnStateForSessionStatus(session.status);
         return {
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          ...basePatch,
+          thread: {
+            ...thread,
             session,
             latestTurn:
               session.status === "running" && session.activeTurnId !== null
@@ -947,7 +1333,7 @@ export function projectEvent(
                     }
                   : thread.latestTurn,
             updatedAt: event.occurredAt,
-          }),
+          },
         };
       });
 
@@ -959,27 +1345,37 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+        const thread = lookup.getThread(payload.threadId);
         if (!thread) {
-          return nextBase;
+          return basePatch;
         }
 
+        const nextPlan: OrchestrationProposedPlan =
+          mode === "command"
+            ? {
+                ...payload.proposedPlan,
+                planMarkdown: "",
+              }
+            : payload.proposedPlan;
+        const cap =
+          mode === "command" ? MAX_COMMAND_THREAD_PROPOSED_PLANS : MAX_THREAD_PROPOSED_PLANS;
         const proposedPlans = [
-          ...thread.proposedPlans.filter((entry) => entry.id !== payload.proposedPlan.id),
-          payload.proposedPlan,
+          ...thread.proposedPlans.filter((entry) => entry.id !== nextPlan.id),
+          nextPlan,
         ]
           .toSorted(
             (left, right) =>
               left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
           )
-          .slice(-200);
+          .slice(-cap);
 
         return {
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          ...basePatch,
+          thread: {
+            ...thread,
             proposedPlans,
             updatedAt: event.occurredAt,
-          }),
+          },
         };
       });
 
@@ -991,9 +1387,9 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+        const thread = lookup.getThread(payload.threadId);
         if (!thread) {
-          return nextBase;
+          return basePatch;
         }
 
         const checkpoint = yield* decodeForEvent(
@@ -1018,15 +1414,23 @@ export function projectEvent(
         // real capture dispatched by CheckpointReactor.
         const existing = thread.checkpoints.find((entry) => entry.turnId === checkpoint.turnId);
         if (existing && existing.status !== "missing" && checkpoint.status === "missing") {
-          return nextBase;
+          return basePatch;
         }
 
+        const storedCheckpoint =
+          mode === "command"
+            ? {
+                ...checkpoint,
+                files: [],
+              }
+            : checkpoint;
+        const cap = mode === "command" ? MAX_COMMAND_THREAD_CHECKPOINTS : MAX_THREAD_CHECKPOINTS;
         const checkpoints = [
-          ...thread.checkpoints.filter((entry) => entry.turnId !== checkpoint.turnId),
-          checkpoint,
+          ...thread.checkpoints.filter((entry) => entry.turnId !== storedCheckpoint.turnId),
+          storedCheckpoint,
         ]
           .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount)
-          .slice(-MAX_THREAD_CHECKPOINTS);
+          .slice(-cap);
 
         // Mid-turn diff updates produce placeholder checkpoints; record the
         // checkpoint, but don't settle a turn its session is still running.
@@ -1034,8 +1438,9 @@ export function projectEvent(
           thread.session?.status === "running" && thread.session.activeTurnId === payload.turnId;
 
         return {
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          ...basePatch,
+          thread: {
+            ...thread,
             checkpoints,
             latestTurn: turnStillRunning
               ? thread.latestTurn
@@ -1058,32 +1463,40 @@ export function projectEvent(
                   assistantMessageId: payload.assistantMessageId,
                 },
             updatedAt: event.occurredAt,
-          }),
+          },
         };
       });
 
     case "thread.reverted":
       return decodeForEvent(ThreadRevertedPayload, event.payload, event.type, "payload").pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
           if (!thread) {
-            return nextBase;
+            return basePatch;
           }
 
+          const checkpointCap =
+            mode === "command" ? MAX_COMMAND_THREAD_CHECKPOINTS : MAX_THREAD_CHECKPOINTS;
+          const planCap =
+            mode === "command" ? MAX_COMMAND_THREAD_PROPOSED_PLANS : MAX_THREAD_PROPOSED_PLANS;
           const checkpoints = thread.checkpoints
             .filter((entry) => entry.checkpointTurnCount <= payload.turnCount)
             .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount)
-            .slice(-MAX_THREAD_CHECKPOINTS);
+            .slice(-checkpointCap);
           const retainedTurnIds = new Set(checkpoints.map((checkpoint) => checkpoint.turnId));
-          const messages = retainThreadMessagesAfterRevert(
+          const revertedMessages = retainThreadMessagesAfterRevert(
             thread.messages,
             retainedTurnIds,
             payload.turnCount,
-          ).slice(-MAX_THREAD_MESSAGES);
+          );
+          const messages =
+            mode === "command"
+              ? retainCommandThreadMessages(revertedMessages)
+              : revertedMessages.slice(-MAX_THREAD_MESSAGES);
           const proposedPlans = retainThreadProposedPlansAfterRevert(
             thread.proposedPlans,
             retainedTurnIds,
-          ).slice(-200);
+          ).slice(-planCap);
           const activities = retainThreadActivitiesAfterRevert(thread.activities, retainedTurnIds);
 
           const latestCheckpoint = checkpoints.at(-1) ?? null;
@@ -1100,15 +1513,16 @@ export function projectEvent(
                 };
 
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...thread,
               checkpoints,
               messages,
               proposedPlans,
               activities,
               latestTurn,
               updatedAt: event.occurredAt,
-            }),
+            },
           };
         }),
       );
@@ -1121,9 +1535,24 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          const thread = lookup.getThread(payload.threadId);
           if (!thread) {
-            return nextBase;
+            return basePatch;
+          }
+
+          if (mode === "command") {
+            const activities = projectCommandThreadActivity(thread, payload.activity);
+            if (activities === thread.activities && thread.updatedAt === event.occurredAt) {
+              return basePatch;
+            }
+            return {
+              ...basePatch,
+              thread: {
+                ...thread,
+                activities,
+                updatedAt: event.occurredAt,
+              },
+            };
           }
 
           const activities = retainThreadActivities(
@@ -1134,16 +1563,260 @@ export function projectEvent(
           );
 
           return {
-            ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            ...basePatch,
+            thread: {
+              ...thread,
               activities,
               updatedAt: event.occurredAt,
-            }),
+            },
           };
         }),
       );
 
     default:
-      return Effect.succeed(nextBase);
+      return Effect.succeed(basePatch);
   }
+}
+
+function applyPatchImmutably(
+  model: OrchestrationReadModel,
+  patch: ReadModelPatch,
+): OrchestrationReadModel {
+  let projects = model.projects;
+  if (patch.project !== undefined) {
+    const nextProject = patch.project;
+    const existingIndex = model.projects.findIndex((entry) => entry.id === nextProject.id);
+    projects =
+      existingIndex === -1
+        ? [...model.projects, nextProject]
+        : model.projects.map((entry, index) => (index === existingIndex ? nextProject : entry));
+  }
+
+  let threads = model.threads;
+  if (patch.thread !== undefined) {
+    const nextThread = patch.thread;
+    const existingIndex = model.threads.findIndex((entry) => entry.id === nextThread.id);
+    threads =
+      existingIndex === -1
+        ? [...model.threads, nextThread]
+        : model.threads.map((entry, index) => (index === existingIndex ? nextThread : entry));
+  }
+
+  return {
+    ...model,
+    snapshotSequence: patch.snapshotSequence,
+    updatedAt: patch.updatedAt,
+    projects,
+    threads,
+    ...(patch.tasks !== undefined ? { tasks: patch.tasks } : {}),
+    ...(patch.taskIntents !== undefined ? { taskIntents: patch.taskIntents } : {}),
+  };
+}
+
+function createImmutableLookup(model: OrchestrationReadModel): ReadModelLookup {
+  return {
+    getProject: (projectId) => model.projects.find((entry) => entry.id === projectId),
+    getThread: (threadId) => model.threads.find((entry) => entry.id === threadId),
+    getTasks: () => model.tasks,
+    getTaskIntents: () => model.taskIntents,
+  };
+}
+
+export function createEmptyReadModel(nowIso: string): OrchestrationReadModel {
+  return {
+    snapshotSequence: 0,
+    projects: [],
+    threads: [],
+    updatedAt: nowIso,
+  };
+}
+
+export function projectEvent(
+  model: OrchestrationReadModel,
+  event: OrchestrationEvent,
+): Effect.Effect<OrchestrationReadModel, OrchestrationProjectorDecodeError> {
+  return reduceOrchestrationEvent(createImmutableLookup(model), event, "full").pipe(
+    Effect.map((patch) => applyPatchImmutably(model, patch)),
+  );
+}
+
+/**
+ * Pure lean projector for the command decision read model. Retains only the
+ * bounded metadata needed by `decideOrchestrationCommand` and clears heavy
+ * transient arrays on archive/delete.
+ */
+export function projectCommandReadModelEvent(
+  model: OrchestrationReadModel,
+  event: OrchestrationEvent,
+): Effect.Effect<OrchestrationReadModel, OrchestrationProjectorDecodeError> {
+  return reduceOrchestrationEvent(createImmutableLookup(model), event, "command").pipe(
+    Effect.map((patch) => applyPatchImmutably(model, patch)),
+  );
+}
+
+export interface CommandReadModelStage {
+  snapshotSequence: number;
+  updatedAt: string;
+  readonly projects: Map<ProjectId, OrchestrationProject>;
+  readonly threads: Map<ThreadId, OrchestrationThread>;
+  tasks?: OrchestrationReadModel["tasks"];
+  taskIntents?: OrchestrationReadModel["taskIntents"];
+  readonly lookup: ReadModelLookup;
+}
+
+export interface CommandReadModelStore {
+  readonly getReadModel: () => OrchestrationReadModel;
+  readonly getProject: (projectId: string) => OrchestrationProject | undefined;
+  readonly getThread: (threadId: string) => OrchestrationThread | undefined;
+  readonly setProject: (project: OrchestrationProject) => void;
+  readonly reset: (next: OrchestrationReadModel) => void;
+  readonly beginStage: () => CommandReadModelStage;
+  readonly stageEvent: (
+    stage: CommandReadModelStage,
+    event: OrchestrationEvent,
+  ) => Effect.Effect<void, OrchestrationProjectorDecodeError>;
+  readonly commitStage: (stage: CommandReadModelStage) => void;
+}
+
+/**
+ * Indexed, staged command read model store for `OrchestrationEngine`.
+ *
+ * Events inside a write transaction are projected onto a lightweight per-command
+ * stage map without mutating the committed read model; on commit, only the
+ * touched thread/project slots are replaced in O(1) via Map-indexed backing
+ * arrays so per-event projection never clones the full threads/projects arrays.
+ */
+export function createCommandReadModelStore(
+  initial: OrchestrationReadModel,
+): CommandReadModelStore {
+  let projects: OrchestrationProject[] = [];
+  let threads: OrchestrationThread[] = [];
+  const projectIndexById = new Map<string, number>();
+  const threadIndexById = new Map<string, number>();
+  let readModel: OrchestrationReadModel = initial;
+
+  const rebuild = (next: OrchestrationReadModel) => {
+    projects = next.projects.slice();
+    threads = next.threads.slice();
+    projectIndexById.clear();
+    for (let index = 0; index < projects.length; index += 1) {
+      projectIndexById.set(projects[index]!.id, index);
+    }
+    threadIndexById.clear();
+    for (let index = 0; index < threads.length; index += 1) {
+      threadIndexById.set(threads[index]!.id, index);
+    }
+    readModel = {
+      snapshotSequence: next.snapshotSequence,
+      projects,
+      threads,
+      updatedAt: next.updatedAt,
+      ...(next.tasks !== undefined ? { tasks: next.tasks } : {}),
+      ...(next.taskIntents !== undefined ? { taskIntents: next.taskIntents } : {}),
+    };
+  };
+
+  rebuild(initial);
+
+  const getProject = (projectId: string): OrchestrationProject | undefined => {
+    const index = projectIndexById.get(projectId);
+    return index === undefined ? undefined : projects[index];
+  };
+
+  const getThread = (threadId: string): OrchestrationThread | undefined => {
+    const index = threadIndexById.get(threadId);
+    return index === undefined ? undefined : threads[index];
+  };
+
+  const upsertProject = (project: OrchestrationProject) => {
+    const index = projectIndexById.get(project.id);
+    if (index === undefined) {
+      projectIndexById.set(project.id, projects.length);
+      projects.push(project);
+    } else {
+      projects[index] = project;
+    }
+  };
+
+  const upsertThread = (thread: OrchestrationThread) => {
+    const index = threadIndexById.get(thread.id);
+    if (index === undefined) {
+      threadIndexById.set(thread.id, threads.length);
+      threads.push(thread);
+    } else {
+      threads[index] = thread;
+    }
+  };
+
+  const beginStage = (): CommandReadModelStage => {
+    const stagedProjects = new Map<ProjectId, OrchestrationProject>();
+    const stagedThreads = new Map<ThreadId, OrchestrationThread>();
+    const stage: CommandReadModelStage = {
+      snapshotSequence: readModel.snapshotSequence,
+      updatedAt: readModel.updatedAt,
+      projects: stagedProjects,
+      threads: stagedThreads,
+      lookup: {
+        getProject: (projectId) => stagedProjects.get(projectId) ?? getProject(projectId),
+        getThread: (threadId) => stagedThreads.get(threadId) ?? getThread(threadId),
+        getTasks: () => (stage.tasks !== undefined ? stage.tasks : readModel.tasks),
+        getTaskIntents: () =>
+          stage.taskIntents !== undefined ? stage.taskIntents : readModel.taskIntents,
+      },
+    };
+    return stage;
+  };
+
+  const stageEvent: CommandReadModelStore["stageEvent"] = (stage, event) =>
+    reduceOrchestrationEvent(stage.lookup, event, "command").pipe(
+      Effect.map((patch) => {
+        stage.snapshotSequence = patch.snapshotSequence;
+        stage.updatedAt = patch.updatedAt;
+        if (patch.project !== undefined) {
+          stage.projects.set(patch.project.id, patch.project);
+        }
+        if (patch.thread !== undefined) {
+          stage.threads.set(patch.thread.id, patch.thread);
+        }
+        if (patch.tasks !== undefined) {
+          stage.tasks = patch.tasks;
+        }
+        if (patch.taskIntents !== undefined) {
+          stage.taskIntents = patch.taskIntents;
+        }
+      }),
+    );
+
+  const commitStage = (stage: CommandReadModelStage) => {
+    for (const project of stage.projects.values()) {
+      upsertProject(project);
+    }
+    for (const thread of stage.threads.values()) {
+      upsertThread(thread);
+    }
+    const nextTasks = stage.tasks !== undefined ? stage.tasks : readModel.tasks;
+    const nextTaskIntents =
+      stage.taskIntents !== undefined ? stage.taskIntents : readModel.taskIntents;
+    readModel = {
+      snapshotSequence: stage.snapshotSequence,
+      projects,
+      threads,
+      updatedAt: stage.updatedAt,
+      ...(nextTasks !== undefined ? { tasks: nextTasks } : {}),
+      ...(nextTaskIntents !== undefined ? { taskIntents: nextTaskIntents } : {}),
+    };
+  };
+
+  return {
+    getReadModel: () => readModel,
+    getProject,
+    getThread,
+    setProject: (project) => {
+      upsertProject(project);
+    },
+    reset: rebuild,
+    beginStage,
+    stageEvent,
+    commitStage,
+  };
 }

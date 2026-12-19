@@ -138,6 +138,15 @@ const ProjectionTurnStartMessageDbRowSchema = ProjectionThreadMessageDbRowSchema
   }),
 );
 const ProjectionThreadProposedPlanDbRowSchema = ProjectionThreadProposedPlan;
+const ProjectionCommandThreadProposedPlanDbRowSchema = Schema.Struct({
+  planId: ProjectionThreadProposedPlan.fields.planId,
+  threadId: ProjectionThreadProposedPlan.fields.threadId,
+  turnId: ProjectionThreadProposedPlan.fields.turnId,
+  implementedAt: ProjectionThreadProposedPlan.fields.implementedAt,
+  implementationThreadId: ProjectionThreadProposedPlan.fields.implementationThreadId,
+  createdAt: ProjectionThreadProposedPlan.fields.createdAt,
+  updatedAt: ProjectionThreadProposedPlan.fields.updatedAt,
+});
 const ProjectionThreadPullRequestDbRowSchema = ProjectionThreadPullRequest.mapFields(
   Struct.assign({
     snapshot: Schema.NullOr(Schema.fromJsonString(ThreadPullRequestSnapshot)),
@@ -470,6 +479,20 @@ function mapProposedPlanRow(
     id: row.planId,
     turnId: row.turnId,
     planMarkdown: row.planMarkdown,
+    implementedAt: row.implementedAt,
+    implementationThreadId: row.implementationThreadId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function mapCommandProposedPlanRow(
+  row: Schema.Schema.Type<typeof ProjectionCommandThreadProposedPlanDbRowSchema>,
+): OrchestrationProposedPlan {
+  return {
+    id: row.planId,
+    turnId: row.turnId,
+    planMarkdown: "",
     implementedAt: row.implementedAt,
     implementationThreadId: row.implementationThreadId,
     createdAt: row.createdAt,
@@ -816,6 +839,27 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           updated_at AS "updatedAt"
         FROM projection_thread_proposed_plans
         ORDER BY thread_id ASC, created_at ASC, plan_id ASC
+      `,
+  });
+
+  const listCommandThreadProposedPlanRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: ProjectionCommandThreadProposedPlanDbRowSchema,
+    execute: () =>
+      sql`
+        SELECT
+          plans.plan_id AS "planId",
+          plans.thread_id AS "threadId",
+          plans.turn_id AS "turnId",
+          plans.implemented_at AS "implementedAt",
+          plans.implementation_thread_id AS "implementationThreadId",
+          plans.created_at AS "createdAt",
+          plans.updated_at AS "updatedAt"
+        FROM projection_thread_proposed_plans AS plans
+        INNER JOIN projection_threads AS threads
+          ON threads.thread_id = plans.thread_id
+        WHERE threads.deleted_at IS NULL
+        ORDER BY plans.thread_id ASC, plans.created_at ASC, plans.plan_id ASC
       `,
   });
 
@@ -2718,7 +2762,7 @@ pending_approval_requests AS (
               ),
             ),
           ),
-          listThreadProposedPlanRows(undefined).pipe(
+          listCommandThreadProposedPlanRows(undefined).pipe(
             Effect.mapError(
               toPersistenceSqlOrDecodeError(
                 "ProjectionSnapshotQuery.getCommandReadModel:listThreadProposedPlans:query",
@@ -2878,7 +2922,7 @@ pending_approval_requests AS (
                   continue;
                 }
                 const threadProposedPlans = proposedPlansByThread.get(row.threadId) ?? [];
-                threadProposedPlans.push(mapProposedPlanRow(row));
+                threadProposedPlans.push(mapCommandProposedPlanRow(row));
                 proposedPlansByThread.set(row.threadId, threadProposedPlans);
               }
 

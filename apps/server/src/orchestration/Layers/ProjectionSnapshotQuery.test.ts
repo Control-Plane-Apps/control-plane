@@ -3899,4 +3899,157 @@ projectionSnapshotLayer("ProjectionSnapshotQuery activities by kind", (it) => {
       assert.deepEqual(yield* query.listActivitiesByKind("nope"), []);
     }),
   );
+
+  it.effect(
+    "strips proposed plan markdown and omits deleted-thread plans in getCommandReadModel while preserving getSnapshot",
+    () =>
+      Effect.gen(function* () {
+        const snapshotQuery = yield* ProjectionSnapshotQuery;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`DELETE FROM projection_thread_proposed_plans`;
+        yield* sql`DELETE FROM projection_threads`;
+        yield* sql`DELETE FROM projection_projects`;
+
+        const ts = "2026-05-10T00:00:00.000Z";
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id,
+            title,
+            workspace_root,
+            default_model_selection_json,
+            scripts_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES (
+            'project-plans',
+            'Project Plans',
+            '/tmp/project-plans',
+            '{"provider":"codex","model":"gpt-5-codex"}',
+            '[]',
+            ${ts},
+            ${ts},
+            NULL
+          )
+        `;
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id,
+            project_id,
+            title,
+            model_selection_json,
+            runtime_mode,
+            interaction_mode,
+            branch,
+            worktree_path,
+            latest_turn_id,
+            latest_user_message_at,
+            pending_approval_count,
+            pending_user_input_count,
+            has_actionable_proposed_plan,
+            created_at,
+            updated_at,
+            archived_at,
+            deleted_at
+          )
+          VALUES
+            (
+              'thread-plan-active',
+              'project-plans',
+              'Active Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              1,
+              ${ts},
+              ${ts},
+              NULL,
+              NULL
+            ),
+            (
+              'thread-plan-archived',
+              'project-plans',
+              'Archived Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              1,
+              ${ts},
+              ${ts},
+              ${ts},
+              NULL
+            ),
+            (
+              'thread-plan-deleted',
+              'project-plans',
+              'Deleted Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              0,
+              ${ts},
+              ${ts},
+              NULL,
+              ${ts}
+            )
+        `;
+
+        yield* sql`
+          INSERT INTO projection_thread_proposed_plans (
+            plan_id,
+            thread_id,
+            turn_id,
+            plan_markdown,
+            implemented_at,
+            implementation_thread_id,
+            created_at,
+            updated_at
+          )
+          VALUES
+            ('plan-active', 'thread-plan-active', 'turn-1', '# Active Plan Full Markdown', NULL, NULL, ${ts}, ${ts}),
+            ('plan-archived', 'thread-plan-archived', 'turn-2', '# Archived Plan Full Markdown', NULL, NULL, ${ts}, ${ts}),
+            ('plan-deleted', 'thread-plan-deleted', 'turn-3', '# Deleted Plan Full Markdown', NULL, NULL, ${ts}, ${ts})
+        `;
+
+        const commandReadModel = yield* snapshotQuery.getCommandReadModel();
+        const activeCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-active");
+        const archivedCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-archived");
+        const deletedCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-deleted");
+
+        assert.equal(activeCmd?.proposedPlans.length, 1);
+        assert.equal(activeCmd?.proposedPlans[0]?.id, "plan-active");
+        assert.equal(activeCmd?.proposedPlans[0]?.planMarkdown, "");
+
+        assert.equal(archivedCmd?.proposedPlans.length, 1);
+        assert.equal(archivedCmd?.proposedPlans[0]?.id, "plan-archived");
+        assert.equal(archivedCmd?.proposedPlans[0]?.planMarkdown, "");
+
+        assert.equal(deletedCmd?.proposedPlans.length, 0);
+
+        const fullSnapshot = yield* snapshotQuery.getSnapshot();
+        const activeFull = fullSnapshot.threads.find((t) => t.id === "thread-plan-active");
+        assert.equal(activeFull?.proposedPlans[0]?.planMarkdown, "# Active Plan Full Markdown");
+      }),
+  );
 });

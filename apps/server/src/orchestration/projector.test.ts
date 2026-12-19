@@ -10,7 +10,12 @@ import * as Effect from "effect/Effect";
 import { it as effectIt } from "@effect/vitest";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createEmptyReadModel, projectEvent } from "./projector.ts";
+import {
+  createCommandReadModelStore,
+  createEmptyReadModel,
+  projectCommandReadModelEvent,
+  projectEvent,
+} from "./projector.ts";
 
 function makeEvent(input: {
   sequence: number;
@@ -19,6 +24,7 @@ function makeEvent(input: {
   aggregateKind: OrchestrationEvent["aggregateKind"];
   aggregateId: string;
   commandId: string | null;
+  metadata?: OrchestrationEvent["metadata"];
   payload: unknown;
 }): OrchestrationEvent {
   return {
@@ -34,7 +40,7 @@ function makeEvent(input: {
     commandId: input.commandId === null ? null : CommandId.make(input.commandId),
     causationEventId: null,
     correlationId: null,
-    metadata: {},
+    metadata: input.metadata ?? {},
     payload: input.payload as never,
   } as OrchestrationEvent;
 }
@@ -1235,5 +1241,722 @@ describe("orchestration projector", () => {
       expect(thread?.activities).toHaveLength(501);
       expect(thread?.activities[0]?.id).toBe(`worktree-setup:${threadId}`);
     }),
+  );
+});
+
+describe("command read model projection & O(1) store", () => {
+  const makeThreadCreated = (sequence: number, threadId: string, createdAt: string) =>
+    makeEvent({
+      sequence,
+      type: "thread.created",
+      aggregateKind: "thread",
+      aggregateId: threadId,
+      occurredAt: createdAt,
+      commandId: `cmd-create-${threadId}`,
+      payload: {
+        threadId,
+        projectId: "project-1",
+        title: threadId,
+        modelSelection: {
+          provider: ProviderDriverKind.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "full-access",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    });
+
+  effectIt.effect(
+    "drops assistant/system/historyImport messages, strips normal user bodies, and preserves peer window + pending messages",
+    () =>
+      Effect.gen(function* () {
+        const createdAt = "2026-04-01T00:00:00.000Z";
+        const threadId = "thread-cmd-messages";
+        let model = yield* projectCommandReadModelEvent(
+          createEmptyReadModel(createdAt),
+          makeThreadCreated(1, threadId, createdAt),
+        );
+
+        let sequence = 2;
+        const apply = (event: OrchestrationEvent) =>
+          Effect.gen(function* () {
+            model = yield* projectCommandReadModelEvent(model, event);
+          });
+
+        // Assistant & system messages are dropped completely.
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:01.000Z",
+            commandId: null,
+            payload: {
+              threadId,
+              messageId: "assistant-1",
+              role: "assistant",
+              text: "x".repeat(10_000),
+              turnId: "turn-1",
+              streaming: true,
+              createdAt: "2026-04-01T00:00:01.000Z",
+              updatedAt: "2026-04-01T00:00:01.000Z",
+            },
+          }),
+        );
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:02.000Z",
+            commandId: null,
+            payload: {
+              threadId,
+              messageId: "system-1",
+              role: "system",
+              text: "system note",
+              turnId: null,
+              streaming: false,
+              createdAt: "2026-04-01T00:00:02.000Z",
+              updatedAt: "2026-04-01T00:00:02.000Z",
+            },
+          }),
+        );
+        // History-imported user messages are dropped so backfill never sees blank stubs.
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:03.000Z",
+            commandId: null,
+            metadata: { historyImport: true },
+            payload: {
+              threadId,
+              messageId: "imported-user-1",
+              role: "user",
+              text: "imported history prompt",
+              turnId: "turn-old",
+              streaming: false,
+              createdAt: "2026-04-01T00:00:03.000Z",
+              updatedAt: "2026-04-01T00:00:03.000Z",
+            },
+          }),
+        );
+        expect(model.threads[0]?.messages).toEqual([]);
+
+        // Normal user message has text stripped and attachments/context omitted.
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:04.000Z",
+            commandId: "cmd-user-1",
+            payload: {
+              threadId,
+              messageId: "user-1",
+              role: "user",
+              text: "secret large prompt",
+              attachments: [
+                {
+                  type: "image",
+                  id: "att-1",
+                  name: "shot.png",
+                  mimeType: "image/png",
+                  sizeBytes: 1024,
+                },
+              ],
+              context: {
+                version: 1,
+                records: [
+                  {
+                    version: 1,
+                    contextId: "ctx_1",
+                    kind: "skill",
+                    label: "$pinchtab",
+                    name: "pinchtab",
+                  },
+                ],
+              },
+              turnId: "turn-1",
+              streaming: false,
+              createdAt: "2026-04-01T00:00:04.000Z",
+              updatedAt: "2026-04-01T00:00:04.000Z",
+            },
+          }),
+        );
+        expect(model.threads[0]?.messages).toHaveLength(1);
+        expect(model.threads[0]?.messages[0]).toMatchObject({
+          id: "user-1",
+          role: "user",
+          text: "",
+          turnId: "turn-1",
+        });
+        expect(model.threads[0]?.messages[0]?.attachments).toBeUndefined();
+        expect(model.threads[0]?.messages[0]?.context).toBeUndefined();
+
+        // Peer delivery in active peer window keeps text + source for peer budget & dedupe checks.
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:05.000Z",
+            commandId: "cmd-peer-1",
+            payload: {
+              threadId,
+              messageId: "cp-send:thread-cmd-messages:peer:peer-thread-1:msg-1",
+              role: "user",
+              text: "peer note body",
+              source: {
+                kind: "agent",
+                threadId: "peer-thread-1",
+              },
+              turnId: "turn-2",
+              streaming: false,
+              createdAt: "2026-04-01T00:00:05.000Z",
+              updatedAt: "2026-04-01T00:00:05.000Z",
+            },
+          }),
+        );
+        expect(model.threads[0]?.messages.at(-1)).toMatchObject({
+          id: "cp-send:thread-cmd-messages:peer:peer-thread-1:msg-1",
+          text: "peer note body",
+          source: { kind: "agent", threadId: "peer-thread-1" },
+        });
+
+        // A queued pending message (turnId: null) survives subsequent adopted user messages.
+        yield* apply(
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:00:06.000Z",
+            commandId: "cmd-queued-1",
+            payload: {
+              threadId,
+              messageId: "queued-user-1",
+              role: "user",
+              text: "queued body",
+              turnId: null,
+              streaming: false,
+              createdAt: "2026-04-01T00:00:06.000Z",
+              updatedAt: "2026-04-01T00:00:06.000Z",
+            },
+          }),
+        );
+
+        // Newer normal user message supersedes the peer window so the adopted peer delivery is compacted.
+        for (let index = 0; index < 40; index += 1) {
+          yield* apply(
+            makeEvent({
+              sequence: sequence++,
+              type: "thread.message-sent",
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: `2026-04-01T00:01:${String(index).padStart(2, "0")}.000Z`,
+              commandId: `cmd-adopted-${index}`,
+              payload: {
+                threadId,
+                messageId: `adopted-${index}`,
+                role: "user",
+                text: `adopted text ${index}`,
+                turnId: `turn-adopted-${index}`,
+                streaming: false,
+                createdAt: `2026-04-01T00:01:${String(index).padStart(2, "0")}.000Z`,
+                updatedAt: `2026-04-01T00:01:${String(index).padStart(2, "0")}.000Z`,
+              },
+            }),
+          );
+        }
+
+        const retainedMessages = model.threads[0]?.messages ?? [];
+        // Pending message is preserved, plus at most 32 recent adopted user stubs.
+        expect(retainedMessages.some((m) => m.id === "queued-user-1" && m.turnId === null)).toBe(
+          true,
+        );
+        expect(retainedMessages.length).toBeLessThanOrEqual(33);
+        expect(retainedMessages.every((m) => m.text === "")).toBe(true);
+      }),
+  );
+
+  effectIt.effect(
+    "retains only open approvals, user-input requests, and handoff fences in command mode",
+    () =>
+      Effect.gen(function* () {
+        const createdAt = "2026-04-01T00:00:00.000Z";
+        const threadId = "thread-cmd-activities";
+        let model = yield* projectCommandReadModelEvent(
+          createEmptyReadModel(createdAt),
+          makeThreadCreated(1, threadId, createdAt),
+        );
+
+        let sequence = 2;
+        const appendActivity = (activity: {
+          id: string;
+          kind: string;
+          summary?: string;
+          payload?: Record<string, unknown>;
+          turnId?: string | null;
+        }) =>
+          Effect.gen(function* () {
+            const occurredAt = `2026-04-01T00:00:${String(sequence).padStart(2, "0")}.000Z`;
+            model = yield* projectCommandReadModelEvent(
+              model,
+              makeEvent({
+                sequence: sequence++,
+                type: "thread.activity-appended",
+                aggregateKind: "thread",
+                aggregateId: threadId,
+                occurredAt,
+                commandId: null,
+                payload: {
+                  threadId,
+                  activity: {
+                    id: activity.id,
+                    tone: "info",
+                    kind: activity.kind,
+                    summary: activity.summary ?? "large summary",
+                    payload: activity.payload ?? { big: "x".repeat(2048) },
+                    turnId: activity.turnId ?? "turn-1",
+                    createdAt: occurredAt,
+                  },
+                },
+              }),
+            );
+          });
+
+        // Raw runtime activities are dropped while still advancing updatedAt.
+        yield* appendActivity({ id: "tool-1", kind: "tool.started" });
+        yield* appendActivity({ id: "tool-2", kind: "tool.completed" });
+        expect(model.threads[0]?.activities).toEqual([]);
+        expect(model.threads[0]?.updatedAt).toBe("2026-04-01T00:00:03.000Z");
+
+        // Open approval request is retained minimally and cleared when resolved.
+        yield* appendActivity({
+          id: "apr-open-1",
+          kind: "approval.requested",
+          payload: { requestId: "req-1", detail: "huge command payload" },
+        });
+        expect(model.threads[0]?.activities).toHaveLength(1);
+        expect(model.threads[0]?.activities[0]).toMatchObject({
+          id: "apr-open-1",
+          kind: "approval.requested",
+          summary: "",
+          payload: { requestId: "req-1" },
+        });
+
+        // Non-stale failure keeps the open approval request.
+        yield* appendActivity({
+          id: "apr-fail-transient",
+          kind: "provider.approval.respond.failed",
+          payload: { requestId: "req-1", detail: "temporary network timeout" },
+        });
+        expect(model.threads[0]?.activities).toHaveLength(1);
+
+        // Stale failure clears the open approval request without storing the failure entry.
+        yield* appendActivity({
+          id: "apr-fail-stale",
+          kind: "provider.approval.respond.failed",
+          payload: { requestId: "req-1", detail: "Unknown pending approval request: req-1" },
+        });
+        expect(model.threads[0]?.activities).toEqual([]);
+
+        // User-input requested preserves responseMode and clears on user-input.resolved.
+        yield* appendActivity({
+          id: "ui-open-1",
+          kind: "user-input.requested",
+          payload: { requestId: "ui-1", responseMode: "structured", questions: [{ text: "q" }] },
+        });
+        expect(model.threads[0]?.activities).toHaveLength(1);
+        expect(model.threads[0]?.activities[0]?.payload).toEqual({
+          requestId: "ui-1",
+          responseMode: "structured",
+        });
+        yield* appendActivity({
+          id: "ui-resolved-1",
+          kind: "user-input.resolved",
+          payload: { requestId: "ui-1" },
+        });
+        expect(model.threads[0]?.activities).toEqual([]);
+
+        // Handoff fence is cleared by matching release and release history is capped at 16.
+        yield* appendActivity({
+          id: "cp-handoff-fence:wait-1",
+          kind: "agent.handoff.fenced",
+          payload: { waitId: "wait-1" },
+          turnId: null,
+        });
+        expect(model.threads[0]?.activities).toHaveLength(1);
+        yield* appendActivity({
+          id: "cp-handoff-release:wait-1",
+          kind: "agent.handoff.released",
+          payload: { waitId: "wait-1" },
+          turnId: null,
+        });
+        expect(model.threads[0]?.activities.map((a) => a.id)).toEqual([
+          "cp-handoff-release:wait-1",
+        ]);
+
+        for (let i = 2; i <= 25; i += 1) {
+          yield* appendActivity({
+            id: `cp-handoff-release:wait-${i}`,
+            kind: "agent.handoff.released",
+            payload: { waitId: `wait-${i}` },
+            turnId: null,
+          });
+        }
+        expect(model.threads[0]?.activities).toHaveLength(16);
+        expect(model.threads[0]?.activities.at(-1)?.id).toBe("cp-handoff-release:wait-25");
+      }),
+  );
+
+  effectIt.effect(
+    "strips checkpoint files & planMarkdown, caps checkpoints at 64, and clears retained state on archive/delete",
+    () =>
+      Effect.gen(function* () {
+        const createdAt = "2026-04-01T00:00:00.000Z";
+        const threadId = "thread-cmd-lifecycle";
+        let model = yield* projectCommandReadModelEvent(
+          createEmptyReadModel(createdAt),
+          makeThreadCreated(1, threadId, createdAt),
+        );
+
+        // Emit 80 checkpoints with file lists; command mode strips files and caps at 64.
+        let sequence = 2;
+        for (let turn = 1; turn <= 80; turn += 1) {
+          model = yield* projectCommandReadModelEvent(
+            model,
+            makeEvent({
+              sequence: sequence++,
+              type: "thread.turn-diff-completed",
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: "2026-04-01T00:01:00.000Z",
+              commandId: null,
+              payload: {
+                threadId,
+                turnId: `turn-${turn}`,
+                checkpointTurnCount: turn,
+                checkpointRef: `refs/t3/checkpoints/${threadId}/turn/${turn}`,
+                status: "ready",
+                files: [
+                  { path: `src/file-${turn}.ts`, kind: "modified", additions: 10, deletions: 2 },
+                ],
+                assistantMessageId: `assistant-${turn}`,
+                completedAt: "2026-04-01T00:01:00.000Z",
+              },
+            }),
+          );
+        }
+        expect(model.threads[0]?.checkpoints).toHaveLength(64);
+        expect(model.threads[0]?.checkpoints[0]?.checkpointTurnCount).toBe(17);
+        expect(model.threads[0]?.checkpoints.every((c) => c.files.length === 0)).toBe(true);
+
+        // Proposed plan strips planMarkdown to "".
+        model = yield* projectCommandReadModelEvent(
+          model,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.proposed-plan-upserted",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:02:00.000Z",
+            commandId: null,
+            payload: {
+              threadId,
+              proposedPlan: {
+                id: "plan-1",
+                turnId: "turn-80",
+                planMarkdown: "# Huge plan\n" + "step\n".repeat(5_000),
+                implementedAt: null,
+                implementationThreadId: null,
+                createdAt: "2026-04-01T00:02:00.000Z",
+                updatedAt: "2026-04-01T00:02:00.000Z",
+              },
+            },
+          }),
+        );
+        expect(model.threads[0]?.proposedPlans).toEqual([
+          {
+            id: "plan-1",
+            turnId: "turn-80",
+            planMarkdown: "",
+            implementedAt: null,
+            implementationThreadId: null,
+            createdAt: "2026-04-01T00:02:00.000Z",
+            updatedAt: "2026-04-01T00:02:00.000Z",
+          },
+        ]);
+
+        // Add a user message & open approval before archiving.
+        model = yield* projectCommandReadModelEvent(
+          model,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.message-sent",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:02:05.000Z",
+            commandId: null,
+            payload: {
+              threadId,
+              messageId: "u-pre-archive",
+              role: "user",
+              text: "hello",
+              turnId: null,
+              streaming: false,
+              createdAt: "2026-04-01T00:02:05.000Z",
+              updatedAt: "2026-04-01T00:02:05.000Z",
+            },
+          }),
+        );
+        model = yield* projectCommandReadModelEvent(
+          model,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.activity-appended",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:02:06.000Z",
+            commandId: null,
+            payload: {
+              threadId,
+              activity: {
+                id: "apr-pre-archive",
+                tone: "approval",
+                kind: "approval.requested",
+                summary: "approve",
+                payload: { requestId: "req-pre-archive" },
+                turnId: "turn-80",
+                createdAt: "2026-04-01T00:02:06.000Z",
+              },
+            },
+          }),
+        );
+
+        // Archiving clears messages, activities, checkpoints, but preserves stripped proposedPlans.
+        model = yield* projectCommandReadModelEvent(
+          model,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.archived",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:03:00.000Z",
+            commandId: "cmd-archive",
+            payload: {
+              threadId,
+              archivedAt: "2026-04-01T00:03:00.000Z",
+              updatedAt: "2026-04-01T00:03:00.000Z",
+            },
+          }),
+        );
+        expect(model.threads[0]?.messages).toEqual([]);
+        expect(model.threads[0]?.activities).toEqual([]);
+        expect(model.threads[0]?.checkpoints).toEqual([]);
+        expect(model.threads[0]?.proposedPlans).toHaveLength(1);
+        expect(model.threads[0]?.proposedPlans[0]?.planMarkdown).toBe("");
+
+        // Deleting clears proposedPlans as well.
+        model = yield* projectCommandReadModelEvent(
+          model,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.deleted",
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: "2026-04-01T00:04:00.000Z",
+            commandId: "cmd-delete",
+            payload: {
+              threadId,
+              deletedAt: "2026-04-01T00:04:00.000Z",
+            },
+          }),
+        );
+        expect(model.threads[0]?.messages).toEqual([]);
+        expect(model.threads[0]?.activities).toEqual([]);
+        expect(model.threads[0]?.checkpoints).toEqual([]);
+        expect(model.threads[0]?.proposedPlans).toEqual([]);
+      }),
+  );
+
+  effectIt.effect(
+    "updates O(1) staged command store in place without cloning threads array and keeps rollback isolation",
+    () =>
+      Effect.gen(function* () {
+        const createdAt = "2026-04-01T00:00:00.000Z";
+        const store = createCommandReadModelStore(createEmptyReadModel(createdAt));
+        const threadsRef = store.getReadModel().threads;
+        const projectsRef = store.getReadModel().projects;
+
+        let sequence = 1;
+        const commitEvents = (events: ReadonlyArray<OrchestrationEvent>) =>
+          Effect.gen(function* () {
+            const stage = store.beginStage();
+            for (const event of events) {
+              yield* store.stageEvent(stage, event);
+            }
+            store.commitStage(stage);
+          });
+
+        // Create 40 threads.
+        for (let i = 0; i < 40; i += 1) {
+          yield* commitEvents([makeThreadCreated(sequence++, `thread-${i}`, createdAt)]);
+        }
+        expect(store.getReadModel().threads).toBe(threadsRef);
+        expect(store.getReadModel().projects).toBe(projectsRef);
+        expect(store.getReadModel().threads).toHaveLength(40);
+
+        // Abandoned stage must not mutate committed store.
+        const abortedStage = store.beginStage();
+        yield* store.stageEvent(
+          abortedStage,
+          makeEvent({
+            sequence: sequence++,
+            type: "thread.meta-updated",
+            aggregateKind: "thread",
+            aggregateId: "thread-0",
+            occurredAt: "2026-04-01T00:05:00.000Z",
+            commandId: "cmd-aborted",
+            payload: {
+              threadId: "thread-0",
+              title: "SHOULD NOT COMMIT",
+              updatedAt: "2026-04-01T00:05:00.000Z",
+            },
+          }),
+        );
+        expect(store.getThread("thread-0")?.title).toBe("thread-0");
+
+        // Sustained workload across 40 threads: streaming assistant deltas, raw activities,
+        // checkpoints, and large plans, plus archiving 15 and deleting 15.
+        const bigChunk = "A".repeat(4_096);
+        for (let i = 0; i < 40; i += 1) {
+          const tid = `thread-${i}`;
+          const batch: OrchestrationEvent[] = [];
+          for (let step = 0; step < 25; step += 1) {
+            batch.push(
+              makeEvent({
+                sequence: sequence++,
+                type: "thread.message-sent",
+                aggregateKind: "thread",
+                aggregateId: tid,
+                occurredAt: "2026-04-01T00:10:00.000Z",
+                commandId: null,
+                payload: {
+                  threadId: tid,
+                  messageId: `assistant-${i}-${step}`,
+                  role: "assistant",
+                  text: bigChunk,
+                  turnId: `turn-${step}`,
+                  streaming: step < 24,
+                  createdAt: "2026-04-01T00:10:00.000Z",
+                  updatedAt: "2026-04-01T00:10:00.000Z",
+                },
+              }),
+              makeEvent({
+                sequence: sequence++,
+                type: "thread.activity-appended",
+                aggregateKind: "thread",
+                aggregateId: tid,
+                occurredAt: "2026-04-01T00:10:01.000Z",
+                commandId: null,
+                payload: {
+                  threadId: tid,
+                  activity: {
+                    id: `act-${i}-${step}`,
+                    tone: "tool",
+                    kind: "tool.completed",
+                    summary: "tool output",
+                    payload: { output: bigChunk },
+                    turnId: `turn-${step}`,
+                    createdAt: "2026-04-01T00:10:01.000Z",
+                  },
+                },
+              }),
+            );
+          }
+          batch.push(
+            makeEvent({
+              sequence: sequence++,
+              type: "thread.proposed-plan-upserted",
+              aggregateKind: "thread",
+              aggregateId: tid,
+              occurredAt: "2026-04-01T00:10:02.000Z",
+              commandId: null,
+              payload: {
+                threadId: tid,
+                proposedPlan: {
+                  id: `plan-${i}`,
+                  turnId: "turn-24",
+                  planMarkdown: bigChunk.repeat(4),
+                  implementedAt: null,
+                  implementationThreadId: null,
+                  createdAt: "2026-04-01T00:10:02.000Z",
+                  updatedAt: "2026-04-01T00:10:02.000Z",
+                },
+              },
+            }),
+          );
+          if (i < 15) {
+            batch.push(
+              makeEvent({
+                sequence: sequence++,
+                type: "thread.archived",
+                aggregateKind: "thread",
+                aggregateId: tid,
+                occurredAt: "2026-04-01T00:11:00.000Z",
+                commandId: `cmd-arch-${i}`,
+                payload: {
+                  threadId: tid,
+                  archivedAt: "2026-04-01T00:11:00.000Z",
+                  updatedAt: "2026-04-01T00:11:00.000Z",
+                },
+              }),
+            );
+          } else if (i < 30) {
+            batch.push(
+              makeEvent({
+                sequence: sequence++,
+                type: "thread.deleted",
+                aggregateKind: "thread",
+                aggregateId: tid,
+                occurredAt: "2026-04-01T00:11:00.000Z",
+                commandId: `cmd-del-${i}`,
+                payload: { threadId: tid, deletedAt: "2026-04-01T00:11:00.000Z" },
+              }),
+            );
+          }
+          yield* commitEvents(batch);
+        }
+
+        // Same backing array identity: zero O(N) array cloning per event.
+        expect(store.getReadModel().threads).toBe(threadsRef);
+
+        // Total retained heavy fields across all 40 threads must remain strictly zero/bounded.
+        let totalMessages = 0;
+        let totalActivities = 0;
+        let totalPlanChars = 0;
+        for (const thread of store.getReadModel().threads) {
+          totalMessages += thread.messages.length;
+          totalActivities += thread.activities.length;
+          for (const plan of thread.proposedPlans) {
+            totalPlanChars += plan.planMarkdown.length;
+          }
+        }
+        expect(totalMessages).toBe(0);
+        expect(totalActivities).toBe(0);
+        expect(totalPlanChars).toBe(0);
+      }),
   );
 });
