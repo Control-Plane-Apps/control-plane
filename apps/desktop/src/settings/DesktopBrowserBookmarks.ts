@@ -5,7 +5,7 @@
  *
  * @module DesktopBrowserBookmarks
  */
-import type { BrowserBookmarks } from "@t3tools/contracts";
+import { BrowserBookmarks } from "@t3tools/contracts";
 import { normalizeBrowserBookmarks } from "@t3tools/shared/browserBookmarks";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,6 +17,9 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(BrowserBookmarks));
 
 export class DesktopBrowserBookmarksWriteError extends Schema.TaggedError<DesktopBrowserBookmarksWriteError>()(
   "DesktopBrowserBookmarksWriteError",
@@ -53,7 +56,7 @@ export const makeAt = (filePath: string) =>
     let writes = 0;
 
     const get = fileSystem.readFileString(filePath).pipe(
-      Effect.map((raw) => normalizeBrowserBookmarks(JSON.parse(raw))),
+      Effect.map((raw) => normalizeBrowserBookmarks(decodeJson(raw))),
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not read browser bookmarks.", cause).pipe(
           Effect.annotateLogs({ filePath }),
@@ -67,7 +70,7 @@ export const makeAt = (filePath: string) =>
       Effect.gen(function* () {
         writes += 1;
         const tempPath = `${filePath}.${process.pid}.${writes}.tmp`;
-        const encoded = `${JSON.stringify(normalizeBrowserBookmarks(bookmarks))}\n`;
+        const encoded = `${encodeJson(normalizeBrowserBookmarks(bookmarks))}\n`;
         yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
         yield* fileSystem.writeFileString(tempPath, encoded);
         yield* fileSystem.rename(tempPath, filePath);

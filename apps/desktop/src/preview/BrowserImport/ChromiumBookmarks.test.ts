@@ -82,9 +82,7 @@ describe("BookmarkImport", () => {
       yield* fileSystem.makeDirectory(NodePath.join(root, "Profile 1"), { recursive: true });
       yield* fileSystem.writeFileString(
         NodePath.join(root, "Local State"),
-        JSON.stringify({
-          profile: { info_cache: { Default: { name: "Personal" }, "Profile 1": { name: "Work" } } },
-        }),
+        '{"profile":{"info_cache":{"Default":{"name":"Personal"},"Profile 1":{"name":"Work"}}}}',
       );
       yield* fileSystem.writeFileString(
         NodePath.join(root, "Default", "Bookmarks"),

@@ -15,6 +15,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
 export class ChromiumBookmarksReadError extends Schema.TaggedError<ChromiumBookmarksReadError>()(
   "ChromiumBookmarksReadError",
   {
@@ -119,7 +121,7 @@ export const readChromiumBookmarks = Effect.fn("ChromiumBookmarks.read")(functio
     ),
   );
   return yield* Effect.try({
-    try: () => parseChromiumBookmarks(JSON.parse(raw)),
+    try: () => parseChromiumBookmarks(decodeJson(raw)),
     catch: (cause) =>
       new ChromiumBookmarksReadError({ reason: "malformed", path: bookmarksPath, cause }),
   });
