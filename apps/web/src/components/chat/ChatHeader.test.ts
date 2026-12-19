@@ -142,11 +142,10 @@ describe("Project Summary button", () => {
     expect(markup).toContain('aria-pressed="true"');
   });
 
-  it("uses a dot for a previously positive count while the board is stale", () => {
+  it("keeps the last known count while the board is stale", () => {
     const markup = renderStatus(3, true);
     expect(markup).toContain('aria-label="Summary, last known 3 decisions waiting"');
-    expect(markup).toContain("size-2.5");
-    expect(markup).not.toContain(">3</span>");
+    expect(markup).toContain(">3</span>");
   });
 
   it.each([false, true])("omits the badge when no items need attention (stale: %s)", (stale) => {

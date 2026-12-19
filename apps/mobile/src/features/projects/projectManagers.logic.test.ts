@@ -1,8 +1,6 @@
-import type { ProjectStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  countWaitingDecisions,
   groupProjectManagers,
   summaryButtonLabel,
   visibleWorkers,
@@ -76,32 +74,7 @@ describe("visibleWorkers", () => {
 });
 
 describe("Summary badge", () => {
-  const status = (overrides: Partial<ProjectStatus>) =>
-    ({
-      id: "s",
-      title: "Row",
-      summary: "Summary.",
-      state: "needs-you",
-      updatedAt: "2026-12-18T10:00:00.000Z",
-      ...overrides,
-    }) as ProjectStatus;
-  const decision = (answeredAt?: string) =>
-    ({
-      question: "Ship it?",
-      recommendation: "Ship it.",
-      ...(answeredAt ? { answeredAt } : {}),
-    }) as unknown as ProjectStatus["decision"];
-
-  it("counts unanswered decisions only, and none means no badge", () => {
-    expect(
-      countWaitingDecisions([
-        status({ id: "a", decision: decision() }),
-        status({ id: "b", decision: decision("2026-12-18T11:00:00.000Z") }),
-        status({ id: "c", decision: decision(), dismissedAt: "2026-12-18T11:00:00.000Z" }),
-        status({ id: "d", state: "working" }),
-      ]),
-    ).toBe(1);
-    expect(countWaitingDecisions(undefined)).toBe(0);
+  it("speaks the decision count, and none means no badge", () => {
     expect(summaryButtonLabel(0)).toBe("Summary");
     expect(summaryButtonLabel(1)).toBe("Summary, 1 decision waiting");
     expect(summaryButtonLabel(3)).toBe("Summary, 3 decisions waiting");

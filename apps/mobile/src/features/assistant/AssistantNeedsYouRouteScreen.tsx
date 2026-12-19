@@ -207,7 +207,7 @@ export function AssistantNeedsYouRouteScreen({
           </SummarySection>
         ) : null}
 
-        {agents.working.length > 0 || agents.finished.length > 0 ? (
+        {agents.working.length > 0 || agents.failed.length > 0 || agents.finished.length > 0 ? (
           <SummarySection label="Agents">
             {agents.working.length > 0 ? (
               <View className="h-11 flex-row items-center gap-2.5">
@@ -216,6 +216,14 @@ export function AssistantNeedsYouRouteScreen({
                   {agents.working.length} working
                 </Text>
                 <WorkingDot />
+              </View>
+            ) : null}
+            {agents.failed.length > 0 ? (
+              <View className="h-11 flex-row items-center gap-2.5">
+                <View className="flex-row gap-[5px]">{marksOf(agents.failed)}</View>
+                <Text className="text-[17px] leading-[20px] text-foreground-secondary">
+                  {agents.failed.length} failed
+                </Text>
               </View>
             ) : null}
             {agents.finished.length > 0 ? (

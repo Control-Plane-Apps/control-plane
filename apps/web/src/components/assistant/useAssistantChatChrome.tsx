@@ -1,4 +1,4 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   askAnswerMessageIds,
   collectAskCards,
@@ -18,12 +18,9 @@ import {
 } from "@t3tools/contracts";
 import { describeCadence } from "@t3tools/shared/schedules";
 import { useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useCallback, useMemo } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
-import { useComposerHandleContext } from "~/composerHandleContext";
-import { setComposerReply } from "../chat/composerReplyContext";
 import { useMemoryInbox } from "../settings/useMemoryInbox";
-import type { StatusReplyTag } from "../status/statusReplyStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
@@ -35,6 +32,7 @@ import { useAssistantInboxState } from "./useAssistantInboxState";
 import { AssistantOverview } from "./AssistantOverview";
 import { AssistantStatusBoard } from "./AssistantStatusBoard";
 import { AssistantTodayEmpty } from "./AssistantTodayEmpty";
+import { showsTodayHome } from "./assistantTodayHome.logic";
 import {
   AssistantTimelineCardsContext,
   type AssistantTimelineCardsValue,
@@ -52,7 +50,7 @@ export interface AssistantChatChrome {
   readonly overview: ReactNode;
   /** The Status right-panel tab: one Project's board at a time. */
   readonly statusBoard: ReactNode;
-  /** Replaces the timeline while the Inbox is selected. */
+  /** Replaces the timeline: the Assistant home over the Today conversation. */
   readonly inbox: ReactNode | null;
   /** Shown in place of the empty timeline before a channel has messages. */
   readonly emptyTimeline: ReactNode;
@@ -75,7 +73,6 @@ export function useAssistantChatChrome(input: {
   const { project, environmentId, threadId } = input;
   const enabled = project !== null && environmentId !== null && isGlobalAssistant(project);
   const navigate = useNavigate();
-  const composer = useComposerHandleContext();
   const projects = useProjects();
   const send = useSendToThread();
   const inboxKey = `${environmentId}:${threadId}`;
@@ -107,6 +104,29 @@ export function useAssistantChatChrome(input: {
     [enabled, input.activities],
   );
   const { unreadCount, onOpenChange } = useAssistantInboxState(inboxKey, pings);
+  // Taken once when a thread opens: the home only covers Today when the user
+  // has been away (see showsTodayHome), never re-evaluated on a timer.
+  const [homeView, setHomeView] = useState(() => openHomeView(inboxKey));
+  if (homeView.key !== inboxKey) {
+    setHomeView(() => openHomeView(inboxKey));
+  }
+  // Remember when this client last saw the channel: on open, when the window
+  // hides, and when the user leaves it.
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") return;
+    const remember = () => writeLastViewed(inboxKey, Date.now());
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") remember();
+    };
+    remember();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", remember);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", remember);
+      remember();
+    };
+  }, [enabled, inboxKey]);
   const hiddenMessageIds = useMemo(
     () => (asks.length > 0 ? askAnswerMessageIds(asks) : EMPTY_IDS),
     [asks],
@@ -193,6 +213,7 @@ export function useAssistantChatChrome(input: {
     useRightPanelStore.getState().open(ref, "status");
   };
   const homeItems = needsYouState.moves.map(({ board, status }) => ({
+    since: status.kindSince ?? status.updatedAt,
     key: JSON.stringify([board.environmentId, board.projectId, status.id]),
     title: status.title,
     summary: status.action ?? status.summary,
@@ -203,10 +224,37 @@ export function useAssistantChatChrome(input: {
     )?.mark,
     onOpen: () => openBoard(board),
   }));
-  const replyToRemote = (tag: StatusReplyTag) => {
-    setComposerReply(scopedThreadKey(ref), { kind: "status", tag });
-    composer?.current?.focusAtEnd();
-  };
+  const todayHome = (
+    <AssistantTodayEmpty
+      kind={threadId === coordinatorId ? "today" : "channel"}
+      channelLabel={channelLabelFor(channelThreads, threadId)}
+      briefTime={briefSchedule ? (assistantSettings?.briefTime ?? "07:00") : null}
+      briefDays={assistantSettings?.briefDays ?? "weekdays"}
+      items={homeItems}
+      questions={needsYou.length}
+      loading={needsYouState.loading}
+      incomplete={
+        needsYouState.failed ||
+        needsYouState.machines.some(
+          (machine) =>
+            machine.state !== "online" &&
+            !needsYouState.liveEnvironmentIds.has(machine.environmentId),
+        )
+      }
+      onOpenQuestions={() => useRightPanelStore.getState().open(ref, "overview")}
+      now={new Date()}
+      onOpenSettings={openSettings}
+    />
+  );
+  const homeCoversChat =
+    input.messages.length > 0 &&
+    showsTodayHome({
+      today: threadId === coordinatorId,
+      dismissed: homeView.key === inboxKey && homeView.dismissed,
+      openedAt: homeView.openedAt,
+      lastViewedAt: homeView.lastViewedAt,
+      messages: input.messages,
+    });
 
   return {
     header: (
@@ -217,6 +265,9 @@ export function useAssistantChatChrome(input: {
         inbox={<AssistantInbox pings={pings} onReply={replyHere} />}
         onInboxOpenChange={onOpenChange}
         rightPanelOpen={input.rightPanelOpen}
+        onShowEarlier={
+          homeCoversChat ? () => setHomeView((view) => ({ ...view, dismissed: true })) : undefined
+        }
       />
     ),
     overview: (
@@ -229,38 +280,9 @@ export function useAssistantChatChrome(input: {
         memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
       />
     ),
-    statusBoard: (
-      <AssistantStatusBoard
-        projects={projects}
-        state={needsYouState}
-        onRemoteReply={replyToRemote}
-      />
-    ),
-    emptyTimeline: (
-      <AssistantTodayEmpty
-        kind={threadId === coordinatorId ? "today" : "channel"}
-        channelLabel={channelLabelFor(channelThreads, threadId)}
-        briefTime={briefSchedule ? (assistantSettings?.briefTime ?? "07:00") : null}
-        briefDays={assistantSettings?.briefDays ?? "weekdays"}
-        items={homeItems}
-        questions={needsYou.length}
-        loading={needsYouState.loading}
-        incomplete={
-          needsYouState.failed ||
-          needsYouState.machines.some(
-            (machine) =>
-              machine.state !== "online" &&
-              !needsYouState.liveEnvironmentIds.has(machine.environmentId),
-          )
-        }
-        onOpenQuestions={() => useRightPanelStore.getState().open(ref, "overview")}
-        tasksTodayCount={tasksReach === "off" ? null : tasksTodayCount}
-        now={new Date()}
-        onOpenSettings={openSettings}
-        onOpenTasks={openTasks}
-      />
-    ),
-    inbox: null,
+    statusBoard: <AssistantStatusBoard projects={projects} state={needsYouState} />,
+    emptyTimeline: todayHome,
+    inbox: homeCoversChat ? todayHome : null,
     hiddenMessageIds,
     wrapTimeline: (timeline) => (
       <AssistantTimelineCardsContext value={cardsValue}>{timeline}</AssistantTimelineCardsContext>
@@ -273,4 +295,27 @@ function channelLabelFor(
   threadId: string,
 ): string {
   return channels.find((channel) => channel.id === threadId)?.title ?? "Channel";
+}
+
+const LAST_VIEWED_PREFIX = "assistant:lastViewedAt:";
+
+function openHomeView(key: string) {
+  return { key, openedAt: Date.now(), lastViewedAt: readLastViewed(key), dismissed: false };
+}
+
+function readLastViewed(key: string): number | null {
+  try {
+    const value = Number(window.localStorage.getItem(LAST_VIEWED_PREFIX + key));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastViewed(key: string, at: number): void {
+  try {
+    window.localStorage.setItem(LAST_VIEWED_PREFIX + key, String(at));
+  } catch {
+    // Storage can be unavailable (private mode); the message time still counts.
+  }
 }
