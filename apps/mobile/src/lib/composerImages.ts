@@ -457,7 +457,7 @@ async function importPastedDocuments(
         );
       }
     } catch {
-      errors.add(`Could not attach '${file.name}'. Check its size or try Choose Files.`);
+      errors.add(`Could not attach '${file.name}'. Check its size or try Files.`);
     } finally {
       try {
         if (staged.exists) staged.delete();
@@ -505,7 +505,7 @@ export async function pickComposerMedia(input: {
             ? null
             : overflow
               ? `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`
-              : "Some images could not be read. Try copying the image again or use Photo Library.",
+              : "Some images could not be read. Try copying the image again or use Photos.",
       };
     } catch {
       return { attachments: [], error: "Could not read the pasted images." };
@@ -539,7 +539,7 @@ export async function pickComposerMedia(input: {
     } catch {
       return {
         attachments: [],
-        error: "Could not paste the image. Allow Paste or choose a photo from Photo Library.",
+        error: "Could not paste the image. Allow Paste or choose a photo from Photos.",
       };
     }
   }
@@ -564,8 +564,7 @@ export async function pickComposerMedia(input: {
       if (!permission.granted) {
         return {
           attachments: [],
-          error:
-            "Allow camera access in Settings to take a photo, or choose one from Photo Library.",
+          error: "Allow camera access in Settings to take a photo, or choose one from Photos.",
         };
       }
       result = await imagePicker.launchCameraAsync({
@@ -591,7 +590,7 @@ export async function pickComposerMedia(input: {
       attachments: [],
       error:
         source === "camera"
-          ? "Could not open the camera. Try again or choose a photo from Photo Library."
+          ? "Could not open the camera. Try again or choose a photo from Photos."
           : error instanceof Error
             ? error.message
             : "Could not open the photo library.",

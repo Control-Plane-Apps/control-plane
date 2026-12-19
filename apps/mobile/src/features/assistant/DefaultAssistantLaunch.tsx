@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { AppState } from "react-native";
 
 import { appNavigationRef } from "../demo/DemoModeFrame";
+import { isIPhone } from "../../lib/isIPhone";
 import { useInitialLaunchIntent } from "../../lib/initialLaunchIntent";
 import { useIncomingShare } from "../sharing/IncomingShareProvider";
 import { useOpenAssistant } from "./useAssistantEntry";
@@ -24,6 +25,8 @@ export function DefaultAssistantLaunch({ state }: { readonly state: NavigationSt
       appNavigationRef.navigate("Thread", {
         environmentId: thread.environmentId,
         threadId: thread.id,
+        // On iPhone the Assistant is a tab: launch lands on it without a push slide.
+        ...(isIPhone ? { tab: "assistant" as const } : {}),
       });
     }
   }, []);

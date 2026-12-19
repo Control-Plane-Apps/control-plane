@@ -9,7 +9,8 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useFocusEffect } from "@react-navigation/native";
-import { useCallback, useMemo, useState } from "react";
+import { HeaderHeightContext } from "@react-navigation/elements";
+import { useCallback, useContext, useMemo, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -34,8 +35,14 @@ import { HomeSectionList } from "./HomeSectionList";
 import type { HomeProjectSortOrder } from "./homeThreadList";
 import { useHomeCapabilities, useHomeSections } from "./useHomeSections";
 import { HomeTileGrid } from "./HomeTileGrid";
-import { HomeSearchPill } from "./HomeSearchPill";
-import { PhoneTabBar, usePhoneTabBarInset } from "../layout/PhoneTabBar";
+import { HOME_SEARCH_PILL_HEIGHT, HomeSearchPill } from "./HomeSearchPill";
+import {
+  PHONE_TAB_BAR_PILL_GAP,
+  PhoneBottomBand,
+  PhoneTabBar,
+  PhoneTopBand,
+  usePhoneTabBarInset,
+} from "../layout/PhoneTabBar";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import { useShellListReady } from "./shellListReady";
 
@@ -210,6 +217,7 @@ export function HomeScreen(props: HomeScreenProps) {
   useThreadJumpShortcuts(model.sections.jumpThreads, props.onSelectThread);
   const capabilities = useHomeCapabilities();
   const tabBarInset = usePhoneTabBarInset();
+  const headerHeight = useContext(HeaderHeightContext) ?? 0;
   // The iPhone's Main screen is tiles; the thread list returns while searching.
   const showTiles = isIPhone && !props.searchOpen;
 
@@ -335,8 +343,16 @@ export function HomeScreen(props: HomeScreenProps) {
           }}
           onNewAgent={props.onNewAgent}
         />
+        <PhoneTopBand headerHeight={headerHeight} />
+        <PhoneBottomBand
+          pillBottom={tabBarInset + PHONE_TAB_BAR_PILL_GAP}
+          pillHeight={HOME_SEARCH_PILL_HEIGHT}
+        />
         {props.onStartSearch ? (
-          <HomeSearchPill bottom={tabBarInset + 14} onPress={props.onStartSearch} />
+          <HomeSearchPill
+            bottom={tabBarInset + PHONE_TAB_BAR_PILL_GAP}
+            onPress={props.onStartSearch}
+          />
         ) : null}
         <PhoneTabBar current="main" />
       </View>
