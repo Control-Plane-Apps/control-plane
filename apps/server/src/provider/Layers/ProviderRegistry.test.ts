@@ -162,7 +162,7 @@ const noClaudeCapabilities = () =>
 
 function mockHandle(result: { stdout: string; stderr: string; code: number }) {
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(result.code)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
@@ -259,7 +259,7 @@ function hangingScopedSpawnerLayer(killCalls: Ref.Ref<number>) {
     ChildProcessSpawner.make(() =>
       Effect.gen(function* () {
         const handle = ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
+          pid: ChildProcessSpawner.ProcessId(99_999_999),
           exitCode: Effect.never,
           isRunning: Effect.succeed(true),
           kill: () => Ref.update(killCalls, (current) => current + 1),

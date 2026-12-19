@@ -37,7 +37,7 @@ interface MockSpawnResult {
 
 function makeMockDetachedHandle(input: MockSpawnResult & { readonly onUnref?: () => void } = {}) {
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: input.stall
       ? Effect.never
       : Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode ?? 0)),

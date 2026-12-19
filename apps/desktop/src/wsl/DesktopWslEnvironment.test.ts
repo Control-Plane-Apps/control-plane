@@ -83,7 +83,7 @@ const makeDistroListSpawner = (result: { readonly stdout?: string; readonly exit
   ChildProcessSpawner.make(() =>
     Effect.succeed(
       ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
+        pid: ChildProcessSpawner.ProcessId(99_999_999),
         exitCode:
           result.exitCode === undefined
             ? Effect.never

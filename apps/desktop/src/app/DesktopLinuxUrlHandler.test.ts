@@ -33,7 +33,7 @@ const makeEnvironment = (overrides: Record<string, unknown> = {}) =>
 
 const mockProcess = (exitCode: number) =>
   ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
