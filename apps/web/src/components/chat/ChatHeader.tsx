@@ -5,6 +5,7 @@ import {
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { summaryDecisionCount } from "@t3tools/client-runtime/state/projectSummary";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
@@ -60,7 +61,10 @@ interface ChatHeaderProps {
   assistantRole?: AssistantThreadRole | null | undefined;
   /** Toggles the Project's Status panel; absent when its server has no Status board. */
   onToggleStatus?: (() => void) | undefined;
-  /** Workstreams waiting on the user, shown on the Status button. */
+  /**
+   * Ignored: the Summary badge counts the Project's decisions itself
+   * (summaryDecisionCount), so it matches "Make decisions".
+   */
   statusNeedsCount?: number | undefined;
   statusNeedsCountStale?: boolean | undefined;
   /** Whether the Status panel is the open surface. */
@@ -123,7 +127,6 @@ export const ChatHeader = memo(function ChatHeader({
   rightPanelOpen,
   assistantRole = null,
   onToggleStatus,
-  statusNeedsCount = 0,
   statusNeedsCountStale = false,
   statusOpen = false,
   onOpenCoordinator,
@@ -396,7 +399,7 @@ export const ChatHeader = memo(function ChatHeader({
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
         {onToggleStatus ? (
           <ProjectStatusButton
-            needsCount={statusNeedsCount}
+            needsCount={summaryDecisionCount(activeProject?.assistant?.statuses)}
             stale={statusNeedsCountStale}
             open={statusOpen}
             onToggle={onToggleStatus}
@@ -518,14 +521,9 @@ export function ProjectStatusButton(props: {
         {needsCount > 0 && (
           <span
             aria-hidden
-            className={cn(
-              "pointer-events-none absolute rounded-full border-[1.5px] border-(--surface) bg-(--text) text-(--surface)",
-              stale
-                ? "-top-px -right-px size-2.5"
-                : "-top-px -right-[5px] inline-flex h-4 min-w-4 items-center justify-center px-[3px] text-[10px] font-semibold leading-[10px] tabular-nums",
-            )}
+            className="pointer-events-none absolute -top-px -right-[5px] inline-flex h-4 min-w-4 items-center justify-center rounded-full border-[1.5px] border-(--surface) bg-(--text) px-[3px] text-[10px] leading-[10px] font-semibold text-(--surface) tabular-nums"
           >
-            {stale ? null : needsCount}
+            {needsCount}
           </span>
         )}
       </TooltipTrigger>

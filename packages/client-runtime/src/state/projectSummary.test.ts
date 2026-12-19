@@ -8,6 +8,7 @@ import {
   agentSummarySubagents,
   groupSummaryWaiting,
   nextSummaryDecision,
+  summaryDecisionCount,
   summaryDecisionQueue,
   summaryAgents,
   summaryNeedsYou,
@@ -123,6 +124,25 @@ describe("status sections", () => {
     expect(summaryDecisionQueue(statuses).map((row) => row.id)).toEqual(["q1", "q2"]);
   });
 
+  it("badges exactly the decisions Make decisions walks through, never Your move rows", () => {
+    expect(summaryDecisionCount(statuses)).toBe(summaryDecisionQueue(statuses).length);
+    expect(summaryDecisionCount(statuses)).toBe(2);
+    // One decision and one Your move: the badge reads 1, as Make decisions does.
+    expect(
+      summaryDecisionCount([
+        status("q", { state: "needs-you", kind: "decide", decision: decision() }),
+        status("m", { state: "needs-you", kind: "your-move", action: "Install the build" }),
+      ]),
+    ).toBe(1);
+    expect(
+      summaryDecisionCount([
+        status("m", { state: "needs-you", kind: "your-move", action: "Install the build" }),
+      ]),
+    ).toBe(0);
+    expect(summaryDecisionCount(undefined)).toBe(0);
+    expect(summaryDecisionCount(null)).toBe(0);
+  });
+
   it("puts answered questions with the work in progress", () => {
     expect(new Set(summaryWorking(statuses).map((row) => row.id))).toEqual(
       new Set(["answered", "work"]),
@@ -202,6 +222,29 @@ describe("summaryAgents", () => {
       "coordinator",
     );
     expect(working.map((thread: { id: string }) => thread.id)).toEqual(["running"]);
+    expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
+  });
+
+  it("counts failed agents as failed, never finished", () => {
+    const { working, failed, finished } = summaryAgents(
+      [
+        shell("errored-session", { latestTurn: completed, session: { status: "error" } }),
+        shell("errored-turn", { latestTurn: { state: "error" } }),
+        shell("last-error", {
+          latestTurn: completed,
+          session: { status: "stopped", lastError: "Provider exited" },
+        }),
+        shell("settled-failure", { latestTurn: { state: "error" }, settledAt: AT }),
+        shell("done", { latestTurn: completed, session: { status: "ready", lastError: null } }),
+      ],
+      null,
+    );
+    expect(working).toEqual([]);
+    expect(failed.map((thread: { id: string }) => thread.id)).toEqual([
+      "errored-session",
+      "errored-turn",
+      "last-error",
+    ]);
     expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
   });
 });

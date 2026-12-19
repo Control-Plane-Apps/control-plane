@@ -55,7 +55,7 @@ export function ProjectSummary(props: ProjectSummaryProps) {
     needsYou: needsYou.length,
     working: working.length,
     waiting: waiting.length,
-    agents: agents.working.length + agents.finished.length,
+    agents: agents.working.length + agents.failed.length + agents.finished.length,
     activePullRequests: activePullRequests.length,
   });
   const waitingTotal = waiting.reduce((total, group) => total + group.count, 0);
@@ -133,6 +133,9 @@ export function ProjectSummary(props: ProjectSummaryProps) {
               <SummarySection key={section} title="Agents">
                 {agents.working.length > 0 ? (
                   <AgentsLine threads={agents.working} label={`${agents.working.length} working`} />
+                ) : null}
+                {agents.failed.length > 0 ? (
+                  <AgentsLine threads={agents.failed} label={`${agents.failed.length} failed`} />
                 ) : null}
                 {agents.finished.length > 0 ? (
                   <AgentsLine
