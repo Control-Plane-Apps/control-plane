@@ -1,6 +1,7 @@
 // This file mostly exists because we want dev mode to say "Control Plane (Dev)" instead of "electron"
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
@@ -22,7 +23,7 @@ const APP_BUNDLE_ID = isDevelopment
 const APP_PROTOCOL_SCHEMES = isDevelopment
   ? ["controlplane-dev", "t3code-dev"]
   : ["controlplane", "t3code"];
-const LAUNCHER_VERSION = 22;
+const LAUNCHER_VERSION = 23;
 const productionMacIconPngPath = NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
@@ -204,23 +205,36 @@ export function resolveMacLauncherIconPaths(runtimeDir) {
   return {
     sourceIconPath: productionMacIconPngPath,
     generatedIconPath: NodePath.posix.join(runtimeDir, "control-plane-icon.icns"),
+    digestPath: NodePath.posix.join(runtimeDir, "control-plane-icon.sha256"),
   };
 }
 
+export function isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath }) {
+  const sourceIconSha256 = NodeCrypto.createHash("sha256")
+    .update(NodeFS.readFileSync(sourceIconPath))
+    .digest("hex");
+  const current =
+    NodeFS.existsSync(generatedIconPath) &&
+    NodeFS.existsSync(digestPath) &&
+    NodeFS.readFileSync(digestPath, "utf8").trim() === sourceIconSha256;
+  return { current, sourceIconSha256 };
+}
+
 function ensureMacIconIcns(runtimeDir) {
-  const { sourceIconPath, generatedIconPath } = resolveMacLauncherIconPaths(runtimeDir);
+  const { sourceIconPath, generatedIconPath, digestPath } = resolveMacLauncherIconPaths(runtimeDir);
   NodeFS.mkdirSync(runtimeDir, { recursive: true });
 
   if (!NodeFS.existsSync(sourceIconPath)) {
     throw new Error(`Desktop macOS icon source is missing at ${sourceIconPath}`);
   }
 
-  const sourceMtimeMs = NodeFS.statSync(sourceIconPath).mtimeMs;
-  if (
-    NodeFS.existsSync(generatedIconPath) &&
-    NodeFS.statSync(generatedIconPath).mtimeMs >= sourceMtimeMs
-  ) {
-    return generatedIconPath;
+  const { current, sourceIconSha256 } = isCachedMacIconCurrent({
+    sourceIconPath,
+    generatedIconPath,
+    digestPath,
+  });
+  if (current) {
+    return { iconPath: generatedIconPath, sourceIconSha256 };
   }
 
   const iconsetRoot = NodeFS.mkdtempSync(NodePath.join(runtimeDir, "dev-iconset-"));
@@ -250,7 +264,8 @@ function ensureMacIconIcns(runtimeDir) {
     }
 
     runChecked("iconutil", ["-c", "icns", iconsetDir, "-o", generatedIconPath]);
-    return generatedIconPath;
+    NodeFS.writeFileSync(digestPath, `${sourceIconSha256}\n`);
+    return { iconPath: generatedIconPath, sourceIconSha256 };
   } finally {
     NodeFS.rmSync(iconsetRoot, { recursive: true, force: true });
   }
@@ -345,7 +360,7 @@ function buildMacLauncher(electronBinaryPath) {
   const launcherBinaryPath = isDevelopment
     ? developmentPaths.launcherBinaryPath
     : runtimeElectronBinaryPath;
-  const iconPath = ensureMacIconIcns(runtimeDir);
+  const { iconPath, sourceIconSha256 } = ensureMacIconIcns(runtimeDir);
   const metadataPath = NodePath.join(runtimeDir, "metadata.json");
 
   NodeFS.mkdirSync(runtimeDir, { recursive: true });
@@ -354,7 +369,7 @@ function buildMacLauncher(electronBinaryPath) {
     launcherVersion: LAUNCHER_VERSION,
     sourceAppBundlePath,
     sourceAppMtimeMs: NodeFS.statSync(sourceAppBundlePath).mtimeMs,
-    iconMtimeMs: NodeFS.statSync(iconPath).mtimeMs,
+    sourceIconSha256,
     appBundleId: APP_BUNDLE_ID,
     appProtocolSchemes: APP_PROTOCOL_SCHEMES,
   };

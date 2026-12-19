@@ -6,13 +6,21 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as ChildProcess from "effect/unstable/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import { makeComponentLogger } from "./DesktopObservability.ts";
 
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,40}$/i;
 const COMMIT_HASH_DISPLAY_LENGTH = 12;
+const MACOS_LSREGISTER_PATH =
+  "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+const MACOS_LSREGISTER_MARKER_FILENAME = "macos-lsregister-bundle";
+
+const { logWarning } = makeComponentLogger("desktop-app-identity");
 
 const AppPackageMetadata = Schema.Struct({
   t3codeCommitHash: Schema.optional(Schema.String),
@@ -36,6 +44,7 @@ export class DesktopAppIdentity extends Context.Service<
   {
     readonly resolveUserDataPath: Effect.Effect<string, DesktopUserDataPathResolutionError>;
     readonly configure: Effect.Effect<void>;
+    readonly refreshMacBundleRegistration: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/app/DesktopAppIdentity") {}
 
@@ -45,6 +54,19 @@ const normalizeCommitHash = (value: string): Option.Option<string> => {
     ? Option.some(trimmed.slice(0, COMMIT_HASH_DISPLAY_LENGTH).toLowerCase())
     : Option.none();
 };
+
+export function resolveMacAppBundlePath(resourcesPath: string): Option.Option<string> {
+  const normalized = resourcesPath.replace(/\/+$/, "");
+  const suffix = "/Contents/Resources";
+  if (!normalized.endsWith(suffix)) {
+    return Option.none();
+  }
+  const bundlePath = normalized.slice(0, -suffix.length);
+  const basename = bundlePath.slice(bundlePath.lastIndexOf("/") + 1);
+  return basename.endsWith(".app") && basename.length > ".app".length
+    ? Option.some(bundlePath)
+    : Option.none();
+}
 
 export const resolveUserDataPath = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -77,6 +99,7 @@ export const make = Effect.gen(function* () {
   const electronApp = yield* ElectronApp.ElectronApp;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const commitHashCache = yield* Ref.make<Option.Option<Option.Option<string>>>(Option.none());
 
   const resolveEmbeddedCommitHash = Effect.gen(function* () {
@@ -148,9 +171,61 @@ export const make = Effect.gen(function* () {
     }
   }).pipe(Effect.withSpan("desktop.appIdentity.configure"));
 
+  // After an in-place Squirrel.Mac auto-update (same CFBundleIdentifier and
+  // path), macOS LaunchServices can keep stale metadata/icon records for the
+  // bundle. Re-register once per version/path change without blocking startup.
+  const refreshMacBundleRegistration = Effect.gen(function* () {
+    if (environment.platform !== "darwin" || !environment.isPackaged) {
+      return;
+    }
+    const bundlePath = resolveMacAppBundlePath(environment.resourcesPath);
+    if (Option.isNone(bundlePath)) {
+      return;
+    }
+    const markerPath = environment.path.join(
+      environment.stateDir,
+      MACOS_LSREGISTER_MARKER_FILENAME,
+    );
+    const expectedMarker = `${environment.appVersion}\n${bundlePath.value}\n`;
+    const currentMarker = yield* fileSystem
+      .readFileString(markerPath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (currentMarker === expectedMarker) {
+      return;
+    }
+
+    const exitCode = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const command = ChildProcess.make(MACOS_LSREGISTER_PATH, ["-f", bundlePath.value], {
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        const handle = yield* spawner.spawn(command);
+        return yield* handle.exitCode;
+      }),
+    );
+    if (Number(exitCode) !== 0) {
+      yield* logWarning("failed to refresh macOS LaunchServices registration", {
+        bundlePath: bundlePath.value,
+        exitCode: Number(exitCode),
+      });
+      return;
+    }
+
+    yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+    yield* fileSystem.writeFileString(markerPath, expectedMarker);
+  }).pipe(
+    Effect.catch((error) =>
+      logWarning("failed to refresh macOS LaunchServices registration", { error }),
+    ),
+    Effect.withSpan("desktop.appIdentity.refreshMacBundleRegistration"),
+  );
+
   return DesktopAppIdentity.of({
     resolveUserDataPath: userDataPath,
     configure,
+    refreshMacBundleRegistration,
   });
 });
 

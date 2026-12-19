@@ -17,6 +17,7 @@ import { useRightPanelStore } from "../rightPanelStore";
 import { useEnvironments } from "../state/environments";
 import { environmentShell } from "../state/shell";
 import {
+  desktopNotificationIcon,
   hasDesktopNotifications,
   hasNotificationSound,
   playNotificationSound,
@@ -207,12 +208,14 @@ function EnvironmentNotifications({
       )
         continue;
       try {
+        const icon = desktopNotificationIcon();
         const notification = new Notification(copy.title, {
           body: [kind === "input" && copy.title !== title ? title : "", copy.projectName]
             .filter(Boolean)
             .join(" · "),
           tag: `${environmentId}:${thread.id}`,
           silent: true,
+          ...(icon ? { icon } : {}),
         });
         onNotification(environmentId, notification);
         notification.addEventListener("click", () => {
@@ -299,10 +302,12 @@ function EnvironmentNotifications({
       )
         continue;
       try {
+        const icon = desktopNotificationIcon();
         const notification = new Notification(title, {
           body,
           tag: `${environmentId}:schedule:${alert.projectId}:${alert.scheduleId}`,
           silent: true,
+          ...(icon ? { icon } : {}),
         });
         onNotification(environmentId, notification);
         notification.addEventListener("click", () => {
