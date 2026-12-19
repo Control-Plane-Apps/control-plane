@@ -98,4 +98,32 @@ describe("AssistantHeader", () => {
     expect(JSON.stringify(renderer.toJSON())).not.toContain("Talks to every");
     await act(async () => renderer.unmount());
   });
+
+  it("keeps Show earlier chats off the title on a phone, centred on the row above that", async () => {
+    const showEarlier = vi.fn();
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <AssistantHeader
+          description=""
+          inboxCount={0}
+          inbox={null}
+          onInboxOpenChange={noop}
+          rightPanelOpen={false}
+          onShowEarlier={showEarlier}
+        />,
+      );
+    });
+    const pill = renderer.root.findByProps({ onClick: showEarlier });
+    const classes = String(pill?.props.className).split(" ");
+    // Desktop: centred on the header row, as before.
+    expect(classes).toEqual(
+      expect.arrayContaining(["absolute", "top-1/2", "left-1/2", "-translate-y-1/2"]),
+    );
+    // Phone: just below the row, over the content, so it never covers the title.
+    expect(classes).toEqual(
+      expect.arrayContaining(["max-sm:top-full", "max-sm:translate-y-0", "max-sm:z-10"]),
+    );
+    await act(async () => renderer.unmount());
+  });
 });

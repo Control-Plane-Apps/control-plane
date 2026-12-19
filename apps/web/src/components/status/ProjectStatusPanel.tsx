@@ -22,7 +22,9 @@ import { nextSummaryDecision } from "@t3tools/client-runtime/state/projectSummar
 import { ChevronLeftIcon, ChevronRightIcon, ListTodoIcon } from "~/icons";
 import { useEffect, useId, useMemo, useState } from "react";
 
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { useServerConfigs, useThreadShellsForProjectRefs } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -219,6 +221,7 @@ export function ProjectStatusPanelContent(
     project.environmentId === threadRef.environmentId ? (
       <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
     ) : null;
+  const panelIsSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const current = decisions.current;
   const deck =
     current !== null ? (
@@ -235,10 +238,14 @@ export function ProjectStatusPanelContent(
             void answerElsewhere(current, recommendationButtonLabel(status.decision));
           decisions.answered(decisionEntryKey(current));
         }}
-        onOther={(status) =>
-          isHere(current) ? props.onReply(status) : entryActions.other(current)
-        }
+        onOther={(status) => {
+          if (!isHere(current)) return entryActions.other(current);
+          props.onReply(status);
+          // A right panel sheet would cover the composer the reply goes to.
+          if (panelIsSheet) useRightPanelStore.getState().close(threadRef);
+        }}
         onClose={decisions.close}
+        inPanelClassName="px-3 pt-2 pb-3"
       />
     ) : null;
 
