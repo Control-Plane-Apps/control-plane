@@ -85,6 +85,7 @@ import {
   previewAutomationEditingCommandExpression,
 } from "./PreviewKeyboard.ts";
 import { captureFavicon, safeHttpOrigin, selectFaviconCandidates } from "./FaviconCapture.ts";
+import { classifyLoadUrlRejection } from "./loadUrlRejection.ts";
 
 export type PreviewNavStatus =
   | { kind: "Idle" }
@@ -718,6 +719,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     { readonly semaphore: Semaphore.Semaphore; users: number }
   >();
   const tabLifecycleGenerations = new Map<string, number>();
+  // Main-frame document commits per guest, so navigate can tell a loadURL
+  // rejection that a redirect or later commit superseded from a real failure.
+  const committedNavigations = new Map<number, number>();
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -1890,7 +1894,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (Option.isSome(next)) yield* emitIfCurrent(tabId, next.value);
     });
     const sync = () => runFork(syncState(true));
-    const syncNavigation = () => runFork(syncState(false, true));
+    const syncNavigation = () => {
+      committedNavigations.set(wc.id, (committedNavigations.get(wc.id) ?? 0) + 1);
+      runFork(syncState(false, true));
+    };
     const syncInPageNavigation = () => runFork(syncState(false));
     const navigationStarted = (
       event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
@@ -2093,6 +2100,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       scope,
       attempt({ operation: "detachListeners", tabId, webContentsId: wc.id }, () => {
         cancelFaviconCapture();
+        committedNavigations.delete(wc.id);
         wc.off("did-start-navigation", navigationStarted);
         wc.off("did-navigate", syncNavigation);
         wc.off("did-navigate-in-page", syncInPageNavigation);
@@ -2559,9 +2567,38 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
       return;
     }
-    yield* attemptPromise({ operation: "navigate.loadURL", tabId, webContentsId: wc.id }, () =>
-      wc.loadURL(url),
+    const commitsBefore = committedNavigations.get(wc.id) ?? 0;
+    const loadError = yield* attemptPromise(
+      { operation: "navigate.loadURL", tabId, webContentsId: wc.id },
+      () => wc.loadURL(url),
+    ).pipe(
+      Effect.match({
+        onFailure: (error) => Option.some(error.cause),
+        onSuccess: () => Option.none<unknown>(),
+      }),
     );
+    if (Option.isNone(loadError)) return;
+    // A load error is shown as the error page, never returned to the caller:
+    // the address bar would otherwise print Electron's raw rejection.
+    const outcome = classifyLoadUrlRejection({
+      cause: loadError.value,
+      committedSinceStart: (committedNavigations.get(wc.id) ?? 0) !== commitsBefore,
+    });
+    if (outcome.kind === "ignore" || wc.isDestroyed()) return;
+    const current = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
+    // A newer navigation owns the tab now, or did-fail-load already said why.
+    if (current?.webContentsId !== wc.id) return;
+    if (current.navStatus.kind === "LoadFailed") return;
+    if (current.navStatus.kind === "Loading" && current.navStatus.url !== url) return;
+    yield* update(tabId, {
+      navStatus: {
+        kind: "LoadFailed",
+        url,
+        title: wc.getTitle(),
+        code: outcome.code,
+        description: outcome.description,
+      },
+    });
   });
 
   const withWebContents = Effect.fn("PreviewManager.withWebContents")(function* (
