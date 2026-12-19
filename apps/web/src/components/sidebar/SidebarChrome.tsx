@@ -159,8 +159,8 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   return (
     <SidebarMenu className="h-12 flex-row flex-nowrap items-center gap-1.5 pl-2.5 pr-[8.25px] py-0 [&>li]:flex [&>li]:items-center">
       {currentFooterPage ? (
-        <SidebarMenuItem className="min-w-0 flex-1">
-          <SidebarMenuButton onClick={handleBackClick}>
+        <SidebarMenuItem className="shrink-0">
+          <SidebarMenuButton className="w-auto" onClick={handleBackClick}>
             <ArrowLeftIcon />
             <span>Back</span>
           </SidebarMenuButton>
