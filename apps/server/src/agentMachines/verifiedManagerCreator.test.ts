@@ -1,9 +1,14 @@
 import { expect, it } from "@effect/vitest";
 import { AuthSessionId, EnvironmentId, type RemoteAgentRecord } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import {
   HttpClient,
   HttpClientResponse,
@@ -19,7 +24,12 @@ import { layerTest } from "../serverSettings.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import { checkManagerProof, MANAGER_PROOF_PATH } from "./remoteManager.ts";
 import { makeRecord } from "./testFixtures.ts";
-import { makeVerifiedManagerCreator } from "./verifiedManagerCreator.ts";
+import {
+  makeVerifiedManagerCreator,
+  makeVerifiedManagerCreatorWithOptions,
+} from "./verifiedManagerCreator.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const manager = makeRecord({ threadId: "manager", manager: true, peerCreatedAt: "peer-time" });
 const { machineId, peerProjectId, createdAt, homeProjectId, threadId, creatorThreadId } = manager;
@@ -214,4 +224,147 @@ it.effect("fails closed without machine services", () =>
   Effect.gen(function* () {
     expect(yield* (yield* makeVerifiedManagerCreator)(child, manager)).toBe(false);
   }),
+);
+
+it.effect(
+  "caches peer identity and manager proof with single-flight dedupe, negative TTL, syncTimeout, and local fail-closed checks",
+  () => {
+    const secondChild = { ...child, threadId: "child-2" };
+    const rows: RemoteAgentRecord[] = [manager, child, secondChild];
+    let descriptorRequests = 0;
+    let proofRequests = 0;
+    let token = "synthetic";
+    let peerMode: "ok" | "unreachable" | "slow" = "ok";
+    const slowGate = Deferred.makeUnsafe<void>();
+
+    const client = HttpClient.make((request, url) =>
+      Effect.gen(function* () {
+        if (peerMode === "slow") {
+          yield* Deferred.await(slowGate);
+        }
+        if (peerMode === "unreachable") {
+          return yield* Effect.fail("unreachable" as never);
+        }
+        if (url.pathname === MANAGER_PROOF_PATH) {
+          proofRequests += 1;
+          return HttpClientResponse.fromWeb(request, Response.json({ verified: true }));
+        }
+        descriptorRequests += 1;
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            environmentId: machineId,
+            label: "Peer",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.122",
+            orchestrationProtocolVersion: 1,
+            capabilities: { remoteManagerV1: true },
+          }),
+        );
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE projection_projects(project_id, assistant_json, deleted_at)`;
+      yield* sql`CREATE TABLE projection_threads(thread_id,project_id,archived_at,deleted_at,settled_at)`;
+      yield* sql`INSERT INTO projection_projects VALUES (${homeProjectId},json_object('coordinatorThreadId','coordinator'),NULL)`;
+      yield* sql`INSERT INTO projection_threads VALUES ('coordinator',${homeProjectId},NULL,NULL,NULL)`;
+
+      const verify = yield* makeVerifiedManagerCreatorWithOptions({
+        positiveCacheTtl: Duration.seconds(30),
+        negativeCacheTtl: Duration.seconds(10),
+        syncTimeout: Duration.millis(250),
+      });
+
+      // Concurrent calls for two workers under the same manager dedupe to 1 descriptor + 1 proof.
+      const [first, second] = yield* Effect.all(
+        [verify(child, manager), verify(secondChild, manager)],
+        { concurrency: "unbounded" },
+      );
+      expect(first).toBe(true);
+      expect(second).toBe(true);
+      expect(descriptorRequests).toBe(1);
+      expect(proofRequests).toBe(1);
+
+      // Within positive TTL, repeated reads hit cache with 0 network calls.
+      yield* TestClock.adjust(Duration.seconds(15));
+      expect(yield* verify(child, manager)).toBe(true);
+      expect(descriptorRequests).toBe(1);
+      expect(proofRequests).toBe(1);
+
+      // Local invalidation (archived project) fails closed immediately even during warm positive cache.
+      yield* sql`UPDATE projection_projects SET assistant_json = json_object('coordinatorThreadId','coordinator','archivedAt','2026-01-01T00:00:00Z')`;
+      expect(yield* verify(child, manager)).toBe(false);
+      yield* sql`UPDATE projection_projects SET assistant_json = json_object('coordinatorThreadId','coordinator')`;
+
+      // Token rotation invalidates proof cache key and re-verifies with new token.
+      token = "rotated";
+      expect(yield* verify(child, manager)).toBe(true);
+      expect(descriptorRequests).toBe(1); // identity still warm
+      expect(proofRequests).toBe(2);
+
+      // Expire positive TTL and simulate an unreachable peer: caches negative result for 10s.
+      yield* TestClock.adjust(Duration.seconds(31));
+      peerMode = "unreachable";
+      expect(yield* verify(child, manager)).toBe(false);
+      const descriptorsAfterUnreachable = descriptorRequests;
+      const proofsAfterUnreachable = proofRequests;
+      yield* TestClock.adjust(Duration.seconds(5));
+      expect(yield* verify(child, manager)).toBe(false);
+      expect(descriptorRequests).toBe(descriptorsAfterUnreachable);
+      expect(proofRequests).toBe(proofsAfterUnreachable);
+
+      // Expire negative TTL and simulate a hung peer: caps synchronous wait at syncTimeout (250ms).
+      yield* TestClock.adjust(Duration.seconds(6));
+      peerMode = "slow";
+      const slowFiber = yield* verify(child, manager).pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.millis(250));
+      expect(yield* Fiber.join(slowFiber)).toBe(false);
+
+      // Once the slow background probe eventually completes, subsequent reads see the cached result.
+      peerMode = "ok";
+      yield* Deferred.succeed(slowGate, undefined);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      expect(yield* verify(child, manager)).toBe(true);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeSqliteClient.layer({ filename: ":memory:" }),
+          Layer.succeed(HttpClient.HttpClient, client),
+          Layer.mock(ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("home")),
+          }),
+          Layer.mock(RemoteAgentStore)({ listForStatus: Effect.sync(() => rows) }),
+          Layer.mock(ServerSecretStore)({
+            get: () =>
+              Effect.sync(() =>
+                Option.some(
+                  new TextEncoder().encode(
+                    encodeJson({
+                      tagged: true,
+                      token,
+                      expiresAt: "2099-01-01T00:00:00Z",
+                    }),
+                  ),
+                ),
+              ),
+          }),
+          layerTest({
+            agentPlacement: {
+              machines: {
+                [machineId]: {
+                  label: "Peer",
+                  baseUrl: "https://peer.example",
+                  enabled: true,
+                  preference: 50,
+                },
+              },
+            },
+          }),
+        ),
+      ),
+    );
+  },
 );

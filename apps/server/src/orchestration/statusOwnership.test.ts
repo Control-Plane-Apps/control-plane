@@ -1,7 +1,9 @@
 import { ThreadId, type RemoteAgentRecord } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { vi } from "vite-plus/test";
@@ -10,13 +12,19 @@ import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { makeStatusOwnership } from "./statusOwnership.ts";
 
-const verify = vi.fn<(child: RemoteAgentRecord, manager: RemoteAgentRecord) => boolean>();
+const verify =
+  vi.fn<
+    (child: RemoteAgentRecord, manager: RemoteAgentRecord) => boolean | Effect.Effect<boolean>
+  >();
 vi.mock("../agentMachines/verifiedManagerCreator.ts", async () => {
   const effect = await import("effect/Effect");
   return {
     makeVerifiedManagerCreator: effect.succeed(
       (child: RemoteAgentRecord, manager: RemoteAgentRecord) =>
-        effect.sync(() => verify(child, manager)),
+        effect.suspend(() => {
+          const result = verify(child, manager);
+          return effect.isEffect(result) ? result : effect.succeed(result);
+        }),
     ),
   };
 });
@@ -103,3 +111,51 @@ it.effect(
     );
   },
 );
+
+it.effect("runs peer verifications concurrently across bound workers", () => {
+  const workers = [
+    { ...child, threadId: "worker-1" },
+    { ...child, threadId: "worker-2" },
+    { ...child, threadId: "worker-3" },
+  ];
+  const records: readonly RemoteAgentRecord[] = [manager, ...workers];
+  const store = Layer.mock(RemoteAgentStore)({ listForStatus: Effect.sync(() => records) });
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, deleted_at TEXT)`;
+    yield* sql`INSERT INTO projection_threads VALUES (${owner}, ${board.projectId}, NULL)`;
+
+    const allEntered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let inFlight = 0;
+    let peakConcurrency = 0;
+
+    verify.mockReset();
+    verify.mockImplementation(() =>
+      Effect.gen(function* () {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        if (inFlight === workers.length) {
+          yield* Deferred.succeed(allEntered, undefined);
+        }
+        yield* Deferred.await(release);
+        inFlight -= 1;
+        return true;
+      }),
+    );
+
+    const resolve = yield* makeStatusOwnership;
+    const fiber = yield* resolve(
+      [board],
+      workers.map((worker) => worker.threadId),
+    ).pipe(Effect.forkChild);
+
+    // If verification were serial, allEntered would never complete because worker-1 blocks on release.
+    yield* Deferred.await(allEntered);
+    expect(peakConcurrency).toBe(workers.length);
+    yield* Deferred.succeed(release, undefined);
+
+    const result = yield* Fiber.join(fiber);
+    expect(result.map((row) => row.statusOwnerId)).toEqual([null, owner, owner, owner]);
+  }).pipe(Effect.provide(store), Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+});

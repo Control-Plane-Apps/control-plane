@@ -2,6 +2,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "node:crypto";
+import * as NodeUtil from "node:util";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 
 import {
@@ -534,6 +535,7 @@ const buildAppUnderTest = (options?: {
     antigravityInstallation?: Partial<AntigravityInstallation["Service"]>;
     serverSettings?: Partial<ServerSettings.ServerSettingsService["Service"]>;
     externalLauncher?: Partial<ExternalLauncher.ExternalLauncher["Service"]>;
+    remoteOpenTargets?: Partial<RemoteOpenTargets.RemoteOpenTargets["Service"]>;
     vcsDriver?: Partial<VcsDriver.VcsDriver["Service"]>;
     vcsDriverRegistry?: Partial<VcsDriverRegistry.VcsDriverRegistry["Service"]>;
     gitVcsDriver?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
@@ -863,6 +865,7 @@ const buildAppUnderTest = (options?: {
           }),
           Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
             resolveTargets: () => Effect.succeed([]),
+            ...options?.layers?.remoteOpenTargets,
           }),
         ),
       ),
@@ -10156,6 +10159,93 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("server.getConfig overlaps availableEditors and remoteOpenTargets discovery", () =>
+    Effect.gen(function* () {
+      const editorsStarted = yield* Deferred.make<void>();
+      const targetsStarted = yield* Deferred.make<void>();
+
+      yield* buildAppUnderTest({
+        layers: {
+          externalLauncher: {
+            resolveAvailableEditors: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(editorsStarted, undefined);
+                yield* Deferred.await(targetsStarted);
+                return ["vscode"] as const;
+              }),
+          },
+          remoteOpenTargets: {
+            resolveTargets: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(targetsStarted, undefined);
+                yield* Deferred.await(editorsStarted);
+                return [{ kind: "mdns" as const, host: "devbox.local" }];
+              }),
+          },
+        },
+      });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const config = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverGetConfig]({})),
+      ).pipe(Effect.timeout("2 seconds"));
+
+      assert.deepEqual(config.availableEditors, ["vscode"]);
+      assert.deepEqual(config.remoteOpenTargets, [{ kind: "mdns", host: "devbox.local" }]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+  );
+
+  it.effect(
+    "subscribeShell catch-up replay flushes without waiting for a coalescing timer window",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-fast-replay");
+        const now = "2026-01-01T00:00:00.000Z";
+        const event: OrchestrationEvent = {
+          sequence: 1,
+          eventId: EventId.make("event-fast-1"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: now,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.created",
+          payload: {} as never,
+        };
+
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              latestSequence: Effect.succeed(1),
+              // Emit across an async fiber yield so groupedWithin would arm its
+              // 50ms timer if it were still used on the bounded replay path.
+              readEvents: () => Stream.fromEffect(Effect.yieldNow.pipe(Effect.as(event))),
+            },
+            projectionSnapshotQuery: {
+              getThreadShellById: (id) =>
+                Effect.succeed(Option.some(makeDefaultOrchestrationThreadShell({ id }))),
+            },
+          },
+        });
+
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const items = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+              afterSequence: 0,
+              requestCompletionMarker: true,
+            }).pipe(Stream.take(2), Stream.runCollect),
+          ),
+        );
+
+        const collected = Array.from(items);
+        assert.equal(collected[0]?.kind, "thread-upserted");
+        assert.equal(collected[1]?.kind, "synchronized");
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("subscribeShell coalesces live bursts after the synchronization marker", () =>
     Effect.gen(function* () {
       const busyThreadId = ThreadId.make("thread-live-busy");
@@ -12673,13 +12763,22 @@ it.live(
                     const finalThreadSequence = finalSequences.detail;
                     assert.isAbove(finalThreadSequence, decodedThread.snapshotSequence);
 
+                    const probeSqlStart = sqlCounter.count();
+                    const finalThreadShell = yield* harness.snapshotQuery
+                      .getThreadShellById(TRANSFER_THREAD_ID)
+                      .pipe(Effect.map(Option.getOrThrow));
+                    const probeSqlStatements = sqlCounter.count() - probeSqlStart;
+
                     const reachedFinalThreadEvent = (item: OrchestrationThreadStreamItem) =>
                       item.kind === "event" && item.event.sequence === finalThreadSequence;
                     // Shell items carry the sequence of the latest coalesced
-                    // event for the thread, so the last one lands at or past
-                    // the final thread event.
+                    // event for the thread, and unchanged-thread filtering may
+                    // suppress trailing upserts once an earlier batch has
+                    // already delivered the final projected thread shell.
                     const reachedFinalShellEvent = (item: OrchestrationShellStreamItem) =>
-                      item.kind === "thread-upserted" && item.sequence >= finalSequences.aggregate;
+                      item.kind === "thread-upserted" &&
+                      (item.sequence >= finalSequences.aggregate ||
+                        NodeUtil.isDeepStrictEqual(item.thread, finalThreadShell));
                     yield* collectQueueUntil(
                       threadItems,
                       reachedFinalThreadEvent,
@@ -12712,7 +12811,8 @@ it.live(
                       secondTurnStartTotals,
                       secondClient.recorder.totals(),
                     );
-                    const measuredTurnSqlStatements = sqlCounter.count() - turnStartSqlStatements;
+                    const measuredTurnSqlStatements =
+                      sqlCounter.count() - turnStartSqlStatements - probeSqlStatements;
 
                     // The second device drops and comes back with the cursors it
                     // held before the turn, one subscription at a time so the

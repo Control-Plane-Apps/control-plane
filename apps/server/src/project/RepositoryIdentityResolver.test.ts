@@ -163,7 +163,11 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expect(yield* resolver.resolve("/repo/packages/web")).toBeNull();
       expect(yield* resolver.resolve("/repo/packages/web")).toBeNull();
 
-      yield* TestClock.adjust(Duration.minutes(1));
+      // Still cached as null within the 10-minute negative TTL.
+      yield* TestClock.adjust(Duration.minutes(5));
+      expect(yield* resolver.resolve("/repo/packages/web")).toBeNull();
+
+      yield* TestClock.adjust(Duration.minutes(5));
       const recovered = yield* resolver.resolve("/repo/packages/web");
       expect(recovered?.rootPath).toBe("/repo");
       expect(calls).toEqual([

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationThreadActivity } from "@t3tools/contracts";
-import { hasCheckpointedEdit, projectActivityPayload } from "./ActivityPayloadProjection.ts";
+import type {
+  OrchestrationThreadActivity,
+  OrchestrationThreadDetailSnapshot,
+} from "@t3tools/contracts";
+import {
+  hasCheckpointedEdit,
+  markActivitiesProjected,
+  projectActivityPayload,
+  projectThreadDetailSnapshot,
+} from "./ActivityPayloadProjection.ts";
 
 function activity(payload: Record<string, unknown>): OrchestrationThreadActivity {
   return {
@@ -504,5 +512,103 @@ describe("projectActivityPayload", () => {
     );
     expect(failedCodex.payload).toMatchObject({ status: "failed" });
     expect(hasCheckpointedEdit(checkpoint, [failedCodex.payload], undefined)).toBe(false);
+  });
+});
+
+describe("projectThreadDetailSnapshot with markActivitiesProjected", () => {
+  const makeSnapshot = (
+    activities: ReadonlyArray<OrchestrationThreadActivity>,
+  ): OrchestrationThreadDetailSnapshot =>
+    ({
+      snapshotSequence: 1,
+      thread: {
+        id: "thread-1",
+        projectId: "project-1",
+        title: "Test",
+        messages: [],
+        activities,
+      },
+    }) as unknown as OrchestrationThreadDetailSnapshot;
+
+  it("skips redundant per-activity payload projection while still dropping superseded/stale rows", () => {
+    const keptTool = {
+      id: "tool-done",
+      tone: "tool",
+      kind: "tool.completed",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { command: "ls", unstrippedMarker: "kept-without-reproject" },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:02.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const supersededToolUpdate = {
+      id: "tool-upd",
+      tone: "tool",
+      kind: "tool.updated",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { item: { id: "call-1" } },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:01.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const completedToolWithSameCallId = {
+      id: "tool-done-call-1",
+      tone: "tool",
+      kind: "tool.completed",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { item: { id: "call-1" } },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:03.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const staleCtx = {
+      id: "ctx-1",
+      tone: "info",
+      kind: "context-window.updated",
+      summary: "Context",
+      payload: { usedTokens: 100 },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:01.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const latestCtx = {
+      id: "ctx-2",
+      tone: "info",
+      kind: "context-window.updated",
+      summary: "Context",
+      payload: { usedTokens: 200 },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:04.000Z",
+    } as unknown as OrchestrationThreadActivity;
+
+    const activities = [
+      supersededToolUpdate,
+      keptTool,
+      completedToolWithSameCallId,
+      staleCtx,
+      latestCtx,
+    ];
+    markActivitiesProjected(activities);
+
+    const projected = projectThreadDetailSnapshot(makeSnapshot(activities));
+    expect(projected.thread.activities.map((a) => a.id)).toEqual([
+      "tool-done",
+      "tool-done-call-1",
+      "ctx-2",
+    ]);
+    // Kept activity object reference is preserved because payload projection was already done.
+    expect(projected.thread.activities[0]).toBe(keptTool);
+
+    // Unmarked snapshots still project payloads as before.
+    const unmarked = projectThreadDetailSnapshot(makeSnapshot([keptTool]));
+    const unmarkedPayload = unmarked.thread.activities[0]?.payload as
+      | { readonly data?: Record<string, unknown> }
+      | undefined;
+    expect(unmarkedPayload?.data?.unstrippedMarker).toBeUndefined();
   });
 });

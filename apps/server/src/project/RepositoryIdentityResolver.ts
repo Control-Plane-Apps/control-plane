@@ -18,8 +18,9 @@ const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
 // from spawning git each time. Clone, publish, and PR discovery (after a turn
 // and before it saves links) resolve with `refresh: true`.
 const DEFAULT_POSITIVE_CACHE_TTL = Duration.minutes(15);
-// Short, so a folder that gains a repository or a remote shows up quickly.
-const DEFAULT_NEGATIVE_CACHE_TTL = Duration.minutes(1);
+// Long enough that non-git folders don't re-spawn git on every shell load or
+// sweep; clone/publish/PR discovery pass `refresh: true` to bust immediately.
+const DEFAULT_NEGATIVE_CACHE_TTL = Duration.minutes(10);
 
 export interface RepositoryIdentityResolverOptions {
   readonly cacheCapacity?: number;
