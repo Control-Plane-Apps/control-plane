@@ -382,6 +382,7 @@ import {
   isQueuedMessageDue,
   latestCompletedToolActivityId,
   type QueuedComposerMessage,
+  retireConfirmedRetries,
   useQueuedMessages,
   useQueuedMessageStore,
 } from "../queuedMessageStore";
@@ -511,6 +512,8 @@ import {
   type LocalDispatchSnapshot,
   PullRequestDialogState,
   cloneComposerImageForRetry,
+  mergeSentMessages,
+  holdFailedFollowUp,
   deriveLockedProvider,
   readFileAsDataUrl,
   resolveFileAttachmentUrl,
@@ -3592,16 +3595,7 @@ export default function ChatView(props: ChatViewProps) {
             });
           });
 
-    const localMessages = optimisticUserMessages;
-    if (localMessages.length === 0) {
-      return serverMessagesWithPreviewHandoff;
-    }
-    const serverIds = new Set(serverMessagesWithPreviewHandoff.map((message) => message.id));
-    const pendingMessages = localMessages.filter((message) => !serverIds.has(message.id));
-    if (pendingMessages.length === 0) {
-      return serverMessagesWithPreviewHandoff;
-    }
-    return [...serverMessagesWithPreviewHandoff, ...pendingMessages];
+    return mergeSentMessages(serverMessagesWithPreviewHandoff, optimisticUserMessages);
   }, [
     attachmentPreviewHandoffByMessageId,
     displayServerMessages,
@@ -7628,6 +7622,12 @@ export default function ChatView(props: ChatViewProps) {
   };
 
   const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
+  // A delivery error and the authoritative echo can arrive in either order.
+  // Retire confirmed retries before Stop or Send now can consume them.
+  useLayoutEffect(() => {
+    if (!activeThreadKey || !serverMessages || queuedMessages.length === 0) return;
+    retireConfirmedRetries(activeThreadKey, serverMessages);
+  }, [activeThreadKey, queuedMessages, serverMessages]);
   // A claimed message can spend time uploading before its optimistic bubble exists.
   // Keep it visible in its original position without giving delivery a second owner.
   const [claimedQueueRow, setClaimedQueueRow] = useState<{
@@ -9128,7 +9128,24 @@ export default function ChatView(props: ChatViewProps) {
         );
         clearBackgroundDraftSubmissionByRef(scopeThreadRef(environmentId, threadIdForSend));
       }
-      if (queuedMessage) {
+      if (
+        holdFailedFollowUp(
+          activeThreadKey,
+          queuedMessage,
+          phase === "running" && !directAnnotation,
+          {
+            id: messageIdForSend,
+            prompt: withReplyHeaders(messageTextForSend),
+            images: composerImagesSnapshot,
+            files: composerFilesSnapshot,
+            terminalContexts: composerTerminalContextsSnapshot,
+            previewAnnotations: composerPreviewAnnotationsSnapshot,
+            reviewComments: composerReviewCommentsSnapshot,
+            submissionIntent,
+            createdAt: messageCreatedAt,
+          },
+        )
+      ) {
         setOptimisticUserMessages((existing) => {
           const removed = existing.filter((message) => message.id === messageIdForSend);
           for (const message of removed) {
@@ -9137,14 +9154,6 @@ export default function ChatView(props: ChatViewProps) {
           const next = existing.filter((message) => message.id !== messageIdForSend);
           return next.length === existing.length ? existing : next;
         });
-        // The optimistic row's preview URLs were just revoked, so the images
-        // need fresh ones before the row can show them again.
-        if (activeThreadKey) {
-          useQueuedMessageStore.getState().holdAtFront(activeThreadKey, {
-            ...queuedMessage,
-            images: queuedMessage.images.map(cloneComposerImageForRetry),
-          });
-        }
       } else if (
         backgroundDraftOpened
           ? !composerDraftHasUserContent(

@@ -40,6 +40,7 @@ import {
   type ThreadShell,
   type TurnDiffSummary,
 } from "../types";
+import { useQueuedMessageStore, type QueuedComposerMessage } from "../queuedMessageStore";
 import { type ComposerImageAttachment, type DraftThreadState } from "../composerDraftStore";
 import * as Schema from "effect/Schema";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -1512,4 +1513,33 @@ export function restorePlanFollowUpComposer(input: {
     prompt: input.snapshot.prompt,
     detectTrigger: true,
   });
+}
+
+// A retry can be scheduled while the previous optimistic update is still
+// pending. The server owns confirmed ids, then the latest local attempt wins.
+export function mergeSentMessages(
+  confirmed: ReadonlyArray<ChatMessage>,
+  optimistic: ReadonlyArray<ChatMessage>,
+): ReadonlyArray<ChatMessage> {
+  if (optimistic.length === 0) return confirmed;
+  const pending = new Map(optimistic.map((message) => [message.id, message]));
+  for (const message of confirmed) pending.delete(message.id);
+  return pending.size === 0 ? confirmed : [...confirmed, ...pending.values()];
+}
+
+// A failed steer may already be accepted. Keep its original id for a late
+// echo or an explicit retry, without writing into the next draft.
+export function holdFailedFollowUp(
+  threadKey: string | null | undefined,
+  queued: QueuedComposerMessage | undefined,
+  steering: boolean,
+  submitted: QueuedComposerMessage,
+): boolean {
+  if (!threadKey || (!queued && !steering)) return false;
+  const retry = queued ?? submitted;
+  useQueuedMessageStore.getState().holdAtFront(threadKey, {
+    ...retry,
+    images: retry.images.map(cloneComposerImageForRetry),
+  });
+  return true;
 }

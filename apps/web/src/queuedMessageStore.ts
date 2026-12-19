@@ -203,3 +203,15 @@ export function isQueuedMessageDue(input: {
 export function useQueuedMessages(threadKey: string): QueuedComposerMessage[] {
   return useQueuedMessageStore((state) => state.queuesByThreadKey[threadKey] ?? EMPTY_QUEUE);
 }
+
+export function retireConfirmedRetries(threadKey: string, messages: readonly { id: string }[]) {
+  const queue = useQueuedMessageStore.getState();
+  for (const entry of queue.queuesByThreadKey[threadKey] ?? []) {
+    if (!entry.holdUntilUserAction || !messages.some((message) => message.id === entry.id))
+      continue;
+    const removed = queue.remove(threadKey, entry.id);
+    for (const image of removed?.images ?? []) {
+      if (image.previewUrl.startsWith("blob:")) URL.revokeObjectURL(image.previewUrl);
+    }
+  }
+}

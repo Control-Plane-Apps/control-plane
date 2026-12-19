@@ -1537,6 +1537,8 @@ function keyExtractor(item: MessagesTimelineRow) {
 }
 
 function getItemType(item: MessagesTimelineRow) {
+  // Keep the same list cell as a queued bubble becomes an optimistic user row.
+  if (item.kind === "queued-message") return "message:user";
   return item.kind === "message" ? `message:${item.message.role}` : item.kind;
 }
 
