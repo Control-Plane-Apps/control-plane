@@ -36,6 +36,22 @@ import * as NetService from "@t3tools/shared/Net";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+
+/**
+ * Kills the process group led by `pid`. Refuses anything that is not a real
+ * child group leader: `process.kill(-1)` signals every process the user owns
+ * and `process.kill(-0)` signals our own group, so a mocked or missing pid
+ * (tests use pid 1) must never reach `process.kill`.
+ */
+export function killProcessGroup(pid: unknown, signal: NodeJS.Signals): boolean {
+  const groupId = Number(pid);
+  if (!Number.isSafeInteger(groupId) || groupId <= 1 || groupId === process.pid) {
+    return false;
+  }
+  process.kill(-groupId, signal);
+  return true;
+}
+
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const OPENCODE_EMPTY_CONFIG_CONTENT = "{}";
 
@@ -611,7 +627,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           ? child.kill({ killSignal: "SIGKILL" }).pipe(Effect.asVoid)
           : Effect.sync(() => {
               try {
-                process.kill(-Number(child.pid), "SIGKILL");
+                killProcessGroup(child.pid, "SIGKILL");
               } catch {
                 // The command and its process group may already have exited.
               }
@@ -730,7 +746,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           ? child.kill({ killSignal: signal, forceKillAfter: "1 second" }).pipe(Effect.asVoid)
           : Effect.sync(() => {
               try {
-                process.kill(-Number(child.pid), signal);
+                killProcessGroup(child.pid, signal);
               } catch {
                 // The direct child may already have exited after starting the
                 // server; the process group kill is best-effort cleanup for
