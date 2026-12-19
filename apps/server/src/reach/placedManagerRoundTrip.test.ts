@@ -162,7 +162,7 @@ const connect = Effect.fn("connect")(function* (
   const peerEngine = Context.get(peer, OrchestrationEngineService);
   const peerQuery = Context.get(peer, ProjectionSnapshotQuery);
   // Both command queues and projections are real. Simulate the link and its capability check.
-  const capabilities = { remoteManagerV1: true };
+  const capabilities = { remoteManagerV1: true, returnLink: true };
   const dispatched: string[] = [];
   const machines: AgentMachinesShape = {
     ...makeFakePeer({ machineId: "peer" }).service,
@@ -218,7 +218,9 @@ const connect = Effect.fn("connect")(function* (
   let supportsManage = true;
   const reach: ReachShape = {
     ...unlinkedReach,
-    machines: Effect.succeed([{ id: "home", label: "Home" }]),
+    machines: Effect.sync(() =>
+      capabilities.returnLink ? [{ id: "home", label: "Home" }] : [{ id: "other", label: "Other" }],
+    ),
     call: (machine, op, input, caller, result) =>
       Effect.gen(function* () {
         expect(machine.id).toBe("home");
@@ -358,6 +360,17 @@ it.effect("a placed manager delegates and stops only its home children across a 
           });
           expect(yield* link.grant(manager)).toMatchObject({ creatorThreadId: coordinator });
           const client = yield* link.destination(toolsFor("peer", manager));
+          link.capabilities.returnLink = false;
+          for (const denied of [
+            yield* Effect.flip(link.destination(client.list())),
+            yield* Effect.flip(
+              link.destination(client.create({ title: "Reviewer", message: "Review changes" })),
+            ),
+          ]) {
+            expect(denied.message).toContain("no return link to the manager's home (home)");
+          }
+          expect(link.calls()).toBe(0);
+          link.capabilities.returnLink = true;
           const { threadId: child } = yield* link.destination(
             client.create({ title: "Reviewer", message: "Review changes", machine: "local" }),
           );

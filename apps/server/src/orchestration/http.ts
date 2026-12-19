@@ -4,6 +4,7 @@ import {
   linkSubjectHolder,
   LINK_HOLDER_ID_PATTERN,
 } from "../agentMachines/linkToken.ts";
+import { Reach } from "../reach/Reach.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { inspectAdmission } from "../agentMachines/admission.ts";
@@ -80,6 +81,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
 
     const projectReadiness = yield* makeProjectReadiness;
     const inspect = yield* inspectAdmission;
+    const reach = yield* Reach;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -385,11 +387,15 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             (entry) => entry.instanceId === (model ? selection?.instanceId : instanceId),
           );
           const readiness = yield* projectReadiness(project.value, provider);
+          // A tagged incoming link identifies the home, but managers also need
+          // a return route to it. Workers do not need this placement proof.
+          const canReachHome =
+            holder &&
+            LINK_HOLDER_ID_PATTERN.test(holder) &&
+            (yield* reach.machines).some((machine) => machine.id === holder);
           const result = {
             ...readiness,
-            ...(holder && LINK_HOLDER_ID_PATTERN.test(holder)
-              ? { boundHomeEnvironmentId: holder }
-              : {}),
+            ...(canReachHome ? { boundHomeEnvironmentId: holder } : {}),
             ...(estimate ? { estimate } : {}),
             ...(selection && readiness.provider ? { modelSelection: selection } : {}),
           };

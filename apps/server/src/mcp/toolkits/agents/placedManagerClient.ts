@@ -37,9 +37,13 @@ export const callManagerHome = <A, I>(
   result: Schema.Codec<A, I>,
 ) =>
   Effect.gen(function* () {
-    const machine = (yield* reach.machines).find((m) => m.id === home.machineId);
-    if (!machine || thread.archivedAt || thread.settledAt || !thread.pinnedAt)
+    if (thread.archivedAt || thread.settledAt || !thread.pinnedAt)
       return yield* new AgentsUnavailableError();
+    const machine = (yield* reach.machines).find((m) => m.id === home.machineId);
+    if (!machine)
+      return yield* new AgentsUnavailableError({
+        detail: `This machine has no return link to the manager's home (${home.machineId}). Check Settings > Connections > Agent machines.`,
+      });
     const request: PlacedManagerRequest = {
       action: "manage",
       threadId: thread.id,

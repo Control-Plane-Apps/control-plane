@@ -38,6 +38,7 @@ import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { Reach, unlinkedReach } from "../reach/Reach.ts";
 import { orchestrationHttpApiLayer } from "./http.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -54,6 +55,7 @@ const makePeer = () =>
       subject: linkTokenSubject("home-a"),
     };
     let principal: AuthenticatedSession | null = linked;
+    const homes = new Set(["home-a"]);
     const commands: unknown[] = [];
     const inspections: unknown[] = [];
     const provider: ServerProvider = {
@@ -71,6 +73,12 @@ const makePeer = () =>
     };
     const routes = HttpApiBuilder.layer(PeerApi).pipe(
       Layer.provide(orchestrationHttpApiLayer),
+      Layer.provide(
+        Layer.succeed(Reach, {
+          ...unlinkedReach,
+          machines: Effect.sync(() => Array.from(homes, (id) => ({ id, label: id }))),
+        }),
+      ),
       Layer.provide(environmentAuthenticatedAuthLayer),
       Layer.provide(
         Layer.mock(EnvironmentAuth)({
@@ -121,6 +129,7 @@ const makePeer = () =>
     yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
     return {
       web,
+      homes,
       inspections,
       linked,
       commands,
@@ -222,7 +231,7 @@ it.effect(
   "returns only the current authenticated machine binding through the readiness client",
   () =>
     Effect.gen(function* () {
-      const { web, linked, setPrincipal } = yield* makePeer();
+      const { web, homes, linked, setPrincipal } = yield* makePeer();
       const client = HttpClient.make((request, url) =>
         Effect.promise(async () => {
           url.searchParams.set("boundHomeEnvironmentId", "untrusted");
@@ -271,6 +280,9 @@ it.effect(
       setPrincipal(null);
       expect((yield* Effect.flip(probe)).kind).toBe("unauthorized");
       setPrincipal({ ...linked, subject: linkTokenSubject("home-b") });
+      // A route to home-a cannot serve a manager assigned by home-b.
+      expect(yield* probe).not.toHaveProperty("boundHomeEnvironmentId");
+      homes.add("home-b");
       expect((yield* probe).boundHomeEnvironmentId).toBe("home-b");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
