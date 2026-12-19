@@ -193,4 +193,25 @@ describe("createHomeThreadNavigationAction", () => {
       params: { environmentId: "environment-1", threadId: "thread-b" },
     });
   });
+
+  it("forwards projectCoordinator flag only when opening a Project coordinator", () => {
+    const coordinatorState = selectThread(initialState(), {
+      ...thread("coord-1"),
+      projectCoordinator: true,
+    });
+    expect(coordinatorState.routes[coordinatorState.index]).toMatchObject({
+      name: "Thread",
+      params: {
+        environmentId: "environment-1",
+        threadId: "coord-1",
+        projectCoordinator: true,
+      },
+    });
+
+    const regularState = selectThread(initialState(), thread("thread-a"));
+    expect(regularState.routes[regularState.index]?.params).toEqual({
+      environmentId: "environment-1",
+      threadId: "thread-a",
+    });
+  });
 });

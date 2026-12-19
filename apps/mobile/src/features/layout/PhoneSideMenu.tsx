@@ -13,6 +13,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 
 // Fork-owned. The iPhone's left menu (boards Phone-Assistant-Menu and
 // Phone-Coordinator-Menu): a title with its mark, a few action rows, and an
@@ -40,6 +41,8 @@ export function PhoneSideMenu(props: {
 }) {
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
+  const { themeAppearance } = useAppearancePreferences();
+  const isDark = themeAppearance === "dark";
   const menuWidth = Math.min(MENU_WIDTH, width - 56);
   const [visible, setVisible] = useState(props.open);
   const [offset] = useState(() => new Animated.Value(props.open ? 0 : -menuWidth));
@@ -81,14 +84,14 @@ export function PhoneSideMenu(props: {
       <View className="flex-1 flex-row">
         <Animated.View
           accessibilityViewIsModal
-          className="h-full bg-drawer"
+          className="h-full border-r border-hairline bg-drawer"
           style={{
             width: menuWidth,
             transform: [{ translateX: offset }],
-            shadowColor: "#000",
-            shadowOpacity: 0.1,
-            shadowRadius: 20,
-            shadowOffset: { width: 0, height: 0 },
+            shadowColor: "#000000",
+            shadowOpacity: isDark ? 0.45 : 0.1,
+            shadowRadius: isDark ? 24 : 20,
+            shadowOffset: { width: 4, height: 0 },
           }}
         >
           <ScrollView

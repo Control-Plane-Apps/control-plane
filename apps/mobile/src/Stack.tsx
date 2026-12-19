@@ -647,10 +647,20 @@ export const RootStack = createNativeStackNavigator({
       linking: THREAD_LINKING_PREFIX,
       // The iPhone tab bar opens the Assistant as a tab: it snaps in with no push slide.
       // The screen keeps animation off once it knows it is the Assistant, so leaving snaps too.
-      options: ({ route }) =>
-        (route.params as { readonly tab?: string } | undefined)?.tab === "assistant"
-          ? { ...GLASS_HEADER_OPTIONS, animation: "none", gestureEnabled: false }
-          : GLASS_HEADER_OPTIONS,
+      // A Project coordinator opened from Home hides the back chevron from frame 1 while
+      // keeping the normal push slide and edge swipe back.
+      options: ({ route }) => {
+        const params = route.params as
+          | { readonly tab?: string; readonly projectCoordinator?: boolean }
+          | undefined;
+        if (params?.tab === "assistant") {
+          return { ...GLASS_HEADER_OPTIONS, animation: "none", gestureEnabled: false };
+        }
+        if (params?.projectCoordinator === true && isIPhone) {
+          return { ...GLASS_HEADER_OPTIONS, headerBackVisible: false };
+        }
+        return GLASS_HEADER_OPTIONS;
+      },
     }),
     // Personal tasks (Today, Week, Month, Year, all Tasks). "Plan" in code to
     // stay apart from the thread list's workspace folders.

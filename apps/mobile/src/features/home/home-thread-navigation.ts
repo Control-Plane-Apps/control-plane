@@ -8,17 +8,21 @@ import {
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useCallback, useEffect, useRef } from "react";
 
-type ThreadSelection = Pick<EnvironmentThreadShell, "environmentId" | "id">;
+export type HomeThreadSelection = Pick<EnvironmentThreadShell, "environmentId" | "id"> & {
+  /** Set when opening a Project coordinator from Home so iPhone hides the back button immediately. */
+  readonly projectCoordinator?: boolean;
+};
 
 export function createHomeThreadNavigationAction(input: {
   readonly state: Pick<NavigationState, "index" | "routes">;
   readonly dismissingRouteKey: string | null;
-  readonly thread: ThreadSelection;
+  readonly thread: HomeThreadSelection;
 }) {
   const currentRoute = input.state.routes[input.state.index];
   const params = {
     environmentId: input.thread.environmentId,
     threadId: input.thread.id,
+    ...(input.thread.projectCoordinator ? { projectCoordinator: true } : {}),
   };
 
   // Native swipe-back pops the outgoing route after its animation. Reusing
@@ -57,7 +61,7 @@ export function useHomeThreadSelection() {
   }, [navigation]);
 
   return useCallback(
-    (thread: ThreadSelection) => {
+    (thread: HomeThreadSelection) => {
       navigation.dispatch((state) =>
         createHomeThreadNavigationAction({
           state,

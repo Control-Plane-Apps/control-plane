@@ -3,37 +3,53 @@ import type {
   NativeStackHeaderItem,
   NativeStackHeaderItemButton,
 } from "@react-navigation/native-stack";
-import { summaryDecisionCountAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
 import { assistantThreadRole, type ThreadId } from "@t3tools/contracts";
 import { useMemo, useState, type ReactNode } from "react";
 
+import { AppText } from "../../components/AppText";
+import { GlassRoundButton } from "../../components/PhoneHeader";
 import { isIPhone } from "../../lib/isIPhone";
 import { useEnvironmentServerConfig } from "../../state/entities";
-import { useComposerDecisions } from "../assistant/MakeDecisions";
-import { useMobileStatusOverview, type NeedsYouItem } from "../assistant/useMobileNeedsYou";
-import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
+import { sentNeedsYouKey, useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
+import { useSentNeedsYouKeys } from "../assistant/useNeedsYouActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { phoneMenuHeaderItem } from "../layout/phone-menu-header-item";
 import { ProjectSideMenu } from "./ProjectSideMenu";
 import { useProjectActions } from "./useProjectActions";
 import { summaryButtonLabel } from "./projectManagers.logic";
+import { pendingDecisionCount } from "./projectPhoneChrome.logic";
 
 // Fork-owned. A Project coordinator's iPhone chrome (boards Phone-Coordinator,
-// Phone-Coordinator-Menu, Phone-Decide, Clean-Phone-1 to 4): the menu button
-// on the left opens the Project menu, the Summary button on the right carries
-// the count of decisions waiting, and Make decisions sits above the composer.
+// Phone-Coordinator-Menu, Clean-Phone-1 to 4): the menu button on the left
+// opens the Project menu, and the circular Summary button on the right carries
+// the pending decision count when decisions are waiting.
 // Null on iPad, for the cross-Project Assistant and for every other thread.
-
-const NO_DECISIONS: ReadonlyArray<NeedsYouItem> = [];
 
 export interface ProjectPhoneChrome {
   readonly iosLeftItems: ReadonlyArray<NativeStackHeaderItem>;
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   /** The Project menu drawer, mounted once by the thread screen. */
   readonly menu: ReactNode;
-  /** Make decisions or its deck, drawn right above the composer. */
-  readonly composerAccessory: ReactNode;
+}
+
+function ProjectSummaryCountButton(props: {
+  readonly count: number;
+  readonly label: string;
+  readonly onPress: () => void;
+}) {
+  return (
+    <GlassRoundButton label={props.label} onPress={props.onPress}>
+      <AppText
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.75}
+        className="px-1 text-center font-t3-semibold text-[17px] leading-[20px] tabular-nums text-foreground"
+      >
+        {props.count}
+      </AppText>
+    </GlassRoundButton>
+  );
 }
 
 export function useProjectPhoneChrome(input: {
@@ -55,16 +71,14 @@ export function useProjectPhoneChrome(input: {
   const onOpenSummary =
     serverConfig?.environment.capabilities.projectStatus === true ? input.onOpenSummary : undefined;
   const projectActions = useProjectActions();
-  // Every Project's open decisions, answered in place above the composer, each
-  // by its own coordinator. The Summary badge counts the same queue.
+  // Count pending decisions across projects, subtracting optimistically sent
+  // answers so the badge drops immediately after answering in Summary.
   const overview = useMobileStatusOverview(active ? project.environmentId : null);
-  const decisions = active ? overview.decisions : NO_DECISIONS;
+  const sent = useSentNeedsYouKeys();
   const summary = useMemo(() => {
-    const count = active ? summaryDecisionCountAcrossProjects(overview.boards) : 0;
+    const count = active ? pendingDecisionCount(overview.decisions, sent, sentNeedsYouKey) : 0;
     return { count, accessibilityLabel: summaryButtonLabel(count) };
-  }, [active, overview.boards]);
-  const needsYouActions = useNeedsYouActions();
-  const composerDecisions = useComposerDecisions(decisions, needsYouActions);
+  }, [active, overview.decisions, sent]);
 
   const title = project?.title ?? "";
   const header = useMemo(() => {
@@ -75,22 +89,37 @@ export function useProjectPhoneChrome(input: {
         onPress: () => setMenuOpen(true),
       }),
     ];
+    // When decisions wait, draw a true 44x44 circular GlassRoundButton rather
+    // than a native text button, which UIKit stretches into a wide capsule.
     const iosRightItems: NativeStackHeaderItem[] =
       onOpenSummary === undefined
         ? []
-        : [
-            withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
-              type: "button",
-              label: summary.count > 0 ? String(summary.count) : "",
-              accessibilityLabel: summary.accessibilityLabel,
-              ...(summary.count > 0
-                ? {}
-                : { icon: { type: "sfSymbol" as const, name: "checklist" } }),
-              identifier: "project-summary",
-              width: 44,
-              onPress: onOpenSummary,
-            }),
-          ];
+        : summary.count > 0
+          ? [
+              {
+                type: "custom",
+                identifier: "project-summary-count",
+                hidesSharedBackground: true,
+                element: (
+                  <ProjectSummaryCountButton
+                    count={summary.count}
+                    label={summary.accessibilityLabel}
+                    onPress={onOpenSummary}
+                  />
+                ),
+              },
+            ]
+          : [
+              withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
+                type: "button",
+                label: "",
+                accessibilityLabel: summary.accessibilityLabel,
+                icon: { type: "sfSymbol" as const, name: "checklist" },
+                identifier: "project-summary",
+                width: 44,
+                onPress: onOpenSummary,
+              }),
+            ];
     return { iosLeftItems, iosRightItems };
   }, [onOpenSummary, summary.accessibilityLabel, summary.count, title]);
 
@@ -106,6 +135,5 @@ export function useProjectPhoneChrome(input: {
         onNewThread={() => projectActions.newAgent(project)}
       />
     ),
-    composerAccessory: composerDecisions.deck ?? composerDecisions.button,
   };
 }

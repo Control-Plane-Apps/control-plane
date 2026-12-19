@@ -33,6 +33,7 @@ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import { HomeSectionList } from "./HomeSectionList";
 import type { HomeProjectSortOrder } from "./homeThreadList";
+import type { HomeThreadSelection } from "./home-thread-navigation";
 import { useHomeCapabilities, useHomeSections } from "./useHomeSections";
 import { HomeTileGrid } from "./HomeTileGrid";
 import { HOME_SEARCH_PILL_HEIGHT, HomeSearchPill } from "./HomeSearchPill";
@@ -67,7 +68,7 @@ interface HomeScreenProps {
   readonly projectGroupingMode: SidebarProjectGroupingMode;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onAddConnection: () => void;
-  readonly onSelectThread: (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) => void;
+  readonly onSelectThread: (thread: HomeThreadSelection) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onNewAgent: (project: EnvironmentProject) => void;
@@ -338,6 +339,7 @@ export function HomeScreen(props: HomeScreenProps) {
               props.onSelectThread({
                 environmentId: project.environmentId,
                 id: coordinatorThreadId,
+                projectCoordinator: true,
               });
             }
           }}
