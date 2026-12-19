@@ -25,6 +25,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -331,7 +332,7 @@ const harness = (input: HarnessInput = {}) => {
     Layer.provide(
       input.stallMeter ? Layer.succeed(LocalStallMeter, input.stallMeter) : Layer.empty,
     ),
-    Layer.provide(SqlitePersistenceMemory),
+    Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provide(Layer.succeed(HostProcessPlatform, "linux")),
     Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
     Layer.provide(Layer.succeed(HostProcessHomeDirectory, "/synthetic-placement/home")),
@@ -366,6 +367,7 @@ const harness = (input: HarnessInput = {}) => {
       A,
       E,
       | AgentMachines
+      | SqlClient.SqlClient
       | ServerConfig.ServerConfig
       | RemoteAgentStore
       | ServerSettings.ServerSettingsService
@@ -2197,6 +2199,44 @@ describe("AgentMachines.placementInputs", () => {
       }),
     );
   });
+
+  it.effect(
+    "uses only the active coordinator move's verified source checkout for duplicate Projects",
+    () => {
+      const twin = { ...peerProject, id: ProjectId.make("twin"), workspaceRoot: "/other/acme" };
+      const h = planHarness({ projects: [twin, peerProject] });
+      return h.run(
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          const sql = yield* SqlClient.SqlClient;
+          yield* storeToken();
+          const resolvePeer = machines
+            .placementInputs(project, { requested: undefined })
+            .pipe(Effect.map((inputs) => inputs.peerProjectIds.get("env-mini")));
+          expect(yield* resolvePeer).toBeUndefined();
+          const requirements = encodeJson({
+            checkoutSelection: {
+              sourceProjectId: peerProject.id,
+              sourceRoot: peerProject.workspaceRoot,
+              destinationProjectId: project.id,
+              destinationRoot: project.workspaceRoot,
+            },
+          });
+          yield* sql`INSERT INTO project_move_receipts
+            (project_id,move_id,peer_id,peer_project_id,role,phase,requirements)
+            VALUES (${project.id},'move','env-mini',${twin.id},'target','active',${requirements})`;
+          expect(yield* resolvePeer).toBe(peerProject.id);
+          yield* sql`UPDATE project_move_receipts SET requirements=json_set(requirements,
+            '$.checkoutSelection.sourceRoot','/stale/acme')`;
+          expect(yield* resolvePeer).toBeUndefined();
+          yield* sql`UPDATE project_move_receipts SET requirements=${requirements},peer_id='other'`;
+          expect(yield* resolvePeer).toBeUndefined();
+          yield* sql`UPDATE project_move_receipts SET peer_id='env-mini',phase='rolled-back'`;
+          expect(yield* resolvePeer).toBeUndefined();
+        }),
+      );
+    },
+  );
 
   it.effect("marks a machine without the Project ineligible, with the reason", () => {
     const h = harness({

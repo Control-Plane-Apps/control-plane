@@ -199,8 +199,13 @@ The lock protects creation and the placement registry. Destination transactions 
 ## The remote agent's Project, folder and context
 
 The peer must already have the Project. Match by the same `repositoryIdentity.canonicalKey` when
-the home Project has one, else the same title and folder basename. Zero or several matches make
-the machine ineligible for that Project, with the reason in `check`. Nothing is created remotely.
+the home Project has one, else the same title and folder basename. A shared Project ID or an exact absolute
+workspace root can break a tie when it identifies just one eligible Project.
+During placement, the latest active coordinator move can resolve a remaining
+tie on the original machine using its registered source checkout. Archived and retired copies
+are ineligible. If the match is still ambiguous, verify the checkout paths and give the intended
+Project the home title and the other a distinct title. Preserve move records and rollback copies.
+Nothing is created remotely.
 
 The agent runs in the peer's folder and reads that machine's `AGENTS.md` and `CLAUDE.md`. Copies
 can drift; the first message says which machine it is on and that edits stay there. Not built:
