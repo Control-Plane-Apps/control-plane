@@ -181,13 +181,13 @@ function summaryPageMissing(page: SummaryPage, statuses: ReadonlyArray<ProjectSt
   return false;
 }
 
-function PageBody(props: { readonly children: ReactNode }) {
+export function PageBody(props: { readonly children: ReactNode }) {
   return (
     <div className="flex flex-col gap-5 px-5 pt-2 pb-5 text-[13px] leading-5">{props.children}</div>
   );
 }
 
-function PageHeading(props: { readonly title: string; readonly text?: string | undefined }) {
+export function PageHeading(props: { readonly title: string; readonly text?: string | undefined }) {
   return (
     <div>
       <h1 className="m-0 text-[17px] leading-6 font-semibold text-pretty text-(--text)">
@@ -200,7 +200,7 @@ function PageHeading(props: { readonly title: string; readonly text?: string | u
   );
 }
 
-const pillClassName =
+export const summaryPillClassName =
   "h-8 cursor-pointer rounded-pill px-3.5 text-[13px] leading-5 font-medium whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
 /** One item: where it stands, who is on it, what it waits on. */
@@ -269,7 +269,7 @@ function SummaryItemPage(props: {
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          className={cn(pillClassName, "bg-(--surface-3) text-(--text) hover:bg-(--hover)")}
+          className={cn(summaryPillClassName, "bg-(--surface-3) text-(--text) hover:bg-(--hover)")}
           onClick={() => (asksForUpdate ? actions.onAskForUpdate(status) : actions.onAsk(status))}
         >
           {asksForUpdate ? "Ask for an update" : "Ask about this"}

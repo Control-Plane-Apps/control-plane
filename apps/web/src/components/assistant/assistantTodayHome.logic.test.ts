@@ -16,9 +16,13 @@ describe("homeCards", () => {
     expect(cards.map((card) => card.kind)).toEqual(["project", "project", "questions"]);
   });
 
+  it("shows no cards when nothing waits, so the brief never stands alone", () => {
+    expect(homeCards([], 0)).toEqual([]);
+    expect(homeCards([], 2).map((card) => card.kind)).toEqual(["questions"]);
+  });
+
   it("shows the morning brief only when a slot is free", () => {
     expect(homeCards([item("a")], 0).map((card) => card.kind)).toEqual(["project", "brief"]);
-    expect(homeCards([], 0).map((card) => card.kind)).toEqual(["brief"]);
     expect(homeCards([item("a"), item("b"), item("c")], 0).map((card) => card.kind)).toEqual([
       "project",
       "project",

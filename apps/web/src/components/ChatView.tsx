@@ -4810,32 +4810,23 @@ export default function ChatView(props: ChatViewProps) {
   const openStatusSurface = useCallback(() => {
     if (activeThreadRef) useRightPanelStore.getState().open(activeThreadRef, "status");
   }, [activeThreadRef]);
-  // Summary is the Assistant's one panel (decisions, your moves, Today and every
-  // Project). Overview stays only as the fallback on servers without Status.
-  const overviewSurfaceAvailable = globalAssistantChrome !== null;
+  // Summary is the Assistant's one panel (decisions, Today, your moves and
+  // every Project).
+  const assistantSummaryAvailable = globalAssistantChrome !== null;
   // Any other agent thread gets its own Summary (changes, pull request, subagents).
   const agentSummaryAvailable =
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const statusSurfaceAvailable =
-    agentSummaryAvailable ||
-    (serverConfig?.environment.capabilities.projectStatus === true &&
-      (statusBoardEnabled || globalAssistantChrome !== null));
-  const addOverviewSurface = useCallback(() => {
-    if (activeThreadRef && overviewSurfaceAvailable) {
-      useRightPanelStore.getState().open(activeThreadRef, "overview");
-    }
-  }, [activeThreadRef, overviewSurfaceAvailable]);
+    agentSummaryAvailable || assistantSummaryAvailable || statusBoardEnabled;
   // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
   useEffect(() => {
-    if (!activeThreadRef || !overviewSurfaceAvailable || shouldUseRightPanelSheet) return;
+    if (!activeThreadRef || !assistantSummaryAvailable || shouldUseRightPanelSheet) return;
     const threadKey = scopedThreadKey(activeThreadRef);
     const overview = useAssistantOverviewStore.getState();
     if (overview.seededThreadKeys.includes(threadKey)) return;
     overview.markSeeded(threadKey);
-    useRightPanelStore
-      .getState()
-      .open(activeThreadRef, statusSurfaceAvailable ? "status" : "overview");
-  }, [activeThreadRef, overviewSurfaceAvailable, shouldUseRightPanelSheet, statusSurfaceAvailable]);
+    useRightPanelStore.getState().open(activeThreadRef, "status");
+  }, [activeThreadRef, assistantSummaryAvailable, shouldUseRightPanelSheet]);
   const statusReplyTag = useStatusReplyTag(activeThreadKey);
   const sendRelayedReply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, {
     reportFailure: false,
@@ -10361,8 +10352,6 @@ export default function ChatView(props: ChatViewProps) {
       renderedRightPanelSurface?.kind === "open-in" ||
       (renderedRightPanelSurface?.kind === "add-action" && !projectTools) ? (
       <p className="p-4 text-muted-foreground text-sm">Unavailable in this workspace.</p>
-    ) : renderedRightPanelSurface?.kind === "overview" ? (
-      (globalAssistantChrome?.overview ?? null)
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
     ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
@@ -11222,7 +11211,6 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequests={addPullRequestsSurface}
           onAddAgents={addAgentsSurface}
           onAddDevice={addDeviceSurface}
-          onAddOverview={addOverviewSurface}
           onAddStatus={openStatusSurface}
           projectActions={projectActions}
           browserAvailable={isPreviewSupportedInRuntime()}
@@ -11233,7 +11221,6 @@ export default function ChatView(props: ChatViewProps) {
           pullRequestsAvailable={pullRequestsSurfaceAvailable}
           agentsAvailable
           deviceAvailable={activeThreadRef !== null}
-          overviewAvailable={overviewSurfaceAvailable && !statusSurfaceAvailable}
           statusAvailable={statusSurfaceAvailable}
           liveAgentCount={agentPanelModel.liveCount}
         >
@@ -11286,7 +11273,6 @@ export default function ChatView(props: ChatViewProps) {
             onAddPullRequests={addPullRequestsSurface}
             onAddAgents={addAgentsSurface}
             onAddDevice={addDeviceSurface}
-            onAddOverview={addOverviewSurface}
             onAddStatus={openStatusSurface}
             projectActions={projectActions}
             browserAvailable={isPreviewSupportedInRuntime()}
@@ -11297,7 +11283,6 @@ export default function ChatView(props: ChatViewProps) {
             pullRequestsAvailable={pullRequestsSurfaceAvailable}
             agentsAvailable
             deviceAvailable={activeThreadRef !== null}
-            overviewAvailable={overviewSurfaceAvailable && !statusSurfaceAvailable}
             statusAvailable={statusSurfaceAvailable}
             liveAgentCount={agentPanelModel.liveCount}
           >
