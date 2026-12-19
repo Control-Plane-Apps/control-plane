@@ -55,6 +55,7 @@
     </div>
     <main id="main">
       <section class="hero wrap">
+        <p class="team-intro">Run your own AI engineering team.</p>
         <h1>Build bigger, faster on your own network.</h1>
         <p class="lede">
           Agents can max out one computer’s CPU and memory. Control Plane spreads them across linked
@@ -76,54 +77,118 @@
       </section>
       <div class="wrap">
         <section id="features" class="machines">
-          <div class="machine-view">
-            <table aria-label="Example of linked machines and running agents">
-              <thead>
-                <tr>
-                  <th>Machines</th>
-                  <th>CPU</th>
-                  <th>Memory</th>
-                  <th class="io">Disk I/O</th>
-                  <th>Disk free</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <th scope="row">MacBook<small>1 agent</small></th>
-                  <td>18%<meter min="0" max="100" value="18" aria-label="CPU used"></meter></td>
-                  <td>52%<meter min="0" max="100" value="52" aria-label="Memory used"></meter></td>
-                  <td class="io">3 MB/s</td>
-                  <td>142 GB</td>
-                </tr>
-                <tr>
-                  <th scope="row">Studio<small>3 agents</small></th>
-                  <td>42%<meter min="0" max="100" value="42" aria-label="CPU used"></meter></td>
-                  <td>65%<meter min="0" max="100" value="65" aria-label="Memory used"></meter></td>
-                  <td class="io">24 MB/s</td>
-                  <td>280 GB</td>
-                </tr>
-                <tr>
-                  <th scope="row">Build PC<small>2 agents</small></th>
-                  <td>63%<meter min="0" max="100" value="63" aria-label="CPU used"></meter></td>
-                  <td>73%<meter min="0" max="100" value="73" aria-label="Memory used"></meter></td>
-                  <td class="io">12 MB/s</td>
-                  <td>416 GB</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
           <div>
-            <h2>See where there’s room.</h2>
-            <p>Compare agent counts, CPU and memory use, and free disk space on each computer.</p>
-            <p>
-              Before starting an agent, the destination checks available memory, memory pressure and
-              swap activity.
+            <div class="machine-view">
+              <table aria-label="Example of linked machines and running agents">
+                <thead>
+                  <tr>
+                    <th>Machines</th>
+                    <th>CPU</th>
+                    <th>Memory</th>
+                    <th class="io">Disk I/O</th>
+                    <th>Disk free</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">MacBook<small>1 agent</small></th>
+                    <td>18%<meter min="0" max="100" value="18" aria-label="CPU used"></meter></td>
+                    <td>
+                      52%<meter min="0" max="100" value="52" aria-label="Memory used"></meter>
+                    </td>
+                    <td class="io">3 MB/s</td>
+                    <td>142 GB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Studio<small>3 agents</small></th>
+                    <td>42%<meter min="0" max="100" value="42" aria-label="CPU used"></meter></td>
+                    <td>
+                      65%<meter min="0" max="100" value="65" aria-label="Memory used"></meter>
+                    </td>
+                    <td class="io">24 MB/s</td>
+                    <td>280 GB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Build PC<small>2 agents</small></th>
+                    <td>63%<meter min="0" max="100" value="63" aria-label="CPU used"></meter></td>
+                    <td>
+                      73%<meter min="0" max="100" value="73" aria-label="Memory used"></meter>
+                    </td>
+                    <td class="io">12 MB/s</td>
+                    <td>416 GB</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="launch">
+              Before an agent starts, its computer checks available memory, memory pressure and swap
+              activity.
             </p>
+          </div>
+          <div class="team">
+            <h2>Your engineering team</h2>
+            <ol class="org">
+              <li>
+                <span aria-hidden="true"
+                  ><svg viewBox="0 0 72 100" preserveAspectRatio="none">
+                    <path
+                      d="M36 50V100"
+                      fill="none"
+                      stroke="currentColor"
+                      vector-effect="non-scaling-stroke"
+                    /></svg
+                ></span>
+                <div><strong>You</strong>Set priorities and make decisions in Status.</div>
+              </li>
+              <li>
+                <span aria-hidden="true"
+                  ><svg viewBox="0 0 72 100" preserveAspectRatio="none">
+                    <path
+                      d="M36 0V100"
+                      fill="none"
+                      stroke="currentColor"
+                      vector-effect="non-scaling-stroke"
+                    /></svg
+                ></span>
+                <div>
+                  <strong>Director</strong>Turn priorities into assignments and give each to a
+                  manager.
+                </div>
+              </li>
+              <li>
+                <span aria-hidden="true"
+                  ><svg viewBox="0 0 72 100" preserveAspectRatio="none">
+                    <path
+                      d="M36 0V10H16V100 M36 10H56V100"
+                      fill="none"
+                      stroke="currentColor"
+                      vector-effect="non-scaling-stroke"
+                    /></svg
+                ></span>
+                <div>
+                  <strong>Managers</strong>Divide work among agents, review it and report back.
+                </div>
+              </li>
+              <li>
+                <span aria-hidden="true"
+                  ><svg viewBox="0 0 72 100" preserveAspectRatio="none">
+                    <path
+                      d="M16 0V10H6V50 M16 10H26V50 M56 0V10H46V50 M56 10H66V50"
+                      fill="none"
+                      stroke="currentColor"
+                      vector-effect="non-scaling-stroke"
+                    /></svg
+                ></span>
+                <div>
+                  <strong>Agents across machines</strong>Work in parallel on linked computers.
+                </div>
+              </li>
+            </ol>
+            <p class="director-note">In the app, the director is called the project coordinator.</p>
           </div>
         </section>
         <section class="workflow">
-          <h2>Give your coordinator a goal.</h2>
-          <p>Managers delegate to agents. You make decisions in Status.</p>
+          <h2>Follow the work on Mac and iPhone.</h2>
           <div class="screens">
             <img
               class="desktop"
