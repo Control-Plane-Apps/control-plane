@@ -113,6 +113,28 @@ describe("ProcessDiagnostics", () => {
     }),
   );
 
+  it.effect("refuses pid 1, 0 and -1, which signal init, our group or every process", () =>
+    Effect.gen(function* () {
+      const telemetryLayer = makeTelemetryLayer(makeNativeSnapshot([]));
+      const layer = ProcessDiagnostics.layer.pipe(Layer.provide(telemetryLayer));
+
+      for (const pid of [1, 0, -1]) {
+        const result = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
+          Effect.flatMap((processDiagnostics) =>
+            processDiagnostics.signal({ pid, startTimeMs: 2_000, signal: "SIGKILL" }),
+          ),
+          Effect.provide(layer),
+        );
+        expect(result).toEqual({
+          pid,
+          signal: "SIGKILL",
+          signaled: false,
+          message: Option.some(`Refusing to signal pid ${pid}.`),
+        });
+      }
+    }),
+  );
+
   it.effect("rejects stale process identities before signaling", () =>
     Effect.gen(function* () {
       const snapshot = makeNativeSnapshot([]);

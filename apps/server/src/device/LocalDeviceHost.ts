@@ -273,6 +273,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       .readFileString(hubStatePath())
       .pipe(Effect.flatMap(decodeHubStateFile), Effect.option);
     if (previous._tag === "None") return;
+    // pid 0 or -1 would signal our own process group or every user process.
+    if (previous.value.pid <= 1 || previous.value.pid === process.pid) return;
     const alive = yield* isProcessAlive(previous.value.pid);
     if (alive) {
       const commandLine = yield* runner

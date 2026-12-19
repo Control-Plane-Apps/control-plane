@@ -69,7 +69,7 @@ const tailscaleStatusWithSingleIpJson = `{"Self":{"DNSName":"desktop.tail.ts.net
 
 function mockHandle(result: { stdout?: string; stderr?: string; code?: number }) {
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(result.code ?? 0)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
@@ -85,7 +85,7 @@ function mockHandle(result: { stdout?: string; stderr?: string; code?: number })
 
 function neverFinishingMockHandle() {
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(1),
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
     exitCode: Effect.never,
     isRunning: Effect.succeed(true),
     kill: () => Effect.void,

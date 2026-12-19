@@ -57,7 +57,7 @@ const helperLayer = (input: {
           ? Effect.fail(input.spawnError)
           : Effect.succeed(
               ChildProcessSpawner.makeHandle({
-                pid: ChildProcessSpawner.ProcessId(1),
+                pid: ChildProcessSpawner.ProcessId(99_999_999),
                 exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode ?? 0)),
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,

@@ -25,6 +25,7 @@ import {
   ChevronRight,
   ClockIcon,
   ListChecksIcon,
+  StarIcon,
   FileDiff,
   Files,
   Globe2,
@@ -649,6 +650,8 @@ function surfaceTitle(
       return "Schedules";
     case "status":
       return "Summary";
+    case "bookmarks":
+      return "Bookmarks";
     case "device":
       return surface.title ?? surface.target?.name ?? "Device";
     case "preview": {
@@ -742,6 +745,8 @@ function SurfaceIcon({
       return <ClockIcon className="size-3 shrink-0" />;
     case "status":
       return <ListChecksIcon className="size-3 shrink-0" />;
+    case "bookmarks":
+      return <StarIcon className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
         <AppleIcon className="size-3 shrink-0" />

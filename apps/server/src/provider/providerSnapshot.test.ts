@@ -137,7 +137,7 @@ describe("ProviderCommandNotFoundError", () => {
     const spawner = ChildProcessSpawner.make(() =>
       Effect.succeed(
         ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
+          pid: ChildProcessSpawner.ProcessId(99_999_999),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(9009)),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
