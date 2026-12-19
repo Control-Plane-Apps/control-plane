@@ -176,7 +176,8 @@ export type ThreadFeedEntry =
         | "t3-code"
         | "pull-request"
         | "message-circle"
-        | "brain";
+        /** Thinking and Thought rows: text only, no icon. */
+        | "none";
       readonly hasFailure: boolean;
       readonly live: boolean;
       readonly shimmer: boolean;
@@ -1995,7 +1996,7 @@ function appendMixedActivityRun(
       : (toolSummary?.summary ?? `Thought${thoughtCount > 1 ? ` (×${thoughtCount})` : ""}`),
     summaryKind: toolSummary?.summaryKind ?? "other",
     ...(thinking || !toolSummary
-      ? { summaryToolIcon: "brain" as const }
+      ? { summaryToolIcon: "none" as const }
       : {
           ...(toolSummary.toolSurface ? { toolSurface: toolSummary.toolSurface } : {}),
           ...(toolSummary.toolIcon ? { toolIcon: toolSummary.toolIcon } : {}),

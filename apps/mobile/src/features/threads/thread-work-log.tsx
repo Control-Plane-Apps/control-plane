@@ -19,7 +19,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
   type ReactNode,
 } from "react";
 import {
@@ -39,6 +38,11 @@ import { AppText as Text } from "../../components/AppText";
 import { ControlPlaneMark } from "../../components/ControlPlaneMark";
 import { cn } from "../../lib/cn";
 import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
+import {
+  TEXT_SHIMMER_REST_MS,
+  TEXT_SHIMMER_SWEEP_MS,
+  textShimmerGeometry,
+} from "../../lib/textShimmer";
 import {
   type AgentSpawnSummary,
   type ThreadFeedActivity,
@@ -74,10 +78,6 @@ import Animated, {
 } from "react-native-reanimated";
 import { useAssetUrl } from "../../state/assets";
 
-const SHIMMER_WIDTH = 72;
-const SHIMMER_SWEEP_MS = 1_350;
-const SHIMMER_PAUSE_MS = 1_450;
-const SHIMMER_ICON_AND_GAP_WIDTH = 30;
 export const THREAD_DISCLOSURE_TRANSITION_MS = 180;
 const WORK_LOG_LAYOUT_TRANSITION = LinearTransition.duration(THREAD_DISCLOSURE_TRANSITION_MS);
 const WORK_LOG_DETAIL_ENTER_TRANSITION = FadeIn.duration(140);
@@ -164,56 +164,37 @@ export function ThreadDisclosureChevron(props: {
   );
 }
 
-function ShimmerWorkContent(props: {
-  readonly textClassName?: string;
-  readonly compact?: boolean;
+/** Static icon slot for a work row. The icon never shimmers. */
+function WorkContentIconSlot(props: {
   readonly environmentId?: EnvironmentId;
-  readonly highlighted: boolean;
   readonly icon: WorkContentIcon;
   readonly iconSubtleColor: ColorValue;
-  readonly label: string;
-  readonly onTextLayout?: ComponentProps<typeof Text>["onTextLayout"];
-  readonly showIcon: boolean;
   readonly themeAppearance?: "light" | "dark";
   readonly toolIcon?: ToolActivityIcon;
 }) {
   return (
-    <View className="flex-row items-center gap-1.5">
-      {props.showIcon ? (
-        <View className="h-6 w-6 shrink-0 items-center justify-center">
-          {props.toolIcon && props.environmentId ? (
-            <ToolActivityIconView
-              environmentId={props.environmentId}
-              icon={props.toolIcon}
-              fallback={props.icon}
-              fallbackColor={props.iconSubtleColor}
-              themeAppearance={props.themeAppearance ?? "light"}
-            />
-          ) : (
-            <WorkLogIcon
-              icon={props.icon}
-              color={props.iconSubtleColor}
-              highlighted={props.highlighted}
-            />
-          )}
-        </View>
-      ) : null}
-      <Text
-        className={cn(
-          "min-w-0 shrink",
-          props.compact ? "text-xs" : "text-base",
-          props.highlighted ? "text-foreground" : "text-foreground-muted",
-          props.textClassName,
-        )}
-        numberOfLines={1}
-        onTextLayout={props.onTextLayout}
-      >
-        {props.label}
-      </Text>
+    <View className="h-6 w-6 shrink-0 items-center justify-center">
+      {props.toolIcon && props.environmentId ? (
+        <ToolActivityIconView
+          environmentId={props.environmentId}
+          icon={props.toolIcon}
+          fallback={props.icon}
+          fallbackColor={props.iconSubtleColor}
+          themeAppearance={props.themeAppearance ?? "light"}
+        />
+      ) : (
+        <WorkLogIcon icon={props.icon} color={props.iconSubtleColor} />
+      )}
     </View>
   );
 }
 
+/**
+ * A work row label with the design's light band sweep (see `lib/textShimmer`).
+ * Only the text shimmers: the icon, when shown, sits still beside it. The
+ * sweep stops under reduced motion, in the background and off the focused
+ * screen.
+ */
 export function ShimmeringWorkContent(props: {
   readonly className?: string;
   readonly textClassName?: string;
@@ -227,17 +208,18 @@ export function ShimmeringWorkContent(props: {
   readonly themeAppearance?: "light" | "dark";
   readonly toolIcon?: ToolActivityIcon;
 }) {
-  const [availableWidth, setAvailableWidth] = useState(0);
+  const [labelBoxWidth, setLabelBoxWidth] = useState(0);
   const [textWidth, setTextWidth] = useState(0);
   const [appIsActive, setAppIsActive] = useState(AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(true);
   const screenIsFocused = useIsFocused();
   const progress = useSharedValue(0);
   const gradientId = `work-shimmer-${useId().replaceAll(":", "")}`;
-  const contentWidth = Math.min(
-    availableWidth,
-    (props.showIcon ? SHIMMER_ICON_AND_GAP_WIDTH : 0) + Math.ceil(textWidth),
-  );
+  // A truncated label sweeps the visible part only, as on the web.
+  const sweptWidth = Math.ceil(Math.min(labelBoxWidth, textWidth));
+  const { bandWidth, startX, travel } = textShimmerGeometry(sweptWidth);
+  const animating = bandWidth > 0 && !reducedMotion && appIsActive && screenIsFocused;
+  const textSizeClassName = props.compact ? "text-xs" : "text-base";
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
@@ -258,17 +240,17 @@ export function ShimmeringWorkContent(props: {
   useEffect(() => {
     cancelAnimation(progress);
     progress.value = 0;
-    if (contentWidth <= 0 || reducedMotion || !appIsActive || !screenIsFocused) return;
+    if (!animating) return;
 
     progress.value = withRepeat(
       withSequence(
         withTiming(1, {
-          duration: SHIMMER_SWEEP_MS,
+          duration: TEXT_SHIMMER_SWEEP_MS,
           easing: Easing.linear,
           reduceMotion: ReduceMotion.Never,
         }),
         withDelay(
-          SHIMMER_PAUSE_MS,
+          TEXT_SHIMMER_REST_MS,
           withTiming(0, { duration: 0, reduceMotion: ReduceMotion.Never }),
         ),
       ),
@@ -278,78 +260,78 @@ export function ShimmeringWorkContent(props: {
       ReduceMotion.Never,
     );
     return () => cancelAnimation(progress);
-  }, [appIsActive, contentWidth, progress, reducedMotion, screenIsFocused]);
+  }, [animating, progress]);
 
   const sweepStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: -SHIMMER_WIDTH + progress.value * (contentWidth + SHIMMER_WIDTH) }],
+    transform: [{ translateX: startX + progress.value * travel }],
   }));
   const counterSweepStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: SHIMMER_WIDTH - progress.value * (contentWidth + SHIMMER_WIDTH) }],
+    transform: [{ translateX: -(startX + progress.value * travel) }],
   }));
 
   return (
-    <View
-      className={cn("min-w-0 flex-1 overflow-hidden", props.className)}
-      onLayout={(event) => setAvailableWidth(event.nativeEvent.layout.width)}
-    >
-      <ShimmerWorkContent
-        textClassName={props.textClassName}
-        compact={props.compact}
-        environmentId={props.environmentId}
-        highlighted={false}
-        icon={props.icon}
-        iconSubtleColor={props.iconSubtleColor}
-        label={props.label}
-        showIcon={props.showIcon}
-        themeAppearance={props.themeAppearance}
-        toolIcon={props.toolIcon}
-        onTextLayout={(event) => setTextWidth(event.nativeEvent.lines[0]?.width ?? 0)}
-      />
-      {!reducedMotion && appIsActive && screenIsFocused && contentWidth > 0 ? (
-        <Animated.View
-          className="absolute inset-y-0 left-0 overflow-hidden"
-          pointerEvents="none"
-          accessible={false}
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          style={[{ width: SHIMMER_WIDTH }, sweepStyle]}
-        >
-          <MaskedView
-            style={StyleSheet.absoluteFill}
-            maskElement={
-              <Svg width="100%" height="100%">
-                <Defs>
-                  <LinearGradient id={gradientId} x1="0%" x2="100%" y1="0%" y2="0%">
-                    <Stop offset="0" stopColor="white" stopOpacity={0} />
-                    <Stop offset="0.15" stopColor="white" stopOpacity={0.12} />
-                    <Stop offset="0.35" stopColor="white" stopOpacity={0.55} />
-                    <Stop offset="0.5" stopColor="white" stopOpacity={1} />
-                    <Stop offset="0.65" stopColor="white" stopOpacity={0.55} />
-                    <Stop offset="0.85" stopColor="white" stopOpacity={0.12} />
-                    <Stop offset="1" stopColor="white" stopOpacity={0} />
-                  </LinearGradient>
-                </Defs>
-                <Rect width="100%" height="100%" fill={`url(#${gradientId})`} />
-              </Svg>
-            }
-          >
-            <Animated.View style={[{ width: availableWidth }, counterSweepStyle]}>
-              <ShimmerWorkContent
-                textClassName={props.textClassName}
-                compact={props.compact}
-                environmentId={props.environmentId}
-                highlighted
-                icon={props.icon}
-                iconSubtleColor={props.iconSubtleColor}
-                label={props.label}
-                showIcon={props.showIcon}
-                themeAppearance={props.themeAppearance}
-                toolIcon={props.toolIcon}
-              />
-            </Animated.View>
-          </MaskedView>
-        </Animated.View>
+    <View className={cn("min-w-0 flex-1 flex-row items-center gap-1.5", props.className)}>
+      {props.showIcon ? (
+        <WorkContentIconSlot
+          environmentId={props.environmentId}
+          icon={props.icon}
+          iconSubtleColor={props.iconSubtleColor}
+          themeAppearance={props.themeAppearance}
+          toolIcon={props.toolIcon}
+        />
       ) : null}
+      <View
+        className="min-w-0 shrink overflow-hidden"
+        onLayout={(event) => setLabelBoxWidth(event.nativeEvent.layout.width)}
+      >
+        <Text
+          className={cn("min-w-0", textSizeClassName, "text-foreground-muted", props.textClassName)}
+          numberOfLines={1}
+          onTextLayout={(event) => setTextWidth(event.nativeEvent.lines[0]?.width ?? 0)}
+        >
+          {props.label}
+        </Text>
+        {animating ? (
+          <Animated.View
+            className="absolute inset-y-0 left-0 overflow-hidden"
+            pointerEvents="none"
+            accessible={false}
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            style={[{ width: bandWidth }, sweepStyle]}
+          >
+            <MaskedView
+              style={StyleSheet.absoluteFill}
+              maskElement={
+                <Svg width="100%" height="100%">
+                  <Defs>
+                    <LinearGradient id={gradientId} x1="0%" x2="100%" y1="0%" y2="0%">
+                      <Stop offset="0" stopColor="white" stopOpacity={0} />
+                      <Stop offset="0.5" stopColor="white" stopOpacity={1} />
+                      <Stop offset="1" stopColor="white" stopOpacity={0} />
+                    </LinearGradient>
+                  </Defs>
+                  <Rect width="100%" height="100%" fill={`url(#${gradientId})`} />
+                </Svg>
+              }
+            >
+              <Animated.View style={[{ width: labelBoxWidth }, counterSweepStyle]}>
+                <Text
+                  className={cn(
+                    "min-w-0",
+                    textSizeClassName,
+                    props.textClassName,
+                    "text-shimmer-band",
+                  )}
+                  numberOfLines={1}
+                >
+                  {props.label}
+                </Text>
+              </Animated.View>
+            </MaskedView>
+          </Animated.View>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -998,7 +980,7 @@ export function ThreadWorkGroupToggle(props: {
     | "t3-code"
     | "pull-request"
     | "message-circle"
-    | "brain";
+    | "none";
   readonly themeAppearance: "light" | "dark";
   readonly toolSurface?: import("@t3tools/contracts").ToolActivitySurface;
   readonly toolIcon?: ToolActivityIcon;
@@ -1009,8 +991,10 @@ export function ThreadWorkGroupToggle(props: {
   const accessibilityLabel = props.hasFailure
     ? `${props.summary}, tool call failed`
     : props.summary;
+  // Thinking and Thought rows are text only, as on the boards.
+  const showIcon = props.summaryToolIcon !== "none";
   const icon =
-    props.summaryToolIcon ??
+    (props.summaryToolIcon === "none" ? undefined : props.summaryToolIcon) ??
     (props.toolSurface
       ? workRowSymbolName(props.toolSurface)
       : toolGroupSummarySymbolName(props.summaryKind));
@@ -1037,21 +1021,23 @@ export function ThreadWorkGroupToggle(props: {
             icon={icon}
             iconSubtleColor={props.iconSubtleColor}
             label={props.summary}
-            showIcon
+            showIcon={showIcon}
             themeAppearance={props.themeAppearance}
             toolIcon={props.toolIcon}
           />
         ) : (
           <>
-            <View className="h-6 w-6 items-center justify-center">
-              <ToolActivityIconView
-                environmentId={props.environmentId}
-                icon={props.toolIcon}
-                fallback={icon}
-                fallbackColor={props.iconSubtleColor}
-                themeAppearance={props.themeAppearance}
-              />
-            </View>
+            {showIcon ? (
+              <View className="h-6 w-6 items-center justify-center">
+                <ToolActivityIconView
+                  environmentId={props.environmentId}
+                  icon={props.toolIcon}
+                  fallback={icon}
+                  fallbackColor={props.iconSubtleColor}
+                  themeAppearance={props.themeAppearance}
+                />
+              </View>
+            ) : null}
             <Text
               key={props.rowSizing.textSizeKey}
               className="min-w-0 flex-1 text-base text-foreground-muted"
@@ -1217,12 +1203,13 @@ export function ThreadThinkingRow(props: {
       className="-mx-1 min-h-8 flex-row items-center px-1.5 py-0"
       style={{ minHeight: props.rowSizing.estimatedRowHeight }}
     >
+      {/* Text only, as on the boards: no brain icon on Thinking. */}
       <ShimmeringWorkContent
         key={props.rowSizing.textSizeKey}
         icon="brain"
         iconSubtleColor={props.iconSubtleColor}
         label="Thinking"
-        showIcon
+        showIcon={false}
       />
     </View>
   );
@@ -1257,19 +1244,17 @@ export function ThreadReasoningRow(props: {
         className="min-h-8 flex-row items-center gap-1.5 rounded-md px-0.5 py-0 active:bg-subtle"
         style={{ minHeight: props.rowSizing.estimatedRowHeight }}
       >
+        {/* Thinking and Thought headers are text only, as on the boards. */}
         {props.streaming ? (
           <ShimmeringWorkContent
             key={props.rowSizing.textSizeKey}
             icon="brain"
             iconSubtleColor={props.iconSubtleColor}
             label={props.label}
-            showIcon
+            showIcon={false}
           />
         ) : (
           <>
-            <View className="h-6 w-6 shrink-0 items-center justify-center">
-              <WorkLogIcon icon="brain" color={props.iconSubtleColor} />
-            </View>
             <Text
               key={props.rowSizing.textSizeKey}
               className="min-w-0 flex-1 text-base text-foreground-muted"

@@ -23,6 +23,7 @@ import {
   computeStableMessagesTimelineRows,
   computeMessageDurationStart,
   deriveMessagesTimelineRows,
+  liveActivityLabel,
   deriveMessagesTimelineRowsWithState,
   liveWorkEntryLabel,
   normalizeCompactToolLabel,
@@ -1110,6 +1111,18 @@ describe("resolveAssistantMessageCopyState", () => {
   });
 });
 
+describe("liveActivityLabel", () => {
+  it("reads Thinking unless setup or compaction owns the live row", () => {
+    const base = { settingUp: false, isPreparingWorktree: false, isCompacting: false };
+    expect(liveActivityLabel(base)).toBe("Thinking");
+    expect(liveActivityLabel({ ...base, isCompacting: true })).toBe("Compacting…");
+    expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
+    expect(liveActivityLabel({ ...base, isPreparingWorktree: true, isCompacting: true })).toBe(
+      "Setting up worktree…",
+    );
+  });
+});
+
 describe("deriveMessagesTimelineRows", () => {
   const queuedMessage = (id: string, prompt: string) => ({
     id,
@@ -1124,6 +1137,37 @@ describe("deriveMessagesTimelineRows", () => {
     createdAt: "2026-01-01T00:00:01Z",
   });
 
+  it("shows exactly one live row while a turn runs, with no Working header", () => {
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        {
+          id: "user-entry",
+          kind: "message",
+          createdAt: "2026-01-01T00:00:00Z",
+          message: {
+            id: "user-1" as never,
+            role: "user",
+            text: "Go",
+            turnId: null,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            streaming: false,
+          },
+        },
+      ],
+      isWorking: true,
+      activeTurnStartedAt: "2026-01-01T00:00:00Z",
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.map((row) => row.kind)).toEqual(["message", "thinking"]);
+    expect(rows.at(-1)).toEqual({
+      kind: "thinking",
+      id: "live-activity-row",
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+  });
+
   it("appends queued messages after the live rows, marking the oldest as next", () => {
     const rows = deriveMessagesTimelineRows({
       timelineEntries: [],
@@ -1134,19 +1178,14 @@ describe("deriveMessagesTimelineRows", () => {
       queuedMessages: [queuedMessage("q1", "first"), queuedMessage("q2", "second")],
     });
 
-    expect(rows.map((row) => row.kind)).toEqual([
-      "working",
-      "thinking",
-      "queued-message",
-      "queued-message",
-    ]);
-    expect(rows.slice(2)).toMatchObject([
+    expect(rows.map((row) => row.kind)).toEqual(["thinking", "queued-message", "queued-message"]);
+    expect(rows.slice(1)).toMatchObject([
       { id: "q1", isNext: true, queuedMessage: { prompt: "first" } },
       { id: "q2", isNext: false, queuedMessage: { prompt: "second" } },
     ]);
   });
 
-  it("leads the worktree setup card with the working header", () => {
+  it("leads the worktree setup card with the live row", () => {
     const snapshot: WorktreeSetupSnapshot = {
       threadId: ThreadId.make("thread-setup"),
       phase: "running",
@@ -1197,7 +1236,12 @@ describe("deriveMessagesTimelineRows", () => {
       worktreeSetup: snapshot,
     });
     expect(withoutMessages).toEqual([
-      { kind: "working", id: "working-indicator-row", createdAt: "2026-01-01T00:00:00Z" },
+      {
+        kind: "thinking",
+        id: "live-activity-row",
+        createdAt: "2026-01-01T00:00:00Z",
+        settingUp: true,
+      },
       {
         kind: "worktree-setup",
         id: WORKTREE_SETUP_ROW_ID,
@@ -1207,8 +1251,8 @@ describe("deriveMessagesTimelineRows", () => {
       },
     ]);
 
-    // The main pass already places the working header after the send while a
-    // bootstrap counts as working; the card slots under that one header.
+    // The live row reads "Setting up worktree…" above the card; there is no
+    // separate working header and no second live row at the tail.
     const withUserMessage = deriveMessagesTimelineRows({
       timelineEntries: [userEntry],
       isWorking: true,
@@ -1219,13 +1263,13 @@ describe("deriveMessagesTimelineRows", () => {
     });
     expect(withUserMessage.map((row) => row.kind)).toEqual([
       "message",
-      "working",
+      "thinking",
       "worktree-setup",
     ]);
 
     // A failed setup never handed off, so the card stays under the send. The
-    // rest of the timeline is untouched: a running send still gets its
-    // working and thinking rows, and queued follow-ups still trail.
+    // rest of the timeline is untouched: a running send still gets its one
+    // live row, and queued follow-ups still trail.
     const withMessages = deriveMessagesTimelineRows({
       timelineEntries: [userEntry, assistantEntry],
       isWorking: true,
@@ -1238,7 +1282,6 @@ describe("deriveMessagesTimelineRows", () => {
     expect(withMessages.map((row) => row.kind)).toEqual([
       "message",
       "worktree-setup",
-      "working",
       "message",
       "thinking",
       "queued-message",
@@ -1254,13 +1297,14 @@ describe("deriveMessagesTimelineRows", () => {
     });
     expect(runningWithQueue.map((row) => row.kind)).toEqual([
       "message",
-      "working",
+      "thinking",
       "worktree-setup",
       "queued-message",
     ]);
 
     // Once the agent stage is done and the turn is live, a still-running
-    // script leaves the timeline; the working header surfaces it instead.
+    // script leaves the timeline; a chip-only row at the head of the turn
+    // surfaces it instead.
     const stage = (id: "agent" | "setup-script", status: "done" | "running") =>
       ({
         id,
@@ -1290,7 +1334,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
       worktreeSetup: asyncSnapshot,
     });
-    expect(asyncRows.map((row) => row.kind)).toEqual(["message", "working", "thinking"]);
+    expect(asyncRows.map((row) => row.kind)).toEqual(["message", "background-setup", "thinking"]);
 
     // Dispatched but not yet visible as a turn: the full card stays put so
     // nothing collapses during the handoff.
@@ -1302,7 +1346,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
       worktreeSetup: asyncSnapshot,
     });
-    expect(handoffRows.map((row) => row.kind)).toEqual(["message", "working", "worktree-setup"]);
+    expect(handoffRows.map((row) => row.kind)).toEqual(["message", "thinking", "worktree-setup"]);
     expect(handoffRows[2]).toMatchObject({ kind: "worktree-setup", embedded: false });
 
     // A script that outlives the reply never trails the assistant's message.
@@ -1335,12 +1379,7 @@ describe("deriveMessagesTimelineRows", () => {
         stages: [{ ...stage("setup-script", "done"), status: "failed" }, stage("agent", "done")],
       },
     });
-    expect(failedRows.map((row) => row.kind)).toEqual([
-      "message",
-      "worktree-setup",
-      "working",
-      "thinking",
-    ]);
+    expect(failedRows.map((row) => row.kind)).toEqual(["message", "worktree-setup", "thinking"]);
     expect(failedRows[1]).toMatchObject({ kind: "worktree-setup", embedded: true });
   });
 
@@ -2024,7 +2063,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     } satisfies Parameters<typeof deriveMessagesTimelineRows>[0];
     const initial = deriveMessagesTimelineRowsWithState(input);
-    expect(initial.rows.map((row) => row.kind)).toEqual(["working", "activity-group"]);
+    expect(initial.rows.map((row) => row.kind)).toEqual(["activity-group"]);
     expect(initial.rows.at(-1)).toMatchObject({
       id: "live-activity-row",
       entries,
@@ -2053,9 +2092,6 @@ describe("deriveMessagesTimelineRows", () => {
       expect(updatedStable.byId.get("live-activity-row")).toMatchObject({
         entries: updatedEntries,
       });
-      expect(updatedStable.byId.get("working-indicator-row")).toBe(
-        stable.byId.get("working-indicator-row"),
-      );
       expect(initial.rows.at(-1)).toMatchObject({ entries });
     }
   });
@@ -2087,7 +2123,7 @@ describe("deriveMessagesTimelineRows", () => {
         supportsConversationRollback: false,
       } satisfies Parameters<typeof deriveMessagesTimelineRows>[0];
       const rows = deriveMessagesTimelineRows(input);
-      expect(rows.map((row) => row.kind)).toEqual(["working", "activity-group"]);
+      expect(rows.map((row) => row.kind)).toEqual(["activity-group"]);
       expect(rows.at(-1)).toMatchObject({
         id: "live-activity-row",
         entries,
@@ -2214,7 +2250,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     } satisfies Parameters<typeof deriveMessagesTimelineRows>[0];
     const rows = deriveMessagesTimelineRows(input);
-    expect(rows.map((row) => row.kind)).toEqual(["working", "activity-group"]);
+    expect(rows.map((row) => row.kind)).toEqual(["activity-group"]);
     expect(rows.at(-1)).toMatchObject({
       id: "live-activity-row",
       entries: [thought, ...tools],
@@ -2259,9 +2295,9 @@ describe("deriveMessagesTimelineRows", () => {
         turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
-      expect(rows.map((row) => row.kind)).toEqual(["working", "activity-group", "thinking"]);
-      expect(rows[1]).toMatchObject({ id: "activity-group:reasoning-entry", active: false });
-      expect(rows[2]).toMatchObject({ id: "live-activity-row" });
+      expect(rows.map((row) => row.kind)).toEqual(["activity-group", "thinking"]);
+      expect(rows[0]).toMatchObject({ id: "activity-group:reasoning-entry", active: false });
+      expect(rows[1]).toMatchObject({ id: "live-activity-row" });
     },
   );
 
@@ -2547,7 +2583,6 @@ describe("deriveMessagesTimelineRows", () => {
       "turn-fold:turn-1",
       "assistant-final-entry",
       "user-followup-entry",
-      "working-indicator-row",
       "live-activity-row",
     ]);
     const finalRow = rows.find((row) => row.id === "assistant-final-entry");
@@ -2598,11 +2633,7 @@ describe("deriveMessagesTimelineRows", () => {
     });
 
     expect(rows.some((row) => row.kind === "turn-fold")).toBe(false);
-    expect(rows.map((row) => row.id)).toEqual([
-      "working-indicator-row",
-      "assistant-thought-entry",
-      "live-activity-row",
-    ]);
+    expect(rows.map((row) => row.id)).toEqual(["assistant-thought-entry", "live-activity-row"]);
   });
 
   it("keeps a promptless restart in one active visual response", () => {
@@ -2692,13 +2723,9 @@ describe("deriveMessagesTimelineRows", () => {
     });
 
     expect(rows.some((row) => row.kind === "turn-fold")).toBe(false);
-    expect(rows.filter((row) => row.id === "working-indicator-row")).toHaveLength(1);
-    expect(rows.findIndex((row) => row.id === "working-indicator-row")).toBeLessThan(
-      rows.findIndex((row) => row.id === "old-work-entry"),
-    );
-    expect(rows.find((row) => row.id === "working-indicator-row")).toMatchObject({
-      createdAt: "2026-01-01T00:00:00Z",
-    });
+    // No "Working" header leads the restarted response; one live row trails it.
+    expect(rows[0]).toMatchObject({ id: "user-entry" });
+    expect(rows.some((row) => row.kind === "background-setup")).toBe(false);
     expect(rows.find((row) => row.id === "old-commentary-entry")).toMatchObject({
       showAssistantMeta: false,
       showAssistantCopyButton: false,
@@ -2771,7 +2798,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     });
 
-    expect(rows.map((row) => row.kind)).toEqual(["working", "work-live"]);
+    expect(rows.map((row) => row.kind)).toEqual(["work-live"]);
     expect(rows.some((row) => row.kind === "thinking")).toBe(false);
     expect(rows.find((row) => row.kind === "work-live")).toMatchObject({
       entry: { id: "running-command" },
@@ -2844,7 +2871,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     });
 
-    expect(rows.map((row) => row.kind)).toEqual(["working", "work", "message", "work-live"]);
+    expect(rows.map((row) => row.kind)).toEqual(["work", "message", "work-live"]);
     expect(rows.find((row) => row.kind === "work")).toMatchObject({
       groupedEntries: [{ id: "completed-command", command: "rg toolCall" }],
       isExpandedToolGroup: false,
@@ -2964,7 +2991,7 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     });
 
-    expect(rows.map((row) => row.kind)).toEqual(["working", "work-live", "message", "work-live"]);
+    expect(rows.map((row) => row.kind)).toEqual(["work-live", "message", "work-live"]);
     expect(rows.filter((row) => row.kind === "work-live").map((row) => row.entry.id)).toEqual([
       "first-running",
       "second-running",

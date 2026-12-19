@@ -198,6 +198,7 @@ import {
   deriveMessagesTimelineRowsWithState,
   deriveUnsettledTurnId,
   type MessagesTimelineRowsProjection,
+  liveActivityLabel,
   liveWorkEntryLabel,
   shouldHighlightCommand,
   workEntryIsActiveTurnActivity,
@@ -1856,7 +1857,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
           ? "pb-1"
           : isExpandedToolGroupHeader
             ? "pb-0"
-            : row.kind === "turn-fold" || row.kind === "working"
+            : row.kind === "turn-fold" || row.kind === "background-setup"
               ? "pb-1.5"
               : (row.kind === "message" &&
                     row.message.role === "assistant" &&
@@ -1906,8 +1907,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       ) : null}
       {row.kind === "assistant-meta" ? <AssistantMetaTimelineRow row={row} /> : null}
       {row.kind === "proposed-plan" ? <ProposedPlanTimelineRow row={row} /> : null}
-      {row.kind === "working" ? <WorkingTimelineRow /> : null}
-      {row.kind === "thinking" ? <ThinkingTimelineRow /> : null}
+      {row.kind === "background-setup" ? <BackgroundSetupTimelineRow /> : null}
+      {row.kind === "thinking" ? <ThinkingTimelineRow row={row} /> : null}
       {row.kind === "worktree-setup" ? <WorktreeSetupTimelineRow row={row} /> : null}
       {row.kind === "queued-message" ? <QueuedMessageTimelineRow row={row} /> : null}
     </div>
@@ -2907,32 +2908,16 @@ function ProposedPlanTimelineRow({
   );
 }
 
-function WorkingTimelineRow() {
-  const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
-    use(TimelineRowActivityCtx);
-  // One span for every label so the setup-to-working handoff swaps text in
-  // place instead of remounting the row.
-  const label = isPreparingWorktree ? (
-    "Setting up worktree…"
-  ) : isCompacting ? (
-    <CompactingLabel />
-  ) : (
-    // Loading-Flow drops the elapsed timer; the separate thinking row says "Thinking".
-    "Working"
-  );
+/**
+ * Head of a turn whose setup script outlived the handoff. The design has no
+ * "Working" row, so this holds only the chip; the live row stays at the tail.
+ */
+function BackgroundSetupTimelineRow() {
+  const { backgroundWorktreeSetup } = use(TimelineRowActivityCtx);
+  if (!backgroundWorktreeSetup) return null;
   return (
-    <div className="pt-1">
-      <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
-        <span
-          ref={observeVisibleAnimation}
-          className="live-tool-shine shrink-0 overflow-hidden whitespace-nowrap"
-        >
-          {label}
-        </span>
-        {backgroundWorktreeSetup ? (
-          <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
-        ) : null}
-      </div>
+    <div className="flex h-6 min-w-0 items-center pt-1">
+      <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
     </div>
   );
 }
@@ -3063,7 +3048,8 @@ function ActivityGroupTimelineRow({
       >
         <LiveActivityRow
           label={label}
-          iconName={iconWork ? workEntryIconName(iconWork) : "brain"}
+          // Thinking and Thought rows carry no icon (Icons board, "While it works").
+          iconName={iconWork ? workEntryIconName(iconWork) : undefined}
           toolIcon={iconWork?.toolIcon ?? iconWork?.toolSource?.icon}
           failed={failed}
           active={
@@ -3076,14 +3062,20 @@ function ActivityGroupTimelineRow({
   );
 }
 
-function ThinkingTimelineRow() {
+function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const { isCompacting, isPreparingWorktree } = use(TimelineRowActivityCtx);
-  // Reserve the activity row during setup so the handoff keeps the same height.
+  // One row and one label span for every phase, so setup, compaction and
+  // thinking swap text in place with no height change.
   return (
     <div className="min-h-7">
-      {isPreparingWorktree || isCompacting ? null : (
-        <LiveActivityRow label="Thinking" iconName="brain" active />
-      )}
+      <LiveActivityRow
+        label={liveActivityLabel({
+          settingUp: row.settingUp === true,
+          isPreparingWorktree,
+          isCompacting,
+        })}
+        active
+      />
     </div>
   );
 }
@@ -3129,14 +3121,11 @@ function ReasoningTraceBlock({
           type="button"
           aria-expanded={expanded}
           onClick={() => ctx.onToggleReasoning(first.id, !expanded, anchorKey)}
-          className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 text-start text-sm leading-relaxed transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+          className="flex min-h-6 cursor-pointer select-none items-center gap-1.5 rounded-md text-start text-sm leading-5 transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
-          <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-            <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
-          </span>
           <span
             ref={streaming ? observeVisibleAnimation : undefined}
-            className={cn("min-w-0 truncate text-secondary-label", streaming && "live-tool-shine")}
+            className={cn("min-w-0 truncate", streaming ? "text-shimmer" : "text-(--text-3)")}
           >
             {headerText}
           </span>
@@ -3203,11 +3192,8 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
         onClick={toggle}
         className="flex cursor-pointer select-none items-center gap-1.5 rounded-md px-0.5 py-0.5 text-start transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
-        <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
-          <BrainIcon aria-hidden className="block size-4 shrink-0 opacity-70" />
-        </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="relative min-w-0 flex-1 truncate text-secondary-label text-sm leading-relaxed">
+          <span className="relative min-w-0 flex-1 truncate text-(--text-3) text-sm leading-5">
             Thought
           </span>
           <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>
@@ -3238,15 +3224,6 @@ const ReasoningTimelineRow = memo(function ReasoningTimelineRow({
     </div>
   );
 });
-
-function CompactingLabel() {
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <Minimize2Icon aria-hidden="true" className="size-3" />
-      Compacting…
-    </span>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Self-ticking labels — update their own text nodes so elapsed-time display
@@ -3476,7 +3453,7 @@ function LiveActivityRow({
   active = false,
 }: {
   label: ReactNode;
-  iconName?: WorkEntryIconName;
+  iconName?: WorkEntryIconName | undefined;
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
@@ -3489,16 +3466,17 @@ function LiveActivityRow({
     <div
       ref={animated ? observeVisibleAnimation : undefined}
       className={cn(
-        "flex min-h-6 min-w-0 items-center gap-1.5 py-0.5",
-        iconName ? "px-0.5" : "px-1",
-        "w-fit max-w-full overflow-hidden rounded-md text-sm leading-relaxed text-secondary-label",
+        // Desk-Agent live row: 16px icon, 8px gap, 14/20, --text-3. The icon
+        // stays still; only the label shimmers.
+        "flex min-h-6 min-w-0 items-center gap-2 py-0.5",
+        "w-fit max-w-full overflow-hidden rounded-md text-sm leading-5 text-(--text-3)",
       )}
     >
       {iconName ? (
         <span
           className={cn(
-            "flex size-6 shrink-0 items-center justify-center",
-            failed ? failedToolIconClassName : "text-icon-muted",
+            "flex size-4 shrink-0 items-center justify-center",
+            failed ? failedToolIconClassName : "text-(--text-3)",
           )}
           role={failed ? "img" : undefined}
           aria-label={failed ? "Tool call failed" : undefined}
@@ -3511,7 +3489,7 @@ function LiveActivityRow({
           />
         </span>
       ) : null}
-      <span className={cn("min-w-0 flex-1 truncate", animated && "live-tool-shine")}>{label}</span>
+      <span className={cn("min-w-0 flex-1 truncate", animated && "text-shimmer")}>{label}</span>
       {showTrailingFailureMark ? (
         <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
       ) : null}
@@ -5441,10 +5419,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
                 ) : highlightCommand ? (
                   <span
                     ref={observeVisibleAnimation}
-                    className={cn(
-                      "live-tool-shine block w-fit max-w-full",
-                      !expanded && "truncate",
-                    )}
+                    className={cn("text-shimmer block w-fit max-w-full", !expanded && "truncate")}
                   >
                     {previewText}
                   </span>

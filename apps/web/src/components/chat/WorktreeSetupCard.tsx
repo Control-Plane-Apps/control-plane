@@ -133,7 +133,7 @@ function SetupHeaderRow({
       >
         <span
           ref={running ? observeVisibleAnimation : undefined}
-          className={cn("min-w-0 shrink truncate", running && "live-tool-shine")}
+          className={cn("min-w-0 shrink truncate", running && "text-shimmer")}
         >
           {text}
         </span>
@@ -188,7 +188,7 @@ function StageRow({
         <StageIcon status={stage.status} />
       </span>
       <span className="min-w-0 flex-1">
-        <span className={cn("block w-fit max-w-full truncate", running && "live-tool-shine")}>
+        <span className={cn("block w-fit max-w-full truncate", running && "text-shimmer")}>
           {label}
         </span>
       </span>
