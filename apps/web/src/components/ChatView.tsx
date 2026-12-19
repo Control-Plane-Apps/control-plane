@@ -788,7 +788,7 @@ const draftFanoutStateAtom = Atom.family((_routeKey: string) =>
     selections: null as ReadonlyArray<ModelSelection> | null,
     sendInFlight: createSendGuard(),
     uncertainSubmissions: { current: uncertainSubmissions },
-  }).pipe(Atom.keepAlive),
+  }).pipe(Atom.setIdleTTL(60_000)),
 );
 
 function formatOutgoingPrompt(params: {
