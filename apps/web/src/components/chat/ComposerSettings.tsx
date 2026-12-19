@@ -240,6 +240,11 @@ export function ComposerEffortSlider(props: {
   );
 }
 
+/** Provider option labels arrive title cased ("Context Window"); rows use sentence case. */
+export function toSentenceCaseLabel(label: string): string {
+  return label.replace(/(?<=\s)([A-Z])(?=[a-z])/g, (letter) => letter.toLowerCase());
+}
+
 const compactOptionLabels: Readonly<Record<string, string>> = {
   medium: "Med",
   "extra high": "XHigh",
@@ -274,7 +279,7 @@ export function ComposerSettingSegments(props: {
 
   return (
     <div className="flex h-10 min-w-0 items-center gap-2.5 px-2.5 text-sm text-(--text)">
-      <span className="shrink-0">{props.label}</span>
+      <span className="shrink-0">{toSentenceCaseLabel(props.label)}</span>
       <div ref={trackRef} className="relative flex min-w-0 flex-1 justify-end overflow-hidden">
         {useSelect && (
           <select
@@ -327,11 +332,18 @@ export function ComposerSettingSegments(props: {
 
 const row =
   "relative flex h-9 w-full min-w-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-left text-sm text-(--text) hover:bg-(--hover) focus-within:outline-2 focus-within:outline-ring disabled:hover:bg-transparent";
-const labelClass = "flex-1 shrink-0";
-const valueClass = "min-w-0 truncate text-(--text-2)";
-const chevron = (
-  <ChevronRightIcon aria-hidden="true" className="size-[13px] shrink-0 text-(--text-3)" />
-);
+const labelClass = "shrink-0";
+// The value takes the remaining width and ellipsizes, so long branch names end in "..." instead of being cut.
+const valueClass = "min-w-0 flex-1 truncate text-right text-(--text-2)";
+/** Row chevron. Rows that cannot change right now keep it, dimmed, so every row reads the same. */
+function RowChevron(props: { disabled?: boolean | undefined }) {
+  return (
+    <ChevronRightIcon
+      aria-hidden="true"
+      className={cn("size-[13px] shrink-0 text-(--text-3)", props.disabled && "opacity-40")}
+    />
+  );
+}
 const selectClass =
   "absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default";
 
@@ -408,7 +420,7 @@ export function ComposerSettings(props: {
         <label className={row}>
           <span className={labelClass}>Access</span>
           <span className={valueClass}>{runtimeModeConfig[props.runtimeMode].label}</span>
-          {chevron}
+          <RowChevron />
           <select
             className={selectClass}
             aria-label="Access"
@@ -427,7 +439,7 @@ export function ComposerSettings(props: {
           <label className={row}>
             <span className={labelClass}>Machine</span>
             <span className={valueClass}>{machine.label}</span>
-            {machine.onSelect && chevron}
+            <RowChevron disabled={!machine.onSelect} />
             <select
               className={selectClass}
               aria-label="Machine"
@@ -458,7 +470,7 @@ export function ComposerSettings(props: {
                   ? currentCheckoutLabel
                   : resolveEnvModeLabel("worktree")}
               </span>
-              {!checkout.locked && chevron}
+              <RowChevron disabled={checkout.locked} />
               <select
                 className={selectClass}
                 aria-label="Checkout"
@@ -481,10 +493,13 @@ export function ComposerSettings(props: {
               }}
             >
               <span className={labelClass}>Branch</span>
-              <span className={cn(valueClass, "font-mono text-[13px]")}>
+              <span
+                className={cn(valueClass, "font-mono text-[13px]")}
+                title={checkout.branch ?? undefined}
+              >
                 {checkout.branch ?? (checkout.onOpenBranch ? "Choose branch" : "Unavailable")}
               </span>
-              {checkout.onOpenBranch && chevron}
+              <RowChevron disabled={!checkout.onOpenBranch} />
             </button>
           </>
         )}

@@ -4722,7 +4722,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       instanceEntries={providerInstanceEntries}
       keybindings={keybindings}
       modelOptionsByInstance={modelOptionsByInstance}
-      triggerClassName="h-[1.875rem] min-h-[1.875rem] max-w-full rounded-full px-2.5 text-[length:var(--fs-chip)]! font-normal text-(--text-2) data-popup-open:bg-(--selected)"
+      triggerClassName="max-w-full"
       terminalOpen={terminalOpen}
       open={isComposerModelPickerOpen}
       onOpenChange={setIsComposerModelPickerOpen}
@@ -6513,7 +6513,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"
                 data-chat-composer-footer-controls="true"
-                className="flex min-w-0 flex-1 items-center"
+                className="flex min-w-0 flex-1 items-center justify-end"
               >
                 {composerControls}
               </div>
