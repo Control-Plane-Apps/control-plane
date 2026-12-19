@@ -10,7 +10,9 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createStaticNavigation } from "@react-navigation/native";
 
-import { RegistryContext } from "@effect/atom-react";
+import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/threads";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
 import { PillNoticeHost } from "./components/PillNotice";
@@ -28,9 +30,14 @@ import { appAtomRegistry } from "./state/atom-registry";
 import { OverlayPortalHost } from "./components/OverlayPortal";
 import { useAssistantDestination } from "./features/assistant/useAssistantEntry";
 import { AssistantMessageSync } from "./features/assistant/AssistantMessageSync";
+import { environmentCatalog } from "./connection/catalog";
+import { useEnvironmentThread } from "./state/threads";
 import { useWorkspaceState } from "./state/workspace";
 import {
   decideInitialLaunch,
+  launchThread,
+  launchCachePending,
+  LAUNCH_CACHE_BUDGET_MS,
   InitialLaunchIntent,
   LAUNCH_SPLASH_CAP_MS,
   type InitialLaunch,
@@ -78,35 +85,48 @@ function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLa
     const timer = setTimeout(() => setTimedOut(true), LAUNCH_SPLASH_CAP_MS);
     return () => clearTimeout(timer);
   }, []);
-  useEffect(() => {
-    const threadId = picked?.project?.assistant?.coordinatorThreadId;
-    const launch = decideInitialLaunch({
-      // Read the native URL again to catch one delivered as the cached shell hydrated.
-      url: Linking.getLinkingURL() ?? url,
-      response,
-      // A cached coordinator is the initial Thread, with Home beneath it.
-      assistant: picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
-      localStateLoading: state.isLoadingConnections || state.hasPendingCachedShell,
-      // Nothing cached: an environment still connecting may deliver the Assistant.
-      assistantMayArrive:
-        state.networkStatus !== "offline" &&
-        (pending || state.hasConnectingEnvironment || state.hasPendingShellSnapshot),
-      timedOut,
-    });
-    if (launch !== null) onReady(launch);
-  }, [
-    onReady,
-    pending,
-    picked,
+  const threadId = picked?.project?.assistant?.coordinatorThreadId;
+  const launch = decideInitialLaunch({
+    url: Linking.getLinkingURL() ?? url,
     response,
-    state.hasConnectingEnvironment,
-    state.hasPendingCachedShell,
-    state.hasPendingShellSnapshot,
-    state.isLoadingConnections,
-    state.networkStatus,
+    assistant: picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
+    localStateLoading: state.isLoadingConnections || state.hasPendingCachedShell,
+    assistantMayArrive:
+      state.networkStatus !== "offline" &&
+      (pending || state.hasConnectingEnvironment || state.hasPendingShellSnapshot),
     timedOut,
-    url,
-  ]);
+  });
+  const target = launchThread(launch?.url ?? null);
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const environmentId = target ? EnvironmentId.make(target.environmentId) : null;
+  const enabled = environmentId !== null && catalog.entries.get(environmentId)?.enabled === true;
+  // Share the route's actual atom through navigation handoff. Its first
+  // emission includes a cache miss, so offline opens never wait for live data.
+  const detail = useEnvironmentThread(
+    enabled ? environmentId : null,
+    target && enabled ? ThreadId.make(target.threadId) : null,
+  );
+  const [expired, setExpired] = useState(false);
+  const warming = launch !== null && (target !== null || launch.url === null);
+  useEffect(() => {
+    if (!warming) return;
+    const timer = setTimeout(() => setExpired(true), LAUNCH_CACHE_BUDGET_MS);
+    return () => clearTimeout(timer);
+  }, [warming]);
+  const waiting =
+    warming &&
+    launchCachePending({
+      catalogPending: !catalog.isReady,
+      shellPending: state.hasPendingCachedShell,
+      hasShell: state.hasLoadedShellSnapshot,
+      threadPending: enabled && detail === EMPTY_ENVIRONMENT_THREAD_STATE,
+      expired: expired || timedOut,
+    });
+  const intent = launch?.intent;
+  const destination = launch?.url;
+  useEffect(() => {
+    if (!waiting && intent && destination !== undefined) onReady({ intent, url: destination });
+  }, [waiting, intent, destination, onReady]);
   return null;
 }
 
@@ -181,10 +201,12 @@ function AppContent() {
   const { themeAppearance } = useAppearancePreferences();
   const [didStart, setDidStart] = useState(false);
   const [launch, setLaunch] = useState<InitialLaunch | null>(null);
-  if (isIPhone && !launch) return <ResolveIPhoneLaunch onReady={setLaunch} />;
+  const resolver = isIPhone && !didStart ? <ResolveIPhoneLaunch onReady={setLaunch} /> : null;
+  if (isIPhone && !launch) return <>{resolver}</>;
 
   return (
     <>
+      {resolver}
       <SplashScreenCoordinator />
       <SubscriptionUsageCoordinator />
       <GestureHandlerRootView className="flex-1">

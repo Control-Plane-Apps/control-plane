@@ -166,7 +166,9 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
         operation: "load-thread",
         decode: decodeStoredThreadSnapshot,
         select: (stored) =>
-          stored.environmentId === environmentId && stored.threadId === threadId
+          stored.environmentId === environmentId &&
+          stored.threadId === threadId &&
+          stored.snapshot.thread.id === threadId
             ? Option.some(stored.snapshot)
             : Option.none(),
       }),

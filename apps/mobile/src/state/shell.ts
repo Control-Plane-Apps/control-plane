@@ -1,5 +1,5 @@
 import {
-  createEnvironmentShellAtoms,
+  PENDING_ENVIRONMENT_SHELL_STATE,
   createEnvironmentShellSummaryAtom,
   createEnvironmentSnapshotAtom,
   createShellEnvironmentAtoms,
@@ -13,8 +13,25 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 
+import { snapshotScope } from "./snapshot-scope";
+
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
-export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
+export const environmentShell = {
+  stateAtom: Atom.family((id: EnvironmentId) =>
+    Atom.make((get) => {
+      const scope = get(snapshotScope(id));
+      return scope
+        ? get(scope.shell.stateAtom(id))
+        : AsyncResult.success(PENDING_ENVIRONMENT_SHELL_STATE);
+    }),
+  ),
+  stateValueAtom: Atom.family((id: EnvironmentId) =>
+    Atom.make((get) => {
+      const scope = get(snapshotScope(id));
+      return scope ? get(scope.shell.stateValueAtom(id)) : PENDING_ENVIRONMENT_SHELL_STATE;
+    }),
+  ),
+};
 export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(environmentShell.stateAtom);
 export const environmentShellSummaryAtom = createEnvironmentShellSummaryAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
