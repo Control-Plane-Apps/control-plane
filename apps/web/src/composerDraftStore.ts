@@ -36,7 +36,7 @@ import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
 import { DeepMutable } from "effect/Types";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
 import { resolveAppModelSelection, resolveAppModelSelectionForInstance } from "./modelSelection";
 import {
@@ -272,6 +272,9 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   // selections (project default / sticky) leave it unset so later seeds can
   // replace them; legacy entries predate the flag and read as seeded too.
   modelSelectionExplicit: Schema.optionalKey(Schema.Boolean),
+  // Server thread selection (see `composerServerModelSelectionKey`) that was
+  // current when this device made its local model choice.
+  modelSelectionBaseline: Schema.optionalKey(Schema.String),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
 });
@@ -423,6 +426,16 @@ export interface ComposerThreadDraftState {
    * may replace it. Legacy entries predate the flag and read as seeded.
    */
   modelSelectionExplicit?: boolean;
+  /**
+   * Server threads only: the thread's server model selection (as
+   * `composerServerModelSelectionKey`) when this device last wrote its local
+   * model choice. The server selection is the source of truth; the local
+   * choice survives only while the server still holds this value, i.e. it is
+   * an unsent change newer than the server's last change. Once a send lands
+   * (here or on another device) the server value differs and
+   * `syncServerModelSelection` drops the local choice.
+   */
+  modelSelectionBaseline?: string;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
 }
@@ -592,6 +605,15 @@ interface ComposerDraftStoreState {
   finalizePromotedDraftThread: (threadRef: ComposerThreadTarget) => void;
   clearDraftThread: (threadRef: ComposerThreadTarget) => void;
   setStickyModelSelection: (modelSelection: ModelSelection | null | undefined) => void;
+  /**
+   * Reconciles a server thread's composer with the thread's current server
+   * model selection. Records it as the baseline for later local picks and
+   * drops a local model choice made against an older server value.
+   */
+  syncServerModelSelection: (
+    threadRef: ComposerThreadTarget,
+    serverModelSelection: ModelSelection,
+  ) => void;
   setPrompt: (threadRef: ComposerThreadTarget, prompt: string) => void;
   setTerminalContexts: (threadRef: ComposerThreadTarget, contexts: TerminalContextDraft[]) => void;
   setModelSelection: (
@@ -912,6 +934,27 @@ function normalizeTerminalContextsForThread(
   }
 
   return normalizedContexts;
+}
+
+/** Stable identity of a server thread model selection for baseline checks. */
+export function composerServerModelSelectionKey(selection: ModelSelection): string {
+  return JSON.stringify([selection.instanceId, selection.model, selection.options ?? null]);
+}
+
+/**
+ * Last server model selection seen per draft key in this session. Local model
+ * writes stamp it as their baseline. In memory only: the composer re-syncs on
+ * mount, before the user can pick anything.
+ */
+const serverModelSelectionKeyByThreadKey = new Map<string, string>();
+
+function modelSelectionBaselinePatch(threadKey: string): { modelSelectionBaseline?: string } {
+  const baseline = serverModelSelectionKeyByThreadKey.get(threadKey);
+  return baseline === undefined ? {} : { modelSelectionBaseline: baseline };
+}
+
+function composerDraftHasModelOverride(draft: ComposerThreadDraftState): boolean {
+  return Object.keys(draft.modelSelectionByProvider).length > 0 || draft.activeProvider !== null;
 }
 
 function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
@@ -1966,6 +2009,7 @@ function normalizePersistedDraftsByThreadId(
     let modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>> = {};
     let activeProvider: ProviderInstanceId | null = null;
     let modelSelectionExplicit: true | undefined = undefined;
+    let modelSelectionBaseline: string | undefined = undefined;
 
     if (
       draftCandidate.modelSelectionByProvider &&
@@ -1977,6 +2021,10 @@ function normalizePersistedDraftsByThreadId(
       >;
       activeProvider = normalizeProviderInstanceId(draftCandidate.activeProvider);
       modelSelectionExplicit = draftCandidate.modelSelectionExplicit === true ? true : undefined;
+      modelSelectionBaseline =
+        typeof draftCandidate.modelSelectionBaseline === "string"
+          ? draftCandidate.modelSelectionBaseline
+          : undefined;
     } else {
       // v2 or legacy format: migrate
       const normalizedModelOptions =
@@ -2050,6 +2098,7 @@ function normalizePersistedDraftsByThreadId(
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
             activeProvider,
             ...(modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+            ...(modelSelectionBaseline !== undefined ? { modelSelectionBaseline } : {}),
           }
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
@@ -2089,6 +2138,7 @@ function stripLegacyModelSeedsFromEmptyDraftSessions(
         activeProvider: _activeProvider,
         modelSelectionByProvider: _modelSelectionByProvider,
         modelSelectionExplicit: _modelSelectionExplicit,
+        modelSelectionBaseline: _modelSelectionBaseline,
         ...retained
       } = draft;
       return retained.runtimeMode || retained.interactionMode ? [[threadKey, retained]] : [];
@@ -2214,6 +2264,9 @@ export function partializeComposerDraftStoreState(
             ),
             activeProvider: draft.activeProvider,
             ...(draft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+            ...(draft.modelSelectionBaseline !== undefined
+              ? { modelSelectionBaseline: draft.modelSelectionBaseline }
+              : {}),
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
@@ -2482,6 +2535,9 @@ function toHydratedThreadDraft(
     modelSelectionByProvider,
     activeProvider,
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
+    ...(persistedDraft.modelSelectionBaseline !== undefined
+      ? { modelSelectionBaseline: persistedDraft.modelSelectionBaseline }
+      : {}),
     runtimeMode: persistedDraft.runtimeMode ?? null,
     interactionMode: persistedDraft.interactionMode ?? null,
   };
@@ -2969,6 +3025,43 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             };
           });
         },
+        syncServerModelSelection: (threadRef, serverModelSelection) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) {
+            return;
+          }
+          const serverKey = composerServerModelSelectionKey(serverModelSelection);
+          serverModelSelectionKeyByThreadKey.set(threadKey, serverKey);
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey];
+            if (
+              !existing ||
+              !composerDraftHasModelOverride(existing) ||
+              existing.modelSelectionBaseline === serverKey
+            ) {
+              return state;
+            }
+            // The server changed since this device picked (or the pick
+            // predates baselines): the server's selection wins.
+            const {
+              modelSelectionExplicit: _modelSelectionExplicit,
+              modelSelectionBaseline: _modelSelectionBaseline,
+              ...retained
+            } = existing;
+            const nextDraft: ComposerThreadDraftState = {
+              ...retained,
+              modelSelectionByProvider: {},
+              activeProvider: null,
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
         applyStickyState: (threadRef) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
@@ -3103,6 +3196,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               modelSelectionByProvider: nextMap,
               activeProvider: nextActiveProvider,
               ...(opts?.explicit === true ? { modelSelectionExplicit: true as const } : {}),
+              ...modelSelectionBaselinePatch(threadKey),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3148,6 +3242,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextDraft: ComposerThreadDraftState = {
               ...base,
               modelSelectionByProvider: nextMap,
+              ...modelSelectionBaselinePatch(threadKey),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3233,6 +3328,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(options?.instanceId ? { activeProvider: instanceKey } : {}),
               modelSelectionByProvider: nextMap,
               modelSelectionExplicit: true,
+              ...modelSelectionBaselinePatch(threadKey),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -4259,6 +4355,23 @@ function useComposerDraftModelState(threadRef: ComposerThreadTarget): ComposerDr
         : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
     }),
   );
+}
+
+/**
+ * Keeps a server thread's composer model in step with the server: call with
+ * the thread's server model selection (null for local drafts). See
+ * `syncServerModelSelection`.
+ */
+export function useSyncComposerServerModelSelection(
+  threadRef: ComposerThreadTarget,
+  serverModelSelection: ModelSelection | null | undefined,
+): void {
+  const syncServerModelSelection = useComposerDraftStore((store) => store.syncServerModelSelection);
+  useEffect(() => {
+    if (!serverModelSelection) return;
+    // Idempotent: a no-op unless the draft holds a stale local choice.
+    syncServerModelSelection(threadRef, serverModelSelection);
+  }, [serverModelSelection, syncServerModelSelection, threadRef]);
 }
 
 export function useEffectiveComposerModelState(input: {

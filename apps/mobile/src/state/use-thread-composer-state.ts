@@ -59,6 +59,7 @@ import {
   getComposerDraftSnapshot,
   mergeComposerDraftContent,
   removeComposerDraftAttachment,
+  resolveThreadComposerModelSelection,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   updateComposerDraftSettings,
@@ -247,7 +248,9 @@ export function useThreadComposerState() {
   const draftAttachments = selectedDraft?.attachments ?? [];
   const selectedThreadQueueCount = selectedThreadQueuedMessages.length;
   const selectedThread = selectedThreadDetail ?? selectedThreadShell;
-  const modelSelection = selectedDraft?.modelSelection ?? selectedThread?.modelSelection ?? null;
+  const modelSelection = selectedThread
+    ? resolveThreadComposerModelSelection(selectedDraft, selectedThread.modelSelection)
+    : (selectedDraft?.modelSelection ?? null);
   const runtimeMode = selectedDraft?.runtimeMode ?? selectedThread?.runtimeMode ?? null;
   const selectedProvider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
     (provider) => provider.instanceId === modelSelection?.instanceId,
@@ -375,7 +378,7 @@ export function useThreadComposerState() {
       return null;
     }
 
-    const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const modelSelection = resolveThreadComposerModelSelection(draft, thread.modelSelection);
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     if (
       selectedEnvironmentRuntime?.connectionState === "connected" &&
@@ -733,12 +736,15 @@ export function useThreadComposerState() {
       );
       updateComposerDraftSettings(selectedThreadKey, {
         modelSelection: value,
+        // Remember what the server held when this pick was made, so a later
+        // server change (this send landing or another device's) wins over it.
+        ...(selectedThread ? { modelSelectionBaseline: selectedThread.modelSelection } : {}),
         ...(provider?.showInteractionModeToggle === false
           ? { interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE }
           : {}),
       });
     },
-    [selectedEnvironmentRuntime?.serverConfig, selectedThreadKey],
+    [selectedEnvironmentRuntime?.serverConfig, selectedThread, selectedThreadKey],
   );
 
   const onUpdateRuntimeMode = useCallback(
@@ -756,9 +762,10 @@ export function useThreadComposerState() {
       if (!selectedThreadKey) {
         return;
       }
-      const modelSelection =
-        getComposerDraftSnapshot(selectedThreadKey).modelSelection ??
-        selectedThread?.modelSelection;
+      const draft = getComposerDraftSnapshot(selectedThreadKey);
+      const modelSelection = selectedThread
+        ? resolveThreadComposerModelSelection(draft, selectedThread.modelSelection)
+        : draft.modelSelection;
       const provider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
         (candidate) => candidate.instanceId === modelSelection?.instanceId,
       );
@@ -766,7 +773,7 @@ export function useThreadComposerState() {
         interactionMode: resolveProviderInteractionMode(provider, value),
       });
     },
-    [selectedEnvironmentRuntime?.serverConfig, selectedThread?.modelSelection, selectedThreadKey],
+    [selectedEnvironmentRuntime?.serverConfig, selectedThread, selectedThreadKey],
   );
 
   return {
