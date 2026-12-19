@@ -36,6 +36,7 @@ import {
 import { resolveThreadProviderInstance } from "../threads/thread-provider-instance";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
+import type { HomeThreadSelection } from "./home-thread-navigation";
 import { useMaterialFabScroll } from "./MaterialFabScrollContext";
 import {
   homeSectionItemsAreEqual,
@@ -56,7 +57,7 @@ import { useThreadListActions } from "./useThreadListActions";
 // action row (New Project, Add Repo); the iPad sidebar and Android keep their
 // own row surfaces and header "+" buttons.
 
-type ThreadSelection = Pick<EnvironmentThreadShell, "environmentId" | "id">;
+type ThreadSelection = HomeThreadSelection;
 
 const LIST_REVEAL_FALLBACK_MS = 500;
 const HIDDEN_UNTIL_LOADED = { opacity: 0 } as const;
@@ -395,7 +396,11 @@ export function HomeSectionList(
       const coordinatorThreadId = project.assistant?.coordinatorThreadId;
       // Known before the coordinator's shell arrives, as on web.
       if (coordinatorThreadId !== undefined) {
-        handleSelectThread({ environmentId: project.environmentId, id: coordinatorThreadId });
+        handleSelectThread({
+          environmentId: project.environmentId,
+          id: coordinatorThreadId,
+          projectCoordinator: project.assistant?.scope !== "global",
+        });
       }
     },
     [handleSelectThread],

@@ -93,6 +93,11 @@ import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetail
 import { AssistantHeaderTitle } from "../assistant/AssistantHeaderTitle";
 import { useAssistantScreen } from "../assistant/useAssistantScreen";
 import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar, PhoneTopBand } from "../layout/PhoneTabBar";
+import {
+  coordinatorTitleMaxWidth,
+  isThreadHeaderBackVisible,
+  shouldShowProjectHeaderTitle,
+} from "../projects/projectPhoneChrome.logic";
 import { useProjectPhoneChrome } from "../projects/useProjectPhoneChrome";
 import {
   ThreadGitControls,
@@ -161,6 +166,8 @@ type ThreadRouteScreenRouteProps = StaticScreenProps<{
   readonly threadId: string;
   /** Set when the iPhone tab bar opens the Assistant, so the route snaps in like a tab. */
   readonly tab?: "assistant";
+  /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
+  readonly projectCoordinator?: boolean;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -295,7 +302,7 @@ function ThreadRouteContent(
     readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
   },
 ) {
-  const { themeVariables } = useAppearancePreferences();
+  const { themeAppearance, themeVariables } = useAppearancePreferences();
   const headerColor = themeVariables["--color-header"];
   const {
     fileInspector,
@@ -399,7 +406,7 @@ function ThreadRouteContent(
   });
   const assistantTab = assistantScreen?.showTabBar === true;
   const headerHeight = useContext(HeaderHeightContext) ?? 0;
-  // A Project coordinator on iPhone: menu button, Summary badge, Make decisions.
+  // A Project coordinator on iPhone: menu button and circular Summary count.
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
@@ -411,14 +418,25 @@ function ThreadRouteContent(
   const safeAreaInsets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const phoneCoordinator = isIPhone && assistantTimeline?.role === "coordinator";
+  const showProjectHeader = shouldShowProjectHeaderTitle({
+    isPhoneCoordinator: phoneCoordinator,
+    hasPhoneProject: phoneProject !== null,
+    hasAssistantScreen: assistantScreen !== null,
+  });
   // Reserve the wider toolbar on both sides so UIKit can center even a truncated title.
-  const hasStatusCount = assistantHeader.iosItems.some(
-    (item) => item.type === "custom" && item.identifier === "thread-right-status-count",
-  );
-  const titleSideInset =
-    Math.max(safeAreaInsets.left, safeAreaInsets.right) + (hasStatusCount ? 120 : 72);
+  // When projectChrome owns the right slot (single 44pt circle), do not reserve 120pt for
+  // assistantHeader.iosItems, which are not mounted on the Project coordinator.
+  const hasStatusCount =
+    projectChrome === null &&
+    assistantHeader.iosItems.some(
+      (item) => item.type === "custom" && item.identifier === "thread-right-status-count",
+    );
   const projectTitleMaxWidth = phoneCoordinator
-    ? Math.max(0, windowWidth - 2 * titleSideInset)
+    ? coordinatorTitleMaxWidth({
+        windowWidth,
+        safeAreaHorizontal: Math.max(safeAreaInsets.left, safeAreaInsets.right),
+        hasStatusCount,
+      })
     : undefined;
   const projectHeader = useCallback(
     () =>
@@ -438,11 +456,11 @@ function ThreadRouteContent(
             projectIcon={phoneProject.projectIcon}
             workspaceRoot={phoneProject.workspaceRoot}
             faviconPath={phoneProject.faviconPath}
-            size={24}
+            size={22}
           />
           <AppText
             numberOfLines={1}
-            className="shrink font-t3-semibold text-[17px] text-foreground"
+            className="shrink font-t3-semibold text-[17px] leading-[22px] text-foreground"
           >
             {phoneProject.title}
           </AppText>
@@ -1266,10 +1284,10 @@ function ThreadRouteContent(
             feedListHeader={assistantScreen?.listHeader}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
-            composerAccessory={
-              assistantScreen?.composerAccessory ?? projectChrome?.composerAccessory
+            composerAccessory={assistantScreen?.composerAccessory}
+            composerBottomLift={
+              assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
             }
-            composerBottomLift={assistantTab ? PHONE_TAB_BAR_COMPOSER_LIFT : 0}
             feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
@@ -1310,18 +1328,21 @@ function ThreadRouteContent(
         optionsVersion={[
           compactRightHeaderItems,
           projectTitleMaxWidth,
-          phoneProject?.title,
-          phoneProject?.mark,
-          phoneProject?.projectIcon,
-          phoneProject?.faviconPath,
+          showProjectHeader,
+          showProjectHeader ? phoneProject?.title : null,
+          showProjectHeader ? phoneProject?.mark : null,
+          showProjectHeader ? phoneProject?.projectIcon : null,
+          showProjectHeader ? phoneProject?.faviconPath : null,
           threadGitControlProps.projectScripts,
           showGitControls,
           assistantHeader.iosItems,
           assistantScreen?.iosRightItems ?? null,
           assistantScreen?.iosLeftItems ?? null,
           assistantTab,
+          projectChrome !== null,
           projectChrome?.iosLeftItems ?? null,
           projectChrome?.iosRightItems ?? null,
+          themeAppearance,
         ]}
         options={{
           // Android draws its own in-flow header (AndroidScreenHeader below);
@@ -1330,7 +1351,7 @@ function ThreadRouteContent(
           headerTitle:
             assistantScreen !== null
               ? AssistantHeaderTitle
-              : phoneProject
+              : showProjectHeader
                 ? projectHeader
                 : selectedThread.title,
           // UIKit's editor style pins custom titles beside Back. Navigator centers them.
@@ -1346,9 +1367,14 @@ function ThreadRouteContent(
               }
             : undefined,
           title: selectedThread.title,
-          // The iPhone Assistant is a tab root (boards Main, Scroll-Spec): no back button,
-          // no swipe back, and Main screen snaps back to Home without the push slide.
-          headerBackVisible: !layout.usesSplitView && !assistantTab,
+          // The iPhone Assistant is a tab root (no back button, no swipe back).
+          // The iPhone Project coordinator hides the back chevron so the menu button
+          // stands alone on the left while keeping edge swipe back enabled.
+          headerBackVisible: isThreadHeaderBackVisible({
+            usesSplitView: layout.usesSplitView,
+            assistantTab,
+            hasProjectChrome: projectChrome !== null,
+          }),
           ...(assistantTab ? { animation: "none" as const, gestureEnabled: false } : {}),
           // Compact uses the NATIVE back button when a previous route exists;
           // deep links / cold starts get an explicit Home button instead.
@@ -1385,7 +1411,7 @@ function ThreadRouteContent(
                           ]
                   : undefined,
           unstable_headerSubtitle:
-            assistantScreen !== null || phoneProject
+            assistantScreen !== null || showProjectHeader
               ? undefined
               : (assistantHeader.subtitle ?? undefined),
           contentStyle:
@@ -1436,8 +1462,12 @@ function ThreadRouteContent(
           !usesNativeHeaderGlass &&
           assistantHeader.compactProjectItems === null,
       )}
-      {assistantTab ? <PhoneTopBand headerHeight={headerHeight} /> : null}
-      {assistantTab ? <PhoneTabBar current="assistant" /> : null}
+      {assistantTab || projectChrome !== null ? <PhoneTopBand headerHeight={headerHeight} /> : null}
+      {assistantTab ? (
+        <PhoneTabBar current="assistant" />
+      ) : projectChrome !== null ? (
+        <PhoneTabBar current="main" onMainRoot={false} />
+      ) : null}
       {assistantScreen?.menu}
       {projectChrome?.menu}
     </>

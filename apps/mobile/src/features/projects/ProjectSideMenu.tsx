@@ -13,6 +13,7 @@ import { PhoneSideMenu, PhoneSideMenuRow, type PhoneSideMenuAction } from "../la
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { ProjectManagersSection } from "./ProjectManagersSection";
+import { projectSideMenuCapabilities } from "./projectPhoneChrome.logic";
 import { useProjectActions } from "./useProjectActions";
 
 // Fork-owned. The coordinator's left menu on the iPhone (boards
@@ -30,7 +31,9 @@ export function ProjectSideMenu(props: {
   const navigation = useAppNavigation();
   const projectActions = useProjectActions();
   const serverConfig = useEnvironmentServerConfig(project.environmentId);
-  const canSchedule = serverConfig?.environment.capabilities.projectSchedules !== undefined;
+  const { canViewSummary, canSchedule } = projectSideMenuCapabilities(
+    serverConfig?.environment.capabilities,
+  );
   const projects = useProjects();
   const threads = useThreadShells();
   // Only computed while open: the partition walks every shell.
@@ -46,16 +49,20 @@ export function ProjectSideMenu(props: {
 
   const actions = useMemo<PhoneSideMenuAction[]>(
     () => [
-      {
-        key: "summary",
-        label: "Summary",
-        icon: "status",
-        onPress: () =>
-          navigation.navigate("ProjectStatus", {
-            environmentId: String(project.environmentId),
-            projectId: String(project.id),
-          }),
-      },
+      ...(canViewSummary
+        ? [
+            {
+              key: "summary",
+              label: "Summary",
+              icon: "status" as const,
+              onPress: () =>
+                navigation.navigate("ProjectStatus", {
+                  environmentId: String(project.environmentId),
+                  projectId: String(project.id),
+                }),
+            },
+          ]
+        : []),
       {
         key: "memory",
         label: "Memory",
@@ -79,7 +86,7 @@ export function ProjectSideMenu(props: {
         onPress: () => projectActions.openSettings(project),
       },
     ],
-    [canSchedule, navigation, project, projectActions],
+    [canSchedule, canViewSummary, navigation, project, projectActions],
   );
 
   const openAgent = (thread: EnvironmentThreadShell) => {
