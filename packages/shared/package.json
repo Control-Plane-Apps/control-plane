@@ -402,6 +402,10 @@
     "./noticeExcerpt": {
       "types": "./src/noticeExcerpt.ts",
       "import": "./src/noticeExcerpt.ts"
+    },
+    "./fleetResources": {
+      "types": "./src/fleetResources.ts",
+      "import": "./src/fleetResources.ts"
     }
   },
   "scripts": {

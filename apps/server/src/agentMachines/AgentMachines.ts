@@ -29,6 +29,7 @@ import {
   type AgentMachinesInput,
   type AgentMachinesResult,
   type AgentMachineStatus,
+  type HostResourcesSnapshot,
   type OrchestrationShellSnapshot,
   type OrchestrationThreadDetailSnapshot,
 } from "@t3tools/contracts";
@@ -62,6 +63,7 @@ import {
   fetchPeerDescriptor,
   fetchPeerShell,
   fetchPeerHostResources,
+  fetchPeerHostResourcesSnapshot,
   fetchPeerReadiness,
   fetchHandoffWorkspace,
   fetchHandoffThread,
@@ -195,6 +197,11 @@ export interface AgentMachinesShape {
     body: unknown,
     options?: { readonly timeout?: Duration.Duration; readonly fresh?: boolean },
   ) => Effect.Effect<unknown, PeerError>;
+  /** Read a linked peer's whole-host resource snapshot; fails fast while known offline unless fresh. */
+  readonly peerHostResources?: (
+    machineId: string,
+    options?: { readonly fresh?: boolean },
+  ) => Effect.Effect<HostResourcesSnapshot, PeerError>;
   /** The last known health of a linked machine, and when it last answered. */
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
   /**
@@ -2069,6 +2076,32 @@ const make = Effect.gen(function* () {
         }
         return yield* withPeer(machineId, ({ baseUrl, token }) =>
           postPeerReach(baseUrl, token, body, options?.timeout),
+        );
+      }),
+    peerHostResources: (machineId, options) =>
+      Effect.gen(function* () {
+        const failed = health.get(machineId);
+        const now = yield* nowMs;
+        if (
+          options?.fresh !== true &&
+          failed !== undefined &&
+          failed.status !== "connected" &&
+          now - failed.checkedAtMs < OFFLINE_TTL_MS
+        ) {
+          return yield* new PeerError({
+            kind:
+              failed.status === "needs-relink"
+                ? "unauthorized"
+                : failed.status === "incompatible"
+                  ? "incompatible"
+                  : failed.status === "wrong-environment"
+                    ? "wrong-environment"
+                    : "unreachable",
+            detail: failed.detail ?? "The linked machine is unavailable.",
+          });
+        }
+        return yield* withPeer(machineId, ({ baseUrl, token }) =>
+          fetchPeerHostResourcesSnapshot(baseUrl, token),
         );
       }),
     healthOf: (machineId) =>

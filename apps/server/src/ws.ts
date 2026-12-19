@@ -185,7 +185,9 @@ import { onTaskDeferralChange } from "./reach/taskAuthority.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
+import * as FleetResources from "./resourceTelemetry/FleetResources.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
+import { readLocalCapacityWaits } from "./resourceTelemetry/capacityWaits.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
@@ -712,6 +714,7 @@ const makeWsRpcLayer = (
       const assistantNeedsYou = yield* AssistantNeedsYou;
       const memoryLedger = yield* MemoryLedger.MemoryLedger;
       const hostResources = yield* HostResources.HostResources;
+      const fleetResources = yield* FleetResources.FleetResources;
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const usage = yield* UsageService.UsageService;
@@ -2858,8 +2861,22 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverGetProcessDiagnostics, processDiagnostics.read, {
             "rpc.aggregate": "server",
           }),
-        [WS_METHODS.serverGetHostResources]: (_input) =>
-          observeRpcEffect(WS_METHODS.serverGetHostResources, hostResources.read, {
+        [WS_METHODS.serverGetHostResources]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverGetHostResources,
+            Effect.gen(function* () {
+              const [snapshot, capacityWaits] = yield* Effect.all(
+                [hostResources.read, readLocalCapacityWaits(sql, input.waitProjects)],
+                { concurrency: "unbounded" },
+              );
+              return capacityWaits.length > 0 ? { ...snapshot, capacityWaits } : snapshot;
+            }),
+            {
+              "rpc.aggregate": "server",
+            },
+          ),
+        [WS_METHODS.serverGetFleetResources]: (input) =>
+          observeRpcEffect(WS_METHODS.serverGetFleetResources, fleetResources.read(input), {
             "rpc.aggregate": "server",
           }),
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
@@ -4171,6 +4188,10 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const pullRequests = yield* PullRequestService.PullRequestService;
     const memoryLedger = yield* MemoryLedger.MemoryLedger;
     const sql = yield* SqlClient.SqlClient;
+    const existingFleetResources = yield* Effect.serviceOption(FleetResources.FleetResources);
+    const fleetResources = Option.isSome(existingFleetResources)
+      ? existingFleetResources.value
+      : yield* FleetResources.make();
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4220,6 +4241,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
               // The machine's one ledger writer, shared with MCP and sync.
               Layer.provide(Layer.succeed(MemoryLedger.MemoryLedger, memoryLedger)),
+              Layer.provide(Layer.succeed(FleetResources.FleetResources, fleetResources)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

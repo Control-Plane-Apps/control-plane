@@ -1088,6 +1088,17 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
+    fleetResources: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:fleet-resources",
+      idleTtlMs: 0,
+      staleTimeMs: 5_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetFleetResources>) =>
+        request(WS_METHODS.serverGetFleetResources, input).pipe(Effect.timeout("8 seconds")),
+    }),
+    refreshFleetResources: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:fleet-resources-refresh",
+      tag: WS_METHODS.serverGetFleetResources,
+    }),
     processResourceHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-resource-history",
       tag: WS_METHODS.serverGetProcessResourceHistory,
