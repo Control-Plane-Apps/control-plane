@@ -6,6 +6,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 
 import type * as Electron from "electron";
 
@@ -36,6 +39,26 @@ interface ElectronAppCalls {
   readonly setDockIcon: string[];
   readonly setName: string[];
 }
+
+interface RegistrationCalls {
+  readonly commands: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }>;
+  readonly writtenFiles: Array<{ readonly path: string; readonly content: string }>;
+}
+
+const mockProcess = (exitCode: number) =>
+  ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(99_999_999),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    unref: Effect.succeed(Effect.void),
+    stdin: Sink.drain,
+    stdout: Stream.empty,
+    stderr: Stream.empty,
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+  });
 
 const makeElectronAppLayer = (calls: ElectronAppCalls) =>
   Layer.succeed(ElectronApp.ElectronApp, {
@@ -111,6 +134,9 @@ const withIdentity = <A, E, R>(
   >,
   input: {
     readonly calls?: ElectronAppCalls;
+    readonly registration?: RegistrationCalls;
+    readonly lsregisterExitCode?: number;
+    readonly lsregisterMarker?: string | null;
     readonly environment?: TestEnvironmentInput;
     readonly legacyPathExists?: boolean;
     readonly cplanePathExists?: boolean;
@@ -123,6 +149,10 @@ const withIdentity = <A, E, R>(
     setAboutPanelOptions: [],
     setDockIcon: [],
     setName: [],
+  };
+  const registration: RegistrationCalls = input.registration ?? {
+    commands: [],
+    writtenFiles: [],
   };
 
   return effect.pipe(
@@ -137,9 +167,44 @@ const withIdentity = <A, E, R>(
                     (input.legacyPathExists === true && path.endsWith("/T3 Code (Alpha)")) ||
                       (input.cplanePathExists === true && path.endsWith("/cplane")),
                   ),
-            readFileString: () =>
-              Effect.succeed(input.packageJson ?? '{"t3codeCommitHash":"abcdef1234567890"}'),
+            makeDirectory: () => Effect.void,
+            readFileString: (path) => {
+              if (path.endsWith("/macos-lsregister-bundle")) {
+                return input.lsregisterMarker != null
+                  ? Effect.succeed(input.lsregisterMarker)
+                  : Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "FileSystem",
+                        method: "readFileString",
+                        description: "not found",
+                        pathOrDescriptor: path,
+                      }),
+                    );
+              }
+              return Effect.succeed(input.packageJson ?? '{"t3codeCommitHash":"abcdef1234567890"}');
+            },
+            writeFileString: (path, content) =>
+              Effect.sync(() => {
+                registration.writtenFiles.push({ path, content });
+              }),
           }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              const childProcess = command as unknown as {
+                readonly command: string;
+                readonly args: ReadonlyArray<string>;
+              };
+              registration.commands.push({
+                command: childProcess.command,
+                args: childProcess.args,
+              });
+              return Effect.succeed(mockProcess(input.lsregisterExitCode ?? 0));
+            }),
+          ),
         ),
         Layer.provideMerge(makeAssetsLayer(input.pngIconPath ?? Option.none())),
         Layer.provideMerge(makeElectronAppLayer(calls)),
@@ -224,8 +289,8 @@ describe("DesktopAppIdentity", () => {
         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
         yield* identity.configure;
 
-        assert.deepEqual(calls.setName, ["T3 Code"]);
-        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, "T3 Code");
+        assert.deepEqual(calls.setName, ["Control Plane"]);
+        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, "Control Plane");
         assert.equal(calls.setAboutPanelOptions[0]?.applicationVersion, "1.2.3");
         assert.equal(calls.setAboutPanelOptions[0]?.version, "0123456789ab");
         // Packaged: the bundle's own icon stands, so a custom one the user
@@ -267,4 +332,152 @@ describe("DesktopAppIdentity", () => {
       },
     );
   });
+
+  it("extracts the macOS .app bundle root from Contents/Resources", () => {
+    assert.deepEqual(
+      DesktopAppIdentity.resolveMacAppBundlePath(
+        "/Applications/Control Plane.app/Contents/Resources",
+      ),
+      Option.some("/Applications/Control Plane.app"),
+    );
+    assert.deepEqual(
+      DesktopAppIdentity.resolveMacAppBundlePath(
+        "/Applications/Control Plane.app/Contents/Resources/",
+      ),
+      Option.some("/Applications/Control Plane.app"),
+    );
+    assert.deepEqual(
+      DesktopAppIdentity.resolveMacAppBundlePath("/repo/apps/desktop/resources"),
+      Option.none(),
+    );
+    assert.deepEqual(
+      DesktopAppIdentity.resolveMacAppBundlePath("/.app/Contents/Resources"),
+      Option.none(),
+    );
+  });
+
+  it.effect(
+    "re-registers the packaged macOS app bundle with LaunchServices once per version",
+    () => {
+      const registration: RegistrationCalls = {
+        commands: [],
+        writtenFiles: [],
+      };
+
+      return withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.refreshMacBundleRegistration;
+
+          assert.deepEqual(registration.commands, [
+            {
+              command:
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+              args: ["-f", "/Applications/Control Plane.app"],
+            },
+          ]);
+          assert.equal(registration.writtenFiles.length, 1);
+          assert.equal(
+            registration.writtenFiles[0]?.content,
+            "0.0.132\n/Applications/Control Plane.app\n",
+          );
+        }),
+        {
+          registration,
+          lsregisterMarker: "0.0.131\n/Applications/Control Plane.app\n",
+          environment: {
+            platform: "darwin",
+            isPackaged: true,
+            appVersion: "0.0.132",
+            resourcesPath: "/Applications/Control Plane.app/Contents/Resources",
+          },
+        },
+      );
+    },
+  );
+
+  it.effect(
+    "skips LaunchServices re-registration when version and bundle path are unchanged",
+    () => {
+      const registration: RegistrationCalls = {
+        commands: [],
+        writtenFiles: [],
+      };
+
+      return withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.refreshMacBundleRegistration;
+
+          assert.deepEqual(registration.commands, []);
+          assert.deepEqual(registration.writtenFiles, []);
+        }),
+        {
+          registration,
+          lsregisterMarker: "0.0.132\n/Applications/Control Plane.app\n",
+          environment: {
+            platform: "darwin",
+            isPackaged: true,
+            appVersion: "0.0.132",
+            resourcesPath: "/Applications/Control Plane.app/Contents/Resources",
+          },
+        },
+      );
+    },
+  );
+
+  it.effect("does not write the marker when lsregister exits non-zero", () => {
+    const registration: RegistrationCalls = {
+      commands: [],
+      writtenFiles: [],
+    };
+
+    return withIdentity(
+      Effect.gen(function* () {
+        const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+        yield* identity.refreshMacBundleRegistration;
+
+        assert.equal(registration.commands.length, 1);
+        assert.deepEqual(registration.writtenFiles, []);
+      }),
+      {
+        registration,
+        lsregisterExitCode: 1,
+        environment: {
+          platform: "darwin",
+          isPackaged: true,
+          appVersion: "0.0.132",
+          resourcesPath: "/Applications/Control Plane.app/Contents/Resources",
+        },
+      },
+    );
+  });
+
+  for (const [scenario, environment] of [
+    ["unpackaged", { platform: "darwin", isPackaged: false }],
+    ["non-macOS", { platform: "linux", isPackaged: true }],
+    [
+      "packaged macOS with a dev server",
+      {
+        platform: "darwin",
+        isPackaged: true,
+        env: { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+      },
+    ],
+  ] as const) {
+    it.effect(`skips LaunchServices re-registration when ${scenario}`, () => {
+      const registration: RegistrationCalls = { commands: [], writtenFiles: [] };
+
+      return withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.refreshMacBundleRegistration;
+
+          assert.deepEqual(registration.commands, []);
+          assert.deepEqual(registration.writtenFiles, []);
+        }),
+        { registration, environment },
+      );
+    });
+  }
 });

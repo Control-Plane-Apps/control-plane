@@ -11,12 +11,27 @@ export const NOTIFICATION_MODE_LABELS = {
   "notifications-and-sound": "Notifications with sound",
 } satisfies Record<NotificationMode, string>;
 
+export const DESKTOP_NOTIFICATION_ICON_PATH = "/app-icon-192.png";
+
 export function hasNotificationSound(mode: NotificationMode) {
   return mode === "sound" || mode === "notifications-and-sound";
 }
 
 export function hasDesktopNotifications(mode: NotificationMode) {
   return mode === "notifications" || mode === "notifications-and-sound";
+}
+
+/**
+ * Returns the Control Plane icon URL for web browser and Windows/Linux desktop
+ * notifications. Omitted on macOS desktop where Notification Center always
+ * draws the app bundle's icon on the left and renders `icon` as a duplicate
+ * attachment thumbnail on the right.
+ */
+export function desktopNotificationIcon(): string | undefined {
+  if (window.desktopBridge?.getClientPlatform?.() === "darwin") {
+    return undefined;
+  }
+  return DESKTOP_NOTIFICATION_ICON_PATH;
 }
 
 let originalFavicon: HTMLLinkElement | undefined;

@@ -242,6 +242,7 @@ describe("thread notifications", () => {
       body: `${title} · Personal`,
       tag: "env-1:thread-1",
       silent: true,
+      icon: "/app-icon-192.png",
     });
   });
 
@@ -377,6 +378,47 @@ describe("thread notifications", () => {
       body: "Personal",
       tag: "env-1:thread-1",
       silent: true,
+      icon: "/app-icon-192.png",
     });
   });
+
+  it("omits notification icon on macOS desktop so Notification Center uses the bundle icon without duplicating it", async () => {
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        desktopBridge: { getClientPlatform: () => "darwin" },
+      }),
+    );
+    state.mode = "notifications";
+    state.focused = false;
+    await render();
+    await complete();
+    expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+      body: "Personal",
+      tag: "env-1:thread-1",
+      silent: true,
+    });
+  });
+
+  it.each(["win32", "linux"] as const)(
+    "includes the Control Plane icon on %s desktop notifications",
+    async (platform) => {
+      vi.stubGlobal(
+        "window",
+        Object.assign(new EventTarget(), {
+          desktopBridge: { getClientPlatform: () => platform },
+        }),
+      );
+      state.mode = "notifications";
+      state.focused = false;
+      await render();
+      await complete();
+      expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+        body: "Personal",
+        tag: "env-1:thread-1",
+        silent: true,
+        icon: "/app-icon-192.png",
+      });
+    },
+  );
 });

@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "vite-plus/test";
 
 import {
+  isCachedMacIconCurrent,
   makeDevelopmentEnvironmentScript,
   makeDevelopmentLauncherScript,
   resolveElectronBinaryPath,
@@ -147,8 +148,42 @@ describe("electron development launcher", () => {
   });
 
   it("derives the launcher icon from the shared Control Plane asset", () => {
-    const { sourceIconPath, generatedIconPath } = resolveMacLauncherIconPaths("/runtime");
+    const { sourceIconPath, generatedIconPath, digestPath } =
+      resolveMacLauncherIconPaths("/runtime");
     assert.match(sourceIconPath, /assets[\\/]prod[\\/]black-macos-1024\.png$/);
     assert.equal(generatedIconPath, "/runtime/control-plane-icon.icns");
+    assert.equal(digestPath, "/runtime/control-plane-icon.sha256");
+  });
+
+  it("invalidates cached macOS icon by content hash even when source mtime is older", () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-launcher-icon-"));
+    const sourceIconPath = NodePath.join(directory, "source.png");
+    const generatedIconPath = NodePath.join(directory, "control-plane-icon.icns");
+    const digestPath = NodePath.join(directory, "control-plane-icon.sha256");
+    try {
+      NodeFS.writeFileSync(sourceIconPath, "old-logo-bytes");
+      NodeFS.writeFileSync(generatedIconPath, "cached-icns");
+      const first = isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath });
+      assert.isFalse(first.current);
+
+      NodeFS.writeFileSync(digestPath, `${first.sourceIconSha256}\n`);
+      assert.isTrue(
+        isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath }).current,
+      );
+
+      // Simulate git checkout replacing the icon with an older mtime than the cached .icns.
+      NodeFS.writeFileSync(sourceIconPath, "new-logo-bytes");
+      const olderTime = new Date(Date.now() - 60_000);
+      NodeFS.utimesSync(sourceIconPath, olderTime, olderTime);
+      const afterChange = isCachedMacIconCurrent({
+        sourceIconPath,
+        generatedIconPath,
+        digestPath,
+      });
+      assert.isFalse(afterChange.current);
+      assert.notEqual(afterChange.sourceIconSha256, first.sourceIconSha256);
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
