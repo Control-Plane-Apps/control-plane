@@ -191,6 +191,7 @@ import {
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import {
   resolveThreadFeedLiveFollow,
+  restoreThreadFeedOnFocus,
   type ThreadFeedLiveFollowEvent,
   type ThreadWorkGroupScrollPosition,
 } from "./thread-feed-live-follow";
@@ -2769,11 +2770,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       clearUserScrollSettle();
       userScrollSessionRef.current = false;
       transitionEndFollow({ type: "reset" });
-      // A retained navigation screen does not remount its keyed list on back.
-      const list = props.listRef.current;
-      if (lastFocusedFeed.current === feedThreadKey && list && !list.getState().isAtEnd) {
-        void list.scrollToEnd({ animated: false });
-      }
+      restoreThreadFeedOnFocus(lastFocusedFeed.current, feedThreadKey, props.listRef);
       lastFocusedFeed.current = feedThreadKey;
     }, [clearUserScrollSettle, feedThreadKey, props.listRef, transitionEndFollow]),
   );

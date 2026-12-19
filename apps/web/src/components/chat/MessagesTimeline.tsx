@@ -937,19 +937,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   // A reused list can start many viewports away from its new end. Legend's
   // normal follow only covers growth within one viewport of the previous end.
-  const followEnd =
+  const followedThreadKey =
     liveFollowEnabled &&
     !anchoredEndSpace &&
     !citationPositioning &&
     !disclosureToggleSettling &&
-    rows.length > 0;
+    rows.length > 0
+      ? listIdentityKey
+      : null;
   useLayoutEffect(() => {
     const list = listRef.current;
-    if (!followEnd || !list) return;
+    if (followedThreadKey === null || !list) return;
     const viewport = list.getScrollableNode();
     if (!viewport) return;
     return followTimelineEnd(viewport, list.getState(), isWorking);
-  }, [followEnd, isWorking, listIdentityKey, listRef]);
+  }, [followedThreadKey, isWorking, listRef]);
 
   useLayoutEffect(() => {
     rememberTimelinePosition(listIdentityKey, {
@@ -1055,7 +1057,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }, [
     citationPositioning,
     rows,
-    listIdentityKey,
     listRef,
     minimapItems,
     minimapStripMap,
