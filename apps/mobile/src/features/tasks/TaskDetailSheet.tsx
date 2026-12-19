@@ -37,11 +37,14 @@ import { recommendationButtonLabel, statusReplyTagFor } from "../status/projectS
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
 import { sendThreadMessage } from "../status/statusReplyStore";
 import { HeaderCircleButton } from "../status/statusUi";
+import { AssistantMark } from "../assistant/AssistantMark";
+import { AskAssistantComposer } from "./AskAssistantComposer";
 import { assistantChip, handoffChipLabel } from "./assistantHandoff";
 import { LifecycleLine, type PlanTaskRowContext } from "./PlanTaskRow";
 import { REMINDER_TIMES, repeatMenuActions, repeatMenuChoice } from "./taskMenus";
 import { useHandToAssistant } from "./taskHandoff";
 import { BARE_INPUT_STYLE, symbol, TaskCheckbox, useTaskPalette } from "./taskUi";
+import { useAskAssistant } from "./useAskAssistant";
 import { useMobileTaskStore, useTaskToday, type TaskActions } from "./useMobileTasks";
 
 // Fork-owned. Tasks-Open: a tap on a task row opens it here as a sheet, in
@@ -57,6 +60,9 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
   const { tasks, projects, actions } = useMobileTaskStore();
   const threads = useThreadShells();
   const handToAssistant = useHandToAssistant();
+  const askAssistant = useAskAssistant();
+  // Ask-Phone-Task-Type: the composer over this sheet, the task tagged.
+  const [asking, setAsking] = useState(false);
   const { usesSplitView } = useAdaptiveWorkspaceLayout().layout;
   const task = tasks.find((candidate) => candidate.id === route.params.taskId);
 
@@ -145,6 +151,7 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
             task={task}
             state={taskAgentState(task, threads, projects as ReadonlyArray<TaskLifecycleProject>)}
             context={context}
+            onAsk={() => setAsking(true)}
           />
         </ScrollView>
       )}
@@ -155,6 +162,18 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
         {task !== undefined ? <MoreMenu task={task} actions={actions} onClose={close} /> : <View />}
         <HeaderCircleButton label="Close" icon={symbol("xmark", "close")} onPress={close} />
       </View>
+      {asking && task !== undefined ? (
+        <AskAssistantComposer
+          context={{ kind: "task", taskId: task.id, title: task.title }}
+          onClose={() => setAsking(false)}
+          onSend={async (text, askContext) => {
+            const sent = await askAssistant.send(text, askContext);
+            // The reply opens over the task list, so the sheet steps aside.
+            if (sent && text.length > 0) close();
+            return sent;
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -163,6 +182,7 @@ function TaskDetailBody(props: {
   readonly task: Task;
   readonly state: TaskAgentState;
   readonly context: PlanTaskRowContext;
+  readonly onAsk: () => void;
 }) {
   const { task, state, context } = props;
   const project = context.projects.find((p) => p.id === task.links?.projectId) ?? null;
@@ -329,14 +349,13 @@ function TaskDetailBody(props: {
             label="Handed to Assistant"
             onPress={() => context.onOpenThread(globalAssistant, task.handoff!.threadId)}
           />
-        ) : handChip === "offer" ? (
+        ) : null}
+        {handChip !== null ? (
+          // Ask-Phone-Task: in place of Hand to Assistant; sent with no message it hands the task over.
           <SheetButton
-            label={
-              context.actions.macReachable
-                ? "Hand to Assistant"
-                : "Hand to Assistant: needs your Mac"
-            }
-            onPress={() => context.onHandToAssistant(task)}
+            label={context.actions.macReachable ? "Ask Assistant" : "Ask Assistant: needs your Mac"}
+            mark
+            onPress={props.onAsk}
           />
         ) : null}
         {task.handoff !== undefined && handChip !== "handed" && project !== null ? (
@@ -351,15 +370,21 @@ function TaskDetailBody(props: {
 }
 
 /** Tasks-Open: a 44pt grey pill, 16/20 medium. */
-function SheetButton(props: { readonly label: string; readonly onPress: () => void }) {
+function SheetButton(props: {
+  readonly label: string;
+  readonly onPress: () => void;
+  /** The Assistant's mark before the label (Ask Assistant). */
+  readonly mark?: boolean;
+}) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      className="h-11 justify-center rounded-full bg-subtle-strong px-5"
+      className={`h-11 flex-row items-center gap-[9px] rounded-full bg-subtle-strong ${props.mark ? "pl-4 pr-5" : "px-5"}`}
       style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
     >
+      {props.mark ? <AssistantMark size={19} /> : null}
       <Text className="text-[16px] leading-[20px] font-t3-medium text-foreground" numberOfLines={1}>
         {props.label}
       </Text>
