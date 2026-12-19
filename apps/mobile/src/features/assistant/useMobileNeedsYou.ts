@@ -75,7 +75,6 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         moves: [],
         boards: [],
         directIds: liveEnvironmentIds,
-        remoteBoardsNotice: null,
         unreachableLabels: [],
       };
     const projectByKey = new Map(projects.map((p) => [scopedProjectKey(p.environmentId, p.id), p]));
@@ -126,15 +125,6 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         workspaceRoot: null,
       },
     }));
-    const remoteBoardsNotice =
-      query.data &&
-      query.data.boards === undefined &&
-      query.data.machines.some(
-        (machine) =>
-          machine.environmentId !== homeId && !liveEnvironmentIds.has(machine.environmentId),
-      )
-        ? `Update Control Plane on ${config?.environment.label ?? machineLabels.get(homeId) ?? "the Assistant machine"} to see full boards from other machines.`
-        : null;
     const unreachableLabels = summaryUnreachableLabels({
       homeLabel: config?.environment.label ?? machineLabels.get(homeId) ?? null,
       homeUnavailable,
@@ -143,7 +133,6 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
       boards,
     });
     return {
-      remoteBoardsNotice,
       unreachableLabels,
       boards,
       decisions,

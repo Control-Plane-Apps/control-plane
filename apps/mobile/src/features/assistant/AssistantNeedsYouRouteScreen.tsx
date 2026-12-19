@@ -279,9 +279,6 @@ function SummaryHome(props: {
         <Text className="text-[15px] leading-[21px] text-foreground-muted">{unreachable}</Text>
       ) : null}
       {sections.map(section)}
-      {overview.remoteBoardsNotice ? (
-        <Text className="text-[15px] text-foreground-muted">{overview.remoteBoardsNotice}</Text>
-      ) : null}
     </>
   );
 }
