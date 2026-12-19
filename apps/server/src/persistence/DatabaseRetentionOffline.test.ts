@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - tests seed and inspect sqlite files directly.
+// @effect-diagnostics globalDate:off - rows are seeded relative to the real clock the CLI sweeps with.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -365,6 +366,7 @@ describe("DatabaseRetentionOffline", () => {
         // The parent of this test process stands in for a running server.
         NodeFS.writeFileSync(
           NodePath.join(home.stateDir, "server-runtime.json"),
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - fixed runtime state document
           JSON.stringify({
             version: 1,
             pid: process.ppid,
