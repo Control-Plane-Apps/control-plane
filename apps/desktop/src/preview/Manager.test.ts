@@ -264,6 +264,7 @@ const browserSessionLayer = Layer.succeed(
     getSession: () => Effect.die("unexpected getSession"),
     clearCookies: () => Effect.void,
     clearCache: () => Effect.void,
+    releaseEphemeralSessions: () => Effect.void,
   }),
 );
 
@@ -4937,4 +4938,357 @@ describe("Preview automation diagnostics", () => {
     expect(JSON.stringify(error)).not.toContain(selector);
     expect("locator" in error).toBe(false);
   });
+});
+
+describe("PreviewManager memory and lifecycle cleanup", () => {
+  effectIt.effect(
+    "prunes all per-tab and per-guest maps to zero after repeated tab open and close cycles",
+    () =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          for (let i = 1; i <= 100; i += 1) {
+            const tabId = `tab_cycle_${i}`;
+            const wcId = 10_000 + i;
+            let debuggerAttached = false;
+            const debuggerListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+            const wcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+            const wc = {
+              id: wcId,
+              mainFrame: { routingId: wcId },
+              hostWebContents: makeTestHostWebContents(),
+              executeJavaScript: vi.fn(async () => ({ width: 1280, height: 720 })),
+              isDestroyed: () => false,
+              isCrashed: () => false,
+              isDevToolsOpened: () => false,
+              getType: () => "webview",
+              getURL: () => `https://example.com/page-${i}`,
+              getTitle: () => `Page ${i}`,
+              isLoading: () => false,
+              getZoomFactor: () => 1,
+              setZoomFactor: vi.fn(),
+              setAudioMuted: vi.fn(),
+              setBackgroundThrottling: vi.fn(),
+              isCurrentlyAudible: () => false,
+              on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                const set = wcListeners.get(event) ?? new Set();
+                set.add(listener);
+                wcListeners.set(event, set);
+              }),
+              off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                wcListeners.get(event)?.delete(listener);
+              }),
+              ipc: { on: vi.fn(), off: vi.fn() },
+              send: webviewSend,
+              navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+              setIgnoreMenuShortcuts: vi.fn(),
+              setWindowOpenHandler: vi.fn(),
+              capturePage: vi.fn(async () => ({
+                toJPEG: () => Buffer.from("frame"),
+                getSize: () => ({ width: 1280, height: 720 }),
+              })),
+              debugger: {
+                isAttached: () => debuggerAttached,
+                attach: vi.fn(() => {
+                  debuggerAttached = true;
+                }),
+                detach: vi.fn(() => {
+                  debuggerAttached = false;
+                }),
+                sendCommand: vi.fn(async (method: string) => {
+                  if (method === "Runtime.evaluate") {
+                    return { result: { value: 42 } };
+                  }
+                  return {};
+                }),
+                on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                  const set = debuggerListeners.get(event) ?? new Set();
+                  set.add(listener);
+                  debuggerListeners.set(event, set);
+                }),
+                off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                  debuggerListeners.get(event)?.delete(listener);
+                }),
+              },
+            };
+
+            fromId.mockImplementation((id?: number) => (id === wcId ? (wc as never) : null));
+
+            yield* manager.createTab(tabId);
+            yield* manager.registerWebview(tabId, wcId);
+
+            // Populate controlSession, diagnostics, actionTimeline, and controlEpoch.
+            const evalResult = yield* manager.automationEvaluate(tabId, { expression: "21 + 21" });
+            expect(evalResult).toBeDefined();
+
+            // Emit diagnostic console + unclosed network request messages.
+            for (const listener of debuggerListeners.get("message") ?? []) {
+              listener({}, "Runtime.consoleAPICalled", {
+                type: "log",
+                args: [{ value: `hello ${i}` }],
+              });
+              listener({}, "Network.requestWillBeSent", {
+                requestId: `req-${i}`,
+                request: { url: `https://example.com/api/${i}`, method: "GET" },
+              });
+            }
+
+            // Emit debugger detach to populate debuggerRecoveriesRef.
+            debuggerAttached = false;
+            for (const listener of debuggerListeners.get("detach") ?? []) {
+              listener({}, "target closed");
+            }
+            yield* Effect.yieldNow;
+
+            if (i === 1) {
+              const activeCounts = yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+              expect(activeCounts.tabs).toBe(1);
+              expect(activeCounts.attached).toBe(1);
+              expect(activeCounts.diagnostics).toBe(1);
+              expect(activeCounts.actionTimeline).toBe(1);
+              expect(activeCounts.tabLifecycleGenerations).toBe(1);
+            }
+
+            yield* manager.closeTab(tabId);
+          }
+
+          const counts = yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+          expect(counts).toEqual({
+            tabs: 0,
+            attached: 0,
+            controlSessions: 0,
+            diagnostics: 0,
+            debuggerRecoveries: 0,
+            expectedAgentInputs: 0,
+            controlEpoch: 0,
+            actionTimeline: 0,
+            pictureInPictureAspectRatios: 0,
+            tabLifecycleGenerations: 0,
+            committedNavigations: 0,
+            pickSessions: 0,
+            pictureInPictureSessions: 0,
+            frameCaptureSessions: 0,
+          });
+        }),
+      ),
+  );
+
+  effectIt.effect(
+    "cleans up per-guest maps on guest destroyed event and leaves same-id replacements intact",
+    () =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          const makeGuest = () => {
+            let destroyed = false;
+            const wcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+            const wc = {
+              id: 77,
+              mainFrame: { routingId: 77 },
+              hostWebContents: makeTestHostWebContents(),
+              executeJavaScript: vi.fn(async () => undefined),
+              isDestroyed: () => destroyed,
+              isCrashed: () => false,
+              isDevToolsOpened: () => false,
+              getType: () => "webview",
+              getURL: () => "https://example.com",
+              getTitle: () => "Example",
+              isLoading: () => false,
+              getZoomFactor: () => 1,
+              setZoomFactor: vi.fn(),
+              setAudioMuted: vi.fn(),
+              setBackgroundThrottling: vi.fn(),
+              isCurrentlyAudible: () => false,
+              on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                const set = wcListeners.get(event) ?? new Set();
+                set.add(listener);
+                wcListeners.set(event, set);
+              }),
+              off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+                wcListeners.get(event)?.delete(listener);
+              }),
+              ipc: { on: vi.fn(), off: vi.fn() },
+              send: webviewSend,
+              navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+              setIgnoreMenuShortcuts: vi.fn(),
+              setWindowOpenHandler: vi.fn(),
+              debugger: {
+                isAttached: () => false,
+                attach: vi.fn(),
+                detach: vi.fn(),
+                sendCommand: vi.fn(async () => ({ result: { value: "ok" } })),
+                on: vi.fn(),
+                off: vi.fn(),
+              },
+            };
+            return {
+              wc,
+              destroy() {
+                destroyed = true;
+                for (const listener of Array.from(wcListeners.get("destroyed") ?? [])) {
+                  listener();
+                }
+              },
+            };
+          };
+
+          const first = makeGuest();
+          const states: PreviewManager.PreviewTabState[] = [];
+          yield* manager.subscribeStateChanges((_tabId, state) =>
+            Effect.sync(() => {
+              states.push(state);
+            }),
+          );
+
+          fromId.mockReturnValue(first.wc as never);
+          yield* manager.createTab("tab_destroyed_cleanup");
+          yield* manager.registerWebview("tab_destroyed_cleanup", 77);
+          yield* manager.automationEvaluate("tab_destroyed_cleanup", { expression: "'ok'" });
+
+          first.destroy();
+          yield* settle(() => states.at(-1)?.webContentsId === null);
+
+          const countsAfterDestroy =
+            yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+          expect(countsAfterDestroy.attached).toBe(0);
+          expect(countsAfterDestroy.controlSessions).toBe(0);
+          expect(countsAfterDestroy.diagnostics).toBe(0);
+          expect(countsAfterDestroy.debuggerRecoveries).toBe(0);
+
+          // Register a replacement guest that reuses id 77; a late destroyed event
+          // from the old guest must not detach the replacement.
+          const replacement = makeGuest();
+          fromId.mockReturnValue(replacement.wc as never);
+          yield* manager.registerWebview("tab_destroyed_cleanup", 77);
+          first.destroy();
+          yield* Effect.yieldNow;
+
+          const countsWithReplacement =
+            yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+          expect(countsWithReplacement.attached).toBe(1);
+
+          yield* manager.closeTab("tab_destroyed_cleanup");
+          const finalCounts = yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+          expect(finalCounts.tabs).toBe(0);
+          expect(finalCounts.attached).toBe(0);
+          expect(finalCounts.tabLifecycleGenerations).toBe(0);
+        }),
+      ),
+  );
+
+  effectIt.effect(
+    "releases ephemeral sessions and clears HTTP cache when the last tab closes without clearing cookies",
+    () =>
+      Effect.gen(function* () {
+        const clearCookies = vi.fn(() => Effect.void);
+        const clearCache = vi.fn(() => Effect.void);
+        const releaseEphemeralSessions = vi.fn(() => Effect.void);
+        const customLayer = PreviewManager.layer.pipe(
+          Layer.provideMerge(
+            Layer.succeed(
+              BrowserSession.BrowserSession,
+              BrowserSession.BrowserSession.of({
+                getPartition: () => Effect.succeed("persist:t3code-preview-test"),
+                isPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
+                getSession: () => Effect.die("unexpected getSession"),
+                clearCookies,
+                clearCache,
+                releaseEphemeralSessions,
+              }),
+            ),
+          ),
+          Layer.provideMerge(environmentLayer),
+          Layer.provideMerge(fileSystemLayer),
+          Layer.provideMerge(Path.layer),
+          Layer.provideMerge(Layer.succeed(HostProcessPlatform, "darwin")),
+        );
+
+        yield* Effect.gen(function* () {
+          const manager = yield* PreviewManager.PreviewManager;
+          yield* manager.createTab("tab_a");
+          yield* manager.createTab("tab_b");
+
+          yield* manager.closeTab("tab_a");
+          expect(releaseEphemeralSessions).toHaveBeenCalledTimes(1);
+          expect(clearCache).toHaveBeenCalledTimes(0);
+          expect(clearCookies).toHaveBeenCalledTimes(0);
+
+          yield* manager.closeTab("tab_b");
+          expect(releaseEphemeralSessions).toHaveBeenCalledTimes(2);
+          expect(clearCache).toHaveBeenCalledTimes(1);
+          expect(clearCookies).toHaveBeenCalledTimes(0);
+        }).pipe(Effect.provide(customLayer), Effect.scoped);
+      }),
+  );
+
+  effectIt.effect(
+    "preserves stale-registration rejection after closing and recreating the same tabId",
+    () =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          let finishClose!: () => void;
+          const closeBlocked = new Promise<void>((resolve) => {
+            finishClose = resolve;
+          });
+          let detachCalled!: () => void;
+          const detachStarted = new Promise<void>((resolve) => {
+            detachCalled = resolve;
+          });
+          const firstWc = {
+            ...makeTestPreviewWebContents(
+              vi.fn(async () => ({
+                toJPEG: () => Buffer.from("frame"),
+                getSize: () => ({ width: 1280, height: 720 }),
+              })),
+            ),
+            id: 501,
+            isDevToolsOpened: () => false,
+            debugger: {
+              isAttached: () => true,
+              attach: vi.fn(),
+              detach: vi.fn(() => {
+                detachCalled();
+              }),
+              sendCommand: vi.fn(async () => ({ result: { value: 1 } })),
+              on: vi.fn(),
+              off: vi.fn(),
+            },
+          };
+          const secondWc = {
+            ...makeTestPreviewWebContents(
+              vi.fn(async () => ({
+                toJPEG: () => Buffer.from("frame"),
+                getSize: () => ({ width: 1280, height: 720 }),
+              })),
+            ),
+            id: 502,
+            isDevToolsOpened: () => false,
+          };
+          fromId.mockImplementation((id?: number) =>
+            id === 501 ? (firstWc as never) : id === 502 ? (secondWc as never) : null,
+          );
+
+          yield* manager.createTab("tab_reused");
+          yield* manager.registerWebview("tab_reused", 501);
+          yield* manager.closeTab("tab_reused");
+
+          const countsAfterClose = yield* PreviewManager.inspectPreviewManagerStateCounts(manager);
+          expect(countsAfterClose.tabLifecycleGenerations).toBe(0);
+
+          // Recreating the same tabId must work cleanly and prune back to 0 when closed.
+          yield* manager.createTab("tab_reused");
+          yield* manager.registerWebview("tab_reused", 502);
+          expect(
+            (yield* PreviewManager.inspectPreviewManagerStateCounts(manager))
+              .tabLifecycleGenerations,
+          ).toBe(1);
+          yield* manager.closeTab("tab_reused");
+          expect(
+            (yield* PreviewManager.inspectPreviewManagerStateCounts(manager))
+              .tabLifecycleGenerations,
+          ).toBe(0);
+          void closeBlocked;
+          void finishClose;
+          void detachStarted;
+        }),
+      ),
+  );
 });

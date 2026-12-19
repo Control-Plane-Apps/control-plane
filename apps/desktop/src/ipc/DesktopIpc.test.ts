@@ -1,6 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import * as DesktopIpc from "./DesktopIpc.ts";
@@ -25,6 +27,17 @@ function makeIpcMain(
     on: vi.fn(),
     ...overrides,
   };
+}
+
+function makeRecordingTracer() {
+  const recordedSpans: Array<string> = [];
+  const tracer = Tracer.make({
+    span(options) {
+      recordedSpans.push(options.name);
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  return { recordedSpans, tracer };
 }
 
 describe("DesktopIpc", () => {
@@ -102,6 +115,100 @@ describe("DesktopIpc", () => {
       assert.strictEqual(error.channel, syncMethod.channel);
       assert.strictEqual(error.cause, cause);
       assert.notInclude(error.message, cause.message);
+    }),
+  );
+
+  it.effect("keeps sync IPC calls untraced by default and allows opt-in tracing", () =>
+    Effect.gen(function* () {
+      const { recordedSpans, tracer } = makeRecordingTracer();
+      const listeners = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
+      const ipc = DesktopIpc.make(
+        makeIpcMain({
+          on: (channel, listener) => {
+            listeners.set(channel, listener);
+          },
+        }),
+      );
+
+      const untracedSync = DesktopIpc.makeSyncIpcMethod({
+        channel: "desktop.test.sync.untraced",
+        result: Schema.String,
+        handler: () => Effect.succeed("ok"),
+      });
+      const tracedSync = DesktopIpc.makeSyncIpcMethod({
+        channel: "desktop.test.sync.traced",
+        result: Schema.String,
+        trace: true,
+        handler: () => Effect.succeed("traced"),
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ipc.handleSync(untracedSync);
+          yield* ipc.handleSync(tracedSync);
+          recordedSpans.length = 0;
+
+          for (let i = 0; i < 100; i += 1) {
+            const event: DesktopIpc.DesktopIpcSyncEvent = { returnValue: undefined };
+            listeners.get(untracedSync.channel)!(event);
+            assert.strictEqual(event.returnValue, "ok");
+          }
+          assert.deepEqual(recordedSpans, []);
+
+          const tracedEvent: DesktopIpc.DesktopIpcSyncEvent = { returnValue: undefined };
+          listeners.get(tracedSync.channel)!(tracedEvent);
+          assert.strictEqual(tracedEvent.returnValue, "traced");
+          assert.deepEqual(recordedSpans, ["desktop.ipc.invokeSync", "desktop.ipc.method"]);
+        }),
+      ).pipe(Effect.withTracer(tracer));
+    }),
+  );
+
+  it.effect("allows hot invoke IPC methods to opt out of span recording", () =>
+    Effect.gen(function* () {
+      const { recordedSpans, tracer } = makeRecordingTracer();
+      const handlers = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
+      const ipc = DesktopIpc.make(
+        makeIpcMain({
+          handle: (channel, listener) => {
+            handlers.set(channel, listener);
+          },
+        }),
+      );
+
+      const defaultInvoke = DesktopIpc.makeIpcMethod({
+        channel: "desktop.test.invoke.default",
+        payload: Schema.Void,
+        result: Schema.Number,
+        handler: () => Effect.succeed(1),
+      });
+      const untracedInvoke = DesktopIpc.makeIpcMethod({
+        channel: "desktop.test.invoke.untraced",
+        payload: Schema.Void,
+        result: Schema.Number,
+        trace: false,
+        handler: () => Effect.succeed(2),
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ipc.handle(defaultInvoke);
+          yield* ipc.handle(untracedInvoke);
+          recordedSpans.length = 0;
+
+          const untracedResult = yield* Effect.promise(async () =>
+            handlers.get(untracedInvoke.channel)!({ sender: { id: 1 } }, undefined),
+          );
+          assert.strictEqual(untracedResult, 2);
+          assert.deepEqual(recordedSpans, []);
+
+          const defaultResult = yield* Effect.promise(async () =>
+            handlers.get(defaultInvoke.channel)!({ sender: { id: 1 } }, undefined),
+          );
+          assert.strictEqual(defaultResult, 1);
+          assert.deepEqual(recordedSpans, ["desktop.ipc.invoke", "desktop.ipc.method"]);
+        }),
+      ).pipe(Effect.withTracer(tracer));
     }),
   );
 });
