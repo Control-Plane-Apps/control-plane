@@ -18,6 +18,7 @@ import {
 } from "../threads/sidebar-native-header-items";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { UsageCard, UsageRingButton, type UsageRingColors } from "../usage/UsageMeterButton";
+import { useMobileFleet } from "../usage/useMobileFleet";
 import { useMeterColors, useUsageRing } from "../usage/useUsageMeter";
 import { useWorkspaceConnectionStatus } from "./WorkspaceConnectionTitle";
 import { MaterialThreadListToolbar } from "./MaterialThreadListToolbar";
@@ -202,9 +203,10 @@ function IphoneHomeHeader(props: HomeHeaderProps) {
   const colors = useMeterColors();
   const { themeAppearance } = useAppearancePreferences();
   const [open, setOpen] = useState(false);
+  const fleet = useMobileFleet(open);
   const usageRing: HomeUsageRing | null = pick
     ? {
-        label,
+        label: `${label}, Usage and Machines`,
         remaining: pick.remainingPct,
         out: pick.out,
         colors: { track: colors.ringTrack, fill: colors.provider(pick.driver), out: colors.out },
@@ -215,10 +217,10 @@ function IphoneHomeHeader(props: HomeHeaderProps) {
     : null;
   return (
     <>
-      <IosHomeHeaderView {...props} usageRing={usageRing} />
+      <IosHomeHeaderView {...props} onOpenUsage={() => setOpen(true)} usageRing={usageRing} />
       {open ? (
         <OverlayPortal>
-          <UsageCard providers={providers} onClose={() => setOpen(false)} />
+          <UsageCard fleet={fleet} providers={providers} onClose={() => setOpen(false)} />
         </OverlayPortal>
       ) : null}
     </>
@@ -301,7 +303,7 @@ function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUs
                     withNativeGlassHeaderItem({
                       type: "button",
                       label: "",
-                      accessibilityLabel: "Usage",
+                      accessibilityLabel: "Usage and Machines",
                       icon: { type: "sfSymbol", name: "gauge.with.dots.needle.33percent" },
                       identifier: "home-usage",
                       onPress: props.onOpenUsage,
