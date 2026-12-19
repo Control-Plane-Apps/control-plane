@@ -1,0 +1,45 @@
+#!/bin/sh
+# memcap GIB [MINUTES] -- COMMAND [ARGS...]
+#
+# Runs COMMAND in its own transient systemd user scope with a hard memory
+# limit of GIB gibibytes and no swap, at nice 19. With MINUTES, the command is
+# killed after that many minutes. The kernel enforces the limit: past it the
+# scope's processes are OOM killed (exit 137).
+#
+# No admission, reservations or capacity checks: memcap only caps. If the
+# systemd user manager is unreachable it warns and runs the command uncapped.
+#
+# Install on each Office host as /home/cpagent/tools/memcap (mode 0755).
+set -eu
+
+usage() {
+  echo "usage: memcap GIB [MINUTES] -- COMMAND [ARGS...]" >&2
+  exit 64
+}
+
+[ "$#" -ge 3 ] || usage
+gib=$1
+shift
+minutes=
+if [ "$1" != "--" ]; then
+  minutes=$1
+  shift
+fi
+[ "$#" -ge 2 ] && [ "$1" = "--" ] || usage
+shift
+
+bytes=$(awk -v g="$gib" 'BEGIN { if (g + 0 <= 0) exit 1; printf "%d", g * 1073741824 }') || usage
+if [ -n "$minutes" ]; then
+  seconds=$(awk -v m="$minutes" 'BEGIN { if (m + 0 <= 0) exit 1; printf "%d", m * 60 }') || usage
+  set -- timeout --signal=KILL "$seconds" "$@"
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  exec systemd-run --user --scope --quiet --collect \
+    -p MemoryMax="$bytes" -p MemorySwapMax=0 \
+    -- nice -n 19 "$@"
+fi
+
+echo "memcap: systemd user manager unavailable, running without a memory limit" >&2
+exec nice -n 19 "$@"
