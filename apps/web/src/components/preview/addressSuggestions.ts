@@ -12,9 +12,8 @@ export interface AddressSuggestionPage {
 
 /**
  * One row of the address bar dropdown, in display order: the typed text
- * first, then saved pages, then history, then asking the agent.
- * Live search engine suggestions are left out on purpose: they would send
- * every keystroke to the engine.
+ * first, then live search suggestions, then saved pages, then history, then
+ * asking the agent.
  */
 export type AddressSuggestion =
   | {
@@ -24,6 +23,8 @@ export type AddressSuggestion =
       /** Right-hand hint: the engine name for a search, "Open" for a site. */
       readonly hint: string;
     }
+  /** A live search suggestion. Chosen like typed text, so it may open as an address. */
+  | { readonly kind: "search"; readonly text: string }
   | { readonly kind: "bookmark"; readonly page: AddressSuggestionPage }
   | { readonly kind: "history"; readonly page: AddressSuggestionPage }
   | { readonly kind: "ask"; readonly text: string };
@@ -64,6 +65,48 @@ export function buildAddressSuggestions(input: {
   }
   rows.push({ kind: "ask", text });
   return rows;
+}
+
+const MAX_SEARCH_SUGGESTION_ROWS = 4;
+
+/**
+ * Puts live search suggestions right under the typed-text row, when that row
+ * is a search. Suggestions that repeat the typed text are left out.
+ */
+export function withSearchSuggestions(
+  rows: ReadonlyArray<AddressSuggestion>,
+  suggestions: ReadonlyArray<string>,
+): AddressSuggestion[] {
+  const typed = rows[0];
+  if (typed?.kind !== "typed" || typed.target._tag !== "Search" || suggestions.length === 0) {
+    return [...rows];
+  }
+  const seen = new Set([typed.text.toLowerCase()]);
+  const searchRows: AddressSuggestion[] = [];
+  for (const suggestion of suggestions) {
+    if (searchRows.length >= MAX_SEARCH_SUGGESTION_ROWS) break;
+    const text = suggestion.trim();
+    const key = text.toLowerCase();
+    if (text.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    searchRows.push({ kind: "search", text });
+  }
+  return [typed, ...searchRows, ...rows.slice(1)];
+}
+
+/** Splits a suggestion into the typed prefix and the rest, which the dropdown bolds. */
+export function splitCompletion(
+  suggestion: string,
+  typed: string,
+): { prefix: string; completion: string } {
+  const needle = typed.trim();
+  if (needle.length > 0 && suggestion.toLowerCase().startsWith(needle.toLowerCase())) {
+    return {
+      prefix: suggestion.slice(0, needle.length),
+      completion: suggestion.slice(needle.length),
+    };
+  }
+  return { prefix: suggestion, completion: "" };
 }
 
 function matchingPages(

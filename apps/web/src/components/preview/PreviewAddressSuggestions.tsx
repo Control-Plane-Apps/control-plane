@@ -7,6 +7,7 @@ import {
   type AddressSuggestion,
   displayAddress,
   displayHost,
+  splitCompletion,
   splitMatch,
 } from "./addressSuggestions";
 
@@ -77,6 +78,8 @@ function suggestionKey(suggestion: AddressSuggestion): string {
     case "typed":
     case "ask":
       return suggestion.kind;
+    case "search":
+      return `search:${suggestion.text}`;
     case "bookmark":
     case "history":
       return `${suggestion.kind}:${suggestion.page.url}`;
@@ -94,6 +97,8 @@ function suggestionIcon(
       ) : (
         <Globe className="size-3.5" />
       );
+    case "search":
+      return <SearchIcon className="size-3.5" />;
     case "bookmark":
       return renderPageIcon?.(suggestion.page.url) ?? <BookmarkIcon className="size-3.5" />;
     case "history":
@@ -107,6 +112,15 @@ function suggestionLabel(suggestion: AddressSuggestion, query: string): ReactNod
   switch (suggestion.kind) {
     case "typed":
       return suggestion.text;
+    case "search": {
+      const { prefix, completion } = splitCompletion(suggestion.text, query);
+      return (
+        <>
+          {prefix}
+          {completion ? <span className="font-semibold">{completion}</span> : null}
+        </>
+      );
+    }
     case "bookmark":
     case "history": {
       const { before, match, after } = splitMatch(
@@ -133,6 +147,7 @@ function suggestionHint(suggestion: AddressSuggestion): string {
     case "bookmark":
     case "history":
       return suggestion.page.title ? displayHost(suggestion.page.url) : "";
+    case "search":
     case "ask":
       return "";
   }

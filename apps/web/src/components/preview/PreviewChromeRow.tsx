@@ -23,7 +23,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/in
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 
-import type { AddressSuggestion } from "./addressSuggestions";
+import { type AddressSuggestion, withSearchSuggestions } from "./addressSuggestions";
+import { type LoadSearchSuggestions, useSearchSuggestions } from "./searchSuggestions";
 import { PreviewAddressSuggestions, suggestionOptionId } from "./PreviewAddressSuggestions";
 
 interface Props {
@@ -43,6 +44,8 @@ interface Props {
   onSubmit: (text: string) => void;
   /** Rows for the dropdown shown while typing. No dropdown when omitted. */
   getSuggestions?: ((text: string) => AddressSuggestion[]) | undefined;
+  /** Live search suggestions for typed text. None are requested when omitted. */
+  loadSearchSuggestions?: LoadSearchSuggestions | undefined;
   /** "Ask Control Plane about ..." row. */
   onAsk?: ((text: string) => void) | undefined;
   renderPageIcon?: ((url: string) => ReactNode) | undefined;
@@ -95,6 +98,7 @@ export function PreviewChromeRow({
   onRefresh,
   onSubmit,
   getSuggestions,
+  loadSearchSuggestions,
   onAsk,
   renderPageIcon,
   error,
@@ -120,9 +124,17 @@ export function PreviewChromeRow({
   const [edited, setEdited] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const listId = useId();
+  const typing = inputFocused && edited && getSuggestions !== undefined;
+  const searchSuggestions = useSearchSuggestions(
+    typing ? draft : null,
+    getSuggestions ? loadSearchSuggestions : undefined,
+  );
   const suggestions = useMemo(
-    () => (inputFocused && edited && getSuggestions ? getSuggestions(draft) : []),
-    [draft, edited, getSuggestions, inputFocused],
+    () =>
+      typing && getSuggestions
+        ? withSearchSuggestions(getSuggestions(draft), searchSuggestions)
+        : [],
+    [draft, getSuggestions, searchSuggestions, typing],
   );
   const suggestionsOpen = suggestions.length > 0;
   const highlightedIndex = Math.min(activeIndex, Math.max(0, suggestions.length - 1));
@@ -150,6 +162,8 @@ export function PreviewChromeRow({
   const choose = (suggestion: AddressSuggestion) => {
     switch (suggestion.kind) {
       case "typed":
+      case "search":
+        // A suggestion goes through the same address rules as typed text.
         onSubmit(suggestion.text);
         break;
       case "bookmark":

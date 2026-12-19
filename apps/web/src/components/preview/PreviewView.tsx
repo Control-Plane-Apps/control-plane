@@ -44,6 +44,7 @@ import {
 import { useRightPanelStore } from "~/rightPanelStore";
 
 import { previewBridge } from "./previewBridge";
+import { useSearchSuggestionsLoader } from "./searchSuggestions";
 import { subscribePreviewAction } from "./previewActionBus";
 import { openPreviewSession } from "./openPreviewSession";
 import { PreviewChromeRow } from "./PreviewChromeRow";
@@ -180,6 +181,10 @@ export function PreviewView({
   // as "every profile".
   const activeProfileId = snapshot?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
   const activeProfileName = previewProfileName(browserDefaults.profiles, activeProfileId);
+  const loadSearchSuggestions = useSearchSuggestionsLoader(
+    browserDefaults.profiles,
+    activeProfileId,
+  );
   const panelRect = useBrowserSurfaceStore((state) =>
     runtimeTabId ? (state.byTabId[runtimeTabId]?.rect ?? null) : null,
   );
@@ -782,6 +787,7 @@ export function PreviewView({
         onRefresh={handleRefresh}
         onSubmit={(next) => void handleSubmitUrl(next)}
         getSuggestions={getAddressSuggestions}
+        loadSearchSuggestions={loadSearchSuggestions}
         onAsk={handleAsk}
         renderPageIcon={renderAddressPageIcon}
         error={addressError}

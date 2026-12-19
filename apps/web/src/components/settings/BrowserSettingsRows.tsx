@@ -1331,6 +1331,28 @@ export function BrowserSearchEngineRow({ disabled }: { readonly disabled: boolea
   );
 }
 
+/** "Search suggestions": live Google suggestions while typing in the address bar. */
+export function BrowserSearchSuggestionsRow({ disabled }: { readonly disabled: boolean }) {
+  const enabled = useClientSettings((settings) => settings.browserSearchSuggestions);
+  const updateSettings = useUpdatePrimarySettings();
+
+  return (
+    <SettingsRow
+      {...searchableSetting("browser-search-suggestions")}
+      control={
+        <Switch
+          disabled={disabled}
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ browserSearchSuggestions: Boolean(checked) })
+          }
+          aria-label="Search suggestions"
+        />
+      }
+    />
+  );
+}
+
 /** Last path segment, for the pill ("Desktop" for `/Users/me/Desktop`). */
 export function downloadsFolderLabel(folder: string | null): string {
   if (folder === null) return "Downloads";
