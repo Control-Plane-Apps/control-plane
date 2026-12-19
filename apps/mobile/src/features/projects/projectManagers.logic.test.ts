@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   groupProjectManagers,
+  managerRunState,
   summaryButtonLabel,
   visibleWorkers,
   type AgentRunState,
@@ -61,6 +62,23 @@ describe("groupProjectManagers", () => {
       (entry) => entry.state,
     );
     expect(groups.map((group) => group.manager.id)).toEqual(["a", "b"]);
+  });
+});
+
+describe("managerRunState", () => {
+  const stateOf = (worker: { state: AgentRunState }) => worker.state;
+
+  it("is working while the manager or any worker works", () => {
+    expect(managerRunState(null, [{ state: "finished" }, { state: "working" }], stateOf)).toBe(
+      "working",
+    );
+    expect(managerRunState("finished", [{ state: "working" }], stateOf)).toBe("working");
+    expect(managerRunState("working", [], stateOf)).toBe("working");
+  });
+
+  it("keeps its own state when no worker works", () => {
+    expect(managerRunState(null, [{ state: "finished" }, { state: null }], stateOf)).toBe(null);
+    expect(managerRunState("finished", [{ state: null }], stateOf)).toBe("finished");
   });
 });
 

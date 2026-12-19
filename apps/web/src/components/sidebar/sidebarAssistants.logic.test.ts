@@ -8,6 +8,7 @@ import {
   assistantExpansionKey,
   flattenAssistantJumpOrder,
   groupAgentRowsByManager,
+  hasWorkingWorker,
   orderAssistantModels,
   orderAssistantsByPreference,
   resolveThreadManagerId,
@@ -288,6 +289,26 @@ describe("resolveThreadManagerId", () => {
     expect(managerOf("stranger")).toBeNull();
     expect(managerOf("orphan")).toBeNull();
     expect(managerOf("x")).toBeNull();
+  });
+});
+
+describe("hasWorkingWorker", () => {
+  const stateOf = (worker: { state: string | undefined }) => worker.state;
+
+  it("is true when any worker is working", () => {
+    expect(
+      hasWorkingWorker(
+        [{ state: "finished" }, { state: "working" }, { state: undefined }],
+        stateOf,
+      ),
+    ).toBe(true);
+  });
+
+  it("ignores finished, idle and waiting workers", () => {
+    expect(
+      hasWorkingWorker([{ state: "finished" }, { state: "idle" }, { state: undefined }], stateOf),
+    ).toBe(false);
+    expect(hasWorkingWorker([], stateOf)).toBe(false);
   });
 });
 
