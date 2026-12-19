@@ -186,6 +186,7 @@ export function SettingsSection({
   icon,
   headerAction,
   variant = "grouped",
+  topRule,
   children,
   className,
   ...sectionProps
@@ -195,6 +196,11 @@ export function SettingsSection({
   icon?: ReactNode;
   headerAction?: ReactNode;
   variant?: "grouped" | "plain";
+  /**
+   * Hairline above the first row of a section without a visible heading.
+   * Defaults on (Providers, Project); Appearance and Browser start flush.
+   */
+  topRule?: boolean;
   children: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLElement>(sectionProps.id);
@@ -226,7 +232,7 @@ export function SettingsSection({
       <SettingsGroup
         data-settings-scroll-target={hideTitle ? "" : undefined}
         variant={variant}
-        topRule={hideTitle && variant === "grouped"}
+        topRule={(topRule ?? true) && hideTitle && variant === "grouped"}
       >
         {children}
       </SettingsGroup>

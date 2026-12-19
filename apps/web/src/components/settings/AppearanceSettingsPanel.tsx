@@ -15,7 +15,7 @@ import * as Schema from "effect/Schema";
 import { useTheme } from "../../hooks/useTheme";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
-import { isMacPlatform } from "../../lib/utils";
+import { cn, isMacPlatform } from "../../lib/utils";
 import { Input } from "../ui/input";
 import {
   DEFAULT_CODE_FONT_STACK,
@@ -25,23 +25,23 @@ import {
   resolveDefaultFamilyLabel,
   resolveTerminalFontPreference,
   workbenchTextScale,
-  resolveTerminalFontSizePreference,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../../appearanceFonts";
-import { CodeFontPreview, PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
+import { PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
 import { discoverInstalledFonts, FontFamilyPicker, useFontEnumeration } from "./FontFamilyPicker";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Select, SelectItem, SelectPopup, SelectValue } from "../ui/select";
+import { SETTINGS_TEXT_INPUT_CLASSNAME, SettingsSelectTrigger } from "./SettingsControls";
 import { Switch } from "../ui/switch";
 import { AppearanceModePicker } from "./AppearanceModePicker";
 import {
   SettingResetButton,
+  SettingsAdvancedFooter,
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
   useSettingsSearchTargetId,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
-import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
 
 export function AppearanceSettingsPanel() {
   const { appearanceMode, setAppearanceMode } = useTheme();
@@ -51,56 +51,54 @@ export function AppearanceSettingsPanel() {
     (settings.panelAnimationDurationMs - MIN_PANEL_ANIMATION_DURATION_MS) /
     (MAX_PANEL_ANIMATION_DURATION_MS - MIN_PANEL_ANIMATION_DURATION_MS);
   const panelAnimationDurationSliderStyle = {
-    "--settings-slider-progress": `${panelAnimationDurationRatio * 100}%`,
-    "--settings-slider-fill-offset": `${0.5 - panelAnimationDurationRatio}rem`,
+    "--settings-slider-ratio": String(panelAnimationDurationRatio),
   } as CSSProperties;
 
   return (
-    <SettingsPageContainer>
-      <SettingsSection id="appearance" title="Appearance" variant="plain" hideTitle>
-        <AppearanceModePicker
-          appearanceMode={appearanceMode}
-          setAppearanceMode={setAppearanceMode}
+    <SettingsPageContainer className="gap-8">
+      <SettingsSection id="appearance" title="Appearance" hideTitle topRule={false}>
+        <SettingsRow
+          {...searchableSetting("color-scheme")}
+          className="pt-2 pb-6"
+          control={
+            <AppearanceModePicker
+              appearanceMode={appearanceMode}
+              setAppearanceMode={setAppearanceMode}
+            />
+          }
         />
-      </SettingsSection>
-
-      <SettingsSection id="appearance-interface" title="Interface">
         <SettingsRow
           {...searchableSetting("panel-animations")}
-          description="Set how fast panels open and close."
           control={
-            <div className="grid w-full grid-cols-[5rem_minmax(0,1fr)] items-center gap-3 sm:w-auto sm:grid-cols-[7rem_13rem] sm:gap-4">
-              <PanelAnimationsPreview durationMs={settings.panelAnimationDurationMs} />
-              <div className="flex w-full items-center gap-3">
-                <output
-                  className="min-w-16 rounded-md bg-muted px-2 py-1 text-center font-mono text-xs font-medium tabular-nums text-foreground"
-                  htmlFor="panel-animation-duration"
-                >
-                  {settings.panelAnimationDurationMs} ms
-                </output>
-                <input
-                  aria-label="Panel animation duration"
-                  className="settings-slider min-w-0 flex-1"
-                  id="panel-animation-duration"
-                  max={MAX_PANEL_ANIMATION_DURATION_MS}
-                  min={MIN_PANEL_ANIMATION_DURATION_MS}
-                  onChange={(event) => {
-                    const panelAnimationDurationMs = Number(event.currentTarget.value);
-                    if (
-                      Number.isInteger(panelAnimationDurationMs) &&
-                      panelAnimationDurationMs >= MIN_PANEL_ANIMATION_DURATION_MS &&
-                      panelAnimationDurationMs <= MAX_PANEL_ANIMATION_DURATION_MS
-                    ) {
-                      updateSettings({ panelAnimationDurationMs });
-                    }
-                  }}
-                  step={25}
-                  style={panelAnimationDurationSliderStyle}
-                  type="range"
-                  value={settings.panelAnimationDurationMs}
-                />
-              </div>
-            </div>
+            <>
+              <output
+                className="text-sm text-settings-muted tabular-nums"
+                htmlFor="panel-animation-duration"
+              >
+                {settings.panelAnimationDurationMs} ms
+              </output>
+              <input
+                aria-label="Panel animation duration"
+                className="settings-slider w-[150px] shrink-0"
+                id="panel-animation-duration"
+                max={MAX_PANEL_ANIMATION_DURATION_MS}
+                min={MIN_PANEL_ANIMATION_DURATION_MS}
+                onChange={(event) => {
+                  const panelAnimationDurationMs = Number(event.currentTarget.value);
+                  if (
+                    Number.isInteger(panelAnimationDurationMs) &&
+                    panelAnimationDurationMs >= MIN_PANEL_ANIMATION_DURATION_MS &&
+                    panelAnimationDurationMs <= MAX_PANEL_ANIMATION_DURATION_MS
+                  ) {
+                    updateSettings({ panelAnimationDurationMs });
+                  }
+                }}
+                step={25}
+                style={panelAnimationDurationSliderStyle}
+                type="range"
+                value={settings.panelAnimationDurationMs}
+              />
+            </>
           }
           resetAction={
             settings.panelAnimationDurationMs !==
@@ -118,7 +116,7 @@ export function AppearanceSettingsPanel() {
         />
       </SettingsSection>
 
-      <TypographySection />
+      <TypographySections />
     </SettingsPageContainer>
   );
 }
@@ -150,7 +148,6 @@ function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
   return (
     <FontFamilySettingsRow
       {...searchableSetting("interface-font")}
-      description="Sets the typeface and text scale for chat, the sidebar, panels and the composer."
       defaultFamily={defaults.sans}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilySans}
       value={settings.fontFamilySans}
@@ -198,7 +195,7 @@ function PromptFontRow() {
 
 function CodeFontRow({
   title,
-  description = "Code blocks, diffs, and file previews.",
+  description,
   preview,
 }: {
   title?: string;
@@ -212,7 +209,7 @@ function CodeFontRow({
     <FontFamilySettingsRow
       {...searchableSetting("code-font")}
       {...(title !== undefined ? { title } : {})}
-      description={description}
+      {...(description !== undefined ? { description } : {})}
       defaultFamily={defaults.code}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilyCode}
       value={settings.fontFamilyCode}
@@ -232,7 +229,7 @@ function CodeFontRow({
         defaultValue: DEFAULT_UNIFIED_SETTINGS.fontSizeCode,
         onChange: (fontSizeCode) => updateSettings({ fontSizeCode }),
       }}
-      preview={preview ?? <CodeFontPreview />}
+      {...(preview !== undefined ? { preview } : {})}
     />
   );
 }
@@ -313,7 +310,6 @@ function WordWrapRow() {
   return (
     <SettingsRow
       {...searchableSetting("word-wrap")}
-      description="Wrap long lines in code blocks, tables, diffs, and file previews by default."
       resetAction={
         settings.wordWrap !== DEFAULT_UNIFIED_SETTINGS.wordWrap ? (
           <SettingResetButton
@@ -326,65 +322,15 @@ function WordWrapRow() {
         <Switch
           checked={settings.wordWrap}
           onCheckedChange={(checked) => updateSettings({ wordWrap: Boolean(checked) })}
-          aria-label="Wrap code, tables, diffs, and file previews by default"
+          aria-label="Word wrap"
         />
       }
     />
   );
 }
 
-function FontSettingsGroup() {
-  return (
-    <>
-      <InterfaceFontRow />
-      <PromptFontRow />
-      <CodeFontRow />
-      <TerminalFontRow />
-      <FontSmoothingRow />
-    </>
-  );
-}
-
-/**
- * The two-family view: one sans, one monospace. The prompt follows the
- * interface family and the terminal follows monospace. Sidebar size remains
- * independent in both modes.
- */
-function SimpleFontRows() {
-  const settings = useScopedSettings();
-  return (
-    <>
-      <InterfaceFontRow preview={<PromptFontPreview />} />
-      <CodeFontRow
-        title="Monospace font"
-        description="Code blocks, diffs, file previews, and the terminal."
-        preview={
-          <>
-            <CodeFontPreview />
-            <TerminalFontPreview
-              family={resolveTerminalFontPreference({
-                advanced: false,
-                code: settings.fontFamilyCode,
-                terminal: settings.fontFamilyTerminal,
-              })}
-              size={
-                workbenchTextScale(settings.fontSizeInterface) *
-                resolveTerminalFontSizePreference({
-                  advanced: false,
-                  code: settings.fontSizeCode,
-                  terminal: settings.fontSizeTerminal,
-                })
-              }
-            />
-          </>
-        }
-      />
-    </>
-  );
-}
-
 // Font smoothing only renders on macOS, so a search jump to it elsewhere
-// must not flip the section - the target would never mount to be scrolled to.
+// must not open the fold - the target would never mount to be scrolled to.
 const ADVANCED_TYPOGRAPHY_TARGET_IDS: ReadonlySet<string> = new Set([
   "prompt-font",
   "terminal-font",
@@ -394,21 +340,23 @@ const ADVANCED_TYPOGRAPHY_TARGET_IDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The two-family view by default, with an Advanced switch in the section
- * header that reveals the per-surface override rows. The choice persists locally,
- * and a settings-search jump to an override row flips Advanced on so the
- * target exists to scroll to.
+ * Typography (Interface font, Monospace font, Word wrap) and the page's
+ * "Advanced ›" footer. Closed, the two-family view applies: the prompt
+ * follows the interface family and the terminal follows monospace. Open
+ * (persisted locally, the same flag the terminal reads), "Monospace font"
+ * becomes "Code font" and the fold adds the per-surface Prompt and Terminal
+ * fonts plus Font smoothing on macOS. A settings-search jump to a folded row
+ * opens it so the target exists to scroll to.
  */
-function TypographySection() {
+function TypographySections() {
   const [advanced, setAdvanced] = useLocalStorage(
     TYPOGRAPHY_ADVANCED_STORAGE_KEY,
     false,
     Schema.Boolean,
   );
   const searchTargetId = useSettingsSearchTargetId();
-  // Flip Advanced on once per search jump so the hidden target can mount and
-  // scroll; tracking the handled id lets the user turn it back off without
-  // the still-set target immediately re-expanding the section.
+  // Open once per search jump; tracking the handled id lets the user close
+  // the fold again without the still-set target re-opening it.
   const lastExpandedTargetRef = useRef<string | null>(null);
   useEffect(() => {
     if (searchTargetId === null || !ADVANCED_TYPOGRAPHY_TARGET_IDS.has(searchTargetId)) return;
@@ -416,24 +364,27 @@ function TypographySection() {
     lastExpandedTargetRef.current = searchTargetId;
     setAdvanced(true);
   }, [searchTargetId, setAdvanced]);
+
   return (
-    <SettingsSection
-      id="typography"
-      title="Typography"
-      headerAction={
-        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground">
-          Advanced
-          <Switch
-            checked={advanced}
-            onCheckedChange={(checked) => setAdvanced(Boolean(checked))}
-            aria-label="Show advanced typography settings"
-          />
-        </label>
-      }
-    >
-      {advanced ? <FontSettingsGroup /> : <SimpleFontRows />}
-      <WordWrapRow />
-    </SettingsSection>
+    <>
+      <SettingsSection id="typography" title="Typography">
+        <InterfaceFontRow />
+        {advanced ? <CodeFontRow /> : <CodeFontRow title="Monospace font" />}
+        <WordWrapRow />
+      </SettingsSection>
+      <SettingsAdvancedFooter open={advanced} onOpenChange={setAdvanced}>
+        <SettingsSection
+          id="typography-advanced"
+          title="Advanced typography"
+          hideTitle
+          topRule={false}
+        >
+          <PromptFontRow />
+          <TerminalFontRow />
+          <FontSmoothingRow />
+        </SettingsSection>
+      </SettingsAdvancedFooter>
+    </>
   );
 }
 
@@ -452,7 +403,7 @@ function FontFamilySettingsRow({
 }: {
   id?: string;
   title: string;
-  description: string;
+  description?: string;
   /** What an unset preference renders as, e.g. "Menlo". */
   defaultFamily: string;
   /** The persisted family value supplied by the unified settings defaults. */
@@ -547,12 +498,12 @@ function FontFamilySettingsRow({
       />
     ) : (
       <Input
-        size="sm"
+        unstyled
         aria-label={`${title} family`}
         aria-invalid={draftPending || undefined}
         autoCapitalize="off"
         autoComplete="off"
-        className="min-w-0 flex-1"
+        className={cn(SETTINGS_TEXT_INPUT_CLASSNAME, "w-full")}
         maxLength={200}
         onFocus={() => {
           inputFocusedRef.current = true;
@@ -595,8 +546,8 @@ function FontFamilySettingsRow({
       />
     );
   const control = (
-    <div className="flex w-full items-center gap-2 sm:w-auto">
-      <div className="min-w-0 flex-1 sm:w-44 sm:flex-none">{familyControl}</div>
+    <div className="flex w-full items-center gap-2.5 sm:w-auto">
+      <div className="min-w-0 flex-1 sm:w-40 sm:flex-none">{familyControl}</div>
       {size ? (
         <Select
           value={String(size.value)}
@@ -608,9 +559,9 @@ function FontFamilySettingsRow({
             }
           }}
         >
-          <SelectTrigger size="sm" className="w-22 shrink-0" aria-label={size.label}>
+          <SettingsSelectTrigger className="shrink-0" aria-label={size.label}>
             <SelectValue>{size.value} px</SelectValue>
-          </SelectTrigger>
+          </SettingsSelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
             {Array.from({ length: size.max - size.min + 1 }, (_, index) => size.min + index).map(
               (px) => (
@@ -628,7 +579,7 @@ function FontFamilySettingsRow({
     <SettingsRow
       {...(id !== undefined ? { id } : {})}
       title={title}
-      description={description}
+      {...(description !== undefined ? { description } : {})}
       resetAction={resetAction}
       control={control}
     >

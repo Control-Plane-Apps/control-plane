@@ -702,12 +702,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     outline: none;
   }
 
+  /* The fill ends under the thumb's centre: the 18px thumb travels the
+     track width minus its own width, so the centre sits at
+     9px + ratio * (100% - 18px). `--settings-slider-ratio` is 0..1. */
   .settings-slider {
-    --settings-slider-progress: 0%;
-    --settings-slider-fill-offset: 0.5rem;
-    --settings-slider-fill-position: calc(
-      var(--settings-slider-progress) + var(--settings-slider-fill-offset)
-    );
+    --settings-slider-ratio: 0;
+    --settings-slider-fill-position: calc(9px + (100% - 18px) * var(--settings-slider-ratio));
     appearance: none;
     height: 1.5rem;
     background: transparent;

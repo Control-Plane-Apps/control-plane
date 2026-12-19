@@ -123,22 +123,21 @@ export function SettingsMetaButton({
   );
 }
 
+/**
+ * Classes for an unstyled `Input` (or `DraftInput`) drawn as the filled pill
+ * text field, 220px wide by default.
+ */
+export const SETTINGS_TEXT_INPUT_CLASSNAME = cn(
+  SETTINGS_PILL_FILL_CLASSNAME,
+  "relative inline-flex w-[220px] items-center px-3.5 has-focus-visible:ring-2 has-focus-visible:ring-ring has-aria-invalid:ring-2 has-aria-invalid:ring-destructive/40 has-disabled:opacity-64 [&_[data-slot=input]]:h-8 [&_[data-slot=input]]:px-0 [&_[data-slot=input]]:leading-8",
+);
+
 /** Filled pill text field, 220px wide by default (Project name). */
 export function SettingsTextInput({
   className,
   ...props
 }: Omit<ComponentProps<typeof Input>, "unstyled" | "size">) {
-  return (
-    <Input
-      unstyled
-      className={cn(
-        SETTINGS_PILL_FILL_CLASSNAME,
-        "relative inline-flex w-[220px] items-center px-3.5 has-focus-visible:ring-2 has-focus-visible:ring-ring has-aria-invalid:ring-2 has-aria-invalid:ring-destructive/40 has-disabled:opacity-64 [&_[data-slot=input]]:h-8 [&_[data-slot=input]]:px-0 [&_[data-slot=input]]:leading-8",
-        className,
-      )}
-      {...props}
-    />
-  );
+  return <Input unstyled className={cn(SETTINGS_TEXT_INPUT_CLASSNAME, className)} {...props} />;
 }
 
 /** Narrow centred number pill (Max agents 56px, peer limits 48px). */

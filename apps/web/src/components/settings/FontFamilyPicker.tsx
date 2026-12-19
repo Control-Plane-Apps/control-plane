@@ -11,7 +11,8 @@ import {
   ComboboxPopup,
   ComboboxTrigger,
 } from "../ui/combobox";
-import { selectTriggerVariants } from "../ui/select";
+import { cn } from "../../lib/utils";
+import { SETTINGS_PILL_FILL_CLASSNAME } from "./SettingsControls";
 
 const DEFAULT_FONT_VALUE = "__default__";
 
@@ -204,11 +205,17 @@ export function FontFamilyPicker({
         void listRef.current?.scrollIndexIntoView?.({ index: eventDetails.index, animated: false });
       }}
     >
-      <ComboboxTrigger aria-label={ariaLabel} className={selectTriggerVariants({ size: "sm" })}>
+      <ComboboxTrigger
+        aria-label={ariaLabel}
+        className={cn(
+          SETTINGS_PILL_FILL_CLASSNAME,
+          "inline-flex w-full min-w-0 cursor-pointer items-center justify-between gap-[7px] pr-2.5 pl-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring [:hover,[data-popup-open]]:bg-settings-pill-hover",
+        )}
+      >
         <span className="min-w-0 truncate">
           {selectedFamily.length === 0 ? defaultFamily : selectedFamily}
         </span>
-        <ChevronDownIcon className="-me-1 size-3 opacity-50" />
+        <ChevronDownIcon aria-hidden className="size-3.5 shrink-0 text-settings-muted" />
       </ComboboxTrigger>
       <ComboboxPopup align="end" className="flex w-72 flex-col">
         <ComboboxSearchInput
