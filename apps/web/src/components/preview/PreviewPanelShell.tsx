@@ -76,7 +76,8 @@ export function PreviewPanelShell(props: {
   const { width, handlers } = useResizableWidth({
     storageKey: props.widthStorageKey ?? PREVIEW_PANEL_WIDTH_STORAGE_KEY,
     defaultWidth: props.defaultWidth ?? PREVIEW_PANEL_DEFAULT_WIDTH,
-    minWidth: PREVIEW_PANEL_MIN_WIDTH,
+    // A narrower default (the Summary surface) also lowers the drag floor to it.
+    minWidth: Math.min(PREVIEW_PANEL_MIN_WIDTH, props.defaultWidth ?? PREVIEW_PANEL_DEFAULT_WIDTH),
     maxWidth,
     edge: "left",
   });

@@ -1232,8 +1232,10 @@ export default function FilePreviewPanel({
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && file.error && file.data === null ? (
-            <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
-              {file.error}
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6">
+              <p className="min-w-0 max-w-full text-center text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
+                {file.error}
+              </p>
             </div>
           ) : relativePath && file.data === null ? (
             <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">

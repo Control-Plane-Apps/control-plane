@@ -1,4 +1,8 @@
-import type { ProjectStatus, ThreadPullRequestLink } from "@t3tools/contracts";
+import type {
+  AssistantStatusBoard,
+  ProjectStatus,
+  ThreadPullRequestLink,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -8,7 +12,10 @@ import {
   agentSummarySubagents,
   groupSummaryWaiting,
   nextSummaryDecision,
+  summaryDecisionCount,
+  summaryDecisionCountAcrossProjects,
   summaryDecisionQueue,
+  summaryDecisionQueueAcrossProjects,
   summaryAgents,
   summaryNeedsYou,
   summaryPullRequests,
@@ -123,6 +130,25 @@ describe("status sections", () => {
     expect(summaryDecisionQueue(statuses).map((row) => row.id)).toEqual(["q1", "q2"]);
   });
 
+  it("badges exactly the decisions Make decisions walks through, never Your move rows", () => {
+    expect(summaryDecisionCount(statuses)).toBe(summaryDecisionQueue(statuses).length);
+    expect(summaryDecisionCount(statuses)).toBe(2);
+    // One decision and one Your move: the badge reads 1, as Make decisions does.
+    expect(
+      summaryDecisionCount([
+        status("q", { state: "needs-you", kind: "decide", decision: decision() }),
+        status("m", { state: "needs-you", kind: "your-move", action: "Install the build" }),
+      ]),
+    ).toBe(1);
+    expect(
+      summaryDecisionCount([
+        status("m", { state: "needs-you", kind: "your-move", action: "Install the build" }),
+      ]),
+    ).toBe(0);
+    expect(summaryDecisionCount(undefined)).toBe(0);
+    expect(summaryDecisionCount(null)).toBe(0);
+  });
+
   it("puts answered questions with the work in progress", () => {
     expect(new Set(summaryWorking(statuses).map((row) => row.id))).toEqual(
       new Set(["answered", "work"]),
@@ -204,6 +230,29 @@ describe("summaryAgents", () => {
     expect(working.map((thread: { id: string }) => thread.id)).toEqual(["running"]);
     expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
   });
+
+  it("counts failed agents as failed, never finished", () => {
+    const { working, failed, finished } = summaryAgents(
+      [
+        shell("errored-session", { latestTurn: completed, session: { status: "error" } }),
+        shell("errored-turn", { latestTurn: { state: "error" } }),
+        shell("last-error", {
+          latestTurn: completed,
+          session: { status: "stopped", lastError: "Provider exited" },
+        }),
+        shell("settled-failure", { latestTurn: { state: "error" }, settledAt: AT }),
+        shell("done", { latestTurn: completed, session: { status: "ready", lastError: null } }),
+      ],
+      null,
+    );
+    expect(working).toEqual([]);
+    expect(failed.map((thread: { id: string }) => thread.id)).toEqual([
+      "errored-session",
+      "errored-turn",
+      "last-error",
+    ]);
+    expect(finished.map((thread: { id: string }) => thread.id)).toEqual(["done"]);
+  });
 });
 
 describe("agent summary", () => {
@@ -251,5 +300,60 @@ describe("agent summary", () => {
       ["font", "done"],
       ["snapshot", "done"],
     ]);
+  });
+});
+
+describe("decisions across Projects", () => {
+  const board = (projectId: string, statuses: ProjectStatus[]): AssistantStatusBoard =>
+    ({
+      environmentId: "env",
+      machineLabel: "Mac",
+      projectId,
+      projectTitle: `Project ${projectId}`,
+      coordinatorThreadId: `${projectId}-coordinator`,
+      stale: false,
+      statuses,
+    }) as unknown as AssistantStatusBoard;
+  const open = (id: string, openedAt: string) =>
+    status(id, { state: "needs-you", kind: "decide", decision: decision({ openedAt }) });
+  const boards = [
+    board("a", [
+      open("a1", "2026-12-18T09:00:00.000Z"),
+      status("a2", { state: "needs-you", kind: "your-move" }),
+      status("a3", {
+        state: "needs-you",
+        kind: "decide",
+        decision: decision({ answeredAt: AT, answer: "Yes" }),
+      }),
+    ]),
+    board("b", [open("b1", "2026-12-18T11:00:00.000Z")]),
+    board("c", []),
+  ];
+
+  it("steps through every Project's open decisions, each with its own Project", () => {
+    const queue = summaryDecisionQueueAcrossProjects(boards);
+    expect(queue.map((entry) => [entry.projectId, entry.status.id])).toEqual([
+      ["b", "b1"],
+      ["a", "a1"],
+    ]);
+    expect(queue[0]?.projectTitle).toBe("Project b");
+    expect(queue[0]?.coordinatorThreadId).toBe("b-coordinator");
+  });
+
+  it("gives the badge exactly the queue's length, the sum of each Project's count", () => {
+    expect(summaryDecisionCountAcrossProjects(boards)).toBe(
+      summaryDecisionQueueAcrossProjects(boards).length,
+    );
+    expect(summaryDecisionCountAcrossProjects(boards)).toBe(
+      boards.reduce((total, item) => total + summaryDecisionCount(item.statuses), 0),
+    );
+    expect(summaryDecisionCountAcrossProjects([])).toBe(0);
+  });
+
+  it("leaves a Project's own sections filtered to that Project", () => {
+    expect(summaryNeedsYou(boards[0]!.statuses).map((item) => item.id)).toEqual(["a2"]);
+    expect(summaryWorking(boards[0]!.statuses).map((item) => item.id)).toEqual(["a3"]);
+    expect(summaryNeedsYou(boards[1]!.statuses)).toEqual([]);
+    expect(summaryDecisionQueue(boards[1]!.statuses).map((item) => item.id)).toEqual(["b1"]);
   });
 });

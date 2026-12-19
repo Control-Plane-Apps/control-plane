@@ -93,3 +93,50 @@ it("keeps hook order when moving between a normal thread and an Assistant channe
   expect(fixture.memoryInboxCalls).toContain(false);
   expect(fixture.memoryInboxCalls).toContain(true);
 });
+
+function HomeProbe(props: {
+  readonly messages: ReadonlyArray<{ readonly createdAt: string }>;
+  readonly onChrome: (chrome: ReturnType<typeof useAssistantChatChrome>) => void;
+}) {
+  const chrome = useAssistantChatChrome({
+    project: assistantProject,
+    environmentId,
+    threadId: coordinator,
+    runtimeMode: "full-access" as never,
+    activities: [],
+    messages: props.messages as never,
+    rightPanelOpen: false,
+  });
+  props.onChrome(chrome);
+  return null;
+}
+
+function showEarlierOf(chrome: ReturnType<typeof useAssistantChatChrome>) {
+  return (chrome!.header as { props: { onShowEarlier?: () => void } }).props.onShowEarlier;
+}
+
+it("shows Show earlier chats only while the away home covers Today", async () => {
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  let chrome: ReturnType<typeof useAssistantChatChrome> = null;
+  const onChrome = (next: typeof chrome) => {
+    chrome = next;
+  };
+
+  await act(async () => {
+    renderer = create(<HomeProbe messages={[{ createdAt: hoursAgo(1) }]} onChrome={onChrome} />);
+  });
+  expect(chrome!.inbox).toBeNull();
+  expect(showEarlierOf(chrome)).toBeUndefined();
+  await act(async () => renderer!.unmount());
+  renderer = undefined;
+
+  await act(async () => {
+    renderer = create(<HomeProbe messages={[{ createdAt: hoursAgo(7) }]} onChrome={onChrome} />);
+  });
+  expect(chrome!.inbox).not.toBeNull();
+  const showEarlier = showEarlierOf(chrome);
+  expect(showEarlier).toBeDefined();
+  await act(async () => showEarlier!());
+  expect(chrome!.inbox).toBeNull();
+  expect(showEarlierOf(chrome)).toBeUndefined();
+});

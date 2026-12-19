@@ -3,6 +3,7 @@ import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
+import { ProjectMark } from "../../components/ProjectMark";
 import { ChatPill, RaisedCard } from "../status/statusUi";
 import { needsYouAnswerLabel } from "./assistantScreen.logic";
 import { LinkedStatusComposer } from "./LinkedStatusComposer";
@@ -86,6 +87,18 @@ export function DecisionDeck(props: {
 
   return (
     <RaisedCard className="gap-3.5 pb-3 pl-[18px] pr-3 pt-[17px]" style={props.style}>
+      {/* Make decisions covers every Project: name the one this question is from. */}
+      <View className="-mb-2 flex-row items-center gap-1.5 pr-2">
+        <ProjectMark
+          projectId={item.projectId}
+          projectTitle={item.projectTitle}
+          mark={item.mark}
+          size={16}
+        />
+        <Text className="min-w-0 flex-1 text-[15px] text-foreground-muted" numberOfLines={1}>
+          {item.projectTitle}
+        </Text>
+      </View>
       <View accessibilityRole="summary" className="flex-row gap-2 pr-2">
         <Text className="flex-1 text-[17px] leading-[23px] font-t3-semibold" numberOfLines={4}>
           {status.decision.question || status.title}

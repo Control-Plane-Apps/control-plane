@@ -53,8 +53,8 @@ export const ModelListRow = memo(function ModelListRow(props: {
       disabled={Boolean(props.disabledReason)}
       contentClassName="flex w-full items-center gap-3"
       className={cn(
-        "group relative w-full !min-w-0 max-w-full cursor-pointer rounded-(--r-row) px-2.5 transition-[background-color,box-shadow,color]",
-        props.showProvider ? "py-1.5" : "min-h-[34px] py-1",
+        "group relative w-full !min-w-0 max-w-full cursor-pointer rounded-[10px] px-2.5 transition-[background-color,box-shadow,color]",
+        props.showProvider ? "py-1.5" : "h-[34px] py-0",
         "hover:bg-(--hover) data-highlighted:bg-(--hover) data-selected:bg-(--bubble) data-selected:text-(--text) data-selected:ring-0 [&[data-highlighted][data-selected]]:bg-(--bubble)",
         props.disabledReason &&
           "data-disabled:pointer-events-auto data-disabled:cursor-not-allowed data-disabled:hover:bg-transparent",

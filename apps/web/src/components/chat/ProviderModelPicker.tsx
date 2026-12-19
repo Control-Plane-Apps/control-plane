@@ -237,7 +237,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               "min-w-0 shrink justify-between whitespace-nowrap",
               !props.settingsMenu && "max-w-48 sm:max-w-56",
               props.settingsMenu &&
-                "h-(--control-h) min-h-(--control-h) gap-[5px] rounded-(--r-pill) bg-(--bubble) px-2.5 text-[length:var(--fs-side)] text-(--text) hover:bg-(--selected) hover:text-(--text) data-popup-open:bg-(--selected)",
+                "h-(--control-h) min-h-(--control-h) gap-[5px] rounded-(--r-pill) bg-transparent px-2.5 text-[length:var(--fs-side)] font-normal text-(--text) hover:bg-(--hover) hover:text-(--text) data-popup-open:bg-(--bubble)",
               props.triggerClassName,
             )}
             disabled={props.disabled && !props.settingsMenu}
@@ -308,7 +308,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           ) : null}
         </span>
         <span aria-hidden="true" className="flex items-center">
-          <ComposerControlChevron size={size} />
+          <ComposerControlChevron
+            size={size}
+            {...(props.settingsMenu ? { className: "size-[13px] text-(--text-3)" } : {})}
+          />
         </span>
       </PopoverTrigger>
       <PopoverPopup

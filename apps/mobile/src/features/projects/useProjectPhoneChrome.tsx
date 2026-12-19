@@ -3,6 +3,7 @@ import type {
   NativeStackHeaderItem,
   NativeStackHeaderItemButton,
 } from "@react-navigation/native-stack";
+import { summaryDecisionCountAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
 import { assistantThreadRole, type ThreadId } from "@t3tools/contracts";
 import { useMemo, useState, type ReactNode } from "react";
 
@@ -15,7 +16,7 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { ProjectSideMenu } from "./ProjectSideMenu";
 import { useProjectActions } from "./useProjectActions";
-import { useProjectDecisionCount } from "./useProjectDecisionCount";
+import { summaryButtonLabel } from "./projectManagers.logic";
 
 // Fork-owned. A Project coordinator's iPhone chrome (boards Phone-Coordinator,
 // Phone-Coordinator-Menu, Phone-Decide, Clean-Phone-1 to 4): the menu button
@@ -53,22 +54,14 @@ export function useProjectPhoneChrome(input: {
   const onOpenSummary =
     serverConfig?.environment.capabilities.projectStatus === true ? input.onOpenSummary : undefined;
   const projectActions = useProjectActions();
-  const summary = useProjectDecisionCount(
-    active ? project.environmentId : null,
-    active ? project.id : null,
-  );
-
-  // This Project's open decisions, answered in place above the composer.
+  // Every Project's open decisions, answered in place above the composer, each
+  // by its own coordinator. The Summary badge counts the same queue.
   const overview = useMobileStatusOverview(active ? project.environmentId : null);
-  const decisions = useMemo(
-    () =>
-      active
-        ? overview.decisions.filter(
-            (item) => item.environmentId === project.environmentId && item.projectId === project.id,
-          )
-        : NO_DECISIONS,
-    [active, overview.decisions, project],
-  );
+  const decisions = active ? overview.decisions : NO_DECISIONS;
+  const summary = useMemo(() => {
+    const count = active ? summaryDecisionCountAcrossProjects(overview.boards) : 0;
+    return { count, accessibilityLabel: summaryButtonLabel(count) };
+  }, [active, overview.boards]);
   const needsYouActions = useNeedsYouActions();
   const composerDecisions = useComposerDecisions(decisions, needsYouActions);
 
