@@ -82,9 +82,11 @@ import { listContinuationForEnter, listIndentForTab } from "../../composer-list-
 import {
   deriveComposerSendState,
   getAntigravitySendBlockReason,
+  isComposerPromptEditorDisabled,
   readFileAsDataUrl,
   resolveComposerInteractionMode,
   resolveComposerProviderSelection,
+  shouldEnvironmentExpandComposerChrome,
   threadShellHasStarted,
 } from "../ChatView.logic";
 import {
@@ -933,6 +935,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
+  isEnvironmentReconnecting: boolean;
   hasSendableContent: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   onPreviousPendingQuestion: () => void;
@@ -965,6 +968,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         sendDisabledReason={props.sendDisabledReason}
         isConnecting={props.isConnecting}
         isEnvironmentUnavailable={props.isEnvironmentUnavailable}
+        isEnvironmentReconnecting={props.isEnvironmentReconnecting}
         isPreparingWorktree={props.isPreparingWorktree}
         hasSendableContent={props.hasSendableContent}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
@@ -1091,6 +1095,8 @@ export interface ChatComposerProps {
     readonly label: string;
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
+  /** The reconnect warning grace has elapsed for the active environment. */
+  environmentReconnectGraceElapsed: boolean;
 
   // Pending approvals / inputs
   activePendingApproval: PendingApproval | null;
@@ -1242,6 +1248,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
     environmentUnavailable,
+    environmentReconnectGraceElapsed,
     activePendingApproval,
     pendingApprovals,
     pendingUserInputs,
@@ -4444,7 +4451,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree ||
     showProviderUnavailable ||
     projectSelectionRequired ||
-    environmentUnavailable !== null ||
+    shouldEnvironmentExpandComposerChrome({
+      phase: environmentUnavailable?.connection.phase ?? null,
+      reconnectGraceElapsed: environmentReconnectGraceElapsed,
+    }) ||
     composerSubmissionError !== null ||
     providerInputSubmissionError !== null ||
     hasImageAttachmentAttention;
@@ -5831,10 +5841,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               sendDisabledReason={sendDisabledReason}
                               isConnecting={isConnecting}
                               isEnvironmentUnavailable={
-                                environmentUnavailable !== null ||
-                                noProviderAvailable ||
-                                projectSelectionRequired
+                                noProviderAvailable || projectSelectionRequired
                               }
+                              isEnvironmentReconnecting={environmentUnavailable !== null}
                               isPreparingWorktree={false}
                               hasSendableContent={false}
                               preserveComposerFocusOnPointerDown
@@ -6417,13 +6426,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 ? "Enable a provider in Settings to send a message"
                                 : COMPOSER_PLACEHOLDER
                     }
-                    disabled={
-                      isConnecting ||
-                      isComposerApprovalState ||
-                      projectSelectionRequired ||
-                      isChoiceOnlyPendingQuestion ||
-                      activePendingIsResponding
-                    }
+                    // Typing is never blocked by a missing workspace: while
+                    // the shell rehydrates after a reconnect the draft has no
+                    // project for a moment, and a read-only editor would drop
+                    // keystrokes. Sending still requires a workspace.
+                    disabled={isComposerPromptEditorDisabled({
+                      isConnecting,
+                      isComposerApprovalState,
+                      isChoiceOnlyPendingQuestion,
+                      activePendingIsResponding,
+                    })}
                   />
                 </ComposerContextActionsContext>
                 {isComposerResting ? collapsedComposerImagePreviews : null}
@@ -6441,11 +6453,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={false}
                       hasSendableContent={false}
                       preserveComposerFocusOnPointerDown
@@ -6548,11 +6557,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={isPreparingWorktree}
                       hasSendableContent={composerSendState.hasSendableContent}
                       preserveComposerFocusOnPointerDown={isMobileViewport || isComposerResting}

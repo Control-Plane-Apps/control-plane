@@ -469,6 +469,66 @@ export function resolveChatConnectionNotice(input: {
   }
 }
 
+/**
+ * What a submit does while the thread's environment is not connected. The
+ * live draft goes into the message queue, which flushes on its own once the
+ * environment reconnects (see queueSendGate). A queued message being flushed
+ * stays where it is until then, and a direct annotation stays attached to the
+ * draft. Nothing typed is ever rejected or lost.
+ */
+export type EnvironmentUnavailableSubmitAction = "send" | "queue" | "hold";
+
+export function resolveEnvironmentUnavailableSubmit(input: {
+  readonly environmentUnavailable: boolean;
+  readonly isQueuedMessage: boolean;
+  readonly hasDirectAnnotation: boolean;
+}): EnvironmentUnavailableSubmitAction {
+  if (!input.environmentUnavailable) return "send";
+  if (input.isQueuedMessage || input.hasDirectAnnotation) return "hold";
+  return "queue";
+}
+
+/**
+ * Whether the environment state should hold the composer's expanded chrome
+ * open. A short reconnect or sync flips the phase back and forth; until the
+ * reconnect warning grace elapses it must not resize the composer.
+ */
+export function shouldEnvironmentExpandComposerChrome(input: {
+  readonly phase: EnvironmentConnectionPhase | null;
+  readonly reconnectGraceElapsed: boolean;
+}): boolean {
+  switch (input.phase) {
+    case null:
+    case "connected":
+      return false;
+    case "connecting":
+    case "reconnecting":
+      return input.reconnectGraceElapsed;
+    default:
+      return true;
+  }
+}
+
+/**
+ * The prompt editor is read-only only for states that really cannot take
+ * text. A missing workspace is not one of them: the draft briefly has no
+ * project while the shell rehydrates after a reconnect, and a read-only
+ * editor would drop what the user types.
+ */
+export function isComposerPromptEditorDisabled(input: {
+  readonly isConnecting: boolean;
+  readonly isComposerApprovalState: boolean;
+  readonly isChoiceOnlyPendingQuestion: boolean;
+  readonly activePendingIsResponding: boolean;
+}): boolean {
+  return (
+    input.isConnecting ||
+    input.isComposerApprovalState ||
+    input.isChoiceOnlyPendingQuestion ||
+    input.activePendingIsResponding
+  );
+}
+
 export function scheduleEnvironmentReconnectWarning(showWarning: () => void): () => void {
   const timeoutId = globalThis.setTimeout(showWarning, ENVIRONMENT_RECONNECT_WARNING_GRACE_MS);
   return () => globalThis.clearTimeout(timeoutId);

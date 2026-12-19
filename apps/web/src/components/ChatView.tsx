@@ -496,6 +496,7 @@ import {
   resolveChatConnectionNotice,
   latestTurnStartFailureId,
   scheduleEnvironmentReconnectWarning,
+  resolveEnvironmentUnavailableSubmit,
   hasServerAcknowledgedLocalDispatch,
   isBranchMismatchDismissedForSession,
   shouldDockDraftHeroForSubmission,
@@ -7901,7 +7902,19 @@ export default function ChatView(props: ChatViewProps) {
       });
       return;
     }
-    if (activeEnvironmentUnavailable) {
+    // While the environment reconnects, the live draft is queued instead of
+    // rejected; queueSendGate flushes it once the environment is back.
+    const environmentUnavailableSubmit = resolveEnvironmentUnavailableSubmit({
+      environmentUnavailable: activeEnvironmentUnavailable,
+      isQueuedMessage: queuedMessage !== undefined,
+      hasDirectAnnotation: directAnnotation !== undefined,
+    });
+    if (environmentUnavailableSubmit === "hold") {
+      notifyDirectAnnotationAttached();
+      return;
+    }
+    const queueUntilReconnected = environmentUnavailableSubmit === "queue";
+    const rejectWhileReconnecting = () => {
       const toastSlot = environmentUnavailableSendToastSlotRef.current;
       environmentUnavailableSendToastSlotRef.current =
         (toastSlot + 1) % ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE;
@@ -7913,8 +7926,7 @@ export default function ChatView(props: ChatViewProps) {
         }),
         id: `chat-send-environment-unavailable:${toastSlot}`,
       });
-      return;
-    }
+    };
     if (activePendingProgress) {
       // A queued message waits until the question is answered; it must not
       // be submitted as the answer.
@@ -7926,11 +7938,19 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const sendCtx = composerRef.current?.getSendContext();
-    if (!sendCtx?.providerAvailable) {
+    // The provider catalog can be missing while reconnecting. A queued draft
+    // checks the provider again when it is flushed.
+    if (!sendCtx || (!sendCtx.providerAvailable && !queueUntilReconnected)) {
       notifyDirectAnnotationAttached();
       return;
     }
     const multipleModelSelections = queuedMessage ? null : sendCtx.multipleModelSelections;
+    // A queued message is sent later with the composer's single model, so a
+    // multiple-model start cannot wait in the queue.
+    if (queueUntilReconnected && multipleModelSelections !== null) {
+      rejectWhileReconnecting();
+      return;
+    }
     if (
       multipleModelSelections !== null &&
       serverConfig?.environment.capabilities.requiredWorktreeBootstrap !== true
@@ -8033,6 +8053,10 @@ export default function ChatView(props: ChatViewProps) {
         ? parseCodexFeedbackCommand(trimmed)
         : null;
     if (feedbackCommand && !queuedMessage && multipleModelSelections === null) {
+      if (queueUntilReconnected) {
+        rejectWhileReconnecting();
+        return;
+      }
       if (!isServerThread || activeThread.session === null) {
         toastManager.add(
           stackedThreadToast({
@@ -8119,6 +8143,11 @@ export default function ChatView(props: ChatViewProps) {
       composerImages.length === 0 &&
       composerFiles.length === 0
     ) {
+      // A plan follow-up answers the plan in place; it is not a queueable turn.
+      if (queueUntilReconnected) {
+        rejectWhileReconnecting();
+        return;
+      }
       const resolvedFollowUp = resolvePlanFollowUpSubmission({
         draftText: promptForSend,
         planMarkdown: activeProposedPlan.planMarkdown,
@@ -8232,9 +8261,10 @@ export default function ChatView(props: ChatViewProps) {
     if (
       !queuedMessage &&
       !directAnnotation &&
-      phase === "running" &&
       activeThreadKey &&
-      (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")
+      (queueUntilReconnected ||
+        (phase === "running" &&
+          (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")))
     ) {
       const queuedPrompt = withReplyHeaders(promptForSend);
       if (composerRef.current?.validateProviderInput(queuedPrompt) === false) {
@@ -8261,6 +8291,16 @@ export default function ChatView(props: ChatViewProps) {
       composerTerminalContextsRef.current = [];
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
+      if (queueUntilReconnected) {
+        toastManager.add({
+          ...stackedThreadToast({
+            type: "info",
+            title: "Message queued",
+            description: "It sends automatically once the environment reconnects.",
+          }),
+          id: "chat-send-queued-until-reconnected",
+        });
+      }
       return;
     }
     const threadIdForSend = activeThread.id;
@@ -10959,6 +10999,7 @@ export default function ChatView(props: ChatViewProps) {
                                 : undefined
                             }
                             environmentUnavailable={activeEnvironmentUnavailableState}
+                            environmentReconnectGraceElapsed={reconnectWarningGraceElapsed}
                             activePendingApproval={activePendingApproval}
                             pendingApprovals={pendingApprovals}
                             pendingUserInputs={pendingUserInputs}
