@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveBrowserAddress } from "@t3tools/shared/browserAddress";
 
 import { buildAddressSuggestions, splitMatch } from "./addressSuggestions";
-import { splitCompletion, withSearchSuggestions } from "./addressSuggestions";
+import { appendAskText, splitCompletion, withSearchSuggestions } from "./addressSuggestions";
 
 const history = [
   { url: "http://localhost:3000/settings/booking", title: "Booking settings" },
@@ -127,5 +127,22 @@ describe("splitCompletion", () => {
       prefix: "weather in boise",
       completion: "",
     });
+  });
+});
+
+describe("appendAskText", () => {
+  it("starts an empty draft with the asked text", () => {
+    expect(appendAskText("", "book")).toBe("book");
+    expect(appendAskText("  \n ", "book")).toBe("book");
+  });
+
+  it("follows a draft after one space", () => {
+    expect(appendAskText("Look at", "book")).toBe("Look at book");
+    expect(appendAskText("Look at   ", "book")).toBe("Look at book");
+  });
+
+  it("starts a new line when the draft ends a line, without a blank line", () => {
+    expect(appendAskText("First idea\n", "book")).toBe("First idea\nbook");
+    expect(appendAskText("First idea\n\n  ", "book")).toBe("First idea\nbook");
   });
 });
