@@ -55,7 +55,10 @@ import {
   browserDefaultOpenViewport,
   resolveBrowserDefaults,
 } from "~/browser/browserDefaults";
-import { runBrowserViewportMutation } from "~/browser/browserViewportActions";
+import {
+  beginAgentBrowserViewport,
+  runBrowserViewportMutation,
+} from "~/browser/browserViewportActions";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { isElectron } from "~/env";
 import { useEnvironments } from "~/state/environments";
@@ -75,7 +78,6 @@ import {
 } from "./previewAutomationErrors";
 import {
   explicitlySuppressesPreviewMiniPlayer,
-  previewAutomationDefaultViewport,
   previewAutomationOpenNeedsOverlay,
   shouldAutoShowPreviewForAutomationUse,
   shouldOpenPreviewMiniPlayer,
@@ -495,38 +497,6 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
               readThreadPreviewState(threadRef).serverEpoch,
               activeTabId,
             );
-            if (activeSnapshot) {
-              const defaultViewport = previewAutomationDefaultViewport(
-                reusedExistingTab,
-                activeSnapshot,
-              );
-              if (defaultViewport) {
-                const resizeResult = await runBrowserViewportMutation(
-                  activeRuntimeTabId,
-                  async () => {
-                    assertPreviewRuntimeCurrent(
-                      threadRef,
-                      activeTabId,
-                      activeRuntimeTabId,
-                      request,
-                    );
-                    return await resize({
-                      environmentId,
-                      input: {
-                        threadId: request.threadId,
-                        tabId: activeTabId,
-                        viewport: defaultViewport,
-                      },
-                    });
-                  },
-                );
-                if (resizeResult._tag === "Failure") {
-                  return raiseAtomCommandFailure(resizeResult);
-                }
-                activeSnapshot = resizeResult.value;
-                updatePreviewServerSnapshot(threadRef, resizeResult.value);
-              }
-            }
             const shouldPresentPreview = shouldOpenPreviewMiniPlayer(
               input,
               (await resolveBrowserDefaults()).autoShowFloatingPreview,
@@ -613,81 +583,89 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
             const ready = await requireReadyTab();
             const input = request.input as PreviewAutomationResizeInput;
             const setting = resolvePreviewViewport(input);
-            const applied = await runBrowserViewportMutation(ready.runtimeTabId, async () => {
-              const operationState = assertPreviewRuntimeCurrent(
-                threadRef,
-                ready.tabId,
-                ready.runtimeTabId,
-                request,
-              );
-              const previousSetting =
-                operationState.sessions[ready.tabId]?.viewport ?? FILL_PREVIEW_VIEWPORT;
-              const result = await resize({
-                environmentId,
-                input: {
-                  threadId: request.threadId,
-                  tabId: ready.tabId,
-                  viewport: setting,
-                },
-              });
-              if (result._tag === "Failure") {
-                return raiseAtomCommandFailure(result);
-              }
-              updatePreviewServerSnapshot(threadRef, result.value);
-              return {
-                previousSetting,
-                serverEpoch: operationState.serverEpoch,
-              };
-            });
-            let viewport: PreviewRenderedViewportSize;
+            // The agent's size is for its own hidden or floating use; the
+            // user's size comes back when they open the tab in the panel.
+            let endAgentViewport: (() => void) | undefined;
             try {
-              viewport = await waitForRenderedViewport(
-                threadRef,
-                ready.tabId,
-                ready.runtimeTabId,
-                setting,
-                input.timeoutMs ?? request.timeoutMs,
-                {
-                  requestId: request.requestId,
-                  operation: request.operation,
+              const applied = await runBrowserViewportMutation(ready.runtimeTabId, async () => {
+                const operationState = assertPreviewRuntimeCurrent(
+                  threadRef,
+                  ready.tabId,
+                  ready.runtimeTabId,
+                  request,
+                );
+                const previousSetting =
+                  operationState.sessions[ready.tabId]?.viewport ?? FILL_PREVIEW_VIEWPORT;
+                endAgentViewport = beginAgentBrowserViewport(ready.runtimeTabId, previousSetting);
+                const result = await resize({
                   environmentId,
-                  threadId: request.threadId,
-                },
-              );
-            } catch (cause) {
-              await runBrowserViewportMutation(ready.runtimeTabId, async () => {
-                const latestState = readThreadPreviewState(threadRef);
-                const latestSetting =
-                  latestState.sessions[ready.tabId]?.viewport ?? FILL_PREVIEW_VIEWPORT;
-                if (
-                  shouldRollbackPreviewViewport(
-                    applied.previousSetting,
-                    setting,
-                    latestSetting,
-                    applied.serverEpoch,
-                    latestState.serverEpoch,
-                  )
-                ) {
-                  const rollback = await resize({
-                    environmentId,
-                    input: {
-                      threadId: request.threadId,
-                      tabId: ready.tabId,
-                      viewport: applied.previousSetting,
-                    },
-                  });
-                  if (rollback._tag !== "Failure") {
-                    updatePreviewServerSnapshot(threadRef, rollback.value);
-                  }
+                  input: {
+                    threadId: request.threadId,
+                    tabId: ready.tabId,
+                    viewport: setting,
+                  },
+                });
+                if (result._tag === "Failure") {
+                  return raiseAtomCommandFailure(result);
                 }
+                updatePreviewServerSnapshot(threadRef, result.value);
+                return {
+                  previousSetting,
+                  serverEpoch: operationState.serverEpoch,
+                };
               });
-              throw cause;
+              let viewport: PreviewRenderedViewportSize;
+              try {
+                viewport = await waitForRenderedViewport(
+                  threadRef,
+                  ready.tabId,
+                  ready.runtimeTabId,
+                  setting,
+                  input.timeoutMs ?? request.timeoutMs,
+                  {
+                    requestId: request.requestId,
+                    operation: request.operation,
+                    environmentId,
+                    threadId: request.threadId,
+                  },
+                );
+              } catch (cause) {
+                await runBrowserViewportMutation(ready.runtimeTabId, async () => {
+                  const latestState = readThreadPreviewState(threadRef);
+                  const latestSetting =
+                    latestState.sessions[ready.tabId]?.viewport ?? FILL_PREVIEW_VIEWPORT;
+                  if (
+                    shouldRollbackPreviewViewport(
+                      applied.previousSetting,
+                      setting,
+                      latestSetting,
+                      applied.serverEpoch,
+                      latestState.serverEpoch,
+                    )
+                  ) {
+                    const rollback = await resize({
+                      environmentId,
+                      input: {
+                        threadId: request.threadId,
+                        tabId: ready.tabId,
+                        viewport: applied.previousSetting,
+                      },
+                    });
+                    if (rollback._tag !== "Failure") {
+                      updatePreviewServerSnapshot(threadRef, rollback.value);
+                    }
+                  }
+                });
+                throw cause;
+              }
+              return {
+                tabId: ready.tabId,
+                setting,
+                viewport,
+              } satisfies PreviewAutomationResizeResult;
+            } finally {
+              endAgentViewport?.();
             }
-            return {
-              tabId: ready.tabId,
-              setting,
-              viewport,
-            } satisfies PreviewAutomationResizeResult;
           }
           case "setColorScheme": {
             const ready = await requireReadyTab();

@@ -1,4 +1,7 @@
+import type { PreviewViewportSetting } from "@t3tools/contracts";
+
 import type { BrowserSurfaceRect } from "./browserSurfaceStore";
+import { DEFAULT_HIDDEN_BROWSER_VIEWPORT } from "./browserViewportLayout";
 
 export interface HostedBrowserWebviewSize {
   readonly width: number;
@@ -72,4 +75,22 @@ export function resolveHostedBrowserWebviewWrapperStyle(input: {
     pointerEvents: "none",
     visibility: keepPaintableWhenInactive ? "visible" : "hidden",
   };
+}
+
+/**
+ * Size a tab renders at while it is hidden, which is what agents screenshot.
+ * A fixed size wins; in fill mode the last presented size is reused, and a tab
+ * nothing has ever sized gets a steady desktop default.
+ */
+export function resolveHostedBrowserHiddenSize(input: {
+  readonly viewport: PreviewViewportSetting;
+  readonly zoomFactor: number;
+  readonly lastContentSize: HostedBrowserWebviewSize | null;
+  readonly lastRect: HostedBrowserWebviewSize | null;
+}): HostedBrowserWebviewSize {
+  const { viewport, zoomFactor, lastContentSize, lastRect } = input;
+  if (viewport._tag !== "fill") {
+    return { width: viewport.width * zoomFactor, height: viewport.height * zoomFactor };
+  }
+  return lastContentSize ?? lastRect ?? DEFAULT_HIDDEN_BROWSER_VIEWPORT;
 }

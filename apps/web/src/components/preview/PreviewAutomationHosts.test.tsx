@@ -188,6 +188,32 @@ describe("PreviewAutomationHosts open", () => {
     expect(mocks.setClientSettings).not.toHaveBeenCalled();
   });
 
+  it("leaves an agent-opened tab in fill so it fills the panel when the user opens it", async () => {
+    const fillSnapshot: PreviewSessionSnapshot = { ...snapshot, viewport: { _tag: "fill" } };
+    mocks.getClientSettings.mockResolvedValue({
+      ...savedSettings,
+      browserDefaultViewport: { _tag: "fill" },
+    });
+    mocks.open.mockResolvedValueOnce(AsyncResult.success(fillSnapshot));
+    const response = deferred<PreviewAutomationResponse>();
+    mocks.respond.mockImplementationOnce(async ({ input }) => response.resolve(input));
+
+    await act(async () => {
+      appAtomRegistry.set(requestsAtom, AsyncResult.success(requestEvent));
+      await response.promise;
+    });
+
+    await expect(response.promise).resolves.toMatchObject({ ok: true });
+    expect(mocks.open).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: { threadId, viewport: { _tag: "fill" }, profileId: "work" },
+    });
+    // No 1280 x 800 resize: hidden tabs get that size from the webview host
+    // without it ever becoming the tab's saved size.
+    expect(mocks.resize).not.toHaveBeenCalled();
+    expect(readThreadPreviewState(threadRef).snapshot?.viewport).toEqual({ _tag: "fill" });
+  });
+
   it("reports a settings read failure without opening a tab", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     mocks.getClientSettings.mockRejectedValueOnce(new Error("Settings read failed"));
