@@ -2429,7 +2429,8 @@ const make = Effect.gen(function* () {
 
                   // Prune old non-handoff, non-unresolved-user-input, non-suppression activities.
                   // Busy pinned threads keep every projection row.
-                  while (!threadMoreRemaining && !eventsOnly) {
+                  while (!threadMoreRemaining) {
+                    if (eventsOnly) break;
                     const oldActivities = yield* sql<{ readonly activityId: string }>`
                       SELECT a.activity_id AS "activityId"
                       FROM projection_thread_activities AS a
