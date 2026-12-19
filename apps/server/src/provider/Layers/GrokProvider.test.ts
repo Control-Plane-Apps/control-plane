@@ -329,11 +329,11 @@ describe("buildInitialGrokProviderSnapshot", () => {
     }),
   );
 
-  it.effect("returns a disabled snapshot by default — Grok is opt-in", () =>
+  it.effect("returns an enabled snapshot by default", () =>
     Effect.gen(function* () {
       const snapshot = yield* buildInitialGrokProviderSnapshot(decodeGrokSettings({}));
-      expect(snapshot.enabled).toBe(false);
-      expect(snapshot.status).toBe("disabled");
+      expect(snapshot.enabled).toBe(true);
+      expect(snapshot.status).not.toBe("disabled");
     }),
   );
 

@@ -73,7 +73,8 @@ const startupDependencies = Layer.mergeAll(
   Layer.mock(Keybindings.Keybindings)({
     start: Effect.void,
   }),
-  ServerSettings.layerTest(),
+  // Startup auto-pull needs a real Git driver; these tests cover session recovery.
+  ServerSettings.layerTest({ defaultAutoPull: false }),
   Layer.succeed(OrchestrationReactor.OrchestrationReactor, {
     start: () => Effect.void,
   }),
@@ -460,6 +461,7 @@ it.effect.each(["opt-in desktop restart", "marked remote update"] as const)(
           Effect.provide(
             ServerSettings.layerTest({
               continueThreadsAfterServerUpdate: restart === "opt-in desktop restart",
+              defaultAutoPull: false,
             }),
           ),
         );
