@@ -9,7 +9,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { PillNotice } from "../../components/PillNotice";
-import { cn } from "../../lib/cn";
 
 // Fork-owned. Small pieces shared by the Tasks and Status screens.
 
@@ -203,33 +202,21 @@ export function TaskChip(props: {
 }
 
 /**
- * Parts-Spec section label: 15/20 regular grey with its count; red only for
- * Late. `trailing` sits at the right edge (Upcoming's date).
+ * Parts-Spec section label: 15/20 regular grey with its count. `trailing`
+ * sits at the right edge (Upcoming's date). Tasks use no red anywhere.
  */
 export function SectionLabel(props: {
   readonly children: ReactNode;
   readonly count?: number;
-  readonly tone?: "muted" | "late";
   readonly trailing?: ReactNode;
 }) {
-  const palette = useTaskPalette();
-  const late = props.tone === "late";
   return (
     <View className="flex-row items-center gap-1.5 px-5 pb-1">
-      <Text
-        accessibilityRole="header"
-        className={cn("text-detail", !late && "text-settings-section-title")}
-        style={late ? { color: palette.overdue } : undefined}
-      >
+      <Text accessibilityRole="header" className="text-detail text-settings-section-title">
         {props.children}
       </Text>
       {props.count !== undefined && props.count > 0 ? (
-        <Text
-          className={cn("text-detail tabular-nums", !late && "text-foreground-muted")}
-          style={late ? { color: palette.overdue } : undefined}
-        >
-          {props.count}
-        </Text>
+        <Text className="text-detail tabular-nums text-foreground-muted">{props.count}</Text>
       ) : null}
       {props.trailing !== undefined ? <View className="ml-auto">{props.trailing}</View> : null}
     </View>

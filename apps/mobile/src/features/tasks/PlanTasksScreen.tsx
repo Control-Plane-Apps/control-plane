@@ -512,29 +512,17 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     case "today": {
       title = formatTaskDayTitle(today);
       const open = visible(todayTasks(listTasks, today));
-      // By date, not status: a late row just checked off keeps its place.
+      // Tasks-Today: one flat list. Late tasks sit at the top with their date
+      // in grey, then today's. By date, not status: a late row just checked
+      // off keeps its place.
       const isLate = (task: Task) => task.home.kind === "date" && task.home.date < today;
-      const late = open.filter(isLate);
-      const dueToday = open.filter((task) => !isLate(task));
+      const ordered = [...open.filter(isLate), ...open.filter((task) => !isLate(task))];
       const proposals = visible(proposedTasksForView(tasks, "today", today));
       const done = visible(completedToday(tasks, today));
       completedCount = done.length;
       content = (
         <>
-          {late.length > 0 ? (
-            <View>
-              <SectionLabel tone="late" count={late.length}>
-                Late
-              </SectionLabel>
-              {renderList(late, { reorderable: true })}
-            </View>
-          ) : null}
-          {dueToday.length > 0 ? (
-            <View>
-              <SectionLabel count={dueToday.length}>Today</SectionLabel>
-              {renderList(dueToday, { reorderable: true })}
-            </View>
-          ) : null}
+          {ordered.length > 0 ? <View>{renderList(ordered, { reorderable: true })}</View> : null}
           {open.length === 0 && proposals.length === 0 && tasks.length > 0 ? (
             <View className="items-center gap-1 pt-28">
               <Text className="pb-3 text-[17px] text-foreground-muted">
