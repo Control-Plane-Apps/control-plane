@@ -323,8 +323,15 @@ export const AgentMachineActivity = Schema.Struct({
     ),
   ),
   availableBytes: Schema.optionalKey(NonNegativeInt),
+  totalMemoryBytes: Schema.optionalKey(NonNegativeInt),
   reservedBytes: Schema.optionalKey(NonNegativeInt),
   cpuCount: Schema.optionalKey(PositiveInt),
+  cpuUtilization: Schema.optionalKey(
+    Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  ),
+  diskAvailableBytes: Schema.optionalKey(NonNegativeInt),
+  diskIoBytesPerSecond: Schema.optionalKey(NonNegativeInt),
+  memoryTight: Schema.optionalKey(Schema.Boolean),
   resourcesSampledAt: Schema.optionalKey(NonNegativeInt),
   reason: Schema.optionalKey(Schema.String),
 });

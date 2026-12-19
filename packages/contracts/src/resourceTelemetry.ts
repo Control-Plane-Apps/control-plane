@@ -1,7 +1,7 @@
-import { AgentCapacityWait } from "./agentPlacement.ts";
+import { AgentCapacityWait, AgentMachineStatusKind } from "./agentPlacement.ts";
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { HostPowerSnapshot } from "./background.ts";
 import { DesktopUpdateStateSchema } from "./ipc.ts";
 
@@ -15,8 +15,53 @@ export const HostResourcesSnapshot = Schema.Struct({
   cpuCount: NonNegativeInt,
   availableMemoryBytes: NonNegativeInt,
   totalMemoryBytes: NonNegativeInt,
+  platform: Schema.optionalKey(Schema.String),
+  arch: Schema.optionalKey(Schema.String),
+  diskTotalBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  diskAvailableBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  diskUsedPercent: Schema.optionalKey(
+    Schema.NullOr(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
+  ),
+  diskMount: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  diskIoBytesPerSecond: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  memoryTight: Schema.optionalKey(Schema.Boolean),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
+
+export const FleetResourcesInput = Schema.Struct({
+  /** Bypass the short server cache and poll local and linked machines immediately. */
+  fresh: Schema.optionalKey(Schema.Boolean),
+});
+export type FleetResourcesInput = typeof FleetResourcesInput.Type;
+
+/** Whole-machine resource and agent-load snapshot for one host in the fleet. */
+export const FleetMachineResources = Schema.Struct({
+  /** `"local"` for this machine, or the linked machine's environment id. */
+  id: Schema.String,
+  environmentId: Schema.optionalKey(Schema.String),
+  label: Schema.String,
+  isLocal: Schema.Boolean,
+  enabled: Schema.Boolean,
+  status: AgentMachineStatusKind,
+  statusDetail: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** Latest host resource snapshot, or null when never observed / unavailable. */
+  resources: Schema.NullOr(HostResourcesSnapshot),
+  /** True when `resources` is non-null and served from fallback cache or older than freshness threshold. */
+  resourcesStale: Schema.Boolean,
+  /** ISO timestamp of the last successful contact, or null if never seen. */
+  lastSeenAt: Schema.NullOr(IsoDateTime),
+  /** Active native running agents (live provider session / active turn) on this machine. */
+  runningAgents: Schema.NullOr(NonNegativeInt),
+  /** Agents currently held back waiting for capacity on this machine. */
+  waitingAgents: NonNegativeInt,
+});
+export type FleetMachineResources = typeof FleetMachineResources.Type;
+
+export const FleetResourcesSnapshot = Schema.Struct({
+  sampledAt: NonNegativeInt,
+  machines: Schema.Array(FleetMachineResources),
+});
+export type FleetResourcesSnapshot = typeof FleetResourcesSnapshot.Type;
 
 export const ResourceTelemetryIoSemantics = Schema.Literals([
   "storage",

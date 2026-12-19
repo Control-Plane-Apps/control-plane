@@ -33,36 +33,16 @@ export function buildNativeReport(
   }
 
   const visible = new Map<string, HomeProject>();
-  const excluded = new Set<string>();
   for (const project of peerSnapshot.projects) {
     const home = homes.get(project.id);
-    if (!home || project.assistant?.retiredAt != null) continue;
-    visible.set(project.id, home);
-    if (project.assistant) excluded.add(project.assistant.coordinatorThreadId);
-    for (const mirror of project.remoteAgents ?? []) excluded.add(mirror.threadId);
+    if (home && project.assistant?.retiredAt == null) visible.set(project.id, home);
   }
   if (visible.size === 0) return undefined;
 
   const agents: NativeAgent[] = [];
-  for (const thread of peerSnapshot.threads) {
+  for (const thread of nativeRunningThreads(peerSnapshot)) {
     const home = visible.get(thread.projectId);
-    if (
-      !home ||
-      excluded.has(thread.id) ||
-      thread.archivedAt != null ||
-      thread.hasPendingApprovals ||
-      thread.hasPendingUserInput ||
-      thread.latestTurn?.state !== "running" ||
-      thread.latestTurn.completedAt != null ||
-      (thread.session != null &&
-        thread.session.status !== "running" &&
-        thread.session.status !== "starting") ||
-      (thread.session?.activeTurnId != null &&
-        thread.session.activeTurnId !== thread.latestTurn.turnId)
-    ) {
-      continue;
-    }
-    excluded.add(thread.id);
+    if (!home) continue;
     agents.push({
       projectId: home.id,
       projectName: home.title,
@@ -79,4 +59,35 @@ export function buildNativeReport(
       peerProjectId,
     })),
   };
+}
+
+export function* nativeRunningThreads(peerSnapshot: OrchestrationShellSnapshot) {
+  const visible = new Set<string>();
+  const excluded = new Set<string>();
+  for (const project of peerSnapshot.projects) {
+    if (project.assistant?.retiredAt != null) continue;
+    visible.add(project.id);
+    if (project.assistant) excluded.add(project.assistant.coordinatorThreadId);
+    for (const mirror of project.remoteAgents ?? []) excluded.add(mirror.threadId);
+  }
+  for (const thread of peerSnapshot.threads) {
+    if (
+      !visible.has(thread.projectId) ||
+      excluded.has(thread.id) ||
+      thread.archivedAt != null ||
+      thread.hasPendingApprovals ||
+      thread.hasPendingUserInput ||
+      thread.latestTurn?.state !== "running" ||
+      thread.latestTurn.completedAt != null ||
+      (thread.session != null &&
+        thread.session.status !== "running" &&
+        thread.session.status !== "starting") ||
+      (thread.session?.activeTurnId != null &&
+        thread.session.activeTurnId !== thread.latestTurn.turnId)
+    ) {
+      continue;
+    }
+    excluded.add(thread.id);
+    yield thread;
+  }
 }

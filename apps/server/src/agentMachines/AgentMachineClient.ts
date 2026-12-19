@@ -367,17 +367,24 @@ export function freshPeerResources(
   return {
     ...(waits?.length ? { capacityWaits: waits } : {}),
     availableBytes: sample.availableMemoryBytes,
+    totalMemoryBytes: sample.totalMemoryBytes,
     resourcesSampledAt: sample.sampledAt,
     ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
+    ...(sample.cpuUtilization !== null ? { cpuUtilization: sample.cpuUtilization } : {}),
+    ...(sample.diskAvailableBytes != null ? { diskAvailableBytes: sample.diskAvailableBytes } : {}),
+    ...(sample.diskIoBytesPerSecond != null
+      ? { diskIoBytesPerSecond: sample.diskIoBytesPerSecond }
+      : {}),
+    ...(sample.memoryTight !== undefined ? { memoryTight: sample.memoryTight } : {}),
   };
 }
 
-/** Keep the ticket exchange and scoped socket inside one optional check budget. */
-export const fetchPeerHostResources = (
+const fetchPeerHostResourcesRaw = (
   baseUrl: string,
   token: string,
-  projects: MatchedProjects = [],
-) =>
+  input: { readonly waitProjects?: ReadonlyArray<string> },
+  timeout: Duration.Duration,
+): Effect.Effect<HostResourcesSnapshot, PeerError, HttpClient.HttpClient> =>
   call(
     Effect.gen(function* () {
       const client = yield* makeClient(baseUrl);
@@ -391,19 +398,39 @@ export const fetchPeerHostResources = (
         ),
         Layer.provide(RpcSerialization.layerJson),
       );
-      const sample = yield* RpcClient.make(WsRpcGroup).pipe(
-        Effect.flatMap((rpc) =>
-          rpc[WS_METHODS.serverGetHostResources]({
-            waitProjects: projects.map((p) => p.peerProjectId),
-          }),
-        ),
+      return yield* RpcClient.make(WsRpcGroup).pipe(
+        Effect.flatMap((rpc) => rpc[WS_METHODS.serverGetHostResources](input)),
         Effect.provide(protocol),
         Effect.scoped,
       );
-      return freshPeerResources(sample, yield* Clock.currentTimeMillis, projects);
     }),
+    timeout,
+  );
+
+/** Read a linked peer's whole-host resource snapshot for fleet monitoring. */
+export const fetchPeerHostResourcesSnapshot = (
+  baseUrl: string,
+  token: string,
+): Effect.Effect<HostResourcesSnapshot, PeerError, HttpClient.HttpClient> =>
+  fetchPeerHostResourcesRaw(baseUrl, token, {}, PEER_REQUEST_TIMEOUT);
+
+/** Keep the ticket exchange and scoped socket inside one optional check budget. */
+export const fetchPeerHostResources = (
+  baseUrl: string,
+  token: string,
+  projects: MatchedProjects = [],
+) =>
+  fetchPeerHostResourcesRaw(
+    baseUrl,
+    token,
+    { waitProjects: projects.map((p) => p.peerProjectId) },
     Duration.seconds(1),
-  ).pipe(Effect.catch(() => Effect.succeed(undefined)));
+  ).pipe(
+    Effect.flatMap((sample) =>
+      Effect.map(Clock.currentTimeMillis, (now) => freshPeerResources(sample, now, projects)),
+    ),
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
 
 export const fetchPeerShell = (
   baseUrl: string,

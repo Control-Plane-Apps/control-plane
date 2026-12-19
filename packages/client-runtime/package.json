@@ -202,6 +202,10 @@
       "types": "./src/state/usage.ts",
       "default": "./src/state/usage.ts"
     },
+    "./state/fleet-resources": {
+      "types": "./src/state/fleetResources.ts",
+      "default": "./src/state/fleetResources.ts"
+    },
     "./state/server": {
       "types": "./src/state/server.ts",
       "default": "./src/state/server.ts"

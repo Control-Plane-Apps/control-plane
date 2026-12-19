@@ -29,6 +29,7 @@ import {
   type AgentMachinesInput,
   type AgentMachinesResult,
   type AgentMachineStatus,
+  type HostResourcesSnapshot,
   type OrchestrationShellSnapshot,
   type OrchestrationThreadDetailSnapshot,
 } from "@t3tools/contracts";
@@ -62,6 +63,7 @@ import {
   fetchPeerDescriptor,
   fetchPeerShell,
   fetchPeerHostResources,
+  fetchPeerHostResourcesSnapshot,
   fetchPeerReadiness,
   fetchHandoffWorkspace,
   fetchHandoffThread,
@@ -150,7 +152,7 @@ export interface AgentMachinesShape {
   /** Cached for a few seconds unless `fresh`; the bridge polls fresh. */
   readonly shell: (
     machineId: string,
-    options?: { readonly fresh?: boolean },
+    options?: { readonly fresh?: boolean; readonly telemetry?: boolean },
   ) => Effect.Effect<OrchestrationShellSnapshot, PeerError>;
   /** Peek only. Reading a title must never trigger a fetch from a peer. */
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
@@ -195,6 +197,11 @@ export interface AgentMachinesShape {
     body: unknown,
     options?: { readonly timeout?: Duration.Duration; readonly fresh?: boolean },
   ) => Effect.Effect<unknown, PeerError>;
+  /** Read a linked peer's whole-host resource snapshot; fails fast while known offline unless fresh. */
+  readonly peerHostResources?: (
+    machineId: string,
+    options?: { readonly fresh?: boolean },
+  ) => Effect.Effect<HostResourcesSnapshot, PeerError>;
   /** The last known health of a linked machine, and when it last answered. */
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
   /**
@@ -252,6 +259,11 @@ export class AgentMachines extends Context.Service<AgentMachines, AgentMachinesS
   "t3/agentMachines/AgentMachines",
 ) {}
 
+export class PeerHostResourcesReader extends Context.Service<
+  PeerHostResourcesReader,
+  typeof fetchPeerHostResources
+>()("t3/agentMachines/AgentMachines/PeerHostResourcesReader") {}
+
 interface Health {
   status: AgentMachineStatus["status"];
   detail?: string;
@@ -262,6 +274,10 @@ interface Health {
 
 const make = Effect.gen(function* () {
   const turnoverReader = Option.getOrUndefined(yield* Effect.serviceOption(TurnoverReader));
+  const readPeerHostResources = Option.getOrElse(
+    yield* Effect.serviceOption(PeerHostResourcesReader),
+    () => fetchPeerHostResources,
+  );
   const projectReadiness = yield* makeProjectReadiness;
   const providers = yield* ProviderRegistry;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -363,7 +379,7 @@ const make = Effect.gen(function* () {
       managerLink: boolean;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity: boolean | "remoteManager" = false,
-    operation: "machine" | "plan" = "machine",
+    operation: "machine" | "plan" | "telemetry" = "machine",
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
@@ -371,7 +387,8 @@ const make = Effect.gen(function* () {
         const config = yield* machineConfig(machineId);
         const stored = yield* readToken(machineId);
         if (Option.isNone(stored)) {
-          yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
+          if (operation !== "telemetry")
+            yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
           return yield* new PeerError({
             kind: "unauthorized",
             detail: "This machine needs to be linked again.",
@@ -386,12 +403,13 @@ const make = Effect.gen(function* () {
               kind: "incompatible",
               detail: "Update Control Plane on this machine to place a manager there.",
             });
-          identities.set(machineId, {
-            verifiedAt: now,
-            statusActions: supportsAssistantStatusActions(descriptor),
-            statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
-            remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
-          });
+          if (operation !== "telemetry")
+            identities.set(machineId, {
+              verifiedAt: now,
+              statusActions: supportsAssistantStatusActions(descriptor),
+              statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+              remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
+            });
         }
         const result = yield* use({
           baseUrl: config.baseUrl,
@@ -414,6 +432,7 @@ const make = Effect.gen(function* () {
         withHttp,
         Effect.tapError((error) =>
           Effect.flatMap(nowMs, (failedAt) => {
+            if (operation === "telemetry") return Effect.void;
             // A local settings fault says nothing about the peer.
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
             // The peer answered: a refusal or deferral says nothing against its liveness.
@@ -483,6 +502,13 @@ const make = Effect.gen(function* () {
           detail: failed.detail ?? "The linked machine is unavailable.",
         });
       }
+      if (options?.telemetry)
+        return yield* withPeer(
+          machineId,
+          ({ baseUrl, token }) => fetchPeerShell(baseUrl, token),
+          false,
+          "telemetry",
+        );
       const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerShell(baseUrl, token),
       ).pipe(
@@ -698,9 +724,7 @@ const make = Effect.gen(function* () {
             shells.set(machineId, { snapshot, atMs });
             lastReports.set(machineId, reportedAt);
             const report = buildNativeReport(homeProjects, snapshot);
-            const resources = report
-              ? yield* fetchPeerHostResources(baseUrl, token, report.projects)
-              : undefined;
+            const resources = yield* readPeerHostResources(baseUrl, token, report?.projects ?? []);
             return { snapshot, atMs, reportedAt, report, resources };
           }),
         ),
@@ -756,10 +780,10 @@ const make = Effect.gen(function* () {
         id: machineId,
         status: "connected",
         lastReportedAt: reportedAt,
-        ...(report
+        ...(report || resources
           ? {
               activity: {
-                ...report.activity,
+                ...(report?.activity ?? { agents: [] }),
                 reportedAt,
                 ...resources,
                 ...(turnover && { turnover }),
@@ -2069,6 +2093,35 @@ const make = Effect.gen(function* () {
         }
         return yield* withPeer(machineId, ({ baseUrl, token }) =>
           postPeerReach(baseUrl, token, body, options?.timeout),
+        );
+      }),
+    peerHostResources: (machineId, options) =>
+      Effect.gen(function* () {
+        const failed = health.get(machineId);
+        const now = yield* nowMs;
+        if (
+          options?.fresh !== true &&
+          failed !== undefined &&
+          failed.status !== "connected" &&
+          now - failed.checkedAtMs < OFFLINE_TTL_MS
+        ) {
+          return yield* new PeerError({
+            kind:
+              failed.status === "needs-relink"
+                ? "unauthorized"
+                : failed.status === "incompatible"
+                  ? "incompatible"
+                  : failed.status === "wrong-environment"
+                    ? "wrong-environment"
+                    : "unreachable",
+            detail: failed.detail ?? "The linked machine is unavailable.",
+          });
+        }
+        return yield* withPeer(
+          machineId,
+          ({ baseUrl, token }) => fetchPeerHostResourcesSnapshot(baseUrl, token),
+          false,
+          "telemetry",
         );
       }),
     healthOf: (machineId) =>
