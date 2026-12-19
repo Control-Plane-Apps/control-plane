@@ -9,7 +9,9 @@ import {
   isSettingsSearchScopeAvailable,
   searchableSetting,
   searchSettings,
+  SETTINGS_NAV_GROUPS,
   SETTINGS_SEARCH_ITEMS,
+  SETTINGS_SECTION_LABELS,
   type SettingsSearchItem,
 } from "./settingsSearch";
 
@@ -229,7 +231,8 @@ describe("searchSettings", () => {
 
   it("ranks keybinding commands after other settings", () => {
     const ids = searchSettings("model").map((item) => item.id);
-    expect(ids[0]).toBe("default-model");
+    // "Model for thread titles" starts with the query, so it now leads.
+    expect(ids.slice(0, 2)).toEqual(["text-generation-model", "default-model"]);
     expect(ids.indexOf("keybinding-modelPicker.toggle")).toBeGreaterThan(
       ids.indexOf("text-generation-model"),
     );
@@ -500,5 +503,20 @@ describe("settings sidebar scope", () => {
     expect(isSettingsOverviewVisible({ machine: "remote" })).toBe(false);
     expect(isSettingsOverviewVisible({ project: "project" })).toBe(true);
     expect(isSettingsOverviewVisible({ project: "project", checkout: "checkout" })).toBe(true);
+  });
+});
+
+describe("settings nav groups", () => {
+  it("lists every section once, in label order, with no Workspace label", () => {
+    const grouped = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths);
+    expect(grouped).toEqual(Object.keys(SETTINGS_SECTION_LABELS));
+    expect(SETTINGS_NAV_GROUPS.map((group) => group.label)).toEqual([
+      "Project",
+      "App",
+      "Agents",
+      "Services",
+      "Data",
+    ]);
+    expect(Object.values(SETTINGS_SECTION_LABELS)).not.toContain("Workspace");
   });
 });

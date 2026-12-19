@@ -84,24 +84,66 @@ export interface SettingsSearchAvailability {
 
 /**
  * Section labels in sidebar order. The sidebar nav and the search-result
- * subtitles both render from this record, so each label exists once.
+ * subtitles both render from this record, so each label exists once. The
+ * Project page is labelled with the Project's own name in the nav; "Project"
+ * is its generic label (search subtitles, command palette).
  */
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
-  "/settings/assistant": "Assistant",
-  "/settings/projects": "Workspace",
+  "/settings/projects": "Project",
   "/settings/general": "General",
   "/settings/appearance": "Appearance",
   "/settings/keybindings": "Keybindings",
   "/settings/snap-shot": "SnapShots",
+  "/settings/assistant": "Assistant",
   "/settings/providers": "Providers",
+  "/settings/memory": "Memory inbox",
+  "/settings/connections": "Connections",
   "/settings/integrations": "Integrations",
   "/settings/source-control": "Source Control",
-  "/settings/storage": "Storage",
-  "/settings/connections": "Connections",
   "/settings/task-sync": "Task Sync",
-  "/settings/memory": "Memory inbox",
+  "/settings/storage": "Storage",
   "/settings/archived": "Archive",
 };
+
+export type SettingsNavGroupId = "project" | "app" | "agents" | "services" | "data";
+
+/**
+ * The settings nav groups (Settings-*.dc.html), in order. The Project group
+ * only appears while the scope is a Project or one of its checkouts.
+ */
+export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
+  readonly id: SettingsNavGroupId;
+  readonly label: string;
+  readonly paths: ReadonlyArray<SettingsPath>;
+}> = [
+  { id: "project", label: "Project", paths: ["/settings/projects"] },
+  {
+    id: "app",
+    label: "App",
+    paths: [
+      "/settings/general",
+      "/settings/appearance",
+      "/settings/keybindings",
+      "/settings/snap-shot",
+    ],
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    paths: ["/settings/assistant", "/settings/providers", "/settings/memory"],
+  },
+  {
+    id: "services",
+    label: "Services",
+    paths: [
+      "/settings/connections",
+      "/settings/integrations",
+      "/settings/source-control",
+      "/settings/task-sync",
+    ],
+  },
+  { id: "data", label: "Data", paths: ["/settings/storage", "/settings/archived"] },
+];
 
 /** Anchor id of the first row bound to `command` on the Keybindings page. */
 export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
@@ -154,16 +196,16 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "project-defaults",
-    title: "Workspace defaults and overrides",
+    title: "Project defaults and overrides",
     to: "/settings/general",
     scope: "project-defaults",
     searchTerms: ["model workspace environments workspaces projects inheritance checkout"],
   },
   {
     id: "project-overview",
-    title: "Workspace overview",
+    title: "Project overview",
     to: "/settings/projects",
-    searchTerms: ["project name icon emoji image checkout remove delete"],
+    searchTerms: ["project name icon emoji image checkout remove delete workspace overview"],
   },
   {
     id: "default-model",
@@ -233,9 +275,9 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "project-grouping",
-    title: "Workspace grouping",
+    title: "Project grouping",
     to: "/settings/general",
-    searchTerms: ["project combine matching repositories environments sidebar"],
+    searchTerms: ["workspace grouping project combine matching repositories environments sidebar"],
   },
   {
     id: "auto-settle-inactive-threads",
@@ -264,9 +306,9 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "thread-notifications",
-    title: "Thread notifications",
+    title: "Notifications",
     to: "/settings/general",
-    searchTerms: ["notification sound alert completion input approval desktop"],
+    searchTerms: ["thread notifications sound alert completion input approval desktop"],
   },
   {
     id: "global-instructions",
@@ -390,10 +432,10 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "add-project-starts-in",
-    title: "Add workspace starts in",
+    title: "Add Project starts in",
     to: "/settings/general",
     scope: "environment-defaults",
-    searchTerms: ["project base directory folder browser path home"],
+    searchTerms: ["add workspace project base directory folder browser path home"],
   },
   {
     id: "unpin-confirmation",
@@ -403,15 +445,15 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "archive-confirmation",
-    title: "Archive confirmation",
+    title: "Confirm before archiving",
     to: "/settings/general",
-    searchTerms: ["ask before thread second click inline action"],
+    searchTerms: ["archive confirmation ask before thread second click inline action"],
   },
   {
     id: "delete-confirmation",
-    title: "Delete confirmation",
+    title: "Confirm before deleting",
     to: "/settings/general",
-    searchTerms: ["ask before thread chat history"],
+    searchTerms: ["delete confirmation ask before thread chat history"],
   },
   {
     id: "quit-confirmation",
@@ -422,10 +464,12 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "text-generation-model",
-    title: "Text generation model",
+    title: "Model for thread titles",
     to: "/settings/general",
     scope: "project-defaults",
-    searchTerms: ["generated thread titles source control content default provider"],
+    searchTerms: [
+      "text generation model generated thread titles source control content default provider",
+    ],
   },
   {
     id: "diagnostics",

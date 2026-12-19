@@ -6,12 +6,13 @@ import {
   useLocation,
   useNavigate,
 } from "@tanstack/react-router";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { RotateCcwIcon } from "~/icons";
-import { Button } from "../components/ui/button";
-import { useSettingsRestore } from "../components/settings/SettingsPanels";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { SettingsBreadcrumb } from "../components/settings/SettingsBreadcrumb";
+import { SettingsScopePickers } from "../components/settings/SettingsScopePickers";
+import {
+  SettingsPageChromeProvider,
+  SettingsPageContainer,
+} from "../components/settings/settingsLayout";
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { isElectron } from "../env";
@@ -30,22 +31,9 @@ import {
   getSettingsSearchTargetScope,
   getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
+  SETTINGS_SECTION_LABELS,
+  type SettingsPath,
 } from "../components/settings/settingsSearch";
-
-function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
-  const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
-  return (
-    <Button
-      size="xs"
-      variant="ghost"
-      disabled={changedSettingLabels.length === 0}
-      onClick={() => void restoreDefaults()}
-    >
-      <RotateCcwIcon className="mx-1 size-3.5" />
-      Restore device defaults
-    </Button>
-  );
-}
 
 /** Pages whose every row is saved on this client; the scope selects are hidden there. */
 const DEVICE_ONLY_PATHS = new Set([
@@ -53,6 +41,23 @@ const DEVICE_ONLY_PATHS = new Set([
   "/settings/snap-shot",
   "/settings/connections",
 ]);
+
+/**
+ * Pages that show no scope pickers in their header: device-only pages, and
+ * the Project page, whose header is the Project itself (Settings-Project).
+ */
+const UNSCOPED_HEADER_PATHS = new Set([...DEVICE_ONLY_PATHS, "/settings/projects"]);
+
+const SETTINGS_PAGE_TITLES: Readonly<Record<string, string>> = {
+  ...SETTINGS_SECTION_LABELS,
+  "/settings/diagnostics": "Diagnostics",
+  "/settings/open-source-licenses": "Open source licenses",
+};
+
+function settingsPageTitle(pathname: string): string | null {
+  const normalizedPathname = (pathname.replace(/\/+$/, "") || "/") as SettingsPath;
+  return SETTINGS_PAGE_TITLES[normalizedPathname] ?? null;
+}
 
 function SettingsScopeBoundary({ pathname, children }: { pathname: string; children: ReactNode }) {
   const { scope, connectedEnvironments } = useSettingsScope();
@@ -103,12 +108,18 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
     return children;
   }
   if (scope.kind === "unavailable")
-    return <p className="p-8 text-sm text-muted-foreground">{scope.message}</p>;
+    return (
+      <SettingsPageContainer>
+        <p className="text-sm text-settings-muted">{scope.message}</p>
+      </SettingsPageContainer>
+    );
   if (scope.kind === "environment" && connectedEnvironments.length === 0) {
     return (
-      <p className="p-8 text-sm text-muted-foreground">
-        Reconnect {scope.label} to change its settings.
-      </p>
+      <SettingsPageContainer>
+        <p className="text-sm text-settings-muted">
+          Reconnect {scope.label} to change its settings.
+        </p>
+      </SettingsPageContainer>
     );
   }
   return children;
@@ -122,7 +133,7 @@ function SettingsContentLayout() {
   const groups = useSettingsProjectGroups();
   const { environments } = useEnvironments();
   const [restoreSignal, setRestoreSignal] = useState(0);
-  const showScope = !DEVICE_ONLY_PATHS.has(location.pathname);
+  const showScope = !UNSCOPED_HEADER_PATHS.has(location.pathname);
   const navigateBackWithinApp = useCallback(() => {
     if (canGoBack) {
       window.history.back();
@@ -152,37 +163,52 @@ function SettingsContentLayout() {
     };
   }, [navigateBackWithinApp]);
 
+  const onDeviceDefaultsRestored = useCallback(() => setRestoreSignal((value) => value + 1), []);
+  const scopeControls = useMemo(
+    () =>
+      showScope ? (
+        <SettingsScopePickers
+          value={search}
+          groups={groups}
+          environments={environments}
+          onChange={selectScope}
+        />
+      ) : null,
+    [environments, groups, search, selectScope, showScope],
+  );
+  // The Project page is titled with the Project itself (Settings-Project).
+  const projectTitle =
+    location.pathname === "/settings/projects"
+      ? (groups.find((group) => group.projectKey === search.project)?.displayName ?? null)
+      : null;
+  const chrome = useMemo(
+    () => ({
+      title: projectTitle ?? settingsPageTitle(location.pathname),
+      scopeControls,
+      onDeviceDefaultsRestored,
+    }),
+    [location.pathname, onDeviceDefaultsRestored, projectTitle, scopeControls],
+  );
+
+  // No top bar (Settings-*.dc.html): the page title and scope pickers live in
+  // each page's header. A transparent strip keeps the window draggable and
+  // clear of native controls in the desktop app.
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none bg-background text-foreground isolate">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
-        <WorkspacePageHeader electron={isElectron}>
-          <div className="flex w-full items-center gap-3">
-            <SettingsBreadcrumb
-              pathname={location.pathname}
-              scope={
-                showScope
-                  ? { value: search, groups, environments, onChange: selectScope }
-                  : undefined
-              }
-            />
-            {location.pathname === "/settings/general" ? (
-              <div className="ms-auto flex shrink-0 items-center">
-                <RestoreDeviceDefaultsButton
-                  onRestored={() => setRestoreSignal((value) => value + 1)}
-                />
-              </div>
-            ) : null}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+        {isElectron ? (
+          <WorkspacePageHeader electron aria-hidden className="absolute inset-x-0 top-0 z-10" />
+        ) : null}
+        <SettingsPageChromeProvider value={chrome}>
+          <div
+            key={`${JSON.stringify(search)}:${restoreSignal}`}
+            className="min-h-0 flex flex-1 flex-col"
+          >
+            <SettingsScopeBoundary pathname={location.pathname}>
+              <Outlet />
+            </SettingsScopeBoundary>
           </div>
-        </WorkspacePageHeader>
-
-        <div
-          key={`${JSON.stringify(search)}:${restoreSignal}`}
-          className="min-h-0 flex flex-1 flex-col"
-        >
-          <SettingsScopeBoundary pathname={location.pathname}>
-            <Outlet />
-          </SettingsScopeBoundary>
-        </div>
+        </SettingsPageChromeProvider>
       </div>
     </SidebarInset>
   );

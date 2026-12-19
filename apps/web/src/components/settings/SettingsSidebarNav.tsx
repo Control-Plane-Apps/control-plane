@@ -8,10 +8,12 @@ import {
   useState,
   type ComponentType,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import { AssistantMark } from "../assistant/AssistantMark";
 import {
   ArchiveIcon,
+  ArrowLeftIcon,
   BlocksIcon,
   BotIcon,
   BrainIcon,
@@ -27,32 +29,33 @@ import {
   XIcon,
   CloudIcon,
 } from "~/icons";
-import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { Kbd } from "../ui/kbd";
 import {
   SidebarContent,
   SidebarFooter,
-  SidebarGroup,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   useSidebar,
 } from "../ui/sidebar";
-import { SidebarUtilityMenu } from "../sidebar/SidebarChrome";
+import { ProjectFavicon } from "../ProjectFavicon";
 import { scrollToSettingsTarget } from "./settingsLayout";
 import {
   searchSettings,
   isSettingsOverviewVisible,
+  SETTINGS_NAV_GROUPS,
   SETTINGS_SECTION_LABELS,
   type SettingsPath,
   type SettingsSearchItem,
 } from "./settingsSearch";
 import { useAvailableSettingsSearchItems } from "./useAvailableSettingsSearchItems";
 import { validateSettingsScopeSearch } from "./settingsScope";
+import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
+import { cn } from "~/lib/utils";
 
 const SnapShotIcon = createLucideIcon("snap-shot", [
   [
@@ -97,15 +100,9 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/archived": ArchiveIcon,
 };
 
-const SETTINGS_NAV_ITEMS: ReadonlyArray<{
-  label: string;
-  to: SettingsPath;
-  icon: ComponentType<{ className?: string }>;
-}> = (Object.keys(SETTINGS_SECTION_LABELS) as SettingsPath[]).map((to) => ({
-  to,
-  label: SETTINGS_SECTION_LABELS[to],
-  icon: SETTINGS_SECTION_ICONS[to],
-}));
+/** Nav row geometry from Settings-*.dc.html: 32px, radius 9, 18px icon in a 20px slot. */
+const SETTINGS_NAV_ROW_CLASSNAME =
+  "h-8 gap-2.5 rounded-[9px] px-[9px] text-sm leading-5 font-normal text-settings-nav-label hover:text-foreground data-[active=true]:font-normal data-[active=true]:text-foreground";
 
 function SettingsSectionIcon({ to }: { to: SettingsPath }) {
   const Icon = SETTINGS_SECTION_ICONS[to];
@@ -120,9 +117,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const currentHash = useLocation({ select: (location) => location.hash });
   const currentSearch = useLocation({ select: (location) => location.search });
   const scopeSearch = useMemo(() => validateSettingsScopeSearch(currentSearch), [currentSearch]);
-  const navItems = SETTINGS_NAV_ITEMS.filter(
-    (item) => item.to !== "/settings/projects" || isSettingsOverviewVisible(scopeSearch),
-  );
+  const projectGroups = useSettingsProjectGroups();
+  const scopedProject = isSettingsOverviewVisible(scopeSearch)
+    ? (projectGroups.find((group) => group.projectKey === scopeSearch.project) ?? null)
+    : null;
+  const showProjectGroup = isSettingsOverviewVisible(scopeSearch);
+  const canGoBack = useCanGoBack();
   const { isMobile, setOpenMobile, open, setOpen } = useSidebar();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -190,6 +190,14 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     },
     [isMobile, navigate, setOpenMobile],
   );
+  const handleBackClick = useCallback(() => {
+    if (isMobile) setOpenMobile(false);
+    if (canGoBack) {
+      window.history.back();
+      return;
+    }
+    void navigate({ to: "/" });
+  }, [canGoBack, isMobile, navigate, setOpenMobile]);
   const clearSearch = useCallback(() => {
     setQuery("");
     setActiveResultIndex(0);
@@ -245,50 +253,65 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   return (
     <>
       <SidebarContent className="overflow-x-hidden">
-        <SidebarGroup className="gap-2 p-[var(--sidebar-content-inset)]">
-          <div className="flex h-8 items-center gap-2 rounded-md px-2 py-1.5 text-[length:1em] font-medium leading-tight text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground">
-            <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground/80" />
-            <Input
-              ref={searchInputRef}
-              nativeInput
-              unstyled
-              type="search"
-              value={query}
-              onChange={(event) => {
-                setQuery(event.currentTarget.value);
-                setActiveResultIndex(0);
-              }}
-              onKeyDown={handleSearchKeyDown}
-              placeholder="Search"
-              aria-label="Search settings"
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded={isSearching && hasResults}
-              aria-controls={isSearching && hasResults ? "settings-search-results" : undefined}
-              aria-activedescendant={
-                isSearching && results[activeResultIndex]
-                  ? `settings-search-result-${results[activeResultIndex].id}`
-                  : undefined
-              }
-              className="min-w-0 flex-1 [&_[data-slot=input]]:h-auto [&_[data-slot=input]]:p-0 [&_[data-slot=input]]:leading-normal [&_[data-slot=input]]:text-[length:1em] [&_[data-slot=input]]:font-medium [&_[data-slot=input]]:text-sidebar-foreground [&_[data-slot=input]]:placeholder:text-sidebar-muted-foreground"
-            />
-            {isSearching ? (
-              <Button
-                type="button"
-                size="icon-micro"
-                variant="ghost"
-                className="shrink-0 text-sidebar-muted-foreground hover:bg-sidebar-control-surface hover:text-sidebar-foreground"
-                aria-label="Clear settings search"
-                onClick={() => {
-                  clearSearch();
-                  searchInputRef.current?.focus();
+        <div className="flex flex-col gap-[18px] px-2 pt-0.5 pb-3">
+          <div className="flex flex-col gap-2.5">
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  className={cn(SETTINGS_NAV_ROW_CLASSNAME, "text-settings-secondary")}
+                  onClick={handleBackClick}
+                >
+                  <NavIconSlot>
+                    <ArrowLeftIcon className="size-[18px]" />
+                  </NavIconSlot>
+                  <span className="truncate">Back to app</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+            <div className="flex h-[34px] items-center gap-2.5 rounded-[17px] bg-settings-search px-[9px] text-settings-muted focus-within:ring-2 focus-within:ring-ring">
+              <NavIconSlot>
+                <SearchIcon className="size-4 text-settings-muted" />
+              </NavIconSlot>
+              <Input
+                ref={searchInputRef}
+                nativeInput
+                unstyled
+                type="search"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.currentTarget.value);
+                  setActiveResultIndex(0);
                 }}
-              >
-                <XIcon className="size-3" />
-              </Button>
-            ) : (
-              <Kbd className="h-4 min-w-0 rounded-sm px-1.5 text-[0.625rem]">/</Kbd>
-            )}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Search"
+                aria-label="Search settings"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={isSearching && hasResults}
+                aria-controls={isSearching && hasResults ? "settings-search-results" : undefined}
+                aria-activedescendant={
+                  isSearching && results[activeResultIndex]
+                    ? `settings-search-result-${results[activeResultIndex].id}`
+                    : undefined
+                }
+                className="min-w-0 flex-1 [&_[data-slot=input]]:h-auto [&_[data-slot=input]]:p-0 [&_[data-slot=input]]:leading-normal [&_[data-slot=input]]:text-[length:1em] [&_[data-slot=input]]:font-normal [&_[data-slot=input]]:text-foreground [&_[data-slot=input]]:placeholder:text-settings-muted"
+              />
+              {isSearching ? (
+                <Button
+                  type="button"
+                  size="icon-micro"
+                  variant="ghost"
+                  className="shrink-0 text-sidebar-muted-foreground hover:bg-sidebar-control-surface hover:text-sidebar-foreground"
+                  aria-label="Clear settings search"
+                  onClick={() => {
+                    clearSearch();
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              ) : null}
+            </div>
           </div>
           {isSearching && results.length === 0 ? (
             <p
@@ -332,46 +355,69 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
               ))}
             </SidebarMenu>
           ) : (
-            <SidebarMenu className="ps-px">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const isGeneralDetailPage =
-                  item.to === "/settings/general" && pathname === "/settings/open-source-licenses";
-                const isActive =
-                  isGeneralDetailPage || pathname === item.to || pathname.startsWith(`${item.to}/`);
-                return (
-                  <SidebarMenuItem key={item.to}>
-                    <SidebarMenuButton
-                      isActive={isActive}
-                      onClick={() => handleSectionClick(item.to)}
-                    >
-                      <Icon />
-                      <span className="truncate">{item.label}</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                );
-              })}
-            </SidebarMenu>
+            SETTINGS_NAV_GROUPS.map((group) => {
+              if (group.id === "project" && !showProjectGroup) return null;
+              return (
+                <div key={group.id} className="flex flex-col gap-px">
+                  <h2 className="m-0 pr-[9px] pb-[5px] pl-3 text-[13px] leading-[18px] font-normal text-settings-muted">
+                    {group.label}
+                  </h2>
+                  <SidebarMenu className="gap-px">
+                    {group.paths.map((to) => {
+                      const Icon = SETTINGS_SECTION_ICONS[to];
+                      const isGeneralDetailPage =
+                        to === "/settings/general" &&
+                        (pathname === "/settings/open-source-licenses" ||
+                          pathname === "/settings/diagnostics");
+                      const isActive =
+                        isGeneralDetailPage || pathname === to || pathname.startsWith(`${to}/`);
+                      const label =
+                        to === "/settings/projects"
+                          ? (scopedProject?.displayName ?? SETTINGS_SECTION_LABELS[to])
+                          : SETTINGS_SECTION_LABELS[to];
+                      return (
+                        <SidebarMenuItem key={to}>
+                          <SidebarMenuButton
+                            isActive={isActive}
+                            aria-current={isActive ? "page" : undefined}
+                            className={SETTINGS_NAV_ROW_CLASSNAME}
+                            onClick={() => handleSectionClick(to)}
+                          >
+                            <NavIconSlot>
+                              {to === "/settings/projects" && scopedProject ? (
+                                <ProjectFavicon project={scopedProject} className="size-5" />
+                              ) : (
+                                <Icon className="size-[18px]" />
+                              )}
+                            </NavIconSlot>
+                            <span className="truncate">{label}</span>
+                          </SidebarMenuButton>
+                        </SidebarMenuItem>
+                      );
+                    })}
+                  </SidebarMenu>
+                </div>
+              );
+            })
           )}
-        </SidebarGroup>
+        </div>
       </SidebarContent>
-      <SidebarFooter className="px-[var(--sidebar-content-inset)] py-1">
-        {hasCloudPublicConfig() ? (
+      {hasCloudPublicConfig() ? (
+        <SidebarFooter className="px-[var(--sidebar-content-inset)] py-1">
           <Suspense fallback={null}>
             <T3ConnectSidebarSignIn />
           </Suspense>
-        ) : null}
-        <div className="flex items-center gap-1">
-          <div className="min-w-0 flex-1">
-            <SidebarUtilityMenu />
-          </div>
-          {hasCloudPublicConfig() ? (
+          <div className="flex items-center justify-end gap-1">
             <Suspense fallback={null}>
               <T3ConnectSidebarAvatar />
             </Suspense>
-          ) : null}
-        </div>
-      </SidebarFooter>
+          </div>
+        </SidebarFooter>
+      ) : null}
     </>
   );
+}
+
+function NavIconSlot({ children }: { children: ReactNode }) {
+  return <span className="flex w-5 shrink-0 items-center justify-center">{children}</span>;
 }

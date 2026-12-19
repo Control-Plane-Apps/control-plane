@@ -1,5 +1,5 @@
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
-import { LayersIcon } from "~/icons";
+import { ChevronDownIcon, LayersIcon } from "~/icons";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
@@ -16,12 +16,6 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "../ui/menu";
-import {
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-} from "../WorkspaceBreadcrumb";
-import { SETTINGS_SECTION_LABELS } from "./settingsSearch";
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 import {
   ALL_ENVIRONMENTS_VALUE,
@@ -33,17 +27,6 @@ import {
   settingsScopeEnvironmentLabel,
 } from "./settingsScopeAxis";
 
-const SETTINGS_BREADCRUMB_LABELS: Readonly<Record<string, string>> = {
-  ...SETTINGS_SECTION_LABELS,
-  "/settings/diagnostics": "Diagnostics",
-  "/settings/open-source-licenses": "Open source licenses",
-};
-
-function settingsBreadcrumbLabel(pathname: string): string | null {
-  const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
-  return SETTINGS_BREADCRUMB_LABELS[normalizedPathname] ?? null;
-}
-
 export interface SettingsScopeBreadcrumbProps {
   readonly value: SettingsScopeSearch;
   readonly groups: readonly SidebarProjectSnapshot[];
@@ -52,45 +35,18 @@ export interface SettingsScopeBreadcrumbProps {
 }
 
 /**
- * `Settings / Section / Environment / Project`. The last two crumbs are the
- * targets a change applies to and read like the usage page's filter: muted at
- * "all", foreground once narrowed. A project is the same project on every
- * environment, so the environment crumb alone decides where a project
- * override is written.
+ * The settings scope as two pickers in the page header ("All environments ⌄",
+ * "All Projects ⌄"): the targets a change applies to. Muted at "all",
+ * foreground with the target's icon once narrowed. A Project is the same
+ * Project on every environment, so the environment picker alone decides
+ * where a Project override is written.
  */
-export function SettingsBreadcrumb({
-  pathname,
-  scope,
-}: {
-  pathname: string;
-  scope?: SettingsScopeBreadcrumbProps | undefined;
-}) {
-  const sectionLabel = settingsBreadcrumbLabel(pathname);
-
+export function SettingsScopePickers(props: SettingsScopeBreadcrumbProps) {
   return (
-    <WorkspaceBreadcrumb ariaLabel="Settings breadcrumb">
-      {sectionLabel ? (
-        <>
-          <WorkspaceBreadcrumbItem>Settings</WorkspaceBreadcrumbItem>
-          <WorkspaceBreadcrumbSeparator />
-        </>
-      ) : null}
-      <WorkspaceBreadcrumbItem current className="truncate">
-        {sectionLabel ?? "Settings"}
-      </WorkspaceBreadcrumbItem>
-      {scope ? (
-        <>
-          <WorkspaceBreadcrumbSeparator />
-          <WorkspaceBreadcrumbItem className="min-w-0 shrink">
-            <EnvironmentScopeMenu {...scope} />
-          </WorkspaceBreadcrumbItem>
-          <WorkspaceBreadcrumbSeparator />
-          <WorkspaceBreadcrumbItem className="min-w-0 shrink">
-            <ProjectScopeMenu {...scope} />
-          </WorkspaceBreadcrumbItem>
-        </>
-      ) : null}
-    </WorkspaceBreadcrumb>
+    <>
+      <EnvironmentScopeMenu {...props} />
+      <ProjectScopeMenu {...props} />
+    </>
   );
 }
 
@@ -99,12 +55,14 @@ function ScopeMenu({
   icon,
   label,
   narrowed,
+  appearance = "text",
   children,
 }: {
   ariaLabel: string;
   icon: ReactNode;
   label: string;
   narrowed: boolean;
+  appearance?: "text" | "pill";
   children: ReactNode;
 }) {
   return (
@@ -112,26 +70,36 @@ function ScopeMenu({
       <MenuTrigger
         aria-label={ariaLabel}
         className={cn(
-          "inline-flex min-w-0 max-w-56 cursor-pointer items-center gap-1.5 rounded-sm text-left transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
-          narrowed ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+          "inline-flex h-8 min-w-0 max-w-56 cursor-pointer items-center gap-[5px] text-left text-sm outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+          appearance === "pill"
+            ? "gap-[7px] rounded-2xl bg-settings-pill pr-2.5 pl-3.5 text-foreground hover:bg-settings-pill-hover data-popup-open:bg-settings-pill-hover"
+            : cn(
+                "rounded-md pl-2",
+                narrowed
+                  ? "text-foreground"
+                  : "text-settings-secondary hover:text-foreground data-popup-open:text-foreground",
+              ),
         )}
       >
         {icon}
         <span className="min-w-0 truncate">{label}</span>
+        <ChevronDownIcon aria-hidden className="size-3.5 shrink-0 text-settings-muted" />
       </MenuTrigger>
-      <MenuPopup align="start" className="w-64 max-w-[calc(100vw-2rem)]">
+      <MenuPopup align="end" className="w-64 max-w-[calc(100vw-2rem)]">
         {children}
       </MenuPopup>
     </Menu>
   );
 }
 
-function EnvironmentScopeMenu({
+/** The environment picker alone; Providers shows it as a pill (`appearance="pill"`). */
+export function EnvironmentScopeMenu({
   value,
   groups,
   environments,
   onChange,
-}: SettingsScopeBreadcrumbProps) {
+  appearance = "text",
+}: SettingsScopeBreadcrumbProps & { readonly appearance?: "text" | "pill" }) {
   const resolved = resolveSettingsScope(value, groups, environments);
   const environmentValue = environmentAxisValue(
     value,
@@ -143,6 +111,7 @@ function EnvironmentScopeMenu({
   return (
     <ScopeMenu
       ariaLabel="Environment scope"
+      appearance={appearance}
       narrowed={environmentValue !== ALL_ENVIRONMENTS_VALUE}
       icon={
         selected ? (
@@ -202,10 +171,10 @@ function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeBreadcrumbPr
   const selected = groups.find((group) => group.projectKey === value.project);
   return (
     <ScopeMenu
-      ariaLabel="Workspace scope"
+      ariaLabel="Project scope"
       narrowed={value.project !== undefined}
       icon={selected ? <ProjectMark project={selected} className="size-3.5 shrink-0" /> : null}
-      label={selected?.displayName ?? (value.project ? "Unavailable workspace" : "All workspaces")}
+      label={selected?.displayName ?? (value.project ? "Unavailable Project" : "All Projects")}
     >
       <MenuRadioGroup
         value={projectAxisValue(value)}
@@ -215,7 +184,7 @@ function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeBreadcrumbPr
       >
         <MenuRadioItem value={ALL_PROJECTS_VALUE}>
           <span className="flex min-w-0 items-center gap-2">
-            <span className="min-w-0 flex-1 truncate">All workspaces</span>
+            <span className="min-w-0 flex-1 truncate">All Projects</span>
             <MenuRadioItemIndicator />
           </span>
         </MenuRadioItem>
