@@ -260,6 +260,165 @@ describe("DatabaseRetentionDryRun", () => {
   );
 
   it.effect(
+    "compacts old raw events of a busy coordinator below its latest turn and keeps its projections",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-dryrun-coord-"));
+      const dbPath = NodePath.join(tmpDir, "state.sqlite");
+      const dbCopyPath = NodePath.join(tmpDir, "state-copy.sqlite");
+
+      const buildLayer = (targetDb: string) => {
+        const sqlLayer = makeSqlitePersistenceLive(targetDb);
+        const baseCfgLayer = ServerConfig.layerTest(tmpDir, tmpDir);
+        const cfgLayer = Layer.effect(
+          ServerConfig,
+          Effect.map(ServerConfig, (cfg) => ({
+            ...cfg,
+            dbPath: targetDb,
+            dbRetention: {
+              enabled: true,
+              retentionDays: 5,
+              batchRows: 2,
+              backlogBatchRows: 2,
+              threadBatchSize: 10,
+              batchPauseMs: 0,
+              tickBudgetMs: 5_000,
+              sweepIntervalMs: 300_000,
+              backlogSweepIntervalMs: 5_000,
+              vacuumFreelistRatioThreshold: 0.5,
+              vacuumFreelistMinBytes: 512 * 1024 * 1024,
+              incrementalVacuumPages: 100,
+              minFreeDiskMultiplier: 3,
+              fullVacuumMaxLiveBytes: 2 * 1024 * 1024 * 1024,
+            },
+          })),
+        ).pipe(Layer.provide(baseCfgLayer));
+        return DatabaseRetentionLive.pipe(
+          Layer.provideMerge(sqlLayer),
+          Layer.provideMerge(cfgLayer),
+          Layer.provideMerge(NodeServices.layer),
+        );
+      };
+
+      return Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at, assistant_json
+            )
+            VALUES
+              ('p-1', 'Proj', '/tmp/p', '[]', ${oldIso}, ${oldIso}, '{"coordinatorThreadId":"t-coord"}'),
+              ('p-2', 'Proj 2', '/tmp/p2', '[]', ${oldIso}, ${oldIso}, '{"coordinatorThreadId":"t-held"}')
+          `;
+          yield* sql`
+            INSERT INTO projection_threads (
+              thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+              created_at, updated_at, deleted_at, archived_at, settled_at
+            )
+            VALUES
+              ('t-coord', 'p-1', 'Coordinator', '{"provider":"claudeAgent","model":"sonnet"}', 'full-access', 'default', ${oldIso}, ${nowIso}, NULL, NULL, NULL),
+              ('t-held', 'p-2', 'Held', '{"provider":"claudeAgent","model":"sonnet"}', 'full-access', 'default', ${oldIso}, ${nowIso}, NULL, NULL, NULL)
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_sessions (
+              thread_id, status, provider_name, provider_session_id, runtime_mode, updated_at
+            )
+            VALUES
+              ('t-coord', 'running', 'claudeAgent', 'sess-coord', 'full-access', ${nowIso}),
+              ('t-held', 'running', 'claudeAgent', 'sess-held', 'full-access', ${nowIso})
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+            )
+            VALUES
+              ('a-coord-old', 't-coord', NULL, 'tool', 'tool.completed', 'tool', '{}', ${oldIso}),
+              ('a-held-ask', 't-held', NULL, 'info', 'user-input.requested', 'ask', '{"requestId":"r-1"}', ${oldIso})
+          `;
+          yield* sql`
+            INSERT INTO orchestration_events (
+              event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+              actor_kind, payload_json, metadata_json
+            )
+            VALUES
+              ('c-1', 'thread', 't-coord', 1, 'thread.created', ${oldIso}, 'client', '{}', '{}'),
+              ('c-2', 'thread', 't-coord', 2, 'thread.activity-appended', ${oldIso}, 'client', '{"activity":{"kind":"tool.completed"}}', '{}'),
+              ('c-3', 'thread', 't-coord', 3, 'thread.message-sent', ${oldIso}, 'client', '{"role":"assistant"}', '{}'),
+              ('c-4', 'thread', 't-coord', 4, 'thread.settled', ${oldIso}, 'client', '{}', '{}'),
+              ('c-5', 'thread', 't-coord', 5, 'thread.session-set', ${oldIso}, 'client', '{}', '{}'),
+              ('c-6', 'thread', 't-coord', 6, 'thread.turn-start-requested', ${oldIso}, 'client', '{"messageId":"gone"}', '{}'),
+              ('c-7', 'thread', 't-coord', 7, 'thread.activity-appended', ${oldIso}, 'client', '{"activity":{"kind":"tool.completed"}}', '{}'),
+              ('c-8', 'thread', 't-coord', 8, 'thread.activity-appended', ${nowIso}, 'client', '{"activity":{"kind":"tool.completed"}}', '{}'),
+              ('h-1', 'thread', 't-held', 1, 'thread.created', ${oldIso}, 'client', '{}', '{}'),
+              ('h-2', 'thread', 't-held', 2, 'thread.activity-appended', ${oldIso}, 'client', '{"activity":{"kind":"tool.completed"}}', '{}'),
+              ('h-3', 'thread', 't-held', 3, 'thread.turn-start-requested', ${oldIso}, 'client', '{"messageId":"gone"}', '{}')
+          `;
+          for (const p of [
+            ...Object.values(ORCHESTRATION_PROJECTOR_NAMES),
+            ATTACHMENT_CLEANUP_PROJECTOR_NAME,
+          ]) {
+            yield* sql`
+              INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+              VALUES (${p}, 100, ${nowIso})
+              ON CONFLICT(projector) DO UPDATE SET
+                last_applied_sequence = excluded.last_applied_sequence,
+                updated_at = excluded.updated_at
+            `;
+          }
+          yield* sql.unsafe("PRAGMA wal_checkpoint(TRUNCATE)").pipe(Effect.asVoid);
+        }).pipe(Effect.provide(buildLayer(dbPath)));
+
+        NodeFS.copyFileSync(dbPath, dbCopyPath);
+
+        const report = analyzeDatabaseRetentionDryRun({
+          dbPath,
+          baseDir: tmpDir,
+          retentionDays: 5,
+          now,
+        });
+        expect(report.pinReasons.active_coordinator).toBe(2);
+        expect(report.pinReasons.unresolved_user_input).toBe(1);
+        const eventsEstimate = report.tables.find((t) => t.table === "orchestration_events");
+        // c-2, c-3 and c-5: old, below the latest turn start, not structural or boundary.
+        expect(eventsEstimate?.eligibleRows).toBe(3);
+
+        const result = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const retention = yield* DatabaseRetention;
+          const sweep = yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
+          const events = yield* sql<{ readonly eventId: string }>`
+            SELECT event_id AS "eventId" FROM orchestration_events ORDER BY sequence
+          `;
+          const activities = yield* sql<{ readonly activityId: string }>`
+            SELECT activity_id AS "activityId" FROM projection_thread_activities ORDER BY activity_id
+          `;
+          return { sweep, events, activities };
+        }).pipe(Effect.provide(buildLayer(dbCopyPath)));
+
+        expect(result.sweep.deletedRows.orchestrationEvents).toBe(eventsEstimate?.eligibleRows);
+        expect(result.events.map((row) => row.eventId)).toEqual([
+          "c-1",
+          "c-4",
+          "c-6",
+          "c-7",
+          "c-8",
+          "h-1",
+          "h-2",
+          "h-3",
+        ]);
+        // Projections of the busy coordinator are never pruned.
+        expect(result.activities.map((row) => row.activityId)).toEqual([
+          "a-coord-old",
+          "a-held-ask",
+        ]);
+        expect(result.sweep.deletedRows.projectionThreadActivities).toBe(0);
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  it.effect(
     "runs the db-retention-dry-run CLI subcommand with --db and --json without mutating the database",
     () => {
       const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-dryrun-cli-"));

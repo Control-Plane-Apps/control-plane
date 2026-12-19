@@ -13,8 +13,10 @@ import {
   isProtectedCommandReceiptId,
 } from "./DatabaseRetention.ts";
 import {
+  allowsPinnedEventCompaction,
   computeRetentionCutoffIso,
   DEFAULT_DATABASE_RETENTION_DAYS,
+  pinnedEventCompactionCeiling,
   resolveDatabaseRetentionPolicy,
   type DatabaseRetentionPolicy,
 } from "./DatabaseRetentionPolicy.ts";
@@ -895,9 +897,22 @@ export function analyzeDatabaseRetentionDryRun(
     const archivedOrSettledEligible = new Set<string>();
     const liveCandidates = new Set<string>();
     const liveCompactionEligible = new Set<string>();
+    // Busy or always-on pinned threads (coordinators, running sessions): old raw
+    // events below the latest turn are compacted, projections are kept.
+    const eventOnlyCandidates = new Set<string>();
 
     for (const [threadId, meta] of threadsById.entries()) {
-      if (pinsByThread.has(threadId)) continue;
+      const pins = pinsByThread.get(threadId);
+      if (pins !== undefined) {
+        if (
+          meta.deletedAt === null &&
+          meta.archivedAt === null &&
+          allowsPinnedEventCompaction(pins)
+        ) {
+          eventOnlyCandidates.add(threadId);
+        }
+        continue;
+      }
       if (meta.deletedAt !== null) {
         if (meta.deletedAt < cutoffIso) {
           softDeletedEligible.add(threadId);
@@ -941,6 +956,9 @@ export function analyzeDatabaseRetentionDryRun(
          GROUP BY stream_id`,
       );
       const latestCreatedByThread = new Map<string, number>();
+      const eventOnlyCeilingByThread = new Map<string, number>();
+      const isLiveOrEventOnly = (streamId: string) =>
+        liveCandidates.has(streamId) || eventOnlyCandidates.has(streamId);
       for (const row of latestStructuralStmt.all() as Array<Record<string, unknown>>) {
         const streamId = asStringOrNull(row.stream_id);
         if (!streamId) continue;
@@ -950,7 +968,18 @@ export function analyzeDatabaseRetentionDryRun(
             pinnedArchivedSeqs.add(latestCreated);
           }
         }
-        if (!liveCandidates.has(streamId)) continue;
+        if (eventOnlyCandidates.has(streamId)) {
+          const anchor = (value: unknown) =>
+            typeof value === "number" && Number.isFinite(value) ? value : null;
+          eventOnlyCeilingByThread.set(
+            streamId,
+            pinnedEventCompactionCeiling({
+              latestTurnStart: anchor(row.latest_turn_start),
+              latestUserMessage: anchor(row.latest_user_msg),
+            }),
+          );
+        }
+        if (!isLiveOrEventOnly(streamId)) continue;
         for (const key of [
           "latest_created",
           "latest_restored",
@@ -1019,7 +1048,7 @@ export function analyzeDatabaseRetentionDryRun(
         ) {
           pinnedArchivedSeqs.add(seq);
         }
-        if (!liveCandidates.has(streamId)) continue;
+        if (!isLiveOrEventOnly(streamId)) continue;
         if (eventType === "thread.unpinned") {
           const createdSeq = latestCreatedByThread.get(streamId) ?? 0;
           if (seq >= createdSeq) pinnedLiveSeqs.add(seq);
@@ -1040,7 +1069,7 @@ export function analyzeDatabaseRetentionDryRun(
           const streamId = asStringOrNull(row.stream_id);
           const commandId = asStringOrNull(row.command_id) ?? "";
           const acceptedAt = asStringOrNull(row.accepted_at) ?? "";
-          if (!streamId || !liveCandidates.has(streamId)) continue;
+          if (!streamId || !isLiveOrEventOnly(streamId)) continue;
           if (acceptedAt >= cutoffIso || isProtectedCommandReceiptId(commandId)) {
             pinnedLiveSeqs.add(asNumber(row.sequence));
           }
@@ -1062,7 +1091,7 @@ export function analyzeDatabaseRetentionDryRun(
         );
         for (const row of messageTurnStartsStmt.all() as Array<Record<string, unknown>>) {
           const streamId = asStringOrNull(row.stream_id);
-          if (!streamId || !liveCandidates.has(streamId)) continue;
+          if (!streamId || !isLiveOrEventOnly(streamId)) continue;
           pinnedLiveSeqs.add(asNumber(row.sequence));
         }
       }
@@ -1093,6 +1122,20 @@ export function analyzeDatabaseRetentionDryRun(
         const withinHorizon = isSoftDeleted || occurredAt < cutoffIso;
         if (!withinHorizon) continue;
 
+        if (eventOnlyCandidates.has(streamId)) {
+          if (
+            seq > safeMaxSequence ||
+            seq > (eventOnlyCeilingByThread.get(streamId) ?? 0) ||
+            pinnedLiveSeqs.has(seq)
+          ) {
+            pinnedRows += 1;
+          } else {
+            eligibleRows += 1;
+            estimatedPayloadBytesFreed += payloadBytes;
+            liveCompactionEligible.add(streamId);
+          }
+          continue;
+        }
         if (pinsByThread.has(streamId) || seq > safeMaxSequence) {
           pinnedRows += 1;
           continue;
@@ -2129,7 +2172,7 @@ export function analyzeDatabaseRetentionDryRun(
         pinsByThread.size -
         softDeletedEligible.size -
         archivedOrSettledEligible.size -
-        liveCompactionEligible.size,
+        [...liveCompactionEligible].filter((threadId) => !pinsByThread.has(threadId)).length,
     );
 
     return {
