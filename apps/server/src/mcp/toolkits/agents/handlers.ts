@@ -38,7 +38,7 @@ import {
 import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
-import { capacityWake } from "../../../agentMachines/admissionRefill.ts";
+import { capacityWake } from "../../../agentMachines/launchCheck.ts";
 import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   RemoteAgentError,
@@ -119,20 +119,10 @@ type Manager =
 const readFailed = (cause: unknown) =>
   new AgentToolFailedError({ detail: "Could not read this Project's threads.", cause });
 
-// Only typed deferrals can park a live tool invocation. An uncertain peer
-// response, a durable rejection and an explicit hold always return.
-class CapacityWait extends AgentToolFailedError {
-  readonly wake: true | "publication" = true;
-}
-class PublicationWait extends CapacityWait {
-  override readonly wake = "publication" as const;
-}
-const capacityFailure = (detail: string, wake?: true | "publication") =>
-  wake === "publication"
-    ? new PublicationWait({ detail })
-    : wake
-      ? new CapacityWait({ detail })
-      : new AgentToolFailedError({ detail });
+// A launch refused for memory. The caller can retry the same create later.
+class CapacityWait extends AgentToolFailedError {}
+const capacityFailure = (detail: string, wake?: true) =>
+  wake ? new CapacityWait({ detail }) : new AgentToolFailedError({ detail });
 const isCapacityWait = Schema.is(Schema.instanceOf(CapacityWait));
 
 // Handlers built for separate connections share the same server's create guard.
@@ -515,7 +505,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
             detail: "Retry with the original agent role and clientRequestId.",
           });
         let estimate = input.estimate;
-        let retrying = false;
         let createdHere = false;
         let dispatchedTo: string | undefined;
         let namedWait: { machineId: string; peerProjectId: string | null } | undefined;
@@ -544,7 +533,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         });
 
         const attempt = Effect.gen(function* () {
-          const manager = retrying ? yield* requireCurrentManager(initial) : initial;
+          const manager = initial;
           const { caller, project } = manager;
           if (pin && manager.role !== "coordinator")
             return yield* new StandingAgentNotAllowedError();
@@ -584,7 +573,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             createLock
               .withPermits(1)(
                 Effect.gen(function* () {
-                  if (input.clientRequestId !== undefined || retrying) {
+                  if (input.clientRequestId !== undefined) {
                     // Another invocation can finish planning against a different offer.
                     // Once a destination is recorded, a retry must follow that record.
                     if (Option.isSome(yield* remote.get(threadId)))
@@ -753,7 +742,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             // also recheck readiness, settings and Project identity before retrying.
             let recorded: string | undefined;
             let recordedProject: string | undefined;
-            if (input.clientRequestId !== undefined || retrying) {
+            if (input.clientRequestId !== undefined) {
               const linked = yield* remote.get(threadId);
               if (Option.isSome(linked)) {
                 estimate ??= linked.value.estimate;
@@ -763,16 +752,9 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 replayRemote = true;
                 // Historical open records may predate firstMessageAccepted.
                 // RemoteAgents.start only returns the record for these states.
-                if (!retrying && (record.firstMessageAccepted || record.state !== "pending"))
+                if (record.firstMessageAccepted || record.state !== "pending")
                   return { kind: "remote-retry" } as const;
-                if (
-                  record.firstMessageAccepted &&
-                  record.state === "open" &&
-                  !record.stoppingAt &&
-                  !record.waitId
-                )
-                  return { kind: "remote-retry" } as const;
-                if (record.stoppingAt || record.waitId || record.state !== "pending")
+                if (record.stoppingAt || record.waitId)
                   return yield* new AgentToolFailedError({
                     detail: "The linked request is no longer pending.",
                   });
@@ -791,20 +773,13 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 if (Option.isSome(local)) {
                   yield* requireLocalReceipt(local.value);
                   replayLocal = true;
-                  if (!retrying && local.value.latestUserMessageAt !== null)
+                  if (local.value.latestUserMessageAt !== null)
                     return { kind: "local", note: undefined } as const;
                   if (admission && !estimate)
                     estimate = yield* admission
                       .creationEstimate(threadId)
                       .pipe(Effect.mapError(readFailed));
                   recorded = LOCAL_AGENT_MACHINE;
-                } else if (
-                  retrying &&
-                  (yield* lineage.creatorOf(threadId).pipe(Effect.mapError(readFailed))) !== null
-                ) {
-                  return yield* new AgentToolFailedError({
-                    detail: "This agent was archived or deleted.",
-                  });
                 }
               }
             }
@@ -947,7 +922,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                         detail: "The original linked destination is no longer available.",
                       });
                     if (
-                      (input.clientRequestId !== undefined || retrying) &&
+                      input.clientRequestId !== undefined &&
                       Option.isSome(
                         yield* snapshots
                           .getThreadShellById(threadId)
@@ -1018,16 +993,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
             ),
           );
         });
-        // Parking is outside the create lock and uninterruptible dispatch.
         // Keep both generated and caller-supplied IDs stable across retries.
-        const retry = admission
-          ? admission.refill.retry(attempt, (error) => {
-              if (!isCapacityWait(error)) return false;
-              retrying = true;
-              return error.wake;
-            })
-          : attempt;
-        const run = retry.pipe(
+        const run = attempt.pipe(
           Effect.mapError((error) =>
             dispatchedTo && dispatchedTo !== LOCAL_AGENT_MACHINE && isCapacityWait(error)
               ? capacityFailure(
@@ -1035,7 +1002,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                     ". Linked thread " +
                     threadId +
                     " is still pending. Retry with the original clientRequestId if supplied.",
-                  error.wake,
+                  true,
                 )
               : error,
           ),

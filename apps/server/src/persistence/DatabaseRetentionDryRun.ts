@@ -340,12 +340,6 @@ export function analyzeDatabaseRetentionDryRun(
         .all() as Array<Record<string, unknown>>;
       for (const row of rows) addPin(asStringOrNull(row.thread_id), "active_runtime");
     }
-    if (hasTable("agent_admission")) {
-      const rows = db.prepare("SELECT thread_id FROM agent_admission").all() as Array<
-        Record<string, unknown>
-      >;
-      for (const row of rows) addPin(asStringOrNull(row.thread_id), "agent_admission");
-    }
     if (hasTable("projection_pending_approvals")) {
       const rows = db
         .prepare(

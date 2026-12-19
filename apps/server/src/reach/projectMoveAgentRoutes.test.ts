@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off - ephemeral loopback HTTP servers.
-import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -42,7 +41,12 @@ import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { registerProjectTerminalCheck } from "./projectMoveFence.ts";
 import { verifyMoveWaits, isMoveWaitCandidate } from "./projectMoveAgentRoutes.ts";
-import { fixtureCapacityHost, makeRecord } from "../agentMachines/testFixtures.ts";
+import {
+  fixtureHost,
+  makeRecord,
+  pressuredHost,
+  roomyHost,
+} from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import { agentDeliveryStartId } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
@@ -57,8 +61,6 @@ import { Reach, ReachLive } from "./Reach.ts";
 
 import { openBacklog } from "../approvedBacklog.ts";
 import { ProjectCoordinatorMove, ProjectCoordinatorMoveLive } from "./ProjectCoordinatorMove.ts";
-
-const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const decodeProvider = Schema.decodeEffect(ServerProvider);
 const decodePeerMessage = Schema.decodeUnknownEffect(AgentMessageResult);
@@ -103,6 +105,7 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
               capabilities: { repositoryIdentity: true },
             };
             const identity = { getEnvironmentId: Effect.succeed(descriptor.environmentId) };
+            const host = fixtureHost();
             const settings = Layer.mock(ServerSettingsService)({
               getSettings: Effect.sync(() => ({
                 ...DEFAULT_SERVER_SETTINGS,
@@ -140,10 +143,11 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
               FetchHttpClient.layer,
             ).pipe(
               Layer.provideMerge(
-                makeScheduleEngineLayer("move-route-" + machine, {
-                  ...identity,
-                  getDescriptor: Effect.succeed(descriptor),
-                }).pipe(Layer.provide(fixtureCapacityHost)),
+                makeScheduleEngineLayer(
+                  "move-route-" + machine,
+                  { ...identity, getDescriptor: Effect.succeed(descriptor) },
+                  host.layer,
+                ),
               ),
             );
             const base = ProjectCoordinatorMoveLive.pipe(
@@ -308,25 +312,7 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
                 return {
                   stateDir: config.stateDir,
                   publish: (state: "hold" | "admit") =>
-                    Effect.gen(function* () {
-                      const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
-                      return replaceDecision(
-                        config.stateDir + "/agent-capacity.json",
-                        encodeDecision({
-                          boot: "fixture",
-                          generation: state + sampledAt,
-                          machine,
-                          execution: { worker: true, manager: true, standing: true },
-                          environmentId: machine,
-                          sampledAt,
-                          expiresAt: sampledAt + 15000,
-                          state,
-                          available: { bytes: 4096, millicores: 4000 },
-                          projects: { [id]: { bytes: 512, millicores: 500 } },
-                          accounted: {},
-                        }),
-                      );
-                    }),
+                    host.set(state === "hold" ? pressuredHost : roomyHost),
                   fixture,
                   store,
                   sql,
@@ -409,15 +395,9 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
               yield* execution.publish("hold");
               const refusal = yield* Effect.result(begin);
               expect(refusal._tag).toBe("Failure");
-              expect(
-                yield* execution.sql`SELECT 1 FROM agent_admission WHERE thread_id=${id}`,
-              ).toHaveLength(0);
             }
             yield* execution.publish("admit");
             yield* begin;
-            expect(
-              yield* execution.sql`SELECT 1 FROM agent_admission WHERE thread_id=${id}`,
-            ).toHaveLength(1);
             yield* execution.fixture.setSession(id, "running", TurnId.make("task-" + id));
             {
               const held = makeRecord({

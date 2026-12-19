@@ -1,7 +1,4 @@
 import * as FileSystem from "effect/FileSystem";
-import { office } from "../../../../scripts/agent-capacity.fixtures.ts";
-import { buildCapacity } from "../../../../scripts/publish-agent-capacity.ts";
-import { evaluateCapacity } from "../../../agentMachines/admission.ts";
 import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
@@ -1837,16 +1834,17 @@ describe("Stalled rows", () => {
 
   it.effect("projects a manager-created linked worker through peer loss and recovery", () => {
     const now = Date.parse(NOW);
-    const host = office(now);
-    const { environmentId: machineId, machine: label } = host;
+    const machineId = "test-host";
     const projectId = "peer-project";
-    const publication = buildCapacity(
-      host,
-      { ...host, forecasts: { [projectId]: host.forecasts.alpha } },
-      now,
-    );
-    const decision = evaluateCapacity(publication, machineId, projectId, now, []);
-    if ("reason" in decision) throw new Error(decision.reason);
+    const label = "Office-1";
+    const offer = {
+      environmentId: machineId,
+      machine: label,
+      execution: { manager: true, worker: true, standing: true },
+      managerCapable: true,
+      headroom: 40,
+      expiresAt: now + 10_000,
+    };
     const peer = makeFakePeer({ machineId });
     const machines = Layer.succeed(AgentMachines, {
       ...peer.service,
@@ -1870,7 +1868,7 @@ describe("Stalled rows", () => {
           localOnly: false,
           candidates: [
             { id: "local", label: "Local", capacity: null, ineligibleReason: "local unavailable" },
-            { id: machineId, label, ineligibleReason: null, capacity: decision.offer },
+            { id: machineId, label, ineligibleReason: null, capacity: offer },
           ],
           peerProjectIds: new Map([[machineId, projectId]]),
         }),

@@ -141,9 +141,8 @@ viewed, like Device hosts.
 The home gathers eligible machines and requests a fresh offer from each destination.
 Disabled links, unavailable providers, failed authentication, missing checkouts, unmet Project
 requirements and absent or stale capacity disqualify a candidate. Explicit names never fall back.
-Local and single-machine modes retain their destination constraints. Balanced mode maximizes
-the smaller of available memory divided by forecast memory and available CPU divided by
-forecast CPU. Ties prefer this machine and then sort by environment ID. Fallback requires
+Local and single-machine modes retain their destination constraints. Balanced mode picks the
+machine with the most spare memory beyond its launch cushion. Ties prefer this machine and then sort by environment ID. Fallback requires
 an eligible local machine and the user's fallback setting.
 
 **Priority order.** Settings > Connections > Agent machines lets the operator order candidates for
@@ -157,172 +156,36 @@ select a Project to require GitHub CLI, Sentry, read replica, EAS, Vercel, PostH
 The destination checks local configuration presence and returns the results and resolved model
 selection through an authenticated endpoint. External service access needs separate verification.
 
-**Capacity authority.** Set the destination service's
-`T3CODE_AGENT_CAPACITY_CONTROLLER` to a canonical absolute executable owned by root
-or the service account. All parents must be trusted and closed to group and other
-writes. This setting is exclusive. A missing, slow, malformed or refusing command
-closes admission even when a previous publication is healthy. Without this setting,
-the existing atomic `agent-capacity.json` and SQLite authority remain in effect.
+**Launch check.** One check in `apps/server/src/agentMachines/launchCheck.ts` decides
+whether a machine can start an agent. It runs on the destination when the turn that starts
+agent work commits, and again for readiness and placement offers. It reads live kernel state
+and keeps nothing between calls: no reservations, ledgers, samples or publications. It refuses
+only when:
 
-For ordinary starts the server can reuse a fresh host sample while its authority
-and hold checks remain valid. Every Project shares the same destination ledger.
-Discovery reserves nothing. The transaction that commits the turn and receipt
-deducts outstanding growth again from the current sample. A drop in available CPU or memory over a sampling interval raises the margin
-for taking a detailed measurement. The margin decays over the sample lifetime.
-The fast path requires more room to resume than it needed to stay active.
-Release phases and estimates above the ordinary minimum always use detailed measurement.
+- memory pressure is warn or critical (macOS `kern.memorystatus_vm_pressure_level`; Linux PSI
+  `full avg10` above 10 or `some avg10` above 40),
+- the machine is swapping right now (4 MiB/s or more over a 500 ms sample), or
+- available memory would drop below the cushion: 4 GB on a MacBook, 6 GB on a Mac mini and
+  8 GB on Linux, never more than a quarter of RAM. On Linux, available memory is capped by
+  the tightest cgroup `memory.max` on the server's path. An optional manager `estimate` must
+  also fit in available memory minus the cushion.
 
-The server sends a JSON object on stdin with `environmentId`, `projectId`, `role`,
-`demand` and a `launch` boolean. The controller must exit zero and return a single
-fresh JSON decision on stdout within four seconds. The decision uses the publication
-schema below with mandatory boot and generation. In direct mode both maps are optional.
-Without measurements a single start reserves 640 MiB and 500 millicores. A larger
-manager estimate or observed peak for the same workload in that Project raises either dimension. No credit applies
-without matching request attribution. The controller must account for competing host
-work outside this server's ledger. The server checks again under the destination
-database writer lock immediately before committing a work-starting turn and receipt.
-An active clarification, Stop or receipt replay does not start a second reservation.
+Each refusal names the machine and the numbers. Refusals are temporary, so callers retry
+later with the same request ID. Any error, or a check that takes longer than 2 seconds, logs a
+warning and launches anyway. Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server to skip it.
 
-For running Codex claims in the requested Project, the server can also send
-`providerPids` from live child handles. The adapter checks ancestry and process
-birth and samples each tree twice. The highest observed tree RSS and CPU usage
-can raise the server's in-memory estimate for that workload. Unnamed starts share
-their own profile. Use distinct workload names for build, upload, download verification
-and installation. All live claims still count across profiles. These observations grant no
-credit. If the last check exceeds the reservation, the transaction rolls back.
-Other providers and cold starts retain the configured estimate and minimum.
-Linked readiness allows eight seconds and turn dispatch allows thirteen seconds
-for two independent decisions and transport. A timeout does not retry a send.
+Concurrent starts are not booked against each other. The destination's own check at commit is
+the guard. The check is not a scheduler for build or test jobs inside an agent. To bound one, run it
+under `scripts/office/memcap GIB [MINUTES] -- COMMAND`, installed on Office hosts as
+`/home/cpagent/tools/memcap` (see `scripts/office/INSTALL.md`). It only sets limits on a
+systemd scope (`MemoryMax`, no swap, `RuntimeMaxSec` from MINUTES) and runs at nice 19. It
+never refuses or queues a launch.
 
-The bundled stock adapter is `apps/server/scripts/agent_capacity_check.py`.
-Keep its local Python siblings together in a trusted installation directory. On
-Office set `T3CODE_AGENT_CAPACITY_CONTROLLER` on `control-plane-agent.service`
-to `/usr/local/lib/office1-memory/agent_capacity_check.py` on Office-1 or
-`/usr/local/lib/nickpc-memory/agent_capacity_check.py` on Office-2. The launcher
-checks live conditions again before handing off to the stock outer memcap wrapper.
-The stock broker rechecks memory under its own lock. It does not read the
-server's SQLite claims or atomically reserve CPU across independent launchers.
-Hosts with a separate publisher retain their existing guarded launcher. Neither
-sampling mode installs a service or modifies CI, gaming or host limits.
+**Roles.** A Mac mini (by `hw.model`) runs coordinators, the Assistant and services, never
+workers or managers. An explicit `machine` still wins over automatic placement.
 
-The controller identifies the environment, states its decision and supplies sample and expiry
-times in epoch milliseconds, valid for at most 15 seconds. `available` contains bytes and
-millicores after host protections, resident use, external commitments and applicable limits.
-`projects` maps destination Project IDs to approved incremental peaks for a new launch.
-`accounted` maps thread IDs to the current request ID and portions already reflected in the sample. The server deducts
-only outstanding increments. Neither machine preferences nor the legacy Project running limit
-provide a forecast. The readiness response contains only the offer or a reason.
-
-**Manager estimates.** A manager can include `estimate` on `cp_agent_create`. Supply a
-workload name and positive integral `bytes` and `millicores` for the additional peak of the
-entire job, including nested workers. The destination takes the larger value in each
-dimension from the manager and the applicable destination profile. Neither an estimate nor
-a successful readiness check grants permission. Use the same estimate on retries.
-The estimate travels with the local creation event or linked record. A peer that cannot
-echo it or lacks the estimated-start route cannot run that request.
-
-**Phase expansion.** On direct-controller hosts, a worker can use `cp_agent_phase`
-with `status` to get its current request ID and reservation. Use `reserve` with that ID,
-a fresh phase ID, and only the additional demand beyond the turn reservation.
-List nested work separately. Retry an uncertain request with identical inputs.
-Wait for `reserved: true` before starting, and continue to use the host launcher.
-After the work drains, use `release` with both IDs. The server retains released IDs
-until the turn drains so delayed messages cannot rebook work. Stop alone cannot
-reclaim a running reservation.
-
-On Office hosts with nested attribution installed, a caller can set `CP_JOB_PHASE`
-for one `memcap` launch to a JSON array `[threadId, requestId, phaseId, nestedIndex]`.
-The index is zero-based in the reserved `nested` list and excludes the parent.
-The launcher inherits this value. It does not set it automatically. The broker
-checks the live turn, process ancestry and exact memory and CPU amounts before
-counting the overlap once. Without a verified match, both charges remain.
-
-**Owner publication.** The owner loop is `apps/server/scripts/agent_capacity_owner.py`.
-Pin `--machine`, `--environment-id`, `--boot` and `--owner` independently of the inputs.
-Use absolute paths for `--directory`, `--config` and `--node` (Node 24). The loop holds a
-single-writer lock and runs the local TypeScript evaluator inside the host admission lock.
-It rereads authority before replacing the decision. Failures publish an unsafe decision.
-If the writer or disk fails, the last decision expires within six seconds of sampling.
-Use `--once` for one renewal. No server endpoint accepts these inputs. The raw JSON CLI
-in `publish-agent-capacity.ts` is for offline fixtures and separately trusted collectors.
-
-The owner must supply a fresh, atomic, private configuration for each renewal. It includes
-`machine`, `environmentId`, `boot`, epoch millisecond `sampledAt` and `expiresAt`
-(no more than six seconds apart), a null host `hold`, and `projects` entries with
-`projectId`, matching `owner`, `available: true` and `hold: null`. Any Project hold wins.
-Include explicit `authorized`, `responsive`, `ioSafe`, `ciPending` and `releaseHold`
-decisions, `diskBytes`, and `envelope` and `pending` in bytes and millicores. The envelope
-is a current host commitment to the server shared by all Projects. Never use a static
-Project share. The separate registry inputs are `processServer` (pid and decimal start),
-`processRoots` (dedicated provider identities plus projectId, threadId and requestId)
-and `processHistory` (absolute path and sha256 per approved representative process window).
-The registry must follow provider start and exit, including a verified empty list at idle.
-The collector walks descendants twice. It uses RSS for peak demand only. It gives no
-resident credit without private charge evidence, and the loop gives no CPU credit for
-a later, independent sample. The engine still applies same-sample credits from trusted
-collectors that prove those measurements.
-
-- On WSL, read the 121C report twice around the live writer identity, kernel limits,
-  commitments inventory, monotonic clock, actual ancestor room and idle CPU sample.
-  Check trusted ownership, service identity, physical volume and the host helper gates
-  independently. Keep the reported external charge as a scope becomes resident. Additional
-  growth requires a new report. Windows free memory has no role in this calculation.
-- On Mac, supply the native `measure()` tuple and active locked peak tuples from
-  `mac-check-capacity.py`. Exclude this server's own envelope from peer reservations.
-  The owner must verify holds, disk demand, swap and responsiveness at launch on both paths.
-- Provide `demand.history` and `demand.current` using the complete process windows in
-  `scripts/agent-demand.ts`. Bind each process to its kernel birth identity. Sample exclusive
-  CPU counters over the same interval as host idle CPU. Only private resident bytes the
-  controller already charges can offset a claim. The earliest profile expiry bounds the offer.
-  Incomplete snapshots and mixed measurement sources close admission.
-- Alternatively, the owner can provide `forecasts` and `attributed` together. Supply a
-  measured incremental peak per destination Project, including provider children,
-  with a measurement reference. Use process group or cgroup accounting joined to the
-  thread and request to credit only resources already included in that same sample.
-  An empty attribution map charges all claims in full. Missing inputs close admission.
-  Include only additional untracked peer growth in `pending`.
-- The controller reports alone lack these demand profiles, process mappings and an
-  exclusive agent budget. The fixtures in `scripts/agent-capacity.fixtures.ts` illustrate
-  the required owner inputs. They cannot authorize a live launch.
-
-**Activation dependencies.** No helper is installed or changed by the application.
-On Mac, run as the server account on its workload volume with the actual state directory.
-The adapter holds the helper peak through expiry. Its keeper checks the same SQLite
-ledger under a writer barrier and retains backing while claims exist or drain cannot be
-verified. Changing a peak can require the prior reservation to drain. On Office, install
-only reviewed root-owned dependencies in a trusted path. Use a private root-owned
-publication directory with traverse access for the dedicated cpagent group and expose
-its decision at the server path through a service-managed link. Never run the owner
-in the service user's writable state directory. The owner reads the matching 121C
-helper, active writer, boot, service identity, cgroups and commitments under admit.lock.
-Stock 121C has no durable CPU allocation interface. Until the controller and all peer
-schedulers apply the service and CPU hooks described in `agent_capacity_office.py`
-and the owner provides a matching renewable receipt and fresh inventory, publication
-remains closed. An expired receipt stops new admissions but keeps its charge until
-explicit drain. No host should enable routing without an authoritative policy feed,
-measured history, process registry, and independently verified backing and recovery.
-
-**Admission and recovery.** A readiness offer is advisory. A linked first turn uses the
-authenticated agent-start endpoint so older servers cannot silently skip admission. Inside
-the destination's command transaction, after receipt lookup and Project fences, both local
-and linked first turns check current authority and reserve demand in `agent_admission`.
-The turn, reservation and receipt commit together. A failed transaction leaves no claim.
-A capacity deferral is retryable using the same request ID. Replay of an accepted command
-returns its receipt even after restart. Initial provider readiness leaves the reservation in
-place. A terminal session, matching failed start, archive or deletion releases the claim.
-Uncertain delivery retains its original destination. No time-based expiry discards pending
-demand.
-
-**Automatic refill.** A live `cp_agent_create` can wait for a CPU or memory shortage at
-placement or at final admission. A committed release wakes local waiters immediately.
-They recheck linked or external publications once per second. The wait lasts up to one
-six-second controller window. It never interrupts an in-progress dispatch. Each retry
-keeps the same IDs, verifies manager authority and rechecks the allowed destinations.
-A recorded shell cannot move to another host. A hold, Stop, missing evidence, uncertain
-delivery or lost authority ends the attempt. Cancellation removes the waiter and the
-server does not replay timed-out callers in the background. After restart an accepted
-request has its durable receipt. A caller can resubmit a deferred request with the same
-`clientRequestId`.
+**Older peers.** Peers on 0.0.128 and earlier still answer with their controller's reasons, such as
+`stale capacity decision` or `capacity controller: unsafe`. They are treated as temporary.
 
 **Offline.** Probes time out at 3 seconds. A failed
 probe makes the machine ineligible for 30 seconds and shows offline in settings.
@@ -526,38 +389,3 @@ Built differently from the review's suggestions: a request is matched to its tur
 `baselineTurnId` (simpler than comparing peer timestamps and equivalent for one request in flight
 per agent); `machines` is a per-entry map rather than an array kept out of the patch; the reactor
 gets an `enqueueProject` method rather than a new event trigger, so local behaviour is unchanged.
-
-### Office-1 checkout and test boundary
-
-A Mac snapshot does not authorize a Linux command. The two reported cases
-continued from a failed recheck into worktree creation and a preliminary test.
-The old logs have no matched controller generations. They cannot establish
-whether the warning came from a concurrent change or sustained pressure.
-
-The proposed Office-1 service entry point is `office_launch.py PHASE GIB MINUTES -- ARGV...`.
-The phase is `checkout` or `test`. Invoke it separately for every job, including
-preliminary checks. Pass a direct argument vector and terminate the caller on
-any nonzero exit. The wrapper runs the native helper before calling the existing
-memcap reservation wrapper. Its monitored child rechecks the helper, waits for
-the broker's final decision, checks pressure and limits, then replaces itself
-with the command. The broker holds the existing admission lock until the
-close-on-exec connection closes, with a bounded timeout. The user process
-never opens the root lock. A refusal ends that invocation, without retrying
-or choosing a different machine. A new request starts from fresh evidence.
-
-The guard requires the reviewed 121C broker addition in
-`apps/server/scripts/office-121c-launch.patch` and `office_launch_broker.py`
-alongside the broker, and the client and `agent_capacity_office.py` installed
-together. The old broker cannot confirm a launch generation. Until these
-changes are installed and the service routes both operations through this
-entry point, arbitrary shell commands remain outside its enforcement.
-Do not enable it without a separate deployment approval and a host test.
-
-The owner publishes the same decision into a stable rollback-journal database
-named `agent-capacity.json.sqlite` next to the atomic JSON file. Expose both
-paths read-only to the destination service. The owner takes an exclusive lock
-before replacement. During the first turn the destination verifies that the
-original and final decision bytes match, including boot and generation, and
-holds its read lock through commit or rollback. Missing, mismatched or expired
-evidence refuses launch. Never replace the database inode or use WAL for this
-gate. A deferred agent can only start with its original create message.

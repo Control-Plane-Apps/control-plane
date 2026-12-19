@@ -17,7 +17,7 @@ import * as Option from "effect/Option";
 
 import { RemoteAgentStore } from "../../agentMachines/RemoteAgentStore.ts";
 import { makeRecord, MemoryRemoteAgentStore } from "../../agentMachines/testFixtures.ts";
-import { AgentAdmission } from "../../agentMachines/admission.ts";
+import { allowAllAdmission } from "../../agentMachines/admission.testHelper.ts";
 import { ServerConfig } from "../../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
@@ -33,13 +33,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQu
 
 const engineLayer = it.layer(
   OrchestrationEngineLive.pipe(
-    Layer.provide(
-      Layer.mock(AgentAdmission)({
-        refill: { notify: Effect.void, retry: (attempt) => attempt },
-        reserve: () => Effect.succeed(() => Effect.succeed(null)),
-        reconcile: () => Effect.succeed(false),
-      }),
-    ),
+    Layer.provide(allowAllAdmission()),
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
     Layer.provideMerge(MemoryRemoteAgentStore),
     Layer.provide(ThreadBackgroundLiveness.layer),

@@ -4,6 +4,7 @@ import { AgentAdmission } from "../agentMachines/admission.ts";
 import {
   AuthSessionId,
   EnvironmentHttpApi,
+  EnvironmentId,
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
@@ -92,10 +93,10 @@ const makePeer = () =>
       Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) })),
       Layer.provide(
         Layer.mock(AgentAdmission)({
-          refill: { notify: Effect.void, retry: (attempt) => attempt },
-          inspect: (project, estimate, scope) =>
+          environmentId: EnvironmentId.make("peer"),
+          inspect: (project, estimate) =>
             Effect.sync(() => {
-              inspections.push({ project, estimate, scope });
+              inspections.push({ project, estimate });
               return { reason: "capacity controller unavailable" };
             }),
         }),
@@ -311,41 +312,39 @@ it.effect("decodes an older peer without deriving a binding from its capacity de
   }).pipe(Effect.provideService(HttpClient.HttpClient, client));
 });
 
-it.effect(
-  "carries fairness demand through readiness only for a ready peer and a verified link holder",
-  () =>
-    Effect.gen(function* () {
-      const { web, linked, setPrincipal, inspections } = yield* makePeer();
-      const client = HttpClient.make((request, url) =>
-        Effect.promise(async () => {
-          url.searchParams.set("homeId", "untrusted");
-          return HttpClientResponse.fromWeb(
-            request,
-            await web.handler(new Request(url, { headers: request.headers })),
-          );
-        }),
-      );
-      const estimate = { workload: "suite", bytes: 3000, millicores: 750 };
-      const requestId = "cp-agent-message:manager:cp-manager-phase:large";
-      const probe = (model: string) =>
-        fetchPeerReadiness(
-          "http://localhost",
-          "fixture",
-          peerProject.id,
-          "codex",
-          model,
-          estimate,
-          undefined,
-          requestId,
-        ).pipe(Effect.provideService(HttpClient.HttpClient, client));
-      yield* probe("gpt-5.4");
-      yield* probe("missing-model");
-      setPrincipal({ ...linked, subject: UNTAGGED_LINK_SUBJECT });
-      yield* probe("gpt-5.4");
-      expect(inspections).toEqual([
-        { project: peerProject.id, estimate, scope: { homeId: "home-a", requestId } },
-        { project: peerProject.id, estimate, scope: undefined },
-        { project: peerProject.id, estimate, scope: undefined },
-      ]);
-    }).pipe(Effect.provide(NodeServices.layer)),
+it.effect("carries the workload estimate through readiness for every capacity probe", () =>
+  Effect.gen(function* () {
+    const { web, linked, setPrincipal, inspections } = yield* makePeer();
+    const client = HttpClient.make((request, url) =>
+      Effect.promise(async () => {
+        url.searchParams.set("homeId", "untrusted");
+        return HttpClientResponse.fromWeb(
+          request,
+          await web.handler(new Request(url, { headers: request.headers })),
+        );
+      }),
+    );
+    const estimate = { workload: "suite", bytes: 3000, millicores: 750 };
+    const requestId = "cp-agent-message:manager:cp-manager-phase:large";
+    const probe = (model: string) =>
+      fetchPeerReadiness(
+        "http://localhost",
+        "fixture",
+        peerProject.id,
+        "codex",
+        model,
+        estimate,
+        undefined,
+        requestId,
+      ).pipe(Effect.provideService(HttpClient.HttpClient, client));
+    yield* probe("gpt-5.4");
+    yield* probe("missing-model");
+    setPrincipal({ ...linked, subject: UNTAGGED_LINK_SUBJECT });
+    yield* probe("gpt-5.4");
+    expect(inspections).toEqual([
+      { project: peerProject.id, estimate },
+      { project: peerProject.id, estimate },
+      { project: peerProject.id, estimate },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

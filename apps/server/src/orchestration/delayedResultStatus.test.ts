@@ -28,7 +28,7 @@ import {
   makeRecord,
   makePeerThread,
 } from "../agentMachines/testFixtures.ts";
-import { AgentAdmission } from "../agentMachines/admission.ts";
+import { allowAllAdmission } from "../agentMachines/admission.testHelper.ts";
 import {
   CommandId,
   EventId,
@@ -84,15 +84,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
 
 // The real engine requires admission even for a synthetic managed first turn.
 
-const EngineLayer = BaseEngineLayer.pipe(
-  Layer.provideMerge(
-    Layer.mock(AgentAdmission)({
-      refill: { notify: Effect.void, retry: (attempt) => attempt },
-      reserve: () => Effect.succeed(() => Effect.succeed(null)),
-      reconcile: () => Effect.succeed(false),
-    }),
-  ),
-);
+const EngineLayer = BaseEngineLayer.pipe(Layer.provideMerge(allowAllAdmission()));
 
 const NOW = "2026-09-28T12:00:00.000Z";
 const PROJECT = ProjectId.make("project-personal");
@@ -837,7 +829,10 @@ for (const variant of [
       const queued = Option.getOrThrow(yield* store.get(manager));
       if (child) {
         assert.strictEqual(queued.queuedSends[0]?.messageId, request);
-        assert.deepStrictEqual(queued.resultAssignments?.[receipt], { assignment, child: reporter });
+        assert.deepStrictEqual(queued.resultAssignments?.[receipt], {
+          assignment,
+          child: reporter,
+        });
       }
       const replyPath = queued.queuedSends[0]?.replyPath ?? [COORDINATOR];
       yield* store.put({

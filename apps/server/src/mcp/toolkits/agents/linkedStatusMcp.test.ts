@@ -20,9 +20,6 @@ import {
 import { AgentCreateLockLive, PlacedManagerRpcLive } from "../../../reach/placedManagerHost.ts";
 import { PlacedManagerRpc } from "../../../reach/placedManagerProtocol.ts";
 import { ServerEnvironment } from "../../../environment/ServerEnvironment.ts";
-import { office } from "../../../../scripts/agent-capacity.fixtures.ts";
-import { buildCapacity } from "../../../../scripts/publish-agent-capacity.ts";
-import { evaluateCapacity } from "../../../agentMachines/admission.ts";
 import { AgentMachines, agentMachineSecretName } from "../../../agentMachines/AgentMachines.ts";
 import { encodeTokenSecret } from "../../../agentMachines/machineToken.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
@@ -322,15 +319,16 @@ it.effect(
       const mcpClient = yield* HttpClient.HttpClient;
       const guest = yield* Effect.provide(setupPeer, yield* Layer.build(Layer.fresh(TestEngine)));
       const now = Date.parse(NOW);
-      const host = office(now);
-      const { environmentId: machineId, machine: label } = host;
-      const publication = buildCapacity(
-        host,
-        { ...host, forecasts: { [projectId]: host.forecasts.alpha } },
-        now,
-      );
-      const decision = evaluateCapacity(publication, machineId, projectId, now, []);
-      if ("reason" in decision) return yield* Effect.die(decision.reason);
+      const machineId = "test-host";
+      const label = "Office-1";
+      const offer = {
+        environmentId: machineId,
+        machine: label,
+        execution: { manager: true, worker: true, standing: true },
+        managerCapable: true,
+        headroom: 40,
+        expiresAt: now + 10_000,
+      };
       const peer = makeFakePeer({ machineId });
       const machines = Layer.succeed(AgentMachines, {
         ...peer.service,
@@ -361,7 +359,7 @@ it.effect(
                 capacity: null,
                 ineligibleReason: "local unavailable",
               },
-              { id: machineId, label, ineligibleReason: null, capacity: decision.offer },
+              { id: machineId, label, ineligibleReason: null, capacity: offer },
             ],
             peerProjectIds: new Map([[machineId, projectId]]),
           }),

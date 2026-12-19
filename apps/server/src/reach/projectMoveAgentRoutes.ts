@@ -393,7 +393,6 @@ export const checkWorkerRoute = (
                   OR EXISTS (SELECT 1 FROM orchestration_command_receipts
                     WHERE command_id=${start} OR command_id=${creation.messageId}
                       OR (aggregate_id=${id} AND command_id GLOB 'cp-agent-start:*'))
-                  OR EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${id})
                   OR EXISTS (SELECT 1 FROM worker_return_routes WHERE thread_id=${id})
                   OR (SELECT count(*) FROM orchestration_events WHERE aggregate_kind='thread'
                     AND stream_id=${id}) != 2

@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off - ephemeral loopback HTTP servers.
-import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -77,8 +76,6 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { ReachLive } from "./Reach.ts";
 
 import { ProjectCoordinatorMove, ProjectCoordinatorMoveLive } from "./ProjectCoordinatorMove.ts";
-
-const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const decodeProvider = Schema.decodeEffect(ServerProvider);
 class MoveApi extends HttpApi.make("environment").add(EnvironmentOrchestrationHttpApi) {}
@@ -316,28 +313,8 @@ const scenario = (withChild = true, completed = false) =>
               Effect.provide(Completion.layer),
               Effect.provide(runtimeLayer),
             );
-            const sample = Effect.gen(function* () {
-              const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
-              const demand = { bytes: 1024, millicores: 1 };
-              yield* Effect.sync(() =>
-                replaceDecision(
-                  config.stateDir + "/agent-capacity.json",
-                  encodeDecision({
-                    boot: "fixture",
-                    generation: machine + sampledAt,
-                    machine,
-                    execution: { worker: true, manager: true, standing: true },
-                    environmentId: machine,
-                    sampledAt,
-                    expiresAt: sampledAt + 15000,
-                    state: "admit",
-                    available: demand,
-                    projects: { [id]: demand },
-                    accounted: {},
-                  }),
-                ),
-              );
-            });
+            // The launch check reads a roomy fake host; nothing to publish.
+            const sample = Effect.void;
             const management = yield* ProjectCoordinatorMove;
             const manage = (
               operation: "preflight" | "move" | "rollback" | "status",

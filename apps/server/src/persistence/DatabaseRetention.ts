@@ -699,11 +699,6 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const row of activeRuntime) addPin(row.threadId, "active_runtime");
 
-      const admissions = yield* sql<{ readonly threadId: string }>`
-        SELECT thread_id AS "threadId" FROM agent_admission
-      `.pipe(Effect.catch(() => Effect.succeed([])));
-      for (const row of admissions) addPin(row.threadId, "agent_admission");
-
       const pendingApprovals = yield* sql<{ readonly threadId: string }>`
         SELECT DISTINCT thread_id AS "threadId"
         FROM projection_pending_approvals

@@ -83,7 +83,6 @@ import { ProjectionThreadMessageRepositoryLive } from "../../../persistence/Laye
 import { ProjectionTurnRepositoryLive } from "../../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
-import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PeerAmbiguousError,
@@ -138,7 +137,6 @@ const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
 
 const make = Effect.gen(function* () {
-  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
@@ -1463,20 +1461,6 @@ const make = Effect.gen(function* () {
     });
 
   return ThreadsToolkit.of({
-    cp_agent_phase: (input) =>
-      Effect.gen(function* () {
-        const invocation = yield* McpInvocationContext.McpInvocationContext;
-        if (!admission) return { reason: "No host allocator" };
-        return yield* admission.phase(invocation.threadId, input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ThreadSendFailedError({
-                cause,
-                detail: "Phase outcome uncertain. Retry with identical IDs.",
-              }),
-          ),
-        );
-      }),
     cp_agent_submit_backlog: ({ assignments }) =>
       Effect.gen(function* () {
         const invocation = yield* McpInvocationContext.McpInvocationContext;
@@ -1773,7 +1757,6 @@ const make = Effect.gen(function* () {
               EXISTS (SELECT 1 FROM orchestration_command_receipts
                 WHERE command_id=${ids.startCommandId} OR command_id=${ids.messageId})
               OR EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${target.id})
-              OR EXISTS (SELECT 1 FROM agent_admission WHERE thread_id=${target.id})
               OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${target.id} AND role='user')`);
             if (
               prior ||

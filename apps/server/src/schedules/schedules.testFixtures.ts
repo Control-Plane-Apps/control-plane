@@ -23,6 +23,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { admissionLayer } from "../agentMachines/admission.ts";
+import { fixtureCapacityHost } from "../agentMachines/testFixtures.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
@@ -41,6 +42,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 export const makeScheduleEngineLayer = (
   prefix: string,
   environment?: typeof ServerEnvironment.Service,
+  host = fixtureCapacityHost,
 ) =>
   OrchestrationEngineLive.pipe(
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
@@ -52,7 +54,10 @@ export const makeScheduleEngineLayer = (
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provide(
       environment
-        ? admissionLayer.pipe(Layer.provide(Layer.succeed(ServerEnvironment, environment)))
+        ? admissionLayer.pipe(
+            Layer.provide(Layer.succeed(ServerEnvironment, environment)),
+            Layer.provide(host),
+          )
         : Layer.empty,
     ),
     Layer.provideMerge(SqlitePersistenceMemory),

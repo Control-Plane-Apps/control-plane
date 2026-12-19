@@ -1,13 +1,7 @@
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
-import { pendingPhaseClaim } from "./managerPhaseClaim.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
-import {
-  RefillTicket,
-  isCapacityShortage,
-  CapacityMeasurement,
-  isReportedWait,
-} from "../agentMachines/admissionRefill.ts";
-import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
+import { isCapacityShortage } from "../agentMachines/launchCheck.ts";
+import { AgentAdmission } from "../agentMachines/admission.ts";
 /**
  * AgentCompletionReactor - delivers each agent request's result to the thread
  * that asked for it. Fork-owned.
@@ -21,8 +15,8 @@ import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts"
  *    `cp_thread_send` that was held for it, or a Project schedule's prompt.
  *
  * Receipts are the ledger (see `agentProtocol.ts`), so a pass is idempotent
- * and a restart recomputes what is owed. Worker results are event-driven. Bound phases also
- * recheck capacity because external publications have no domain event.
+ * and a restart recomputes what is owed. Worker results are event-driven. Parked
+ * deliveries and phases also retry every few seconds, since freed memory has no event.
  *
  * @module AgentCompletionReactor
  */
@@ -571,7 +565,6 @@ export const make = Effect.gen(function* () {
   const queries = makeAgentPushQueries(sql);
 
   const phases = managerPhases(yield* SqlClient.SqlClient);
-  const inspect = yield* inspectAdmission;
   const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
@@ -1052,7 +1045,7 @@ export const make = Effect.gen(function* () {
         yield* startDelivery(head, id, createdAt, followers).pipe(
           Effect.tapError((error) =>
             error._tag === "AgentCapacityDeferred" &&
-            (isCapacityShortage(error.detail) || error.detail === "capacity controller: unsafe") &&
+            isCapacityShortage(error.detail) &&
             (head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) ||
               (head.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) &&
                 head.source?.kind === "agent" &&
@@ -1096,8 +1089,6 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const waits = admission?.refill.waits;
-  const drainQueue = admission?.refill.drain;
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (
     projectId: ProjectId,
     terminals: readonly Terminal[],
@@ -1152,27 +1143,6 @@ export const make = Effect.gen(function* () {
     }
     for (const phase of yield* phases.waiting(projectId)) {
       const id = phase.request_id;
-      waits?.record(id, []);
-      const ticket = drainQueue?.phase(id);
-      const block = (reason: string, measurement = reason) =>
-        phases.block(id, reason).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              if (isReportedWait(reason))
-                waits?.record(id, [
-                  {
-                    decision: phase.decision_id,
-                    project: projectId,
-                    destination: phase.destination_id,
-                    blocker: reason,
-                    measurement,
-                  },
-                ]);
-            }),
-          ),
-        );
-
-      let parked = false;
       yield* Effect.gen(function* () {
         const reason = yield* phases.reason(id);
         if (reason !== null) return yield* phases.block(id, reason);
@@ -1180,53 +1150,10 @@ export const make = Effect.gen(function* () {
         const target = yield* getThread(targetId);
         if (!target || target.projectId !== projectId || !phase.source_json)
           return yield* phases.block(id, "Manager or route unavailable");
-        const source = yield* decodeRoute(phase.source_json);
-        const estimate = source.backlog?.nextPhase;
-        // Commit discovery separately so a deferred dispatch cannot roll back
-        // its observation. The engine still owns admission and reservation.
-        const observed: { value?: string } = {};
-        const decision = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            if (!admission || !Object.hasOwn(admission, "inspectPhase"))
-              return yield* inspect(projectId, estimate);
-            const claim = yield* pendingPhaseClaim(sql, {
-              requestId: id,
-              projectId,
-              decisionId: phase.decision_id,
-              destinationId: phase.destination_id,
-              targetId,
-            });
-            if (!claim) return yield* inspect(projectId, estimate);
-            const blocked = yield* phases.reason(id);
-            if (blocked !== null) return { reason: blocked };
-            const [route] = yield* sql<{
-              project_id: string;
-            }>`SELECT t.project_id FROM manager_phases q
-            JOIN projection_threads t ON t.thread_id=COALESCE(q.next_worker_id,q.manager_id)
-            WHERE q.request_id=${id} AND t.project_id=q.project_id AND q.action=${phase.action}
-              AND q.source_json=${phase.source_json}`;
-            if (!route) return { reason: "Manager or route unavailable" };
-            return yield* admission
-              .inspectPhase(
-                {
-                  ...claim,
-                  workerId: targetId,
-                  peerProjectId: route.project_id,
-                },
-                estimate,
-              )
-              .pipe(
-                Effect.provideService(RefillTicket, ticket),
-                Effect.provideService(CapacityMeasurement, observed),
-              );
-          }),
-        );
-        if ("reason" in decision) {
-          parked = isCapacityShortage(decision.reason);
-          return yield* block(decision.reason, parked ? observed.value : undefined);
-        }
-        if (decision.offer.environmentId !== phase.destination_id)
+        if (admission?.environmentId !== phase.destination_id)
           return yield* phases.block(id, "Approved destination unavailable");
+        const source = yield* decodeRoute(phase.source_json);
+        // The engine runs the launch check; a refusal parks the phase until the next pass.
         yield* engine.dispatch(
           {
             type: "thread.turn.start",
@@ -1240,15 +1167,8 @@ export const make = Effect.gen(function* () {
           { managerPhaseStart: true },
         );
       }).pipe(
-        Effect.catch((error) => {
-          const detail = error._tag === "AgentCapacityDeferred" ? error.detail : error._tag;
-          parked = isCapacityShortage(detail);
-          return block(detail);
-        }),
-        Effect.ensuring(
-          Effect.sync(() => {
-            if (ticket && !parked) drainQueue?.forget(ticket);
-          }),
+        Effect.catch((error) =>
+          phases.block(id, error._tag === "AgentCapacityDeferred" ? error.detail : error._tag),
         ),
         warnOnFailure("manager phase blocked", { projectId }),
       );
@@ -1265,20 +1185,7 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => {
       if (projectId === null) {
         refreshQueued = false;
-        return Effect.gen(function* () {
-          if (drainQueue?.hasPhases() || waits?.active()) {
-            const pending = yield* sql<{
-              request_id: string;
-            }>`SELECT q.request_id FROM manager_phases q
-              JOIN projection_projects p ON p.project_id=q.project_id
-              WHERE q.accepted=0 AND q.stopped IS NULL AND q.hold IS NULL AND q.source_json IS NOT NULL
-              AND p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.archivedAt') IS NULL`;
-            const ids = new Set(pending.map((row) => row.request_id));
-            drainQueue?.retain(ids);
-            waits?.retain(ids);
-          }
-          return yield* phases.projects;
-        }).pipe(
+        return phases.projects.pipe(
           Effect.flatMap((rows) =>
             Effect.forEach(
               new Set([...rows.map((row) => row.project_id), ...parkedDeliveries]),
@@ -1369,18 +1276,12 @@ export const make = Effect.gen(function* () {
     "AgentCompletionReactor.start",
   )(function* () {
     const events = yield* engine.subscribeDomainEvents;
-    // External controller publications do not produce domain events.
-    yield* forkParked(
-      (waits?.sleep(5000) ?? Effect.sleep("5 seconds")).pipe(
-        Effect.andThen(refresh),
-        Effect.forever,
-      ),
-    );
+    // Freed memory produces no domain event, so parked work retries on a timer.
+    yield* forkParked(Effect.sleep("5 seconds").pipe(Effect.andThen(refresh), Effect.forever));
     // After activation, so startup has settled orphaned sessions before the
     // first pass. Events that arrive meanwhile wait in the subscription.
     yield* forkParked(
       Effect.gen(function* () {
-        if (admission?.refill.subscribe) yield* admission.refill.subscribe(refresh);
         const head = yield* engine.latestSequence;
         yield* Effect.gen(function* () {
           const rows = yield* projects.listAll();
