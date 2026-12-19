@@ -52,7 +52,6 @@ function renderPanel(activeSurfaceId: string) {
       onAddFiles={() => undefined}
       onAddAgents={() => undefined}
       onAddDevice={() => undefined}
-      onAddOverview={() => undefined}
       onAddStatus={() => undefined}
       liveAgentCount={0}
       browserAvailable
@@ -63,7 +62,6 @@ function renderPanel(activeSurfaceId: string) {
       pullRequestsAvailable={false}
       agentsAvailable={false}
       deviceAvailable={false}
-      overviewAvailable={false}
       statusAvailable
     >
       <div>content</div>
