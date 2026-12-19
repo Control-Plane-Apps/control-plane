@@ -1088,7 +1088,7 @@ describe("RpcSessionFactory", () => {
     }),
   );
 
-  it.effect("tolerates two missed pong windows before closing the session", () =>
+  it.effect("closes the session only after 45 seconds without any inbound frame", () =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory();
       const session = yield* factory.connect(PREPARED);
@@ -1100,18 +1100,47 @@ describe("RpcSessionFactory", () => {
       yield* completeInitialConfig(socket);
       yield* Fiber.join(readyFiber);
 
-      yield* TestClock.adjust("15 seconds");
+      // The RPC client alone would give up after three unanswered pings.
+      for (let elapsed = 0; elapsed < 40; elapsed += 5) {
+        yield* TestClock.adjust("5 seconds");
+        yield* Effect.yieldNow;
+      }
       expect(closedFiber.pollUnsafe()).toBeUndefined();
-      expect(socket.sent.map((message) => decodeJson(message)).filter(isPing)).toEqual([
-        { _tag: "Ping" },
-        { _tag: "Ping" },
-        { _tag: "Ping" },
-      ]);
+      // Pings still go out so an idle but healthy server keeps answering.
+      expect(
+        socket.sent.map((message) => decodeJson(message)).filter(isPing).length,
+      ).toBeGreaterThanOrEqual(7);
 
       yield* TestClock.adjust("5 seconds");
       const error = yield* Fiber.join(closedFiber);
       expect(error).toBeInstanceOf(ConnectionTransientError);
       expect(error).toMatchObject({ reason: "transport" });
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("counts any inbound frame as liveness when pongs are delayed", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect(PREPARED);
+      const readyFiber = yield* Effect.forkChild(session.ready);
+      const closedFiber = yield* Effect.forkChild(Effect.flip(session.closed));
+      const socket = yield* awaitSocket(sockets);
+
+      socket.open();
+      yield* completeInitialConfig(socket);
+      yield* Fiber.join(readyFiber);
+
+      // The server is busy streaming data and never answers a ping.
+      for (let elapsed = 0; elapsed < 120; elapsed += 10) {
+        yield* TestClock.adjust("10 seconds");
+        yield* publishConfigEvents(socket, [SOURCE_EVENT]);
+        yield* Effect.yieldNow;
+      }
+      expect(closedFiber.pollUnsafe()).toBeUndefined();
+      expect(yield* session.lastInboundAt!).toBe(120_000);
+
+      yield* TestClock.adjust("45 seconds");
+      expect(yield* Fiber.join(closedFiber)).toMatchObject({ reason: "transport" });
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 

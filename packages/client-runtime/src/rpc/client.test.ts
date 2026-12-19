@@ -31,6 +31,7 @@ import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   EnvironmentRpcRequestObserver,
+  expectedFailureRetryDelay,
   RECONNECT_REQUEST_GRACE_MS,
   reconnectGraceRemainingMs,
   request,
@@ -522,6 +523,73 @@ describe("environment RPC", () => {
       expect(subscriptions).toEqual(["first", "second"]);
       expect(yield* Ref.get(retryCount)).toBe(0);
     }),
+  );
+
+  it("backs expected-failure retries off from 250 ms to a 4 s cap", () => {
+    expect([1, 2, 3, 4, 5, 6, 20].map(expectedFailureRetryDelay)).toEqual([
+      250, 500, 1_000, 2_000, 4_000, 4_000, 4_000,
+    ]);
+  });
+
+  it.effect("backs off repeated expected failures and resets after a delivered value", () =>
+    Effect.gen(function* () {
+      const startedAt: number[] = [];
+      const client = {
+        [WS_METHODS.subscribeTerminalEvents]: () =>
+          Stream.unwrap(
+            Effect.sync(() => {
+              startedAt.push(startedAt.length);
+              const attempt = startedAt.length;
+              // Attempts 1 to 3 fail, attempt 4 delivers a value then fails,
+              // and attempt 5 fails again.
+              if (attempt === 4) {
+                return Stream.concat(
+                  Stream.make({ type: "output" } as never),
+                  Stream.fail(new Error("dropped again")),
+                );
+              }
+              return attempt >= 6 ? Stream.never : Stream.fail(new Error("not ready"));
+            }),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      const fiber = yield* subscribe(
+        WS_METHODS.subscribeTerminalEvents,
+        {},
+        {
+          onExpectedFailure: () => Effect.void,
+          retryExpectedFailureAfter: expectedFailureRetryDelay,
+        },
+      ).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      const settle = Effect.gen(function* () {
+        for (let index = 0; index < 50; index += 1) yield* Effect.yieldNow;
+      });
+      const attemptsAfter = Effect.fn("attemptsAfter")(function* (millis: number) {
+        yield* TestClock.adjust(millis);
+        yield* settle;
+        return startedAt.length;
+      });
+
+      yield* settle;
+      expect(startedAt.length).toBe(1);
+      expect(yield* attemptsAfter(249)).toBe(1);
+      expect(yield* attemptsAfter(1)).toBe(2);
+      expect(yield* attemptsAfter(499)).toBe(2);
+      expect(yield* attemptsAfter(1)).toBe(3);
+      expect(yield* attemptsAfter(999)).toBe(3);
+      expect(yield* attemptsAfter(1)).toBe(4);
+      // Attempt 4 delivered a value, so its failure restarts at 250 ms.
+      expect(yield* attemptsAfter(249)).toBe(4);
+      expect(yield* attemptsAfter(1)).toBe(5);
+      expect(yield* attemptsAfter(499)).toBe(5);
+      expect(yield* attemptsAfter(1)).toBe(6);
+      yield* Fiber.interrupt(fiber);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("retries handled domain failures within the same session when configured", () =>

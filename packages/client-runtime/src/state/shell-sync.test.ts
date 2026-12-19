@@ -240,7 +240,7 @@ describe("environment shell synchronization", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("requests a full socket snapshot when the HTTP refresh fails", () =>
+  it.effect("keeps the cached cursor when the HTTP refresh fails", () =>
     Effect.gen(function* () {
       const cachedSnapshot: OrchestrationShellSnapshot = {
         snapshotSequence: 5,
@@ -311,7 +311,8 @@ describe("environment shell synchronization", () => {
       );
 
       const subscribeInput = yield* Queue.take(subscribeInputs);
-      expect(subscribeInput.afterSequence).toBeUndefined();
+      // The server decides whether to replay or send a fresh snapshot.
+      expect(subscribeInput.afterSequence).toBe(cachedSnapshot.snapshotSequence);
       expect(subscribeInput.requestCompletionMarker).toBe(true);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
       const synchronizing = yield* SubscriptionRef.get(shellState);
@@ -333,6 +334,12 @@ describe("environment shell synchronization", () => {
       const resumedInput = yield* Queue.take(subscribeInputs);
       expect(resumedInput.afterSequence).toBe(resetSnapshot.snapshotSequence);
       expect(resumedInput.requestCompletionMarker).toBe(true);
+      expect(yield* Ref.get(loaderCalls)).toBe(1);
+
+      // A reconnect after the server confirmed the shell skips HTTP entirely.
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      const reconnectInput = yield* Queue.take(subscribeInputs);
+      expect(reconnectInput.afterSequence).toBe(resetSnapshot.snapshotSequence);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
     }),
   );
@@ -433,6 +440,7 @@ describe("environment shell synchronization", () => {
         yield* Effect.yieldNow;
       }
       expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40]);
+      yield* Queue.offer(events, { kind: "synchronized" });
 
       yield* Queue.offer(wakeups, "application-active-reconnect");
       for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -441,14 +449,15 @@ describe("environment shell synchronization", () => {
       expect((yield* Ref.get(capturedAfterSequences)).length).toBe(3);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
 
-      // Replacing the session performs another authoritative refresh.
+      // A replacement session resumes from the in-memory cursor without
+      // downloading the shell over HTTP again.
       yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
       for (let attempt = 0; attempt < 100; attempt += 1) {
         if ((yield* Ref.get(capturedAfterSequences)).length >= 4) break;
         yield* Effect.yieldNow;
       }
-      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40, 20]);
-      expect(yield* Ref.get(loaderCalls)).toBe(2);
+      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40, 40]);
+      expect(yield* Ref.get(loaderCalls)).toBe(1);
     }),
   );
 });
