@@ -20,6 +20,7 @@ import * as Persistence from "effect/unstable/persistence/Persistence";
 import { ServerConfig } from "../config.ts";
 
 const CONCURRENT_READS = 512;
+export const PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY = 128;
 type ReadError = PullRequestOperationError | PullRequestUnavailableError;
 const revisionCodec = Schema.fromJsonString(
   Schema.Record(
@@ -100,7 +101,7 @@ export const make = Effect.gen(function* () {
       storeId: "pr-v2",
       timeToLive,
       inMemoryTTL: timeToLive,
-      inMemoryCapacity: CONCURRENT_READS,
+      inMemoryCapacity: PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY,
     },
   ).pipe(Effect.provide(Persistence.layerKvs));
   const refreshes = yield* Cache.makeWith(
@@ -110,7 +111,7 @@ export const make = Effect.gen(function* () {
       yield* cache.invalidate(request);
       return yield* cache.get(request);
     }),
-    { capacity: CONCURRENT_READS, timeToLive: () => Duration.zero },
+    { capacity: PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY, timeToLive: () => Duration.zero },
   );
   return PullRequestReadCache.of({
     get: Effect.fn("PullRequestReadCache.get")(function* (key, lookup, scopes = []) {

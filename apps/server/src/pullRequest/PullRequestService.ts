@@ -11,11 +11,12 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import {
@@ -140,7 +141,7 @@ const LIST_STATS_CACHE_TTL = Duration.seconds(60);
  */
 const FILES_VIEWED_CACHE_TTL = Duration.seconds(15);
 /** A diff can stay interactive while its next cached value is fetched off the critical path. */
-const DIFF_STALE_WINDOW = Duration.minutes(10);
+export const DIFF_STALE_WINDOW = Duration.minutes(10);
 /** How long one host's signed-in login is believed without asking its CLI again. */
 const VIEWER_CACHE_TTL = Duration.minutes(10);
 const SEARCH_VISIBILITY_TTL = Duration.minutes(10);
@@ -163,8 +164,9 @@ function isPullRequestNotFound(error: unknown): boolean {
   }
   return false;
 }
-const DIFF_CACHE_CAPACITY = 128;
-// Each diff cache can retain at most 64 MiB of patch text, counting UTF-16 storage.
+export const DIFF_CACHE_CAPACITY = 32;
+// Each diff cache retains at most 32 entries of up to 512 KiB UTF-16 patch text
+// (~16 MiB each, ~32 MiB combined ceiling across diffCache and staleDiff).
 const MAX_CACHED_DIFF_PATCH_BYTES = 512 * 1024;
 const canCacheDiff = (value: PullRequestDiffResult) =>
   value.patch.length * 2 <= MAX_CACHED_DIFF_PATCH_BYTES;
@@ -1798,6 +1800,7 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<never>();
   /** Runs a refresh as its own fiber, for the reads that answer from a held value first. */
   const runFork = Effect.runForkWith(context);
+  const scopeOption = yield* Effect.serviceOption(Scope.Scope);
 
   /**
    * Who the host says the reader is, for the paths whose rows are keyed by it. A lookup that
@@ -2476,36 +2479,6 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  /**
-   * The diff is not live-polled and is expensive enough to keep its stale-while-revalidate path.
-   * Explicit refreshes and mutations still strand held values through the reference epoch.
-   */
-  const staleDiff = (() => {
-    const staleMs = Duration.toMillis(DIFF_STALE_WINDOW);
-    const held = new Map<string, { readonly at: number; readonly value: PullRequestDiffResult }>();
-    const record = (key: string, value: PullRequestDiffResult) =>
-      Effect.map(Clock.currentTimeMillis, (at) => {
-        held.delete(key);
-        if (!canCacheDiff(value)) return;
-        if (held.size >= DIFF_CACHE_CAPACITY) {
-          const oldest = held.keys().next().value;
-          if (oldest !== undefined) held.delete(oldest);
-        }
-        held.set(key, { at, value });
-      });
-    return <E>(key: string, read: Effect.Effect<PullRequestDiffResult, E>) => {
-      const recorded = read.pipe(Effect.tap((value) => record(key, value)));
-      return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-        const snapshot = held.get(key);
-        if (snapshot === undefined || now - snapshot.at > staleMs) return recorded;
-        // Run as its own fiber rather than a child: the caller is answered and gone before the
-        // refresh lands. The read still coalesces on the cache key, so ten stale reads in one
-        // window cost one host request — and a failed refresh costs nothing but the retry.
-        return revalidate(recorded).pipe(Effect.as(snapshot.value));
-      });
-    };
-  })();
-
   const makeLastGoodRead = <A>(capacity: number) => {
     const held = new Map<string, { readonly at: number; readonly value: A }>();
     const record = (key: string, value: A) =>
@@ -2949,6 +2922,128 @@ export const make = Effect.gen(function* () {
       },
     },
   );
+  /**
+   * The diff is not live-polled and is expensive enough to keep its stale-while-revalidate path.
+   * Explicit refreshes and mutations still strand held values through the reference epoch, and
+   * expired entries are evicted from both staleDiff and diffCache after DIFF_STALE_WINDOW so
+   * large diff patches do not linger in heap once idle.
+   */
+  const staleDiff = (() => {
+    const staleMs = Duration.toMillis(DIFF_STALE_WINDOW);
+    const held = new Map<string, { readonly at: number; readonly value: PullRequestDiffResult }>();
+    let sweepFiber: Fiber.Fiber<void, never> | undefined;
+
+    const collectExpiredKeys = (now: number): Array<string> => {
+      const expired: Array<string> = [];
+      for (const [entryKey, entry] of held) {
+        if (now - entry.at > staleMs) {
+          held.delete(entryKey);
+          expired.push(entryKey);
+        }
+      }
+      return expired;
+    };
+
+    const pruneExpired = (now: number) => {
+      const expired = collectExpiredKeys(now);
+      if (expired.length === 0) return Effect.void;
+      return Effect.forEach(expired, (expiredKey) => Cache.invalidate(diffCache, expiredKey), {
+        discard: true,
+      });
+    };
+
+    const runSweepLoop: Effect.Effect<void> = Effect.suspend(() =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        pruneExpired(now).pipe(
+          Effect.flatMap(() => {
+            if (held.size === 0) {
+              sweepFiber = undefined;
+              return Effect.void;
+            }
+            let earliestExpiry = Number.POSITIVE_INFINITY;
+            for (const entry of held.values()) {
+              const expiry = entry.at + staleMs;
+              if (expiry < earliestExpiry) earliestExpiry = expiry;
+            }
+            const waitMs = Math.max(1, earliestExpiry - now + 1);
+            return Effect.sleep(Duration.millis(waitMs)).pipe(Effect.andThen(runSweepLoop));
+          }),
+        ),
+      ),
+    );
+
+    const ensureSweep = Effect.context<never>().pipe(
+      Effect.flatMap((caller) =>
+        Effect.sync(() => {
+          if (sweepFiber !== undefined || held.size === 0) return;
+          const fiber = runFork(
+            runSweepLoop.pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (sweepFiber === fiber) sweepFiber = undefined;
+                }),
+              ),
+              Effect.provideContext(caller),
+            ),
+          );
+          sweepFiber = fiber;
+        }),
+      ),
+    );
+
+    const record = (key: string, value: PullRequestDiffResult) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((at) =>
+          pruneExpired(at).pipe(
+            Effect.flatMap(() => {
+              held.delete(key);
+              if (!canCacheDiff(value)) return Effect.void;
+              while (held.size >= DIFF_CACHE_CAPACITY) {
+                const oldest = held.keys().next().value;
+                if (oldest === undefined) break;
+                held.delete(oldest);
+              }
+              held.set(key, { at, value });
+              return ensureSweep;
+            }),
+          ),
+        ),
+      );
+
+    const shutdown = Effect.suspend(() => {
+      held.clear();
+      const active = sweepFiber;
+      sweepFiber = undefined;
+      return active !== undefined ? Fiber.interrupt(active).pipe(Effect.ignore) : Effect.void;
+    });
+
+    const read = <E>(key: string, load: Effect.Effect<PullRequestDiffResult, E>) => {
+      const recorded = load.pipe(Effect.tap((value) => record(key, value)));
+      return Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) =>
+          pruneExpired(now).pipe(
+            Effect.flatMap(() => {
+              const snapshot = held.get(key);
+              if (snapshot === undefined) return recorded;
+              // Refresh recency while preserving original timestamp so TTL stays bounded.
+              held.delete(key);
+              held.set(key, snapshot);
+              // Run as its own fiber rather than a child: the caller is answered and gone before the
+              // refresh lands. The read still coalesces on the cache key, so ten stale reads in one
+              // window cost one host request, and a failed refresh costs nothing but the retry.
+              return revalidate(recorded).pipe(Effect.as(snapshot.value));
+            }),
+          ),
+        ),
+      );
+    };
+
+    return { read, shutdown } as const;
+  })();
+  if (Option.isSome(scopeOption)) {
+    yield* Scope.addFinalizer(scopeOption.value, staleDiff.shutdown);
+  }
+
   const diff: PullRequestService["Service"]["diff"] = (input) => {
     const key = JSON.stringify([
       refCacheKey(input),
@@ -2972,7 +3067,7 @@ export const make = Effect.gen(function* () {
             ),
       ),
     );
-    return staleDiff(key, read);
+    return staleDiff.read(key, read);
   };
 
   const filesViewedCache = yield* Cache.makeWith(

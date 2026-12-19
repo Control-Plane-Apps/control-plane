@@ -1122,4 +1122,209 @@ describe("VcsStatusBroadcaster", () => {
       assert.equal(peak, VcsStatusBroadcaster.VCS_STATUS_REMOTE_POLL_CONCURRENCY);
     }).pipe(Effect.provide(testLayer), Effect.scoped);
   });
+
+  it.effect(
+    "evicts least-recently-used inactive worktrees beyond VCS_STATUS_CACHE_MAX_IDLE_ENTRIES while retaining watched worktrees",
+    () => {
+      const localCalls = new Map<string, number>();
+      const testLayer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(makeBackgroundPolicyLayer(() => false)),
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            localStatus: ({ cwd }) =>
+              Effect.sync(() => {
+                localCalls.set(cwd, (localCalls.get(cwd) ?? 0) + 1);
+                return baseLocalStatus;
+              }),
+            remoteStatus: () => Effect.succeed(baseRemoteStatus),
+            invalidateLocalStatus: () => Effect.void,
+            invalidateRemoteStatus: () => Effect.void,
+            invalidateStatus: () => Effect.void,
+          }),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const watchedScope = yield* Scope.make();
+        const watchedSnapshot = yield* Deferred.make<VcsStatusStreamEvent>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo/watched" }), (event) =>
+          event._tag === "snapshot"
+            ? Deferred.succeed(watchedSnapshot, event).pipe(Effect.ignore)
+            : Effect.void,
+        ).pipe(Effect.forkIn(watchedScope));
+        yield* Deferred.await(watchedSnapshot);
+
+        const idleTotal = VcsStatusBroadcaster.VCS_STATUS_CACHE_MAX_IDLE_ENTRIES + 4;
+        for (let index = 0; index < idleTotal; index += 1) {
+          yield* broadcaster.getStatus({ cwd: `/repo/idle-${index}` });
+        }
+
+        // Watched worktree and the newest idle worktrees stay warm in cache.
+        yield* broadcaster.getStatus({ cwd: "/repo/watched" });
+        assert.equal(localCalls.get("/repo/watched"), 1);
+
+        for (let index = idleTotal - 1; index >= 4; index -= 1) {
+          yield* broadcaster.getStatus({ cwd: `/repo/idle-${index}` });
+          assert.equal(localCalls.get(`/repo/idle-${index}`), 1);
+        }
+
+        // Oldest 4 inactive worktrees were evicted and trigger fresh local reads.
+        for (let index = 0; index < 4; index += 1) {
+          yield* broadcaster.getStatus({ cwd: `/repo/idle-${index}` });
+          assert.equal(localCalls.get(`/repo/idle-${index}`), 2);
+        }
+
+        yield* Scope.close(watchedScope, Exit.void);
+      }).pipe(Effect.provide(Layer.merge(testLayer, TestClock.layer())));
+    },
+  );
+
+  it.effect(
+    "evicts inactive worktrees after VCS_STATUS_CACHE_IDLE_TTL while keeping watched worktrees warm",
+    () => {
+      const localCalls = new Map<string, number>();
+      const testLayer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provide(makeBackgroundPolicyLayer(() => false)),
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            localStatus: ({ cwd }) =>
+              Effect.sync(() => {
+                localCalls.set(cwd, (localCalls.get(cwd) ?? 0) + 1);
+                return baseLocalStatus;
+              }),
+            remoteStatus: () => Effect.succeed(baseRemoteStatus),
+            invalidateLocalStatus: () => Effect.void,
+            invalidateRemoteStatus: () => Effect.void,
+            invalidateStatus: () => Effect.void,
+          }),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const watchedScope = yield* Scope.make();
+        const watchedSnapshot = yield* Deferred.make<VcsStatusStreamEvent>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo/watched-ttl" }), (event) =>
+          event._tag === "snapshot"
+            ? Deferred.succeed(watchedSnapshot, event).pipe(Effect.ignore)
+            : Effect.void,
+        ).pipe(Effect.forkIn(watchedScope));
+        yield* Deferred.await(watchedSnapshot);
+
+        yield* broadcaster.getStatus({ cwd: "/repo/idle-ttl" });
+        assert.equal(localCalls.get("/repo/watched-ttl"), 1);
+        assert.equal(localCalls.get("/repo/idle-ttl"), 1);
+
+        yield* TestClock.adjust(
+          Duration.sum(VcsStatusBroadcaster.VCS_STATUS_CACHE_IDLE_TTL, Duration.seconds(5)),
+        );
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        // Active watched worktree stays cached, while inactive worktree expired.
+        yield* broadcaster.getStatus({ cwd: "/repo/watched-ttl" });
+        assert.equal(localCalls.get("/repo/watched-ttl"), 1);
+
+        yield* broadcaster.getStatus({ cwd: "/repo/idle-ttl" });
+        assert.equal(localCalls.get("/repo/idle-ttl"), 2);
+
+        // Once the watched stream closes, it also expires after the idle TTL.
+        yield* Scope.close(watchedScope, Exit.void);
+        yield* TestClock.adjust(
+          Duration.sum(VcsStatusBroadcaster.VCS_STATUS_CACHE_IDLE_TTL, Duration.seconds(5)),
+        );
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        yield* broadcaster.getStatus({ cwd: "/repo/watched-ttl" });
+        assert.equal(localCalls.get("/repo/watched-ttl"), 2);
+      }).pipe(Effect.provide(Layer.merge(testLayer, TestClock.layer())));
+    },
+  );
+
+  it.effect("serializes concurrent remote write locks and cleans them up once idle", () => {
+    let localCalls = 0;
+    let remoteCalls = 0;
+    let activeRemoteWrites = 0;
+    let peakRemoteWrites = 0;
+    let firstStarted: Deferred.Deferred<void> | null = null;
+    let releaseFirst: Deferred.Deferred<void> | null = null;
+
+    const testLayer = VcsStatusBroadcaster.layer.pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provide(makeBackgroundPolicyLayer(() => true)),
+      Layer.provide(
+        Layer.mock(GitWorkflowService.GitWorkflowService)({
+          localStatus: () =>
+            Effect.sync(() => {
+              localCalls += 1;
+              return baseLocalStatus;
+            }),
+          remoteStatus: () =>
+            Effect.gen(function* () {
+              remoteCalls += 1;
+              const callNumber = remoteCalls;
+              activeRemoteWrites += 1;
+              peakRemoteWrites = Math.max(peakRemoteWrites, activeRemoteWrites);
+              if (callNumber === 2 && firstStarted && releaseFirst) {
+                yield* Deferred.succeed(firstStarted, undefined);
+                yield* Deferred.await(releaseFirst);
+              }
+              activeRemoteWrites -= 1;
+              return callNumber === 3 ? remoteStatusWithPr : baseRemoteStatus;
+            }),
+          invalidateLocalStatus: () => Effect.void,
+          invalidateRemoteStatus: () => Effect.void,
+          invalidateStatus: () => Effect.void,
+        }),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      // Load the cwd into cache first so refreshPullRequestStatus runs remoteStatus.
+      yield* broadcaster.getStatus({ cwd: "/repo/locked" });
+      assert.equal(localCalls, 1);
+      assert.equal(remoteCalls, 1);
+
+      firstStarted = yield* Deferred.make<void>();
+      releaseFirst = yield* Deferred.make<void>();
+
+      const first = yield* broadcaster
+        .refreshPullRequestStatus("/repo/locked")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(firstStarted);
+
+      const second = yield* broadcaster
+        .refreshPullRequestStatus("/repo/locked")
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+
+      // Second caller must wait for the first caller's per-cwd remote write lock.
+      assert.equal(remoteCalls, 2);
+
+      yield* Deferred.succeed(releaseFirst, undefined);
+      const firstResult = yield* Fiber.join(first);
+      const secondResult = yield* Fiber.join(second);
+
+      assert.deepStrictEqual(firstResult, baseRemoteStatus);
+      assert.deepStrictEqual(secondResult, remoteStatusWithPr);
+      assert.equal(peakRemoteWrites, 1);
+      assert.equal(remoteCalls, 3);
+
+      // If remoteWriteLocks leaked the cwd entry, isCwdActive would pin it in cache forever.
+      // Advancing past VCS_STATUS_CACHE_IDLE_TTL confirms the lock was deleted cleanly.
+      yield* TestClock.adjust(
+        Duration.sum(VcsStatusBroadcaster.VCS_STATUS_CACHE_IDLE_TTL, Duration.seconds(5)),
+      );
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      yield* broadcaster.getStatus({ cwd: "/repo/locked" });
+      assert.equal(localCalls, 2);
+    }).pipe(Effect.provide(Layer.merge(testLayer, TestClock.layer())));
+  });
 });

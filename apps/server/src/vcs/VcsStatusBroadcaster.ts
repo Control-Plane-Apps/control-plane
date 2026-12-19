@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -40,6 +41,8 @@ const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
 // network refreshes from delaying the local snapshot a subscriber waits for.
 export const VCS_STATUS_LOCAL_LOAD_CONCURRENCY = 3;
 export const VCS_STATUS_REMOTE_POLL_CONCURRENCY = 3;
+export const VCS_STATUS_CACHE_IDLE_TTL = Duration.minutes(5);
+export const VCS_STATUS_CACHE_MAX_IDLE_ENTRIES = 16;
 const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
 
 function boundedDiagnosticValue(value: string): string {
@@ -138,6 +141,12 @@ interface CachedValue<T> {
 interface CachedVcsStatus {
   readonly local: CachedValue<VcsStatusLocalResult> | null;
   readonly remote: CachedValue<VcsStatusRemoteResult | null> | null;
+  readonly lastAccessedAt: number;
+}
+
+interface RemoteWriteLockEntry {
+  readonly semaphore: Semaphore.Semaphore;
+  activeCount: number;
 }
 
 interface ActiveRemotePoller {
@@ -238,18 +247,13 @@ export const make = Effect.gen(function* () {
     Scope.close(scope, Exit.void),
   );
   const cacheRef = yield* Ref.make(new Map<string, CachedVcsStatus>());
+  // Active stream subscriber counts per cwd so cache eviction never drops watched worktrees.
+  const activeSubscribers = new Map<string, number>();
   // One permit per cwd for remote reads that write the cache. Without it a
   // periodic poll that started before `gh pr create` can finish after the
   // turn-end refresh and overwrite the fresh PR with its stale `pr: null`.
-  const remoteWriteLocks = new Map<string, Semaphore.Semaphore>();
-  const withRemoteWriteLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) => {
-    let lock = remoteWriteLocks.get(cwd);
-    if (lock === undefined) {
-      lock = Semaphore.makeUnsafe(1);
-      remoteWriteLocks.set(cwd, lock);
-    }
-    return lock.withPermits(1)(effect);
-  };
+  // Reference-counted so locks are deleted immediately once no caller holds or waits on them.
+  const remoteWriteLocks = new Map<string, RemoteWriteLockEntry>();
   const pollersRef = yield* SynchronizedRef.make(new Map<string, ActiveRemotePoller>());
   const localLoadSlots = Semaphore.makeUnsafe(VCS_STATUS_LOCAL_LOAD_CONCURRENCY);
   const remotePollSlots = Semaphore.makeUnsafe(VCS_STATUS_REMOTE_POLL_CONCURRENCY);
@@ -258,28 +262,207 @@ export const make = Effect.gen(function* () {
     string,
     Deferred.Deferred<VcsStatusLocalResult, GitManagerServiceError>
   >();
+  const idleTtlMs = Duration.toMillis(VCS_STATUS_CACHE_IDLE_TTL);
+  let cacheSweepFiber: Fiber.Fiber<void, never> | undefined;
+
+  const isCwdActive = (cwd: string) =>
+    (activeSubscribers.get(cwd) ?? 0) > 0 || remoteWriteLocks.has(cwd) || localLoads.has(cwd);
+
+  const pruneInactiveCacheEntries = (
+    cache: Map<string, CachedVcsStatus>,
+    now: number,
+  ): Map<string, CachedVcsStatus> => {
+    let nextCache = cache;
+    let mutated = false;
+    const ensureMutable = () => {
+      if (!mutated) {
+        nextCache = new Map(cache);
+        mutated = true;
+      }
+      return nextCache;
+    };
+
+    let inactiveCount = 0;
+    for (const [entryCwd, entry] of cache) {
+      if (isCwdActive(entryCwd)) {
+        continue;
+      }
+      if (now - entry.lastAccessedAt > idleTtlMs) {
+        ensureMutable().delete(entryCwd);
+      } else {
+        inactiveCount += 1;
+      }
+    }
+
+    if (inactiveCount > VCS_STATUS_CACHE_MAX_IDLE_ENTRIES) {
+      const mutable = ensureMutable();
+      for (const [entryCwd] of mutable) {
+        if (inactiveCount <= VCS_STATUS_CACHE_MAX_IDLE_ENTRIES) {
+          break;
+        }
+        if (!isCwdActive(entryCwd)) {
+          mutable.delete(entryCwd);
+          inactiveCount -= 1;
+        }
+      }
+    }
+
+    return nextCache;
+  };
+
+  const runCacheSweepLoop: Effect.Effect<void> = Effect.suspend(() =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const nextWaitMs = yield* Ref.modify(cacheRef, (cache) => {
+        let nextCache = cache;
+        let mutated = false;
+        let earliestExpiry = Number.POSITIVE_INFINITY;
+        for (const [entryCwd, entry] of cache) {
+          if (isCwdActive(entryCwd)) {
+            continue;
+          }
+          if (now - entry.lastAccessedAt > idleTtlMs) {
+            if (!mutated) {
+              nextCache = new Map(cache);
+              mutated = true;
+            }
+            nextCache.delete(entryCwd);
+          } else {
+            const expiry = entry.lastAccessedAt + idleTtlMs;
+            if (expiry < earliestExpiry) {
+              earliestExpiry = expiry;
+            }
+          }
+        }
+        if (earliestExpiry === Number.POSITIVE_INFINITY) {
+          return [null, nextCache] as const;
+        }
+        return [Math.max(1, earliestExpiry - now + 1), nextCache] as const;
+      });
+      if (nextWaitMs === null) {
+        cacheSweepFiber = undefined;
+        return;
+      }
+      yield* Effect.sleep(Duration.millis(nextWaitMs));
+      yield* runCacheSweepLoop;
+    }),
+  );
+
+  const ensureCacheSweep = Effect.suspend(() => {
+    if (cacheSweepFiber !== undefined) {
+      return Effect.void;
+    }
+    return runCacheSweepLoop.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          cacheSweepFiber = undefined;
+        }),
+      ),
+      Effect.forkIn(broadcasterScope),
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          cacheSweepFiber = fiber;
+        }),
+      ),
+      Effect.asVoid,
+    );
+  });
+
+  const evictIdleOverflowAndScheduleSweep = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const hasInactive = yield* Ref.modify(cacheRef, (cache) => {
+      const pruned = pruneInactiveCacheEntries(cache, now);
+      let anyInactive = false;
+      for (const entryCwd of pruned.keys()) {
+        if (!isCwdActive(entryCwd)) {
+          anyInactive = true;
+          break;
+        }
+      }
+      return [anyInactive, pruned] as const;
+    });
+    if (hasInactive) {
+      yield* ensureCacheSweep;
+    }
+  });
+
+  const withRemoteWriteLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.suspend(() => {
+        let entry = remoteWriteLocks.get(cwd);
+        if (entry === undefined) {
+          entry = { semaphore: Semaphore.makeUnsafe(1), activeCount: 0 };
+          remoteWriteLocks.set(cwd, entry);
+        }
+        entry.activeCount += 1;
+        const retained = entry;
+        return restore(retained.semaphore.withPermits(1)(effect)).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              retained.activeCount -= 1;
+              if (retained.activeCount <= 0 && remoteWriteLocks.get(cwd) === retained) {
+                remoteWriteLocks.delete(cwd);
+                if (!isCwdActive(cwd)) {
+                  return evictIdleOverflowAndScheduleSweep;
+                }
+              }
+              return Effect.void;
+            }),
+          ),
+        );
+      }),
+    );
 
   const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
     cwd: string,
   ) {
-    return yield* Ref.get(cacheRef).pipe(Effect.map((cache) => cache.get(cwd) ?? null));
+    const now = yield* Clock.currentTimeMillis;
+    return yield* Ref.modify(cacheRef, (cache) => {
+      const existing = cache.get(cwd);
+      if (existing === undefined) {
+        return [null, cache] as const;
+      }
+      if (!isCwdActive(cwd) && now - existing.lastAccessedAt > idleTtlMs) {
+        const nextCache = new Map(cache);
+        nextCache.delete(cwd);
+        return [null, nextCache] as const;
+      }
+      const nextCache = new Map(cache);
+      const refreshed: CachedVcsStatus = {
+        ...existing,
+        lastAccessedAt: now,
+      };
+      nextCache.delete(cwd);
+      nextCache.set(cwd, refreshed);
+      return [refreshed, nextCache] as const;
+    });
   });
 
   const updateCachedLocalStatus = Effect.fn("VcsStatusBroadcaster.updateCachedLocalStatus")(
     function* (cwd: string, local: VcsStatusLocalResult, options?: { publish?: boolean }) {
+      const now = yield* Clock.currentTimeMillis;
       const nextLocal = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
       } satisfies CachedValue<VcsStatusLocalResult>;
       const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
-        const previous = cache.get(cwd) ?? { local: null, remote: null };
+        const previous = cache.get(cwd) ?? { local: null, remote: null, lastAccessedAt: now };
         const nextCache = new Map(cache);
+        nextCache.delete(cwd);
         nextCache.set(cwd, {
           ...previous,
           local: nextLocal,
+          lastAccessedAt: now,
         });
-        return [previous.local?.fingerprint !== nextLocal.fingerprint, nextCache] as const;
+        return [
+          previous.local?.fingerprint !== nextLocal.fingerprint,
+          pruneInactiveCacheEntries(nextCache, now),
+        ] as const;
       });
+
+      if (!isCwdActive(cwd)) {
+        yield* ensureCacheSweep;
+      }
 
       if (options?.publish && shouldPublish) {
         yield* PubSub.publish(changesPubSub, {
@@ -297,19 +480,29 @@ export const make = Effect.gen(function* () {
 
   const updateCachedRemoteStatus = Effect.fn("VcsStatusBroadcaster.updateCachedRemoteStatus")(
     function* (cwd: string, remote: VcsStatusRemoteResult | null, options?: { publish?: boolean }) {
+      const now = yield* Clock.currentTimeMillis;
       const nextRemote = {
         fingerprint: fingerprintStatusPart(remote),
         value: remote,
       } satisfies CachedValue<VcsStatusRemoteResult | null>;
       const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
-        const previous = cache.get(cwd) ?? { local: null, remote: null };
+        const previous = cache.get(cwd) ?? { local: null, remote: null, lastAccessedAt: now };
         const nextCache = new Map(cache);
+        nextCache.delete(cwd);
         nextCache.set(cwd, {
           ...previous,
           remote: nextRemote,
+          lastAccessedAt: now,
         });
-        return [previous.remote?.fingerprint !== nextRemote.fingerprint, nextCache] as const;
+        return [
+          previous.remote?.fingerprint !== nextRemote.fingerprint,
+          pruneInactiveCacheEntries(nextCache, now),
+        ] as const;
       });
+
+      if (!isCwdActive(cwd)) {
+        yield* ensureCacheSweep;
+      }
 
       if (options?.publish && shouldPublish) {
         yield* PubSub.publish(changesPubSub, {
@@ -331,6 +524,7 @@ export const make = Effect.gen(function* () {
     remote: VcsStatusRemoteResult | null,
     options?: { publish?: boolean },
   ) {
+    const now = yield* Clock.currentTimeMillis;
     const nextLocal = {
       fingerprint: fingerprintStatusPart(local),
       value: local,
@@ -340,18 +534,24 @@ export const make = Effect.gen(function* () {
       value: remote,
     } satisfies CachedValue<VcsStatusRemoteResult | null>;
     const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
-      const previous = cache.get(cwd) ?? { local: null, remote: null };
+      const previous = cache.get(cwd) ?? { local: null, remote: null, lastAccessedAt: now };
       const nextCache = new Map(cache);
+      nextCache.delete(cwd);
       nextCache.set(cwd, {
         local: nextLocal,
         remote: nextRemote,
+        lastAccessedAt: now,
       });
       return [
         previous.local?.fingerprint !== nextLocal.fingerprint ||
           previous.remote?.fingerprint !== nextRemote.fingerprint,
-        nextCache,
+        pruneInactiveCacheEntries(nextCache, now),
       ] as const;
     });
+
+    if (!isCwdActive(cwd)) {
+      yield* ensureCacheSweep;
+    }
 
     if (options?.publish && shouldPublish) {
       yield* PubSub.publish(changesPubSub, {
@@ -387,8 +587,15 @@ export const make = Effect.gen(function* () {
         .pipe(
           Effect.exit,
           Effect.flatMap((exit) =>
-            Effect.sync(() => localLoads.delete(cwd)).pipe(
+            Effect.sync(() => {
+              localLoads.delete(cwd);
+            }).pipe(
               Effect.andThen(Deferred.done(loaded, exit)),
+              Effect.andThen(
+                Effect.suspend(() =>
+                  isCwdActive(cwd) ? Effect.void : evictIdleOverflowAndScheduleSweep,
+                ),
+              ),
             ),
           ),
           Effect.forkIn(broadcasterScope),
@@ -658,6 +865,7 @@ export const make = Effect.gen(function* () {
           return next;
         }).pipe(
           Effect.map(() => {
+            activeSubscribers.set(cwd, existing.subscriberCount + 1);
             const nextPollers = new Map(activePollers);
             nextPollers.set(cwd, {
               ...existing,
@@ -678,6 +886,7 @@ export const make = Effect.gen(function* () {
           ).pipe(
             Effect.forkIn(broadcasterScope),
             Effect.map((fiber) => {
+              activeSubscribers.set(cwd, 1);
               const nextPollers = new Map(activePollers);
               nextPollers.set(cwd, {
                 fiber,
@@ -713,16 +922,20 @@ export const make = Effect.gen(function* () {
           }
           return nextDemandCwds;
         }).pipe(
-          Effect.as([
-            null,
-            new Map(activePollers).set(cwd, {
-              ...existing,
-              subscriberCount: existing.subscriberCount - 1,
-            }),
-          ] as const),
+          Effect.map(() => {
+            activeSubscribers.set(cwd, existing.subscriberCount - 1);
+            return [
+              null,
+              new Map(activePollers).set(cwd, {
+                ...existing,
+                subscriberCount: existing.subscriberCount - 1,
+              }),
+            ] as const;
+          }),
         );
       }
 
+      activeSubscribers.delete(cwd);
       return Effect.succeed([
         existing.fiber,
         new Map([...activePollers].filter(([activeCwd]) => activeCwd !== cwd)),
@@ -731,6 +944,23 @@ export const make = Effect.gen(function* () {
 
     if (pollerToInterrupt) {
       yield* Fiber.interrupt(pollerToInterrupt).pipe(Effect.ignore);
+      const now = yield* Clock.currentTimeMillis;
+      yield* Ref.update(cacheRef, (cache) => {
+        const existing = cache.get(cwd);
+        if (existing === undefined) {
+          return pruneInactiveCacheEntries(cache, now);
+        }
+        const nextCache = new Map(cache);
+        nextCache.delete(cwd);
+        nextCache.set(cwd, {
+          ...existing,
+          lastAccessedAt: now,
+        });
+        return pruneInactiveCacheEntries(nextCache, now);
+      });
+      if (!isCwdActive(cwd)) {
+        yield* ensureCacheSweep;
+      }
     }
   });
 
