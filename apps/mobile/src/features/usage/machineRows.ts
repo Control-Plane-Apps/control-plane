@@ -1,0 +1,64 @@
+import {
+  formatDiskFree,
+  formatMachineStatusLabel,
+  formatResourcePercent,
+  getCpuUsedPercent,
+  getMemoryUsedPercent,
+  isMemoryTight,
+  isDiskFreeLow,
+  type fleetMachineRows,
+} from "@t3tools/shared/fleetResources";
+
+export function machineRow(machine: ReturnType<typeof fleetMachineRows>[number], offline = false) {
+  const { id, label } = machine;
+  const live = "status" in machine ? machine : null;
+  const unavailable = offline
+    ? "Offline"
+    : live && live.status !== "connected"
+      ? formatMachineStatusLabel(live.status)
+      : null;
+  const resources = unavailable || live?.resourcesStale ? null : live?.resources;
+  const waiting = !unavailable && !!live?.waitingAgents;
+  const count = live?.runningAgents;
+  const detail =
+    unavailable ??
+    (waiting
+      ? `${live?.waitingAgents} waiting`
+      : count == null
+        ? "-"
+        : `${count} agent${count === 1 ? "" : "s"}`);
+  const cpu = getCpuUsedPercent(resources);
+  const memory = getMemoryUsedPercent(resources);
+  const disk = formatDiskFree(resources?.diskAvailableBytes);
+  const agentLabel = waiting
+    ? `${live?.waitingAgents} agent${live?.waitingAgents === 1 ? "" : "s"} waiting`
+    : detail === "-"
+      ? "Agent count unavailable"
+      : detail;
+  const accessibilityLabel = [
+    label,
+    ...(unavailable
+      ? [unavailable]
+      : !live
+        ? ["Loading"]
+        : [
+            `CPU ${cpu === null ? "unavailable" : formatResourcePercent(cpu)}`,
+            `memory ${memory === null ? "unavailable" : formatResourcePercent(memory)}`,
+            disk === "-" ? "Disk free unavailable" : `${disk} free`,
+            agentLabel,
+          ]),
+  ].join(", ");
+  return {
+    id,
+    label,
+    detail,
+    unavailable,
+    waiting,
+    cpu,
+    memory,
+    disk,
+    memoryWarning: isMemoryTight(resources),
+    diskWarning: isDiskFreeLow(resources),
+    accessibilityLabel,
+  };
+}

@@ -9,10 +9,12 @@ export interface SegmentedControlProps<Value extends number | string> {
     readonly value: Value;
     readonly label: string;
     readonly accessibilityLabel?: string;
+    readonly warning?: boolean;
   }[];
   readonly selected: Value;
   readonly onSelect: (value: Value) => void;
   /** Compact sizing applies to the non-Material control. */
+  readonly inset?: boolean;
   readonly size?: "default" | "compact";
   /** "tab" for the view switcher; filters stay plain buttons. */
   readonly role?: "tab" | "button";
@@ -32,6 +34,7 @@ export function SegmentedControl<Value extends number | string>(
       className={cn(
         "flex-row overflow-hidden",
         "rounded-full border-continuous bg-card",
+        props.inset && "border-[3px] border-subtle-strong bg-subtle-strong",
         props.className,
       )}
     >
@@ -40,7 +43,10 @@ export function SegmentedControl<Value extends number | string>(
         layout={LinearTransition.duration(200)
           .easing(Easing.out(Easing.cubic))
           .reduceMotion(ReduceMotion.System)}
-        className="absolute inset-y-0 rounded-full bg-subtle-strong"
+        className={cn(
+          "absolute inset-y-0 rounded-full",
+          props.inset ? "bg-card shadow-sm" : "bg-subtle-strong",
+        )}
         style={{
           width: `${100 / props.options.length}%`,
           start: `${
@@ -64,17 +70,22 @@ export function SegmentedControl<Value extends number | string>(
             onPress={() => props.onSelect(option.value)}
             className={cn(
               "flex-1 items-center justify-center rounded-full",
-              compact ? "h-9" : "h-11",
+              props.inset ? "h-[34px] flex-row gap-1.5" : compact ? "h-9" : "h-11",
             )}
           >
             <Text
               className={cn(
-                compact ? "text-xs" : "text-sm",
+                props.inset
+                  ? "text-[15px] leading-5 font-t3-medium"
+                  : compact
+                    ? "text-xs"
+                    : "text-sm",
                 active ? "font-t3-medium text-foreground" : "text-foreground-muted",
               )}
             >
               {option.label}
             </Text>
+            {option.warning ? <View className="size-1.5 rounded-full bg-warning-accent" /> : null}
           </Pressable>
         );
       })}

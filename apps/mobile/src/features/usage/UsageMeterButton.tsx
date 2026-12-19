@@ -1,4 +1,8 @@
-import { Pressable, View } from "react-native";
+import { useState } from "react";
+import { SegmentedControl } from "../../components/SegmentedControl";
+import { MachinesTable } from "./MachinesTable";
+import type { useMobileFleet } from "./useMobileFleet";
+import { Pressable, ScrollView, View } from "react-native";
 import { Circle, Svg } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -89,97 +93,125 @@ export function UsageRingButton(props: {
 
 /** Usage left per provider and window, with when each comes back. */
 export function UsageCard(props: {
+  readonly fleet: ReturnType<typeof useMobileFleet>;
   readonly providers: readonly MeterProvider[];
   readonly onClose: () => void;
 }) {
+  const [tab, setTab] = useState<"usage" | "machines">("usage");
   const insets = useSafeAreaInsets();
   const colors = useMeterColors();
   const now = useMinuteClock();
   return (
-    <Pressable
-      accessibilityLabel="Close usage"
-      className="absolute inset-0"
-      onPress={props.onClose}
-    >
+    <View className="absolute inset-0">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Close usage and machines"
+        className="absolute inset-0"
+        onPress={props.onClose}
+      />
       <View
         accessibilityViewIsModal
-        accessibilityLabel="Usage"
-        className="absolute gap-[18px] rounded-[28px] border border-hairline bg-card px-5 py-[18px]"
+        accessibilityLabel="Usage and machines"
+        className="gap-[18px] rounded-[28px] border border-hairline bg-card px-5 py-[18px]"
         style={{
-          left: 16,
-          right: 16,
-          top: insets.top + 56,
+          marginHorizontal: 16,
+          marginTop: insets.top + 56,
+          marginBottom: insets.bottom + 16,
+          flexShrink: 1,
           shadowColor: "#000",
           shadowOpacity: 0.12,
           shadowRadius: 16,
           shadowOffset: { width: 0, height: 10 },
           elevation: 8,
         }}
-        onStartShouldSetResponder={() => true}
       >
-        <View className="flex-row items-center justify-between">
-          <Text className="text-[15px] text-foreground-muted">Usage left</Text>
-          <Text className="text-[15px] text-foreground-muted">Resets in</Text>
-        </View>
-        {props.providers.map((provider) => (
-          <View key={provider.driver}>
-            <Text className="text-base leading-[30px] font-t3-medium text-foreground">
-              {provider.label}
-              {provider.switchable ? ` ${provider.primary.label}` : ""}
-            </Text>
-            {provider.primary.windows.length === 0 ? (
-              <Text className="h-[30px] text-[15px] leading-[30px] text-foreground-muted">
-                No limits reported
-              </Text>
-            ) : (
-              provider.primary.windows.map((window) => (
-                <View
-                  key={window.key}
-                  accessible
-                  accessibilityLabel={`${window.label}, ${window.remaining}% left${
-                    window.resetsAt === null
-                      ? ""
-                      : `, resets in ${shortDuration(window.resetsAt - now)}`
-                  }`}
-                  className="h-[30px] flex-row items-center gap-2"
-                >
-                  <Text
-                    className="w-[74px] text-[15px] text-foreground-secondary"
-                    numberOfLines={1}
-                  >
-                    {window.label}
+        <SegmentedControl<"usage" | "machines">
+          inset
+          selected={tab}
+          onSelect={setTab}
+          options={[
+            { value: "usage", label: "Usage" },
+            {
+              value: "machines",
+              label: "Machines",
+              warning: props.fleet.attention,
+              accessibilityLabel: props.fleet.attention ? "Machines, capacity warning" : "Machines",
+            },
+          ]}
+        />
+        <ScrollView key={tab} style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 18 }}>
+          {tab === "machines" ? (
+            <MachinesTable rows={props.fleet.rows} />
+          ) : (
+            <>
+              <View className="flex-row items-center justify-between">
+                <Text className="text-[15px] text-foreground-muted">Usage left</Text>
+                <Text className="text-[15px] text-foreground-muted">Resets in</Text>
+              </View>
+              {props.providers.map((provider) => (
+                <View key={provider.driver}>
+                  <Text className="text-base leading-[30px] font-t3-medium text-foreground">
+                    {provider.label}
+                    {provider.switchable ? ` ${provider.primary.label}` : ""}
                   </Text>
-                  <View
-                    className="h-[5px] flex-1 overflow-hidden rounded-full"
-                    style={{ backgroundColor: colors.track }}
-                  >
-                    <View
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${window.remaining}%`,
-                        backgroundColor:
-                          window.remaining === 0 ? colors.out : colors.provider(provider.driver),
-                      }}
-                    />
-                  </View>
-                  <Text
-                    className="w-[46px] text-right text-[15px] tabular-nums"
-                    style={window.remaining === 0 ? { color: colors.out } : undefined}
-                  >
-                    {window.remaining}%
-                  </Text>
-                  <Text
-                    className="w-[62px] text-right text-[15px] tabular-nums text-foreground-muted"
-                    numberOfLines={1}
-                  >
-                    {window.resetsAt === null ? "" : shortDuration(window.resetsAt - now)}
-                  </Text>
+                  {provider.primary.windows.length === 0 ? (
+                    <Text className="h-[30px] text-[15px] leading-[30px] text-foreground-muted">
+                      No limits reported
+                    </Text>
+                  ) : (
+                    provider.primary.windows.map((window) => (
+                      <View
+                        key={window.key}
+                        accessible
+                        accessibilityLabel={`${window.label}, ${window.remaining}% left${
+                          window.resetsAt === null
+                            ? ""
+                            : `, resets in ${shortDuration(window.resetsAt - now)}`
+                        }`}
+                        className="h-[30px] flex-row items-center gap-2"
+                      >
+                        <Text
+                          className="w-[74px] text-[15px] text-foreground-secondary"
+                          numberOfLines={1}
+                        >
+                          {window.label}
+                        </Text>
+                        <View
+                          className="h-[5px] flex-1 overflow-hidden rounded-full"
+                          style={{ backgroundColor: colors.track }}
+                        >
+                          <View
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${window.remaining}%`,
+                              backgroundColor:
+                                window.remaining === 0
+                                  ? colors.out
+                                  : colors.provider(provider.driver),
+                            }}
+                          />
+                        </View>
+                        <Text
+                          className="w-[46px] text-right text-[15px] tabular-nums"
+                          style={window.remaining === 0 ? { color: colors.out } : undefined}
+                        >
+                          {window.remaining}%
+                        </Text>
+                        <Text
+                          className="w-[62px] text-right text-[15px] tabular-nums text-foreground-muted"
+                          numberOfLines={1}
+                        >
+                          {window.resetsAt === null ? "" : shortDuration(window.resetsAt - now)}
+                        </Text>
+                      </View>
+                    ))
+                  )}
                 </View>
-              ))
-            )}
-          </View>
-        ))}
+              ))}
+            </>
+          )}
+        </ScrollView>
       </View>
-    </Pressable>
+    </View>
   );
 }
