@@ -19,7 +19,7 @@ import {
 import { BrowserDeviceToolbar } from "./BrowserDeviceToolbar";
 import { BrowserViewportResizeHandles } from "./BrowserViewportResizeHandles";
 import { acquireDesktopTab, type AcquiredDesktopTab } from "./desktopTabLifetime";
-import { setBrowserViewportShownInPanel } from "./browserViewportActions";
+import { setBrowserViewportShownInPanel, useAgentBrowserViewport } from "./agentBrowserViewport";
 import {
   resolveHostedBrowserHiddenSize,
   resolveHostedBrowserWebviewWrapperStyle,
@@ -66,7 +66,7 @@ export function HostedBrowserWebview(props: {
     tabId,
     runtimeTabId,
     initialUrl,
-    viewport,
+    viewport: savedViewport,
     pictureInPicture,
     zoomFactor,
     profileId,
@@ -175,6 +175,8 @@ export function HostedBrowserWebview(props: {
 
   const active = presentation.visible && presentation.rect !== null;
   const lastRect = presentation.rect;
+  const shownInPanel = active && !presentation.fitSourceContent;
+  const viewport = useAgentBrowserViewport(runtimeTabId, savedViewport, shownInPanel);
   const normalizedZoomFactor = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
   const viewportWidth = viewport._tag === "fill" ? null : viewport.width;
   const viewportHeight = viewport._tag === "fill" ? null : viewport.height;
@@ -198,10 +200,9 @@ export function HostedBrowserWebview(props: {
     lastRect,
   });
   const containerSize = active && lastRect ? lastRect : hiddenSize;
-  const shownInPanel = active && !presentation.fitSourceContent;
   const deviceToolbarVisible = shownInPanel && viewport._tag !== "fill";
 
-  // Opening a tab in the panel takes back any size an agent gave it.
+  // In the panel the tab uses the saved size, not an agent's.
   useEffect(() => {
     if (!shownInPanel) return;
     setBrowserViewportShownInPanel(runtimeTabId, true);

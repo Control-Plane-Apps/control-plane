@@ -3,11 +3,8 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   BROWSER_VIEWPORT_COMMIT_TIMEOUT_MS,
-  beginAgentBrowserViewport,
   commitBrowserViewportChange,
-  hasAgentBrowserViewport,
   runBrowserViewportMutation,
-  setBrowserViewportShownInPanel,
   subscribeBrowserViewportChange,
 } from "./browserViewportActions";
 
@@ -139,89 +136,5 @@ describe("browserViewportActions", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe("agent viewports", () => {
-  const fill = { _tag: "fill" } as const;
-  const agentSize = { _tag: "freeform", width: 1280, height: 800 } as const;
-  const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-  it("puts the user's size back when the user opens an agent-resized tab", async () => {
-    const handler = vi.fn(async (_setting: PreviewViewportSetting) => undefined);
-    const unsubscribe = subscribeBrowserViewportChange("agent-tab-1", handler);
-    const end = beginAgentBrowserViewport("agent-tab-1", fill);
-    end();
-    expect(hasAgentBrowserViewport("agent-tab-1")).toBe(true);
-
-    setBrowserViewportShownInPanel("agent-tab-1", true);
-    await flush();
-
-    expect(handler).toHaveBeenCalledExactlyOnceWith(fill);
-    expect(hasAgentBrowserViewport("agent-tab-1")).toBe(false);
-    setBrowserViewportShownInPanel("agent-tab-1", false);
-    unsubscribe();
-  });
-
-  it("keeps the user's original size across several agent resizes", async () => {
-    const userSize = { _tag: "freeform", width: 402, height: 874 } as const;
-    const handler = vi.fn(async (_setting: PreviewViewportSetting) => undefined);
-    const unsubscribe = subscribeBrowserViewportChange("agent-tab-2", handler);
-    beginAgentBrowserViewport("agent-tab-2", userSize)();
-    beginAgentBrowserViewport("agent-tab-2", agentSize)();
-
-    setBrowserViewportShownInPanel("agent-tab-2", true);
-    await flush();
-
-    expect(handler).toHaveBeenCalledExactlyOnceWith(userSize);
-    setBrowserViewportShownInPanel("agent-tab-2", false);
-    unsubscribe();
-  });
-
-  it("waits for the agent's current step before resizing a tab opened mid-step", async () => {
-    const handler = vi.fn(async (_setting: PreviewViewportSetting) => undefined);
-    const unsubscribe = subscribeBrowserViewportChange("agent-tab-3", handler);
-    const end = beginAgentBrowserViewport("agent-tab-3", fill);
-
-    setBrowserViewportShownInPanel("agent-tab-3", true);
-    await flush();
-    expect(handler).not.toHaveBeenCalled();
-
-    end();
-    end();
-    await flush();
-    expect(handler).toHaveBeenCalledExactlyOnceWith(fill);
-    setBrowserViewportShownInPanel("agent-tab-3", false);
-    unsubscribe();
-  });
-
-  it("keeps a size the user picked when they switch tabs and come back", async () => {
-    const userSize = { _tag: "freeform", width: 402, height: 874 } as const;
-    const handler = vi.fn(async (_setting: PreviewViewportSetting) => undefined);
-    const unsubscribe = subscribeBrowserViewportChange("agent-tab-4", handler);
-    beginAgentBrowserViewport("agent-tab-4", fill)();
-    setBrowserViewportShownInPanel("agent-tab-4", true);
-    await flush();
-    await commitBrowserViewportChange("agent-tab-4", userSize);
-    handler.mockClear();
-
-    setBrowserViewportShownInPanel("agent-tab-4", false);
-    setBrowserViewportShownInPanel("agent-tab-4", true);
-    await flush();
-
-    expect(handler).not.toHaveBeenCalled();
-    expect(hasAgentBrowserViewport("agent-tab-4")).toBe(false);
-    setBrowserViewportShownInPanel("agent-tab-4", false);
-    unsubscribe();
-  });
-
-  it("leaves tabs without an agent size alone", async () => {
-    const handler = vi.fn(async (_setting: PreviewViewportSetting) => undefined);
-    const unsubscribe = subscribeBrowserViewportChange("agent-tab-5", handler);
-    setBrowserViewportShownInPanel("agent-tab-5", true);
-    await flush();
-    expect(handler).not.toHaveBeenCalled();
-    setBrowserViewportShownInPanel("agent-tab-5", false);
-    unsubscribe();
   });
 });

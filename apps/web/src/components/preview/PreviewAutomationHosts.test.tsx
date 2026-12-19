@@ -15,7 +15,14 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  agentBrowserViewportApplies,
+  readAgentBrowserViewport,
+  setAgentBrowserViewport,
+  setBrowserViewportShownInPanel,
+} from "~/browser/agentBrowserViewport";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
+import { browserViewportSettingKey } from "~/browser/browserViewportLayout";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { __resetClientSettingsPersistenceForTests } from "~/hooks/useSettings";
 import {
@@ -41,6 +48,7 @@ const mocks = vi.hoisted(() => ({
       (target: { environmentId: EnvironmentId; input: PreviewAutomationResponse }) => Promise<void>
     >(),
   focus: vi.fn<() => Promise<AtomCommandResult<void, Error>>>(),
+  bridgeStatus: vi.fn(async () => ({ available: true })),
 }));
 
 vi.mock("~/localApi", () => ({
@@ -66,7 +74,9 @@ vi.mock("~/state/use-atom-command", () => ({
 vi.mock("~/state/use-atom-query-runner", () => ({
   useAtomQueryRunner: () => mocks.list,
 }));
-vi.mock("./previewBridge", () => ({ previewBridge: { automation: {} } }));
+vi.mock("./previewBridge", () => ({
+  previewBridge: { automation: { status: mocks.bridgeStatus } },
+}));
 
 const environmentId = EnvironmentId.make("automation-environment");
 const threadId = ThreadId.make("automation-thread");
@@ -385,5 +395,114 @@ describe("PreviewAutomationHosts ownership", () => {
       ok: true,
       result: { available: false, tabId: snapshot.tabId },
     });
+  });
+});
+
+describe("PreviewAutomationHosts resize", () => {
+  const runtimeTabId = previewRuntimeTabId(threadRef, null, snapshot.tabId);
+  const panelSize = { width: 1000, height: 700 };
+  const agentSize = { _tag: "freeform", width: 390, height: 844 } as const;
+  const overlay = {
+    hasWebContents: true,
+    canGoBack: false,
+    canGoForward: false,
+    loading: false,
+    zoomFactor: 1,
+    pictureInPicture: false,
+    colorScheme: "system" as const,
+    audioMuted: false,
+    audible: false,
+    controller: "none" as const,
+    favicon: null,
+  };
+
+  // Stands in for HostedBrowserWebview: renders the agent's size only when it applies.
+  const renderedSetting = () =>
+    (agentBrowserViewportApplies(runtimeTabId) ? readAgentBrowserViewport(runtimeTabId) : null) ??
+    readThreadPreviewState(threadRef).snapshot?.viewport ?? { _tag: "fill" as const };
+  const renderedSize = () => {
+    const setting = renderedSetting();
+    return setting._tag === "fill" ? panelSize : { width: setting.width, height: setting.height };
+  };
+  const webview = {
+    getAttribute: (name: string) => {
+      if (name === "data-preview-tab") return runtimeTabId;
+      if (name === "data-preview-viewport-key") return browserViewportSettingKey(renderedSetting());
+      if (name === "data-preview-css-width") return String(renderedSize().width);
+      if (name === "data-preview-css-height") return String(renderedSize().height);
+      return null;
+    },
+    closest: () => ({ getAttribute: () => "active" }),
+    executeJavaScript: async () => renderedSize(),
+  };
+
+  const resizeRequest = (requestId: string): PreviewAutomationStreamEvent => ({
+    type: "request",
+    connectionId: "automation-connection",
+    request: {
+      requestId,
+      threadId,
+      tabId: snapshot.tabId,
+      operation: "resize",
+      input: { mode: "freeform", width: agentSize.width, height: agentSize.height },
+      timeoutMs: 2_000,
+    },
+  });
+
+  const runResize = async (requestId: string) => {
+    const response = deferred<PreviewAutomationResponse>();
+    mocks.respond.mockImplementationOnce(async ({ input }) => response.resolve(input));
+    await act(async () => {
+      appAtomRegistry.set(requestsAtom, AsyncResult.success(resizeRequest(requestId)));
+      await response.promise;
+    });
+    return await response.promise;
+  };
+
+  beforeEach(async () => {
+    Object.assign(document, { querySelectorAll: () => [webview] });
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms),
+    });
+    await act(() => {
+      applyPreviewServerSnapshot(threadRef, snapshot);
+      applyPreviewDesktopState(threadRef, snapshot.tabId, overlay);
+    });
+  });
+
+  afterEach(() => {
+    setBrowserViewportShownInPanel(runtimeTabId, false);
+    setAgentBrowserViewport(runtimeTabId, null);
+  });
+
+  it("renders a hidden tab at the agent's size without saving it as the tab's size", async () => {
+    const response = await runResize("resize-hidden");
+
+    expect(response).toMatchObject({
+      ok: true,
+      result: { tabId: snapshot.tabId, setting: agentSize, viewport: { width: 390, height: 844 } },
+    });
+    expect(mocks.resize).not.toHaveBeenCalled();
+    expect(readThreadPreviewState(threadRef).snapshot?.viewport).toEqual(viewport);
+    expect(readAgentBrowserViewport(runtimeTabId)).toEqual(agentSize);
+  });
+
+  it("keeps the user's size on a tab shown in the panel and reports that size", async () => {
+    setBrowserViewportShownInPanel(runtimeTabId, true);
+
+    const response = await runResize("resize-visible");
+
+    expect(response).toMatchObject({
+      ok: true,
+      result: { setting: agentSize, viewport: { width: 1440, height: 900 } },
+    });
+    expect(mocks.resize).not.toHaveBeenCalled();
+    expect(readThreadPreviewState(threadRef).snapshot?.viewport).toEqual(viewport);
+
+    // Once the user hides the tab, the agent's size takes over.
+    setBrowserViewportShownInPanel(runtimeTabId, false);
+    expect(agentBrowserViewportApplies(runtimeTabId)).toBe(true);
   });
 });
