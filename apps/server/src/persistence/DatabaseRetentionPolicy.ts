@@ -3,7 +3,14 @@ import * as DateTime from "effect/DateTime";
 export interface DatabaseRetentionPolicy {
   readonly enabled: boolean;
   readonly retentionDays: number;
+  /** Rows per statement once the backlog is drained (steady state). */
   readonly batchRows: number;
+  /**
+   * Rows per statement while a backlog is draining (the previous sweep was not
+   * exhausted). Larger batches clear a months-long backlog in hours instead of days;
+   * each statement still stays short enough to interleave with the server's writes.
+   */
+  readonly backlogBatchRows: number;
   readonly threadBatchSize: number;
   readonly batchPauseMs: number;
   readonly tickBudgetMs: number;
@@ -24,10 +31,20 @@ export interface DatabaseRetentionPolicy {
 
 export const DEFAULT_DATABASE_RETENTION_DAYS = 5;
 
+/**
+ * Upper bound for any batch size. Batches are bound as one SQL parameter per row and
+ * SQLite allows at most 32766 parameters per statement.
+ */
+export const MAX_DATABASE_RETENTION_BATCH_ROWS = 30_000;
+
+const clampBatchRows = (value: number) =>
+  Math.min(MAX_DATABASE_RETENTION_BATCH_ROWS, Math.max(1, Math.floor(value)));
+
 export const DEFAULT_DATABASE_RETENTION_POLICY: DatabaseRetentionPolicy = {
   enabled: true,
   retentionDays: DEFAULT_DATABASE_RETENTION_DAYS,
   batchRows: 500,
+  backlogBatchRows: 2_000,
   threadBatchSize: 25,
   batchPauseMs: 50,
   tickBudgetMs: 500,
@@ -50,7 +67,8 @@ export function resolveDatabaseRetentionPolicy(
   return {
     enabled: Boolean(merged.enabled),
     retentionDays: Math.max(1, Math.floor(merged.retentionDays)),
-    batchRows: Math.max(1, Math.floor(merged.batchRows)),
+    batchRows: clampBatchRows(merged.batchRows),
+    backlogBatchRows: clampBatchRows(merged.backlogBatchRows),
     threadBatchSize: Math.max(1, Math.floor(merged.threadBatchSize)),
     batchPauseMs: Math.max(0, Math.floor(merged.batchPauseMs)),
     tickBudgetMs: Math.max(1, Math.floor(merged.tickBudgetMs)),

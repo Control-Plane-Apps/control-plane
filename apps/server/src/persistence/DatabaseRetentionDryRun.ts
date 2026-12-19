@@ -46,6 +46,7 @@ export interface DatabaseRetentionDryRunReport {
     readonly retentionDays: number;
     readonly cutoffIso: string;
     readonly batchRows: number;
+    readonly backlogBatchRows: number;
     readonly threadBatchSize: number;
     readonly batchPauseMs: number;
     readonly tickBudgetMs: number;
@@ -2076,7 +2077,8 @@ export function analyzeDatabaseRetentionDryRun(
       0,
     );
 
-    const estimatedDeleteBatches = Math.ceil(totalEligibleRows / policy.batchRows);
+    // A drain runs in backlog mode, so it deletes backlogBatchRows per statement.
+    const estimatedDeleteBatches = Math.ceil(totalEligibleRows / policy.backlogBatchRows);
     const estimatedThreadBatches = Math.ceil(eligibleThreadIds.size / policy.threadBatchSize);
     const estimatedTicks = Math.max(
       estimatedDeleteBatches > 0 ? 1 : 0,
@@ -2142,6 +2144,7 @@ export function analyzeDatabaseRetentionDryRun(
         retentionDays: policy.retentionDays,
         cutoffIso,
         batchRows: policy.batchRows,
+        backlogBatchRows: policy.backlogBatchRows,
         threadBatchSize: policy.threadBatchSize,
         batchPauseMs: policy.batchPauseMs,
         tickBudgetMs: policy.tickBudgetMs,
@@ -2284,7 +2287,7 @@ export function formatDatabaseRetentionDryRunReport(report: DatabaseRetentionDry
   lines.push("");
   lines.push("Drain plan:");
   lines.push(
-    `  delete_batches=${report.drainPlan.estimatedDeleteBatches} (batch_rows=${report.policy.batchRows}), thread_batches=${report.drainPlan.estimatedThreadBatches} (thread_batch=${report.policy.threadBatchSize}), est_ticks=${report.drainPlan.estimatedTicks}, est_drain=${report.drainPlan.estimatedDrainSeconds}s`,
+    `  delete_batches=${report.drainPlan.estimatedDeleteBatches} (backlog_batch_rows=${report.policy.backlogBatchRows}), thread_batches=${report.drainPlan.estimatedThreadBatches} (thread_batch=${report.policy.threadBatchSize}), est_ticks=${report.drainPlan.estimatedTicks}, est_drain=${report.drainPlan.estimatedDrainSeconds}s`,
   );
   lines.push(
     `  requires_auto_vacuum_migration=${report.drainPlan.requiresAutoVacuumMigration}, projected_live_after_drain=${formatBytes(report.drainPlan.projectedLiveBytesAfterDrain)}, would_trigger_full_vacuum=${report.drainPlan.wouldTriggerFullVacuum}${report.drainPlan.fullVacuumSkippedReason === null ? "" : ` (skipped: ${report.drainPlan.fullVacuumSkippedReason})`}, est_incremental_vacuum_batches=${report.drainPlan.estimatedIncrementalVacuumBatches}, wal_checkpoint=${report.drainPlan.recommendedWalCheckpointMode}`,

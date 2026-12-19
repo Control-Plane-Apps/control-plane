@@ -142,6 +142,7 @@ describe("DatabaseRetentionDryRun", () => {
               enabled: true,
               retentionDays: 5,
               batchRows: 50,
+              backlogBatchRows: 50,
               threadBatchSize: 10,
               batchPauseMs: 0,
               tickBudgetMs: 5_000,

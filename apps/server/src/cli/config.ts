@@ -160,6 +160,10 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  dbRetentionBacklogBatchRows: Config.Int("T3CODE_DB_RETENTION_BACKLOG_BATCH_ROWS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   dbRetentionThreadBatchSize: Config.Int("T3CODE_DB_RETENTION_THREAD_BATCH_SIZE").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
@@ -430,6 +434,7 @@ export const resolveServerConfig = (
       env.dbRetentionEnabled !== undefined ||
       env.dbRetentionDays !== undefined ||
       env.dbRetentionBatchRows !== undefined ||
+      env.dbRetentionBacklogBatchRows !== undefined ||
       env.dbRetentionThreadBatchSize !== undefined ||
       env.dbRetentionBatchPauseMs !== undefined ||
       env.dbRetentionTickBudgetMs !== undefined ||
@@ -447,6 +452,9 @@ export const resolveServerConfig = (
           ...(env.dbRetentionBatchRows === undefined
             ? {}
             : { batchRows: env.dbRetentionBatchRows }),
+          ...(env.dbRetentionBacklogBatchRows === undefined
+            ? {}
+            : { backlogBatchRows: env.dbRetentionBacklogBatchRows }),
           ...(env.dbRetentionThreadBatchSize === undefined
             ? {}
             : { threadBatchSize: env.dbRetentionThreadBatchSize }),
