@@ -5,29 +5,44 @@ import type {
   HostResourcesSnapshot,
 } from "@t3tools/contracts";
 
-export type ResourceMetricKind = "cpu" | "memory" | "disk";
-export type ResourcePressureLevel = "normal" | "elevated" | "critical" | "unknown";
-export type FleetMachineHealth =
-  | "healthy"
-  | "elevated"
-  | "critical"
-  | "offline"
-  | "needs-attention";
+export const DISK_FREE_LOW_BYTES = 25 * 1024 ** 3;
+type Sample = HostResourcesSnapshot | null | undefined;
 
-export const RESOURCE_PRESSURE_THRESHOLDS: Readonly<
-  Record<ResourceMetricKind, { readonly elevated: number; readonly critical: number }>
-> = {
-  cpu: { elevated: 70, critical: 90 },
-  memory: { elevated: 75, critical: 90 },
-  disk: { elevated: 80, critical: 92 },
-};
+export function isMemoryTight(resources: Sample): boolean {
+  return resources?.memoryTight === true;
+}
 
-const PRESSURE_RANK: Readonly<Record<ResourcePressureLevel, number>> = {
-  unknown: 0,
-  normal: 1,
-  elevated: 2,
-  critical: 3,
-};
+export function isDiskFreeLow(resources: Sample): boolean {
+  const free = resources?.diskAvailableBytes;
+  return free != null && free >= 0 && free < DISK_FREE_LOW_BYTES;
+}
+
+export function isMachineTight(machine: FleetMachineResources): boolean {
+  return (
+    machine.status === "connected" &&
+    !machine.resourcesStale &&
+    (isMemoryTight(machine.resources) || isDiskFreeLow(machine.resources))
+  );
+}
+
+export function hasFleetAttention(snapshot: FleetResourcesSnapshot | null | undefined): boolean {
+  return (
+    snapshot?.machines.some(
+      (machine) =>
+        machine.status === "connected" && (machine.waitingAgents > 0 || isMachineTight(machine)),
+    ) ?? false
+  );
+}
+
+export function formatDiskIoRate(bytes: number | null | undefined): string {
+  const rate = formatResourceBytes(bytes);
+  return rate === "-" ? rate : rate.replace(/^[\d.]+/, (value) => String(Number(value))) + "/s";
+}
+
+export function formatDiskFree(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "-";
+  return Math.round(bytes / 1024 ** 3) + " GB";
+}
 
 function clampPercent(value: number): number {
   return Math.min(100, Math.max(0, Math.round(value * 10) / 10));
@@ -114,55 +129,8 @@ export function getDiskUsedPercent(
   return clampPercent((used / resources.diskTotalBytes) * 100);
 }
 
-export function classifyMetricPressure(
-  percent: number | null | undefined,
-  metric: ResourceMetricKind,
-): ResourcePressureLevel {
-  if (percent == null || !Number.isFinite(percent)) return "unknown";
-  const threshold = RESOURCE_PRESSURE_THRESHOLDS[metric];
-  if (percent >= threshold.critical) return "critical";
-  if (percent >= threshold.elevated) return "elevated";
-  return "normal";
-}
-
-export function maxPressureLevel(
-  ...levels: ReadonlyArray<ResourcePressureLevel>
-): ResourcePressureLevel {
-  let highest: ResourcePressureLevel = "unknown";
-  for (const level of levels) {
-    if (PRESSURE_RANK[level] > PRESSURE_RANK[highest]) {
-      highest = level;
-    }
-  }
-  return highest;
-}
-
-export function classifyMachineHealth(machine: FleetMachineResources): FleetMachineHealth {
-  if (machine.status === "offline") return "offline";
-  if (
-    machine.status === "needs-relink" ||
-    machine.status === "incompatible" ||
-    machine.status === "wrong-environment"
-  ) {
-    return "needs-attention";
-  }
-
-  const pressure = maxPressureLevel(
-    classifyMetricPressure(getCpuUsedPercent(machine.resources), "cpu"),
-    classifyMetricPressure(getMemoryUsedPercent(machine.resources), "memory"),
-    classifyMetricPressure(getDiskUsedPercent(machine.resources), "disk"),
-  );
-  if (pressure === "critical") return "critical";
-  if (pressure === "elevated" || machine.waitingAgents > 0) return "elevated";
-  return "healthy";
-}
-
-/**
- * Format a byte count using 1024-based units (`B`, `KB`, `MB`, `GB`, `TB`),
- * matching the existing resource diagnostics views across web, desktop, and mobile.
- */
 export function formatResourceBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "-";
   if (bytes < 1_024) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB", "TB"] as const;
   let value = bytes;
@@ -179,14 +147,14 @@ export function formatResourcePercent(
   percent: number | null | undefined,
   options?: { readonly decimals?: number },
 ): string {
-  if (percent == null || !Number.isFinite(percent)) return "—";
+  if (percent == null || !Number.isFinite(percent)) return "-";
   const clamped = Math.min(100, Math.max(0, percent));
   const decimals = options?.decimals ?? 0;
   return `${decimals > 0 ? clamped.toFixed(decimals) : Math.round(clamped)}%`;
 }
 
 export function formatCpuSummary(resources: HostResourcesSnapshot | null | undefined): string {
-  if (!resources) return "—";
+  if (!resources) return "-";
   const cpuPercent = getCpuUsedPercent(resources);
   const cores =
     resources.cpuCount > 0
@@ -194,13 +162,13 @@ export function formatCpuSummary(resources: HostResourcesSnapshot | null | undef
       : null;
   if (cpuPercent !== null && cores) return `${formatResourcePercent(cpuPercent)} · ${cores}`;
   if (cpuPercent !== null) return formatResourcePercent(cpuPercent);
-  return cores ?? "—";
+  return cores ?? "-";
 }
 
 export function formatMemorySummary(resources: HostResourcesSnapshot | null | undefined): string {
   const used = getMemoryUsedBytes(resources);
   const percent = getMemoryUsedPercent(resources);
-  if (!resources || used === null || percent === null) return "—";
+  if (!resources || used === null || percent === null) return "-";
   return `${formatResourceBytes(used)} / ${formatResourceBytes(resources.totalMemoryBytes)} (${formatResourcePercent(percent)})`;
 }
 
@@ -208,7 +176,7 @@ export function formatDiskSummary(resources: HostResourcesSnapshot | null | unde
   const used = getDiskUsedBytes(resources);
   const percent = getDiskUsedPercent(resources);
   if (!resources || resources.diskTotalBytes == null || used === null || percent === null) {
-    return "—";
+    return "-";
   }
   return `${formatResourceBytes(used)} / ${formatResourceBytes(resources.diskTotalBytes)} (${formatResourcePercent(percent)})`;
 }
@@ -247,7 +215,7 @@ export function formatMachineStatusLabel(status: AgentMachineStatusKind): string
     case "needs-relink":
       return "Needs relink";
     case "incompatible":
-      return "Update required";
+      return "Needs update";
     case "wrong-environment":
       return "Wrong machine";
   }
@@ -289,7 +257,6 @@ export interface FleetResourcesSummary {
   readonly usedDiskBytes: number | null;
   readonly availableDiskBytes: number | null;
   readonly diskUsedPercent: number | null;
-  readonly highestPressure: ResourcePressureLevel;
   readonly anyStale: boolean;
 }
 
@@ -312,7 +279,6 @@ export function summarizeFleetResources(
   let usedDiskBytes = 0;
   let availableDiskBytes = 0;
   let hasDiskSample = false;
-  let highestPressure: ResourcePressureLevel = "unknown";
   let anyStale = false;
 
   for (const machine of machines) {
@@ -330,7 +296,8 @@ export function summarizeFleetResources(
 
     // Aggregate capacity totals across live connected machines so offline fallback
     // caches do not distort active fleet capacity.
-    if (machine.status !== "connected" || machine.resources === null) continue;
+    if (machine.status !== "connected" || machine.resourcesStale || machine.resources === null)
+      continue;
     const res = machine.resources;
     totalCpuCores += res.cpuCount;
     const cpuPercent = getCpuUsedPercent(res);
@@ -354,13 +321,6 @@ export function summarizeFleetResources(
       usedDiskBytes += diskUsed;
       availableDiskBytes += Math.max(0, res.diskTotalBytes - diskUsed);
     }
-
-    highestPressure = maxPressureLevel(
-      highestPressure,
-      classifyMetricPressure(cpuPercent, "cpu"),
-      classifyMetricPressure(getMemoryUsedPercent(res), "memory"),
-      classifyMetricPressure(getDiskUsedPercent(res), "disk"),
-    );
   }
 
   return {
@@ -385,25 +345,18 @@ export function summarizeFleetResources(
       hasDiskSample && totalDiskBytes > 0
         ? clampPercent((usedDiskBytes / totalDiskBytes) * 100)
         : null,
-    highestPressure,
     anyStale,
   };
 }
 
-function machineSortRank(machine: FleetMachineResources): number {
-  if (machine.isLocal) return 0;
-  if (machine.status === "connected") return 1;
-  if (machine.status === "offline") return 3;
-  return 2;
-}
-
-/** Deterministic UI ordering: local first, then connected, attention, offline; alpha by label. */
 export function sortFleetMachines(
   machines: ReadonlyArray<FleetMachineResources>,
 ): ReadonlyArray<FleetMachineResources> {
   return [...machines].sort((a, b) => {
-    const rankDelta = machineSortRank(a) - machineSortRank(b);
-    if (rankDelta !== 0) return rankDelta;
-    return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+    return (
+      Number(b.isLocal) - Number(a.isLocal) ||
+      a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) ||
+      a.id.localeCompare(b.id)
+    );
   });
 }

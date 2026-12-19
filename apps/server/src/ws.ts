@@ -4188,10 +4188,8 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const pullRequests = yield* PullRequestService.PullRequestService;
     const memoryLedger = yield* MemoryLedger.MemoryLedger;
     const sql = yield* SqlClient.SqlClient;
-    const existingFleetResources = yield* Effect.serviceOption(FleetResources.FleetResources);
-    const fleetResources = Option.isSome(existingFleetResources)
-      ? existingFleetResources.value
-      : yield* FleetResources.make();
+    // Build once with the route's linked machine services and share the cache across sockets.
+    const fleetResources = yield* FleetResources.make();
     return HttpRouter.add(
       "GET",
       "/ws",

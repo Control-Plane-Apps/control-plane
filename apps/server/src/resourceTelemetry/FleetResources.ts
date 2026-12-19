@@ -17,7 +17,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import type { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { nativeRunningThreads } from "../agentMachines/nativeActivity.ts";
+import { freshPeerResources, type PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -41,43 +42,7 @@ export class FleetResources extends Context.Service<FleetResources, FleetResourc
  * Excludes coordinator threads and remote-agent mirrors (which execute on other machines).
  */
 export function countNativeRunningAgents(snapshot: OrchestrationShellSnapshot): number {
-  const excludedProjects = new Set<string>();
-  const excludedThreads = new Set<string>();
-  for (const project of snapshot.projects) {
-    if (project.assistant?.retiredAt != null) {
-      excludedProjects.add(project.id);
-      continue;
-    }
-    if (project.assistant) {
-      excludedThreads.add(project.assistant.coordinatorThreadId);
-    }
-    for (const mirror of project.remoteAgents ?? []) {
-      excludedThreads.add(mirror.threadId);
-    }
-  }
-
-  let running = 0;
-  for (const thread of snapshot.threads) {
-    if (
-      excludedProjects.has(thread.projectId) ||
-      excludedThreads.has(thread.id) ||
-      thread.archivedAt != null ||
-      thread.hasPendingApprovals ||
-      thread.hasPendingUserInput ||
-      thread.latestTurn?.state !== "running" ||
-      thread.latestTurn.completedAt != null ||
-      (thread.session != null &&
-        thread.session.status !== "running" &&
-        thread.session.status !== "starting") ||
-      (thread.session?.activeTurnId != null &&
-        thread.session.activeTurnId !== thread.latestTurn.turnId)
-    ) {
-      continue;
-    }
-    excludedThreads.add(thread.id);
-    running += 1;
-  }
-  return running;
+  return Array.from(nativeRunningThreads(snapshot)).length;
 }
 
 function statusFromPeerError(error: PeerError | null): AgentMachineStatusKind {
@@ -190,8 +155,12 @@ export const make = Effect.fn("makeFleetResources")(function* () {
 
       if (resourcesOk) {
         resources = resourcesExit.value;
-        lastPeerResources.set(machineId, resources);
-        nativePeerWaits = resources.capacityWaits?.length ?? 0;
+        const receivedAt = DateTime.toEpochMillis(yield* DateTime.now);
+        resourcesStale = freshPeerResources(resources, receivedAt) === undefined;
+        if (!resourcesStale) {
+          lastPeerResources.set(machineId, resources);
+          nativePeerWaits = resources.capacityWaits?.length ?? 0;
+        }
       } else {
         const cached = lastPeerResources.get(machineId);
         if (cached !== undefined) {

@@ -346,7 +346,7 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
         const wholeDevices = new Set(
           sysBlockEntries.filter((name) => !isVirtualLinuxBlockDevice(name)),
         );
-        return parseLinuxDiskStats(procDiskstats, wholeDevices.size > 0 ? wholeDevices : undefined);
+        return wholeDevices.size > 0 ? parseLinuxDiskStats(procDiskstats, wholeDevices) : null;
       });
     }
     if (platform === "darwin") {
@@ -389,8 +389,8 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
   });
 
   const sample = Effect.fn("HostResources.sample")(function* () {
-    const previousCpu = readCpu();
     const beforeDiskIo = yield* readDiskIoBytes();
+    const previousCpu = readCpu();
     const ioStartNanos = yield* Clock.currentTimeNanos;
 
     // CPU and disk I/O share the same 200ms window; run launchCheck memory tightness in parallel
@@ -400,8 +400,8 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
       { concurrency: "unbounded" },
     );
 
-    const cpu = readCpu();
     const afterDiskIo = yield* readDiskIoBytes();
+    const cpu = readCpu();
     const ioEndNanos = yield* Clock.currentTimeNanos;
     const elapsedMs = Number(ioEndNanos - ioStartNanos) / 1_000_000;
     const diskIoBytesPerSecond = computeDiskIoBytesPerSecond(beforeDiskIo, afterDiskIo, elapsedMs);

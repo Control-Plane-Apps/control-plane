@@ -89,6 +89,7 @@ describe("FleetResources", () => {
       ],
       threads: [
         makeRunningThread("native-1", "proj-1"),
+        makeRunningThread("missing", "unknown"),
         makeRunningThread("coord-1", "proj-1"),
         makeRunningThread("mirror-1", "proj-1"),
         makeRunningThread("retired-1", "proj-retired"),
@@ -116,7 +117,7 @@ describe("FleetResources", () => {
           blocker, source_json, accepted
         ) VALUES
           ('phase-1', 'proj-1', 'm1', 'c1', 'asg-1', 'p1', 'd1', 'local', 'spawn', '[]', 1, 'No free worker capacity', '{}', 0),
-          ('phase-2', 'proj-2', 'm1', 'c1', 'asg-2', 'p2', 'd2', 'local', 'spawn', '[]', 2, 'capacity controller: hold', '{}', 0),
+          ('phase-2', 'proj-2', 'm1', 'c1', 'asg-2', 'p2', 'd2', 'local', 'spawn', '[]', 2, 'Memory pressure on Office-1', '{}', 0),
           ('phase-3', 'proj-2', 'm1', 'c1', 'asg-3', 'p3', 'd3', 'local', 'spawn', '[]', 3, 'Waiting for review', '{}', 0)
       `;
 
@@ -236,7 +237,7 @@ describe("FleetResources", () => {
         const peerCalls = yield* Ref.make<Array<{ id: string; fresh: boolean | undefined }>>([]);
 
         const officeResources: HostResourcesSnapshot = {
-          sampledAt: 1_700_000_001_000,
+          sampledAt: 0,
           cpuUtilization: 0.72,
           cpuCount: 16,
           availableMemoryBytes: 8 * 1024 ** 3,
@@ -259,7 +260,7 @@ describe("FleetResources", () => {
 
         // Older peer that does not emit disk or platform fields yet.
         const legacyResources: HostResourcesSnapshot = {
-          sampledAt: 1_700_000_001_000,
+          sampledAt: 0,
           cpuUtilization: 0.15,
           cpuCount: 4,
           availableMemoryBytes: 6 * 1024 ** 3,
@@ -406,6 +407,10 @@ describe("FleetResources", () => {
         const callsAfterFresh = yield* Ref.get(peerCalls);
         expect(callsAfterFresh).toHaveLength(4);
         expect(callsAfterFresh[2]?.fresh).toBe(true);
+
+        yield* TestClock.adjust("61 seconds");
+        const stale = yield* fleet.read();
+        expect(stale.machines.find((m) => m.id === "env-legacy")?.resourcesStale).toBe(true);
 
         // Unlinking Legacy-Box prunes it cleanly after cache expires.
         settings = {

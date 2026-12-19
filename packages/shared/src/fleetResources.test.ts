@@ -2,8 +2,11 @@ import type { FleetMachineResources, FleetResourcesSnapshot } from "@t3tools/con
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  classifyMachineHealth,
-  classifyMetricPressure,
+  formatDiskIoRate,
+  formatDiskFree,
+  DISK_FREE_LOW_BYTES,
+  isMachineTight,
+  hasFleetAttention,
   formatCpuSummary,
   formatDiskSummary,
   formatMachineStatusLabel,
@@ -53,9 +56,9 @@ function makeMachine(overrides: Partial<FleetMachineResources> = {}): FleetMachi
 
 describe("fleetResources formatting helpers", () => {
   it("formats bytes cleanly across units and null values", () => {
-    expect(formatResourceBytes(null)).toBe("—");
-    expect(formatResourceBytes(undefined)).toBe("—");
-    expect(formatResourceBytes(-1)).toBe("—");
+    expect(formatResourceBytes(null)).toBe("-");
+    expect(formatResourceBytes(undefined)).toBe("-");
+    expect(formatResourceBytes(-1)).toBe("-");
     expect(formatResourceBytes(512)).toBe("512 B");
     expect(formatResourceBytes(1536)).toBe("1.50 KB");
     expect(formatResourceBytes(32 * GIB)).toBe("32.0 GB");
@@ -65,7 +68,7 @@ describe("fleetResources formatting helpers", () => {
 
   it("formats percentages, platform labels, statuses, and summaries", () => {
     const machine = makeMachine();
-    expect(formatResourcePercent(null)).toBe("—");
+    expect(formatResourcePercent(null)).toBe("-");
     expect(formatResourcePercent(42.4)).toBe("42%");
     expect(formatResourcePercent(42.4, { decimals: 1 })).toBe("42.4%");
     expect(formatCpuSummary(machine.resources)).toBe("40% · 8 cores");
@@ -75,7 +78,7 @@ describe("fleetResources formatting helpers", () => {
     expect(formatPlatformLabel("linux", "x64")).toBe("Linux x64");
     expect(formatPlatformLabel("win32", "x64")).toBe("Windows x64");
     expect(formatMachineStatusLabel("needs-relink")).toBe("Needs relink");
-    expect(formatMachineStatusLabel("incompatible")).toBe("Update required");
+    expect(formatMachineStatusLabel("incompatible")).toBe("Needs update");
   });
 
   it("formats relative last-seen timestamps deterministically", () => {
@@ -106,26 +109,36 @@ describe("fleetResources formatting helpers", () => {
 });
 
 describe("fleetResources pressure, health, summary, and sorting", () => {
-  it("classifies metric pressure and machine health accurately", () => {
-    expect(classifyMetricPressure(69.9, "cpu")).toBe("normal");
-    expect(classifyMetricPressure(70, "cpu")).toBe("elevated");
-    expect(classifyMetricPressure(90, "cpu")).toBe("critical");
-    expect(classifyMetricPressure(null, "disk")).toBe("unknown");
-
-    expect(classifyMachineHealth(makeMachine())).toBe("healthy");
-    expect(classifyMachineHealth(makeMachine({ waitingAgents: 1 }))).toBe("elevated");
-    expect(classifyMachineHealth(makeMachine({ status: "offline" }))).toBe("offline");
-    expect(classifyMachineHealth(makeMachine({ status: "needs-relink" }))).toBe("needs-attention");
-    expect(
-      classifyMachineHealth(
-        makeMachine({
-          resources: {
-            ...makeMachine().resources!,
-            diskUsedPercent: 95,
-          },
-        }),
-      ),
-    ).toBe("critical");
+  it("uses launch pressure and free space, ignoring utilization and stale samples", () => {
+    const resources = {
+      ...makeMachine().resources!,
+      cpuUtilization: 1,
+      diskUsedPercent: 99,
+      availableMemoryBytes: 0,
+      diskAvailableBytes: DISK_FREE_LOW_BYTES,
+    };
+    const busy = makeMachine({ resources });
+    const low = makeMachine({
+      resources: { ...resources, diskAvailableBytes: DISK_FREE_LOW_BYTES - 1 },
+    });
+    expect(isMachineTight(busy)).toBe(false);
+    expect(isMachineTight(low)).toBe(true);
+    expect(isMachineTight({ ...low, resourcesStale: true })).toBe(false);
+    expect(isMachineTight(makeMachine({ resources: { ...resources, memoryTight: true } }))).toBe(
+      true,
+    );
+    expect(hasFleetAttention({ sampledAt: 0, machines: [busy] })).toBe(false);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [low] })).toBe(true);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [makeMachine({ waitingAgents: 1 })] })).toBe(
+      true,
+    );
+    expect(hasFleetAttention({ sampledAt: 0, machines: [{ ...low, status: "offline" }] })).toBe(
+      false,
+    );
+    expect(formatDiskIoRate(14 * 1024 ** 2)).toBe("14 MB/s");
+    expect(formatDiskIoRate(null)).toBe("-");
+    expect(formatDiskIoRate(1024)).toBe("1 KB/s");
+    expect(formatDiskFree(16 * GIB)).toBe("16 GB");
   });
 
   it("summarizes fleet capacity across connected machines without double-counting offline fallbacks", () => {
@@ -187,19 +200,19 @@ describe("fleetResources pressure, health, summary, and sorting", () => {
     expect(summary.memoryUsedPercent).toBe(75);
     expect(summary.totalDiskBytes).toBe(1_500 * GIB);
     expect(summary.usedDiskBytes).toBe(800 * GIB);
-    expect(summary.highestPressure).toBe("elevated");
+
     expect(summary.anyStale).toBe(true);
   });
 
-  it("sorts machines with local first, then connected, attention, and offline alphabetically", () => {
+  it("sorts machines with local first, then label and id regardless of status", () => {
     const sorted = sortFleetMachines([
-      makeMachine({ id: "off-b", label: "Zeta", isLocal: false, status: "offline" }),
+      makeMachine({ id: "off-b", label: "Alpha", isLocal: false, status: "offline" }),
       makeMachine({ id: "conn-b", label: "Office-2", isLocal: false, status: "connected" }),
       makeMachine({ id: "attn-a", label: "Beta", isLocal: false, status: "needs-relink" }),
       makeMachine({ id: "local", label: "Local", isLocal: true, status: "connected" }),
       makeMachine({ id: "conn-a", label: "Alpha", isLocal: false, status: "connected" }),
     ]);
 
-    expect(sorted.map((m) => m.id)).toEqual(["local", "conn-a", "conn-b", "attn-a", "off-b"]);
+    expect(sorted.map((m) => m.id)).toEqual(["local", "conn-a", "off-b", "attn-a", "conn-b"]);
   });
 });

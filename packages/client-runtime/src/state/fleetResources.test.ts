@@ -175,26 +175,36 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       server: h.server,
       presentations: h.presentations,
       environmentId: h.environmentId,
-      intervalMs: 4_000,
+
       initialForeground: true,
     });
 
-    await vi.advanceTimersByTimeAsync(4_000);
+    await vi.advanceTimersByTimeAsync(0);
     expect(h.getQueryCalls()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.getQueryCalls()).toBe(2);
 
+    poller.setOpen(false);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(h.getQueryCalls()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.getQueryCalls()).toBe(3);
+    poller.setOpen(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.getQueryCalls()).toBe(4);
     // Backgrounding pauses periodic polls.
     poller.setForeground(false);
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(h.getQueryCalls()).toBe(1);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(h.getQueryCalls()).toBe(4);
 
     // Returning to foreground triggers an immediate catch-up poll.
     poller.setForeground(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.getQueryCalls()).toBe(2);
+    expect(h.getQueryCalls()).toBe(5);
 
     // Stopping prevents any further polling.
     poller.stop();
-    await vi.advanceTimersByTimeAsync(12_000);
-    expect(h.getQueryCalls()).toBe(2);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(h.getQueryCalls()).toBe(5);
   });
 });

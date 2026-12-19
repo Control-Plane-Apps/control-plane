@@ -7,8 +7,8 @@ import type { createEnvironmentPresentationAtoms } from "./presentation.ts";
 import { executeAtomQuery, runAtomCommand } from "./runtime.ts";
 import type { createServerEnvironmentAtoms } from "./server.ts";
 
-export const FLEET_RESOURCES_POLL_INTERVAL_MS = 10_000;
-export const FLEET_RESOURCES_MIN_POLL_INTERVAL_MS = 3_000;
+export const FLEET_RESOURCES_POLL_INTERVAL_MS = 5_000;
+export const FLEET_RESOURCES_CLOSED_POLL_INTERVAL_MS = 60_000;
 
 export interface FleetResourcesViewState {
   readonly snapshot: FleetResourcesSnapshot | null;
@@ -125,6 +125,7 @@ export async function refreshFleetResources({
 
 export interface FleetResourcesPoller {
   readonly refreshNow: (fresh?: boolean) => Promise<void>;
+  readonly setOpen: (open: boolean) => void;
   readonly setForeground: (foreground: boolean) => void;
   readonly stop: () => void;
 }
@@ -138,17 +139,17 @@ export function startFleetResourcesPolling({
   server,
   presentations,
   environmentId,
-  intervalMs = FLEET_RESOURCES_POLL_INTERVAL_MS,
+  initialOpen = true,
   initialForeground = true,
 }: {
   readonly registry: AtomRegistry.AtomRegistry;
   readonly server: FleetResourcesServerAtoms;
   readonly presentations: FleetResourcesPresentationAtoms;
   readonly environmentId: EnvironmentId;
-  readonly intervalMs?: number;
+  readonly initialOpen?: boolean;
   readonly initialForeground?: boolean;
 }): FleetResourcesPoller {
-  const pollInterval = Math.max(FLEET_RESOURCES_MIN_POLL_INTERVAL_MS, intervalMs);
+  let open = initialOpen;
   const presentation = presentations.presentationAtom(environmentId);
 
   let stopped = false;
@@ -170,15 +171,17 @@ export function startFleetResourcesPolling({
     clearTimer();
     if (stopped || !foreground || !isConnected()) return;
     // @effect-diagnostics-next-line globalTimers:off
-    timer = setTimeout(() => {
-      timer = null;
-      void runPoll(false);
-    }, pollInterval);
+    timer = setTimeout(
+      () => {
+        timer = null;
+        void runPoll(false);
+      },
+      open ? FLEET_RESOURCES_POLL_INTERVAL_MS : FLEET_RESOURCES_CLOSED_POLL_INTERVAL_MS,
+    );
   };
 
   const runPoll = (fresh: boolean): Promise<void> => {
-    if (stopped) return Promise.resolve();
-    if (!fresh && (!foreground || !isConnected())) return Promise.resolve();
+    if (stopped || !foreground || !isConnected()) return Promise.resolve();
     if (inFlight !== null) return inFlight;
 
     clearTimer();
@@ -213,11 +216,18 @@ export function startFleetResourcesPolling({
   });
 
   if (foreground && wasConnected) {
-    scheduleNext();
+    if (open) void runPoll(false);
+    else scheduleNext();
   }
 
   return {
     refreshNow: (fresh = true) => runPoll(fresh),
+    setOpen: (nextOpen) => {
+      if (stopped || open === nextOpen) return;
+      open = nextOpen;
+      if (open) void runPoll(false);
+      else scheduleNext();
+    },
     setForeground: (nextForeground) => {
       if (stopped || foreground === nextForeground) return;
       foreground = nextForeground;
