@@ -1,7 +1,7 @@
 import type { MessageId, ThreadId, TurnId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
-import { agentDeliveryStartId, agentPeerMessageId } from "./agentProtocol.ts";
+import { agentCreateIds, agentDeliveryStartId, agentPeerMessageId } from "./agentProtocol.ts";
 
 export interface ManagedAnswer {
   readonly sender: ThreadId;
@@ -23,6 +23,13 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
 ) {
   const { sender, target, question, assignment, answeringTurn, askingTurn } = proof;
   if (!question.startsWith(agentPeerMessageId(sender, target, ""))) return false;
+  // cp_agent_create starts the brief without localAgentSender. Verify its
+  // paired creation and start receipts before treating it as an assignment.
+  const prefix = agentCreateIds(sender, "").messageId;
+  const brief =
+    assignment.startsWith(prefix) && assignment.length > prefix.length
+      ? agentCreateIds(sender, assignment.slice(prefix.length))
+      : undefined;
   const [row] = yield* sql`
     SELECT 1 FROM projection_threads owner
     JOIN projection_projects p ON p.project_id = owner.project_id
@@ -68,7 +75,15 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
       AND (json_extract(q.payload_json,'$.source.replyPath')=json_array(owner.thread_id,worker.thread_id)
         OR ((worker.pinned_at IS NOT NULL OR owner.pinned_at IS NOT NULL) AND json_extract(q.payload_json,'$.source.replyPath')=
           json_insert(json_extract(a.payload_json,'$.source.replyPath'),'$[#]',worker.thread_id)))
-      AND json_extract(a.metadata_json,'$.localAgentSender')=owner.thread_id
+      AND (json_extract(a.metadata_json,'$.localAgentSender')=owner.thread_id OR (
+        json_extract(a.metadata_json,'$.localAgentSender') IS NULL
+        AND a.command_id=${brief?.startCommandId ?? null}
+        AND EXISTS (SELECT 1 FROM orchestration_events c
+          JOIN orchestration_command_receipts cr ON cr.command_id=c.command_id
+            AND cr.aggregate_kind='thread' AND cr.aggregate_id=worker.thread_id AND cr.status='accepted'
+          WHERE c.aggregate_kind='thread' AND c.stream_id=worker.thread_id
+            AND c.event_type='thread.created' AND c.command_id=${brief?.createCommandId ?? null}
+            AND c.sequence < a.sequence AND json_extract(c.payload_json,'$.createdByThreadId')=owner.thread_id)))
       AND json_extract(a.payload_json,'$.threadId')=worker.thread_id
       AND json_extract(a.payload_json,'$.role')='user'
       AND json_extract(a.payload_json,'$.source.kind')='agent'

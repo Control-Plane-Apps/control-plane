@@ -188,11 +188,12 @@ const makeFixture = Effect.gen(function* () {
     threadId: ThreadId,
     messageId: MessageId,
     source?: OrchestrationAgentMessageSource,
+    commandId = nextId("turn-start"),
   ) =>
     Effect.gen(function* () {
       yield* dispatch({
         type: "thread.turn.start",
-        commandId: CommandId.make(nextId("turn-start")),
+        commandId: CommandId.make(commandId),
         threadId,
         message: {
           messageId,
@@ -612,6 +613,60 @@ it.effect(
       assert.lengthOf(yield* f.userMessages(f.manager), 4);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
+
+for (const tool of ["cp_thread_send", "cp_agent_message", "mismatch"]) {
+  it.effect(
+    tool === "mismatch"
+      ? "rejects a non-push manager question with a mismatched creation receipt"
+      : `answers a non-push manager capacity question once via ${tool} after the creation brief`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const manager = ThreadId.make("capacity-manager");
+        const ids = agentCreateIds(COORDINATOR, "capacity");
+        yield* f.createThread(manager, "Capacity manager", {
+          createdBy: COORDINATOR,
+          pinned: true,
+          commandId: ids.createCommandId,
+        });
+        yield* f.startTurn(
+          manager,
+          MessageId.make(ids.messageId),
+          {
+            kind: "agent",
+            threadId: COORDINATOR,
+            threadTitle: "Personal",
+            replyTo: COORDINATOR,
+          },
+          ids.startCommandId,
+        );
+        yield* f.beginTurn(manager, TurnId.make("assignment"));
+        yield* f.peer(manager, COORDINATOR, "Can you confirm capacity?");
+        yield* f.beginTurn(COORDINATOR, TurnId.make("question"));
+        const sql = yield* SqlClient.SqlClient;
+        const [question] = yield* sql<{ path: string; brief: string }>`
+          SELECT json_extract(source_json,'$.replyPath') AS path,
+            json_extract(source_json,'$.clarificationOf') AS brief
+          FROM projection_thread_messages WHERE thread_id=${COORDINATOR} AND role='user'`;
+        assert.deepStrictEqual(JSON.parse(question!.path), [COORDINATOR, manager]);
+        assert.equal(question!.brief, ids.messageId);
+        const answer = "Capacity confirmed for the existing work.";
+        if (tool === "mismatch") {
+          yield* sql`UPDATE orchestration_command_receipts SET aggregate_id=${f.worker}
+            WHERE command_id=${ids.createCommandId}`;
+          yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
+          assert.lengthOf(yield* f.userMessages(manager), 1);
+          return;
+        }
+        yield* (tool === "cp_thread_send" ? f.send : f.peer)(COORDINATOR, manager, answer);
+        yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
+        yield* f.peer(COORDINATOR, manager, "Confirmed again").pipe(Effect.flip);
+        const messages = yield* f.userMessages(manager);
+        assert.lengthOf(messages, 2);
+        assert.include(messages[1]!.text, answer);
+      }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+}
 
 it.effect("answers a running worker under the inherited coordinator and manager path once", () =>
   Effect.gen(function* () {
