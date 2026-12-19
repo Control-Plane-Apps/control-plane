@@ -1,6 +1,7 @@
 import {
   formatTaskHome,
   formatTaskRecurrence,
+  formatTaskShortDate,
   formatTaskTime,
 } from "@t3tools/client-runtime/state/projects";
 import type { Task } from "@t3tools/contracts";
@@ -36,6 +37,8 @@ export function taskRowDetail(
   }
   const home = task.home;
   if (home.kind === "date") {
+    // A late task shows its original date ("Dec 15"), in the same grey.
+    if (home.date < today) return { kind: "text", text: formatTaskShortDate(home.date) };
     if (home.date !== today && options.hideDay !== true) {
       return { kind: "text", text: formatTaskHome(home, today) };
     }

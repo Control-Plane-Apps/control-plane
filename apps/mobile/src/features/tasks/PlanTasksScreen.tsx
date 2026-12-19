@@ -80,15 +80,15 @@ import {
 } from "./taskUi";
 import { cloudTaskStore } from "./cloudTasks";
 import { useMobileTaskStore, useTaskToday } from "./useMobileTasks";
-import { HeaderCircleButton, RAISED_SHADOW_CLASS } from "../status/statusUi";
-import { HOME_SEARCH_PILL_HEIGHT } from "../home/HomeSearchPill";
+import { GlassRoundButton } from "../../components/GlassRoundButton";
+import { isIPhone } from "../../lib/isIPhone";
 import {
   PHONE_TAB_BAR_PILL_GAP,
   PhoneBottomBand,
   PhoneTabBar,
   usePhoneTabBarInset,
 } from "../layout/PhoneTabBar";
-import { isIPhone } from "../../lib/isIPhone";
+import { HOME_SEARCH_PILL_HEIGHT } from "../home/HomeSearchPill";
 import { TasksAddPill } from "./TasksAddPill";
 
 // Fork-owned. Personal tasks on phone and iPad: Today, Week, Month, Year,
@@ -159,6 +159,7 @@ type ProjectFilter = string | "none" | null;
 export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const tabBarInset = usePhoneTabBarInset();
   const { width } = useWindowDimensions();
   const workspace = useAdaptiveWorkspaceLayout();
   const { usesSplitView } = workspace.layout;
@@ -198,10 +199,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const [projectFilter, setProjectFilter] = useState<ProjectFilter>(null);
   const [backlogFilter, setBacklogFilter] = useState<TaskBacklogFilter>("all");
   const [selecting, setSelecting] = useState(false);
-  // The iPhone shows the tab bar under Tasks; selecting swaps it for the selection bar.
-  const phoneTabs = isIPhone && !selecting;
-  const tabBarInset = usePhoneTabBarInset();
-  const phonePillBottom = tabBarInset + PHONE_TAB_BAR_PILL_GAP;
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const preferences = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
@@ -525,29 +522,17 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     case "today": {
       title = formatTaskDayTitle(today);
       const open = visible(todayTasks(listTasks, today));
-      // By date, not status: a late row just checked off keeps its place.
+      // Tasks-Today: one flat list. Late tasks sit at the top with their date
+      // in grey, then today's. By date, not status: a late row just checked
+      // off keeps its place.
       const isLate = (task: Task) => task.home.kind === "date" && task.home.date < today;
-      const late = open.filter(isLate);
-      const dueToday = open.filter((task) => !isLate(task));
+      const ordered = [...open.filter(isLate), ...open.filter((task) => !isLate(task))];
       const proposals = visible(proposedTasksForView(tasks, "today", today));
       const done = visible(completedToday(tasks, today));
       completedCount = done.length;
       content = (
         <>
-          {late.length > 0 ? (
-            <View>
-              <SectionLabel tone="late" count={late.length}>
-                Late
-              </SectionLabel>
-              {renderList(late, { reorderable: true })}
-            </View>
-          ) : null}
-          {dueToday.length > 0 ? (
-            <View>
-              <SectionLabel count={dueToday.length}>Today</SectionLabel>
-              {renderList(dueToday, { reorderable: true })}
-            </View>
-          ) : null}
+          {ordered.length > 0 ? <View>{renderList(ordered, { reorderable: true })}</View> : null}
           {open.length === 0 && proposals.length === 0 && tasks.length > 0 ? (
             <View className="items-center gap-1 pt-28">
               <Text className="pb-3 text-[17px] text-foreground-muted">
@@ -690,11 +675,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         ) : (
           <>
             {narrowed ? (
-              <TextLink
-                label="Show all tasks"
-                align="left"
-                onPress={() => setBacklogFilter("all")}
-              />
+              <TextLink label="Show all tasks" align="left" onPress={() => setBacklogFilter("all")} />
             ) : null}
             <ProposedTasks
               showHome
@@ -835,14 +816,14 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
             accessibilityRole="button"
             accessibilityLabel={`Select, filter and completed. ${filterLabel}`}
           >
-            <HeaderCircleButton label="Select, filter and completed">
+            <GlassRoundButton label="Select, filter and completed">
               <SymbolView
                 name={symbol("ellipsis", "more_vert")}
                 size={20}
                 tintColorClassName="accent-foreground"
                 type="monochrome"
               />
-            </HeaderCircleButton>
+            </GlassRoundButton>
             {projectFilter !== null ? (
               <View
                 pointerEvents="none"
@@ -871,6 +852,14 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
     </View>
   );
 
+  // iPhone: the tab bar sits under Tasks (Main screen stays lit and goes back to
+  // it), with the Add a task pill above it. iPad keeps its sidebar.
+  const tabs = isIPhone && !wide && !usesSplitView && !selecting;
+  const showAddPill = !selecting && available;
+  const addPillBottom = tabs
+    ? tabBarInset + PHONE_TAB_BAR_PILL_GAP
+    : Math.max(insets.bottom, 12) + 8;
+
   const main = (
     <View className="flex-1">
       <ScrollView
@@ -896,9 +885,9 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           // Parts-Spec: 22pt between sections; the bottom clears the add pill.
           gap: 22,
           paddingTop: 12,
-          paddingBottom: phoneTabs
-            ? phonePillBottom + HOME_SEARCH_PILL_HEIGHT + 16
-            : insets.bottom + (selecting ? 72 : 96),
+          paddingBottom: showAddPill
+            ? addPillBottom + HOME_SEARCH_PILL_HEIGHT + 24
+            : insets.bottom + (selecting ? 72 : 48),
           maxWidth: wide ? 640 : undefined,
           width: "100%",
           alignSelf: "center",
@@ -938,30 +927,20 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
           }}
         />
       ) : null}
-      {phoneTabs ? (
-        // Boards Tasks-Today and Scroll-Spec: the iPhone tab bar with Main screen current
-        // (the dots go back to Main, so no back button) and the add pill in the composer's
-        // place, with the page color behind both.
+      {showAddPill ? (
         <>
-          <PhoneBottomBand pillBottom={phonePillBottom} pillHeight={HOME_SEARCH_PILL_HEIGHT} />
-          {available ? (
-            <TasksAddPill bottom={phonePillBottom} onPress={() => openQuickAdd(quickAddHorizon)} />
+          {/* Tasks-Today: page color behind the pill and the tabs, nothing shows through. */}
+          {tabs ? (
+            <PhoneBottomBand pillBottom={addPillBottom} pillHeight={HOME_SEARCH_PILL_HEIGHT} />
           ) : null}
-          <PhoneTabBar current="main" onMainRoot={false} />
+          <TasksAddPill bottom={addPillBottom} onPress={() => openQuickAdd(quickAddHorizon)} />
         </>
-      ) : !selecting && available ? (
-        <AddTaskPill bottomInset={insets.bottom} onPress={() => openQuickAdd(quickAddHorizon)} />
       ) : null}
+      {tabs ? <PhoneTabBar current="main" onMainRoot={false} /> : null}
       <UndoBanner
         notice={undo.notice}
         onDismiss={undo.dismiss}
-        bottomOffset={
-          phoneTabs
-            ? phonePillBottom + HOME_SEARCH_PILL_HEIGHT - Math.max(insets.bottom, 12)
-            : !selecting && available
-              ? ADD_PILL_HEIGHT + 8
-              : 0
-        }
+        bottomOffset={showAddPill ? addPillBottom + HOME_SEARCH_PILL_HEIGHT - insets.bottom : 0}
       />
     </View>
   );
@@ -994,43 +973,6 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       ) : (
         <>{main}</>
       )}
-    </View>
-  );
-}
-
-const ADD_PILL_HEIGHT = 48;
-
-/**
- * Tasks-Today: "Add a task" in a pill at the bottom, 20pt from each side.
- * Opens quick add for the range on screen.
- */
-function AddTaskPill(props: { readonly bottomInset: number; readonly onPress: () => void }) {
-  return (
-    <View
-      pointerEvents="box-none"
-      className="absolute left-5 right-5"
-      style={{ bottom: Math.max(props.bottomInset, 12) + 8 }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Add a task"
-        onPress={props.onPress}
-        className={cn(
-          "flex-row items-center rounded-full border border-hairline bg-card",
-          RAISED_SHADOW_CLASS,
-        )}
-        style={({ pressed }) => ({ height: ADD_PILL_HEIGHT, opacity: pressed ? 0.85 : 1 })}
-      >
-        <View className="w-[46px] items-center">
-          <SymbolView
-            name="plus"
-            size={22}
-            tintColorClassName="accent-foreground"
-            type="monochrome"
-          />
-        </View>
-        <Text className="flex-1 text-[17px] leading-[22px] text-foreground-muted">Add a task</Text>
-      </Pressable>
     </View>
   );
 }
@@ -1129,10 +1071,7 @@ function DayDropZone(props: {
         <SectionLabel
           trailing={
             props.hovering ? (
-              <View
-                className="rounded-full px-2.5 py-1"
-                style={{ backgroundColor: palette.accent }}
-              >
+              <View className="rounded-full px-2.5 py-1" style={{ backgroundColor: palette.accent }}>
                 <Text
                   className="text-[12px] font-t3-medium"
                   style={{ color: palette.accentForeground }}

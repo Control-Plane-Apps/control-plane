@@ -14,6 +14,8 @@ describe("taskRowDetail", () => {
       kind: "text",
       text: "Nov 12",
     });
+    const yesterday = task({ kind: "date", date: "2026-11-15" });
+    expect(taskRowDetail(yesterday, TODAY)).toEqual({ kind: "text", text: "Nov 15" });
   });
 
   it("shows a time today, then a repeat, then the Project", () => {
