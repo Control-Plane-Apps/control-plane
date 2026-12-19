@@ -13,7 +13,16 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { HeaderHeightContext } from "@react-navigation/elements";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import * as Option from "effect/Option";
 import {
   assistantThreadRole,
@@ -83,7 +92,7 @@ import { terminalDebugLog } from "../terminal/terminalDebugLog";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { AssistantHeaderTitle } from "../assistant/AssistantHeaderTitle";
 import { useAssistantScreen } from "../assistant/useAssistantScreen";
-import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar } from "../layout/PhoneTabBar";
+import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar, PhoneTopBand } from "../layout/PhoneTabBar";
 import { useProjectPhoneChrome } from "../projects/useProjectPhoneChrome";
 import {
   ThreadGitControls,
@@ -149,6 +158,8 @@ function OpeningThreadLoadingScreen() {
 type ThreadRouteScreenRouteProps = StaticScreenProps<{
   readonly environmentId: string;
   readonly threadId: string;
+  /** Set when the iPhone tab bar opens the Assistant, so the route snaps in like a tab. */
+  readonly tab?: "assistant";
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -385,6 +396,8 @@ function ThreadRouteContent(
     detail: selectedThreadDetail,
     feed: composer.selectedThreadFeed,
   });
+  const assistantTab = assistantScreen?.showTabBar === true;
+  const headerHeight = useContext(HeaderHeightContext) ?? 0;
   // A Project coordinator on iPhone: menu button, Summary badge, Make decisions.
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
@@ -1257,7 +1270,7 @@ function ThreadRouteContent(
             composerAccessory={
               assistantScreen?.composerAccessory ?? projectChrome?.composerAccessory
             }
-            composerBottomLift={assistantScreen?.showTabBar ? PHONE_TAB_BAR_COMPOSER_LIFT : 0}
+            composerBottomLift={assistantTab ? PHONE_TAB_BAR_COMPOSER_LIFT : 0}
             feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
@@ -1307,6 +1320,7 @@ function ThreadRouteContent(
           assistantHeader.iosItems,
           assistantScreen?.iosRightItems ?? null,
           assistantScreen?.iosLeftItems ?? null,
+          assistantTab,
           projectChrome?.iosLeftItems ?? null,
           projectChrome?.iosRightItems ?? null,
         ]}
@@ -1333,7 +1347,10 @@ function ThreadRouteContent(
               }
             : undefined,
           title: selectedThread.title,
-          headerBackVisible: !layout.usesSplitView,
+          // The iPhone Assistant is a tab root (boards Main, Scroll-Spec): no back button,
+          // no swipe back, and Main screen snaps back to Home without the push slide.
+          headerBackVisible: !layout.usesSplitView && !assistantTab,
+          ...(assistantTab ? { animation: "none" as const, gestureEnabled: false } : {}),
           // Compact uses the NATIVE back button when a previous route exists;
           // deep links / cold starts get an explicit Home button instead.
           // Split view always uses its custom left items.
@@ -1420,7 +1437,8 @@ function ThreadRouteContent(
           !usesNativeHeaderGlass &&
           assistantHeader.compactProjectItems === null,
       )}
-      {assistantScreen?.showTabBar ? <PhoneTabBar current="assistant" /> : null}
+      {assistantTab ? <PhoneTopBand headerHeight={headerHeight} /> : null}
+      {assistantTab ? <PhoneTabBar current="assistant" /> : null}
       {assistantScreen?.menu}
       {projectChrome?.menu}
     </>

@@ -229,7 +229,6 @@ export function ComposerSurface(props: {
   readonly style: ViewStyle;
   /** Morphs between the compact and expanded composer layouts. */
   readonly animateLayout?: boolean;
-  readonly solid?: boolean;
 }) {
   const colors = useUniwindTheme();
   const targetBorderRadius =
@@ -262,32 +261,24 @@ export function ComposerSurface(props: {
         },
       ]}
     >
-      {props.solid ? (
-        <View
-          pointerEvents="none"
-          className="absolute inset-0 border border-border bg-composer-surface"
-          style={{ borderRadius: targetBorderRadius }}
-        />
-      ) : (
-        <AnimatedGlassSurface
-          chrome="none"
-          fallbackColor={
-            Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
-          }
-          fallbackClassName={
-            Platform.OS === "android" ? "border border-composer-border" : "border border-border"
-          }
-          glassEffectStyle="regular"
-          // The composer is a passive material containing interactive controls.
-          // Keep native glass out of the interactive content's layout path.
-          pointerEvents="none"
-          tintColor="transparent"
-          layout={layoutTransition}
-          style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
-        >
-          {null}
-        </AnimatedGlassSurface>
-      )}
+      <AnimatedGlassSurface
+        chrome="none"
+        fallbackColor={
+          Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
+        }
+        fallbackClassName={
+          Platform.OS === "android" ? "border border-composer-border" : "border border-border"
+        }
+        glassEffectStyle="regular"
+        // The composer is a passive material containing interactive controls.
+        // Keep native glass out of the interactive content's layout path.
+        pointerEvents="none"
+        tintColor="transparent"
+        layout={layoutTransition}
+        style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
+      >
+        {null}
+      </AnimatedGlassSurface>
       <Animated.View
         collapsable={false}
         layout={layoutTransition}
@@ -463,6 +454,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     isExpanded ||
     (phoneComposer && (hasContent || props.replyBar != null || props.approvalPanel != null));
   const phonePill = phoneComposer && !showsToolbarLayout;
+  const composerTopPadding = isExpanded ? 8 : 6;
   const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
   const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
@@ -692,7 +684,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     <Animated.View
       style={{
         paddingHorizontal: phonePill ? 20 : 12,
-        paddingTop: isExpanded ? 8 : 6,
+        paddingTop: composerTopPadding,
         paddingBottom: (props.bottomInset ?? 0) + (phoneComposer ? 0 : isExpanded ? 8 : 6),
         backgroundColor:
           Platform.OS === "android" ? themeColorWithAlpha(composerPanel, 1) : undefined,
@@ -701,14 +693,32 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       {/* The backdrop gradient lives on a plain View: Reanimated's Animated.View
           silently drops experimental_backgroundImage on Android, which left this
           strip fully transparent and the feed text legible through the composer. */}
-      <View
-        className={
-          Platform.OS === "android"
-            ? "hidden"
-            : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/95 to-screen"
-        }
-        pointerEvents="none"
-      />
+      {phoneComposer ? (
+        // Board Scroll-Spec: nothing shows behind the composer or the tabs under it. Solid
+        // page color from the composer's middle to the bottom edge, with a 40pt fade that
+        // starts 16pt above the composer.
+        <>
+          <View
+            className="absolute inset-x-0 bg-linear-to-b from-screen/0 to-screen"
+            pointerEvents="none"
+            style={{ top: composerTopPadding - 16, height: 40 }}
+          />
+          <View
+            className="absolute inset-x-0 bottom-0 bg-screen"
+            pointerEvents="none"
+            style={{ top: composerTopPadding + 24 }}
+          />
+        </>
+      ) : (
+        <View
+          className={
+            Platform.OS === "android"
+              ? "hidden"
+              : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/95 to-screen"
+          }
+          pointerEvents="none"
+        />
+      )}
       <Animated.View
         className="relative w-full self-center"
         style={{ maxWidth: props.contentMaxWidth }}
@@ -734,7 +744,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         ) : null}
 
         <ComposerSurface
-          solid={phoneComposer}
           style={
             showsToolbarLayout
               ? {
