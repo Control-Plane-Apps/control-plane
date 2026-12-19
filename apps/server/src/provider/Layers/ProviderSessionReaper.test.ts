@@ -24,7 +24,13 @@ import { ProviderValidationError } from "../Errors.ts";
 import { ProviderSessionReaper } from "../Services/ProviderSessionReaper.ts";
 import { ProviderService, type ProviderServiceShape } from "../Services/ProviderService.ts";
 import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
-import { makeProviderSessionReaperLive } from "./ProviderSessionReaper.ts";
+import {
+  DEFAULT_INACTIVITY_THRESHOLD_MS,
+  DEFAULT_MAX_IDLE_SESSIONS,
+  DEFAULT_SWEEP_INTERVAL_MS,
+  makeProviderSessionReaperLive,
+  type ProviderSessionReaperLiveOptions,
+} from "./ProviderSessionReaper.ts";
 
 const defaultModelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -69,6 +75,8 @@ function makeReadModel(
       readonly updatedAt: string;
     } | null;
     readonly backgroundLiveness?: "working" | "monitoring" | null;
+    readonly hasPendingApprovals?: boolean;
+    readonly hasPendingUserInput?: boolean;
   }>,
 ) {
   const now = "2026-01-01T00:00:00.000Z";
@@ -105,8 +113,8 @@ function makeReadModel(
       settledOverride: null,
       settledAt: null,
       latestUserMessageAt: null,
-      hasPendingApprovals: false,
-      hasPendingUserInput: false,
+      hasPendingApprovals: thread.hasPendingApprovals ?? false,
+      hasPendingUserInput: thread.hasPendingUserInput ?? false,
       hasActionableProposedPlan: false,
       latestTurn: null,
       messages: [],
@@ -175,6 +183,8 @@ describe("ProviderSessionReaper", () => {
 
   async function createHarness(input: {
     readonly readModel: ReturnType<typeof makeReadModel>;
+    readonly reaperOptions?: ProviderSessionReaperLiveOptions;
+    readonly useDefaultReaperOptions?: boolean;
     readonly stopSessionImplementation?: (input: {
       readonly threadId: ThreadId;
     }) => ReturnType<ProviderServiceShape["stopSession"]>;
@@ -224,10 +234,15 @@ describe("ProviderSessionReaper", () => {
     const providerSessionDirectoryLayer = ProviderSessionDirectoryLive.pipe(
       Layer.provide(runtimeRepositoryLayer),
     );
-    const layer = makeProviderSessionReaperLive({
-      inactivityThresholdMs: 1_000,
-      sweepIntervalMs: 60_000,
-    }).pipe(
+    const layer = makeProviderSessionReaperLive(
+      input.useDefaultReaperOptions
+        ? input.reaperOptions
+        : {
+            inactivityThresholdMs: 1_000,
+            sweepIntervalMs: 60_000,
+            ...input.reaperOptions,
+          },
+    ).pipe(
       Layer.provideMerge(providerSessionDirectoryLayer),
       Layer.provideMerge(runtimeRepositoryLayer),
       Layer.provideMerge(Layer.succeed(ProviderService, providerService)),
@@ -271,6 +286,58 @@ describe("ProviderSessionReaper", () => {
     runtime = ManagedRuntime.make(layer);
     return { stopSession, stoppedThreadIds };
   }
+
+  it("uses tightened 15 minute inactivity, 2 minute sweep, and 6 idle session defaults", () => {
+    expect(DEFAULT_INACTIVITY_THRESHOLD_MS).toBe(15 * 60 * 1000);
+    expect(DEFAULT_SWEEP_INTERVAL_MS).toBe(2 * 60 * 1000);
+    expect(DEFAULT_MAX_IDLE_SESSIONS).toBe(6);
+  });
+
+  it("reaps idle sessions after the default 15 minute inactivity threshold", async () => {
+    const threadId = ThreadId.make("thread-reaper-default-15m");
+    const lastActiveAt = "2026-04-14T00:00:00.000Z";
+    const lastActiveMs = Date.parse(lastActiveAt);
+    const harness = await createHarness({
+      useDefaultReaperOptions: true,
+      readModel: makeReadModel([
+        {
+          id: threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: lastActiveAt,
+          },
+        },
+      ]),
+    });
+    const repository = await runtime!.runPromise(
+      Effect.service(ProviderSessionRuntime.ProviderSessionRuntimeRepository),
+    );
+
+    await runtime!.runPromise(
+      repository.upsert({
+        threadId,
+        providerName: "claudeAgent",
+        providerInstanceId: null,
+        adapterKey: "claudeAgent",
+        runtimeMode: "full-access",
+        status: "running",
+        lastSeenAt: lastActiveAt,
+        resumeCursor: { opaque: "resume-default-15m" },
+        runtimePayload: null,
+      }),
+    );
+
+    await sweepAt(lastActiveMs + 15 * 60 * 1000 - 1);
+    expect(harness.stopSession).not.toHaveBeenCalled();
+
+    await sweepAt(lastActiveMs + 15 * 60 * 1000);
+    expect(harness.stopSession).toHaveBeenCalledExactlyOnceWith({ threadId });
+  });
 
   it("reaps stale persisted sessions without active turns", async () => {
     const threadId = ThreadId.make("thread-reaper-stale");
@@ -413,6 +480,271 @@ describe("ProviderSessionReaper", () => {
     expect(harness.stopSession).not.toHaveBeenCalled();
     const remaining = await runtime!.runPromise(repository.getByThreadId({ threadId }));
     expect(Option.isSome(remaining)).toBe(true);
+  });
+
+  it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
+    "skips stale sessions with %s set",
+    async (flag) => {
+      const threadId = ThreadId.make(`thread-reaper-${flag}`);
+      const lastActiveAt = "2026-04-14T00:00:00.000Z";
+      const sweepNowMs = Date.parse("2026-04-14T01:00:00.000Z");
+      const harness = await createHarness({
+        readModel: makeReadModel([
+          {
+            id: threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "claudeAgent",
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: lastActiveAt,
+            },
+            [flag]: true,
+          },
+        ]),
+      });
+      const repository = await runtime!.runPromise(
+        Effect.service(ProviderSessionRuntime.ProviderSessionRuntimeRepository),
+      );
+
+      await runtime!.runPromise(
+        repository.upsert({
+          threadId,
+          providerName: "claudeAgent",
+          providerInstanceId: null,
+          adapterKey: "claudeAgent",
+          runtimeMode: "approval-required",
+          status: "running",
+          lastSeenAt: lastActiveAt,
+          resumeCursor: { opaque: `resume-${flag}` },
+          runtimePayload: null,
+        }),
+      );
+
+      await sweepAt(sweepNowMs);
+      expect(harness.stopSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it("evicts least recently active idle sessions past the default LRU cap while protecting active work", async () => {
+    const baseMs = Date.parse("2026-04-14T01:00:00.000Z");
+    const idleIds = Array.from({ length: 9 }, (_, index) =>
+      ThreadId.make(`thread-reaper-lru-idle-${index}`),
+    );
+    const activeTurnId = ThreadId.make("thread-reaper-lru-active-turn");
+    const backgroundId = ThreadId.make("thread-reaper-lru-background");
+    const approvalId = ThreadId.make("thread-reaper-lru-approval");
+    const userInputId = ThreadId.make("thread-reaper-lru-user-input");
+
+    // Protected sessions have older timestamps than every idle session so they
+    // would be evicted first if protection failed.
+    const veryOldIso = new Date(baseMs - 10 * 60 * 1000).toISOString();
+    const harness = await createHarness({
+      useDefaultReaperOptions: true,
+      readModel: makeReadModel([
+        ...idleIds.map((id, index) => ({
+          id,
+          session: {
+            threadId: id,
+            status: "ready" as const,
+            providerName: "claudeAgent" as const,
+            runtimeMode: "full-access" as const,
+            activeTurnId: null,
+            lastError: null,
+            // Give idle-0 a fresher session.updatedAt than idle-3 so LRU uses
+            // max(binding.lastSeenAt, session.updatedAt).
+            updatedAt: new Date(
+              baseMs - (index === 0 ? 30_000 : (9 - index) * 60_000),
+            ).toISOString(),
+          },
+        })),
+        {
+          id: activeTurnId,
+          session: {
+            threadId: activeTurnId,
+            status: "running",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: TurnId.make("turn-lru-protected"),
+            lastError: null,
+            updatedAt: veryOldIso,
+          },
+        },
+        {
+          id: backgroundId,
+          session: {
+            threadId: backgroundId,
+            status: "ready",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: veryOldIso,
+          },
+          backgroundLiveness: "monitoring",
+        },
+        {
+          id: approvalId,
+          session: {
+            threadId: approvalId,
+            status: "ready",
+            providerName: "claudeAgent",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: veryOldIso,
+          },
+          hasPendingApprovals: true,
+        },
+        {
+          id: userInputId,
+          session: {
+            threadId: userInputId,
+            status: "ready",
+            providerName: "claudeAgent",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: veryOldIso,
+          },
+          hasPendingUserInput: true,
+        },
+      ]),
+    });
+    const repository = await runtime!.runPromise(
+      Effect.service(ProviderSessionRuntime.ProviderSessionRuntimeRepository),
+    );
+
+    for (const [index, threadId] of idleIds.entries()) {
+      await runtime!.runPromise(
+        repository.upsert({
+          threadId,
+          providerName: "claudeAgent",
+          providerInstanceId: null,
+          adapterKey: "claudeAgent",
+          runtimeMode: "full-access",
+          status: "running",
+          lastSeenAt: new Date(baseMs - (9 - index) * 60_000).toISOString(),
+          resumeCursor: { opaque: `resume-${index}` },
+          runtimePayload: null,
+        }),
+      );
+    }
+
+    for (const protectedId of [activeTurnId, backgroundId, approvalId, userInputId]) {
+      await runtime!.runPromise(
+        repository.upsert({
+          threadId: protectedId,
+          providerName: "claudeAgent",
+          providerInstanceId: null,
+          adapterKey: "claudeAgent",
+          runtimeMode: "full-access",
+          status: "running",
+          lastSeenAt: veryOldIso,
+          resumeCursor: { opaque: `resume-${protectedId}` },
+          runtimePayload: null,
+        }),
+      );
+    }
+
+    await sweepAt(baseMs);
+
+    // 9 idle sessions with default cap 6 => evict 3 oldest idle sessions.
+    // idle-0 had its session.updatedAt bumped to 30s ago, so the 3 oldest are
+    // idle-1 (8m), idle-2 (7m), idle-3 (6m). All 4 protected sessions stay alive.
+    expect(harness.stopSession.mock.calls.map(([request]) => request.threadId)).toEqual([
+      idleIds[1],
+      idleIds[2],
+      idleIds[3],
+    ]);
+    expect(harness.stoppedThreadIds.has(activeTurnId)).toBe(false);
+    expect(harness.stoppedThreadIds.has(backgroundId)).toBe(false);
+    expect(harness.stoppedThreadIds.has(approvalId)).toBe(false);
+    expect(harness.stoppedThreadIds.has(userInputId)).toBe(false);
+    expect(harness.stoppedThreadIds.has(idleIds[0]!)).toBe(false);
+  });
+
+  it("reaps TTL expired sessions before checking the idle session LRU cap", async () => {
+    const baseMs = Date.parse("2026-04-14T01:00:00.000Z");
+    const expiredId = ThreadId.make("thread-reaper-expired-first");
+    const freshIds = [
+      ThreadId.make("thread-reaper-fresh-1"),
+      ThreadId.make("thread-reaper-fresh-2"),
+    ];
+
+    const harness = await createHarness({
+      reaperOptions: {
+        inactivityThresholdMs: 10_000,
+        maxIdleSessions: 2,
+      },
+      readModel: makeReadModel([
+        {
+          id: expiredId,
+          session: {
+            threadId: expiredId,
+            status: "ready",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: new Date(baseMs - 20_000).toISOString(),
+          },
+        },
+        ...freshIds.map((id, index) => ({
+          id,
+          session: {
+            threadId: id,
+            status: "ready" as const,
+            providerName: "claudeAgent" as const,
+            runtimeMode: "full-access" as const,
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: new Date(baseMs - (2 - index) * 1_000).toISOString(),
+          },
+        })),
+      ]),
+    });
+    const repository = await runtime!.runPromise(
+      Effect.service(ProviderSessionRuntime.ProviderSessionRuntimeRepository),
+    );
+
+    await runtime!.runPromise(
+      repository.upsert({
+        threadId: expiredId,
+        providerName: "claudeAgent",
+        providerInstanceId: null,
+        adapterKey: "claudeAgent",
+        runtimeMode: "full-access",
+        status: "running",
+        lastSeenAt: new Date(baseMs - 20_000).toISOString(),
+        resumeCursor: { opaque: "resume-expired" },
+        runtimePayload: null,
+      }),
+    );
+    for (const [index, threadId] of freshIds.entries()) {
+      await runtime!.runPromise(
+        repository.upsert({
+          threadId,
+          providerName: "claudeAgent",
+          providerInstanceId: null,
+          adapterKey: "claudeAgent",
+          runtimeMode: "full-access",
+          status: "running",
+          lastSeenAt: new Date(baseMs - (2 - index) * 1_000).toISOString(),
+          resumeCursor: { opaque: `resume-fresh-${index}` },
+          runtimePayload: null,
+        }),
+      );
+    }
+
+    await sweepAt(baseMs);
+
+    // Only the TTL-expired session is reaped; the 2 fresh idle sessions fit within maxIdleSessions=2.
+    expect(harness.stopSession.mock.calls.map(([request]) => request.threadId)).toEqual([
+      expiredId,
+    ]);
   });
 
   it.each(["ready", "interrupted", "error"] as const)(
