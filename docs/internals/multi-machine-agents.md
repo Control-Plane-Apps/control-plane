@@ -165,13 +165,16 @@ only when:
 - memory pressure is warn or critical (macOS `kern.memorystatus_vm_pressure_level`; Linux PSI
   `full avg10` above 10 or `some avg10` above 40),
 - the machine is swapping right now (4 MiB/s or more over a 500 ms sample), or
-- available memory would drop below the cushion: 4 GB on a MacBook, 6 GB on a Mac mini and
-  8 GB on Linux, never more than a quarter of RAM. On Linux, available memory is capped by
-  the tightest cgroup `memory.max` on the server's path. An optional manager `estimate` must
-  also fit in available memory minus the cushion.
+- spare memory would run out. Host spare is host `MemAvailable` (or macOS `vm_stat` available
+  memory) minus the host cushion: 4 GB on a MacBook, 6 GB on a Mac mini and 8 GB on Linux,
+  never more than a quarter of RAM. On Linux, if a cgroup `memory.max` applies on the
+  server's path, cgroup spare is `memory.max - memory.current` minus a small margin (512 MiB
+  or 5% of `memory.max`, whichever is larger), and spare memory is the smaller of host spare
+  and cgroup spare. An optional manager `estimate` must also fit inside spare memory.
 
-Each refusal names the machine and the numbers. Refusals are temporary, so callers retry
-later with the same request ID. Any error, or a check that takes longer than 2 seconds, logs a
+Each refusal names the machine, which limit bound (host or service limit) and the numbers.
+Refusals are temporary, so callers retry later with the same request ID. Any error, or a check
+that takes longer than 2 seconds, logs a
 warning and launches anyway. Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server to skip it.
 
 Concurrent starts are not booked against each other. The destination's own check at commit is

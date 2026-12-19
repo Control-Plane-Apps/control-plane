@@ -8,8 +8,9 @@
  * never sleeps.
  *
  * Refuse only when the machine is under memory pressure, is swapping right
- * now, or would drop below a fixed free-memory cushion. Anything unexpected
- * (a read fails, the check is slow) launches anyway and logs why.
+ * now, or would drop below a fixed free-memory cushion (or a small margin
+ * inside a Linux cgroup limit). Anything unexpected (a read fails, the check
+ * is slow) launches anyway and logs why.
  *
  * Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server to skip it entirely.
  *
@@ -20,6 +21,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
 
+const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
 
 export type MachineKind = "mac-mini" | "mac" | "linux";
@@ -36,6 +38,17 @@ const CUSHION_BYTES: Record<MachineKind, number> = {
 /** Never hold back more than a quarter of RAM, so small machines can still run agents. */
 export function cushionBytes(kind: MachineKind, totalBytes: number): number {
   return Math.min(CUSHION_BYTES[kind], Math.floor(totalBytes / 4));
+}
+
+// Small reserve inside a cgroup limit, which already holds memory back for the
+// host and other services (such as CI). Never apply the full host cushion on
+// top of a service slice.
+const CGROUP_MARGIN_MIN_BYTES = 512 * MiB;
+const CGROUP_MARGIN_FRACTION = 0.05;
+
+/** Reserve inside a cgroup limit: 512 MiB or 5% of that limit, whichever is larger. */
+export function cgroupMarginBytes(limitBytes: number): number {
+  return Math.max(CGROUP_MARGIN_MIN_BYTES, Math.floor(limitBytes * CGROUP_MARGIN_FRACTION));
 }
 
 // Mac mini model identifiers (M2, M2 Pro, M4, M4 Pro). A Mac mini runs
@@ -69,11 +82,20 @@ const SWAP_MIN_WINDOW_MS = 250;
 
 export type Pressure = "normal" | "warn" | "critical";
 
+export interface CgroupMemory {
+  /** Tightest `memory.max` along this process's cgroup v2 path. */
+  readonly limitBytes: number;
+  /** Remaining bytes below `limitBytes` (`max(0, memory.max - memory.current)`). */
+  readonly headroomBytes: number;
+}
+
 export interface HostMemory {
   readonly kind: MachineKind;
   readonly totalBytes: number;
-  /** Memory a new process can get without swapping, after any service limit. */
+  /** Host memory a new process can get without swapping (Linux MemAvailable, macOS vm_stat). */
   readonly availableBytes: number;
+  /** Tightest Linux cgroup v2 memory.max limit on this process's path, when bounded. */
+  readonly cgroup?: CgroupMemory;
   readonly pressure: Pressure;
   readonly pressureDetail?: string;
   /** Bytes swapped in plus out per second, measured just now. */
@@ -83,7 +105,7 @@ export interface HostMemory {
 export type LaunchDecision =
   | {
       readonly ok: true;
-      /** Bytes available beyond the cushion. Undefined when the check was skipped. */
+      /** Bytes available beyond the binding cushion or cgroup margin. Undefined when the check was skipped. */
       readonly spareBytes?: number;
       readonly kind?: MachineKind;
     }
@@ -106,16 +128,28 @@ export function decideLaunch(memory: HostMemory, label: string, estimateBytes = 
       kind,
       reason: `${label} is swapping (${(memory.swapBytesPerSecond / 1024 ** 2).toFixed(1)} MB/s)`,
     };
-  const cushion = cushionBytes(kind, memory.totalBytes);
-  const spareBytes = memory.availableBytes - cushion;
-  if (spareBytes <= estimateBytes)
+  const hostCushion = cushionBytes(kind, memory.totalBytes);
+  const hostSpare = memory.availableBytes - hostCushion;
+  const cgroup = memory.cgroup;
+  const cgroupMargin = cgroup ? cgroupMarginBytes(cgroup.limitBytes) : undefined;
+  const cgroupSpare =
+    cgroup && cgroupMargin !== undefined ? cgroup.headroomBytes - cgroupMargin : undefined;
+  const serviceBound = cgroupSpare !== undefined && cgroupSpare < hostSpare;
+  const spareBytes = serviceBound ? cgroupSpare : hostSpare;
+  if (spareBytes <= estimateBytes) {
+    const estimate = estimateBytes > 0 ? `, ${gb(estimateBytes)} estimate` : "";
+    if (serviceBound && cgroup && cgroupMargin !== undefined)
+      return {
+        ok: false,
+        kind,
+        reason: `Not enough memory on ${label} (service limit): ${gb(cgroup.headroomBytes)} available below ${gb(cgroup.limitBytes)} memory.max, ${gb(cgroupMargin)} margin${estimate}`,
+      };
     return {
       ok: false,
       kind,
-      reason:
-        `Not enough memory on ${label}: ${gb(memory.availableBytes)} available, ${gb(cushion)} cushion` +
-        (estimateBytes > 0 ? `, ${gb(estimateBytes)} estimate` : ""),
+      reason: `Not enough memory on ${label} (host): ${gb(memory.availableBytes)} available, ${gb(hostCushion)} cushion${estimate}`,
     };
+  }
   return { ok: true, spareBytes, kind };
 }
 
@@ -177,24 +211,38 @@ export function parseVmstatSwap(text: string) {
   return field("pswpin") + field("pswpout");
 }
 
-/** Smallest `memory.max - memory.current` along this process's cgroup v2 path. */
+/** Tightest `memory.max` limit and remaining headroom along this process's cgroup v2 path. */
 export async function cgroupHeadroom(
   read: (path: string) => Promise<string> = (path) => NodeFSP.readFile(path, "utf8"),
-): Promise<number | undefined> {
+): Promise<CgroupMemory | undefined> {
   const self = await read("/proc/self/cgroup").catch(() => "");
   const path = /^0::(\/.*)$/m.exec(self)?.[1];
   if (!path) return undefined;
-  let headroom: number | undefined;
+  let tightest:
+    | { readonly limitBytes: number; readonly headroomBytes: number; readonly spare: number }
+    | undefined;
   for (let dir = path; dir !== "/" && dir !== ""; dir = dir.slice(0, dir.lastIndexOf("/")) || "/") {
     const base = "/sys/fs/cgroup" + dir;
     const max = (await read(base + "/memory.max").catch(() => "max")).trim();
-    if (max === "max") continue;
-    const current = Number((await read(base + "/memory.current").catch(() => "")).trim());
-    if (!Number.isFinite(current)) continue;
-    const room = Math.max(0, Number(max) - current);
-    headroom = headroom === undefined ? room : Math.min(headroom, room);
+    if (max === "" || max === "max") continue;
+    const limitBytes = Number(max);
+    const currentRaw = (await read(base + "/memory.current").catch(() => "")).trim();
+    if (currentRaw === "") continue;
+    const current = Number(currentRaw);
+    if (!Number.isFinite(limitBytes) || limitBytes < 0 || !Number.isFinite(current)) continue;
+    const headroomBytes = Math.max(0, limitBytes - current);
+    const spare = headroomBytes - cgroupMarginBytes(limitBytes);
+    if (
+      tightest === undefined ||
+      spare < tightest.spare ||
+      (spare === tightest.spare && headroomBytes < tightest.headroomBytes)
+    ) {
+      tightest = { limitBytes, headroomBytes, spare };
+    }
   }
-  return headroom;
+  return tightest
+    ? { limitBytes: tightest.limitBytes, headroomBytes: tightest.headroomBytes }
+    : undefined;
 }
 
 const readText = (path: string) => NodeFSP.readFile(path, "utf8");
@@ -253,7 +301,7 @@ export async function readLinux(
   read: (path: string) => Promise<string> = readText,
   swap: SwapSampler = linuxSwap,
 ): Promise<HostMemory> {
-  const [meminfo, psi, swapRate, headroom] = await Promise.all([
+  const [meminfo, psi, swapRate, cgroup] = await Promise.all([
     read("/proc/meminfo").then(parseMeminfo),
     // Kernels without PSI cannot report pressure; swap and the cushion still apply.
     read("/proc/pressure/memory").then(parsePsi, () => undefined),
@@ -266,8 +314,8 @@ export async function readLinux(
   return {
     kind: "linux",
     totalBytes: meminfo.totalBytes,
-    availableBytes:
-      headroom === undefined ? meminfo.availableBytes : Math.min(meminfo.availableBytes, headroom),
+    availableBytes: meminfo.availableBytes,
+    ...(cgroup ? { cgroup } : {}),
     pressure: psi ? psiPressure(psi) : "normal",
     ...(psi ? { pressureDetail: `PSI some ${psi.some}%, full ${psi.full}%` } : {}),
     swapBytesPerSecond: swapRate.bytesPerSecond,

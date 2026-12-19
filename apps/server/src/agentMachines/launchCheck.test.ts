@@ -6,6 +6,7 @@ import { TestClock } from "effect/testing";
 import {
   capacityWake,
   cgroupHeadroom,
+  cgroupMarginBytes,
   cushionBytes,
   decideLaunch,
   executionFor,
@@ -24,6 +25,7 @@ import {
   readMac,
 } from "./launchCheck.ts";
 
+const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
 const office: HostMemory = {
   kind: "linux",
@@ -42,12 +44,12 @@ describe("decideLaunch", () => {
     });
   });
 
-  it("refuses below the cushion with the numbers", () => {
+  it("refuses below the host cushion with the numbers", () => {
     const decision = decideLaunch({ ...office, availableBytes: 6.1 * GiB }, "Office-1");
     assert.deepStrictEqual(decision, {
       ok: false,
       kind: "linux",
-      reason: "Not enough memory on Office-1: 6.1 GB available, 8 GB cushion",
+      reason: "Not enough memory on Office-1 (host): 6.1 GB available, 8 GB cushion",
     });
   });
 
@@ -56,8 +58,141 @@ describe("decideLaunch", () => {
     assert.deepStrictEqual(decideLaunch(office, "Office-1", 12 * GiB), {
       ok: false,
       kind: "linux",
-      reason: "Not enough memory on Office-1: 20 GB available, 8 GB cushion, 12 GB estimate",
+      reason: "Not enough memory on Office-1 (host): 20 GB available, 8 GB cushion, 12 GB estimate",
     });
+  });
+
+  it("uses 512 MiB or 5% of the cgroup limit as the service margin", () => {
+    assert.strictEqual(cgroupMarginBytes(4 * GiB), 512 * MiB);
+    assert.strictEqual(cgroupMarginBytes(10 * GiB), 512 * MiB);
+    assert.strictEqual(cgroupMarginBytes(12 * GiB), Math.floor(12 * GiB * 0.05));
+    assert.strictEqual(cgroupMarginBytes(50 * GiB), Math.floor(50 * GiB * 0.05));
+  });
+
+  it("admits Office-2 when the 12 GB service slice binds instead of subtracting the host cushion", () => {
+    // Office-2: ~31.2 GiB RAM (7.8 GB host cushion), 29.7 GB MemAvailable,
+    // 12 GB MemoryMax, 3.4 GB MemoryCurrent (8.6 GB cgroup headroom), 0.5 GB estimate.
+    const office2Base: HostMemory = {
+      kind: "linux",
+      totalBytes: 31.2 * GiB,
+      availableBytes: 29.7 * GiB,
+      cgroup: { limitBytes: 12 * GiB, headroomBytes: 8.6 * GiB },
+      pressure: "normal",
+      swapBytesPerSecond: 0,
+    };
+    const margin = cgroupMarginBytes(12 * GiB);
+    assert.deepStrictEqual(decideLaunch(office2Base, "Office-2", 0.5 * GiB), {
+      ok: true,
+      kind: "linux",
+      spareBytes: 8.6 * GiB - margin,
+    });
+
+    // At 21:07 UTC, cgroup headroom was 2.3 GB on the same host (previously
+    // refused because 2.3 GB - 7.8 GB host cushion <= 0.5 GB estimate).
+    assert.deepStrictEqual(
+      decideLaunch(
+        { ...office2Base, cgroup: { limitBytes: 12 * GiB, headroomBytes: 2.3 * GiB } },
+        "Office-2",
+        0.5 * GiB,
+      ),
+      {
+        ok: true,
+        kind: "linux",
+        spareBytes: 2.3 * GiB - margin,
+      },
+    );
+  });
+
+  it("refuses naming the service limit when cgroup headroom minus margin is too small", () => {
+    const decision = decideLaunch(
+      {
+        kind: "linux",
+        totalBytes: 31.2 * GiB,
+        availableBytes: 29.7 * GiB,
+        cgroup: { limitBytes: 12 * GiB, headroomBytes: 0.9 * GiB },
+        pressure: "normal",
+        swapBytesPerSecond: 0,
+      },
+      "Office-2",
+      0.5 * GiB,
+    );
+    assert.deepStrictEqual(decision, {
+      ok: false,
+      kind: "linux",
+      reason:
+        "Not enough memory on Office-2 (service limit): 0.9 GB available below 12 GB memory.max, 0.6 GB margin, 0.5 GB estimate",
+    });
+
+    const withoutEstimate = decideLaunch(
+      {
+        ...office,
+        cgroup: { limitBytes: 4 * GiB, headroomBytes: 0.4 * GiB },
+      },
+      "Office-2",
+    );
+    assert.deepStrictEqual(withoutEstimate, {
+      ok: false,
+      kind: "linux",
+      reason:
+        "Not enough memory on Office-2 (service limit): 0.4 GB available below 4 GB memory.max, 0.5 GB margin",
+    });
+  });
+
+  it("refuses naming the host when host memory binds even with a cgroup limit present", () => {
+    const decision = decideLaunch(
+      {
+        kind: "linux",
+        totalBytes: 31.2 * GiB,
+        availableBytes: 8 * GiB,
+        cgroup: { limitBytes: 12 * GiB, headroomBytes: 8.6 * GiB },
+        pressure: "normal",
+        swapBytesPerSecond: 0,
+      },
+      "Office-2",
+      0.5 * GiB,
+    );
+    assert.deepStrictEqual(decision, {
+      ok: false,
+      kind: "linux",
+      reason:
+        "Not enough memory on Office-2 (host): 8 GB available, 7.8 GB cushion, 0.5 GB estimate",
+    });
+  });
+
+  it("keeps Mac and Mac mini cushions and admission unchanged", () => {
+    const mac: HostMemory = {
+      kind: "mac",
+      totalBytes: 32 * GiB,
+      availableBytes: 10 * GiB,
+      pressure: "normal",
+      swapBytesPerSecond: 0,
+    };
+    assert.deepStrictEqual(decideLaunch(mac, "MacBook"), {
+      ok: true,
+      kind: "mac",
+      spareBytes: 6 * GiB,
+    });
+
+    const macMini: HostMemory = {
+      kind: "mac-mini",
+      totalBytes: 32 * GiB,
+      availableBytes: 5 * GiB,
+      pressure: "normal",
+      swapBytesPerSecond: 0,
+    };
+    assert.deepStrictEqual(decideLaunch(macMini, "Mac mini"), {
+      ok: false,
+      kind: "mac-mini",
+      reason: "Not enough memory on Mac mini (host): 5 GB available, 6 GB cushion",
+    });
+    assert.deepStrictEqual(
+      decideLaunch({ ...macMini, totalBytes: 16 * GiB, availableBytes: 5 * GiB }, "Mac mini"),
+      {
+        ok: true,
+        kind: "mac-mini",
+        spareBytes: GiB,
+      },
+    );
   });
 
   it("refuses under pressure or while swapping, before looking at free memory", () => {
@@ -94,6 +229,7 @@ describe("decideLaunch", () => {
   it("every refusal it makes is a retryable shortage", () => {
     for (const memory of [
       { ...office, availableBytes: GiB },
+      { ...office, cgroup: { limitBytes: 12 * GiB, headroomBytes: 0.4 * GiB } },
       { ...office, pressure: "warn" as const },
       { ...office, swapBytesPerSecond: 100 * 1024 ** 2 },
     ]) {
@@ -141,7 +277,7 @@ describe("readers", () => {
     assert.strictEqual(parseVmstatSwap("nr_free_pages 1\npswpin 7\npswpout 3\n"), 10);
   });
 
-  it("caps available memory by the tightest cgroup limit on the path", async () => {
+  it("finds the tightest cgroup limit and headroom on the path", async () => {
     const files: Record<string, string> = {
       "/proc/self/cgroup": "0::/system.slice/agent.service\n",
       "/sys/fs/cgroup/system.slice/agent.service/memory.max": String(4 * GiB),
@@ -150,9 +286,74 @@ describe("readers", () => {
     };
     const read = (path: string) =>
       path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
-    assert.strictEqual(await cgroupHeadroom(read), GiB);
+    assert.deepStrictEqual(await cgroupHeadroom(read), {
+      limitBytes: 4 * GiB,
+      headroomBytes: GiB,
+    });
     assert.isUndefined(await cgroupHeadroom(() => Promise.resolve("0::/\n")));
+
+    // Ancestor with the same headroom but a larger 5% margin is tighter.
+    const nested: Record<string, string> = {
+      "/proc/self/cgroup": "0::/system.slice/agent.service\n",
+      "/sys/fs/cgroup/system.slice/agent.service/memory.max": String(12 * GiB),
+      "/sys/fs/cgroup/system.slice/agent.service/memory.current": String(10 * GiB),
+      "/sys/fs/cgroup/system.slice/memory.max": String(40 * GiB),
+      "/sys/fs/cgroup/system.slice/memory.current": String(38 * GiB),
+    };
+    assert.deepStrictEqual(
+      await cgroupHeadroom((path) =>
+        path in nested ? Promise.resolve(nested[path]!) : Promise.reject(new Error(path)),
+      ),
+      { limitBytes: 40 * GiB, headroomBytes: 2 * GiB },
+    );
   });
+
+  it.effect(
+    "admits Office-2 through readLinux with 29.7 GB MemAvailable and a 12 GB cgroup slice",
+    () =>
+      Effect.gen(function* () {
+        const service = "/system.slice/control-plane-agent.service";
+        const memoryMax = 12 * GiB;
+        let memoryCurrent = Math.round(3.4 * GiB);
+        const files: Record<string, () => string> = {
+          // 31.2 GiB total (~7.8 GB host cushion), 29.7 GiB MemAvailable.
+          "/proc/meminfo": () => "MemTotal:       32715571 kB\nMemAvailable:   31142707 kB\n",
+          "/proc/pressure/memory": () =>
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+          "/proc/vmstat": () => "pswpin 0\npswpout 0\n",
+          "/proc/self/cgroup": () => `0::${service}\n`,
+          [`/sys/fs/cgroup${service}/memory.max`]: () => String(memoryMax),
+          [`/sys/fs/cgroup${service}/memory.high`]: () => String(11 * GiB),
+          [`/sys/fs/cgroup${service}/memory.current`]: () => String(memoryCurrent),
+          "/sys/fs/cgroup/system.slice/memory.max": () => "max\n",
+        };
+        const read = (path: string) => {
+          const file = files[path];
+          return file ? Promise.resolve(file()) : Promise.reject(new Error(path));
+        };
+        const check = launchCheck({
+          label: "Office-2",
+          env: {},
+          estimateBytes: 0.5 * GiB,
+          read: () => readLinux(read, makeSwapSampler({ interval: 1 })),
+        });
+
+        // 12 GB max - 3.4 GB current = 8.6 GB headroom, minus 0.6 GB margin = 8.0 GB spare.
+        assert.deepStrictEqual(yield* check, {
+          ok: true,
+          kind: "linux",
+          spareBytes: memoryMax - memoryCurrent - cgroupMarginBytes(memoryMax),
+        });
+
+        // 2.3 GB cgroup headroom (9.7 GB current) still admits a 0.5 GB estimate.
+        memoryCurrent = Math.round(9.7 * GiB);
+        assert.deepStrictEqual(yield* check, {
+          ok: true,
+          kind: "linux",
+          spareBytes: memoryMax - memoryCurrent - cgroupMarginBytes(memoryMax),
+        });
+      }),
+  );
 
   it.effect(
     "admits a roomy Linux host while Windows memory is low and its sample keeps changing",
