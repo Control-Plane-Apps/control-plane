@@ -78,7 +78,6 @@ import Animated, {
   Easing,
   FadeIn,
   FadeOut,
-  LinearTransition,
   ReduceMotion,
   useAnimatedStyle,
   useSharedValue,
@@ -90,7 +89,6 @@ import Animated, {
 import { useAssetUrl } from "../../state/assets";
 
 export const THREAD_DISCLOSURE_TRANSITION_MS = 180;
-const WORK_LOG_LAYOUT_TRANSITION = LinearTransition.duration(THREAD_DISCLOSURE_TRANSITION_MS);
 const WORK_LOG_DETAIL_ENTER_TRANSITION = FadeIn.duration(140);
 const WORK_LOG_DETAIL_EXIT_TRANSITION = FadeOut.duration(120);
 /**
@@ -146,12 +144,21 @@ export function ThreadDisclosureChevron(props: {
 }) {
   const expandedAngle = props.collapsedDirection === "right" ? 90 : 180;
   const rotation = useSharedValue(props.expanded ? expandedAngle : 0);
+  const previousExpandedRef = useRef(props.expanded);
 
   useLayoutEffect(() => {
-    rotation.value = withTiming(props.expanded ? expandedAngle : 0, {
-      duration: THREAD_DISCLOSURE_TRANSITION_MS,
-      reduceMotion: ReduceMotion.System,
-    });
+    const nextAngle = props.expanded ? expandedAngle : 0;
+    if (previousExpandedRef.current === props.expanded) {
+      rotation.set(nextAngle);
+      return;
+    }
+    previousExpandedRef.current = props.expanded;
+    rotation.set(
+      withTiming(nextAngle, {
+        duration: THREAD_DISCLOSURE_TRANSITION_MS,
+        reduceMotion: ReduceMotion.System,
+      }),
+    );
   }, [expandedAngle, props.expanded, rotation]);
 
   const rotationStyle = useAnimatedStyle(() => ({
@@ -347,14 +354,6 @@ export function ShimmeringWorkContent(props: {
       </View>
     </View>
   );
-}
-
-// Entering fades only for rows created moments ago: rows remount whenever the
-// list scrolls them back into view, and old rows must not replay an entrance.
-const FRESH_ROW_WINDOW_MS = 3_000;
-function isFreshRow(createdAt: string): boolean {
-  const timestamp = Date.parse(createdAt);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < FRESH_ROW_WINDOW_MS;
 }
 
 // The minimum matches min-h-8 below. Exact sizing is disabled when native
@@ -777,11 +776,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
       : workRowGlyphName(row.icon);
 
   return (
-    <Animated.View
-      layout={WORK_LOG_LAYOUT_TRANSITION}
-      className="overflow-hidden"
-      {...(isFreshRow(row.createdAt) ? { entering: FadeIn.duration(200) } : {})}
-    >
+    <View className="overflow-hidden">
       <Pressable
         accessibilityRole={canExpand ? "button" : undefined}
         accessibilityLabel={failed ? `${accessiblePreview}, tool call failed` : accessiblePreview}
@@ -907,7 +902,6 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
         <Animated.View
           entering={WORK_LOG_DETAIL_ENTER_TRANSITION}
           exiting={WORK_LOG_DETAIL_EXIT_TRANSITION}
-          layout={WORK_LOG_LAYOUT_TRANSITION}
           className="ml-7 border-l border-adaptive-neutral-300-a60-white-a12 pb-1 pl-3 pt-0.5"
         >
           {row.workEntry.questionAnswer ? (
@@ -934,7 +928,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
           </ScrollView>
         </Animated.View>
       ) : null}
-    </Animated.View>
+    </View>
   );
 });
 
@@ -1051,7 +1045,7 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
   const memberCount = summary.members.length;
   const canExpand = memberCount > 0;
   return (
-    <Animated.View layout={WORK_LOG_LAYOUT_TRANSITION} className="-mx-1 mb-1 px-1">
+    <View className="-mx-1 mb-1 px-1">
       <Pressable
         accessibilityRole={canExpand ? "button" : undefined}
         accessibilityState={canExpand ? { expanded } : undefined}
@@ -1117,7 +1111,6 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
           <Animated.View
             entering={WORK_LOG_DETAIL_ENTER_TRANSITION}
             exiting={WORK_LOG_DETAIL_EXIT_TRANSITION}
-            layout={WORK_LOG_LAYOUT_TRANSITION}
             className="ml-8 mt-1.5 gap-1.5 border-l border-adaptive-neutral-300-a60-white-a12 pl-3"
           >
             {summary.members.map((member) => (
@@ -1148,7 +1141,7 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
           </Animated.View>
         ) : null}
       </Pressable>
-    </Animated.View>
+    </View>
   );
 });
 
@@ -1233,7 +1226,6 @@ export function ThreadReasoningRow(props: {
         <Animated.View
           entering={WORK_LOG_DETAIL_ENTER_TRANSITION}
           exiting={WORK_LOG_DETAIL_EXIT_TRANSITION}
-          layout={WORK_LOG_LAYOUT_TRANSITION}
           className="ml-7 mt-1 rounded-xl bg-subtle px-3 py-2"
         >
           <ScrollView
