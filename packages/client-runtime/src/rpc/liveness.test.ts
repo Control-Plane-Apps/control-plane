@@ -7,7 +7,15 @@ import { makeSocketLiveness } from "./liveness.ts";
 
 type Batch = readonly [string, ...Array<string>];
 
-const PONG = JSON.stringify({ _tag: "Pong" });
+// Keepalive frames as the JSON serialization writes them.
+const PING = '{"_tag":"Ping"}';
+const PONG = '{"_tag":"Pong"}';
+
+// The default Effect scheduler runs fibers on setImmediate in Node. The
+// package's types do not include Node globals.
+const { setImmediate } = globalThis as typeof globalThis & {
+  readonly setImmediate: (callback: () => void) => unknown;
+};
 
 // Runs `f` after `turns` event loop turns, outside any fiber, the way a
 // WebSocket message event arrives.
@@ -44,7 +52,7 @@ const receiveAroundLocalPong = (frameDelayTurns: number) =>
     yield* settle;
 
     // The ping queues a local pong while the server's frame is in flight.
-    yield* Effect.forkChild(writer.write(JSON.stringify({ _tag: "Ping" })));
+    yield* Effect.forkChild(writer.write(PING));
     yield* Effect.sync(() =>
       afterTurns(frameDelayTurns, () => deliver?.(Effect.succeed(["first"]))),
     );
