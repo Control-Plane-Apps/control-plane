@@ -52,6 +52,7 @@ export * from "./globalInstructions.ts";
 export * from "./memoryInbox.ts";
 export * from "./assistantSettings.ts";
 export * from "./assistantAsk.ts";
+export * from "./assistantTaskChanges.ts";
 export * from "./reach.ts";
 export * from "./assistantNeedsYou.ts";
 export * from "./device.ts";

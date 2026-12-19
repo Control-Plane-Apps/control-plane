@@ -43,6 +43,7 @@ export type DeleteTaskInput = CommandInput<"task.delete">;
 export type RespondToTaskProposalInput = CommandInput<"task.proposal.respond">;
 export type HandOffTaskInput = CommandInput<"task.handoff">;
 export type SetTaskIntentInput = CommandInput<"task.intent.set">;
+export type UndoAssistantTurnInput = CommandInput<"task.undo-turn">;
 export type CreateThreadInput = CommandInput<"thread.create">;
 export type DeleteThreadInput = CommandInput<"thread.delete">;
 export type ArchiveThreadInput = CommandInput<"thread.archive">;
@@ -168,7 +169,8 @@ function taskCommand<
     | "task.delete"
     | "task.proposal.respond"
     | "task.handoff"
-    | "task.intent.set",
+    | "task.intent.set"
+    | "task.undo-turn",
 >(type: T) {
   return Effect.fn(`EnvironmentCommands.${type}`)(function* (input: CommandInput<T>) {
     const metadata = yield* timestampedCommandMetadata(input);
@@ -218,6 +220,8 @@ export const deleteTask = taskCommand("task.delete");
 export const respondToTaskProposal = taskCommand("task.proposal.respond");
 export const handOffTask = taskCommand("task.handoff");
 export const setTaskIntent = taskCommand("task.intent.set");
+/** Undoes every task change the Assistant made in one turn of its thread. */
+export const undoAssistantTurn = taskCommand("task.undo-turn");
 
 export const deleteProject: (input: DeleteProjectInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.deleteProject",

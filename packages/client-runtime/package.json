@@ -250,6 +250,10 @@
       "types": "./src/state/assistantFlows.ts",
       "default": "./src/state/assistantFlows.ts"
     },
+    "./state/assistant-ask": {
+      "types": "./src/state/assistantAsk.ts",
+      "default": "./src/state/assistantAsk.ts"
+    },
     "./state/assistant-home": {
       "types": "./src/state/assistantHome.ts",
       "default": "./src/state/assistantHome.ts"

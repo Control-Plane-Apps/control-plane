@@ -92,7 +92,9 @@ import {
   decideTaskPropose,
   decideTaskSyncApply,
   decideTaskProposalRespond,
+  decideTaskUndoTurn,
   decideTaskUpdate,
+  withAssistantTaskLog,
 } from "./taskDecider.ts";
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
@@ -732,7 +734,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : yield* decideTaskAgentHandoff(readModel, command);
       // With `deliver`, the receiving thread also gets one handoff message.
       const append = handoffDeliveryCommand(readModel, command);
-      if (append === null) return handed;
+      if (append === null) {
+        return command.type === "task.agent.handoff"
+          ? yield* withAssistantTaskLog(readModel, command, handed)
+          : handed;
+      }
       if (typeof append === "string") {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -740,32 +746,58 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         });
       }
       const sent = yield* decideOrchestrationCommand({ command: append, readModel });
-      return [
+      const all = [
         ...(Array.isArray(handed) ? handed : [handed]),
         ...(Array.isArray(sent) ? sent : [sent]),
       ];
+      return command.type === "task.agent.handoff"
+        ? yield* withAssistantTaskLog(readModel, command, all)
+        : all;
     }
 
     case "task.intent.set":
       return yield* decideTaskIntentSet(readModel, command);
 
+    case "task.undo-turn":
+      return yield* decideTaskUndoTurn(readModel, command);
+
     case "task.propose":
       return yield* decideTaskPropose(readModel, command);
 
     case "task.agent.create":
-      return yield* decideTaskAgentCreate(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentCreate(readModel, command),
+      );
 
     case "task.agent.update":
-      return yield* decideTaskAgentUpdate(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentUpdate(readModel, command),
+      );
 
     case "task.agent.delete":
-      return yield* decideTaskAgentDelete(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentDelete(readModel, command),
+      );
 
     case "task.agent.restore":
-      return yield* decideTaskAgentRestore(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentRestore(readModel, command),
+      );
 
     case "task.agent.respond":
-      return yield* decideTaskAgentRespond(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentRespond(readModel, command),
+      );
 
     case "task.sync.apply":
       return yield* decideTaskSyncApply(readModel, command);
