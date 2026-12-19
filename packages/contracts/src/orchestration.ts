@@ -1886,6 +1886,19 @@ export const TaskIntentSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * The user undoes every task change the Assistant made in one turn of its
+ * thread: each task goes back to its record before that turn. Tasks changed
+ * again since are left alone. Clients only.
+ */
+export const TaskUndoTurnCommand = Schema.Struct({
+  type: Schema.Literal("task.undo-turn"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  createdAt: IsoDateTime,
+});
+
 const DispatchableClientOrchestrationCommand = Schema.Union([
   TaskCreateCommand,
   TaskUpdateCommand,
@@ -1893,6 +1906,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   TaskProposalRespondCommand,
   TaskHandoffCommand,
   TaskIntentSetCommand,
+  TaskUndoTurnCommand,
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
   ProjectReorderCommand,
@@ -1935,6 +1949,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   TaskProposalRespondCommand,
   TaskHandoffCommand,
   TaskIntentSetCommand,
+  TaskUndoTurnCommand,
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
   ProjectReorderCommand,

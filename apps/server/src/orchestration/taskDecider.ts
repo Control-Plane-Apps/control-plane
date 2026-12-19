@@ -13,6 +13,13 @@
  * never adds or dismisses a proposal.
  */
 import {
+  ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
+  ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
+  AssistantTaskChangePayload,
+  AssistantTaskUndoPayload,
+  EventId,
+  assistantTaskChangeKind,
+  type AssistantTaskChangeEntry,
   TASK_INTENT_MAX,
   TASK_NOTES_MAX,
   TASK_PROPOSALS_PER_PROJECT_MAX,
@@ -42,6 +49,7 @@ import {
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Schema from "effect/Schema";
 import type * as PlatformError from "effect/PlatformError";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
@@ -61,6 +69,7 @@ type TaskAgentDeleteCommand = Extract<OrchestrationCommand, { type: "task.agent.
 type TaskAgentRestoreCommand = Extract<OrchestrationCommand, { type: "task.agent.restore" }>;
 type TaskAgentRespondCommand = Extract<OrchestrationCommand, { type: "task.agent.respond" }>;
 type TaskAgentHandoffCommand = Extract<OrchestrationCommand, { type: "task.agent.handoff" }>;
+type TaskUndoTurnCommand = Extract<OrchestrationCommand, { type: "task.undo-turn" }>;
 type TaskCommand =
   | TaskCreateCommand
   | TaskUpdateCommand
@@ -74,7 +83,8 @@ type TaskCommand =
   | TaskAgentDeleteCommand
   | TaskAgentRestoreCommand
   | TaskAgentRespondCommand
-  | TaskAgentHandoffCommand;
+  | TaskAgentHandoffCommand
+  | TaskUndoTurnCommand;
 
 type Decided = Effect.fn.Return<
   PlannedOrchestrationEvent | ReadonlyArray<PlannedOrchestrationEvent>,
@@ -989,3 +999,189 @@ export function handoffDeliveryCommand(
     createdAt: command.createdAt,
   };
 }
+
+// ── The Assistant's task changes, per turn, and Undo ────────────────
+
+type TaskAgentCommand =
+  | TaskAgentCreateCommand
+  | TaskAgentUpdateCommand
+  | TaskAgentDeleteCommand
+  | TaskAgentRestoreCommand
+  | TaskAgentRespondCommand
+  | TaskAgentHandoffCommand;
+
+const isChangePayload = Schema.is(AssistantTaskChangePayload);
+const isUndoPayload = Schema.is(AssistantTaskUndoPayload);
+
+/**
+ * Adds an `assistant.task-change` activity to the Assistant's thread listing
+ * the tasks this command wrote, with each one's record before it and the
+ * turn it belongs to, so the reply can offer Undo. Other actors' writes, and
+ * commands that wrote no task, come back unchanged.
+ */
+export const withAssistantTaskLog = Effect.fn("withAssistantTaskLog")(function* (
+  readModel: OrchestrationReadModel,
+  command: TaskAgentCommand,
+  decided: PlannedOrchestrationEvent | ReadonlyArray<PlannedOrchestrationEvent>,
+): Decided {
+  const events: ReadonlyArray<PlannedOrchestrationEvent> = Array.isArray(decided)
+    ? decided
+    : [decided as PlannedOrchestrationEvent];
+  const actor = assistantActor(readModel, command.actorThreadId);
+  if (actor === undefined) return decided;
+  const written = new Map<string, Task | null>();
+  for (const event of events) {
+    if (event.type !== "task.updated") continue;
+    const payload = event.payload as { readonly taskId: string; readonly task: Task | null };
+    written.set(payload.taskId, payload.task);
+  }
+  if (written.size === 0) return decided;
+  const changes: AssistantTaskChangeEntry[] = [];
+  for (const [taskId, after] of written) {
+    const before = findTask(readModel, taskId) ?? null;
+    changes.push({
+      taskId: TaskId.make(taskId),
+      title: (after ?? before)?.title ?? "Task",
+      change: assistantTaskChangeKind(before, after, command.type === "task.agent.restore"),
+      before,
+      afterUpdatedAt: after?.updatedAt ?? null,
+    });
+  }
+  const base = yield* withEventBase({
+    aggregateKind: "thread",
+    aggregateId: actor.thread.id,
+    occurredAt: command.createdAt,
+    commandId: command.commandId,
+  });
+  const summary =
+    changes.length === 1 ? `Task ${changes[0]!.change}` : `${changes.length} tasks changed`;
+  return [
+    ...events,
+    {
+      ...base,
+      type: "thread.activity-appended" as const,
+      payload: {
+        threadId: actor.thread.id,
+        activity: {
+          id: EventId.make(`assistant-task-change:${command.commandId}`),
+          tone: "info" as const,
+          kind: ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
+          summary,
+          turnId: actor.thread.latestTurn?.turnId ?? null,
+          createdAt: command.createdAt,
+          payload: { changes } satisfies AssistantTaskChangePayload,
+        },
+      },
+    },
+  ];
+});
+
+/**
+ * `task.undo-turn`: puts every task the Assistant wrote in one turn back to
+ * its record from before that turn. A task added in the turn is removed, a
+ * deleted one comes back under its own id. A task written again after the
+ * Assistant's last write in the turn (by the user, Task Sync or a later
+ * turn) is left alone and listed as skipped. Records the undo on the thread
+ * so clients stop offering it.
+ */
+export const decideTaskUndoTurn = Effect.fn("decideTaskUndoTurn")(function* (
+  readModel: OrchestrationReadModel,
+  command: TaskUndoTurnCommand,
+): Decided {
+  const thread = readModel.threads.find((entry) => entry.id === command.threadId);
+  const project =
+    thread === undefined
+      ? undefined
+      : readModel.projects.find((entry) => entry.id === thread.projectId);
+  if (
+    thread === undefined ||
+    thread.deletedAt !== null ||
+    project === undefined ||
+    !isAssistantChannel(project, thread)
+  ) {
+    return yield* invariant(command.type, "Only the Assistant's task changes can be undone.");
+  }
+  const firstBefore = new Map<string, Task | null>();
+  const lastAfter = new Map<string, string | null>();
+  for (const activity of thread.activities) {
+    if (activity.turnId !== command.turnId) continue;
+    if (activity.kind === ASSISTANT_TASK_UNDO_ACTIVITY_KIND && isUndoPayload(activity.payload)) {
+      return yield* invariant(command.type, "Those task changes were already undone.");
+    }
+    if (activity.kind !== ASSISTANT_TASK_CHANGE_ACTIVITY_KIND) continue;
+    if (!isChangePayload(activity.payload)) continue;
+    for (const change of activity.payload.changes) {
+      if (!firstBefore.has(change.taskId)) firstBefore.set(change.taskId, change.before);
+      lastAfter.set(change.taskId, change.afterUpdatedAt);
+    }
+  }
+  if (firstBefore.size === 0) {
+    return yield* invariant(command.type, "That reply did not change any tasks.");
+  }
+  const events: PlannedOrchestrationEvent[] = [];
+  const reverted: TaskId[] = [];
+  const skipped: TaskId[] = [];
+  for (const [taskId, before] of firstBefore) {
+    const current = findTask(readModel, taskId);
+    const untouched = (current?.updatedAt ?? null) === lastAfter.get(taskId);
+    const restorable =
+      before === null ||
+      before.importSource === undefined ||
+      !(readModel.tasks ?? []).some(
+        (task) =>
+          task.id !== taskId &&
+          task.importSource?.kind === before.importSource!.kind &&
+          task.importSource.id === before.importSource!.id,
+      );
+    if (!untouched || !restorable) {
+      skipped.push(TaskId.make(taskId));
+      continue;
+    }
+    if (before === null) {
+      if (current !== undefined) events.push(yield* taskEvent(command, taskId, null));
+    } else {
+      // Links to a Project or thread that is gone are dropped, as a restore does.
+      const links = resolveLinks(readModel, before.links);
+      const { links: _links, handoff, ...rest } = before;
+      const keepLinks = typeof links === "string" ? undefined : links;
+      events.push(
+        yield* taskEvent(command, taskId, {
+          ...rest,
+          ...(keepLinks !== undefined ? { links: keepLinks } : {}),
+          ...(handoff !== undefined &&
+          readModel.threads.some(
+            (entry) => entry.id === handoff.threadId && entry.deletedAt === null,
+          )
+            ? { handoff }
+            : {}),
+          updatedAt: command.createdAt,
+        }),
+      );
+    }
+    reverted.push(TaskId.make(taskId));
+  }
+  const base = yield* withEventBase({
+    aggregateKind: "thread",
+    aggregateId: thread.id,
+    occurredAt: command.createdAt,
+    commandId: command.commandId,
+  });
+  events.push({
+    ...base,
+    type: "thread.activity-appended" as const,
+    payload: {
+      threadId: thread.id,
+      activity: {
+        id: EventId.make(`assistant-task-undo:${command.commandId}`),
+        tone: "info" as const,
+        kind: ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
+        summary:
+          reverted.length === 1 ? "Undid 1 task change" : `Undid ${reverted.length} task changes`,
+        turnId: command.turnId,
+        createdAt: command.createdAt,
+        payload: { turnId: command.turnId, reverted, skipped } satisfies AssistantTaskUndoPayload,
+      },
+    },
+  });
+  return events;
+});
