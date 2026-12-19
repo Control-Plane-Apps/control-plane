@@ -218,28 +218,3 @@ export function assistantGreeting(hour: number): string {
   if (hour < 18) return "Good afternoon";
   return "Good evening";
 }
-
-/** Local midnight of the day `nowMs` falls in. */
-export function startOfLocalDay(nowMs: number): number {
-  const now = new Date(nowMs);
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-}
-
-/**
- * The Assistant opens on today: entries from before `cutoffMs` stay behind
- * "Show earlier chats" until the user asks for them. An entry whose time does
- * not parse stays visible.
- */
-export function splitEarlierEntries<E extends { readonly createdAt: string }>(
-  feed: ReadonlyArray<E>,
-  cutoffMs: number,
-): { readonly today: ReadonlyArray<E>; readonly earlierCount: number } {
-  const today = feed.filter((entry) => {
-    const at = Date.parse(entry.createdAt);
-    return Number.isNaN(at) || at >= cutoffMs;
-  });
-  return {
-    today: today.length === feed.length ? feed : today,
-    earlierCount: feed.length - today.length,
-  };
-}

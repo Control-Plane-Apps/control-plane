@@ -402,3 +402,34 @@ export function assistantGreeting(hour: number): string {
   if (hour < 18) return "Good afternoon";
   return "Good evening";
 }
+
+/** No Assistant activity for this long and the home greets the user again. */
+export const TODAY_HOME_AWAY_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * The home covers the Today conversation only when it is empty or the user
+ * has been away: no activity for TODAY_HOME_AWAY_MS before it opened.
+ * Activity is the later of the newest message (either side) from before the
+ * open and the user's last view of the Assistant in this client. Any message
+ * after opening, or Show earlier chats, gives way to the conversation.
+ */
+export function showsTodayHome(input: {
+  readonly today: boolean;
+  readonly dismissed: boolean;
+  readonly openedAt: number;
+  /** When this client last had the Assistant open and visible, if known. */
+  readonly lastViewedAt: number | null;
+  readonly messages: ReadonlyArray<{ readonly createdAt: string }>;
+}): boolean {
+  if (!input.today || input.dismissed) return false;
+  let lastActivity = input.lastViewedAt ?? Number.NEGATIVE_INFINITY;
+  let before = 0;
+  for (const message of input.messages) {
+    const at = Date.parse(message.createdAt);
+    if (at > input.openedAt) return false;
+    before += 1;
+    if (at > lastActivity) lastActivity = at;
+  }
+  if (before === 0) return true;
+  return input.openedAt - lastActivity >= TODAY_HOME_AWAY_MS;
+}

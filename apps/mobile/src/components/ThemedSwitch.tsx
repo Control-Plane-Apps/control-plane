@@ -13,17 +13,27 @@ export type ThemedSwitchProps = Pick<
   | "value"
 >;
 
-export function ThemedSwitch(props: ThemedSwitchProps) {
+export function ThemedSwitch(
+  props: ThemedSwitchProps & {
+    /** `settings`: the Phone-Settings blue track. iOS only; Android keeps Material. */
+    readonly tone?: "default" | "settings";
+  },
+) {
+  const { tone, ...switchProps } = props;
   if (Platform.OS === "android") {
-    return <MaterialSwitch {...props} />;
+    return <MaterialSwitch {...switchProps} />;
   }
-
+  const settings = tone === "settings";
   return (
     <Switch
-      {...props}
-      ios_backgroundColorClassName="accent-switch-inactive-track"
-      trackColorOffClassName="accent-switch-inactive-track"
-      trackColorOnClassName="accent-switch-active-track"
+      {...switchProps}
+      ios_backgroundColorClassName={
+        settings ? "accent-settings-control-off" : "accent-switch-inactive-track"
+      }
+      trackColorOffClassName={
+        settings ? "accent-settings-control-off" : "accent-switch-inactive-track"
+      }
+      trackColorOnClassName={settings ? "accent-settings-accent" : "accent-switch-active-track"}
     />
   );
 }

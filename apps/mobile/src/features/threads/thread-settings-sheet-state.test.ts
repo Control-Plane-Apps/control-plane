@@ -183,16 +183,52 @@ describe("phone model catalog", () => {
     ).toEqual(["claudeAgent:opus", "claudeAgent:old", "opencode:a", "opencode:b"]);
   });
 
-  it("pins favorites first and names providers when short labels repeat", () => {
+  it("shows only favorites and the applied model when favorites are in reach", () => {
     const rows = phoneModelCatalog({
       groups: [claude, router],
-      appliedKey: null,
+      appliedKey: "claudeAgent:opus",
       favoriteKeys: new Set(["opencode:a"]),
       query: "",
     });
-    expect(labels(rows)).toEqual(["opencode:a", "claudeAgent:opus"]);
+    expect(labels(rows)).toEqual(["claudeAgent:opus", "opencode:a"]);
     expect(rows.map((row) => row.showProvider)).toEqual([true, true]);
     expect(displayModelLabel("Claude Opus 5.5")).toBe("Opus 5.5");
+    expect(
+      labels(
+        phoneModelCatalog({
+          groups: [claude, router],
+          appliedKey: null,
+          favoriteKeys: new Set(["opencode:a"]),
+          query: "",
+        }),
+      ),
+    ).toEqual(["opencode:a"]);
+  });
+
+  it("falls back to the everyday list when no favorite is in reach", () => {
+    expect(
+      labels(
+        phoneModelCatalog({
+          groups: [claude, router],
+          appliedKey: null,
+          favoriteKeys: new Set(["codex:retired"]),
+          query: "",
+        }),
+      ),
+    ).toEqual(["claudeAgent:opus"]);
+  });
+
+  it("searches every model with favorites first", () => {
+    expect(
+      labels(
+        phoneModelCatalog({
+          groups: [claude, router],
+          appliedKey: null,
+          favoriteKeys: new Set(["opencode:a"]),
+          query: "o",
+        }),
+      ),
+    ).toEqual(["opencode:a", "claudeAgent:opus", "claudeAgent:old", "opencode:b"]);
   });
 });
 

@@ -20,6 +20,10 @@ import {
 } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 
+// Phone-Settings: a #f7f7f7 page, 16pt side inset, 22pt between sections.
+const SETTINGS_PAGE_CLASS = Platform.OS === "ios" ? "flex-1 bg-settings-page" : "flex-1 bg-sheet";
+const SETTINGS_CONTENT_CLASS = Platform.OS === "ios" ? "gap-[22px] px-4 pt-4" : "gap-4 px-5 pt-4";
+
 export function SettingsRouteScreen() {
   const content = hasCloudPublicConfig() ? (
     <ConfiguredSettingsRouteScreen />
@@ -55,16 +59,17 @@ function ConfiguredSettingsRouteScreen() {
       : (user?.primaryEmailAddress?.emailAddress ?? "Signed in");
 
   return (
-    <View collapsable={false} className="flex-1 bg-sheet">
+    <View collapsable={false} className={SETTINGS_PAGE_CLASS}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
-        contentContainerClassName="gap-4 px-5 pt-4"
+        contentContainerClassName={SETTINGS_CONTENT_CLASS}
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <SettingsSection title="Connections">
           <SettingsRow
+            glyph="account"
             icon="person.crop.circle"
             label="T3 Account"
             value={accountLabel}
@@ -72,15 +77,21 @@ function ConfiguredSettingsRouteScreen() {
             onPress={() => navigation.navigate("SettingsSheet", { screen: "SettingsAuth" })}
           />
           <SettingsRow
+            glyph="environments"
             icon="desktopcomputer"
             label="Environments"
             value={`${Object.keys(savedConnectionsById).length}`}
             valuePosition="trailing"
             target="SettingsEnvironments"
           />
-          <SettingsRow icon="bell.badge" label="Notifications" target="SettingsNotifications" />
+          <SettingsRow
+            glyph="notifications"
+            icon="bell.badge"
+            label="Notifications"
+            target="SettingsNotifications"
+          />
           <TaskSyncSettingsRow />
-          <SettingsRow icon="clock" label="Schedules" target="SettingsSchedules" />
+          <SettingsRow glyph="schedule" icon="clock" label="Schedules" target="SettingsSchedules" />
         </SettingsSection>
 
         <SettingsIndexSections />
@@ -95,18 +106,19 @@ function LocalSettingsRouteScreen() {
   const environmentCount = Object.keys(savedConnectionsById).length;
 
   return (
-    <View collapsable={false} className="flex-1 bg-sheet">
+    <View collapsable={false} className={SETTINGS_PAGE_CLASS}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
-        contentContainerClassName="gap-4 px-5 pt-4"
+        contentContainerClassName={SETTINGS_CONTENT_CLASS}
         contentContainerStyle={{
           paddingBottom: Math.max(insets.bottom, 18) + 18,
         }}
       >
         <SettingsSection title="Connections">
           <SettingsRow
+            glyph="environments"
             icon="desktopcomputer"
             label="Environments"
             value={`${environmentCount}`}
@@ -114,10 +126,15 @@ function LocalSettingsRouteScreen() {
             target="SettingsEnvironments"
           />
           {Platform.OS === "ios" ? (
-            <SettingsRow icon="bell.badge" label="Notifications" target="SettingsNotifications" />
+            <SettingsRow
+              glyph="notifications"
+              icon="bell.badge"
+              label="Notifications"
+              target="SettingsNotifications"
+            />
           ) : null}
           <TaskSyncSettingsRow />
-          <SettingsRow icon="clock" label="Schedules" target="SettingsSchedules" />
+          <SettingsRow glyph="schedule" icon="clock" label="Schedules" target="SettingsSchedules" />
         </SettingsSection>
 
         <SettingsIndexSections />
@@ -147,9 +164,19 @@ function SettingsIndexSections() {
     <>
       {isIPhone && <ClaudePlansSection />}
       <SettingsSection title="Interface">
-        <SettingsRow icon="paintbrush" label="Appearance" target="SettingsAppearance" />
+        <SettingsRow
+          glyph="appearance"
+          icon="paintbrush"
+          label="Appearance"
+          target="SettingsAppearance"
+        />
         {Platform.OS === "ios" ? (
-          <SettingsRow icon="keyboard" label="Keyboard" target="SettingsKeyboard" />
+          <SettingsRow
+            glyph="keyboard"
+            icon="keyboard"
+            label="Keyboard"
+            target="SettingsKeyboard"
+          />
         ) : null}
       </SettingsSection>
 
@@ -165,30 +192,39 @@ function SettingsIndexSections() {
         {!isIPhone && (
           <SettingsRow icon="folder" label="Organization" target="SettingsOrganization" />
         )}
-        <SettingsRow icon="text.bubble" label="Thread behavior" target="SettingsThreads" />
-        <SettingsRow icon="archivebox" label="Archived" target="SettingsArchive" />
+        <SettingsRow
+          glyph="thread"
+          icon="text.bubble"
+          label="Thread behavior"
+          target="SettingsThreads"
+        />
+        <SettingsRow glyph="archive" icon="archivebox" label="Archived" target="SettingsArchive" />
       </SettingsSection>
 
       <SettingsSection title="Server settings">
         <SettingsRow
+          glyph="thread"
           icon="text.bubble"
           label="New threads"
           target="SettingsEnvironmentNewThreads"
           disabled={noServerTargets}
         />
         <SettingsRow
+          glyph="source-control"
           icon="arrow.triangle.branch"
           label="Source control"
           target="SettingsEnvironmentSourceControl"
           disabled={noServerTargets}
         />
         <SettingsRow
+          glyph="agent-behavior"
           icon="text.alignleft"
           label="Agent behavior"
           target="SettingsEnvironmentAgentBehavior"
           disabled={noServerTargets}
         />
         <SettingsRow
+          glyph="sync"
           icon="arrow.clockwise"
           label="Maintenance"
           target="SettingsEnvironmentMaintenance"
