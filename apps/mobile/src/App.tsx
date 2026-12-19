@@ -124,15 +124,17 @@ function SplashScreenCoordinator() {
 
 export default function App() {
   const [fontsLoaded, fontError] = useFonts(fonts);
-  if (!fontsLoaded && !fontError) return null;
+  const fontsReady = fontsLoaded || Boolean(fontError);
 
   return (
     <RegistryContext.Provider value={appAtomRegistry}>
       <CloudAuthProvider>
-        <AppearancePreferencesProvider>
-          {isIPhone ? <AssistantMessageSync /> : null}
-          <AppContent />
-        </AppearancePreferencesProvider>
+        {fontsReady ? (
+          <AppearancePreferencesProvider>
+            {isIPhone ? <AssistantMessageSync /> : null}
+            <AppContent />
+          </AppearancePreferencesProvider>
+        ) : null}
       </CloudAuthProvider>
     </RegistryContext.Provider>
   );

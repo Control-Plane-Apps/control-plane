@@ -27,6 +27,7 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
@@ -861,4 +862,61 @@ describe("environment RPC", () => {
     expect(reconnectGraceRemainingMs({ phase: "connecting" }, 0)).toBe(0);
     expect(reconnectGraceRemainingMs({ phase: "blocked", sessionLostAt: 0 }, 0)).toBe(0);
   });
+
+  it.effect(
+    "skips resubscribe churn on application-active-probe while resubscribing on application-active and replacement sessions",
+    () =>
+      Effect.gen(function* () {
+        const subscriptions: string[] = [];
+        const wakeups = yield* Queue.unbounded<ConnectionWakeups.ConnectionWakeup>();
+        const makeClient = (label: string) =>
+          ({
+            [WS_METHODS.subscribeServerLifecycle]: () => {
+              subscriptions.push(label);
+              return Stream.never;
+            },
+          }) as unknown as WsRpcProtocolClient;
+        const { activeSession, supervisor } = yield* makeHarness();
+
+        const fiber = yield* subscribeDynamicWithSession(
+          WS_METHODS.subscribeServerLifecycle,
+          () => Effect.succeed({}),
+          {
+            resubscribe: Stream.fromQueue(wakeups).pipe(
+              Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+            ),
+          },
+        ).pipe(
+          Stream.runDrain,
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session(makeClient("first"))));
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 1; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first"]);
+
+        yield* Queue.offer(wakeups, "application-active-probe");
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first"]);
+
+        yield* Queue.offer(wakeups, "application-active");
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 2; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first", "first"]);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session(makeClient("second"))));
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 3; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first", "first", "second"]);
+
+        yield* Fiber.interrupt(fiber);
+      }),
+  );
 });

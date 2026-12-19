@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import { pipe } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import {
   isRelayManagedConnection,
@@ -188,20 +189,48 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     yield* writeJson(CONNECTIONS_KEY, { connections: next });
   });
 
-  const loadOrCreateAgentAwarenessDeviceId = Effect.gen(function* () {
-    const existing = yield* secureStorage.getItem(AGENT_AWARENESS_DEVICE_ID_KEY);
-    if (existing?.trim()) return existing;
-    const deviceId = yield* Effect.tryPromise({
-      try: () => import("../lib/uuid").then(({ uuidv4 }) => uuidv4()),
-      catch: (cause) => new MobileDeviceIdGenerationError({ cause }),
-    });
-    yield* secureStorage.setItem(AGENT_AWARENESS_DEVICE_ID_KEY, deviceId);
-    return deviceId;
+  let cachedAgentAwarenessDeviceId: string | null = null;
+  const deviceIdLock = yield* Semaphore.make(1);
+
+  const loadOrCreateAgentAwarenessDeviceId = Effect.suspend(() => {
+    if (cachedAgentAwarenessDeviceId !== null) {
+      return Effect.succeed(cachedAgentAwarenessDeviceId);
+    }
+    return deviceIdLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (cachedAgentAwarenessDeviceId !== null) {
+          return cachedAgentAwarenessDeviceId;
+        }
+        const existing = yield* secureStorage.getItem(AGENT_AWARENESS_DEVICE_ID_KEY);
+        if (existing?.trim()) {
+          cachedAgentAwarenessDeviceId = existing;
+          return existing;
+        }
+        const deviceId = yield* Effect.tryPromise({
+          try: () => import("../lib/uuid").then(({ uuidv4 }) => uuidv4()),
+          catch: (cause) => new MobileDeviceIdGenerationError({ cause }),
+        });
+        yield* secureStorage.setItem(AGENT_AWARENESS_DEVICE_ID_KEY, deviceId);
+        cachedAgentAwarenessDeviceId = deviceId;
+        return deviceId;
+      }),
+    );
   });
 
-  const loadAgentAwarenessDeviceId = secureStorage
-    .getItem(AGENT_AWARENESS_DEVICE_ID_KEY)
-    .pipe(Effect.map((existing) => (existing?.trim() ? existing : null)));
+  const loadAgentAwarenessDeviceId = Effect.suspend(() => {
+    if (cachedAgentAwarenessDeviceId !== null) {
+      return Effect.succeed(cachedAgentAwarenessDeviceId);
+    }
+    return secureStorage.getItem(AGENT_AWARENESS_DEVICE_ID_KEY).pipe(
+      Effect.map((existing) => {
+        if (existing?.trim()) {
+          cachedAgentAwarenessDeviceId = existing;
+          return existing;
+        }
+        return null;
+      }),
+    );
+  });
 
   const loadAgentAwarenessRegistrationRecord = readJson<AgentAwarenessRegistrationRecord>(
     AGENT_AWARENESS_REGISTRATION_KEY,

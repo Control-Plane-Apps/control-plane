@@ -1233,22 +1233,24 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("keeps a healthy connection across a path change without replaying subscriptions", () =>
-    Effect.gen(function* () {
-      const probed = yield* Deferred.make<void>();
-      const harness = yield* makeHarness({
-        probe: () => Deferred.succeed(probed, undefined).pipe(Effect.asVoid),
-      });
-      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
-        initiallyDesired: true,
-      }).pipe(Effect.provide(harness.dependencies));
-      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
-      yield* harness.wake("network-path-changed");
-      yield* Deferred.await(probed);
-      yield* TestClock.adjust("4 seconds");
-      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
-      expect(ConnectionWakeups.shouldResubscribeAfterWakeup("network-path-changed")).toBe(false);
-    }).pipe(Effect.provide(TestClock.layer())),
+  it.effect.each(["network-path-changed", "application-active-probe"] as const)(
+    "keeps a healthy connection across %s without replaying subscriptions",
+    (reason) =>
+      Effect.gen(function* () {
+        const probed = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          probe: () => Deferred.succeed(probed, undefined).pipe(Effect.asVoid),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.wake(reason);
+        yield* Deferred.await(probed);
+        yield* TestClock.adjust("4 seconds");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+        expect(ConnectionWakeups.shouldResubscribeAfterWakeup(reason)).toBe(false);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect.each(["application-active-probe", "network-path-changed"] as const)(

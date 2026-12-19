@@ -435,28 +435,26 @@ describe("environment shell synchronization", () => {
       yield* Queue.offer(events, { kind: "synchronized" });
 
       yield* Queue.offer(wakeups, "application-active-probe");
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if ((yield* Ref.get(capturedAfterSequences)).length >= 3) break;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
         yield* Effect.yieldNow;
       }
-      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40]);
-      yield* Queue.offer(events, { kind: "synchronized" });
+      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40]);
 
       yield* Queue.offer(wakeups, "application-active-reconnect");
       for (let attempt = 0; attempt < 10; attempt += 1) {
         yield* Effect.yieldNow;
       }
-      expect((yield* Ref.get(capturedAfterSequences)).length).toBe(3);
+      expect((yield* Ref.get(capturedAfterSequences)).length).toBe(2);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
 
       // A replacement session resumes from the in-memory cursor without
       // downloading the shell over HTTP again.
       yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
       for (let attempt = 0; attempt < 100; attempt += 1) {
-        if ((yield* Ref.get(capturedAfterSequences)).length >= 4) break;
+        if ((yield* Ref.get(capturedAfterSequences)).length >= 3) break;
         yield* Effect.yieldNow;
       }
-      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40, 40]);
+      expect(yield* Ref.get(capturedAfterSequences)).toEqual([10, 40, 40]);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
     }),
   );
