@@ -5,11 +5,11 @@ import {
   ghosttyUnshiftedCodepoint,
   loadGhosttyKeyboardLayoutMap,
 } from "./keyCodes";
-import { GhosttyRuntime, loadGhosttyRuntime } from "./runtime";
+import { acquireGhosttyRuntimeForTerminal, GhosttyRuntime } from "./runtime";
 
 const GHOSTTY_SUCCESS = 0;
 const GHOSTTY_OUT_OF_SPACE = -3;
-const MAX_SCROLLBACK_ROWS = 10_000;
+export const MAX_SCROLLBACK_ROWS = 2_500;
 // wasm32 C ABI layout for GhosttyTerminalSelectionFormatOptions at the
 // libghostty-vt revision pinned alongside this module.
 const SELECTION_FORMAT_OPTIONS_SIZE = 16;
@@ -230,7 +230,7 @@ export class GhosttyTerminalCore {
     theme: GhosttyTheme,
     onPtyData: (data: string) => void,
   ): Promise<GhosttyTerminalCore> {
-    const core = new GhosttyTerminalCore(await loadGhosttyRuntime());
+    const core = new GhosttyTerminalCore(await acquireGhosttyRuntimeForTerminal());
     try {
       core.initialize(cols, rows, cellWidth, cellHeight, theme, onPtyData);
       return core;
@@ -859,40 +859,45 @@ export class GhosttyTerminalCore {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.mouseEvent) this.runtime.call("ghostty_mouse_event_free", this.mouseEvent);
-    if (this.mouseEncoder) this.runtime.call("ghostty_mouse_encoder_free", this.mouseEncoder);
-    if (this.keyEvent) this.runtime.call("ghostty_key_event_free", this.keyEvent);
-    if (this.keyEncoder) this.runtime.call("ghostty_key_encoder_free", this.keyEncoder);
-    if (this.rowCellsSlot) {
-      const cells = this.runtime.readPointer(this.rowCellsSlot);
-      if (cells) this.runtime.call("ghostty_render_state_row_cells_free", cells);
-    }
-    if (this.rowIteratorSlot) {
-      const iterator = this.runtime.readPointer(this.rowIteratorSlot);
-      if (iterator) this.runtime.call("ghostty_render_state_row_iterator_free", iterator);
-    }
-    if (this.renderState) this.runtime.call("ghostty_render_state_free", this.renderState);
-    if (this.terminal) {
-      if (this.ptyWriterId) this.runtime.detachPtyWriter(this.terminal, this.ptyWriterId);
-      this.runtime.call("ghostty_terminal_free", this.terminal);
-    }
-    if (this.style) this.runtime.free(this.style, this.runtime.layout("GhosttyStyle").size);
-    if (this.scrollbar) {
-      this.runtime.free(this.scrollbar, this.runtime.layout("GhosttyTerminalScrollbar").size);
-    }
-    if (this.scratch) this.runtime.free(this.scratch, 16);
-    if (this.graphemes) this.runtime.free(this.graphemes, this.graphemeCapacity);
-    for (const slot of [
-      this.mouseEventSlot,
-      this.mouseEncoderSlot,
-      this.keyEventSlot,
-      this.keyEncoderSlot,
-      this.rowCellsSlot,
-      this.rowIteratorSlot,
-      this.renderStateSlot,
-      this.terminalSlot,
-    ]) {
-      this.runtime.freeOpaque(slot);
+    try {
+      if (this.mouseEvent) this.runtime.call("ghostty_mouse_event_free", this.mouseEvent);
+      if (this.mouseEncoder) this.runtime.call("ghostty_mouse_encoder_free", this.mouseEncoder);
+      if (this.keyEvent) this.runtime.call("ghostty_key_event_free", this.keyEvent);
+      if (this.keyEncoder) this.runtime.call("ghostty_key_encoder_free", this.keyEncoder);
+      if (this.rowCellsSlot) {
+        const cells = this.runtime.readPointer(this.rowCellsSlot);
+        if (cells) this.runtime.call("ghostty_render_state_row_cells_free", cells);
+      }
+      if (this.rowIteratorSlot) {
+        const iterator = this.runtime.readPointer(this.rowIteratorSlot);
+        if (iterator) this.runtime.call("ghostty_render_state_row_iterator_free", iterator);
+      }
+      if (this.renderState) this.runtime.call("ghostty_render_state_free", this.renderState);
+      if (this.terminal) {
+        if (this.ptyWriterId) this.runtime.detachPtyWriter(this.terminal, this.ptyWriterId);
+        this.runtime.call("ghostty_terminal_free", this.terminal);
+      }
+      if (this.style) this.runtime.free(this.style, this.runtime.layout("GhosttyStyle").size);
+      if (this.scrollbar) {
+        this.runtime.free(this.scrollbar, this.runtime.layout("GhosttyTerminalScrollbar").size);
+      }
+      if (this.scratch) this.runtime.free(this.scratch, 16);
+      if (this.graphemes) this.runtime.free(this.graphemes, this.graphemeCapacity);
+      for (const slot of [
+        this.mouseEventSlot,
+        this.mouseEncoderSlot,
+        this.keyEventSlot,
+        this.keyEncoderSlot,
+        this.rowCellsSlot,
+        this.rowIteratorSlot,
+        this.renderStateSlot,
+        this.terminalSlot,
+      ]) {
+        this.runtime.freeOpaque(slot);
+      }
+    } finally {
+      this.rows = [];
+      this.runtime.unregisterTerminal();
     }
   }
 

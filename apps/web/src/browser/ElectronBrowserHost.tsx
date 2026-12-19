@@ -2,6 +2,7 @@
 
 import { FILL_PREVIEW_VIEWPORT } from "@t3tools/contracts";
 import { useEffect, useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 
 import { isElectron } from "~/env";
 import { useTheme } from "~/hooks/useTheme";
@@ -10,13 +11,55 @@ import { useActivePreviewSessions } from "~/previewStateStore";
 import { readPreviewAnnotationTheme } from "./annotationTheme";
 import { createAgentClickFocusGuard } from "./agentClickFocusGuard";
 import { useBrowserPointerStore } from "./browserPointerStore";
+import { useActiveBrowserRecordingTabIds } from "./browserRecording";
+import { useBrowserSurfaceStore } from "./browserSurfaceStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { hostedBrowserSessions } from "./hostedBrowserSessions";
 
 export function ElectronBrowserHost() {
   const { resolvedTheme } = useTheme();
   const previewByThreadKey = useActivePreviewSessions();
-  const sessions = useMemo(() => hostedBrowserSessions(previewByThreadKey), [previewByThreadKey]);
+  const visibleTabIdList = useBrowserSurfaceStore(
+    useShallow((state) =>
+      Object.entries(state.byTabId)
+        .filter(([, presentation]) => presentation.visible)
+        .map(([tabId]) => tabId)
+        .toSorted(),
+    ),
+  );
+  const activeAutomationTabIdList = useBrowserSurfaceStore(
+    useShallow((state) =>
+      Object.entries(state.activityByTabId)
+        .filter(([, count]) => count > 0)
+        .map(([tabId]) => tabId)
+        .toSorted(),
+    ),
+  );
+  const lastActiveAtByTabId = useBrowserSurfaceStore((state) => state.lastActiveAtByTabId);
+  const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
+
+  const visibleTabIds = useMemo(() => new Set(visibleTabIdList), [visibleTabIdList]);
+  const activeAutomationTabIds = useMemo(
+    () => new Set(activeAutomationTabIdList),
+    [activeAutomationTabIdList],
+  );
+
+  const sessions = useMemo(
+    () =>
+      hostedBrowserSessions(previewByThreadKey, {
+        visibleTabIds,
+        recordingTabIds: activeRecordingTabIds,
+        activeAutomationTabIds,
+        lastActiveAtByTabId,
+      }),
+    [
+      previewByThreadKey,
+      visibleTabIds,
+      activeRecordingTabIds,
+      activeAutomationTabIds,
+      lastActiveAtByTabId,
+    ],
+  );
 
   useEffect(() => {
     const preview = window.desktopBridge?.preview;
