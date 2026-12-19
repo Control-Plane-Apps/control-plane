@@ -345,17 +345,18 @@ export const make = Effect.gen(function* () {
   const threadFind = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(ThreadFindInput)(request.input);
-      const snapshot = yield* shell;
       const ref = input.ref.trim();
+      if (ref) {
+        const exact = yield* snapshots
+          .getThreadShellById(ThreadId.make(ref))
+          .pipe(Effect.mapError(() => opFailed("Could not read the requested thread.")));
+        if (Option.isSome(exact) && exact.value.archivedAt == null)
+          return { matches: [{ threadId: exact.value.id, title: exact.value.title }] };
+      }
+      const snapshot = yield* shell;
       const live = snapshot.threads.filter(
         (thread) => thread.archivedAt == null && thread.settledAt == null,
       );
-      const byId = snapshot.threads.filter(
-        (thread) => thread.id === ref && thread.archivedAt == null,
-      );
-      if (byId.length > 0) {
-        return { matches: byId.map((thread) => ({ threadId: thread.id, title: thread.title })) };
-      }
       // "Assistant" names the user's Assistant here, whatever its thread is titled.
       if (ref.localeCompare("Assistant", undefined, { sensitivity: "accent" }) === 0) {
         const assistant = findGlobalAssistantProject(snapshot.projects)?.assistant;

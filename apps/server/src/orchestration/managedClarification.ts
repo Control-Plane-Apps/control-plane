@@ -66,7 +66,7 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
       AND json_extract(q.payload_json,'$.source.threadId')=worker.thread_id
       AND json_extract(q.payload_json,'$.source.clarificationOf')=${assignment}
       AND (json_extract(q.payload_json,'$.source.replyPath')=json_array(owner.thread_id,worker.thread_id)
-        OR (worker.pinned_at IS NOT NULL AND json_extract(q.payload_json,'$.source.replyPath')=
+        OR ((worker.pinned_at IS NOT NULL OR owner.pinned_at IS NOT NULL) AND json_extract(q.payload_json,'$.source.replyPath')=
           json_insert(json_extract(a.payload_json,'$.source.replyPath'),'$[#]',worker.thread_id)))
       AND json_extract(a.metadata_json,'$.localAgentSender')=owner.thread_id
       AND json_extract(a.payload_json,'$.threadId')=worker.thread_id

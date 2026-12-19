@@ -4682,6 +4682,79 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
+  it("records a user steer only after the provider accepts it on the same turn", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("event-turn");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const first = Promise.withResolvers<void>();
+    harness.sendTurn.mockImplementation(() =>
+      Effect.sync(() => {
+        first.resolve();
+        return { threadId, turnId };
+      }),
+    );
+    await dispatchUserTurn(harness, { id: "initial", text: "Review" });
+    await first.promise;
+    await harness.drain();
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("running-report"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          activeTurnId: turnId,
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      }),
+    );
+    harness.runtimeSessions[0] = {
+      ...harness.runtimeSessions[0]!,
+      activeTurnId: turnId,
+      status: "running",
+    };
+    const delivered = await harness.runEffect(
+      harness.engine.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "thread.activity-appended" &&
+            event.payload.activity.kind === "provider.user-steer.accepted",
+        ),
+        Stream.take(1),
+        Stream.toPull,
+        Scope.provide(scope!),
+      ),
+    );
+    const accepted = Promise.withResolvers<void>();
+    const submitted = Promise.withResolvers<void>();
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.promise(async () => {
+        submitted.resolve();
+        await accepted.promise;
+        return { threadId, turnId };
+      }),
+    );
+    await dispatchUserTurn(harness, { id: "steer", text: "Use the first option" });
+    await submitted.promise;
+    const receipts = async () =>
+      (await harness.readModel()).threads
+        .find((t) => t.id === threadId)
+        ?.activities.filter((a) => a.kind === "provider.user-steer.accepted");
+    expect(await receipts()).toEqual([]);
+    accepted.resolve();
+    await harness.runEffect(delivered);
+    expect(await receipts()).toMatchObject([
+      { turnId, payload: { requestId: "user-message-steer" } },
+    ]);
+  });
+
   for (const timing of [
     "same",
     "before dispatch",
