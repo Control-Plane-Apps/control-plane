@@ -112,7 +112,11 @@ describe("controller publication", () => {
       ];
       const demand = { history, current };
       const envelope = { bytes: (G * 3) / 4, millicores: 1000 };
-      const publication = buildCapacity(input, { ...host, demand, envelope }, now);
+      // The Mac envelope no longer caps memory, so match its room with pending.
+      const pending =
+        input.machine === "Mac16,1" ? { bytes: (G * 3) / 4, millicores: 0 } : input.pending;
+      const publication = buildCapacity(input, { ...host, demand, envelope, pending }, now);
+      expect(publication.available.bytes).toBe((G * 3) / 4);
       expect(publication.expiresAt).toBe(now + 500);
       expect(publication.projects.alpha).toEqual({ bytes: G / 2, millicores: 500 });
       const claim = {
@@ -256,6 +260,44 @@ describe("controller publication", () => {
       expect(() =>
         buildCapacity(input, { ...input, source: { ...input.source, sample } }, now),
       ).toThrow();
+  });
+  it("admits a Mac agent on measured room past a small envelope, charging running agents once", () => {
+    const input = mac(now);
+    // Today's MacBook: 6.9 GiB physical room after the cushion, 1.6 GiB envelope.
+    input.source.sample = [7 * G, 650, 119 * G, 1];
+    input.source.reservations = [];
+    input.envelope.bytes = 1.625 * G;
+    const running = { thread_id: "a", request_id: "r", peak_bytes: 4 * G, peak_millicores: 250 };
+    const credited = buildCapacity(
+      input,
+      { ...input, attributed: { a: { requestId: "r", bytes: 3 * G, millicores: 0 } } },
+      now,
+    );
+    expect(credited.available.bytes).toBe(7 * G - G / 4);
+    const agent = { bytes: 3.5 * G, millicores: 500 };
+    expect(
+      evaluateCapacity(credited, input.environmentId, "alpha", now, [running], agent),
+    ).toHaveProperty("offer");
+    // Without the resident credit the full 4 GiB peak blocks the same agent.
+    const uncredited = buildCapacity(input, input, now);
+    expect(
+      evaluateCapacity(uncredited, input.environmentId, "alpha", now, [running], agent),
+    ).toEqual({ reason: "insufficient memory after pending demand" });
+    // Office still caps memory at its envelope.
+    const linux = office(now);
+    linux.envelope.bytes = G;
+    expect(buildCapacity(linux, linux, now).available.bytes).toBe(G);
+  });
+  it("keeps a Mac decision valid through a slow cycle, within the server's 15 s guard", () => {
+    const input = { ...mac(now), sampledAt: now - 9000, expiresAt: now + 3000 };
+    const sample = buildCapacity(input, input, now);
+    expect(sample.expiresAt).toBe(now + 3000);
+    expect(evaluateCapacity(sample, input.environmentId, "alpha", now, [])).toHaveProperty("offer");
+    expect(() =>
+      buildCapacity(input, { ...input, sampledAt: now - 12000, expiresAt: now + 1 }, now),
+    ).toThrow();
+    const linux = { ...office(now), sampledAt: now - 9000, expiresAt: now + 3000 };
+    expect(() => buildCapacity(linux, linux, now)).toThrow();
   });
   it("refuses missing evidence, generation changes, kernel drift, holds and stale clocks", () => {
     const input = office(now);

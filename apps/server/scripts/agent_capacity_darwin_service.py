@@ -1,8 +1,8 @@
 """Local launchd supervisor for the Mac owner. Run with python3 -IB.
 
 A private install policy names the server environment, Projects and the maximum
-shared commitment. Sample actual provider trees. Use no unproven resident or CPU
-credits. Never infer a Project grant from its presence in the database.
+shared commitment. Sample actual provider trees. Credit only the resident memory
+of a live admitted provider, never CPU. Never infer a Project grant from its presence in the database.
 """
 from contextlib import closing
 import hashlib
@@ -175,10 +175,53 @@ def remember(window, allowed, base):
     return list(pins.values())
 
 
+CREDIT_MS = 45000  # scans repeat every 30 s
+_resident = {}
+
+
+def residents(window):
+    """Resident bytes of each admitted provider tree in one sampled window.
+
+    A running agent is already inside the host's measured used memory. Credit
+    that resident share against its claim, so only the expected growth above it
+    stays charged. Sessions without an admission row earn nothing. CPU earns no
+    credit because the controller's idle reading already reflects it.
+    """
+    records = {p["pid"]: p for p in window["processes"]}
+    result = {}
+    for root in window["roots"]:
+        if root["requestId"].startswith("session/"):
+            continue
+        tree = [records[root["pid"]]]
+        for row in tree:
+            tree.extend(p for p in records.values()
+                        if p["parent"] and p["parent"]["pid"] == row["pid"])
+        bytes_ = min(sum(p["rssBytes"] for p in tree), sum(p["before"]["rssBytes"] for p in tree))
+        if bytes_ > 0:
+            result[root["threadId"]] = dict(requestId=root["requestId"], bytes=bytes_,
+                                            pid=root["pid"], start=root["start"],
+                                            at=window["sampledAt"])
+    return result
+
+
+def attributed(cache, reader, at):
+    """Fresh credits whose provider is still the same live process."""
+    result = {}
+    for thread, credit in cache.items():
+        if not 0 <= at - credit["at"] <= CREDIT_MS:
+            continue
+        try:
+            if reader.read(credit["pid"]).start != credit["start"]:
+                continue
+        except (ValueError, ProcessLookupError, OSError):
+            continue
+        result[thread] = dict(requestId=credit["requestId"], bytes=credit["bytes"], millicores=0)
+    return result
+
+
 def profiles(target, pins, reader):
-    # Use the evaluator's explicit forecast interface. No credit is claimed for
-    # any live process, so the entire outstanding ledger is charged, even when
-    # a program exits or an unrelated CLI probe changes the process list.
+    # Use the evaluator's explicit forecast interface. Resident credits come
+    # only from residents() for the same live provider process.
     peaks = {}
     for window in processes._history(pins, {k: target[k] for k in owner.IDENTITY}, reader.rate, now()):
         root, = window["roots"]
@@ -211,6 +254,8 @@ def cycle(target, reader, policy, base, observe=False):
                                       now(), reader)
             require(registry(reader) == (source, roots), "registry changed")
             pins = remember(window, authorized, base)
+            _resident.clear()
+            _resident.update(residents(window))
             os.utime(base)
             if observe:
                 return dict(registered=len(roots), profiles=len(pins))
@@ -228,7 +273,8 @@ def cycle(target, reader, policy, base, observe=False):
                advisoryMemoryTarget=policy.get("advisoryMemoryTarget") is True,
                authorized=True, responsive=True, ioSafe=True, ciPending=False, releaseHold=False)
     cfg["sampledAt"] = now()
-    cfg["expiresAt"] = cfg["sampledAt"] + 6000
+    credits = attributed(_resident, reader, cfg["sampledAt"])
+    cfg["expiresAt"] = cfg["sampledAt"] + mac.TTL_MS
     permitted = owner.validate(cfg, target, now())
     require(set(forecasts) <= permitted, "unapproved Project")
 
@@ -242,11 +288,11 @@ def cycle(target, reader, policy, base, observe=False):
 
     with mac.acquire(cfg, ledger=LEDGER) as host:
         require(all(host[k] == target[k] for k in owner.IDENTITY), "foreign host")
-        snapshot = dict(host, pending=cfg["pending"], forecasts=forecasts, attributed={})
+        snapshot = dict(host, pending=cfg["pending"], forecasts=forecasts, attributed=credits)
         snapshot["expiresAt"] = min(cfg["expiresAt"], host["expiresAt"])
         decision = owner.evaluate(policy["node"], target, snapshot)
         require(decision["state"] == "admit" and decision["environmentId"] == target["environmentId"]
-                and set(decision["projects"]) == set(forecasts) and not decision["accounted"]
+                and set(decision["projects"]) == set(forecasts) and decision["accounted"] == credits
                 and decision["sampledAt"] == host["sampledAt"]
                 and decision["expiresAt"] <= snapshot["expiresAt"], "invalid decision")
         owner.replace(STATE, decision, verify)

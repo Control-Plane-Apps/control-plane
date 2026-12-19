@@ -200,5 +200,15 @@ def integrated(machine, node):
         print((directory / "agent-capacity.json").read_text())
 
 
+    def test_mac_decisions_outlive_a_slow_iostat_cycle(self):
+        now = owner.now_ms()
+        office = dict(self.target, machine="Office-1")
+        for target, ttl in ((self.target, 12000), (office, 6000)):
+            config = dict(policy(target), sampledAt=now, expiresAt=now + ttl)
+            owner.validate(config, target, now)
+            with self.assertRaises(Exception):
+                owner.validate(dict(config, expiresAt=now + ttl + 1), target, now)
+
+
 if __name__ == "__main__":
     integrated(*sys.argv[1:])

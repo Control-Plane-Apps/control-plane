@@ -33,8 +33,14 @@ const ioPressure = Schema.Struct({
 function transientIo(io: typeof ioPressure.Type) {
   const short = [io.hostAvg10, io.serviceAvg10];
   const long = [io.hostAvg60, io.serviceAvg60];
-  requireSafe(short.every((value) => value >= 0 && value < 25), "invalid or severe I/O PSI");
-  requireSafe(long.every((value) => value >= 0 && value < 8), "invalid or sustained I/O PSI");
+  requireSafe(
+    short.every((value) => value >= 0 && value < 25),
+    "invalid or severe I/O PSI",
+  );
+  requireSafe(
+    long.every((value) => value >= 0 && value < 8),
+    "invalid or sustained I/O PSI",
+  );
   const transient = short.some((value) => value >= 5);
   requireSafe(io.reason === (transient ? "transient" : "clear"), "inconsistent I/O reason");
   return transient;
@@ -170,6 +176,8 @@ function requireSafe(ok: boolean, message: string) {
   if (!ok) throw new Error(message);
 }
 
+export const MAC_TTL_MS = 12000;
+
 function deadline(at: number, now: number, ttl: number) {
   requireSafe(at <= now && now - at < ttl, "stale or future controller evidence");
   return Math.floor(at + ttl);
@@ -212,7 +220,11 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
     machine === target.machine && environmentId === target.environmentId && boot === target.boot,
     "destination mismatch",
   );
-  let expiresAt = Math.min(input.expiresAt, deadline(sampledAt, now, 6000));
+  // Mac cycles include a 2 s iostat sample. Keep within the 15 s server guard.
+  let expiresAt = Math.min(
+    input.expiresAt,
+    deadline(sampledAt, now, source.kind === "mac" ? MAC_TTL_MS : 6000),
+  );
   let bytes: number;
   let transient = false;
   let millicores: number;
@@ -319,10 +331,18 @@ export function buildCapacity(target: Destination, raw: unknown, now: number) {
       Math.min(cap - r.dev, high - r.used, hard - r.used - 2 * G, ...source.ancestorHeadroom) -
       protectedGrowth;
     // Validate every reading, even if the first already indicates a spike.
-    transient = [r.ioPressureV1, source.sampledIo, source.measuredIo].map(transientIo).includes(true);
+    transient = [r.ioPressureV1, source.sampledIo, source.measuredIo]
+      .map(transientIo)
+      .includes(true);
     millicores = source.idleMillicores;
   }
-  bytes = Math.min(bytes - input.pending.bytes, input.envelope.bytes);
+  // A Mac room is already measured physical memory less a fixed cushion and
+  // locked foreign peaks. Its envelope only sizes the shared helper reservation,
+  // so it does not cap memory there (Nick, Dec 18). Office keeps the cap.
+  bytes =
+    source.kind === "mac"
+      ? bytes - input.pending.bytes
+      : Math.min(bytes - input.pending.bytes, input.envelope.bytes);
   if (transient) bytes = Math.floor(bytes / 2);
   millicores = Math.min(millicores - input.pending.millicores, input.envelope.millicores);
   requireSafe(expiresAt > now && bytes > 0 && millicores > 0, "no current resource authority");

@@ -2,7 +2,7 @@
 
 Trusted owner input on every call: machine (hw.model), environmentId, boot
 (kern.bootsessionuuid), envelope {bytes, millicores}, diskBytes (peak growth),
-authorized, responsive, releaseHold, ioSafe, ciPending and optional ttlMs (1..6000).
+authorized, responsive, releaseHold, ioSafe, ciPending and optional ttlMs (1..12000).
 The wrapper verifies environment ownership and refreshes policy before each call.
 Run on the workload volume (the helper samples cwd). Propagate any failure as
 unavailable. A failed publication can leave a conservative charge until expiry.
@@ -24,6 +24,9 @@ from contextlib import contextmanager
 
 _HELPER = Path.home() / "Projects/hometrace/tools/mac-check-capacity.py"
 _ROOT = Path("/tmp") / ("hometrace-test-slots-%d" % os.getuid())
+# Lifetime of a Mac decision. The server refuses any lifetime over 15 s, and a
+# loaded MacBook can take several seconds per cycle (Nick, Dec 18).
+TTL_MS = 12000
 _POLICY = dict(authorized=True, responsive=True, releaseHold=False,
                ioSafe=True, ciPending=False)
 
@@ -70,7 +73,14 @@ def _check_holds(root):
         raise RuntimeError("legacy Mac slot active")
 
 
-def _peaks(root, own):
+def _generation(name, owner):
+    """True for a peak of this owner's environment, including the legacy
+    unprefixed name (one owner per Mac before the prefix existed)."""
+    return name.startswith(owner) or re.fullmatch(r"peak-cplane-[0-9a-f]{64}", name)
+
+
+def _peaks(root, own, owner=None):
+    # Only peaks held by a live process count. An unlocked file is stale.
     live = []
     for path in root.iterdir():
         if not path.name.startswith("peak-"):
@@ -83,7 +93,9 @@ def _peaks(root, own):
                 row = tuple(map(int, other.read().split()))
                 _require(len(row) == 3 and all(map(_positive, row)),
                          "invalid active reservation")
-                if path != own:
+                # With an owner, its other peaks are superseded envelopes. Their
+                # admitted agents are charged once, through the ledger.
+                if path != own and not (owner and _generation(path.name, owner)):
                     live.append(row)
             else:
                 # Only replace our own abandoned record. The helper reaps others.
@@ -171,10 +183,17 @@ def _swapouts(cmd):
     return int(match[1])
 
 
-def measured_room(cmd):
-    # An operator can designate the helper memory target as advisory. Retain
-    # half of physical room for the desktop, count file cache only once, and
-    # never increase an offer during compression or swap pressure.
+# Fixed headroom kept free for the desktop and coordinators on each model.
+# The Mini hosts coordinators and services, so it keeps proportionally more.
+CUSHION = {"Mac16,1": 4 * 2**30, "Mac14,3": 6 * 2**30}
+
+
+def measured_room(cmd, machine):
+    # Admit on real physical memory (Nick, Dec 16 and 18): the helper's fixed
+    # system-wide targets may be exceeded. Physical minus anonymous, wired and
+    # compressed pages already includes reclaimable file cache, so count that
+    # cache once by also bounding the room by free plus file-backed pages.
+    # Pressure and swap-out are refused separately by the caller.
     physical = int(cmd("sysctl", "-n", "hw.memsize"))
     vm = cmd("vm_stat")
     size = int(re.search(r"page size of (\d+)", vm)[1])
@@ -183,7 +202,9 @@ def measured_room(cmd):
                                           "Pages occupied by compressor"))
     reclaimable = size * (counts["Pages free"] + counts["File-backed pages"])
     _require(0 < used < physical and 0 < reclaimable <= physical, "invalid physical memory")
-    return min(physical - used, reclaimable) // 2
+    room = min(physical - used, reclaimable) - CUSHION[machine]
+    _require(room > 0, "insufficient Mac memory")
+    return room
 
 
 @contextmanager
@@ -195,12 +216,14 @@ def acquire(config, *, ledger=None):
     _require(all(isinstance(v, str) and v.strip() for v in identity.values()),
              "missing Mac identity")
     envelope = {key: config["envelope"][key] for key in ("bytes", "millicores")}
-    ttl = config.get("ttlMs", 6000)
+    ttl = config.get("ttlMs", TTL_MS)
     _require(all(map(_positive, [*envelope.values(), config["diskBytes"], ttl]))
-             and ttl <= 6000, "invalid Mac peak or lifetime")
+             and ttl <= TTL_MS, "invalid Mac peak or lifetime")
     need = (envelope["bytes"], (envelope["millicores"] + 9) // 10, config["diskBytes"])
     key = json.dumps([identity, need], sort_keys=True).encode()
-    peak = _ROOT / ("peak-cplane-" + hashlib.sha256(key).hexdigest())
+    owner = "peak-cplane-%s-" % hashlib.sha256(
+        identity["environmentId"].encode()).hexdigest()[:16]
+    peak = _ROOT / (owner + hashlib.sha256(key).hexdigest())
 
     _trusted(_HELPER)
     helper = runpy.run_path(str(_HELPER))
@@ -217,16 +240,21 @@ def acquire(config, *, ledger=None):
         _trusted(guard)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _check_holds(_ROOT)
-        sampled = _now()
-        expires = sampled + ttl
         before = _swapouts(cmd)
         sample = tuple(helper["measure"]())
-        if config.get("advisoryMemoryTarget") is True:
-            _require(len(sample) == 4 and sample[3] == 1, "Mac pressure")
-            sample = (measured_room(cmd), *sample[1:])
+        # The helper's iostat alone takes about 2 s. Date the sample when the
+        # measurement completes, so a slow check does not publish a decision
+        # that is already near expiry.
+        sampled = _now()
+        expires = sampled + ttl
+        # The helper's CPU, disk and pressure readings stand. Its memory figure
+        # is a fixed budget, so replace it with measured physical room. The
+        # advisoryMemoryTarget flag is accepted for older policies and ignored.
+        _require(len(sample) == 4 and sample[3] == 1, "Mac pressure")
+        sample = (measured_room(cmd, identity["machine"]), *sample[1:])
         _require(len(sample) == 4 and all(map(_positive, sample)) and sample[3] == 1,
                  "unsafe Mac pressure or capacity")
-        live = _peaks(_ROOT, peak)
+        live = _peaks(_ROOT, peak, owner)
         _require(helper["available"](sample, live, need) is True,
                  "insufficient Mac capacity")
         _require(_swapouts(cmd) == before, "Mac swap activity")

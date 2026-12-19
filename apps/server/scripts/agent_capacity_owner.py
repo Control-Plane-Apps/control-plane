@@ -131,7 +131,9 @@ def revoke(directory, target):
 def validate(config, target, now):
     require(all(config[k] == target[k] for k in IDENTITY), "owner identity changed")
     start, end = config["sampledAt"], config["expiresAt"]
-    require(type(start) is int and type(end) is int and start <= now < end <= start + 6000,
+    # Mac cycles include a 2 s iostat sample, so they get a longer lifetime.
+    ttl = 12000 if target["machine"] in ("Mac16,1", "Mac14,3") else 6000
+    require(type(start) is int and type(end) is int and start <= now < end <= start + ttl,
             "owner decision expired")
     require(config["hold"] is None, "owner hold")
     allowed = set()
