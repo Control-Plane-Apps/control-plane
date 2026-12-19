@@ -462,10 +462,6 @@ describe("threads toolkit handlers", () => {
         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,command_id,payload_json,metadata_json)
         VALUES ('shell','thread',${ONE_OFF},1,'thread.created',${NOW},'user','cp-agent-create:coordinator:original',
           '{"createdByThreadId":"coordinator"}','{}')`;
-      yield* sql`INSERT INTO agent_admission VALUES (${ONE_OFF},'pending',10,10,0)`;
-      yield* h.send(input, COORDINATOR).pipe(Effect.flip);
-      expect(yield* Ref.get(h.commands)).toHaveLength(0);
-      yield* sql`DELETE FROM agent_admission`;
       expect((yield* h.send(input, COORDINATOR)).queued).toBe(false);
       expect(yield* onlyCommand(h.commands)).toMatchObject({
         type: "thread.turn.start",

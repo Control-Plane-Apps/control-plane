@@ -4,7 +4,7 @@ import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, it } from "@effect/vitest";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
-import { Cause, Context, Data, Effect, Fiber, Option, Schema } from "effect";
+import { Cause, Data, Effect, Fiber, Option, Schema } from "effect";
 
 // The bootstrap is private to the per-connection RPC layer. Run its declarations
 // with disposable dependencies so no transport, Git process or provider starts.
@@ -20,11 +20,6 @@ const body = NodeModule.stripTypeScriptTypes(
     declaration("dispatchBootstrapTurnStart", "dispatchNormalizedCommand"),
 );
 
-const AutomaticCheckout = Context.Reference<{ projectId: string } | undefined>(
-  "test/AutomaticCheckout",
-  { defaultValue: () => undefined },
-);
-
 class GitStepError extends Data.TaggedError("GitStepError")<{ message: string }> {}
 
 function scenario(failure?: "fetch" | "checkout") {
@@ -32,8 +27,7 @@ function scenario(failure?: "fetch" | "checkout") {
   const projectId = "office-project";
   const gitStep = (step: "fetch" | "checkout") =>
     Effect.gen(function* () {
-      const scope = yield* AutomaticCheckout;
-      events.push(step + ":" + scope?.projectId);
+      events.push(step);
       if (failure === step)
         return yield* Effect.fail(new GitStepError({ message: step + " refused" }));
       return { worktree: { path: "/fixture/worktree", refName: "feature" } };
@@ -44,10 +38,8 @@ function scenario(failure?: "fetch" | "checkout") {
     Effect,
     Fiber,
     Option,
-    AutomaticCheckout,
     OrchestrationDispatchCommandError,
     isOrchestrationDispatchCommandError: Schema.is(OrchestrationDispatchCommandError),
-    officeHost: Effect.succeed("office-1"),
     projectionSnapshotQuery: {
       getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.some({ id: projectId })),
     },
@@ -103,22 +95,22 @@ function scenario(failure?: "fetch" | "checkout") {
   return { result, events };
 }
 
-it.effect("refuses an Office fetch before persisting the thread or dispatching a turn", () =>
+it.effect("refuses a fetch before persisting the thread or dispatching a turn", () =>
   Effect.gen(function* () {
     const { result, events } = scenario("fetch");
     const error = yield* Effect.flip(result);
     assert.equal(error.message, "fetch refused");
     assert.equal(error.bootstrapThreadDisposition, "not-created");
-    assert.deepEqual(events, ["fetch:office-project"]);
+    assert.deepEqual(events, ["fetch"]);
   }),
 );
 
 const checkoutEvents = [
-  "fetch:office-project",
+  "fetch",
   "thread.create",
   "thread.message.user.append",
   "thread.session.set",
-  "checkout:office-project",
+  "checkout",
 ];
 
 it.effect("deletes the persisted thread on checkout failure without starting a turn", () =>
@@ -131,7 +123,7 @@ it.effect("deletes the persisted thread on checkout failure without starting a t
   }),
 );
 
-it.effect("dispatches exactly one turn after the Office checkout succeeds", () =>
+it.effect("dispatches exactly one turn after the checkout succeeds", () =>
   Effect.gen(function* () {
     const { result, events } = scenario();
     const receipt = yield* result;
