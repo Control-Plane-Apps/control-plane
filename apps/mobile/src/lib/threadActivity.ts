@@ -24,6 +24,7 @@ import {
   normalizeCompactToolLabel,
   omitSupersededLifecycleMarkers,
   resolveWorkEntryToolPresentation,
+  singleEntryUsesSummaryLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
@@ -31,6 +32,7 @@ import {
   workEntryIndicatesToolSuccess,
   workLogEntryIsToolLike,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
   type WorkLogToolLifecycleStatus,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
@@ -69,6 +71,7 @@ export interface ThreadFeedActivity {
     | "globe"
     | "hammer"
     | "message"
+    | "search"
     | "warning"
     | "wrench"
     | "zap";
@@ -171,12 +174,9 @@ export type ThreadFeedEntry =
       readonly toolSurface?: WorkLogEntry["toolSurface"];
       readonly toolIcon?: WorkLogEntry["toolIcon"];
       readonly summaryToolIcon?:
-        | "browser"
-        | "device"
-        | "t3-code"
-        | "pull-request"
-        | "message-circle"
-        | "brain";
+        | WorkEntryToolPresentation["icon"]
+        /** Thinking and Thought rows: text only, no icon. */
+        | "none";
       readonly hasFailure: boolean;
       readonly live: boolean;
       readonly shimmer: boolean;
@@ -980,6 +980,8 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   }
   if (entry.sourceActivityKind === "runtime.warning") return "warning";
   if (entry.toolSurface) return entry.toolSurface;
+  // Grep with a `path` and `rg` commands are searches, not edits or commands.
+  if (toolGroupAction(entry) === "code-search") return "search";
   if (entry.requestKind === "command") return "command";
   if (entry.requestKind === "file-read") return "eye";
   if (entry.requestKind === "file-change") return "edit";
@@ -1207,6 +1209,9 @@ function workEntryHeading(workEntry: WorkLogEntry): string {
 function singleToolCallLabel(activity: ThreadFeedActivity): string {
   const presentation = resolveWorkEntryToolPresentation(activity.workEntry, "completed");
   if (presentation) return presentation.displayName;
+  if (singleEntryUsesSummaryLabel(activity.workEntry)) {
+    return summarizeToolGroup([activity.workEntry]);
+  }
   const command = activity.workEntry.command?.trim();
   return command || activity.summary;
 }
@@ -1995,7 +2000,7 @@ function appendMixedActivityRun(
       : (toolSummary?.summary ?? `Thought${thoughtCount > 1 ? ` (×${thoughtCount})` : ""}`),
     summaryKind: toolSummary?.summaryKind ?? "other",
     ...(thinking || !toolSummary
-      ? { summaryToolIcon: "brain" as const }
+      ? { summaryToolIcon: "none" as const }
       : {
           ...(toolSummary.toolSurface ? { toolSurface: toolSummary.toolSurface } : {}),
           ...(toolSummary.toolIcon ? { toolIcon: toolSummary.toolIcon } : {}),
@@ -2247,11 +2252,15 @@ function appendToolGroupRows(
     latestActivity.workEntry.toolSurface ??
     activities.findLast((activity) => activity.workEntry.toolSurface !== undefined)?.workEntry
       .toolSurface;
+  // Browser groups always draw the Browser glyph, never a page favicon.
   const groupToolIcon =
-    primarySourceIcon ??
-    latestActivity.workEntry.toolIcon ??
-    activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
-      .toolIcon;
+    groupToolSurface === "browser" ||
+    activities.every((activity) => toolGroupAction(activity.workEntry) === "browser")
+      ? undefined
+      : (primarySourceIcon ??
+        latestActivity.workEntry.toolIcon ??
+        activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
+          .toolIcon);
   const summaryToolIcon = live
     ? resolveWorkEntryToolPresentation(latestActivity.workEntry)?.icon
     : singleActivity !== null &&

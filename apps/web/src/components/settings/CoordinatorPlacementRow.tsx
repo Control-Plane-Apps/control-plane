@@ -50,7 +50,7 @@ export function CoordinatorPlacementRow({
             run={run}
           />
         ) : (
-          <span className="text-sm text-muted-foreground">
+          <span className="text-sm text-settings-muted">
             Connect to this environment to check placement.
           </span>
         )

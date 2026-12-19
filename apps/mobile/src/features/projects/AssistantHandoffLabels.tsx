@@ -2,7 +2,7 @@ import type { AgentMessagePresentation } from "@t3tools/client-runtime/state/ass
 import { formatScheduledMessageTime } from "@t3tools/client-runtime/state/schedules";
 import { Pressable, View, type ColorValue } from "react-native";
 
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import type { AssistantFeedTimeline } from "./useAssistantThreadView";
@@ -54,7 +54,7 @@ export function ScheduledRunLabel(props: {
   const time = formatScheduledMessageTime(props.at, new Date());
   return (
     <View className="mb-1 max-w-[80%] flex-row items-center gap-1.5 pr-1">
-      <SymbolView name="clock" size={12} tintColor={props.iconColor} />
+      <AppGlyph name="schedule" size={14} color={props.iconColor} />
       <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
         {["Scheduled", props.name, time].filter((part) => part.length > 0).join(" · ")}
       </Text>

@@ -86,23 +86,16 @@ async function openSettings() {
   expect(renderer!.root.findByType(IntegrationsSettingsPanel)).toBeDefined();
 }
 
-describe("Integrations browser discovery", () => {
-  it("does not scan browser files when entering or revisiting settings", async () => {
-    await openSettings();
-    expect(listBrowserImportSources).not.toHaveBeenCalled();
-
-    await act(() => renderer?.unmount());
-    await openSettings();
-    expect(listBrowserImportSources).not.toHaveBeenCalled();
-  });
-
-  it("places device settings directly after browser settings", async () => {
+describe("Integrations page", () => {
+  it("leaves the browser rows to Settings > Browser", async () => {
     await openSettings();
     const sections = renderer!.root
       .findAll((node) => node.type === "section")
       .map((node) => node.props.id)
       .filter(Boolean);
-    expect(sections.indexOf("devices")).toBeGreaterThan(sections.indexOf("browser"));
+    expect(sections).toContain("devices");
+    expect(sections).not.toContain("browser");
+    expect(listBrowserImportSources).not.toHaveBeenCalled();
   });
 });
 

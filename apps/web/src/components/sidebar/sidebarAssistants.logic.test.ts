@@ -10,6 +10,7 @@ import {
   groupAgentRowsByManager,
   orderAssistantModels,
   orderAssistantsByPreference,
+  resolveThreadManagerId,
   selectableThreadKeys,
   settleableSelection,
   visibleManagerWorkers,
@@ -251,6 +252,42 @@ describe("groupAgentRowsByManager", () => {
     ]);
     const cycle = groupAgentRowsByManager(rows(reply("x", "y"), reply("y", "x")), coordinator);
     expect(cycle.rows.map((row) => row.thread.id)).toEqual(["x", "y"]);
+  });
+});
+
+describe("resolveThreadManagerId", () => {
+  const shells = new Map(
+    [
+      thread("m", { createdByThreadId: ThreadId.make("coord") }),
+      thread("w", { createdByThreadId: ThreadId.make("m") }),
+      thread("ww", { createdByThreadId: ThreadId.make("w") }),
+      thread("solo"),
+      thread("other", { projectId: ProjectId.make("elsewhere") }),
+      thread("stranger", { createdByThreadId: ThreadId.make("other") }),
+      thread("orphan", { createdByThreadId: ThreadId.make("gone") }),
+      thread("x", { createdByThreadId: ThreadId.make("y") }),
+      thread("y", { createdByThreadId: ThreadId.make("x") }),
+    ].map((shell) => [shell.id, shell] as const),
+  );
+  const managerOf = (id: string) =>
+    resolveThreadManagerId({
+      threadId: ThreadId.make(id),
+      projectId: "personal",
+      coordinatorId: ThreadId.make("coord"),
+      readShell: (threadId) => shells.get(threadId) ?? null,
+    });
+
+  it("names the top manager, never the coordinator", () => {
+    expect(managerOf("w")).toBe("m");
+    expect(managerOf("ww")).toBe("m");
+    expect(managerOf("m")).toBeNull();
+    expect(managerOf("solo")).toBeNull();
+  });
+
+  it("skips creators in another Project, unloaded creators and cycles", () => {
+    expect(managerOf("stranger")).toBeNull();
+    expect(managerOf("orphan")).toBeNull();
+    expect(managerOf("x")).toBeNull();
   });
 });
 

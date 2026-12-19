@@ -88,7 +88,9 @@ import {
   resolveComposerProviderSelection,
   shouldEnvironmentExpandComposerChrome,
   threadShellHasStarted,
+  type ChatConnectionNotice,
 } from "../ChatView.logic";
+import { ChatConnectionNoticeLine } from "./ChatConnectionNotice";
 import {
   dataTransferHasComposerMention,
   makeComposerMentionDragHandlers,
@@ -1098,6 +1100,10 @@ export interface ChatComposerProps {
   } | null;
   /** The reconnect warning grace has elapsed for the active environment. */
   environmentReconnectGraceElapsed: boolean;
+  /** Reconnecting or offline line in the empty composer; null while connected. */
+  connectionNotice?: ChatConnectionNotice | null | undefined;
+  /** Retries the thread's machine; clicking a reconnect notice calls it. */
+  onRetryConnection?: (() => void) | undefined;
 
   // Pending approvals / inputs
   activePendingApproval: PendingApproval | null;
@@ -1250,6 +1256,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree,
     environmentUnavailable,
     environmentReconnectGraceElapsed,
+    connectionNotice = null,
+    onRetryConnection,
     activePendingApproval,
     pendingApprovals,
     pendingUserInputs,
@@ -6417,6 +6425,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onPageScrollRelease={onPageScrollRelease}
                     onCitationSubmitAndSend={submitCitationAndSend}
                     onPaste={onComposerPaste}
+                    {...(connectionNotice && !isComposerApprovalState && !activePendingProgress
+                      ? {
+                          placeholderAccessory: (
+                            <ChatConnectionNoticeLine
+                              notice={connectionNotice}
+                              onRetry={onRetryConnection}
+                            />
+                          ),
+                        }
+                      : {})}
                     placeholder={
                       isComposerApprovalState
                         ? "Resolve this approval request to continue"

@@ -15,7 +15,7 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 
 // Fork-owned. Quote-reply in the thread feed: swipe a message right (or pick
@@ -169,12 +169,7 @@ export function QuoteReplySwipeRow(props: {
         importantForAccessibility="no-hide-descendants"
       >
         <View className="size-8 items-center justify-center rounded-full bg-secondary">
-          <SymbolView
-            name="arrowshape.turn.up.left"
-            size={14}
-            tintColor={props.iconColor}
-            type="monochrome"
-          />
+          <AppGlyph name="reply" size={16} color={props.iconColor} />
         </View>
       </Animated.View>
       <GestureDetector gesture={gesture}>

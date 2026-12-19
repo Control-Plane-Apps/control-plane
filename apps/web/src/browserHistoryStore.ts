@@ -387,6 +387,18 @@ export function useThreadRecentHistory(
   );
 }
 
+/**
+ * Forgets every visited page (Settings > Browser > Clear browsing data).
+ * Thread-to-project links stay so new visits keep landing in the right list.
+ */
+export function clearBrowserHistory(): void {
+  useBrowserHistoryStore.setState({
+    byProjectKey: {},
+    pendingVisitsByThreadKey: {},
+    pendingTitlesByThreadKey: {},
+  });
+}
+
 export function resetBrowserHistoryForTests(): void {
   useBrowserHistoryStore.setState({
     byProjectKey: {},

@@ -22,6 +22,8 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
 import { agentMachinesErrorMessage } from "./AgentMachinesSettings.logic";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { SettingsPillMeta } from "./SettingsControls";
+import { ChevronDownIcon } from "~/icons";
 
 const isAccountList = Schema.is(ClaudeAccountList);
 
@@ -48,7 +50,7 @@ export function ClaudeAccountChoice({
   return (
     <div className="min-w-0">
       {!current && (
-        <p className="mb-1 text-xs [overflow-wrap:anywhere]">
+        <p className="mb-1 text-[13px] leading-[18px] text-settings-muted [overflow-wrap:anywhere]">
           {choices
             .map(
               ({ role, account }) =>
@@ -60,35 +62,53 @@ export function ClaudeAccountChoice({
       <Tooltip>
         <TooltipTrigger
           render={
-            <select
-              value={current?.id ?? ""}
-              disabled={readOnly || plans.pending}
-              data-provider-usage-control=""
-              aria-label="Claude account for all work"
-              className="h-[42px] w-full min-w-0 cursor-pointer truncate rounded-lg border border-input bg-background px-2 text-[13px] font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 @min-[671px]/providers:h-[34px]"
-              onChange={(event) => {
-                void plans.select(event.currentTarget.value);
-              }}
-            >
-              {!current && (
-                <option value="" disabled>
-                  Choose for Assistant and Projects
-                </option>
-              )}
-              {accounts.map((account) => {
-                const label =
-                  account.label + " · " + quotaLabel(account, Boolean(plans.error), "compact");
-                return (
-                  <option
-                    key={account.id}
-                    value={account.id}
-                    disabled={account.signInState === "signedOut"}
-                  >
-                    {label}
+            // Settings-Providers: a filled pill "<account> <muted quota left>".
+            // A transparent native select covers it, so choosing keeps the
+            // platform picker and keyboard behaviour.
+            <span className="relative inline-flex h-8 max-w-full min-w-0 items-center gap-[7px] rounded-2xl bg-settings-pill pr-2.5 pl-3.5 text-sm leading-5 text-foreground has-focus-visible:ring-2 has-focus-visible:ring-ring has-disabled:opacity-60 hover:bg-settings-pill-hover">
+              <span aria-hidden className="min-w-0 truncate tabular-nums">
+                {current ? (
+                  <>
+                    {current.label}{" "}
+                    <SettingsPillMeta>
+                      {quotaLabel(current, Boolean(plans.error), "compact")}
+                    </SettingsPillMeta>
+                  </>
+                ) : (
+                  <SettingsPillMeta>Choose account</SettingsPillMeta>
+                )}
+              </span>
+              <ChevronDownIcon aria-hidden className="size-3.5 shrink-0 text-settings-muted" />
+              <select
+                value={current?.id ?? ""}
+                disabled={readOnly || plans.pending}
+                data-provider-usage-control=""
+                aria-label="Claude account for all work"
+                className="absolute inset-0 size-full cursor-pointer appearance-none rounded-2xl opacity-0 disabled:cursor-not-allowed"
+                onChange={(event) => {
+                  void plans.select(event.currentTarget.value);
+                }}
+              >
+                {!current && (
+                  <option value="" disabled>
+                    Choose for Assistant and Projects
                   </option>
-                );
-              })}
-            </select>
+                )}
+                {accounts.map((account) => {
+                  const label =
+                    account.label + " · " + quotaLabel(account, Boolean(plans.error), "compact");
+                  return (
+                    <option
+                      key={account.id}
+                      value={account.id}
+                      disabled={account.signInState === "signedOut"}
+                    >
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+            </span>
           }
         />
         <TooltipPopup className="max-w-80">
@@ -136,7 +156,10 @@ export function ClaudeAccountRow({
     <>
       <ClaudeAccountChoice plans={plans} readOnly={readOnly} />
       {plans.error && (
-        <div role="alert" className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+        <div
+          role="alert"
+          className="pt-1 text-[13px] leading-[18px] text-settings-muted [overflow-wrap:anywhere]"
+        >
           {plans.error}{" "}
           <button type="button" className="underline" onClick={() => void plans.refresh()}>
             Refresh accounts

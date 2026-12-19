@@ -132,6 +132,20 @@
   --bad: #d93636;
   --bad-text: #b32525;
   --bad-surface: #fcebeb;
+  /* Settings pages (Settings-*.dc.html, 2026-12-18): flat rows on hairline
+     dividers, 32px filled pills, blue switches. Scoped to settings so the
+     app-wide controls keep their tokens. */
+  --settings-divider: #ededed;
+  --settings-pill: #f3f3f3;
+  --settings-pill-hover: #ebebeb;
+  --settings-search: #f0f0f0;
+  --settings-accent: #1f6feb;
+  --settings-switch-off: #dcdcdc;
+  --settings-outline: rgba(0, 0, 0, 0.12);
+  --settings-muted: #8e8f90;
+  --settings-secondary: #6a6b6d;
+  --settings-nav-label: #47484b;
+  --settings-danger: #c93030;
   /* Diff panel (Desk-Agent): row tints and +/- text. */
   --diff-addition-bg: #e9f6ec;
   --diff-deletion-bg: #fceeee;
@@ -188,7 +202,7 @@
   --link-hover: #82b2ff;
   --dot-working: #b4b4b4;
   --dot-done: #5b9bff;
-  --shimmer-band: #c6c6c7;
+  --shimmer-band: #ffffff;
   --skeleton: #262626;
   --skeleton-highlight: #333333;
   --you: #ececed;
@@ -203,6 +217,17 @@
   --bad: #ff6363;
   --bad-text: #ff8a8a;
   --bad-surface: #361b1c;
+  --settings-divider: #2a2a2a;
+  --settings-pill: #2a2a2a;
+  --settings-pill-hover: #333333;
+  --settings-search: #202020;
+  --settings-accent: #3b82f6;
+  --settings-switch-off: #454545;
+  --settings-outline: rgba(255, 255, 255, 0.16);
+  --settings-muted: #9a9a9b;
+  --settings-secondary: #a6a6a7;
+  --settings-nav-label: #d0d0d1;
+  --settings-danger: #ff7b7b;
   --diff-addition-bg: #14291b;
   --diff-deletion-bg: #331a1b;
   color-scheme: dark;

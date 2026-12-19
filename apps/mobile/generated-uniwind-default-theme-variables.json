@@ -103,7 +103,13 @@
     "--color-skeleton": "#ebebeb",
     "--color-skeleton-highlight": "#f7f7f7",
     "--color-new-messages-dot": "#1f6feb",
-    "--color-shimmer-base": "#8e8e8e"
+    "--color-shimmer-base": "#8e8e8e",
+    "--color-settings-page": "#f7f7f7",
+    "--color-settings-section-title": "#6e6e6e",
+    "--color-settings-card-border": "rgba(0, 0, 0, 0.07)",
+    "--color-settings-chevron": "#b4b4b4",
+    "--color-settings-accent": "#1f6feb",
+    "--color-settings-control-off": "#e3e3e4"
   },
   "dark": {
     "--color-screen": "#0d0d0d",
@@ -204,11 +210,17 @@
     "--color-link": "#82b2ff",
     "--color-dot-working": "#b4b4b4",
     "--color-dot-done": "#5b9bff",
-    "--color-shimmer-band": "#c6c6c7",
+    "--color-shimmer-band": "#ffffff",
     "--color-row-selected": "#2a2a2a",
     "--color-skeleton": "#262626",
     "--color-skeleton-highlight": "#333333",
     "--color-new-messages-dot": "#5b9bff",
-    "--color-shimmer-base": "#8a8a8a"
+    "--color-shimmer-base": "#8a8a8a",
+    "--color-settings-page": "#0d0d0d",
+    "--color-settings-section-title": "#a3a3a3",
+    "--color-settings-card-border": "rgba(255, 255, 255, 0.09)",
+    "--color-settings-chevron": "#5d5d5d",
+    "--color-settings-accent": "#5b9bff",
+    "--color-settings-control-off": "#2a2a2a"
   }
 }

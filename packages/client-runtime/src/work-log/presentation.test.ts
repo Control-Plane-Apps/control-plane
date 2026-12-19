@@ -7,10 +7,12 @@ import {
   extractCommandOutputText,
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
+  singleEntryUsesSummaryLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
   type WorkLogPresentationEntry,
+  workEntryRowToolIcon,
   workEntryViewedImagePath,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
@@ -230,7 +232,7 @@ describe("resolveWorkEntryToolPresentation", () => {
   it.each([
     ["cplane_preview_click", { displayName: "Clicked in the preview browser", icon: "browser" }],
     ["t3-code_preview_click", { displayName: "Clicked in the preview browser", icon: "browser" }],
-    ["cplane_cp_thread_send", { displayName: "messaged agent", icon: "message-circle" }],
+    ["cplane_cp_thread_send", { displayName: "Messaged an agent", icon: "agent-messages" }],
   ])("recognizes OpenCode's %s tool title, which carries no server field", (tool, expected) => {
     expect(
       resolveWorkEntryToolPresentation({
@@ -317,8 +319,8 @@ describe("resolveWorkEntryToolPresentation", () => {
       "Stopped recording the preview browser",
     ],
     ["t3_thread_read", "Reading a Control Plane thread", "Read a Control Plane thread"],
-    ["t3_thread_send", "messaging agent", "messaged agent"],
-    ["cp_thread_send", "messaging agent", "messaged agent"],
+    ["t3_thread_send", "Messaging an agent", "Messaged an agent"],
+    ["cp_thread_send", "Messaging an agent", "Messaged an agent"],
     ["cp_agent_list", "Listing agents", "Listed agents"],
     ["cp_agent_read", "Reading an agent", "Read an agent"],
     ["cp_schedule_list", "Listing schedules", "Listed schedules"],
@@ -355,7 +357,7 @@ describe("resolveWorkEntryToolPresentation", () => {
             },
           },
         })?.displayName,
-      ).toBe("messaged Coordinator");
+      ).toBe("Messaged Coordinator");
       expect(
         resolveWorkEntryToolPresentation({
           label,
@@ -363,8 +365,8 @@ describe("resolveWorkEntryToolPresentation", () => {
           toolData: { arguments: { threadId: "5f13b410-5497-44d6-af9c-6bfad3804593" } },
         }),
       ).toEqual({
-        displayName: "messaged agent",
-        icon: "message-circle",
+        displayName: "Messaged an agent",
+        icon: "agent-messages",
         linkThreadId: "5f13b410-5497-44d6-af9c-6bfad3804593",
       });
     },
@@ -416,7 +418,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         toolLifecycleStatus: "completed",
         toolData,
       });
-      expect(presentation).toMatchObject({ displayName: "messaged Sales" });
+      expect(presentation).toMatchObject({ displayName: "Messaged Sales" });
       expect(presentation?.linkThreadId).toBe(ThreadId.make(targetThreadId));
     });
 
@@ -444,7 +446,7 @@ describe("resolveWorkEntryToolPresentation", () => {
       });
       expect(presentation).toEqual({
         displayName: "Failed to message Sales",
-        icon: "message-circle",
+        icon: "agent-messages",
       });
     });
   });
@@ -524,7 +526,7 @@ describe("resolveWorkEntryToolPresentation", () => {
         toolLifecycleStatus: "completed",
         toolData: { server, tool, arguments: { threadTitle: "Reviewer" } },
       }),
-    ).toEqual({ displayName: "messaged Reviewer", icon: "message-circle" });
+    ).toEqual({ displayName: "Messaged Reviewer", icon: "agent-messages" });
   });
 
   it("does not brand unknown tools or another server's matching tool name", () => {
@@ -567,9 +569,8 @@ describe("browser group summaries", () => {
       ...browserEntry,
       toolCallId: `browser-${index}`,
     }));
-    expect(summarizeToolGroup(entries)).toBe(
-      `Used browser ${count} ${count === 1 ? "time" : "times"}`,
-    );
+    // Icons board: "Used the browser", no count.
+    expect(summarizeToolGroup(entries)).toBe("Used the browser");
     expect(toolGroupSummaryKind(entries)).toBe("browser");
   });
 
@@ -578,7 +579,7 @@ describe("browser group summaries", () => {
       ...Array.from({ length: 4 }, () => commandEntry),
       ...Array.from({ length: 15 }, () => browserEntry),
     ];
-    expect(summarizeToolGroup(entries)).toBe("Ran 4 commands and used browser 15 times");
+    expect(summarizeToolGroup(entries)).toBe("Ran 4 commands and used the browser");
     expect(toolGroupSummaryKind(entries)).toBe("mixed");
   });
 
@@ -592,7 +593,7 @@ describe("browser group summaries", () => {
           toolData: { server: "t3-code", tool: "task_status" },
         },
       ]),
-    ).toBe("Used browser 1 time, ran 1 command, and used 1 tool");
+    ).toBe("Used the browser, ran 1 command, and used 1 tool");
   });
 
   it("recognizes Claude browser identity without treating script metadata as a shell command", () => {
@@ -604,7 +605,7 @@ describe("browser group summaries", () => {
           toolData: { toolName: "mcp__t3_code__preview_evaluate" },
         },
       ]),
-    ).toBe("Used browser 1 time");
+    ).toBe("Used the browser");
   });
 
   it("keeps foreign tools and web searches out of the browser count", () => {
@@ -618,12 +619,12 @@ describe("browser group summaries", () => {
         },
         { label: "Search", tone: "tool", itemType: "web_search" },
       ]),
-    ).toBe("Used browser 1 time, used 1 tool, and searched the web 1 time");
+    ).toBe("Used the browser, used 1 tool, and searched the web");
   });
 
   it("keeps browser screenshots in the browser count while preserving their image path", () => {
     const entry = { ...browserEntry, viewedImagePath: "/workspace/page.png" };
-    expect(summarizeToolGroup([entry])).toBe("Used browser 1 time");
+    expect(summarizeToolGroup([entry])).toBe("Used the browser");
     expect(workEntryViewedImagePath(entry)).toBe("/workspace/page.png");
   });
 });
@@ -916,5 +917,163 @@ describe("device group summaries", () => {
         },
       ]),
     ).toBe("Used 1 tool");
+  });
+});
+
+describe("Icons board row labels (screenshot pass 5)", () => {
+  const threadId = "5f13b410-5497-44d6-af9c-6bfad3804593";
+
+  it("names a peer messaged by id from the result's threadTitle, capitalised", () => {
+    const toolData = {
+      toolName: "mcp__cplane__cp_thread_send",
+      input: { threadId },
+      result: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ threadId, threadTitle: "manager: ChatGPT look phase 2" }),
+          },
+        ],
+      },
+    };
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "MCP tool call",
+        toolLifecycleStatus: "completed",
+        toolData,
+      })?.displayName,
+    ).toBe("Messaged manager: ChatGPT look phase 2");
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "MCP tool call",
+        toolLifecycleStatus: "inProgress",
+        toolData,
+      })?.displayName,
+    ).toBe("Messaging manager: ChatGPT look phase 2");
+  });
+
+  it("reads a structured threadTitle and ignores a cut-off or opaque one", () => {
+    const resolve = (result: unknown) =>
+      resolveWorkEntryToolPresentation({
+        label: "mcp__cplane__cp_thread_send",
+        toolLifecycleStatus: "completed",
+        toolData: { input: { threadId }, result },
+      })?.displayName;
+    expect(resolve({ structuredContent: { threadId, threadTitle: "Site" } })).toBe("Messaged Site");
+    expect(
+      resolve({ content: `{"threadId":"${threadId}","threadTitle":"Quarterly vendor renewa…` }),
+    ).toBe("Messaged an agent");
+    expect(resolve({ structuredContent: { threadId, threadTitle: threadId } })).toBe(
+      "Messaged an agent",
+    );
+  });
+
+  it("treats a Claude Grep call with a path as a code search, not an edit", () => {
+    const grep: WorkLogPresentationEntry = {
+      label: "Tool call",
+      toolTitle: "Tool call",
+      tone: "tool",
+      itemType: "dynamic_tool_call",
+      detail: 'Grep: {"pattern":"settings-row","path":"apps/web/src"}',
+      changedFiles: ["apps/web/src"],
+      toolData: { toolName: "Grep", input: { pattern: "settings-row", path: "apps/web/src" } },
+    };
+    expect(toolGroupAction(grep)).toBe("code-search");
+    expect(toolGroupSummaryKind([grep])).toBe("code-search");
+    expect(summarizeToolGroup([grep])).toBe("Searched code");
+    expect(singleEntryUsesSummaryLabel(grep)).toBe(true);
+  });
+
+  it.each([
+    'rg -n "settings-row" apps/web/src',
+    "/bin/zsh -lc 'rg --files apps/web'",
+    "grep -rn foo src",
+    "git grep -n foo",
+  ])("classifies %s as a code search before a command", (command) => {
+    const entry: WorkLogPresentationEntry = {
+      label: "Command run",
+      tone: "tool",
+      itemType: "command_execution",
+      command,
+    };
+    expect(toolGroupAction(entry)).toBe("code-search");
+    expect(summarizeToolGroup([entry])).toBe("Searched code");
+  });
+
+  it("keeps other commands as commands", () => {
+    const entry: WorkLogPresentationEntry = {
+      label: "Command run",
+      tone: "tool",
+      itemType: "command_execution",
+      command: "pnpm test",
+    };
+    expect(toolGroupAction(entry)).toBe("command");
+    expect(singleEntryUsesSummaryLabel(entry)).toBe(false);
+  });
+
+  it("uses the board's labels for edits, web searches and the browser", () => {
+    const edit: WorkLogPresentationEntry = {
+      label: "File change",
+      tone: "tool",
+      itemType: "file_change",
+      changedFiles: ["a.ts", "b.ts"],
+    };
+    expect(summarizeToolGroup([edit])).toBe("Edited 2 files");
+    expect(summarizeToolGroup([{ ...edit, changedFiles: ["a.ts"] }])).toBe("Edited 1 file");
+    const web: WorkLogPresentationEntry = {
+      label: "Web search",
+      tone: "tool",
+      itemType: "web_search",
+    };
+    expect(summarizeToolGroup([web, web])).toBe("Searched the web");
+    expect(singleEntryUsesSummaryLabel(web)).toBe(true);
+    const browser: WorkLogPresentationEntry = {
+      label: "mcp__cplane__preview_snapshot",
+      tone: "tool",
+      itemType: "mcp_tool_call",
+    };
+    expect(summarizeToolGroup([browser, browser])).toBe("Used the browser");
+  });
+
+  it("labels gh pr create as opening a pull request and keeps link_pull_request as a link", () => {
+    const open: WorkLogPresentationEntry = {
+      label: "Command run",
+      tone: "tool",
+      itemType: "command_execution",
+      command: 'gh pr create --title "Restyle settings" --body x',
+    };
+    expect(toolGroupAction(open)).toBe("open-pr");
+    expect(summarizeToolGroup([open])).toBe("Opened a pull request");
+    expect(singleEntryUsesSummaryLabel(open)).toBe(true);
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "mcp__cplane__link_pull_request",
+        toolLifecycleStatus: "completed",
+        toolData: { input: { url: "https://github.com/o/r/pull/251" } },
+      })?.displayName,
+    ).toBe("Linked PR #251");
+  });
+
+  it("draws the browser glyph instead of a page favicon on browser rows", () => {
+    const favicon = { _tag: "website", pageUrl: "http://localhost:5173/" } as const;
+    expect(
+      workEntryRowToolIcon({
+        label: "mcp__cplane__preview_navigate",
+        tone: "tool",
+        itemType: "mcp_tool_call",
+        toolIcon: favicon,
+      }),
+    ).toBeUndefined();
+    expect(
+      workEntryRowToolIcon({
+        label: "Browser",
+        tone: "tool",
+        toolSurface: "browser",
+        toolIcon: favicon,
+      }),
+    ).toBeUndefined();
+    expect(workEntryRowToolIcon({ label: "Slack", tone: "tool", toolIcon: favicon })).toEqual(
+      favicon,
+    );
   });
 });

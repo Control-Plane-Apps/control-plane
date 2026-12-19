@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   scrollToSettingsTarget,
+  SettingsAdvancedFooter,
+  SettingsPageHeader,
   SettingsRow,
+  SettingsSection,
   SettingsSearchTargetProvider,
   SettingsUnavailableGroup,
 } from "./settingsLayout";
@@ -21,8 +24,64 @@ describe("unavailable settings", () => {
     );
 
     expect(markup).toContain("Only available in the desktop app.");
-    expect(markup).toContain("border-border/60");
+    expect(markup).toContain("text-settings-muted");
     expect(markup).toContain("[&amp;_h3]:opacity-64");
+  });
+});
+
+describe("settings primitives", () => {
+  it("renders sections as flat rows on hairlines, without a card", () => {
+    const markup = renderToStaticMarkup(
+      <SettingsSection title="Behavior">
+        <SettingsRow title="Open at login" />
+      </SettingsSection>,
+    );
+
+    expect(markup).toContain("border-b border-settings-divider pb-2");
+    expect(markup).toContain("[&amp;&gt;*]:border-b");
+    expect(markup).toContain("min-h-[60px]");
+    expect(markup).not.toContain("rounded-xl");
+    expect(markup).not.toContain("bg-card");
+  });
+
+  it("draws a top rule for a section without a visible heading", () => {
+    const markup = renderToStaticMarkup(
+      <SettingsSection title="Project" hideTitle>
+        <SettingsRow title="Name" />
+      </SettingsSection>,
+    );
+
+    expect(markup).toContain('<h2 class="sr-only">Project</h2>');
+    expect(markup).toContain("border-t border-settings-divider");
+  });
+
+  it("renders the page header with its control cluster", () => {
+    const markup = renderToStaticMarkup(
+      <SettingsPageHeader title="General" actions={<button type="button">All Projects</button>} />,
+    );
+
+    expect(markup).toContain("text-[26px] leading-[34px] font-normal");
+    expect(markup).toContain(">General</h1>");
+    expect(markup).toContain("All Projects");
+  });
+
+  it("only renders advanced rows once the footer is open", () => {
+    const closed = renderToStaticMarkup(
+      <SettingsAdvancedFooter trailing={<span>Restore device defaults</span>}>
+        <p>Advanced row</p>
+      </SettingsAdvancedFooter>,
+    );
+    const open = renderToStaticMarkup(
+      <SettingsAdvancedFooter open>
+        <p>Advanced row</p>
+      </SettingsAdvancedFooter>,
+    );
+
+    expect(closed).toContain('aria-expanded="false"');
+    expect(closed).toContain("Restore device defaults");
+    expect(closed).not.toContain("Advanced row");
+    expect(open).toContain('aria-expanded="true"');
+    expect(open).toContain("Advanced row");
   });
 });
 

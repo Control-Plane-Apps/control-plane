@@ -58,7 +58,7 @@ export function OpenAtLoginSetting() {
       description={
         state.requiresApproval
           ? "Allow Control Plane in System Settings → General → Login Items to finish turning it on."
-          : "Start Control Plane when you log in, so Project schedules on this computer keep running."
+          : undefined
       }
       control={
         <Switch

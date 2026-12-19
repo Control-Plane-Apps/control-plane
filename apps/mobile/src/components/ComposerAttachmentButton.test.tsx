@@ -4,7 +4,7 @@ import { ComposerAttachmentButton } from "./ComposerAttachmentButton";
 
 let choose: (action: string) => void;
 vi.mock("react-native", () => ({ Platform: { OS: "ios" }, Pressable: () => null }));
-vi.mock("./AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("./AppSymbolGlyph", () => ({ AppGlyph: () => null }));
 vi.mock("./ControlPill", () => ({
   ControlPillMenu: ({
     actions,

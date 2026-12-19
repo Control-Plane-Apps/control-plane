@@ -19,6 +19,10 @@
       "types": "./src/composerPullRequestMatches.ts",
       "import": "./src/composerPullRequestMatches.ts"
     },
+    "./chatGlyphs": {
+      "types": "./src/chatGlyphs.ts",
+      "import": "./src/chatGlyphs.ts"
+    },
     "./projectFavicon": {
       "types": "./src/projectFavicon.ts",
       "import": "./src/projectFavicon.ts"
@@ -342,6 +346,10 @@
     "./usageLimits": {
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
+    },
+    "./usageMeterPick": {
+      "types": "./src/usageMeterPick.ts",
+      "import": "./src/usageMeterPick.ts"
     },
     "./desktopAppControl": {
       "types": "./src/desktopAppControl.ts",

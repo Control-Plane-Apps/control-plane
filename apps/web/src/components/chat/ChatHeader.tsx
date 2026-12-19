@@ -1,6 +1,7 @@
 import {
   type AssistantThreadRole,
   type EnvironmentId,
+  type ScopedThreadRef,
   type ThreadId,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
@@ -27,6 +28,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import type { RemoteOpenMode } from "../../remoteOpen";
 import { useEnvironments } from "../../state/environments";
+import { readThreadShell, useThreadShell } from "../../state/entities";
+import { resolveThreadManagerId } from "../sidebar/sidebarAssistants.logic";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
@@ -42,17 +45,11 @@ import {
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
 import { cn } from "~/lib/utils";
-import { observeVisibleAnimation } from "~/lib/visibleAnimation";
-import type { ChatConnectionNotice } from "../ChatView.logic";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
   activeThreadTitle: string;
-  /** Reconnecting or offline line beside the title; null while connected. */
-  connectionNotice?: ChatConnectionNotice | null | undefined;
-  /** Retries the thread's machine; clicking a reconnect notice calls it. */
-  onRetryConnection?: (() => void) | undefined;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -71,6 +68,8 @@ interface ChatHeaderProps {
   statusOpen?: boolean | undefined;
   /** An agent's Project crumb opens its coordinator instead of a new thread. */
   onOpenCoordinator?: (() => void) | undefined;
+  /** Opens an agent's manager; given, a worker's breadcrumb names its manager. */
+  onOpenManager?: ((threadRef: ScopedThreadRef) => void) | undefined;
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
 }
@@ -120,8 +119,6 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
   activeThreadTitle,
-  connectionNotice,
-  onRetryConnection,
   isServerThread,
   activeProject,
   rightPanelOpen,
@@ -130,6 +127,7 @@ export const ChatHeader = memo(function ChatHeader({
   statusNeedsCountStale = false,
   statusOpen = false,
   onOpenCoordinator,
+  onOpenManager,
   onNewThreadInProject,
   onOpenProjectSettings,
 }: ChatHeaderProps) {
@@ -143,6 +141,19 @@ export const ChatHeader = memo(function ChatHeader({
     () => scopeThreadRef(activeThreadEnvironmentId, activeThreadId),
     [activeThreadEnvironmentId, activeThreadId],
   );
+  // Clean-Desk-1: a worker's breadcrumb reads Project / manager / thread.
+  const activeCreatorId = useThreadShell(onOpenManager ? activeThreadRef : null)?.createdByThreadId;
+  const managerRef = useMemo(() => {
+    if (!activeProject || !activeCreatorId) return null;
+    const managerId = resolveThreadManagerId({
+      threadId: activeThreadId,
+      projectId: activeProject.id,
+      coordinatorId: activeProject.assistant?.coordinatorThreadId ?? null,
+      readShell: (threadId) => readThreadShell(scopeThreadRef(activeThreadEnvironmentId, threadId)),
+    });
+    return managerId === null ? null : scopeThreadRef(activeThreadEnvironmentId, managerId);
+  }, [activeCreatorId, activeProject, activeThreadEnvironmentId, activeThreadId]);
+  const managerTitle = useThreadShell(managerRef)?.title ?? null;
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -315,7 +326,7 @@ export const ChatHeader = memo(function ChatHeader({
             doesn't answer it. */}
         {activeProject && coordinatorProject === null ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -336,7 +347,32 @@ export const ChatHeader = memo(function ChatHeader({
             <WorkspaceBreadcrumbSeparator />
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1">
+        {managerRef && managerTitle !== null && onOpenManager ? (
+          <>
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label={`Open ${managerTitle}`}
+                      onClick={() => onOpenManager(managerRef)}
+                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  }
+                >
+                  <span className="max-w-48 truncate">{managerTitle}</span>
+                </TooltipTrigger>
+                <TooltipPopup side="top">{`Open ${managerTitle}`}</TooltipPopup>
+              </Tooltip>
+            </WorkspaceBreadcrumbItem>
+            <WorkspaceBreadcrumbSeparator />
+          </>
+        ) : null}
+        {/* The current title keeps its room: its content-sized basis and the
+            crumbs' far larger shrink weight mean the project and manager
+            crumbs truncate first on a narrow window. */}
+        <WorkspaceBreadcrumbItem current className="min-w-10 flex-[1_1_auto] gap-1">
           {coordinatorProject ? (
             <CoordinatorCrumb key={activeThreadId} project={coordinatorProject} />
           ) : renamingTitle !== null ? (
@@ -392,9 +428,6 @@ export const ChatHeader = memo(function ChatHeader({
           {isServerThread && coordinatorProject === null ? (
             <ThreadMachineBadge environmentId={activeThreadEnvironmentId} />
           ) : null}
-          {connectionNotice ? (
-            <ChatConnectionNoticeLabel notice={connectionNotice} onRetry={onRetryConnection} />
-          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
@@ -410,60 +443,6 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
-
-/**
- * Loading-Flow's connection line. Reconnecting shimmers and an unreachable
- * machine is plain text, both retry on click; offline never offers a retry.
- */
-function ChatConnectionNoticeLabel({
-  notice,
-  onRetry,
-}: {
-  notice: ChatConnectionNotice;
-  onRetry: (() => void) | undefined;
-}) {
-  const textClassName = "truncate text-[13px] font-normal text-muted-foreground";
-  if (notice.kind === "unreachable" && onRetry) {
-    return (
-      <button
-        type="button"
-        data-chat-connection-notice={notice.kind}
-        aria-label={`${notice.text}. Retry now`}
-        onClick={onRetry}
-        className={cn(
-          "ml-1 min-w-0 shrink cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
-          textClassName,
-        )}
-      >
-        {notice.text}
-      </button>
-    );
-  }
-  if (notice.kind === "reconnecting" && onRetry) {
-    return (
-      <button
-        type="button"
-        data-chat-connection-notice={notice.kind}
-        aria-label={`${notice.text.replace(/…$/u, "")}. Retry now`}
-        onClick={onRetry}
-        className="ml-1 inline-flex min-w-0 shrink cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <span ref={observeVisibleAnimation} className={cn("live-tool-shine", textClassName)}>
-          {notice.text}
-        </span>
-      </button>
-    );
-  }
-  return (
-    <span
-      role="status"
-      data-chat-connection-notice={notice.kind}
-      className={cn("ml-1 min-w-0 shrink", textClassName)}
-    >
-      {notice.text}
-    </span>
-  );
-}
 
 /** Names the machine a thread runs on. Hidden until a second machine is connected. */
 export function ThreadMachineBadge({ environmentId }: { environmentId: EnvironmentId }) {

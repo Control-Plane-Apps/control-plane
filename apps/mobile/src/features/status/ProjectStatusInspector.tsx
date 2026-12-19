@@ -25,8 +25,8 @@ export function ProjectStatusInspector(props: {
       style={{ paddingTop: Math.max(props.headerInset, insets.top) }}
     >
       <FloatingHeader
-        left={<HeaderCircleButton label="Close Status" glyph="close" onPress={props.onClose} />}
-        title="Status"
+        left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={props.onClose} />}
+        title="Summary"
         right={<ProjectStatusRefreshButton project={project} variant="circle" />}
       />
       <ProjectStatusPanel

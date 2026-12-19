@@ -737,8 +737,10 @@ export function agentMessageToolLabel(
   source: OrchestrationMessageSource | undefined,
   status?: string,
 ): string {
-  const name = agentMessageDisplayName(source);
-  return status === "inProgress" ? `messaging ${name}` : `messaged ${name}`;
+  const title = source?.kind === "agent" ? source.threadTitle?.trim() : undefined;
+  // Icons board: "Messaged Site". An unnamed peer reads "an agent", never its id.
+  const name = title && !isOpaqueThreadId(title) ? title : "an agent";
+  return status === "inProgress" ? `Messaging ${name}` : `Messaged ${name}`;
 }
 
 export function isAgentOriginatedUserMessage(message: {

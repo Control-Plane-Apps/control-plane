@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -9,9 +9,12 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import { makeWindow } from "@t3tools/shared/usageFormat";
+import { pickMeterProvider, type MeterPick } from "@t3tools/shared/usageMeterPick";
 import { useClaudePlans } from "../../hooks/useClaudePlans";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";
+import { useUsage } from "../../state/usage";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import {
@@ -92,50 +95,52 @@ type Reading = ReturnType<typeof providerReadings>[number];
 const PROVIDER_COLORS: Record<string, string> = {
   claudeAgent: "#d97757",
   codex: "#4185de",
+  antigravity: "#3f9b76",
   grok: "#8c74cc",
 };
 const providerColor = (driver?: string) => (driver && PROVIDER_COLORS[driver]) ?? "var(--primary)";
 
-/** Rings from the outside in, one per provider, as on the Desk-Usage board. */
-const RING_RADII = [8.7, 5.8, 2.9] as const;
-export const MAX_USAGE_RINGS = RING_RADII.length;
+const RING_RADIUS = 7.6;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-/** The tightest limit across a provider's readings: what the ring shows. */
-export function ringRemaining(readings: readonly Reading[]) {
-  const values = readings.flatMap((reading) => reading.windows.map((window) => window.remaining));
-  return values.length ? Math.min(...values) : undefined;
+/** What the ring can show for one provider: the account Projects run on, when Claude has two plans. */
+export function meterCandidate(readings: readonly Reading[]) {
+  const reading = readings.find(({ role }) => role === "Projects") ?? readings[0];
+  const driver = reading?.driver;
+  return {
+    driver: String(driver ?? ""),
+    title: (driver && PROVIDER_DISPLAY_NAMES[driver]) ?? String(driver ?? ""),
+    windows: reading?.windows ?? [],
+  };
 }
 
-function Ring({
-  index,
-  driver,
-  remaining,
-}: {
-  index: number;
-  driver?: string | undefined;
-  remaining?: number | undefined;
-}) {
-  const radius = RING_RADII[index];
-  if (radius === undefined) return null;
-  const circumference = 2 * Math.PI * radius;
-  const filled = ((remaining ?? 0) / 100) * circumference;
+export type UsageRingState = MeterPick<ReturnType<typeof meterCandidate>> | null;
+
+/** The trigger's label: "Usage, Claude 41% left", or "Usage, Claude out". */
+export function ringLabel(pick: UsageRingState, enabledCount: number) {
+  if (!enabledCount) return "Usage. No providers enabled.";
+  if (!pick) return "Usage. No limits reported.";
+  const name = pick.candidate.title;
+  return pick.out
+    ? "Usage, " + name + " out"
+    : "Usage, " + name + " " + pick.remainingPct + "% left";
+}
+
+/** One ring, as on the Desk-Usage board: the provider's colour over a grey track, full red when out. */
+function Ring({ pick }: { pick: UsageRingState }) {
+  if (pick?.out)
+    return <circle cx="10" cy="10" r={RING_RADIUS} className="stroke-(--bad)" data-out="" />;
+  const filled = ((pick?.remainingPct ?? 0) / 100) * RING_CIRCUMFERENCE;
   return (
     <>
-      <circle
-        cx="10"
-        cy="10"
-        r={radius}
-        className={
-          remaining === 0 ? "stroke-(--bad)" : "stroke-black/[0.11] dark:stroke-white/[0.16]"
-        }
-      />
-      {remaining ? (
+      <circle cx="10" cy="10" r={RING_RADIUS} className="stroke-[#e2e2e2] dark:stroke-[#333333]" />
+      {filled > 0 ? (
         <circle
           cx="10"
           cy="10"
-          r={radius}
-          stroke={providerColor(driver)}
-          strokeDasharray={filled.toFixed(2) + " " + circumference.toFixed(2)}
+          r={RING_RADIUS}
+          stroke={providerColor(pick?.driver)}
+          strokeDasharray={filled.toFixed(2) + " " + RING_CIRCUMFERENCE.toFixed(2)}
           transform="rotate(-90 10 10)"
         />
       ) : null}
@@ -216,33 +221,25 @@ export function UsageReading({ readings, now }: { readings: readonly Reading[]; 
   );
 }
 
-export type UsageView = { kind: "ring"; index: number } | { kind: "list"; now: number };
-
-export function ReadingView({ readings, view }: { readings: readonly Reading[]; view: UsageView }) {
-  if (view.kind === "ring")
-    return (
-      <Ring index={view.index} driver={readings[0]?.driver} remaining={ringRemaining(readings)} />
-    );
-  return <UsageReading readings={readings} now={view.now} />;
-}
-
 // The popover mounts a second subscriber on open. Its initial read refreshes
-// this instance's shared plan store, including the always-mounted footer rings.
-function ClaudeReading({ provider, view }: { provider: ServerProvider; view: UsageView }) {
+// this instance's shared plan store, including the always-mounted footer ring.
+function ClaudeReading({ provider, now }: { provider: ServerProvider; now: number }) {
   const plans = useClaudePlans(undefined, provider.instanceId);
-  return <ReadingView readings={providerReadings(provider, plans)} view={view} />;
+  return <UsageReading readings={providerReadings(provider, plans)} now={now} />;
 }
 
 export function ProviderUsageButton({
   empty,
   label,
+  ring,
   children,
   onOpen,
   failed,
 }: {
   empty: boolean;
   label: string;
-  children: (view: UsageView) => React.ReactNode;
+  ring: UsageRingState;
+  children: (now: number) => React.ReactNode;
   onOpen?: () => void;
   failed?: boolean;
 }) {
@@ -270,24 +267,33 @@ export function ProviderUsageButton({
         <PopoverTrigger
           render={
             <SidebarMenuButton
-              size="icon"
-              className="size-8 justify-center rounded-full p-0 data-[popup-open]:bg-(--selected)"
+              className="h-8 w-auto justify-center gap-[7px] rounded-2xl px-[9px] py-0 text-xs leading-4 data-[popup-open]:bg-(--selected)"
               aria-label={label}
             />
           }
         >
           <svg
             aria-hidden
+            data-ring=""
             width="18"
             height="18"
             viewBox="0 0 20 20"
             fill="none"
-            strokeWidth="1.9"
+            strokeWidth="2.2"
             strokeLinecap="round"
-            className="block shrink-0"
+            className="block size-[18px] shrink-0"
           >
-            {empty ? <Ring index={0} /> : children({ kind: "ring", index: 0 })}
+            <Ring pick={ring} />
           </svg>
+          {ring ? (
+            <span
+              aria-hidden
+              data-left=""
+              className="text-xs leading-4 font-normal tabular-nums text-(--text-2)"
+            >
+              {ring.remainingPct}%
+            </span>
+          ) : null}
         </PopoverTrigger>
         <PopoverPopup
           side="top"
@@ -310,12 +316,20 @@ export function ProviderUsageButton({
           )}
           {empty && <p className="mt-3 text-xs text-muted-foreground">No providers enabled.</p>}
           <div className="mt-3 grid grid-cols-[56px_1fr_38px_50px] gap-x-2 [&>div:first-child>div:first-child]:mt-0">
-            {children({ kind: "list", now })}
+            {children(now)}
           </div>
         </PopoverPopup>
       </Popover>
     </SidebarMenuItem>
   );
+}
+
+/** Token totals for the last 7 days, the cached query the Usage page also reads. */
+function useUsageLast7Days() {
+  const today = new Date().toDateString();
+  const window = useMemo(() => makeWindow(7, new Date(today)), [today]);
+  const { merged, isPending } = useUsage(window);
+  return isPending ? null : merged.providers;
 }
 
 export function ProviderUsageShortcut() {
@@ -325,6 +339,18 @@ export function ProviderUsageShortcut() {
   const environmentId = usePrimaryEnvironmentId();
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const [failed, setFailed] = useState(false);
+  // The ring reads the first Claude instance's plans, so two plans show the Projects one.
+  const claude = enabled.find((provider) => provider.driver === "claudeAgent");
+  const plans = useClaudePlans(undefined, claude?.instanceId);
+  const usage7d = useUsageLast7Days();
+  const ring = pickMeterProvider(
+    usage7d,
+    enabled.map((provider) =>
+      meterCandidate(
+        provider === claude ? providerReadings(provider, plans) : providerReadings(provider),
+      ),
+    ),
+  );
   const onOpen = async () => {
     if (!environmentId || !enabled.length) return;
     const result = await refreshUsageLimits(environmentId, () =>
@@ -332,34 +358,26 @@ export function ProviderUsageShortcut() {
     );
     setFailed(result?._tag === "Failure");
   };
-  const label =
-    "Usage. " +
-    (enabled.length
-      ? enabled
-          .map((provider) => PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.displayName)
-          .join(", ")
-      : "No providers enabled.");
   return (
     <ProviderUsageButton
       empty={!enabled.length}
-      label={label}
+      label={ringLabel(ring, enabled.length)}
+      ring={ring}
       failed={failed}
       onOpen={() => void onOpen()}
     >
-      {(view) =>
-        enabled.map((provider, index) => {
-          if (view.kind === "ring" && index >= MAX_USAGE_RINGS) return null;
-          const own: UsageView = view.kind === "ring" ? { kind: "ring", index } : view;
-          return provider.driver === "claudeAgent" ? (
-            <ClaudeReading key={provider.instanceId} provider={provider} view={own} />
+      {(now) =>
+        enabled.map((provider) =>
+          provider.driver === "claudeAgent" ? (
+            <ClaudeReading key={provider.instanceId} provider={provider} now={now} />
           ) : (
-            <ReadingView
+            <UsageReading
               key={provider.instanceId}
               readings={providerReadings(provider)}
-              view={own}
+              now={now}
             />
-          );
-        })
+          ),
+        )
       }
     </ProviderUsageButton>
   );

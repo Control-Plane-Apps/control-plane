@@ -436,14 +436,15 @@ export function resolveDraftPromotionNavigationTarget(input: {
 }
 
 export type ChatConnectionNotice =
-  | { readonly kind: "reconnecting"; readonly text: string }
+  | { readonly kind: "reconnecting"; readonly text: string; readonly machine: string }
   | { readonly kind: "unreachable"; readonly text: string }
   | { readonly kind: "offline"; readonly text: string };
 
 /**
- * The line beside the thread title when the thread's machine is unreachable.
- * Reconnects stay silent through the grace period; a failed connection names
- * the machine, and a lost network says so plainly. Wording matches mobile's
+ * The composer's connection line when the thread's machine is unreachable.
+ * Reconnects stay silent through the grace period, then read "Reconnecting"
+ * (the machine is in its label); a failed connection names the machine, and
+ * a lost network says so plainly. Wording matches mobile's
  * chatLoadingPresentation so both surfaces read the same.
  */
 export function resolveChatConnectionNotice(input: {
@@ -458,7 +459,7 @@ export function resolveChatConnectionNotice(input: {
     case "connecting":
     case "reconnecting":
       return input.reconnectGraceElapsed
-        ? { kind: "reconnecting", text: `Reconnecting to ${machine}…` }
+        ? { kind: "reconnecting", text: "Reconnecting", machine }
         : null;
     case "error":
       return { kind: "unreachable", text: `Can’t reach ${machine}` };

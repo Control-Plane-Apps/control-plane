@@ -1,15 +1,15 @@
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 
-/** Outbox state is independent of the agent's status, so both stay visible. */
+/**
+ * Outbox state is independent of the agent's status, so both stay visible.
+ * The design draws queued and scheduled with one Schedules glyph.
+ */
 export function QueuedMessageIcon({ selected = false }: { readonly selected?: boolean }) {
   return (
-    <SymbolView
-      name="tray.and.arrow.up"
-      size={12}
-      tintColorClassName={
-        selected ? "accent-user-bubble-foreground-muted" : "accent-foreground-muted"
-      }
-      type="monochrome"
+    <AppGlyph
+      name="schedule"
+      size={14}
+      colorClassName={selected ? "accent-user-bubble-foreground-muted" : "accent-foreground-muted"}
     />
   );
 }

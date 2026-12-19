@@ -149,8 +149,6 @@ export function AssistantSettingsPage() {
 
   return (
     <SettingsPageContainer>
-      <h1 className="px-3 text-xl font-semibold text-foreground sm:px-4">Assistant</h1>
-
       <AssistantHomeSection
         localLabel={environment?.label ?? "This machine"}
         state={home.state}

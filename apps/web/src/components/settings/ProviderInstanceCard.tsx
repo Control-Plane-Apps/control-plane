@@ -587,78 +587,109 @@ export function ProviderInstanceCard({
       </>
     );
   if (mode === "list") {
+    // Settings-Providers.dc.html: a flat 66px row on the page hairline. A
+    // 22px brand icon, the name with a muted version, then one status line;
+    // the account pill, switch and chevron sit on the right. Only trouble
+    // states get a dot, and a disabled provider dims its icon alone.
+    const listIconNode = driverKind ? (
+      <ProviderInstanceIcon
+        driverKind={driverKind}
+        displayName={displayName}
+        className="size-[22px]"
+        iconClassName="size-[22px]"
+        badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[7px]"
+      />
+    ) : FallbackIconComponent ? (
+      <FallbackIconComponent className="size-[22px]" aria-hidden />
+    ) : (
+      <span
+        className="inline-flex size-[22px] items-center justify-center text-[11px] font-semibold leading-none"
+        aria-hidden
+      >
+        {providerInstanceInitials(displayName)}
+      </span>
+    );
     return (
       <div
         data-slot="settings-row"
-        className={cn(
-          "group grid min-h-[78px] grid-cols-[minmax(0,1fr)_34px_28px] @min-[671px]/providers:grid-cols-[minmax(0,1fr)_auto_34px_28px] items-center gap-x-2.5 gap-y-2 px-3 py-3 transition-colors @min-[671px]/providers:gap-x-4 @min-[671px]/providers:pr-3.5 @min-[671px]/providers:pl-5",
-          selected ? "bg-muted/45" : "hover:bg-muted/25",
-        )}
+        data-selected={selected ? "" : undefined}
+        className="flex min-h-[66px] flex-wrap items-center gap-x-3.5 gap-y-2 py-3"
       >
-        <div className={cn("flex min-w-0 items-start gap-3", !enabled && "opacity-60")}>
-          {titleIconNode}
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
-              {String(instanceId) !== String(instance.driver) ? (
-                <code className="min-w-0 truncate rounded bg-muted/60 px-1 py-0.5 text-[10px] text-muted-foreground">
-                  {instanceId}
-                </code>
-              ) : null}
-              {versionLabel ? (
-                <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
-                  {versionLabel}
-                </code>
-              ) : null}
-              {versionAdvisory ? (
-                <span
-                  role="img"
-                  aria-label={`Update available: ${versionAdvisory.versions}`}
-                  className="inline-flex shrink-0"
-                >
-                  <ArrowUpCircleIcon className="size-3.5 text-warning" />
-                </span>
-              ) : null}
-            </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-[1.45] text-muted-foreground/80">
-              <span className="flex h-[1.45em] shrink-0 items-center">
-                <span aria-hidden className={cn("size-1.5 rounded-full", statusStyle.dot)} />
-              </span>
-              <span className="line-clamp-2 [overflow-wrap:anywhere]">
-                {isAuthenticated && statusKey === "ready"
-                  ? (accountStatus ?? "Signed in")
-                  : summary.headline}
-                {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
-              </span>
-            </span>
-          </span>
-        </div>
-        {accountChoice && (
-          <div className="col-span-full row-start-2 min-w-0 empty:hidden @min-[671px]/providers:col-span-1 @min-[671px]/providers:col-start-2 @min-[671px]/providers:row-start-1 @min-[671px]/providers:max-w-[21rem]">
-            {accountChoice}
-          </div>
-        )}
-        {/* Base UI forwards a switch click to a sibling checkbox. Keep both inside the usage control. */}
         <span
-          data-provider-usage-control=""
-          className="col-start-2 row-start-1 flex h-5 shrink-0 items-center @min-[671px]/providers:col-start-3"
+          className={cn(
+            "flex w-[22px] shrink-0 items-center justify-center self-start pt-px",
+            !enabled && "opacity-50",
+          )}
         >
-          <Switch
-            checked={enabled}
-            disabled={readOnly}
-            onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
-            aria-label={`Enable ${displayName}`}
-          />
+          {listIconNode}
         </span>
-        <button
-          type="button"
-          className="col-start-3 row-start-1 flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring @min-[671px]/providers:col-start-4"
-          onClick={onSelect}
-          aria-label={`${displayName} details`}
-          aria-expanded={selected}
-        >
-          <ChevronRightIcon aria-hidden className={cn("size-4", selected && "rotate-90")} />
-        </button>
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm leading-5 font-medium text-foreground">
+              {displayName}
+            </span>
+            {versionLabel ? (
+              <span className="max-w-24 shrink-0 truncate text-[13px] leading-5 font-normal text-settings-muted/75">
+                {versionLabel}
+              </span>
+            ) : null}
+            {String(instanceId) !== String(instance.driver) ? (
+              <code className="min-w-0 truncate rounded bg-settings-pill px-1 py-0.5 text-[10px] text-settings-muted">
+                {instanceId}
+              </code>
+            ) : null}
+            {versionAdvisory ? (
+              <span
+                role="img"
+                aria-label={`Update available: ${versionAdvisory.versions}`}
+                className="inline-flex shrink-0"
+              >
+                <ArrowUpCircleIcon className="size-3.5 text-warning" />
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-start gap-1.5 pt-px text-[13px] leading-[18px] text-settings-muted">
+            {statusDotNode ? (
+              <span className="flex h-[18px] shrink-0 items-center">{statusDotNode}</span>
+            ) : null}
+            <span className="line-clamp-2 [overflow-wrap:anywhere]">
+              {isAuthenticated && statusKey === "ready"
+                ? (accountStatus ?? "Signed in")
+                : summary.headline}
+              {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
+            </span>
+          </div>
+        </div>
+        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-3">
+          {accountChoice ? (
+            <div className="min-w-0 max-w-[18rem] empty:hidden">{accountChoice}</div>
+          ) : null}
+          {/* Base UI forwards a switch click to a sibling checkbox. Keep both inside the usage control. */}
+          <span data-provider-usage-control="" className="flex h-5 shrink-0 items-center">
+            <Switch
+              variant="settings"
+              checked={enabled}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
+              aria-label={`Enable ${displayName}`}
+            />
+          </span>
+          <button
+            type="button"
+            className={cn(
+              "-mx-1 flex size-6 shrink-0 items-center justify-center rounded-md text-settings-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+              selected && "text-foreground",
+            )}
+            onClick={onSelect}
+            aria-label={`${displayName} details`}
+            aria-expanded={selected}
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-4 motion-safe:transition-transform", selected && "rotate-90")}
+            />
+          </button>
+        </div>
       </div>
     );
   }

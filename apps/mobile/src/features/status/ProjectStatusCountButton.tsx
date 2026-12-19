@@ -11,7 +11,7 @@ export function ProjectStatusCountButton({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Status, ${count} need you`}
+      accessibilityLabel={`Summary, ${count} need you`}
       hitSlop={4}
       onPress={onPress}
       className="h-9 min-w-9 items-center justify-center rounded-full bg-primary px-1.5 active:opacity-75"

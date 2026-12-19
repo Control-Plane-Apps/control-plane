@@ -11,9 +11,11 @@ import {
 import { accountStatus, ClaudeAccountChoice } from "../src/components/settings/ClaudePlansSettings";
 import { ProviderInstanceCard } from "../src/components/settings/ProviderInstanceCard";
 import { getDriverOption } from "../src/components/settings/providerDriverMeta";
+import { pickMeterProvider } from "@t3tools/shared/usageMeterPick";
 import {
   ProviderUsageButton,
-  ReadingView,
+  UsageReading,
+  meterCandidate,
   providerReadings,
 } from "../src/components/sidebar/ProviderUsageShortcut";
 import { SidebarMenu, SidebarProvider } from "../src/components/ui/sidebar";
@@ -138,16 +140,14 @@ function Fixture() {
           );
         })}
       </main>
-      <SidebarMenu className="fixed bottom-1 left-[46px] w-8">
-        <ProviderUsageButton empty={!readings.length} label="Usage">
-          {(view) =>
-            readings.map((group, index) => (
-              <ReadingView
-                key={group[0]?.key}
-                readings={group}
-                view={view.kind === "ring" ? { kind: "ring", index } : view}
-              />
-            ))
+      <SidebarMenu className="fixed bottom-1 left-[46px] w-auto">
+        <ProviderUsageButton
+          empty={!readings.length}
+          label="Usage"
+          ring={pickMeterProvider(null, readings.map(meterCandidate))}
+        >
+          {(now) =>
+            readings.map((group) => <UsageReading key={group[0]?.key} readings={group} now={now} />)
           }
         </ProviderUsageButton>
       </SidebarMenu>
