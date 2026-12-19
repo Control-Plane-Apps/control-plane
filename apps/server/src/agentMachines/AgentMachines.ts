@@ -262,7 +262,7 @@ export class AgentMachines extends Context.Service<AgentMachines, AgentMachinesS
 export class PeerHostResourcesReader extends Context.Service<
   PeerHostResourcesReader,
   typeof fetchPeerHostResources
->()("t3/agentMachines/PeerHostResourcesReader") {}
+>()("t3/agentMachines/AgentMachines/PeerHostResourcesReader") {}
 
 interface Health {
   status: AgentMachineStatus["status"];

@@ -1,5 +1,4 @@
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import { NodeServices } from "@effect/platform-node";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { describe, expect, it } from "@effect/vitest";
@@ -7,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
@@ -190,13 +190,14 @@ describe("HostResources service", () => {
   it.effect("targets worktreesDir first and walks up to nearest existing ancestor", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const baseTmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-host-res-wt-" });
-      const stateDir = NodePath.join(baseTmp, "state");
+      const stateDir = path.join(baseTmp, "state");
       yield* fs.makeDirectory(stateDir, { recursive: true });
-      const worktreesParent = NodePath.join(baseTmp, "work-volume");
+      const worktreesParent = path.join(baseTmp, "work-volume");
       yield* fs.makeDirectory(worktreesParent, { recursive: true });
       // worktreesDir itself does not exist yet, so it should walk up to worktreesParent.
-      const missingWorktreesDir = NodePath.join(worktreesParent, "nested", "worktrees");
+      const missingWorktreesDir = path.join(worktreesParent, "nested", "worktrees");
 
       const observedPaths: Array<string> = [];
       const hostResources = yield* HostResources.make({
