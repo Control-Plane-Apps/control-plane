@@ -76,7 +76,9 @@ export function AssistantNeedsYouRouteScreen({
   const close = () => navigation.goBack();
   const back = () => setPage(null);
 
-  const home = openMove === undefined && page?.kind !== "memories";
+  // An emptied inbox also returns to Summary rather than showing an empty page.
+  const memoriesOpen = page?.kind === "memories" && memories.proposals.length > 0;
+  const home = openMove === undefined && !memoriesOpen;
   let body;
   if (openMove !== undefined) {
     body = (
@@ -88,7 +90,7 @@ export function AssistantNeedsYouRouteScreen({
         }}
       />
     );
-  } else if (page?.kind === "memories") {
+  } else if (memoriesOpen) {
     body = <MemoriesPage inbox={memories} />;
   } else {
     body = (
@@ -329,39 +331,32 @@ function MemoriesPage(props: { readonly inbox: ReturnType<typeof useMobileMemory
     <>
       <Text className="text-[22px] leading-[28px] font-t3-semibold text-foreground">Memories</Text>
       {error ? <Text className="text-[15px] text-foreground-muted">{error}</Text> : null}
-      {proposals.length === 0 ? (
-        <Text className="text-[17px] leading-[25px] text-foreground-muted">Nothing waiting.</Text>
-      ) : (
-        proposals.map((proposal) => (
-          <View key={proposal.id} className="gap-2">
-            <Text className="text-[17px] leading-[24px] font-t3-medium text-foreground">
-              {proposal.title}
-            </Text>
-            <Text
-              className="text-[15px] leading-[21px] text-foreground-secondary"
-              numberOfLines={6}
-            >
-              {proposal.body}
-            </Text>
-            <View className="flex-row items-center gap-1.5">
-              <ChatPill
-                tone="soft"
-                label={busyId === proposal.id ? "Saving" : "Keep"}
-                accessibilityLabel={`Keep ${proposal.title}`}
-                disabled={busyId !== null || proposal.duplicateOf !== undefined}
-                onPress={() => void props.inbox.keep(proposal.id)}
-              />
-              <ChatPill
-                tone="ghost"
-                label="Drop"
-                accessibilityLabel={`Drop ${proposal.title}`}
-                disabled={busyId !== null}
-                onPress={() => void props.inbox.drop(proposal.id)}
-              />
-            </View>
+      {proposals.map((proposal) => (
+        <View key={proposal.id} className="gap-2">
+          <Text className="text-[17px] leading-[24px] font-t3-medium text-foreground">
+            {proposal.title}
+          </Text>
+          <Text className="text-[15px] leading-[21px] text-foreground-secondary" numberOfLines={6}>
+            {proposal.body}
+          </Text>
+          <View className="flex-row items-center gap-1.5">
+            <ChatPill
+              tone="soft"
+              label={busyId === proposal.id ? "Saving" : "Keep"}
+              accessibilityLabel={`Keep ${proposal.title}`}
+              disabled={busyId !== null || proposal.duplicateOf !== undefined}
+              onPress={() => void props.inbox.keep(proposal.id)}
+            />
+            <ChatPill
+              tone="ghost"
+              label="Drop"
+              accessibilityLabel={`Drop ${proposal.title}`}
+              disabled={busyId !== null}
+              onPress={() => void props.inbox.drop(proposal.id)}
+            />
           </View>
-        ))
-      )}
+        </View>
+      ))}
     </>
   );
 }
