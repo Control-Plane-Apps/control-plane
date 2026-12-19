@@ -3,14 +3,16 @@ import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
 import * as SplashScreen from "expo-splash-screen";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { StatusBar, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createStaticNavigation } from "@react-navigation/native";
 
-import { RegistryContext } from "@effect/atom-react";
+import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/threads";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
 import { PillNoticeHost } from "./components/PillNotice";
@@ -28,9 +30,15 @@ import { appAtomRegistry } from "./state/atom-registry";
 import { OverlayPortalHost } from "./components/OverlayPortal";
 import { useAssistantDestination } from "./features/assistant/useAssistantEntry";
 import { AssistantMessageSync } from "./features/assistant/AssistantMessageSync";
+import { environmentCatalog } from "./connection/catalog";
+import { useEnvironmentThread } from "./state/threads";
 import { useWorkspaceState } from "./state/workspace";
 import {
   decideInitialLaunch,
+  launchThread,
+  launchCachePending,
+  LAUNCH_CACHE_BUDGET_MS,
+  LaunchFeedReady,
   InitialLaunchIntent,
   LAUNCH_SPLASH_CAP_MS,
   type InitialLaunch,
@@ -68,7 +76,13 @@ const appLinking = {
   filter: shouldHandleAppLink,
 };
 
-function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLaunch) => void }) {
+function ResolveIPhoneLaunch({
+  onReady,
+  resolved,
+}: {
+  readonly resolved: InitialLaunch | null;
+  readonly onReady: (launch: InitialLaunch, waitForFeed: boolean) => void;
+}) {
   const url = Linking.useLinkingURL();
   const response = Notifications.useLastNotificationResponse();
   const { state } = useWorkspaceState();
@@ -78,35 +92,53 @@ function ResolveIPhoneLaunch({ onReady }: { readonly onReady: (launch: InitialLa
     const timer = setTimeout(() => setTimedOut(true), LAUNCH_SPLASH_CAP_MS);
     return () => clearTimeout(timer);
   }, []);
-  useEffect(() => {
-    const threadId = picked?.project?.assistant?.coordinatorThreadId;
-    const launch = decideInitialLaunch({
-      // Read the native URL again to catch one delivered as the cached shell hydrated.
+  const threadId = picked?.project?.assistant?.coordinatorThreadId;
+  const launch =
+    resolved ??
+    decideInitialLaunch({
       url: Linking.getLinkingURL() ?? url,
       response,
-      // A cached coordinator is the initial Thread, with Home beneath it.
       assistant: picked && threadId ? { environmentId: picked.environmentId, threadId } : null,
       localStateLoading: state.isLoadingConnections || state.hasPendingCachedShell,
-      // Nothing cached: an environment still connecting may deliver the Assistant.
       assistantMayArrive:
         state.networkStatus !== "offline" &&
         (pending || state.hasConnectingEnvironment || state.hasPendingShellSnapshot),
       timedOut,
     });
-    if (launch !== null) onReady(launch);
-  }, [
-    onReady,
-    pending,
-    picked,
-    response,
-    state.hasConnectingEnvironment,
-    state.hasPendingCachedShell,
-    state.hasPendingShellSnapshot,
-    state.isLoadingConnections,
-    state.networkStatus,
-    timedOut,
-    url,
-  ]);
+  const target = launchThread(launch?.url ?? null);
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const environmentId = target ? EnvironmentId.make(target.environmentId) : null;
+  const enabled = environmentId !== null && catalog.entries.get(environmentId)?.enabled === true;
+  // Share the route's actual atom through navigation handoff. Its first
+  // emission includes a cache miss, so offline opens never wait for live data.
+  const detail = useEnvironmentThread(
+    enabled ? environmentId : null,
+    target && enabled ? ThreadId.make(target.threadId) : null,
+  );
+  const [expired, setExpired] = useState(false);
+  const warming = launch !== null && (target !== null || launch.url === null);
+  useEffect(() => {
+    if (!warming) return;
+    const timer = setTimeout(() => setExpired(true), LAUNCH_CACHE_BUDGET_MS);
+    return () => clearTimeout(timer);
+  }, [warming]);
+  const waiting =
+    warming &&
+    launchCachePending({
+      catalogPending: !catalog.isReady,
+      shellPending: state.hasPendingCachedShell,
+      hasShell: state.hasLoadedShellSnapshot,
+      threadPending: enabled && detail === EMPTY_ENVIRONMENT_THREAD_STATE,
+      expired: expired || timedOut,
+    });
+  const intent = launch?.intent;
+  const destination = launch?.url;
+  const waitForFeed = detail.data._tag === "Some" && !expired && !timedOut;
+  useEffect(() => {
+    if (!waiting && intent && destination !== undefined) {
+      onReady({ intent, url: destination }, waitForFeed);
+    }
+  }, [waiting, intent, destination, onReady, waitForFeed]);
   return null;
 }
 
@@ -181,11 +213,28 @@ function AppContent() {
   const { themeAppearance } = useAppearancePreferences();
   const [didStart, setDidStart] = useState(false);
   const [launch, setLaunch] = useState<InitialLaunch | null>(null);
-  if (isIPhone && !launch) return <ResolveIPhoneLaunch onReady={setLaunch} />;
+  const [reveal, setReveal] = useState(!isIPhone);
+  const resolve = useCallback((next: InitialLaunch, waitForFeed: boolean) => {
+    setLaunch((current) => current ?? next);
+    if (!waitForFeed) setReveal(true);
+  }, []);
+  const feedReady = useCallback(
+    (environmentId: string, threadId: string) => {
+      const target = launchThread(launch?.url ?? null);
+      if (target?.environmentId === environmentId && target.threadId === threadId) setReveal(true);
+    },
+    [launch],
+  );
+  const resolver =
+    isIPhone && (!didStart || !reveal) ? (
+      <ResolveIPhoneLaunch resolved={launch} onReady={resolve} />
+    ) : null;
+  if (isIPhone && !launch) return <>{resolver}</>;
 
   return (
     <>
-      <SplashScreenCoordinator />
+      {resolver}
+      {reveal ? <SplashScreenCoordinator /> : null}
       <SubscriptionUsageCoordinator />
       <GestureHandlerRootView className="flex-1">
         <KeyboardProvider statusBarTranslucent>
@@ -202,10 +251,12 @@ function AppContent() {
             <View style={{ flex: 1 }}>
               <DemoModeFrame>
                 <IncomingShareProvider>
-                  <AppNavigation
-                    launch={didStart ? null : launch}
-                    onReady={() => setDidStart(true)}
-                  />
+                  <LaunchFeedReady.Provider value={reveal ? null : feedReady}>
+                    <AppNavigation
+                      launch={didStart ? null : launch}
+                      onReady={() => setDidStart(true)}
+                    />
+                  </LaunchFeedReady.Provider>
                 </IncomingShareProvider>
               </DemoModeFrame>
               <ConfirmDialogHost />

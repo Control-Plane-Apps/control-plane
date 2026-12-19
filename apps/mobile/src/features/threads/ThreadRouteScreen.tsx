@@ -233,7 +233,11 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
     return <OpeningThreadLoadingScreen />;
   }
 
-  if (routeConnectionState !== "connected" && !workspaceState.isLoadingConnections) {
+  if (
+    routeConnectionState !== "connected" &&
+    !workspaceState.isLoadingConnections &&
+    !(selectedThreadKey === routeThreadKey && Option.isSome(selectedThreadDetailState.data))
+  ) {
     for (const project of projects) {
       const agent = project.remoteAgents?.find(
         (placement) => placement.machineId === environmentId && placement.threadId === threadIdRaw,

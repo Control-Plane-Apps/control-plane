@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { decideInitialLaunch, resolveInitialLaunch } from "./initialLaunchIntent";
+import {
+  launchCachePending,
+  launchThread,
+  decideInitialLaunch,
+  resolveInitialLaunch,
+} from "./initialLaunchIntent";
 
 const assistant = { environmentId: "env/id", threadId: "assistant thread" };
 
@@ -150,5 +155,46 @@ describe("iPhone launch screen", () => {
         },
       }),
     ).toEqual({ url: "t3code://threads/env/t", intent: "target" });
+  });
+});
+
+describe("first visible iPhone frame", () => {
+  it("warms only the resolved route, including encoded Assistant identifiers", () => {
+    expect(launchThread(resolveInitialLaunch(null, null, assistant).url)).toEqual(assistant);
+    expect(
+      launchThread(
+        resolveInitialLaunch("t3code-dev://threads/other/thread?x=1", null, assistant).url,
+      ),
+    ).toEqual({ environmentId: "other", threadId: "thread" });
+  });
+  it.each([
+    null,
+    "t3code://tasks",
+    "t3code://threads/e/t/files",
+    "t3code://threads/e/%ff",
+    "t3code://threads/%20/t",
+    "t3code://threads/e/%00",
+    "https://threads/e/t",
+  ])("skips unrelated or invalid targets %s", (url) => {
+    expect(launchThread(url)).toBeNull();
+  });
+  const ready = {
+    catalogPending: false,
+    shellPending: false,
+    hasShell: true,
+    threadPending: false,
+    expired: false,
+  };
+  it("releases a cold hit as soon as the thread read settles, even offline with another shell pending", () => {
+    expect(launchCachePending({ ...ready, shellPending: true, threadPending: true })).toBe(true);
+    expect(launchCachePending({ ...ready, shellPending: true })).toBe(false);
+  });
+  it("waits for local catalog and first shell but releases a miss without waiting for network", () => {
+    expect(launchCachePending({ ...ready, catalogPending: true })).toBe(true);
+    expect(launchCachePending({ ...ready, hasShell: false, shellPending: true })).toBe(true);
+    expect(launchCachePending({ ...ready, hasShell: false })).toBe(false);
+    expect(
+      launchCachePending({ ...ready, catalogPending: true, threadPending: true, expired: true }),
+    ).toBe(false);
   });
 });

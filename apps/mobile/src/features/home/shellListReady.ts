@@ -33,9 +33,13 @@ export function shellListReadiness(
 
 export function useShellListReady(
   state: Pick<WorkspaceState, "hasLoadedShellSnapshot" | "hasPendingCachedShell">,
+  showFirstSnapshot = false,
 ): boolean {
   const [settleExpired, setSettleExpired] = useState(false);
-  const readiness = shellListReadiness(state, { shownBefore: shellListShown, settleExpired });
+  const readiness = shellListReadiness(state, {
+    shownBefore: shellListShown || showFirstSnapshot,
+    settleExpired,
+  });
   useEffect(() => {
     if (readiness !== "settling") return;
     const id = setTimeout(() => setSettleExpired(true), SHELL_CACHE_SETTLE_MS);

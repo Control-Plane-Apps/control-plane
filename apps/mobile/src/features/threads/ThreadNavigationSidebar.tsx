@@ -353,10 +353,8 @@ function ThreadNavigationSidebarPane(
       }),
     [filterIcon, filterMenu, props.onOpenSettings],
   );
-  // The sections always render once every environment's cached shell has
-  // landed (see useShellListReady), so the list is only empty before that or
-  // when a search matches nothing.
-  const listReady = useShellListReady(catalogState);
+  // On iPhone show the first cached rows while other environments catch up.
+  const listReady = useShellListReady(catalogState, isIPhone);
   const listEmpty = (
     <Text
       className={

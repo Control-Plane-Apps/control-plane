@@ -152,6 +152,22 @@ describe("mobile SQLite environment cache store", () => {
           Option.some(snapshot),
         );
         const id = cacheId(ENVIRONMENT_ID, "thread", snapshot.thread.id);
+        const original = memory.values.get(id)!;
+        const otherThread = ThreadId.make("another-thread");
+        const otherId = cacheId(ENVIRONMENT_ID, "thread", otherThread);
+        memory.values.set(
+          otherId,
+          JSON.stringify({ ...JSON.parse(original), threadId: otherThread }),
+        );
+        expect(yield* store.loadThread(ENVIRONMENT_ID, otherThread)).toEqual(Option.none());
+        const otherEnvironment = EnvironmentId.make("another-environment");
+        memory.values.set(cacheId(otherEnvironment, "thread", snapshot.thread.id), original);
+        expect(yield* store.loadThread(otherEnvironment, snapshot.thread.id)).toEqual(
+          Option.none(),
+        );
+        memory.values.set(otherId, "broken");
+        expect(yield* store.loadThread(ENVIRONMENT_ID, otherThread)).toEqual(Option.none());
+        expect(memory.values.has(otherId)).toBe(false);
         memory.values.set(
           id,
           JSON.stringify({
@@ -171,7 +187,7 @@ describe("mobile SQLite environment cache store", () => {
           }),
         );
         expect(yield* store.loadThread(ENVIRONMENT_ID, snapshot.thread.id)).toEqual(Option.none());
-        expect(memory.removed).toEqual([id]);
+        expect(memory.removed).toEqual([otherId, id]);
         expect(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/repo")).toEqual(Option.some(REFS));
       }),
   );

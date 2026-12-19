@@ -83,3 +83,40 @@ export function decideInitialLaunch(input: {
   }
   return launch;
 }
+
+// Give a local read a short head start, never a network round trip. This
+// budget runs inside the existing launch cap and does not reset on route churn.
+export const LAUNCH_CACHE_BUDGET_MS = 250;
+
+export const LaunchFeedReady = createContext<
+  ((environmentId: string, threadId: string) => void) | null
+>(null);
+
+export function launchThread(url: string | null) {
+  const match = url?.match(
+    /^t3code(?:-dev|-preview)?:\/\/threads\/([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/,
+  );
+  if (!match?.[1] || !match[2]) return null;
+  try {
+    const environmentId = decodeURIComponent(match[1]);
+    const threadId = decodeURIComponent(match[2]);
+    if ([environmentId, threadId].some((id) => !id || id.trim() !== id || id.includes("\u0000")))
+      return null;
+    return { environmentId, threadId };
+  } catch {
+    return null;
+  }
+}
+
+export function launchCachePending(input: {
+  readonly catalogPending: boolean;
+  readonly shellPending: boolean;
+  readonly hasShell: boolean;
+  readonly threadPending: boolean;
+  readonly expired: boolean;
+}) {
+  return (
+    !input.expired &&
+    (input.catalogPending || (!input.hasShell && input.shellPending) || input.threadPending)
+  );
+}

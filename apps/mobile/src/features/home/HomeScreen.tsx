@@ -235,9 +235,8 @@ export function HomeScreen(props: HomeScreenProps) {
     props.environments.map((environment) => environment.environmentId).join(","),
   );
 
-  // One environment's cached shell can land a beat before another's; hold the
-  // list until all of them have read their caches so it paints once.
-  const shellListReady = useShellListReady(props.catalogState);
+  // iPhone can paint cached tiles while slower environments are still loading.
+  const shellListReady = useShellListReady(props.catalogState, isIPhone);
   const settlingCachedShells = props.catalogState.hasLoadedShellSnapshot && !shellListReady;
 
   const showComposer =
