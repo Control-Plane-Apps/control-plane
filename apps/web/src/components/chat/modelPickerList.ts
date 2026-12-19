@@ -20,9 +20,6 @@ function searchable(model: ModelPickerItem, isFavorite: boolean) {
   return {
     name: model.name,
     ...(model.shortName ? { shortName: model.shortName } : {}),
-    ...(model.subProvider ? { subProvider: model.subProvider } : {}),
-    driverKind: model.driverKind,
-    providerDisplayName: model.instanceDisplayName,
     isFavorite,
   };
 }
@@ -31,7 +28,7 @@ function searchable(model: ModelPickerItem, isFavorite: boolean) {
  * The model picker's single flat list. An empty search shows the favorites
  * across every provider (plus the active model, so its check stays visible).
  * With no favorites in reach it shows every current model, so the list is
- * never empty while any model is available. Typing searches every model.
+ * never empty while any model is available. Typing searches every model by name.
  */
 export function deriveModelPickerList(input: {
   /** Selectable models across instances, already narrowed to a locked provider. */
