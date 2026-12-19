@@ -141,9 +141,6 @@ export function AssistantBoardSections({
           </Pressable>
         ))}
       </View>
-      {overview.remoteBoardsNotice ? (
-        <Text className="text-sm text-foreground-muted">{overview.remoteBoardsNotice}</Text>
-      ) : null}
       <AssistantInputs overview={overview} actions={actions} showEmpty={showEmpty} />
     </View>
   );
