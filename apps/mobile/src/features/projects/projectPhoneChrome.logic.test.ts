@@ -4,9 +4,34 @@ import {
   coordinatorTitleMaxWidth,
   isThreadHeaderBackVisible,
   pendingDecisionCount,
+  projectDecisions,
   projectSideMenuCapabilities,
   shouldShowProjectHeaderTitle,
 } from "./projectPhoneChrome.logic";
+
+it("limits a Project deck to its current coordinator and preserves linked routing", () => {
+  const project = {
+    environmentId: "owner",
+    id: "project",
+    assistant: { coordinatorThreadId: "current" },
+  };
+  const item = {
+    environmentId: "owner",
+    projectId: "project",
+    coordinatorThreadId: "current",
+    homeId: "home",
+    direct: false,
+  };
+  const all = [
+    { ...item, environmentId: "other" },
+    { ...item, projectId: "other" },
+    { ...item, coordinatorThreadId: "old" },
+    item,
+  ];
+  expect(projectDecisions(all, project)).toEqual([item]);
+  expect(projectDecisions(all, { ...project, assistant: null })).toEqual([]);
+  expect(all).toHaveLength(4);
+});
 
 describe("pendingDecisionCount", () => {
   interface Decision {

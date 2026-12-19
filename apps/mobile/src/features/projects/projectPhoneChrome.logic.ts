@@ -1,9 +1,28 @@
 // Fork-owned. Pure chrome calculations for the iPhone Project coordinator screen.
 
+/** Keep the owner's routing data intact, including for linked decisions. */
+export function projectDecisions<
+  T extends { environmentId: string; projectId: string; coordinatorThreadId: string },
+>(
+  decisions: readonly T[],
+  project: {
+    environmentId: string;
+    id: string;
+    assistant?: { coordinatorThreadId?: string } | null;
+  },
+) {
+  return decisions.filter(
+    (item) =>
+      item.environmentId === project.environmentId &&
+      item.projectId === project.id &&
+      item.coordinatorThreadId === project.assistant?.coordinatorThreadId,
+  );
+}
+
 /**
  * Decisions still awaiting an answer, excluding those optimistically sent in
  * this session. Mirrors MakeDecisions so the header count drops immediately
- * when the user answers a decision in Summary.
+ * when the user answers a decision in the deck.
  */
 export function pendingDecisionCount<T>(
   decisions: ReadonlyArray<T>,

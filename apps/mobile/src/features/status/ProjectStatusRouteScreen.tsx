@@ -27,6 +27,7 @@ import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
 import { getComposerDraftSnapshot, setComposerDraftText } from "../../state/use-composer-drafts";
+import { summaryCoordinatorAction } from "./summaryNavigation";
 import { ProjectSummaryPhone } from "./ProjectSummaryPhone";
 import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
@@ -84,24 +85,16 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
   );
   const actions = useNeedsYouActions();
   const returnToThread = useCallback(
-    (threadId: ThreadId) => {
+    (threadId: ThreadId, decisionsOpen = false) => {
       if (project === null) return;
-      const state = navigation.getState();
-      const below = state?.routes[(state?.index ?? 0) - 1];
-      const params = below?.params as { threadId?: string; environmentId?: string } | undefined;
-      navigation.goBack();
-      if (
-        below?.name !== "Thread" ||
-        params?.threadId !== threadId ||
-        params.environmentId !== project.environmentId
-      ) {
-        navigation.dispatch(
-          StackActions.push("Thread", {
-            environmentId: String(project.environmentId),
-            threadId: String(threadId),
-          }),
-        );
-      }
+      navigation.dispatch(
+        summaryCoordinatorAction(
+          navigation.getState(),
+          project.environmentId,
+          threadId,
+          decisionsOpen,
+        ),
+      );
     },
     [navigation, project],
   );
@@ -199,6 +192,11 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
             project={project}
             page={page}
             onOpen={setPage}
+            onDecide={
+              isSummarySheet && project.assistant?.scope !== "global"
+                ? (id) => returnToThread(id, true)
+                : undefined
+            }
             onReply={(tag, draft) => {
               const threadId = prepareStatusReply(project, tag, draft);
               if (threadId !== null) returnToThread(threadId);

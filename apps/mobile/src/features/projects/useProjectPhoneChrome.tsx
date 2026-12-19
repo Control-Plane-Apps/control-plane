@@ -11,14 +11,15 @@ import { GlassRoundButton } from "../../components/PhoneHeader";
 import { isIPhone } from "../../lib/isIPhone";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { sentNeedsYouKey, useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
-import { useSentNeedsYouKeys } from "../assistant/useNeedsYouActions";
+import { DecisionDeck } from "../assistant/MakeDecisions";
+import { useNeedsYouActions, useSentNeedsYouKeys } from "../assistant/useNeedsYouActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { phoneMenuHeaderItem } from "../layout/phone-menu-header-item";
 import { ProjectSideMenu } from "./ProjectSideMenu";
 import { useProjectActions } from "./useProjectActions";
 import { summaryButtonLabel } from "./projectManagers.logic";
-import { pendingDecisionCount } from "./projectPhoneChrome.logic";
+import { pendingDecisionCount, projectDecisions } from "./projectPhoneChrome.logic";
 
 // Fork-owned. A Project coordinator's iPhone chrome (boards Phone-Coordinator,
 // Phone-Coordinator-Menu, Clean-Phone-1 to 4): the menu button on the left
@@ -31,6 +32,7 @@ export interface ProjectPhoneChrome {
   readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   /** The Project menu drawer, mounted once by the thread screen. */
   readonly menu: ReactNode;
+  readonly deck: ReactNode;
 }
 
 function ProjectSummaryCountButton(props: {
@@ -56,6 +58,8 @@ export function useProjectPhoneChrome(input: {
   readonly project: EnvironmentProject | null;
   readonly threadId: ThreadId | null;
   /** Opens the Project's Summary (its Status board). */
+  readonly decisionsOpen: boolean;
+  readonly closeDecisions: () => void;
   readonly onOpenSummary: () => void;
 }): ProjectPhoneChrome | null {
   const { project } = input;
@@ -72,14 +76,17 @@ export function useProjectPhoneChrome(input: {
   const onOpenSummary =
     serverConfig?.environment.capabilities.projectStatus === true ? input.onOpenSummary : undefined;
   const projectActions = useProjectActions();
-  // Count pending decisions across projects, subtracting optimistically sent
-  // answers so the badge drops immediately after answering in Summary.
+  const actions = useNeedsYouActions();
   const overview = useMobileStatusOverview(active ? project.environmentId : null);
+  const decisions = useMemo(
+    () => (active ? projectDecisions(overview.decisions, project) : []),
+    [active, overview.decisions, project],
+  );
   const sent = useSentNeedsYouKeys();
   const summary = useMemo(() => {
-    const count = active ? pendingDecisionCount(overview.decisions, sent, sentNeedsYouKey) : 0;
+    const count = pendingDecisionCount(decisions, sent, sentNeedsYouKey);
     return { count, accessibilityLabel: summaryButtonLabel(count) };
-  }, [active, overview.decisions, sent]);
+  }, [decisions, sent]);
 
   const title = project?.title ?? "";
   const header = useMemo(() => {
@@ -128,6 +135,14 @@ export function useProjectPhoneChrome(input: {
   return {
     iosLeftItems: header.iosLeftItems,
     iosRightItems: header.iosRightItems,
+    deck: input.decisionsOpen ? (
+      <DecisionDeck
+        projectChat
+        items={decisions}
+        actions={actions}
+        onClose={input.closeDecisions}
+      />
+    ) : null,
     menu: (
       <ProjectSideMenu
         project={project}
