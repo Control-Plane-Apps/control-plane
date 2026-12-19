@@ -37,7 +37,6 @@ export interface TaskPalette {
   readonly done: string;
   readonly doneText: string;
   readonly queued: string;
-  readonly overdue: string;
   readonly warningSurface: string;
   readonly warningBorder: string;
   readonly warningText: string;
@@ -83,7 +82,6 @@ export function useTaskPalette(): TaskPalette {
   const card = colorOf(useResolveClassNames("bg-card"), "backgroundColor");
   const ink = colorOf(useResolveClassNames("bg-foreground"), "backgroundColor");
   const paper = colorOf(useResolveClassNames("text-screen"), "color");
-  const danger = colorOf(useResolveClassNames("text-danger-foreground"), "color");
   return {
     accent: primary,
     accentForeground: onPrimary,
@@ -92,7 +90,6 @@ export function useTaskPalette(): TaskPalette {
     done: success,
     doneText: success,
     queued: tertiary,
-    overdue: danger,
     warningSurface,
     warningBorder,
     warningText,

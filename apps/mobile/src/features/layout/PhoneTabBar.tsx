@@ -178,34 +178,27 @@ export function PhoneBottomBand(props: {
 }
 
 /**
- * Page color under the header's round buttons. `band` (Assistant, Main screen): solid to their
- * middle, gone 16pt below them. `fade` (board Parts-Spec, Tasks and Settings): no band, the
- * content fades out behind the buttons, clear 16pt below them. `headerHeight` includes the
- * status bar, as the navigator reports it; pages with their own header pass its bottom edge.
+ * The one top band on every tab screen (Assistant, Main screen, Tasks, Settings): page color
+ * solid to the middle of the header's round buttons, gone 16pt below them, no line.
+ * `headerHeight` includes the status bar, as the navigator reports it; pages with their own
+ * header pass its bottom edge.
  */
 export function PhoneTopBand(props: {
   readonly headerHeight: number;
-  readonly variant?: "band" | "fade";
   /** The page color under it: `settings-page` for the Settings sheet's #f7f7f7. */
   readonly surface?: "screen" | "settings-page";
 }) {
   const sheet = props.surface === "settings-page";
   const insets = useSafeAreaInsets();
   // Only a transparent glass header lets content run under it. An opaque native header already
-  // covers the top, and the band would cover the first rows below it. `fade` is for pages
-  // that draw their own buttons over the content, so it always shows.
-  if (props.variant !== "fade" && !NATIVE_LIQUID_GLASS_SUPPORTED) return null;
+  // covers the top, and the band would cover the first rows below it.
+  if (!NATIVE_LIQUID_GLASS_SUPPORTED) return null;
   const bar = Math.max(props.headerHeight - insets.top, PHONE_TAB_BAR_HEIGHT);
   const buttonMiddle = insets.top + bar / 2;
   const fadeEnd = buttonMiddle + PHONE_TAB_BAR_HEIGHT / 2 + 16;
   return (
     <View pointerEvents="none" className="absolute inset-x-0 top-0" style={{ height: fadeEnd }}>
-      {props.variant === "fade" ? null : (
-        <View
-          className={sheet ? "bg-settings-page" : "bg-screen"}
-          style={{ height: buttonMiddle }}
-        />
-      )}
+      <View className={sheet ? "bg-settings-page" : "bg-screen"} style={{ height: buttonMiddle }} />
       <View
         className={
           sheet
