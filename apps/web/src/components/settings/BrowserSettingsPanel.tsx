@@ -13,6 +13,7 @@ import {
   BrowserProfilesRow,
   BrowserRecordingFrameRateSetting,
   BrowserSearchEngineRow,
+  BrowserSearchSuggestionsRow,
   BrowserViewportSetting,
   BrowserZoomSetting,
   useBrowserProfiles,
@@ -63,6 +64,7 @@ export function BrowserSettingsPanel() {
       <BrowserImportRow profiles={profiles} />
       <BrowserLinkTargetSetting disabled={disabled} />
       <BrowserSearchEngineRow disabled={disabled} />
+      <BrowserSearchSuggestionsRow disabled={disabled} />
       <BrowserDefaultProfileRow profiles={profiles} />
       <BrowserDownloadsFolderRow disabled={disabled} />
     </>

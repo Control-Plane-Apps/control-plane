@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveBrowserAddress } from "@t3tools/shared/browserAddress";
+
 import { buildAddressSuggestions, splitMatch } from "./addressSuggestions";
+import { splitCompletion, withSearchSuggestions } from "./addressSuggestions";
 
 const history = [
   { url: "http://localhost:3000/settings/booking", title: "Booking settings" },
@@ -48,6 +51,81 @@ describe("splitMatch", () => {
       before: "",
       match: "Book",
       after: "ing page",
+    });
+  });
+});
+
+describe("withSearchSuggestions", () => {
+  it("puts at most four suggestions between the typed search and saved pages", () => {
+    const rows = withSearchSuggestions(
+      buildAddressSuggestions({
+        text: "boise wea",
+        engine: "google",
+        history,
+        bookmarks: [{ url: "https://example.com/boise-wea", title: "Boise wea bookmark" }],
+      }),
+      [
+        "boise weather",
+        "Boise Wea",
+        "boise weather radar",
+        "boise weather hourly",
+        "boise w 4",
+        "boise w 5",
+      ],
+    );
+    expect(rows.map((row) => row.kind)).toEqual([
+      "typed",
+      "search",
+      "search",
+      "search",
+      "search",
+      "bookmark",
+      "history",
+      "ask",
+    ]);
+    expect(rows.filter((row) => row.kind === "search").map((row) => row.text)).toEqual([
+      "boise weather",
+      "boise weather radar",
+      "boise weather hourly",
+      "boise w 4",
+    ]);
+  });
+
+  it("adds nothing when the typed text opens as a site or there are no suggestions", () => {
+    const site = buildAddressSuggestions({ text: "hometrace.co", engine: "google", history });
+    expect(withSearchSuggestions(site, ["hometrace.com"])).toEqual(site);
+    const search = buildAddressSuggestions({ text: "boise", engine: "google", history });
+    expect(withSearchSuggestions(search, [])).toEqual(search);
+  });
+
+  it("keeps the suggestion text as is, so picking it follows the address rules and engine", () => {
+    const rows = withSearchSuggestions(
+      buildAddressSuggestions({ text: "boise", engine: "duckduckgo", history: [] }),
+      ["boise weather", "boise.gov"],
+    );
+    const picked = rows.flatMap((row) =>
+      row.kind === "search" ? [resolveBrowserAddress(row.text, "duckduckgo")] : [],
+    );
+    expect(picked).toEqual([
+      {
+        _tag: "Search",
+        url: "https://duckduckgo.com/?q=boise%20weather",
+        query: "boise weather",
+      },
+      { _tag: "Open", url: "https://boise.gov/" },
+    ]);
+  });
+});
+
+describe("splitCompletion", () => {
+  it("separates the typed prefix from the completion", () => {
+    expect(splitCompletion("Boise weather", "boise wea")).toEqual({
+      prefix: "Boise wea",
+      completion: "ther",
+    });
+    expect(splitCompletion("weather in boise", "boise")).toEqual({
+      prefix: "weather in boise",
+      completion: "",
     });
   });
 });

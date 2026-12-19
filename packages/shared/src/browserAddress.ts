@@ -141,3 +141,21 @@ function siteUrl(text: string): string | null {
     return null;
   }
 }
+
+const MIN_SUGGESTION_QUERY_LENGTH = 2;
+const MAX_SUGGESTION_QUERY_LENGTH = 200;
+
+/**
+ * The address bar text that may be sent for live search suggestions, or null
+ * when nothing may leave the machine: under two characters, very long, or
+ * anything that opens as an address (localhost, an IP, host:port, a domain,
+ * a URL). Only text that would be searched anyway qualifies.
+ */
+export function browserSearchSuggestionQuery(input: string): string | null {
+  const text = input.trim();
+  if (text.length < MIN_SUGGESTION_QUERY_LENGTH || text.length > MAX_SUGGESTION_QUERY_LENGTH) {
+    return null;
+  }
+  // The engine only shapes the results URL, which is not used here.
+  return resolveBrowserAddress(text, "google")?._tag === "Search" ? text : null;
+}

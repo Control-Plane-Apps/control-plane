@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   browserSearchQueryFromUrl,
+  browserSearchSuggestionQuery,
   browserSearchUrl,
   resolveBrowserAddress,
 } from "./browserAddress.ts";
@@ -125,5 +126,31 @@ describe("browserSearchQueryFromUrl", () => {
     expect(browserSearchQueryFromUrl("https://www.google.com/maps?q=boise")).toBeNull();
     expect(browserSearchQueryFromUrl("https://example.com/search?q=boise")).toBeNull();
     expect(browserSearchQueryFromUrl("not a url")).toBeNull();
+  });
+});
+
+describe("browserSearchSuggestionQuery", () => {
+  it("allows search text of two or more characters", () => {
+    expect(browserSearchSuggestionQuery("  bo ")).toBe("bo");
+    expect(browserSearchSuggestionQuery("boise weather")).toBe("boise weather");
+    expect(browserSearchSuggestionQuery("node.js")).toBe("node.js");
+  });
+
+  it.each([
+    "",
+    "b",
+    "localhost",
+    "localhost:3000",
+    "127.0.0.1:3000",
+    "office-1:3000",
+    "mymac.local",
+    "hometrace.co",
+    "hometrace.co/pricing",
+    "https://example.com",
+    "http://10.0.0.2/x",
+    "[::1]:3000",
+    "x".repeat(201),
+  ])("refuses %j", (text) => {
+    expect(browserSearchSuggestionQuery(text)).toBeNull();
   });
 });

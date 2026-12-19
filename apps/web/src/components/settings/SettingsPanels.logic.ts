@@ -116,6 +116,7 @@ export type BrowserDefaultSettings = Pick<
   | "browserLinkTarget"
   | "browserAutoShowFloatingPreview"
   | "browserSearchEngine"
+  | "browserSearchSuggestions"
   | "browserDownloadsFolder"
 >;
 
@@ -161,6 +162,9 @@ export function getChangedBrowserSettingLabels(settings: BrowserDefaultSettings)
       : []),
     ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine
       ? ["Search with"]
+      : []),
+    ...(settings.browserSearchSuggestions !== DEFAULT_UNIFIED_SETTINGS.browserSearchSuggestions
+      ? ["Search suggestions"]
       : []),
     ...(settings.browserDownloadsFolder !== DEFAULT_UNIFIED_SETTINGS.browserDownloadsFolder
       ? ["Save downloads to"]
