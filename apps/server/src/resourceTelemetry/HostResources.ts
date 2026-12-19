@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import type { HostResourcesSnapshot } from "@t3tools/contracts";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import type * as Duration from "effect/Duration";
@@ -14,6 +15,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
+import {
+  decideLaunch,
+  readHostMemory as defaultReadHostMemory,
+  type HostMemory,
+} from "../agentMachines/launchCheck.ts";
 import { ServerConfig } from "../config.ts";
 
 export class HostResources extends Context.Service<
@@ -33,7 +39,11 @@ export interface MakeHostResourcesOptions {
   readonly arch?: string;
   readonly cpuSampleDelay?: Duration.Input;
   readonly sampleDisk?: (targetPath: string) => Effect.Effect<DiskUsageSample>;
+  readonly readDiskIoBytes?: () => Effect.Effect<number | null>;
+  readonly readHostMemory?: (platform: NodeJS.Platform) => Promise<HostMemory>;
 }
+
+export const HOST_RESOURCES_CACHE_TTL = "3 seconds" as const;
 
 const UNAVAILABLE_DISK: DiskUsageSample = {
   diskTotalBytes: null,
@@ -41,6 +51,12 @@ const UNAVAILABLE_DISK: DiskUsageSample = {
   diskUsedPercent: null,
   diskMount: null,
 };
+
+const LINUX_DISK_SECTOR_BYTES = 512;
+const VIRTUAL_LINUX_BLOCK_DEVICE_RE =
+  /^(?:loop\d+|ram\d+|zram\d+|dm-\d+|md\d+|sr\d+|fd\d+|nbd\d+)$/;
+const LINUX_PARTITION_DEVICE_RE = /^(?:nvme\d+n\d+p\d+|mmcblk\d+p\d+|(?:sd|hd|vd|xvd)[a-z]+\d+)$/;
+const DARWIN_DISK_IO_BYTES_RE = /"Bytes \((?:Read|Write)\)"\s*=\s*(\d+)/g;
 
 function readCpu() {
   const cpus = NodeOS.cpus();
@@ -64,6 +80,101 @@ function darwinAvailableMemory(output: string): number | null {
   // Adding them here counts each reclaimable page once; purgeable pages overlap.
   const available = (Number(free) + Number(inactive) + Number(speculative)) * Number(pageSize);
   return Number.isSafeInteger(available) && Number(pageSize) > 0 ? available : null;
+}
+
+/** True for virtual or stacked Linux block devices that should not be counted as physical disks. */
+export function isVirtualLinuxBlockDevice(name: string): boolean {
+  return VIRTUAL_LINUX_BLOCK_DEVICE_RE.test(name);
+}
+
+/**
+ * Sum cumulative read + write bytes from Linux `/proc/diskstats` across whole block devices only.
+ * When `wholeBlockDevices` (from `/sys/block`) is supplied, only devices in that set are counted
+ * so partitions are never double-counted against parent disks.
+ */
+export function parseLinuxDiskStats(
+  procDiskstats: string,
+  wholeBlockDevices?: ReadonlySet<string>,
+): number | null {
+  let totalBytes = 0;
+  let matched = 0;
+  const useAllowList = wholeBlockDevices !== undefined && wholeBlockDevices.size > 0;
+
+  for (const line of procDiskstats.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const fields = trimmed.split(/\s+/);
+    if (fields.length < 10) continue;
+    const deviceName = fields[2];
+    if (!deviceName || isVirtualLinuxBlockDevice(deviceName)) continue;
+    if (useAllowList) {
+      if (!wholeBlockDevices.has(deviceName)) continue;
+    } else if (LINUX_PARTITION_DEVICE_RE.test(deviceName)) {
+      continue;
+    }
+    const sectorsRead = Number(fields[5]);
+    const sectorsWritten = Number(fields[9]);
+    if (
+      !Number.isFinite(sectorsRead) ||
+      sectorsRead < 0 ||
+      !Number.isFinite(sectorsWritten) ||
+      sectorsWritten < 0
+    ) {
+      continue;
+    }
+    totalBytes += (sectorsRead + sectorsWritten) * LINUX_DISK_SECTOR_BYTES;
+    matched += 1;
+  }
+
+  if (matched === 0 || !Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+    return null;
+  }
+  return totalBytes;
+}
+
+/**
+ * Sum cumulative `"Bytes (Read)"` and `"Bytes (Write)"` counters from
+ * `ioreg -r -c IOBlockStorageDriver -k Statistics` across all block storage drivers on macOS.
+ */
+export function parseDarwinDiskIoStats(ioregOutput: string): number | null {
+  let totalBytes = 0;
+  let matched = 0;
+  for (const match of ioregOutput.matchAll(DARWIN_DISK_IO_BYTES_RE)) {
+    const raw = match[1];
+    if (!raw) continue;
+    const bytes = Number(raw);
+    if (!Number.isFinite(bytes) || bytes < 0) continue;
+    totalBytes += bytes;
+    matched += 1;
+  }
+  if (matched === 0 || !Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+    return null;
+  }
+  return totalBytes;
+}
+
+/** Convert two cumulative disk I/O byte readings and elapsed milliseconds into bytes/second. */
+export function computeDiskIoBytesPerSecond(
+  beforeBytes: number | null,
+  afterBytes: number | null,
+  elapsedMs: number,
+): number | null {
+  if (
+    beforeBytes === null ||
+    afterBytes === null ||
+    !Number.isFinite(beforeBytes) ||
+    !Number.isFinite(afterBytes) ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs <= 0
+  ) {
+    return null;
+  }
+  const deltaBytes = afterBytes - beforeBytes;
+  if (!Number.isFinite(deltaBytes) || deltaBytes < 0) {
+    return null;
+  }
+  const bytesPerSecond = Math.round((deltaBytes * 1_000) / elapsedMs);
+  return Number.isSafeInteger(bytesPerSecond) && bytesPerSecond >= 0 ? bytesPerSecond : null;
 }
 
 /** Decode octal escape sequences used in Linux `/proc/mounts` (e.g. `\040` for space). */
@@ -141,17 +252,56 @@ export function computeDiskUsageFromStatfs(
   };
 }
 
-function defaultDiskTargetPath(serverConfig: Option.Option<{ readonly stateDir: string }>): string {
-  if (Option.isSome(serverConfig) && serverConfig.value.stateDir.trim().length > 0) {
-    return serverConfig.value.stateDir;
-  }
-  try {
-    const home = NodeOS.homedir();
-    if (home.trim().length > 0) return home;
-  } catch {
-    // Fall back to filesystem root when homedir is unavailable.
-  }
-  return "/";
+/**
+ * Walk up from `rawPath` to the nearest existing ancestor directory so free-disk checks
+ * still target the right volume when `worktreesDir` has not been created yet.
+ */
+function findNearestExistingAncestor(
+  fs: FileSystem.FileSystem,
+  rawPath: string,
+): Effect.Effect<string | null> {
+  return Effect.gen(function* () {
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0) return null;
+    let current = NodePath.resolve(trimmed);
+    for (let depth = 0; depth < 64; depth += 1) {
+      const exists = yield* fs.exists(current).pipe(Effect.orElseSucceed(() => false));
+      if (exists) return current;
+      const parent = NodePath.dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+    return null;
+  });
+}
+
+function defaultDiskTargetPath(
+  fs: FileSystem.FileSystem,
+  serverConfig: Option.Option<{ readonly worktreesDir: string; readonly stateDir: string }>,
+): Effect.Effect<string> {
+  return Effect.gen(function* () {
+    const candidates: Array<string> = [];
+    if (Option.isSome(serverConfig)) {
+      if (serverConfig.value.worktreesDir.trim().length > 0) {
+        candidates.push(serverConfig.value.worktreesDir);
+      }
+      if (serverConfig.value.stateDir.trim().length > 0) {
+        candidates.push(serverConfig.value.stateDir);
+      }
+    }
+    try {
+      const home = NodeOS.homedir();
+      if (home.trim().length > 0) candidates.push(home);
+    } catch {
+      // Fall back to filesystem root when homedir is unavailable.
+    }
+
+    for (const candidate of candidates) {
+      const existing = yield* findNearestExistingAncestor(fs, candidate);
+      if (existing !== null) return existing;
+    }
+    return "/";
+  });
 }
 
 export const make = Effect.fn("makeHostResources")(function* (options?: MakeHostResourcesOptions) {
@@ -160,7 +310,6 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
   const arch = options?.arch ?? (yield* HostProcessArchitecture);
-  const diskTargetPath = options?.diskPath ?? defaultDiskTargetPath(serverConfig);
 
   const readDiskDefault = Effect.fn("HostResources.readDisk")(function* (targetPath: string) {
     const resolvedTarget = NodePath.resolve(targetPath);
@@ -181,18 +330,82 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
 
   const sampleDisk = options?.sampleDisk ?? readDiskDefault;
 
-  // Disk space changes slowly relative to CPU; cache longer than the 5s CPU/memory cache.
+  const readDiskIoBytesDefault = (): Effect.Effect<number | null> => {
+    if (platform === "linux") {
+      return Effect.gen(function* () {
+        const [sysBlockEntries, procDiskstats] = yield* Effect.all(
+          [
+            fs
+              .readDirectory("/sys/block")
+              .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>)),
+            fs.readFileString("/proc/diskstats").pipe(Effect.orElseSucceed(() => "")),
+          ],
+          { concurrency: "unbounded" },
+        );
+        if (procDiskstats.length === 0) return null;
+        const wholeDevices = new Set(
+          sysBlockEntries.filter((name) => !isVirtualLinuxBlockDevice(name)),
+        );
+        return parseLinuxDiskStats(procDiskstats, wholeDevices.size > 0 ? wholeDevices : undefined);
+      });
+    }
+    if (platform === "darwin") {
+      return spawner
+        .string(
+          ChildProcess.make(
+            "/usr/sbin/ioreg",
+            ["-r", "-c", "IOBlockStorageDriver", "-k", "Statistics"],
+            { stdin: "ignore", stderr: "ignore" },
+          ),
+        )
+        .pipe(
+          Effect.timeout("1 second"),
+          Effect.map(parseDarwinDiskIoStats),
+          Effect.orElseSucceed(() => null),
+        );
+    }
+    return Effect.succeed(null);
+  };
+
+  const readDiskIoBytes = options?.readDiskIoBytes ?? readDiskIoBytesDefault;
+  const readHostMemory = options?.readHostMemory ?? defaultReadHostMemory;
+
+  const readMemoryTight = (): Effect.Effect<boolean> =>
+    Effect.tryPromise(() => readHostMemory(platform)).pipe(
+      Effect.timeout("1500 millis"),
+      Effect.map((memory) => !decideLaunch(memory, "this machine").ok),
+      Effect.orElseSucceed(() => false),
+    );
+
+  // Disk space changes slowly relative to CPU; cache longer than the 3s host cache.
   const diskCache = yield* Cache.make({
     capacity: 1,
-    lookup: (_key: "disk") => sampleDisk(diskTargetPath),
+    lookup: (_key: "disk") =>
+      Effect.gen(function* () {
+        const targetPath = options?.diskPath ?? (yield* defaultDiskTargetPath(fs, serverConfig));
+        return yield* sampleDisk(targetPath);
+      }),
     timeToLive: "15 seconds",
   });
 
   const sample = Effect.fn("HostResources.sample")(function* () {
     const previousCpu = readCpu();
-    // CPU counters need two readings; idle servers do no polling or process scans.
-    yield* Effect.sleep(options?.cpuSampleDelay ?? "200 millis");
+    const beforeDiskIo = yield* readDiskIoBytes();
+    const ioStartNanos = yield* Clock.currentTimeNanos;
+
+    // CPU and disk I/O share the same 200ms window; run launchCheck memory tightness in parallel
+    // so warm calls stay ~200ms and cold swap reads add minimal wall time.
+    const [memoryTight] = yield* Effect.all(
+      [readMemoryTight(), Effect.sleep(options?.cpuSampleDelay ?? "200 millis")],
+      { concurrency: "unbounded" },
+    );
+
     const cpu = readCpu();
+    const afterDiskIo = yield* readDiskIoBytes();
+    const ioEndNanos = yield* Clock.currentTimeNanos;
+    const elapsedMs = Number(ioEndNanos - ioStartNanos) / 1_000_000;
+    const diskIoBytesPerSecond = computeDiskIoBytesPerSecond(beforeDiskIo, afterDiskIo, elapsedMs);
+
     const totalDelta = cpu.total - previousCpu.total;
     const idleDelta = cpu.idle - previousCpu.idle;
     const cpuUtilization =
@@ -230,6 +443,8 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
       diskAvailableBytes: disk.diskAvailableBytes,
       diskUsedPercent: disk.diskUsedPercent,
       diskMount: disk.diskMount,
+      diskIoBytesPerSecond,
+      memoryTight,
     };
   });
 
@@ -237,7 +452,7 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
   const cache = yield* Cache.make({
     capacity: 1,
     lookup: (_key: "host") => sample(),
-    timeToLive: "5 seconds",
+    timeToLive: HOST_RESOURCES_CACHE_TTL,
   });
   return HostResources.of({ read: Cache.get(cache, "host") });
 });

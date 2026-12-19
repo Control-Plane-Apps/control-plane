@@ -23,6 +23,8 @@ export const HostResourcesSnapshot = Schema.Struct({
     Schema.NullOr(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
   ),
   diskMount: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  diskIoBytesPerSecond: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  memoryTight: Schema.optionalKey(Schema.Boolean),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

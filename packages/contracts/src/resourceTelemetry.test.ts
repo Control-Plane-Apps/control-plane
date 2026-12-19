@@ -16,7 +16,7 @@ const decodeFleetSnapshot = Schema.decodeSync(FleetResourcesSnapshot);
 const isFleetMachine = Schema.is(FleetMachineResources);
 
 describe("HostResourcesSnapshot", () => {
-  it("decodes legacy payloads that omit disk and platform fields", () => {
+  it("decodes legacy payloads that omit disk, disk I/O, memoryTight, and platform fields", () => {
     const decoded = decodeHostResources({
       sampledAt: 1_700_000_000_000,
       cpuUtilization: 0.42,
@@ -32,9 +32,11 @@ describe("HostResourcesSnapshot", () => {
     expect(decoded.diskAvailableBytes).toBeUndefined();
     expect(decoded.diskUsedPercent).toBeUndefined();
     expect(decoded.diskMount).toBeUndefined();
+    expect(decoded.diskIoBytesPerSecond).toBeUndefined();
+    expect(decoded.memoryTight).toBeUndefined();
   });
 
-  it("decodes extended payloads with platform, arch, and disk stats", () => {
+  it("decodes extended payloads with platform, arch, disk stats, disk I/O, and memoryTight", () => {
     const decoded = decodeHostResources({
       sampledAt: 1_700_000_000_000,
       cpuUtilization: 0.35,
@@ -47,6 +49,8 @@ describe("HostResourcesSnapshot", () => {
       diskAvailableBytes: 400_000_000_000,
       diskUsedPercent: 60,
       diskMount: "/",
+      diskIoBytesPerSecond: 14_680_064,
+      memoryTight: true,
     });
 
     expect(decoded.platform).toBe("linux");
@@ -55,9 +59,11 @@ describe("HostResourcesSnapshot", () => {
     expect(decoded.diskAvailableBytes).toBe(400_000_000_000);
     expect(decoded.diskUsedPercent).toBe(60);
     expect(decoded.diskMount).toBe("/");
+    expect(decoded.diskIoBytesPerSecond).toBe(14_680_064);
+    expect(decoded.memoryTight).toBe(true);
   });
 
-  it("allows null disk fields when disk sampling fails on a host", () => {
+  it("allows null disk and disk I/O fields when sampling fails on a host", () => {
     const decoded = decodeHostResources({
       sampledAt: 1_700_000_000_000,
       cpuUtilization: null,
@@ -70,15 +76,19 @@ describe("HostResourcesSnapshot", () => {
       diskAvailableBytes: null,
       diskUsedPercent: null,
       diskMount: null,
+      diskIoBytesPerSecond: null,
+      memoryTight: false,
     });
 
     expect(decoded.diskTotalBytes).toBeNull();
     expect(decoded.diskAvailableBytes).toBeNull();
     expect(decoded.diskUsedPercent).toBeNull();
     expect(decoded.diskMount).toBeNull();
+    expect(decoded.diskIoBytesPerSecond).toBeNull();
+    expect(decoded.memoryTight).toBe(false);
   });
 
-  it("rejects out-of-range diskUsedPercent values", () => {
+  it("rejects out-of-range diskUsedPercent and negative diskIoBytesPerSecond values", () => {
     const over = decodeHostResourcesExit({
       sampledAt: 1_700_000_000_000,
       cpuUtilization: 0.2,
@@ -88,6 +98,16 @@ describe("HostResourcesSnapshot", () => {
       diskUsedPercent: 101,
     });
     expect(Exit.isFailure(over)).toBe(true);
+
+    const negativeIo = decodeHostResourcesExit({
+      sampledAt: 1_700_000_000_000,
+      cpuUtilization: 0.2,
+      cpuCount: 4,
+      availableMemoryBytes: 2_000_000_000,
+      totalMemoryBytes: 8_000_000_000,
+      diskIoBytesPerSecond: -1,
+    });
+    expect(Exit.isFailure(negativeIo)).toBe(true);
   });
 });
 
@@ -121,6 +141,8 @@ describe("FleetResourcesSnapshot", () => {
             diskAvailableBytes: 250_000_000_000,
             diskUsedPercent: 50,
             diskMount: "/",
+            diskIoBytesPerSecond: 430_080,
+            memoryTight: false,
           },
           resourcesStale: false,
           lastSeenAt: "2026-01-01T00:00:00.000Z",

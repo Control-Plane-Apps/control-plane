@@ -259,6 +259,11 @@ export class AgentMachines extends Context.Service<AgentMachines, AgentMachinesS
   "t3/agentMachines/AgentMachines",
 ) {}
 
+export class PeerHostResourcesReader extends Context.Service<
+  PeerHostResourcesReader,
+  typeof fetchPeerHostResources
+>()("t3/agentMachines/PeerHostResourcesReader") {}
+
 interface Health {
   status: AgentMachineStatus["status"];
   detail?: string;
@@ -269,6 +274,10 @@ interface Health {
 
 const make = Effect.gen(function* () {
   const turnoverReader = Option.getOrUndefined(yield* Effect.serviceOption(TurnoverReader));
+  const readPeerHostResources = Option.getOrElse(
+    yield* Effect.serviceOption(PeerHostResourcesReader),
+    () => fetchPeerHostResources,
+  );
   const projectReadiness = yield* makeProjectReadiness;
   const providers = yield* ProviderRegistry;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -705,9 +714,7 @@ const make = Effect.gen(function* () {
             shells.set(machineId, { snapshot, atMs });
             lastReports.set(machineId, reportedAt);
             const report = buildNativeReport(homeProjects, snapshot);
-            const resources = report
-              ? yield* fetchPeerHostResources(baseUrl, token, report.projects)
-              : undefined;
+            const resources = yield* readPeerHostResources(baseUrl, token, report?.projects ?? []);
             return { snapshot, atMs, reportedAt, report, resources };
           }),
         ),
@@ -763,10 +770,10 @@ const make = Effect.gen(function* () {
         id: machineId,
         status: "connected",
         lastReportedAt: reportedAt,
-        ...(report
+        ...(report || resources
           ? {
               activity: {
-                ...report.activity,
+                ...(report?.activity ?? { agents: [] }),
                 reportedAt,
                 ...resources,
                 ...(turnover && { turnover }),

@@ -180,7 +180,7 @@ describe("FleetResources", () => {
   );
 
   it.effect(
-    "aggregates multi-machine fleet, caches 5s, bypasses on fresh, retains stale fallback on disconnect, and prunes unlinked peers",
+    "aggregates multi-machine fleet, caches 3s, bypasses on fresh, retains stale fallback on disconnect, and prunes unlinked peers",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -381,7 +381,7 @@ describe("FleetResources", () => {
         expect(legacy.resources?.diskTotalBytes).toBeUndefined();
         expect(legacy.resources?.cpuCount).toBe(4);
 
-        // Cached within 5s TTL: second read must not re-poll peers.
+        // Cached within 3s TTL: second read must not re-poll peers.
         const second = yield* fleet.read();
         expect(second).toEqual(first);
         expect(yield* Ref.get(peerCalls)).toHaveLength(2);
@@ -417,7 +417,7 @@ describe("FleetResources", () => {
             },
           },
         };
-        yield* TestClock.adjust("6 seconds");
+        yield* TestClock.adjust("4 seconds");
         const afterUnlink = yield* fleet.read();
         expect(afterUnlink.machines.map((m) => m.id)).toEqual([
           LOCAL_AGENT_MACHINE,

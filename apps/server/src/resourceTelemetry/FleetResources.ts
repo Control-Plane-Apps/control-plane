@@ -26,7 +26,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as HostResources from "./HostResources.ts";
 import { readLinkedCapacityWaitCountsByMachine, readLocalCapacityWaits } from "./capacityWaits.ts";
 
-export const FLEET_RESOURCES_CACHE_TTL = "5 seconds" as const;
+export const FLEET_RESOURCES_CACHE_TTL = "3 seconds" as const;
 
 export interface FleetResourcesShape {
   readonly read: (input?: FleetResourcesInput) => Effect.Effect<FleetResourcesSnapshot>;

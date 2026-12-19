@@ -43,8 +43,13 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { AGENT_MACHINE_PROTOCOL_VERSION } from "./AgentMachineClient.ts";
-import { AgentMachines, AgentMachinesLive, agentMachineSecretName } from "./AgentMachines.ts";
+import { AGENT_MACHINE_PROTOCOL_VERSION, freshPeerResources } from "./AgentMachineClient.ts";
+import {
+  AgentMachines,
+  AgentMachinesLive,
+  PeerHostResourcesReader,
+  agentMachineSecretName,
+} from "./AgentMachines.ts";
 import { RemoteAgentRecord, RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -608,6 +613,61 @@ describe("AgentMachines.manage unlink and check", () => {
       expect(yield* check(homeProject)).toBeUndefined();
       expect(yield* check(secondHome)).toBeUndefined();
     }),
+  );
+
+  it.effect(
+    "reports peer host resources from statusOf even when the peer has zero matching Projects",
+    () =>
+      Effect.gen(function* () {
+        const peer = makePeer({ projects: [], threads: [] });
+        const requestedProjects: Array<
+          ReadonlyArray<{ projectId: string; peerProjectId: string }>
+        > = [];
+        const sample = {
+          sampledAt: DAY_MS - 1_000,
+          cpuUtilization: 0.37,
+          cpuCount: 16,
+          availableMemoryBytes: 24 * 1024 ** 3,
+          totalMemoryBytes: 64 * 1024 ** 3,
+          diskAvailableBytes: 300 * 1024 ** 3,
+          diskIoBytesPerSecond: 14_680_064,
+          memoryTight: false,
+        };
+        const resourcesLayer = Layer.succeed(
+          PeerHostResourcesReader,
+          (_baseUrl, _token, projects = []) => {
+            requestedProjects.push(projects);
+            return Effect.succeed(freshPeerResources(sample, DAY_MS, projects));
+          },
+        );
+
+        const result = yield* harness({ peer, placement: linkedMini })
+          .run(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(DAY_MS);
+              yield* storeToken();
+              const service = yield* AgentMachines;
+              return yield* service.manage({ action: "check" });
+            }),
+          )
+          .pipe(Effect.provide(resourcesLayer));
+
+        expect(requestedProjects).toEqual([[]]);
+        const machine = result.machines[0];
+        expect(machine?.status).toBe("connected");
+        expect(machine?.matchedProjectCount).toBe(0);
+        expect(machine?.activity).toMatchObject({
+          agents: [],
+          availableBytes: 24 * 1024 ** 3,
+          totalMemoryBytes: 64 * 1024 ** 3,
+          cpuCount: 16,
+          cpuUtilization: 0.37,
+          diskAvailableBytes: 300 * 1024 ** 3,
+          diskIoBytesPerSecond: 14_680_064,
+          memoryTight: false,
+          resourcesSampledAt: DAY_MS - 1_000,
+        });
+      }),
   );
 
   it.effect(

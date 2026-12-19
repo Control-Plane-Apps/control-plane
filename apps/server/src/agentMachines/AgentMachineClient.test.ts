@@ -431,7 +431,29 @@ describe("fetchPeerHostResources", () => {
     };
     expect(freshPeerResources(sample, 101)).toEqual({
       availableBytes: 0,
+      totalMemoryBytes: 1024,
       cpuCount: 8,
+      resourcesSampledAt: 100,
+    });
+    expect(
+      freshPeerResources(
+        {
+          ...sample,
+          cpuUtilization: 0.42,
+          diskAvailableBytes: 120_000_000_000,
+          diskIoBytesPerSecond: 14_680_064,
+          memoryTight: true,
+        },
+        101,
+      ),
+    ).toEqual({
+      availableBytes: 0,
+      totalMemoryBytes: 1024,
+      cpuCount: 8,
+      cpuUtilization: 0.42,
+      diskAvailableBytes: 120_000_000_000,
+      diskIoBytesPerSecond: 14_680_064,
+      memoryTight: true,
       resourcesSampledAt: 100,
     });
     const wait = {
@@ -451,6 +473,7 @@ describe("fetchPeerHostResources", () => {
     expect(freshPeerResources(sample, 60_101)).toBeUndefined();
     expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({
       availableBytes: 0,
+      totalMemoryBytes: 1024,
       resourcesSampledAt: 100,
     });
   });

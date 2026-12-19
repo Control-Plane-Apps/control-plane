@@ -367,8 +367,15 @@ export function freshPeerResources(
   return {
     ...(waits?.length ? { capacityWaits: waits } : {}),
     availableBytes: sample.availableMemoryBytes,
+    totalMemoryBytes: sample.totalMemoryBytes,
     resourcesSampledAt: sample.sampledAt,
     ...(sample.cpuCount > 0 ? { cpuCount: sample.cpuCount } : {}),
+    ...(sample.cpuUtilization !== null ? { cpuUtilization: sample.cpuUtilization } : {}),
+    ...(sample.diskAvailableBytes != null ? { diskAvailableBytes: sample.diskAvailableBytes } : {}),
+    ...(sample.diskIoBytesPerSecond != null
+      ? { diskIoBytesPerSecond: sample.diskIoBytesPerSecond }
+      : {}),
+    ...(sample.memoryTight !== undefined ? { memoryTight: sample.memoryTight } : {}),
   };
 }
 
