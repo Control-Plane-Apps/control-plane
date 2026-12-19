@@ -1,0 +1,402 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Usage and Machines | iPhone fixture</title><style>*{box-sizing:border-box;border:0 solid #ddd}body{margin:0;background:#fcfcfc;font:16px Arial}div,a{display:flex;flex-direction:column;min-width:0;position:relative;flex-shrink:0}a{font:inherit;padding:0;background:none}span{display:block}.font-t3-medium{font-weight:500}.border-hairline{border-color:#0002}/*! tailwindcss v4.3.3 | MIT License | https://tailwindcss.com */
+@layer properties;
+:root, :host {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', Arial,
+    sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
+  --spacing: 0.25rem;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: calc(1 / 0.75);
+  --text-sm: 0.875rem;
+  --text-sm--line-height: calc(1.25 / 0.875);
+  --text-base: 1rem;
+  --text-base--line-height: calc(1.5 / 1);
+  --radius-2xl: 1rem;
+  --color-card: #ffffff;
+  --color-foreground: #0d0d0d;
+  --color-foreground-secondary: #5d5d5d;
+  --color-foreground-muted: #8e8e8e;
+  --color-subtle-strong: #f2f2f2;
+  --color-primary: #0d0d0d;
+  --color-warning-foreground: #9a5410;
+  --color-warning-accent: #9a5410;
+  --color-input: #ffffff;
+  --color-input-border: rgba(0, 0, 0, 0.09);
+  --color-placeholder: #8e8e8e;
+  --color-hairline: rgba(0, 0, 0, 0.09);
+}
+.absolute {
+  position: absolute;
+}
+.inset-0 {
+  inset: 0px;
+}
+.inset-y-0 {
+  inset-block: 0px;
+}
+.size-1\.5 {
+  width: calc(var(--spacing) * 1.5);
+  height: calc(var(--spacing) * 1.5);
+}
+.size-11 {
+  width: calc(var(--spacing) * 11);
+  height: calc(var(--spacing) * 11);
+}
+.h-1 {
+  height: var(--spacing);
+}
+.h-9 {
+  height: calc(var(--spacing) * 9);
+}
+.h-11 {
+  height: calc(var(--spacing) * 11);
+}
+.h-\[5px\] {
+  height: 5px;
+}
+.h-\[30px\] {
+  height: 30px;
+}
+.h-\[34px\] {
+  height: 34px;
+}
+.h-full {
+  height: 100%;
+}
+.min-h-13\.5 {
+  min-height: calc(var(--spacing) * 13.5);
+}
+.w-\[32\%\] {
+  width: 32%;
+}
+.w-\[46px\] {
+  width: 46px;
+}
+.w-\[62px\] {
+  width: 62px;
+}
+.w-\[74px\] {
+  width: 74px;
+}
+.flex-1 {
+  flex: 1;
+}
+.transform {
+  transform: var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,);
+}
+.flex-row {
+  flex-direction: row;
+}
+.items-center {
+  align-items: center;
+}
+.justify-between {
+  justify-content: space-between;
+}
+.justify-center {
+  justify-content: center;
+}
+.gap-0\.5 {
+  gap: calc(var(--spacing) * 0.5);
+}
+.gap-1\.5 {
+  gap: calc(var(--spacing) * 1.5);
+}
+.gap-2 {
+  gap: calc(var(--spacing) * 2);
+}
+.gap-\[4\%\] {
+  gap: 4%;
+}
+.gap-\[18px\] {
+  gap: 18px;
+}
+.overflow-hidden {
+  overflow: hidden;
+}
+.rounded-2xl {
+  border-radius: var(--radius-2xl);
+}
+.rounded-\[28px\] {
+  border-radius: 28px;
+}
+.rounded-full {
+  border-radius: calc(infinity * 1px);
+}
+.border {
+  border-style: var(--tw-border-style);
+  border-width: 1px;
+}
+.border-\[3px\] {
+  border-style: var(--tw-border-style);
+  border-width: 3px;
+}
+.border-hairline {
+  border-color: var(--color-hairline);
+}
+.border-input-border {
+  border-color: var(--color-input-border);
+}
+.border-subtle-strong {
+  border-color: var(--color-subtle-strong);
+}
+.bg-card {
+  background-color: var(--color-card);
+}
+.bg-foreground-muted {
+  background-color: var(--color-foreground-muted);
+}
+.bg-input {
+  background-color: var(--color-input);
+}
+.bg-subtle-strong {
+  background-color: var(--color-subtle-strong);
+}
+.bg-warning-accent {
+  background-color: var(--color-warning-accent);
+}
+.bg-warning-foreground {
+  background-color: var(--color-warning-foreground);
+}
+.px-3\.5 {
+  padding-inline: calc(var(--spacing) * 3.5);
+}
+.px-5 {
+  padding-inline: calc(var(--spacing) * 5);
+}
+.py-3 {
+  padding-block: calc(var(--spacing) * 3);
+}
+.py-\[18px\] {
+  padding-block: 18px;
+}
+.text-right {
+  text-align: right;
+}
+.font-sans {
+  font-family: var(--font-sans);
+}
+.text-base {
+  font-size: var(--text-base);
+  line-height: var(--tw-leading, var(--text-base--line-height));
+}
+.text-sm {
+  font-size: var(--text-sm);
+  line-height: var(--tw-leading, var(--text-sm--line-height));
+}
+.text-xs {
+  font-size: var(--text-xs);
+  line-height: var(--tw-leading, var(--text-xs--line-height));
+}
+.text-\[13px\] {
+  font-size: 13px;
+}
+.text-\[15px\] {
+  font-size: 15px;
+}
+.leading-4 {
+  --tw-leading: calc(var(--spacing) * 4);
+  line-height: calc(var(--spacing) * 4);
+}
+.leading-5 {
+  --tw-leading: calc(var(--spacing) * 5);
+  line-height: calc(var(--spacing) * 5);
+}
+.leading-\[18px\] {
+  --tw-leading: 18px;
+  line-height: 18px;
+}
+.leading-\[30px\] {
+  --tw-leading: 30px;
+  line-height: 30px;
+}
+.text-foreground {
+  color: var(--color-foreground);
+}
+.text-foreground-muted {
+  color: var(--color-foreground-muted);
+}
+.text-foreground-secondary {
+  color: var(--color-foreground-secondary);
+}
+.text-warning-foreground {
+  color: var(--color-warning-foreground);
+}
+.tabular-nums {
+  --tw-numeric-spacing: tabular-nums;
+  font-variant-numeric: var(--tw-ordinal,) var(--tw-slashed-zero,) var(--tw-numeric-figure,) var(--tw-numeric-spacing,) var(--tw-numeric-fraction,);
+}
+.accent-foreground-secondary {
+  accent-color: var(--color-foreground-secondary);
+}
+.accent-placeholder {
+  accent-color: var(--color-placeholder);
+}
+.accent-primary {
+  accent-color: var(--color-primary);
+}
+.opacity-70 {
+  opacity: 70%;
+}
+.shadow-sm {
+  --tw-shadow: 0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 1px 2px -1px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
+  box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+}
+.ring {
+  --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
+  box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+}
+@property --tw-rotate-x {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-rotate-y {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-rotate-z {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-skew-x {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-skew-y {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-border-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-leading {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ordinal {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-slashed-zero {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-figure {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-spacing {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-fraction {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-inset-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-inset-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-inset-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-ring-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ring-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-inset-ring-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-inset-ring-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-ring-inset {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ring-offset-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --tw-ring-offset-color {
+  syntax: "*";
+  inherits: false;
+  initial-value: #fff;
+}
+@property --tw-ring-offset-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@layer properties {
+  @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
+    *, ::before, ::after, ::backdrop {
+      --tw-rotate-x: initial;
+      --tw-rotate-y: initial;
+      --tw-rotate-z: initial;
+      --tw-skew-x: initial;
+      --tw-skew-y: initial;
+      --tw-border-style: solid;
+      --tw-leading: initial;
+      --tw-ordinal: initial;
+      --tw-slashed-zero: initial;
+      --tw-numeric-figure: initial;
+      --tw-numeric-spacing: initial;
+      --tw-numeric-fraction: initial;
+      --tw-shadow: 0 0 #0000;
+      --tw-shadow-color: initial;
+      --tw-shadow-alpha: 100%;
+      --tw-inset-shadow: 0 0 #0000;
+      --tw-inset-shadow-color: initial;
+      --tw-inset-shadow-alpha: 100%;
+      --tw-ring-color: initial;
+      --tw-ring-shadow: 0 0 #0000;
+      --tw-inset-ring-color: initial;
+      --tw-inset-ring-shadow: 0 0 #0000;
+      --tw-ring-inset: initial;
+      --tw-ring-offset-width: 0px;
+      --tw-ring-offset-color: #fff;
+      --tw-ring-offset-shadow: 0 0 #0000;
+    }
+  }
+}
+
+main{width:min(402px,100%);height:min(874px,100dvh);margin:auto;position:relative;font-family:var(--font-sans)}
+section{position:absolute;inset:0}
+#machines:not(:target),#machines:target ~ #usage{display:none}
+a{text-decoration:none;color:inherit}
+a:focus-visible{outline:2px solid #666;outline-offset:-2px}
+</style><main><section id="machines"><div class="absolute inset-0"><div aria-label="Close usage and machines" class="absolute inset-0"></div><div aria-label="Usage and machines" class="gap-[18px] rounded-[28px] border border-hairline bg-card px-5 py-[18px]" style="margin:115px 16px 50px;flex-shrink:1;box-shadow:0 10px 32px #0002"><div class="flex-row overflow-hidden rounded-full border-[3px] border-subtle-strong bg-subtle-strong"><div class="absolute inset-y-0 rounded-full bg-card shadow-sm" style="width:50%;left:50%"></div><a href="#usage" aria-label="Usage" class="flex-1 items-center justify-center rounded-full h-[34px] flex-row gap-1.5"><span class="text-[15px] leading-5 font-t3-medium text-foreground-muted">Usage</span></a><a href="#machines" aria-label="Machines, capacity warning" class="flex-1 items-center justify-center rounded-full h-[34px] flex-row gap-1.5"><span class="text-[15px] leading-5 font-t3-medium text-foreground">Machines</span><div class="size-1.5 rounded-full bg-warning-accent"></div></a></div><div style="flex-grow:0;overflow-y:auto;flex-shrink:1;gap:18px"><div class="gap-[18px]"><div class="flex-row gap-[4%]"><span class="font-sans w-[32%] text-sm leading-4 text-foreground-muted">Machines</span><span class="font-sans flex-1 text-sm leading-4 text-foreground-muted">CPU</span><span class="font-sans flex-1 text-sm leading-4 text-foreground-muted">Memory</span><span class="font-sans w-[62px] text-right text-sm leading-4 text-foreground-muted">Disk free</span></div><div aria-label="Mac mini, CPU 24%, memory 60%, 318 GB free, 4 agents" class="flex-row gap-[4%]"><div class="w-[32%] gap-0.5"><span class="text-base leading-5 font-t3-medium text-foreground">Mac mini</span><span class="font-sans text-[13px] leading-4 text-foreground-muted">4 agents</span></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-foreground">24%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-foreground-muted" style="width:24%"></div></div></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-foreground">60%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-foreground-muted" style="width:60%"></div></div></div><span class="font-sans w-[62px] text-right text-sm leading-[18px] tabular-nums text-foreground">318 GB</span></div><div aria-label="MacBook Pro, CPU 17%, memory 43%, 127 GB free, 2 agents" class="flex-row gap-[4%]"><div class="w-[32%] gap-0.5"><span class="text-base leading-5 font-t3-medium text-foreground">MacBook Pro</span><span class="font-sans text-[13px] leading-4 text-foreground-muted">2 agents</span></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-foreground">17%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-foreground-muted" style="width:17%"></div></div></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-foreground">43%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-foreground-muted" style="width:43%"></div></div></div><span class="font-sans w-[62px] text-right text-sm leading-[18px] tabular-nums text-foreground">127 GB</span></div><div aria-label="Office PC 1, CPU 88%, memory 94%, 19 GB free, 2 agents waiting" class="flex-row gap-[4%]"><div class="w-[32%] gap-0.5"><span class="text-base leading-5 font-t3-medium text-foreground">Office PC 1</span><span class="font-sans text-[13px] leading-4 text-warning-foreground">2 waiting</span></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-foreground">88%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-foreground-muted" style="width:88%"></div></div></div><div class="flex-1 gap-1.5"><span class="font-sans text-sm leading-[18px] tabular-nums text-warning-foreground">94%</span><div class="h-1 rounded-full bg-subtle-strong"><div class="h-full rounded-full bg-warning-foreground" style="width:94%"></div></div></div><span class="font-sans w-[62px] text-right text-sm leading-[18px] tabular-nums text-warning-foreground">19 GB</span></div><div aria-label="Office PC 2, Offline" class="flex-row gap-[4%]"><div class="w-[32%] gap-0.5"><span class="text-base leading-5 font-t3-medium text-foreground-muted">Office PC 2</span><span class="font-sans text-[13px] leading-4 text-foreground-muted">Offline</span></div></div></div></div></div></div>
+</section><section id="usage"><div class="absolute inset-0"><div aria-label="Close usage and machines" class="absolute inset-0"></div><div aria-label="Usage and machines" class="gap-[18px] rounded-[28px] border border-hairline bg-card px-5 py-[18px]" style="margin:115px 16px 50px;flex-shrink:1;box-shadow:0 10px 32px #0002"><div class="flex-row overflow-hidden rounded-full border-[3px] border-subtle-strong bg-subtle-strong"><div class="absolute inset-y-0 rounded-full bg-card shadow-sm" style="width:50%;left:0%"></div><a href="#usage" aria-label="Usage" class="flex-1 items-center justify-center rounded-full h-[34px] flex-row gap-1.5"><span class="text-[15px] leading-5 font-t3-medium text-foreground">Usage</span></a><a href="#machines" aria-label="Machines, capacity warning" class="flex-1 items-center justify-center rounded-full h-[34px] flex-row gap-1.5"><span class="text-[15px] leading-5 font-t3-medium text-foreground-muted">Machines</span><div class="size-1.5 rounded-full bg-warning-accent"></div></a></div><div style="flex-grow:0;overflow-y:auto;flex-shrink:1;gap:18px"><div class="flex-row items-center justify-between"><span class="font-sans text-[15px] text-foreground-muted">Usage left</span><span class="font-sans text-[15px] text-foreground-muted">Resets in</span></div><div><span class="text-base leading-[30px] font-t3-medium text-foreground">Claude</span><div aria-label="Session, 62% left, resets in 2h" class="h-[30px] flex-row items-center gap-2"><span class="font-sans w-[74px] text-[15px] text-foreground-secondary">Session</span><div class="h-[5px] flex-1 overflow-hidden rounded-full" style="background-color:#ebebeb"><div class="h-full rounded-full" style="width:62%;background-color:#d97757"></div></div><span class="font-sans text-foreground w-[46px] text-right text-[15px] tabular-nums">62%</span><span class="font-sans w-[62px] text-right text-[15px] tabular-nums text-foreground-muted">2h</span></div><div aria-label="Weekly, 41% left, resets in 2d 7h" class="h-[30px] flex-row items-center gap-2"><span class="font-sans w-[74px] text-[15px] text-foreground-secondary">Weekly</span><div class="h-[5px] flex-1 overflow-hidden rounded-full" style="background-color:#ebebeb"><div class="h-full rounded-full" style="width:41%;background-color:#d97757"></div></div><span class="font-sans text-foreground w-[46px] text-right text-[15px] tabular-nums">41%</span><span class="font-sans w-[62px] text-right text-[15px] tabular-nums text-foreground-muted">2d 7h</span></div></div><div><span class="text-base leading-[30px] font-t3-medium text-foreground">Codex</span><div aria-label="Session, 88% left, resets in 2h" class="h-[30px] flex-row items-center gap-2"><span class="font-sans w-[74px] text-[15px] text-foreground-secondary">Session</span><div class="h-[5px] flex-1 overflow-hidden rounded-full" style="background-color:#ebebeb"><div class="h-full rounded-full" style="width:88%;background-color:#4185de"></div></div><span class="font-sans text-foreground w-[46px] text-right text-[15px] tabular-nums">88%</span><span class="font-sans w-[62px] text-right text-[15px] tabular-nums text-foreground-muted">2h</span></div><div aria-label="Weekly, 75% left, resets in 2d 7h" class="h-[30px] flex-row items-center gap-2"><span class="font-sans w-[74px] text-[15px] text-foreground-secondary">Weekly</span><div class="h-[5px] flex-1 overflow-hidden rounded-full" style="background-color:#ebebeb"><div class="h-full rounded-full" style="width:75%;background-color:#4185de"></div></div><span class="font-sans text-foreground w-[46px] text-right text-[15px] tabular-nums">75%</span><span class="font-sans w-[62px] text-right text-[15px] tabular-nums text-foreground-muted">2d 7h</span></div></div></div></div></div>
+</section></main></html>
