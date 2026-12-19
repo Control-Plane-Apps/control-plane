@@ -161,6 +161,7 @@ const PICTURE_IN_PICTURE_MIN_WIDTH = 240;
 const PICTURE_IN_PICTURE_MIN_HEIGHT = 160;
 const PICTURE_IN_PICTURE_ASPECT_RATIO_EPSILON = 0.002;
 const DIAGNOSTIC_BUFFER_LIMIT = 200;
+const MAX_INFLIGHT_DIAGNOSTIC_REQUESTS = 500;
 const MAX_ARTIFACT_SITE_SLUG_LENGTH = 80;
 const AGENT_CURSOR_MOVE_MS = 160;
 const AGENT_CURSOR_CLICK_LEAD_MS = 40;
@@ -647,6 +648,7 @@ const inputSignalsMatch = (left: PreviewInputSignal, right: PreviewInputSignal):
 const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function* (
   artifactDirectory: string,
   pictureInPicturePreloadPath: string,
+  browserSession: BrowserSession.BrowserSession["Service"],
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcessPlatform;
@@ -718,10 +720,41 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     string,
     { readonly semaphore: Semaphore.Semaphore; users: number }
   >();
+  let nextTabLifecycleGeneration = 0;
   const tabLifecycleGenerations = new Map<string, number>();
   // Main-frame document commits per guest, so navigate can tell a loadURL
   // rejection that a redirect or later commit superseded from a real failure.
   const committedNavigations = new Map<number, number>();
+
+  const deleteFromMapRef = <K, V>(ref: Ref.Ref<ReadonlyMap<K, V>>, key: K): Effect.Effect<void> =>
+    Ref.update(ref, (map) =>
+      map.has(key)
+        ? replaceMap(map, (copy) => {
+            copy.delete(key);
+          })
+        : map,
+    );
+
+  const reclaimIdleBrowserSessions = (clearPersistentCache: boolean): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const attached = yield* Ref.get(attachedRef);
+      const activeSessions = new Set<Session>();
+      for (const entry of attached.values()) {
+        try {
+          if (!entry.webContents.isDestroyed() && entry.webContents.session) {
+            activeSessions.add(entry.webContents.session);
+          }
+        } catch {
+          // Ignore destroyed guest handles.
+        }
+      }
+      yield* browserSession.releaseEphemeralSessions(activeSessions).pipe(Effect.ignore);
+      if (clearPersistentCache) {
+        // Reclaims Chromium HTTP/code caches on tracked preview partitions when
+        // no preview tabs remain open. Cookies and site storage are untouched.
+        yield* browserSession.clearCache().pipe(Effect.ignore);
+      }
+    });
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -1267,6 +1300,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           return {
             ...current,
             requests: replaceMap(current.requests, (copy) => {
+              if (!copy.has(requestId) && copy.size >= MAX_INFLIGHT_DIAGNOSTIC_REQUESTS) {
+                const oldestKey = copy.keys().next().value;
+                if (oldestKey !== undefined) copy.delete(oldestKey);
+              }
               copy.set(requestId, {
                 url: String(request["url"] ?? ""),
                 method: String(request["method"] ?? "GET"),
@@ -1321,6 +1358,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }
         return current;
       })();
+      if (next === current) return allDiagnostics;
       return replaceMap(allDiagnostics, (copy) => {
         copy.set(webContentsId, next);
       });
@@ -1330,20 +1368,25 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const detachControlSession = Effect.fn("PreviewManager.detachControlSession")(function* (
     webContentsId: number,
   ) {
-    const control = yield* SynchronizedRef.modify(controlSessionsRef, (sessions) => [
-      sessions.get(webContentsId),
-      replaceMap(sessions, (copy) => {
-        copy.delete(webContentsId);
-      }),
-    ]);
+    const control = yield* SynchronizedRef.modify(controlSessionsRef, (sessions) =>
+      sessions.has(webContentsId)
+        ? [
+            sessions.get(webContentsId),
+            replaceMap(sessions, (copy) => {
+              copy.delete(webContentsId);
+            }),
+          ]
+        : [undefined, sessions],
+    );
     if (control) {
       yield* Scope.close(control.scope, Exit.void).pipe(Effect.ignore);
-      return;
     }
-    yield* Ref.update(diagnosticsRef, (diagnostics) =>
-      replaceMap(diagnostics, (copy) => {
-        copy.delete(webContentsId);
-      }),
+    yield* Effect.all(
+      [
+        deleteFromMapRef(diagnosticsRef, webContentsId),
+        deleteFromMapRef(debuggerRecoveriesRef, webContentsId),
+      ],
+      { concurrency: "unbounded", discard: true },
     );
   });
 
@@ -1768,16 +1811,28 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const detachListeners = Effect.fn("PreviewManager.detachListeners")(function* (
     webContentsId: number,
   ) {
-    const managed = yield* Ref.modify(attachedRef, (attached) => [
-      attached.get(webContentsId),
-      replaceMap(attached, (copy) => {
-        copy.delete(webContentsId);
-      }),
-    ]);
+    const managed = yield* Ref.modify(attachedRef, (attached) =>
+      attached.has(webContentsId)
+        ? [
+            attached.get(webContentsId),
+            replaceMap(attached, (copy) => {
+              copy.delete(webContentsId);
+            }),
+          ]
+        : [undefined, attached],
+    );
+    committedNavigations.delete(webContentsId);
     if (managed) {
       managed.cancelFaviconCapture();
       yield* Scope.close(managed.scope, Exit.void).pipe(Effect.ignore);
     }
+    yield* Effect.all(
+      [
+        deleteFromMapRef(diagnosticsRef, webContentsId),
+        deleteFromMapRef(debuggerRecoveriesRef, webContentsId),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
   });
 
   const computeNavStatus = (wc: Electron.WebContents): PreviewNavStatus => {
@@ -2096,6 +2151,37 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         } satisfies DesktopPreviewGuestShortcut);
       }
     };
+    const onDestroyed = () => {
+      runFork(
+        withTabLifecycleLock(
+          tabId,
+          Effect.gen(function* () {
+            const currentAttachment = (yield* Ref.get(attachedRef)).get(wc.id);
+            if (currentAttachment?.attachmentId !== attachmentId) return;
+            yield* Effect.all(
+              [detachControlSession(wc.id), detachListeners(wc.id), cancelPickElement(tabId)],
+              { concurrency: 3, discard: true },
+            );
+            const detached = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
+              const current = tabs.get(tabId);
+              if (current?.webContentsId !== wc.id) {
+                return [Option.none<PreviewTabState>(), tabs] as const;
+              }
+              const { favicon: _favicon, ...currentWithoutFavicon } = current;
+              const next: PreviewTabState = { ...currentWithoutFavicon, webContentsId: null };
+              return [
+                Option.some(next),
+                replaceMap(tabs, (copy) => {
+                  copy.set(tabId, next);
+                }),
+              ] as const;
+            });
+            if (Option.isSome(detached)) yield* emitIfCurrent(tabId, detached.value);
+            yield* reclaimIdleBrowserSessions(false);
+          }),
+        ).pipe(Effect.ignore),
+      );
+    };
     yield* Scope.addFinalizer(
       scope,
       attempt({ operation: "detachListeners", tabId, webContentsId: wc.id }, () => {
@@ -2112,6 +2198,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.off("audio-state-changed", audioStateChanged);
         wc.off("did-create-window", windowCreated);
         wc.off("before-input-event", beforeInput);
+        wc.off("destroyed", onDestroyed);
         wc.ipc.off(HUMAN_INPUT_CHANNEL, humanInput);
         wc.ipc.off(MOUSE_NAVIGATE_CHANNEL, mouseNavigate);
       }).pipe(Effect.ignore),
@@ -2145,6 +2232,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         });
         wc.on("did-create-window", windowCreated);
         wc.on("before-input-event", beforeInput);
+        wc.on("destroyed", onDestroyed);
       });
       yield* Ref.update(attachedRef, (attached) =>
         replaceMap(attached, (copy) => {
@@ -2224,7 +2312,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       },
     );
     if (result.created) {
-      tabLifecycleGenerations.set(tabId, (tabLifecycleGenerations.get(tabId) ?? 0) + 1);
+      tabLifecycleGenerations.set(tabId, ++nextTabLifecycleGeneration);
     }
     yield* emit(tabId, result.state);
     return result.state;
@@ -2269,6 +2357,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         { concurrency: 2, discard: true },
       );
     }
+    tabLifecycleGenerations.delete(tabId);
+    yield* Effect.all(
+      [
+        deleteFromMapRef(expectedAgentInputsRef, tabId),
+        deleteFromMapRef(controlEpochRef, tabId),
+        deleteFromMapRef(actionTimelineRef, tabId),
+        deleteFromMapRef(pictureInPictureAspectRatiosRef, tabId),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
+    const remainingTabs = (yield* SynchronizedRef.get(tabsRef)).size;
+    yield* reclaimIdleBrowserSessions(remainingTabs === 0);
     const updatedAt = yield* currentIso;
     const closed: PreviewTabState = {
       ...closedTab,
@@ -2930,8 +3030,15 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
       if (!removed) return;
       yield* Scope.close(detached.scope, Exit.void).pipe(Effect.ignore);
+      if (wc.isDestroyed()) {
+        yield* Effect.all(
+          [deleteFromMapRef(diagnosticsRef, wc.id), deleteFromMapRef(debuggerRecoveriesRef, wc.id)],
+          { concurrency: "unbounded", discard: true },
+        );
+        return;
+      }
       // A crashed guest is reattached on demand after the webview reloads.
-      if (wc.isDestroyed() || isGuestCrashed(wc)) return;
+      if (isGuestCrashed(wc)) return;
       const now = yield* currentMillis;
       const allowed = yield* Ref.modify(debuggerRecoveriesRef, (recoveries) => {
         const recent = (recoveries.get(wc.id) ?? []).filter(
@@ -4754,15 +4861,70 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }),
     ).pipe(Effect.asVoid);
 
+  const inspectStateCounts = (): Effect.Effect<PreviewManagerStateCounts> =>
+    Effect.gen(function* () {
+      const [
+        tabs,
+        attached,
+        controlSessions,
+        diagnostics,
+        debuggerRecoveries,
+        expectedAgentInputs,
+        controlEpoch,
+        actionTimeline,
+        pictureInPictureAspectRatios,
+        pickSessions,
+        pictureInPictureSessions,
+        frameCaptureSessions,
+      ] = yield* Effect.all([
+        SynchronizedRef.get(tabsRef),
+        Ref.get(attachedRef),
+        SynchronizedRef.get(controlSessionsRef),
+        Ref.get(diagnosticsRef),
+        Ref.get(debuggerRecoveriesRef),
+        Ref.get(expectedAgentInputsRef),
+        Ref.get(controlEpochRef),
+        Ref.get(actionTimelineRef),
+        Ref.get(pictureInPictureAspectRatiosRef),
+        Ref.get(pickSessionsRef),
+        SynchronizedRef.get(pictureInPictureSessionsRef),
+        SynchronizedRef.get(frameCaptureSessionsRef),
+      ]);
+      return {
+        tabs: tabs.size,
+        attached: attached.size,
+        controlSessions: controlSessions.size,
+        diagnostics: diagnostics.size,
+        debuggerRecoveries: debuggerRecoveries.size,
+        expectedAgentInputs: expectedAgentInputs.size,
+        controlEpoch: controlEpoch.size,
+        actionTimeline: actionTimeline.size,
+        pictureInPictureAspectRatios: pictureInPictureAspectRatios.size,
+        tabLifecycleGenerations: tabLifecycleGenerations.size,
+        committedNavigations: committedNavigations.size,
+        pickSessions: pickSessions.size,
+        pictureInPictureSessions: pictureInPictureSessions.size,
+        frameCaptureSessions: frameCaptureSessions.size,
+      };
+    });
+
   const destroy = Effect.fn("PreviewManager.destroy")(function* () {
     const tabs = yield* SynchronizedRef.get(tabsRef);
     yield* Effect.forEach(tabs.keys(), closeTab, { discard: true });
+    tabLifecycleGenerations.clear();
+    committedNavigations.clear();
     yield* Effect.all(
       [
         Ref.set(listenersRef, new Set()),
+        Ref.set(diagnosticsRef, new Map()),
+        Ref.set(debuggerRecoveriesRef, new Map()),
         Ref.set(expectedAgentInputsRef, new Map()),
+        Ref.set(controlEpochRef, new Map()),
+        Ref.set(actionTimelineRef, new Map()),
+        Ref.set(pictureInPictureAspectRatiosRef, new Map()),
         Ref.set(pointerEventListenersRef, new Set()),
         Ref.set(recordingFrameListenersRef, new Set()),
+        browserSession.releaseEphemeralSessions().pipe(Effect.ignore),
       ],
       { discard: true },
     );
@@ -4771,6 +4933,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   yield* Effect.addFinalizer(() => destroy().pipe(Effect.ignore));
 
   return {
+    inspectStateCounts,
     automationClick,
     automationEvaluate,
     automationPress,
@@ -5217,6 +5380,41 @@ export class PreviewManager extends Context.Service<
   }
 >()("@t3tools/desktop/preview/Manager/PreviewManager") {}
 
+export interface PreviewManagerStateCounts {
+  readonly tabs: number;
+  readonly attached: number;
+  readonly controlSessions: number;
+  readonly diagnostics: number;
+  readonly debuggerRecoveries: number;
+  readonly expectedAgentInputs: number;
+  readonly controlEpoch: number;
+  readonly actionTimeline: number;
+  readonly pictureInPictureAspectRatios: number;
+  readonly tabLifecycleGenerations: number;
+  readonly committedNavigations: number;
+  readonly pickSessions: number;
+  readonly pictureInPictureSessions: number;
+  readonly frameCaptureSessions: number;
+}
+
+const stateCountInspectors = new WeakMap<
+  PreviewManager["Service"],
+  () => Effect.Effect<PreviewManagerStateCounts>
+>();
+
+/** @internal Inspect internal per-tab and per-guest map sizes in tests. */
+export const inspectPreviewManagerStateCounts = (
+  manager: PreviewManager["Service"],
+): Effect.Effect<PreviewManagerStateCounts> => {
+  const inspect = stateCountInspectors.get(manager);
+  if (!inspect) {
+    return Effect.die(
+      new Error("PreviewManager state inspector is not available for this instance."),
+    );
+  }
+  return inspect();
+};
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* PreviewManagerMake() {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -5224,9 +5422,10 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const operations = yield* makeNativeOperations(
     environment.browserArtifactsDir,
     environment.path.join(environment.dirname, "preview-pip-preload.cjs"),
+    browserSession,
   );
 
-  return PreviewManager.of({
+  const service = PreviewManager.of({
     setMainWindow: operations.setMainWindow,
     getBrowserSession: Effect.fn("PreviewManager.getBrowserSession")(
       function* (scope, persistent, namespace) {
@@ -5305,6 +5504,9 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     subscribePointerEvents: operations.subscribePointerEvents,
     subscribeRecordingFrames: operations.subscribeRecordingFrames,
   });
+
+  stateCountInspectors.set(service, operations.inspectStateCounts);
+  return service;
 }).pipe(Effect.withSpan("PreviewManager.make"));
 
 export const layer = Layer.effect(PreviewManager, make);
