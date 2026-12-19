@@ -8,6 +8,8 @@ import { useDiscoveredPortsState } from "~/portDiscoveryState";
 import { useProjects } from "~/state/entities";
 
 import { rememberedServerProjectId, scriptForPort } from "./previewNewTabLogic";
+import { FailureDetails } from "./PreviewChromeRow";
+import { loadFailureDetails, loadFailureSentence } from "./previewFailureText";
 import { classifyUnreachable } from "./previewUnreachableLogic";
 
 /** How long "Start it" watches for the server before leaving it to "Try again". */
@@ -17,6 +19,8 @@ interface Props {
   url: string;
   /** Stringified Chromium error, e.g. "ERR_NAME_NOT_RESOLVED". */
   description: string;
+  /** Chromium net error code, e.g. -105. */
+  code?: number | undefined;
   environmentId: EnvironmentId;
   /** The Project of the thread this browser belongs to. */
   threadProjectId: ProjectId | null;
@@ -31,6 +35,7 @@ interface Props {
 export function PreviewUnreachable({
   url,
   description,
+  code,
   environmentId,
   threadProjectId,
   onReload,
@@ -106,6 +111,8 @@ export function PreviewUnreachable({
   } else {
     heading = `Can\u2019t open ${failure.kind === "stopped" ? failure.address : failure.host}`;
   }
+  const sentence = stopped ? null : loadFailureSentence(description);
+  const details = loadFailureDetails({ description, code });
   actions.push({ label: "Try again", onClick: onReload });
 
   return (
@@ -115,6 +122,10 @@ export function PreviewUnreachable({
         {subtitle ? (
           <p className="mt-1.5 text-sm leading-[22px] text-muted-foreground">{subtitle}</p>
         ) : null}
+        {sentence ? (
+          <p className="mt-1.5 text-sm leading-[22px] text-muted-foreground">{sentence}</p>
+        ) : null}
+        <p className="mt-1 break-all text-xs leading-5 text-muted-foreground/80">{url}</p>
         <div className="mt-5 flex justify-center gap-2">
           {actions.map((action, index) => (
             <button
@@ -131,6 +142,9 @@ export function PreviewUnreachable({
               {action.label}
             </button>
           ))}
+        </div>
+        <div className="mt-4">
+          <FailureDetails details={details} />
         </div>
       </div>
     </div>

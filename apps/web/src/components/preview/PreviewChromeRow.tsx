@@ -44,6 +44,8 @@ interface Props {
   renderPageIcon?: ((url: string) => ReactNode) | undefined;
   /** Why the last address could not be opened. Shown under the address bar. */
   error?: string | null | undefined;
+  /** Technical text behind the error's "Details" toggle. */
+  errorDetails?: string | null | undefined;
   /** The user started typing again, so a shown error is stale. */
   onEdit?: (() => void) | undefined;
   /** When provided, renders an "Open in browser" affordance to the right. */
@@ -94,6 +96,7 @@ export function PreviewChromeRow({
   onAsk,
   renderPageIcon,
   error,
+  errorDetails,
   onEdit,
   onOpenInBrowser,
   onCapture,
@@ -403,12 +406,13 @@ export function PreviewChromeRow({
         />
       ) : null}
       {error && !suggestionsOpen ? (
-        <p
+        <div
           role="alert"
           className="absolute inset-x-2 top-full z-50 mt-1 rounded-lg bg-popover px-3 py-2 text-xs text-destructive shadow-md ring-1 ring-border/60"
         >
-          {error}
-        </p>
+          <p>{error}</p>
+          {errorDetails ? <FailureDetails details={errorDetails} /> : null}
+        </div>
       ) : null}
       <div
         aria-hidden
@@ -417,5 +421,15 @@ export function PreviewChromeRow({
         style={{ boxShadow: "0 0 6px 1px var(--color-ring)" }}
       />
     </div>
+  );
+}
+
+/** A collapsed "Details" line with the technical text behind a failure. */
+export function FailureDetails({ details }: { details: string }) {
+  return (
+    <details className="mt-1 text-muted-foreground">
+      <summary className="cursor-pointer select-none text-xs">Details</summary>
+      <p className="mt-1 break-all font-mono text-[11px] leading-4 select-text">{details}</p>
+    </details>
   );
 }

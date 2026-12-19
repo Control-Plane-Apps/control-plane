@@ -70,6 +70,7 @@ import { browserResponsiveViewportForToggle, useBrowserDefaults } from "~/browse
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { BrowserSettingsReadError } from "~/browser/openFileInPreview";
 import { PreviewUnreachable } from "./PreviewUnreachable";
+import { describeOpenFailure, type OpenFailureText } from "./previewFailureText";
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { shouldShowPreviewEmptyState } from "./previewEmptyStateLogic";
 import { Badge } from "~/components/ui/badge";
@@ -130,6 +131,7 @@ export function PreviewView({
   // Tied to the page it happened on, so it goes away once another page loads.
   const [addressFailure, setAddressFailure] = useState<{
     readonly message: string;
+    readonly details: string | null;
     readonly pageUrl: string;
   } | null>(null);
   const searchEngine = useClientSettings((settings) => settings.browserSearchEngine);
@@ -260,9 +262,16 @@ export function PreviewView({
     currentUrlRef.current = url;
   }, [url]);
   const addressError = addressFailure?.pageUrl === url ? addressFailure.message : null;
+  const addressErrorDetails = addressFailure?.pageUrl === url ? addressFailure.details : null;
   const showAddressError = useCallback(
-    (message: string | null) =>
-      setAddressFailure(message === null ? null : { message, pageUrl: currentUrlRef.current }),
+    (failure: string | OpenFailureText | null) =>
+      setAddressFailure(
+        failure === null
+          ? null
+          : typeof failure === "string"
+            ? { message: failure, details: null, pageUrl: currentUrlRef.current }
+            : { ...failure, pageUrl: currentUrlRef.current },
+      ),
     [],
   );
 
@@ -282,7 +291,7 @@ export function PreviewView({
           recordVisitForThread(threadRef, target.url);
         }
       } catch (error) {
-        showAddressError(openFailureMessage(target.url, error));
+        showAddressError(describeOpenFailure(target.url, error));
       }
     },
     [navigateToResolvedUrl, showAddressError, threadRef],
@@ -312,7 +321,7 @@ export function PreviewView({
           recordVisitForThread(threadRef, next);
         }
       } catch (error) {
-        showAddressError(openFailureMessage(next, error));
+        showAddressError(describeOpenFailure(next, error));
       }
     },
     [navigateToResolvedUrl, showAddressError, threadRef],
@@ -870,6 +879,7 @@ export function PreviewView({
         onAsk={handleAsk}
         renderPageIcon={renderAddressPageIcon}
         error={addressError}
+        errorDetails={addressErrorDetails}
         onEdit={() => showAddressError(null)}
         addressActions={
           bookmarkablePage ? (
@@ -993,6 +1003,7 @@ export function PreviewView({
             <PreviewUnreachable
               url={navStatus.url}
               description={navStatus.description}
+              code={navStatus.code}
               environmentId={threadRef.environmentId}
               threadProjectId={projectId ?? null}
               onReload={handleRefresh}
@@ -1012,9 +1023,4 @@ function hostnameOf(url: string): string {
   } catch {
     return url;
   }
-}
-
-function openFailureMessage(url: string, error: unknown): string {
-  const reason = error instanceof Error && error.message ? error.message : String(error);
-  return `Couldn't open ${url}: ${reason}`;
 }

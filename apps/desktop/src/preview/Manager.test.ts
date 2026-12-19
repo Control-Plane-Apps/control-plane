@@ -1174,6 +1174,98 @@ describe("PreviewManager", () => {
     ),
   );
 
+  const loadError = (errno: number, code: string, url: string) =>
+    Object.assign(new Error(`${code} (${errno}) loading '${url}'`), { errno, code, url });
+
+  effectIt.effect("treats a loadURL abort from a cross-site redirect as non-fatal", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents({ url: "https://example.com/" });
+        fromId.mockReturnValue(preview.webContents);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => {
+            states.push(state);
+          }),
+        );
+        yield* manager.createTab("tab_redirect_abort");
+        yield* manager.registerWebview("tab_redirect_abort", 42);
+        preview.loadURL.mockImplementationOnce(async (url: string) => {
+          throw loadError(-3, "ERR_ABORTED", url);
+        });
+
+        yield* manager.navigate("tab_redirect_abort", "https://preview.hometrace.co/");
+
+        expect(states.some((state) => state.navStatus.kind === "LoadFailed")).toBe(false);
+      }),
+    ),
+  );
+
+  effectIt.effect("treats loadURL ERR_FAILED as non-fatal when the frame went on to load", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents({ url: "https://example.com/" });
+        fromId.mockReturnValue(preview.webContents);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => {
+            states.push(state);
+          }),
+        );
+        yield* manager.createTab("tab_redirect_failed");
+        yield* manager.registerWebview("tab_redirect_failed", 42);
+        preview.loadURL.mockImplementationOnce(async (url: string) => {
+          // The Vercel login page commits, then Electron still rejects.
+          preview.setUrl("https://vercel.com/login?next=%2Fsso-api");
+          preview.listeners.get("did-navigate")?.();
+          throw loadError(-2, "ERR_FAILED", url);
+        });
+
+        yield* manager.navigate("tab_redirect_failed", "https://preview.hometrace.co/");
+        yield* settle(() => states.at(-1)?.navStatus.kind === "Success");
+
+        expect(states.some((state) => state.navStatus.kind === "LoadFailed")).toBe(false);
+        expect(states.at(-1)?.navStatus).toMatchObject({
+          kind: "Success",
+          url: "https://vercel.com/login?next=%2Fsso-api",
+        });
+      }),
+    ),
+  );
+
+  effectIt.effect("shows the error page instead of failing when nothing loaded", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents({ url: "https://example.com/" });
+        fromId.mockReturnValue(preview.webContents);
+        const states: PreviewManager.PreviewTabState[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => {
+            states.push(state);
+          }),
+        );
+        yield* manager.createTab("tab_load_failed");
+        yield* manager.registerWebview("tab_load_failed", 42);
+        preview.loadURL.mockImplementationOnce(async (url: string) => {
+          throw loadError(-2, "ERR_FAILED", url);
+        });
+
+        const exit = yield* Effect.exit(
+          manager.navigate("tab_load_failed", "https://example.com/no-content"),
+        );
+
+        expect(exit._tag).toBe("Success");
+        expect(states.at(-1)?.navStatus).toEqual({
+          kind: "LoadFailed",
+          url: "https://example.com/no-content",
+          title: "Preview",
+          code: -2,
+          description: "ERR_FAILED",
+        });
+      }),
+    ),
+  );
+
   effectIt.effect("clears a published favicon after a confirmed cross-origin navigation", () =>
     withManager((manager) =>
       Effect.gen(function* () {
