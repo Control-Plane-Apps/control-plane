@@ -185,6 +185,21 @@ describe("accountsSections", () => {
     expect(sections[2]!.rows.map((row) => row.label)).toEqual(["Antigravity", "Grok"]);
     expect(sections[0]!.rows.map((row) => row.account.selected)).toEqual([true, false]);
   });
+
+  it("keeps Codex accounts read-only until the server can select them (E3)", () => {
+    const [, codex] = accountsSections(
+      buildUsageMeter(
+        [
+          account("codex", "c1", [window("weekly", 27)], "Work"),
+          account("codex", "c2", [window("weekly", 5)], "Personal"),
+        ],
+        plans("work"),
+      ),
+    );
+    expect(codex!.rows.every((row) => !row.provider.switchable)).toBe(true);
+    expect(codex!.rows.every((row) => row.account.planAccountId === null)).toBe(true);
+    expect(codex!.rows.some((row) => row.account.selected)).toBe(false);
+  });
 });
 
 describe("shortDuration", () => {

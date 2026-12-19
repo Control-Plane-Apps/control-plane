@@ -94,6 +94,7 @@ import { SettingsProjectGroupingRouteScreen } from "./features/settings/Settings
 import { SettingsProjectOverviewRouteScreen } from "./features/settings/SettingsProjectOverviewRouteScreen";
 import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
+import { SettingsAccountsRouteScreen } from "./features/settings/SettingsAccountsRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
 import { TaskSyncSettingsRouteScreen } from "./features/tasks/TaskSyncSettingsRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
@@ -347,6 +348,12 @@ const SettingsContentStack = createNativeStackNavigator({
       options: {
         title: "License notice",
       },
+    }),
+    // Provider accounts and what each has left (Phone-Accounts as a Settings page).
+    SettingsAccounts: createNativeStackScreen({
+      screen: SettingsAccountsRouteScreen,
+      linking: "accounts",
+      options: { title: "Accounts" },
     }),
     SettingsUsage: createNativeStackScreen({
       screen: UsageRouteScreen,

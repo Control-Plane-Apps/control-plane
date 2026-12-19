@@ -68,6 +68,15 @@ function ConfiguredSettingsRouteScreen() {
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <SettingsSection title="Connections">
+          {/* Phone-Settings: Accounts leads Connections and opens the Accounts list (N7 default). */}
+          {isIPhone ? (
+            <SettingsRow
+              glyph="account"
+              icon="person.crop.circle"
+              label="Accounts"
+              target="SettingsAccounts"
+            />
+          ) : null}
           <SettingsRow
             glyph="account"
             icon="person.crop.circle"
@@ -117,6 +126,15 @@ function LocalSettingsRouteScreen() {
         }}
       >
         <SettingsSection title="Connections">
+          {/* Phone-Settings: Accounts leads Connections and opens the Accounts list (N7 default). */}
+          {isIPhone ? (
+            <SettingsRow
+              glyph="account"
+              icon="person.crop.circle"
+              label="Accounts"
+              target="SettingsAccounts"
+            />
+          ) : null}
           <SettingsRow
             glyph="environments"
             icon="desktopcomputer"

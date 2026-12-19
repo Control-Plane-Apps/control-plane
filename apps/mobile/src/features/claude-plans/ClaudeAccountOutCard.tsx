@@ -2,9 +2,10 @@ import { useState } from "react";
 import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
+import { MOBILE_CARD_SHADOW } from "../../lib/typography";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { claudeOutSuggestion, shortDuration } from "../usage/usageMeter";
 import { useMinuteClock, useUsageMeter } from "../usage/useUsageMeter";
-import { AccountSwitchToastHost } from "./accountSwitchToast";
 import { AccountsSheet } from "./AccountsSheet";
 
 /**
@@ -21,6 +22,13 @@ export function ClaudeAccountOutCard(props: {
   const { providers, plans } = useUsageMeter();
   const now = useMinuteClock();
   const [sheetOpen, setSheetOpen] = useState(false);
+  const { themeAppearance } = useAppearancePreferences();
+  // Phone-Accounts-Chat: the raised card shadow (0 6 24 at 6%).
+  const cardShadow = {
+    shadowOffset: MOBILE_CARD_SHADOW.shadowOffset,
+    shadowRadius: MOBILE_CARD_SHADOW.shadowRadius,
+    ...MOBILE_CARD_SHADOW[themeAppearance === "dark" ? "dark" : "light"],
+  };
   const suggestion = props.providerDriver === "claudeAgent" ? claudeOutSuggestion(providers) : null;
   const alternative = suggestion?.alternative ?? null;
   return (
@@ -29,14 +37,20 @@ export function ClaudeAccountOutCard(props: {
         <View
           accessibilityRole="alert"
           className="gap-3.5 rounded-[28px] border border-hairline bg-card pt-[17px] pr-3 pb-3 pl-[18px]"
-          style={props.style}
+          style={[cardShadow, props.style]}
         >
-          <View className="flex-row flex-wrap items-baseline gap-2">
-            <Text className="text-[17px] leading-[23px] font-t3-semibold text-foreground">
+          <View className="flex-row items-baseline gap-2 pr-2">
+            <Text
+              className="min-w-0 flex-1 text-[17px] leading-[23px] font-t3-semibold text-foreground"
+              numberOfLines={2}
+            >
               Claude {suggestion.out.label} is out
             </Text>
             {suggestion.out.resetsAt !== null ? (
-              <Text className="text-[15px] leading-[23px] text-foreground-muted">
+              <Text
+                className="shrink-0 text-right text-[15px] leading-[23px] text-foreground-muted"
+                numberOfLines={1}
+              >
                 Resets in {shortDuration(suggestion.out.resetsAt - now)}
               </Text>
             ) : null}
@@ -78,7 +92,6 @@ export function ClaudeAccountOutCard(props: {
           onClose={() => setSheetOpen(false)}
         />
       ) : null}
-      <AccountSwitchToastHost />
     </>
   );
 }

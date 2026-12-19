@@ -4,6 +4,8 @@ import Animated, { FadeIn, SlideInDown } from "react-native-reanimated";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { OverlayPortal } from "../../components/OverlayPortal";
+import { cn } from "../../lib/cn";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import {
   accountsSections,
   type MeterAccount,
@@ -11,14 +13,67 @@ import {
   shortDuration,
 } from "../usage/usageMeter";
 import { UsageRings } from "../usage/UsageRings";
-import { useMeterColors, useMinuteClock } from "../usage/useUsageMeter";
+import { useMeterColors, useMinuteClock, useUsageMeter } from "../usage/useUsageMeter";
 
 /**
- * Every provider account with what it has left. Claude plans are switchable:
- * tapping one moves Projects to it (the Assistant keeps its own plan, chosen
- * in Settings > Claude plans). Rendered through the app-root overlay so it can
- * open from the main screen and from a thread alike; the caller owns the
- * plans hook, because the overlay sits outside the navigator.
+ * Every provider account with what it has left (Phone-Accounts): a titled
+ * card per provider with several accounts, then one untitled card for the
+ * rest. Claude plans are switchable: tapping one moves Projects to it (the
+ * Assistant keeps its own plan, chosen in Settings > Claude plans). Codex and
+ * other providers' accounts are read-only until the server can select them
+ * (GAPS E3), so they show no check mark and do not press.
+ *
+ * Shared by the Accounts sheet and the Settings > Accounts page, which cannot
+ * use the app-root overlay because the Settings form sheet covers it.
+ */
+export function AccountsList(props: {
+  readonly providers: readonly MeterProvider[];
+  readonly pending: boolean;
+  readonly onChooseClaude: (accountId: string) => void;
+}) {
+  const sections = accountsSections(props.providers);
+  if (sections.length === 0) {
+    return (
+      <Text className="py-10 text-center text-base text-foreground-muted">
+        No connected provider reports usage.
+      </Text>
+    );
+  }
+  return (
+    <View className="gap-5">
+      {sections.map((section) => (
+        <View key={section.key}>
+          {section.title ? (
+            <Text
+              accessibilityRole="header"
+              className="px-4 pb-2 text-detail text-settings-section-title"
+            >
+              {section.title}
+            </Text>
+          ) : null}
+          <View className="overflow-hidden rounded-[24px] border border-settings-card-border border-continuous bg-card">
+            {section.rows.map((row, index) => (
+              <AccountRow
+                key={row.account.key}
+                provider={row.provider}
+                account={row.account}
+                label={row.label}
+                last={index === section.rows.length - 1}
+                disabled={props.pending}
+                onChoose={props.onChooseClaude}
+              />
+            ))}
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/**
+ * The Accounts sheet over the Main screen or a thread. Rendered through the
+ * app-root overlay so it can open from either; the caller owns the plans hook,
+ * because the overlay sits outside the navigator.
  */
 export function AccountsSheet(props: {
   readonly providers: readonly MeterProvider[];
@@ -27,7 +82,7 @@ export function AccountsSheet(props: {
   readonly onClose: () => void;
 }) {
   const { height } = useWindowDimensions();
-  const sections = accountsSections(props.providers);
+  const { themeAppearance } = useAppearancePreferences();
   return (
     <OverlayPortal>
       <Animated.View entering={FadeIn.duration(160)} className="absolute inset-0">
@@ -42,14 +97,22 @@ export function AccountsSheet(props: {
         entering={SlideInDown.duration(240)}
         accessibilityViewIsModal
         accessibilityLabel="Accounts"
-        className="absolute inset-x-0 bottom-0 rounded-t-[36px] bg-screen px-4 pt-4 pb-[34px]"
-        style={{ maxHeight: height * 0.88 }}
+        // Phone-Accounts: 36 top and 44 bottom corners, #f7f7f7, a soft upward shadow.
+        className="absolute inset-x-0 bottom-0 rounded-t-[36px] rounded-b-[44px] border-continuous bg-settings-page px-4 pt-4 pb-[34px]"
+        style={{
+          maxHeight: height * 0.88,
+          shadowColor: "#000000",
+          shadowOpacity: themeAppearance === "dark" ? 0.4 : 0.1,
+          shadowRadius: 16,
+          shadowOffset: { width: 0, height: -8 },
+          elevation: 12,
+        }}
       >
         <View className="h-11 flex-row items-center">
           <View className="w-11" />
           <Text
             accessibilityRole="header"
-            className="flex-1 text-center text-row font-t3-semibold text-foreground"
+            className="flex-1 text-center text-[17px] leading-[22px] font-t3-semibold text-foreground"
           >
             Accounts
           </Text>
@@ -62,43 +125,35 @@ export function AccountsSheet(props: {
             <AppGlyph name="close" size={19} colorClassName="accent-icon" />
           </Pressable>
         </View>
-        <ScrollView
-          className="mt-5"
-          contentContainerStyle={{ gap: 20 }}
-          showsVerticalScrollIndicator={false}
-        >
-          {sections.length === 0 ? (
-            <Text className="py-10 text-center text-base text-foreground-muted">
-              No connected provider reports usage.
-            </Text>
-          ) : null}
-          {sections.map((section) => (
-            <View key={section.key}>
-              {section.title ? (
-                <Text
-                  accessibilityRole="header"
-                  className="px-4 pb-2 text-detail text-foreground-muted"
-                >
-                  {section.title}
-                </Text>
-              ) : null}
-              <View className="overflow-hidden rounded-[24px] border border-hairline bg-card">
-                {section.rows.map((row) => (
-                  <AccountRow
-                    key={row.account.key}
-                    provider={row.provider}
-                    account={row.account}
-                    label={row.label}
-                    disabled={props.pending}
-                    onChoose={props.onChooseClaude}
-                  />
-                ))}
-              </View>
-            </View>
-          ))}
+        <ScrollView className="mt-5" showsVerticalScrollIndicator={false}>
+          <AccountsList
+            providers={props.providers}
+            pending={props.pending}
+            onChooseClaude={props.onChooseClaude}
+          />
         </ScrollView>
       </Animated.View>
     </OverlayPortal>
+  );
+}
+
+/**
+ * The Accounts sheet with its own usage and plans: the Main screen's
+ * Accounts tile opens this. Choosing a Claude plan moves Projects to it,
+ * closes the sheet and shows the Undo pill (Phone-Accounts-Switched).
+ */
+export function UsageAccountsSheet(props: { readonly onClose: () => void }) {
+  const { providers, plans } = useUsageMeter();
+  return (
+    <AccountsSheet
+      providers={providers}
+      pending={plans.pending}
+      onChooseClaude={(accountId) => {
+        plans.choose("projects", accountId, true);
+        props.onClose();
+      }}
+      onClose={props.onClose}
+    />
   );
 }
 
@@ -106,6 +161,7 @@ function AccountRow(props: {
   readonly provider: MeterProvider;
   readonly account: MeterAccount;
   readonly label: string;
+  readonly last: boolean;
   readonly disabled: boolean;
   readonly onChoose: (accountId: string) => void;
 }) {
@@ -123,9 +179,15 @@ function AccountRow(props: {
         size={26}
         rings={[{ driver: provider.driver, remaining: account.remaining, out }]}
       />
-      <View className="min-w-0 flex-1 flex-row items-center gap-2.5 pr-4">
+      {/* The separator runs under the text area only and stops on the last row. */}
+      <View
+        className={cn(
+          "min-w-0 flex-1 flex-row items-center gap-2.5 self-stretch pr-4",
+          !props.last && "border-b border-separator",
+        )}
+      >
         <View className="min-w-0 flex-1">
-          <Text className="text-row text-foreground" numberOfLines={1}>
+          <Text className="text-[17px] leading-[22px] text-foreground" numberOfLines={1}>
             {props.label}
           </Text>
           {resets ? (
@@ -135,7 +197,7 @@ function AccountRow(props: {
           ) : null}
         </View>
         <Text
-          className="text-row tabular-nums text-foreground-secondary"
+          className="text-[17px] leading-[22px] tabular-nums text-foreground-secondary"
           style={out ? { color: colors.out } : undefined}
         >
           {percent}

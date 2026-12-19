@@ -2,7 +2,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { todayTasks } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useMemo, type ReactElement, type ReactNode } from "react";
+import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
@@ -15,6 +15,7 @@ import { useThreadVisitMap } from "../../state/thread-visits";
 import { buildProjectRowMenu, isProjectRowMenuAction } from "../projects/projectMenus";
 import { runProjectMenuAction, useProjectActions } from "../projects/useProjectActions";
 import { useOpenNewProject } from "../projects/useOpenNewProject";
+import { UsageAccountsSheet } from "../claude-plans/AccountsSheet";
 import { useMobileTaskStore, useTaskToday } from "../tasks/useMobileTasks";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { buildHomeProjectTiles, type HomeProjectTile } from "./homeTiles";
@@ -171,6 +172,8 @@ export function HomeTileGrid(props: {
   const todayCount = todayTasks(tasks, today).length;
   const partition = useProjectThreadPartition(props.projects, props.threads);
   const lastVisitedAtById = useThreadVisitMap();
+  // Phone-Accounts: the Accounts tile opens the Accounts sheet in place.
+  const [accountsOpen, setAccountsOpen] = useState(false);
   const projectTiles = useMemo(
     () =>
       buildHomeProjectTiles(
@@ -196,12 +199,7 @@ export function HomeTileGrid(props: {
     <Tile
       key="accounts"
       title="Accounts"
-      onPress={() =>
-        navigation.navigate("SettingsSheet", {
-          screen: "SettingsContent",
-          params: { screen: "SettingsUsage" },
-        })
-      }
+      onPress={() => setAccountsOpen(true)}
       icon={<TileGlyph name="accounts" strokeWidth={1.2} />}
     />,
     ...projectTiles.map((tile) => (
@@ -247,6 +245,7 @@ export function HomeTileGrid(props: {
           {row.tiles.length === 1 ? <View className="flex-1" /> : null}
         </View>
       ))}
+      {accountsOpen ? <UsageAccountsSheet onClose={() => setAccountsOpen(false)} /> : null}
     </ScrollView>
   );
 }
