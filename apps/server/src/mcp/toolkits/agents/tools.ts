@@ -173,7 +173,7 @@ export class ScheduleTurnOnNotRequestedError extends Schema.TaggedError<Schedule
   {},
 ) {
   override get message(): string {
-    return "A schedule turns on only in a turn the user's own message started, and this turn was not clearly started by one: an agent or a schedule started it, or one of their messages arrived just before it. Ask the user, or they can turn it on in the Schedules panel.";
+    return "Nothing was saved. Only a turn started by the user's own message can turn a schedule on, and an agent result, peer message or schedule run started this one (or arrived just before the user's message). Leave enabled out to save it paused, then ask the user: they can turn it on in the Schedules panel, or ask you directly.";
   }
 }
 
@@ -432,7 +432,7 @@ const ScheduleCron = TrimmedNonEmptyString.annotate({
 });
 const ScheduleEnabled = Schema.Boolean.annotate({
   description:
-    "true turns the schedule on. Only when the user's own message explicitly asks to turn it on, and only in a turn that message started; it first runs at its next run time. false pauses it.",
+    "Leave it out when the user asked for this schedule: it starts on in a turn the user's own message started, and is saved paused in any other turn. false saves or pauses it (a draft, or the user asked to pause it). true turns a paused schedule on when the user asks; refused in a turn the user did not start. It first runs at its next run time, not now.",
 });
 const ScheduleNextRun = Schema.NullOr(IsoDateTime).annotate({
   description: "When it next runs. Null while paused.",
@@ -505,6 +505,7 @@ export const ScheduleUpdateResult = Schema.Struct({
   id: Schema.String,
   enabled: Schema.Boolean,
   nextRun: ScheduleNextRun,
+  note: Schema.optional(Schema.String),
 });
 export type ScheduleUpdateResult = typeof ScheduleUpdateResult.Type;
 
@@ -1168,7 +1169,7 @@ const ScheduleListTool = Tool.make("cp_schedule_list", {
 
 const ScheduleCreateTool = Tool.make("cp_schedule_create", {
   description:
-    "Create a schedule that sends a prompt on a cadence, only when the user asks. It is saved paused unless the user asked to turn it on.",
+    "Create a schedule that sends a prompt on a cadence, only when the user asks. It starts on when the user's own message started this turn, and is saved paused otherwise or with enabled: false.",
   parameters: ScheduleCreateInput,
   success: ScheduleCreateResult,
   failure: ScheduleToolError,
@@ -1182,7 +1183,7 @@ const ScheduleCreateTool = Tool.make("cp_schedule_create", {
 
 const ScheduleUpdateTool = Tool.make("cp_schedule_update", {
   description:
-    "Change, pause or turn on a schedule. A new prompt, cron or target pauses it unless the same call passes enabled: true.",
+    "Change, pause or turn on a schedule, only when the user asks. A new prompt, cron or target keeps a running schedule on in a turn the user's own message started, and pauses it otherwise.",
   parameters: ScheduleUpdateInput,
   success: ScheduleUpdateResult,
   failure: ScheduleToolError,

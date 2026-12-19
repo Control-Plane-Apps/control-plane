@@ -120,8 +120,10 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
   Both show red in the panel and on the Project's dot until the next run, an edit or a pause.
 - The switch pauses and resumes a schedule. **Remove from this host**, in the host menu at the
   bottom of the panel, pauses every schedule on that machine. Turn each back on with its switch.
-- Ask the coordinator to create or change a schedule and it will. Schedules it creates or edits
-  stay paused, labeled "Created by" or "Edited by", until you turn them on.
+- Ask the coordinator to create or change a schedule and it will, labeled "Created by" or
+  "Edited by". A schedule you ask for starts on. Ask for a paused draft if you want to review it
+  first. A schedule an agent result or another schedule leads it to create or edit stays paused
+  until you turn it on.
 
 ## Status
 
