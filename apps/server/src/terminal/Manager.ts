@@ -99,13 +99,14 @@ export {
 };
 
 const DEFAULT_HISTORY_LINE_LIMIT = 5_000;
-const DEFAULT_HISTORY_BYTE_LIMIT = 8 * 1024 * 1024;
+export const DEFAULT_HISTORY_BYTE_LIMIT = 2 * 1024 * 1024;
 const MAX_HISTORY_CHUNK_LENGTH = 16 * 1024;
+export const MAX_PENDING_HISTORY_CONTROL_SEQUENCE_LENGTH = 4 * 1024;
 const DEFAULT_PERSIST_DEBOUNCE_MS = 40;
 const DEFAULT_SUBPROCESS_POLL_INTERVAL_MS = 1_000;
 const MAX_SUBPROCESS_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
-const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
+export const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 16;
 const DEFAULT_OPEN_COLS = 120;
 const DEFAULT_OPEN_ROWS = 30;
 const TERMINAL_ENV_BLOCKLIST = new Set(["PORT", "ELECTRON_RENDERER_PORT", "ELECTRON_RUN_AS_NODE"]);
@@ -834,7 +835,6 @@ export class BoundedTerminalHistory {
   private lineBreaks = 0;
   // Reading the old string's tail on each append can force chunk concatenation.
   private lastCodeUnit: number | undefined;
-  private cachedValue: string | null = "";
 
   constructor(maxLines: number, initial: string, maxBytes = DEFAULT_HISTORY_BYTE_LIMIT) {
     this.maxLines = maxLines;
@@ -844,7 +844,6 @@ export class BoundedTerminalHistory {
 
   append(text: string): void {
     if (text.length === 0) return;
-    this.cachedValue = null;
     if (this.maxBytes <= 0 || this.maxLines <= 0) {
       this.clear();
       // Preserve the existing zero-line limit's trailing newline behavior.
@@ -909,7 +908,6 @@ export class BoundedTerminalHistory {
     this.byteLength += byteLength;
     this.lineBreaks += lineBreaks;
     this.lastCodeUnit = data.charCodeAt(data.length - 1);
-    this.cachedValue = null;
   }
 
   private discardChunk(): void {
@@ -990,16 +988,17 @@ export class BoundedTerminalHistory {
     this.byteLength = 0;
     this.lineBreaks = 0;
     this.lastCodeUnit = undefined;
-    this.cachedValue = "";
   }
 
   value(): string {
-    if (this.cachedValue !== null) return this.cachedValue;
-    this.cachedValue = this.chunks
-      .slice(this.start)
-      .map((chunk) => chunk!.data)
-      .join("");
-    return this.cachedValue;
+    const remaining = this.chunks.length - this.start;
+    if (remaining <= 0) return "";
+    if (remaining === 1) return this.chunks[this.start]!.data;
+    const parts: string[] = [];
+    for (let index = this.start; index < this.chunks.length; index += 1) {
+      parts.push(this.chunks[index]!.data);
+    }
+    return parts.join("");
   }
 }
 
@@ -1089,16 +1088,30 @@ function findEscapeSequenceEndIndex(input: string, start: number): number | null
   return isEscapeFinalByte(input.charCodeAt(cursor)) ? cursor + 1 : start + 1;
 }
 
-function sanitizeTerminalHistoryChunk(
+export function sanitizeTerminalHistoryChunk(
   pendingControlSequence: string,
   data: string,
+  maxPendingLength = MAX_PENDING_HISTORY_CONTROL_SEQUENCE_LENGTH,
 ): { visibleText: string; pendingControlSequence: string } {
   const input = `${pendingControlSequence}${data}`;
+  const maxPending = Math.max(0, maxPendingLength);
   let visibleText = "";
   let index = 0;
+  let noStringTerminatorFrom = Number.POSITIVE_INFINITY;
+  let noCsiFinalFrom = Number.POSITIVE_INFINITY;
+  let noEscapeEndFrom = Number.POSITIVE_INFINITY;
 
   const append = (value: string) => {
     visibleText += value;
+  };
+
+  const returnPending = (start: number) => {
+    const pending = input.slice(start);
+    return {
+      visibleText,
+      pendingControlSequence:
+        input.length > maxPending ? Buffer.from(pending, "utf16le").toString("utf16le") : pending,
+    };
   };
 
   while (index < input.length) {
@@ -1107,25 +1120,39 @@ function sanitizeTerminalHistoryChunk(
     if (codePoint === 0x1b) {
       const nextCodePoint = input.charCodeAt(index + 1);
       if (Number.isNaN(nextCodePoint)) {
-        return { visibleText, pendingControlSequence: input.slice(index) };
+        if (input.length - index <= maxPending) {
+          return returnPending(index);
+        }
+        append(input[index] ?? "");
+        index += 1;
+        continue;
       }
 
       if (nextCodePoint === 0x5b) {
         let cursor = index + 2;
-        while (cursor < input.length) {
-          if (isCsiFinalByte(input.charCodeAt(cursor))) {
-            const sequence = input.slice(index, cursor + 1);
-            const body = input.slice(index + 2, cursor);
-            if (!shouldStripCsiSequence(body, input[cursor] ?? "")) {
-              append(sequence);
+        if (cursor < noCsiFinalFrom) {
+          while (cursor < input.length) {
+            if (isCsiFinalByte(input.charCodeAt(cursor))) {
+              const sequence = input.slice(index, cursor + 1);
+              const body = input.slice(index + 2, cursor);
+              if (!shouldStripCsiSequence(body, input[cursor] ?? "")) {
+                append(sequence);
+              }
+              index = cursor + 1;
+              break;
             }
-            index = cursor + 1;
-            break;
+            cursor += 1;
           }
-          cursor += 1;
+        } else {
+          cursor = input.length;
         }
         if (cursor >= input.length) {
-          return { visibleText, pendingControlSequence: input.slice(index) };
+          noCsiFinalFrom = Math.min(noCsiFinalFrom, index + 2);
+          if (input.length - index <= maxPending) {
+            return returnPending(index);
+          }
+          append(input[index] ?? "");
+          index += 1;
         }
         continue;
       }
@@ -1136,9 +1163,16 @@ function sanitizeTerminalHistoryChunk(
         nextCodePoint === 0x5e ||
         nextCodePoint === 0x5f
       ) {
-        const terminatorIndex = findStringTerminatorIndex(input, index + 2);
+        const terminatorIndex =
+          index + 2 >= noStringTerminatorFrom ? null : findStringTerminatorIndex(input, index + 2);
         if (terminatorIndex === null) {
-          return { visibleText, pendingControlSequence: input.slice(index) };
+          noStringTerminatorFrom = Math.min(noStringTerminatorFrom, index + 2);
+          if (input.length - index <= maxPending) {
+            return returnPending(index);
+          }
+          append(input[index] ?? "");
+          index += 1;
+          continue;
         }
         const sequence = input.slice(index, terminatorIndex);
         const content = stripStringTerminator(input.slice(index + 2, terminatorIndex));
@@ -1152,9 +1186,16 @@ function sanitizeTerminalHistoryChunk(
         continue;
       }
 
-      const escapeSequenceEndIndex = findEscapeSequenceEndIndex(input, index + 1);
+      const escapeSequenceEndIndex =
+        index + 1 >= noEscapeEndFrom ? null : findEscapeSequenceEndIndex(input, index + 1);
       if (escapeSequenceEndIndex === null) {
-        return { visibleText, pendingControlSequence: input.slice(index) };
+        noEscapeEndFrom = Math.min(noEscapeEndFrom, index + 1);
+        if (input.length - index <= maxPending) {
+          return returnPending(index);
+        }
+        append(input[index] ?? "");
+        index += 1;
+        continue;
       }
       append(input.slice(index, escapeSequenceEndIndex));
       index = escapeSequenceEndIndex;
@@ -1163,28 +1204,44 @@ function sanitizeTerminalHistoryChunk(
 
     if (codePoint === 0x9b) {
       let cursor = index + 1;
-      while (cursor < input.length) {
-        if (isCsiFinalByte(input.charCodeAt(cursor))) {
-          const sequence = input.slice(index, cursor + 1);
-          const body = input.slice(index + 1, cursor);
-          if (!shouldStripCsiSequence(body, input[cursor] ?? "")) {
-            append(sequence);
+      if (cursor < noCsiFinalFrom) {
+        while (cursor < input.length) {
+          if (isCsiFinalByte(input.charCodeAt(cursor))) {
+            const sequence = input.slice(index, cursor + 1);
+            const body = input.slice(index + 1, cursor);
+            if (!shouldStripCsiSequence(body, input[cursor] ?? "")) {
+              append(sequence);
+            }
+            index = cursor + 1;
+            break;
           }
-          index = cursor + 1;
-          break;
+          cursor += 1;
         }
-        cursor += 1;
+      } else {
+        cursor = input.length;
       }
       if (cursor >= input.length) {
-        return { visibleText, pendingControlSequence: input.slice(index) };
+        noCsiFinalFrom = Math.min(noCsiFinalFrom, index + 1);
+        if (input.length - index <= maxPending) {
+          return returnPending(index);
+        }
+        append(input[index] ?? "");
+        index += 1;
       }
       continue;
     }
 
     if (codePoint === 0x9d || codePoint === 0x90 || codePoint === 0x9e || codePoint === 0x9f) {
-      const terminatorIndex = findStringTerminatorIndex(input, index + 1);
+      const terminatorIndex =
+        index + 1 >= noStringTerminatorFrom ? null : findStringTerminatorIndex(input, index + 1);
       if (terminatorIndex === null) {
-        return { visibleText, pendingControlSequence: input.slice(index) };
+        noStringTerminatorFrom = Math.min(noStringTerminatorFrom, index + 1);
+        if (input.length - index <= maxPending) {
+          return returnPending(index);
+        }
+        append(input[index] ?? "");
+        index += 1;
+        continue;
       }
       const sequence = input.slice(index, terminatorIndex);
       const content = stripStringTerminator(input.slice(index + 1, terminatorIndex));
@@ -1336,6 +1393,7 @@ interface TerminalManagerOptions {
   subprocessPollIntervalMs?: number;
   processKillGraceMs?: number;
   maxRetainedInactiveSessions?: number;
+  onThreadLockKeysChange?: (threadIds: ReadonlyArray<string>) => void;
   registerTerminalProcesses?: (input: {
     readonly threadId: string;
     readonly terminalId: string;
@@ -1537,7 +1595,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     sessions: new Map(),
     killFibers: new Map(),
   });
-  const threadLocksRef = yield* SynchronizedRef.make(new Map<string, Semaphore.Semaphore>());
+  interface ThreadLockEntry {
+    readonly semaphore: Semaphore.Semaphore;
+    activeUsers: number;
+  }
+  const threadLocksRef = yield* SynchronizedRef.make(new Map<string, ThreadLockEntry>());
+  const notifyThreadLockKeys = (locks: ReadonlyMap<string, ThreadLockEntry>) => {
+    options.onThreadLockKeysChange?.([...locks.keys()]);
+  };
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const workerScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
@@ -1566,29 +1631,94 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     f: (state: TerminalManagerState) => readonly [A, TerminalManagerState],
   ) => SynchronizedRef.modify(managerStateRef, f);
 
-  const getThreadSemaphore = (threadId: string) =>
+  const acquireThreadLockEntry = (threadId: string) =>
     SynchronizedRef.modifyEffect(threadLocksRef, (current) => {
-      const existing: Option.Option<Semaphore.Semaphore> = Option.fromNullishOr(
-        current.get(threadId),
+      const existing = current.get(threadId);
+      if (existing !== undefined) {
+        existing.activeUsers += 1;
+        return Effect.succeed([existing, current] as const);
+      }
+      return Semaphore.make(1).pipe(
+        Effect.map((semaphore) => {
+          const entry: ThreadLockEntry = { semaphore, activeUsers: 1 };
+          const next = new Map(current);
+          next.set(threadId, entry);
+          notifyThreadLockKeys(next);
+          return [entry, next] as const;
+        }),
       );
-      return Option.match(existing, {
-        onNone: () =>
-          Semaphore.make(1).pipe(
-            Effect.map((semaphore) => {
-              const next = new Map(current);
-              next.set(threadId, semaphore);
-              return [semaphore, next] as const;
-            }),
-          ),
-        onSome: (semaphore) => Effect.succeed([semaphore, current] as const),
-      });
     });
+
+  const releaseThreadLockEntry = (threadId: string, entry: ThreadLockEntry) =>
+    SynchronizedRef.updateEffect(threadLocksRef, (current) =>
+      Effect.gen(function* () {
+        entry.activeUsers -= 1;
+        if (entry.activeUsers > 0 || current.get(threadId) !== entry) {
+          return current;
+        }
+        const state = yield* readManagerState;
+        for (const session of state.sessions.values()) {
+          if (session.threadId === threadId) {
+            return current;
+          }
+        }
+        const next = new Map(current);
+        next.delete(threadId);
+        notifyThreadLockKeys(next);
+        return next;
+      }),
+    );
+
+  const pruneIdleThreadLocks = (threadIds: ReadonlySet<string>) =>
+    threadIds.size === 0
+      ? Effect.void
+      : SynchronizedRef.updateEffect(threadLocksRef, (current) =>
+          Effect.gen(function* () {
+            let hasCandidate = false;
+            for (const threadId of threadIds) {
+              const entry = current.get(threadId);
+              if (entry !== undefined && entry.activeUsers === 0) {
+                hasCandidate = true;
+                break;
+              }
+            }
+            if (!hasCandidate) {
+              return current;
+            }
+            const state = yield* readManagerState;
+            const activeThreadIds = new Set<string>();
+            for (const session of state.sessions.values()) {
+              activeThreadIds.add(session.threadId);
+            }
+            let next: Map<string, ThreadLockEntry> | null = null;
+            for (const threadId of threadIds) {
+              const entry = current.get(threadId);
+              if (
+                entry !== undefined &&
+                entry.activeUsers === 0 &&
+                !activeThreadIds.has(threadId)
+              ) {
+                next ??= new Map(current);
+                next.delete(threadId);
+              }
+            }
+            if (next !== null) {
+              notifyThreadLockKeys(next);
+              return next;
+            }
+            return current;
+          }),
+        );
 
   const withThreadLock = <A, E, R>(
     threadId: string,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
-    Effect.flatMap(getThreadSemaphore(threadId), (semaphore) => semaphore.withPermit(effect));
+    Effect.acquireUseRelease(
+      acquireThreadLockEntry(threadId),
+      (entry) => entry.semaphore.withPermit(effect),
+      (entry) => releaseThreadLockEntry(threadId, entry),
+    );
 
   const clearKillFiber = Effect.fn("terminal.clearKillFiber")(function* (
     process: PtyAdapter.PtyProcess | null,
@@ -1967,12 +2097,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const evictInactiveSessionsIfNeeded = Effect.fn("terminal.evictInactiveSessionsIfNeeded")(
     function* () {
-      yield* modifyManagerState((state) => {
+      const evictedThreadIds = yield* modifyManagerState((state) => {
         const inactiveSessions = [...state.sessions.values()].filter(
           (session) => session.status !== "running",
         );
         if (inactiveSessions.length <= maxRetainedInactiveSessions) {
-          return [undefined, state] as const;
+          return [new Set<string>(), state] as const;
         }
 
         inactiveSessions.sort(
@@ -1983,15 +2113,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         );
 
         const sessions = new Map(state.sessions);
+        const evicted = new Set<string>();
 
         const toEvict = inactiveSessions.length - maxRetainedInactiveSessions;
         for (const session of inactiveSessions.slice(0, toEvict)) {
           const key = toSessionKey(session.threadId, session.terminalId);
           sessions.delete(key);
+          evicted.add(session.threadId);
         }
 
-        return [undefined, { ...state, sessions }] as const;
+        return [evicted, { ...state, sessions }] as const;
       });
+
+      yield* pruneIdleThreadLocks(evictedThreadIds);
     },
   );
 
@@ -2641,6 +2775,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         concurrency: "unbounded",
         discard: true,
       });
+      yield* pruneIdleThreadLocks(new Set(sessions.map((session) => session.threadId)));
     }).pipe(Effect.ignoreCause({ log: true })),
   );
 

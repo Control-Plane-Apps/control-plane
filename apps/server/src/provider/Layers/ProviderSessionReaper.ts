@@ -6,7 +6,10 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../Services/ProviderSessionDirectory.ts";
 import {
   ProviderSessionReaper,
   type ProviderSessionReaperShape,
@@ -14,12 +17,20 @@ import {
 import { forkParked } from "../../serverActivation.ts";
 import { ProviderService } from "../Services/ProviderService.ts";
 
-const DEFAULT_INACTIVITY_THRESHOLD_MS = 30 * 60 * 1000;
-const DEFAULT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+export const DEFAULT_INACTIVITY_THRESHOLD_MS = 15 * 60 * 1000;
+export const DEFAULT_SWEEP_INTERVAL_MS = 2 * 60 * 1000;
+export const DEFAULT_MAX_IDLE_SESSIONS = 6;
 
 export interface ProviderSessionReaperLiveOptions {
   readonly inactivityThresholdMs?: number;
   readonly sweepIntervalMs?: number;
+  readonly maxIdleSessions?: number;
+}
+
+interface IdleReapCandidate {
+  readonly binding: ProviderRuntimeBinding;
+  readonly lastActivityMs: number;
+  readonly idleDurationMs: number;
 }
 
 const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =>
@@ -33,11 +44,46 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
       options?.inactivityThresholdMs ?? DEFAULT_INACTIVITY_THRESHOLD_MS,
     );
     const sweepIntervalMs = Math.max(1, options?.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
+    const maxIdleSessions = Math.max(
+      0,
+      Math.floor(options?.maxIdleSessions ?? DEFAULT_MAX_IDLE_SESSIONS),
+    );
+
+    const stopIdleBinding = (
+      binding: ProviderRuntimeBinding,
+      idleDurationMs: number,
+      reason: "inactivity_threshold" | "idle_session_cap",
+    ) =>
+      providerService.stopSession({ threadId: binding.threadId }).pipe(
+        Effect.tap(() =>
+          Effect.logInfo("provider.session.reaped", {
+            threadId: binding.threadId,
+            provider: binding.provider,
+            idleDurationMs,
+            reason,
+          }),
+        ),
+        Effect.as(true),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("provider.session.reaper.stop-failed", {
+            threadId: binding.threadId,
+            provider: binding.provider,
+            idleDurationMs,
+            reason,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
 
     const sweep = Effect.gen(function* () {
       const bindings = yield* directory.listBindings();
       const now = yield* Clock.currentTimeMillis;
       let reapedCount = 0;
+
+      const activeBindings: Array<{
+        readonly binding: ProviderRuntimeBinding;
+        readonly lastSeenMs: number;
+      }> = [];
 
       for (const binding of bindings) {
         if (binding.status === "stopped") {
@@ -54,7 +100,14 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
           continue;
         }
 
-        if (now - lastSeenMs < inactivityThresholdMs) {
+        activeBindings.push({ binding, lastSeenMs });
+      }
+
+      const mightExceedIdleCap = activeBindings.length > maxIdleSessions;
+      const idleCandidates: IdleReapCandidate[] = [];
+
+      for (const { binding, lastSeenMs } of activeBindings) {
+        if (!mightExceedIdleCap && now - lastSeenMs < inactivityThresholdMs) {
           continue;
         }
 
@@ -64,12 +117,16 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
         // Ingestion updates this timestamp alongside activeTurnId when a turn
         // settles. Long turns must get a full idle window after that transition,
         // even though the binding was last touched when the turn was sent.
-        const lastActivityMs = Math.max(
-          lastSeenMs,
-          Date.parse(thread?.session?.updatedAt ?? binding.lastSeenAt),
-        );
+        const sessionUpdatedAtMs =
+          thread?.session?.updatedAt !== undefined
+            ? Date.parse(thread.session.updatedAt)
+            : Number.NaN;
+        const lastActivityMs = Number.isNaN(sessionUpdatedAtMs)
+          ? lastSeenMs
+          : Math.max(lastSeenMs, sessionUpdatedAtMs);
         const idleDurationMs = now - lastActivityMs;
-        if (idleDurationMs < inactivityThresholdMs) {
+
+        if (!mightExceedIdleCap && idleDurationMs < inactivityThresholdMs) {
           continue;
         }
         if (thread?.session?.activeTurnId != null) {
@@ -94,28 +151,49 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
           continue;
         }
 
-        const reaped = yield* providerService.stopSession({ threadId: binding.threadId }).pipe(
-          Effect.tap(() =>
-            Effect.logInfo("provider.session.reaped", {
-              threadId: binding.threadId,
-              provider: binding.provider,
-              idleDurationMs,
-              reason: "inactivity_threshold",
-            }),
-          ),
-          Effect.as(true),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("provider.session.reaper.stop-failed", {
-              threadId: binding.threadId,
-              provider: binding.provider,
-              idleDurationMs,
-              cause,
-            }).pipe(Effect.as(false)),
-          ),
-        );
+        if (thread?.hasPendingApprovals === true) {
+          yield* Effect.logDebug("provider.session.reaper.skipped-pending-approval", {
+            threadId: binding.threadId,
+            idleDurationMs,
+          });
+          continue;
+        }
 
-        if (reaped) {
-          reapedCount += 1;
+        if (thread?.hasPendingUserInput === true) {
+          yield* Effect.logDebug("provider.session.reaper.skipped-pending-user-input", {
+            threadId: binding.threadId,
+            idleDurationMs,
+          });
+          continue;
+        }
+
+        if (idleDurationMs >= inactivityThresholdMs) {
+          const reaped = yield* stopIdleBinding(binding, idleDurationMs, "inactivity_threshold");
+          if (reaped) {
+            reapedCount += 1;
+          }
+          continue;
+        }
+
+        idleCandidates.push({ binding, lastActivityMs, idleDurationMs });
+      }
+
+      if (idleCandidates.length > maxIdleSessions) {
+        idleCandidates.sort(
+          (left, right) =>
+            left.lastActivityMs - right.lastActivityMs ||
+            left.binding.threadId.localeCompare(right.binding.threadId),
+        );
+        const excessCount = idleCandidates.length - maxIdleSessions;
+        for (const candidate of idleCandidates.slice(0, excessCount)) {
+          const reaped = yield* stopIdleBinding(
+            candidate.binding,
+            candidate.idleDurationMs,
+            "idle_session_cap",
+          );
+          if (reaped) {
+            reapedCount += 1;
+          }
         }
       }
 
@@ -148,6 +226,7 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
         yield* Effect.logInfo("provider.session.reaper.started", {
           inactivityThresholdMs,
           sweepIntervalMs,
+          maxIdleSessions,
         });
       });
 
