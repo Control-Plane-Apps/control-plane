@@ -965,7 +965,7 @@ describe("resolveChatConnectionNotice", () => {
         machineLabel: "Office-1",
         reconnectGraceElapsed: true,
       }),
-    ).toEqual({ kind: "reconnecting", text: "Reconnecting to Office-1…" });
+    ).toEqual({ kind: "reconnecting", text: "Reconnecting", machine: "Office-1" });
   });
 
   it("says the network is gone without waiting", () => {

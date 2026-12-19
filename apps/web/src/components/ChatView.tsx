@@ -295,6 +295,7 @@ import {
 } from "~/icons";
 import { cn, randomHex, randomUUID } from "~/lib/utils";
 import { stackedThreadToast, toastManager } from "./ui/toast";
+import { addSidebarNotice } from "../sidebarNotices";
 import { decodeProjectScriptKeybindingRule } from "~/lib/projectScriptKeybindings";
 import ProjectScriptsControl, { type NewProjectScriptInput } from "./ProjectScriptsControl";
 import {
@@ -2796,7 +2797,7 @@ export default function ChatView(props: ChatViewProps) {
     // While an update runs, transient connect blips are expected (the server
     // restarts) and the update banner already shows progress. Hard failure
     // phases still surface so the Reconnect action stays reachable.
-    // A plain reconnect shows beside the thread title (chatConnectionNotice),
+    // A plain reconnect shows in the composer (chatConnectionNotice),
     // so the banner only carries the version-skew fold and hard failures.
     const suppressUnavailableBanner =
       environmentReconnecting && (updateRunning || !reconnectingThroughVersionSkew);
@@ -5535,11 +5536,7 @@ export default function ChatView(props: ChatViewProps) {
 
     void navigator.clipboard.writeText(relativePath).then(
       () => {
-        toastManager.add({
-          type: "success",
-          title: "Path copied",
-          description: relativePath,
-        });
+        addSidebarNotice({ id: "path-copied", kind: "info", title: "Path copied" });
       },
       (error) => {
         toastManager.add(
@@ -10624,17 +10621,12 @@ export default function ChatView(props: ChatViewProps) {
                     statusOpen: statusPanelOpen,
                   }
                 : {})}
-              {...(assistantRole === "agent" ? { onOpenCoordinator: openActiveCoordinator } : {})}
+              {...(assistantRole === "agent"
+                ? { onOpenCoordinator: openActiveCoordinator, onOpenManager: openLinkedThread }
+                : {})}
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               activeThreadTitle={activeThread.title}
-              connectionNotice={chatConnectionNotice}
-              {...(activeEnvironment
-                ? {
-                    onRetryConnection: () =>
-                      void handleReconnectActiveEnvironment(activeEnvironment.environmentId),
-                  }
-                : {})}
               isServerThread={isServerThread}
               activeProject={activeProject}
               rightPanelOpen={rightPanelOpen}
@@ -11000,6 +10992,15 @@ export default function ChatView(props: ChatViewProps) {
                             }
                             environmentUnavailable={activeEnvironmentUnavailableState}
                             environmentReconnectGraceElapsed={reconnectWarningGraceElapsed}
+                            connectionNotice={chatConnectionNotice}
+                            {...(activeEnvironment
+                              ? {
+                                  onRetryConnection: () =>
+                                    void handleReconnectActiveEnvironment(
+                                      activeEnvironment.environmentId,
+                                    ),
+                                }
+                              : {})}
                             activePendingApproval={activePendingApproval}
                             pendingApprovals={pendingApprovals}
                             pendingUserInputs={pendingUserInputs}

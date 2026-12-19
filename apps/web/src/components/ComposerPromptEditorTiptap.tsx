@@ -29,6 +29,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 
@@ -124,6 +125,8 @@ export interface ComposerPromptEditorProps {
   skills: ReadonlyArray<ServerProviderSkill>;
   disabled: boolean;
   placeholder: string;
+  /** Takes the empty editor's placeholder slot, e.g. the Reconnecting line. */
+  placeholderAccessory?: ReactNode;
   containerClassName?: string;
   className?: string;
   placeholderClassName?: string;
@@ -573,6 +576,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     skills,
     disabled,
     placeholder,
+    placeholderAccessory,
     containerClassName,
     className,
     placeholderClassName,
@@ -1280,14 +1284,14 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
               onCopyCapture={(event) => handleCopyCut(event, false)}
               onCutCapture={(event) => handleCopyCut(event, true)}
             />
-            {isEmpty && contextRecords.size === 0 && placeholder ? (
+            {isEmpty && contextRecords.size === 0 && (placeholderAccessory || placeholder) ? (
               <div
                 className={cn(
                   "pointer-events-none col-start-1 row-start-1 min-w-0 leading-relaxed text-placeholder/75",
                   placeholderClassName,
                 )}
               >
-                {placeholder}
+                {placeholderAccessory || placeholder}
               </div>
             ) : null}
           </div>

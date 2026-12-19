@@ -137,15 +137,56 @@ export function settleableSelection<
 }
 
 /**
- * The thread that created `thread`, when the server sends it. Today the
- * thread list does not carry `createdByThreadId` (only thread.created has
- * it), so this returns null and every agent stays a flat row. Kept as one
- * reader, shared by name with mobile, so it can move to client-runtime.
+ * The thread that created `thread`: the manager that started an agent, from
+ * the thread shell's `createdByThreadId` (null for threads a person started,
+ * or from servers that predate it). Kept as one reader, shared by name with
+ * mobile, so it can move to client-runtime.
  */
 export function readCreatedByThreadId(thread: {
   readonly createdByThreadId?: ThreadId | null | undefined;
 }): ThreadId | null {
   return thread.createdByThreadId ?? null;
+}
+
+/**
+ * The top manager above `threadId`, following `parentOf` up the chain, or
+ * null when it has none. A reply cycle has no top, so it also returns null.
+ */
+export function resolveTopManagerId(
+  threadId: ThreadId,
+  parentOf: (threadId: ThreadId) => ThreadId | null,
+): ThreadId | null {
+  let managerId = parentOf(threadId);
+  const seen = new Set<ThreadId>([threadId]);
+  while (managerId !== null) {
+    if (seen.has(managerId)) return null;
+    seen.add(managerId);
+    const next = parentOf(managerId);
+    if (next === null) return managerId;
+    managerId = next;
+  }
+  return null;
+}
+
+/**
+ * The manager an agent's breadcrumb names: its top manager in the same
+ * Project, as the sidebar nests it. The coordinator is never one, and a
+ * creator whose shell isn't loaded or lives in another Project ends the chain.
+ */
+export function resolveThreadManagerId(input: {
+  readonly threadId: ThreadId;
+  readonly projectId: string;
+  readonly coordinatorId: ThreadId | null;
+  readonly readShell: (
+    threadId: ThreadId,
+  ) => (Parameters<typeof readCreatedByThreadId>[0] & { readonly projectId: string }) | null;
+}): ThreadId | null {
+  return resolveTopManagerId(input.threadId, (id) => {
+    const shell = input.readShell(id);
+    const creator = shell ? readCreatedByThreadId(shell) : null;
+    if (creator === null || creator === id || creator === input.coordinatorId) return null;
+    return input.readShell(creator)?.projectId === input.projectId ? creator : null;
+  });
 }
 
 /**
@@ -168,23 +209,13 @@ export function groupAgentRowsByManager<
     if (creator === null || creator === row.thread.id || creator === coordinatorId) return null;
     return rowById.has(creator) ? creator : null;
   };
-  const topManagerOf = (row: R): ThreadId | null => {
-    let managerId = parentOf(row);
-    const seen = new Set<ThreadId>([row.thread.id]);
-    while (managerId !== null) {
-      // A reply cycle has no top: leave its rows where they are.
-      if (seen.has(managerId)) return null;
-      seen.add(managerId);
-      const next = parentOf(rowById.get(managerId)!);
-      if (next === null) return managerId;
-      managerId = next;
-    }
-    return null;
-  };
   const top: R[] = [];
   const workersByManagerId = new Map<ThreadId, R[]>();
   for (const row of rows) {
-    const managerId = topManagerOf(row);
+    const managerId = resolveTopManagerId(row.thread.id, (id) => {
+      const managerRow = rowById.get(id);
+      return managerRow ? parentOf(managerRow) : null;
+    });
     if (managerId === null) {
       top.push(row);
       continue;
