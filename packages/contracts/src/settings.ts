@@ -258,6 +258,21 @@ export const DEFAULT_BROWSER_RECORDING_FRAME_RATE: BrowserRecordingFrameRate = 3
 export const BrowserLinkTarget = Schema.Literals(["system", "app"]);
 export type BrowserLinkTarget = typeof BrowserLinkTarget.Type;
 export const DEFAULT_BROWSER_LINK_TARGET: BrowserLinkTarget = "system";
+/**
+ * The engine the browser address bar searches with when the text typed is
+ * not a URL (Settings > Browser > Search with). Read by the address bar's
+ * search fallback.
+ */
+export const BROWSER_SEARCH_ENGINES = ["google", "duckduckgo", "bing", "brave"] as const;
+export const BrowserSearchEngine = Schema.Literals(BROWSER_SEARCH_ENGINES);
+export type BrowserSearchEngine = typeof BrowserSearchEngine.Type;
+export const DEFAULT_BROWSER_SEARCH_ENGINE: BrowserSearchEngine = "google";
+/**
+ * Where the in-app browser saves downloads (Settings > Browser > Save
+ * downloads to). `null` is the system Downloads folder.
+ */
+export const BrowserDownloadsFolder = Schema.NullOr(TrimmedNonEmptyString);
+export type BrowserDownloadsFolder = typeof BrowserDownloadsFolder.Type;
 
 export const LoadBalancingWeights = Schema.Record(
   TrimmedNonEmptyString,
@@ -303,6 +318,12 @@ export const ClientSettingsSchema = Schema.Struct({
    */
   browserAutoShowFloatingPreview: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSER_AUTO_SHOW_FLOATING_PREVIEW)),
+  ),
+  browserSearchEngine: BrowserSearchEngine.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSER_SEARCH_ENGINE)),
+  ),
+  browserDownloadsFolder: BrowserDownloadsFolder.pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /**
    * User-created browser profiles. The built-in Default and Incognito profiles
@@ -1559,6 +1580,8 @@ export const ClientSettingsPatch = Schema.Struct({
   browserRecordingFrameRate: Schema.optionalKey(BrowserRecordingFrameRate),
   browserLinkTarget: Schema.optionalKey(BrowserLinkTarget),
   browserAutoShowFloatingPreview: Schema.optionalKey(Schema.Boolean),
+  browserSearchEngine: Schema.optionalKey(BrowserSearchEngine),
+  browserDownloadsFolder: Schema.optionalKey(BrowserDownloadsFolder),
   browserProfiles: Schema.optionalKey(Schema.Array(BrowserProfile)),
   browserDefaultProfileId: Schema.optionalKey(BrowserProfileId),
   confirmQuit: Schema.optionalKey(QuitConfirmationMode),

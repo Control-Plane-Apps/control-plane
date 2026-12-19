@@ -288,28 +288,36 @@ describe("searchSettings", () => {
     ]);
   });
 
-  it("routes browser recording quality to integrations", () => {
+  it("routes browser recording quality to the Browser page", () => {
     const result = searchSettings("recording frame rate")[0];
     expect(result).toMatchObject({
       id: "browser-recording-frame-rate",
-      to: "/settings/integrations",
+      to: "/settings/browser",
     });
     expect(result).not.toHaveProperty("targetId");
   });
 
-  it("routes where links open to integrations", () => {
-    expect(searchSettings("open links in")[0]).toMatchObject({
+  it("routes where chat links open to the Browser page", () => {
+    expect(searchSettings("open links from chats")[0]).toMatchObject({
       id: "browser-link-target",
-      to: "/settings/integrations",
+      to: "/settings/browser",
     });
     expect(searchSettings("external links")[0]).toMatchObject({ id: "browser-link-target" });
   });
 
-  it("finds the default browser profile action in the profiles list", () => {
+  it("finds the Browser page rows from the design", () => {
     expect(searchSettings("default profile")[0]).toMatchObject({
       id: "browser-default-profile",
-      to: "/settings/integrations",
-      targetId: "browser-profiles",
+      to: "/settings/browser",
+    });
+    expect(searchSettings("search engine")[0]).toMatchObject({ id: "browser-search-engine" });
+    expect(searchSettings("downloads folder")[0]).toMatchObject({
+      id: "browser-downloads-folder",
+    });
+    expect(searchSettings("import cookies")[0]).toMatchObject({ id: "browser-import" });
+    expect(searchSettings("clear browsing data")[0]).toMatchObject({
+      id: "browser-clear-data",
+      targetId: "browser",
     });
   });
 

@@ -449,6 +449,31 @@ describe("ClientSettings quit confirmation", () => {
   });
 });
 
+describe("ClientSettings browser search engine and downloads folder", () => {
+  it("defaults to Google and the system Downloads folder", () => {
+    const settings = decodeClientSettings({});
+    expect(settings.browserSearchEngine).toBe("google");
+    expect(settings.browserDownloadsFolder).toBeNull();
+  });
+
+  it("accepts a supported engine and a folder path", () => {
+    const settings = decodeClientSettings({
+      browserSearchEngine: "duckduckgo",
+      browserDownloadsFolder: "/Users/me/Desktop",
+    });
+    expect(settings.browserSearchEngine).toBe("duckduckgo");
+    expect(settings.browserDownloadsFolder).toBe("/Users/me/Desktop");
+    expect(decodeClientSettingsPatch({ browserDownloadsFolder: null }).browserDownloadsFolder).toBe(
+      null,
+    );
+  });
+
+  it("rejects an unknown engine and an empty folder", () => {
+    expect(() => decodeClientSettings({ browserSearchEngine: "altavista" })).toThrow();
+    expect(() => decodeClientSettingsPatch({ browserDownloadsFolder: "" })).toThrow();
+  });
+});
+
 describe("ClientSettings browser recording frame rate", () => {
   it("defaults to 30 fps", () => {
     expect(decodeClientSettings({}).browserRecordingFrameRate).toBe(30);

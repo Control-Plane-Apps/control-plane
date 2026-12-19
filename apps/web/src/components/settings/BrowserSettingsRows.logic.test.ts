@@ -5,7 +5,7 @@ import {
   browserProfileRemovalAvailable,
   clearBrowserProfileData,
   importFailureReason,
-} from "./IntegrationsSettings";
+} from "./BrowserSettingsRows";
 
 const environmentId = "environment-a" as EnvironmentId;
 const secondEnvironmentId = "environment-b" as EnvironmentId;
