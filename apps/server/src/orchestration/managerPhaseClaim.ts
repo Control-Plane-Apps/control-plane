@@ -78,12 +78,7 @@ const claimCandidate = (sql: SqlClient.SqlClient, route: PhaseRoute) =>
     return { claim, fresh: true };
   });
 
-export const pendingPhaseClaim = (sql: SqlClient.SqlClient, route: PhaseRoute) =>
-  Effect.map(claimCandidate(sql, route), (candidate) =>
-    candidate?.fresh ? candidate.claim : undefined,
-  );
-
-// Call after live admission. Revalidate even when discovery just succeeded.
+// Call in the start transaction. A refused launch check rolls the claim back.
 export const issuePhaseClaim = (sql: SqlClient.SqlClient, route: PhaseRoute) =>
   sql.withTransaction(
     Effect.gen(function* () {

@@ -40,7 +40,7 @@ import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
-import { capacityWake } from "./admissionRefill.ts";
+import { capacityWake } from "./launchCheck.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
 import {
   managerReport,
@@ -1035,7 +1035,6 @@ const make = Effect.gen(function* () {
         .placementInputs(project, { requested })
         .pipe(Effect.mapError((error) => new RemoteAgentError({ detail: error.detail })));
       const selection = {
-        now: DateTime.toEpochMillis(yield* DateTime.now),
         settings: inputs.settings,
         manager: project.manager === true,
         candidates: inputs.candidates,

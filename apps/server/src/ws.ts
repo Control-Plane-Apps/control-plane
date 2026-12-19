@@ -176,7 +176,6 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
-import { AutomaticCheckout, officeHost } from "./agentMachines/officeLaunch.ts";
 import { AgentMachines } from "./agentMachines/AgentMachines.ts";
 import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
@@ -1421,20 +1420,6 @@ const makeWsRpcLayer = (
             let worktreeBaseRef = prepareWorktree?.baseBranch ?? null;
 
             if (prepareWorktree && shouldPrepareWorktree) {
-              if (yield* officeHost) {
-                const project = yield* projectionSnapshotQuery
-                  .getActiveProjectByWorkspaceRoot(prepareWorktree.projectCwd)
-                  .pipe(
-                    Effect.map(Option.getOrUndefined),
-                    Effect.orElseSucceed(() => undefined),
-                  );
-                if (!project || (targetProjectId && project.id !== targetProjectId)) {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: "Cannot verify the Office checkout project for this workspace.",
-                  });
-                }
-                targetProjectId = project.id;
-              }
               // "Start from origin" is a stored default; repos without the
               // requested remote branch fall back to the local base branch.
               const startFromOrigin =
@@ -1445,13 +1430,11 @@ const makeWsRpcLayer = (
                 }));
               if (startFromOrigin) {
                 yield* track(worktreeSetupTracker.stageStatus(threadId, "fetch", "running"));
-                yield* gitWorkflow
-                  .fetchRemote({
-                    cwd: prepareWorktree.projectCwd,
-                    remoteName: "origin",
-                    refName: prepareWorktree.baseBranch,
-                  })
-                  .pipe(Effect.provideService(AutomaticCheckout, { projectId: targetProjectId }));
+                yield* gitWorkflow.fetchRemote({
+                  cwd: prepareWorktree.projectCwd,
+                  remoteName: "origin",
+                  refName: prepareWorktree.baseBranch,
+                });
                 const remoteBaseExists = yield* gitWorkflow.remoteBranchExists({
                   cwd: prepareWorktree.projectCwd,
                   refName: prepareWorktree.baseBranch,
@@ -1594,71 +1577,69 @@ const makeWsRpcLayer = (
               }
               yield* worktreeSetupTracker.stageStatus(threadId, "checkout", "running");
               let checkoutTotal: number | null = null;
-              const worktree = yield* gitWorkflow
-                .createWorktree(
-                  {
-                    cwd: prepareWorktree.projectCwd,
-                    refName: worktreeBaseRef,
-                    newRefName: prepareWorktree.branch,
-                    baseRefName: prepareWorktree.baseBranch,
-                    path: null,
-                  },
-                  {
-                    progress: {
-                      // Git has registered the directory at this point, so a
-                      // cancel during the submodule step can still remove it.
-                      onWorktreeClaimed: (path) =>
-                        Effect.sync(() => {
-                          targetWorktreePath = path;
-                        }),
-                      onCheckoutProgress: ({ percent, completed, total }) => {
-                        checkoutTotal = total;
-                        return worktreeSetupTracker.stage(threadId, "checkout", {
-                          percent,
-                          detail: `${completed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files`,
-                        });
-                      },
-                      onSubmodulesStarted: () =>
-                        worktreeSetupTracker
-                          .stageStatus(
-                            threadId,
-                            "checkout",
-                            "done",
-                            checkoutTotal === null
-                              ? null
-                              : `${checkoutTotal.toLocaleString("en-US")} files`,
-                          )
-                          .pipe(
-                            Effect.andThen(
-                              worktreeSetupTracker.stageStatus(threadId, "submodules", "running"),
-                            ),
-                          ),
-                      onSubmodulesDisabled: () =>
-                        worktreeSetupTracker.stageStatus(
-                          threadId,
-                          "submodules",
-                          "skipped",
-                          "disabled in t3.json",
-                        ),
-                      onSubmoduleLine: (line) => {
-                        const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
-                        return submodulePath === undefined
-                          ? Effect.void
-                          : worktreeSetupTracker.stage(threadId, "submodules", {
-                              detail: submodulePath,
-                            });
-                      },
-                      onSubmodulesFinished: ({ ok, detail }) =>
-                        worktreeSetupTracker.stageStatus(
-                          threadId,
-                          "submodules",
-                          ok ? "done" : "warning",
-                          ok ? undefined : (detail ?? "submodule checkout failed"),
-                        ),
+              const worktree = yield* gitWorkflow.createWorktree(
+                {
+                  cwd: prepareWorktree.projectCwd,
+                  refName: worktreeBaseRef,
+                  newRefName: prepareWorktree.branch,
+                  baseRefName: prepareWorktree.baseBranch,
+                  path: null,
+                },
+                {
+                  progress: {
+                    // Git has registered the directory at this point, so a
+                    // cancel during the submodule step can still remove it.
+                    onWorktreeClaimed: (path) =>
+                      Effect.sync(() => {
+                        targetWorktreePath = path;
+                      }),
+                    onCheckoutProgress: ({ percent, completed, total }) => {
+                      checkoutTotal = total;
+                      return worktreeSetupTracker.stage(threadId, "checkout", {
+                        percent,
+                        detail: `${completed.toLocaleString("en-US")} / ${total.toLocaleString("en-US")} files`,
+                      });
                     },
+                    onSubmodulesStarted: () =>
+                      worktreeSetupTracker
+                        .stageStatus(
+                          threadId,
+                          "checkout",
+                          "done",
+                          checkoutTotal === null
+                            ? null
+                            : `${checkoutTotal.toLocaleString("en-US")} files`,
+                        )
+                        .pipe(
+                          Effect.andThen(
+                            worktreeSetupTracker.stageStatus(threadId, "submodules", "running"),
+                          ),
+                        ),
+                    onSubmodulesDisabled: () =>
+                      worktreeSetupTracker.stageStatus(
+                        threadId,
+                        "submodules",
+                        "skipped",
+                        "disabled in t3.json",
+                      ),
+                    onSubmoduleLine: (line) => {
+                      const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
+                      return submodulePath === undefined
+                        ? Effect.void
+                        : worktreeSetupTracker.stage(threadId, "submodules", {
+                            detail: submodulePath,
+                          });
+                    },
+                    onSubmodulesFinished: ({ ok, detail }) =>
+                      worktreeSetupTracker.stageStatus(
+                        threadId,
+                        "submodules",
+                        ok ? "done" : "warning",
+                        ok ? undefined : (detail ?? "submodule checkout failed"),
+                      ),
                   },
-                )
-                .pipe(Effect.provideService(AutomaticCheckout, { projectId: targetProjectId }));
+                },
+              );
               const checkoutEndedAt = yield* nowIso;
               yield* worktreeSetupTracker.update(threadId, (snapshot) => ({
                 ...snapshot,
@@ -2867,19 +2848,10 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverGetProcessDiagnostics, processDiagnostics.read, {
             "rpc.aggregate": "server",
           }),
-        [WS_METHODS.serverGetHostResources]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.serverGetHostResources,
-            Effect.gen(function* () {
-              const sample = yield* hostResources.read;
-              if (!input.waitProjects?.length || !agentMachines.localWaits) return sample;
-              const capacityWaits = yield* agentMachines.localWaits(input.waitProjects);
-              return capacityWaits.length ? { ...sample, capacityWaits } : sample;
-            }),
-            {
-              "rpc.aggregate": "server",
-            },
-          ),
+        [WS_METHODS.serverGetHostResources]: (_input) =>
+          observeRpcEffect(WS_METHODS.serverGetHostResources, hostResources.read, {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverGetProcessResourceHistory,

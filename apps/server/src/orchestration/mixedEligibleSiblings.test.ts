@@ -19,7 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { AgentAdmission } from "../agentMachines/admission.ts";
+import { allowAllAdmission } from "../agentMachines/admission.testHelper.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -63,13 +63,7 @@ const engineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationEventStoreLive),
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
-  Layer.provideMerge(
-    Layer.mock(AgentAdmission)({
-      refill: { notify: Effect.void, retry: (attempt) => attempt },
-      reserve: () => Effect.succeed(() => Effect.succeed(null)),
-      reconcile: () => Effect.succeed(false),
-    }),
-  ),
+  Layer.provideMerge(allowAllAdmission()),
 );
 const directory = ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer));
 const completion = Completion.layerWithoutLineage.pipe(

@@ -23,12 +23,36 @@ import {
   type RemoteAgentStoreShape,
 } from "./RemoteAgentStore.ts";
 import { RemoteAgents, type RemoteAgentsShape } from "./RemoteAgents.ts";
+import { HostMemoryReader } from "./admission.ts";
+import type { HostMemory } from "./launchCheck.ts";
 
-// Synthetic capacity publishers must never consult the runner's Office controller.
-export const fixtureCapacityHost = Layer.merge(
-  Layer.succeed(HostProcessEnvironment, {}),
-  Layer.succeed(HostProcessHostname, "fixture.invalid"),
-);
+export const roomyHost: HostMemory = {
+  kind: "linux",
+  totalBytes: 64 * 1024 ** 3,
+  availableBytes: 48 * 1024 ** 3,
+  pressure: "normal",
+  swapBytesPerSecond: 0,
+};
+export const pressuredHost: HostMemory = { ...roomyHost, pressure: "critical" };
+
+/** A fake host reading for the launch check. `set` changes what the next check sees. */
+export function fixtureHost(initial: HostMemory = roomyHost) {
+  let current = initial;
+  return {
+    layer: Layer.mergeAll(
+      Layer.succeed(HostProcessEnvironment, {}),
+      Layer.succeed(HostProcessHostname, "fixture.invalid"),
+      Layer.succeed(HostMemoryReader, () => Promise.resolve(current)),
+    ),
+    set: (next: HostMemory) =>
+      Effect.sync(() => {
+        current = next;
+      }),
+  };
+}
+
+// Tests must never read the runner's real memory.
+export const fixtureCapacityHost = fixtureHost().layer;
 
 /** Every agent stays on this machine and no remote agent exists. */
 export const localOnlyRemoteAgents = {

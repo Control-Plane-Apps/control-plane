@@ -1856,7 +1856,7 @@ describe("AgentMachines.placementInputs", () => {
     const machines = yield* AgentMachines;
     const requested = "Mac Mini";
     const inputs = yield* machines.placementInputs({ ...project, baseModel: codex }, { requested });
-    const decision = placeAgent({ ...inputs, requested, now: 0 });
+    const decision = placeAgent({ ...inputs, requested });
     if (decision.kind === "placed") {
       const id = inputs.peerProjectIds.get(decision.machineId);
       if (!id) throw new Error("Expected a matched remote Project");
@@ -1993,7 +1993,7 @@ describe("AgentMachines.placementInputs", () => {
                       }
                     : candidate,
                 );
-                return placeAgent({ ...inputs, candidates, manager, requested, now: 0 });
+                return placeAgent({ ...inputs, candidates, manager, requested });
               });
             yield* storeToken();
             expect(yield* select(true)).toMatchObject({ machineId: "local" });

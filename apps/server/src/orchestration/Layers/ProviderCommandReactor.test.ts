@@ -1,5 +1,6 @@
 import { registerPhaseLogoutCases } from "../phaseLogoutCases.testHelper.ts";
 import { ProviderAuthServiceLive } from "../../provider/Layers/ProviderAuthService.ts";
+import { allowAllAdmission } from "../../agentMachines/admission.testHelper.ts";
 import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
 import { registerFinalStopCases } from "../finalStopCases.testHelper.ts";
 import { makeProviderServiceLive } from "../../provider/Layers/ProviderService.ts";
@@ -207,11 +208,7 @@ describe("ProviderCommandReactor", () => {
   });
 
   // These scenarios exercise provider cancellation and rotation after admission.
-  const admittedStart = Layer.mock(AgentAdmission)({
-    refill: { notify: Effect.void, retry: (attempt) => attempt },
-    reserve: () => Effect.succeed(() => Effect.succeed(null)),
-    reconcile: () => Effect.succeed(false),
-  });
+  const admittedStart = allowAllAdmission();
 
   async function createHarness(input?: {
     readonly loseSessionBeforeRouting?: boolean;
@@ -904,14 +901,12 @@ describe("ProviderCommandReactor", () => {
         createHarness({
           deferReactorStart: true,
           admission: Layer.mock(AgentAdmission)({
-            refill: { notify: Effect.void, retry: (attempt) => attempt },
+            environmentId: EnvironmentId.make("local"),
             inspect: () =>
               Effect.succeed({
                 offer: { environmentId: "local", expiresAt: 9999999999999, headroom: 1 },
-                peak: { bytes: 1, millicores: 1 },
               }),
-            reserve: () => Effect.succeed(() => Effect.succeed(null)),
-            reconcile: () => Effect.succeed(false),
+            launch: () => Effect.succeed(null),
           }),
           ...(sessionStop
             ? {
@@ -4703,11 +4698,7 @@ describe("ProviderCommandReactor", () => {
         const outcome = yield* Deferred.make<void>();
         const harness = yield* Effect.promise(() =>
           createHarness({
-            admission: Layer.mock(AgentAdmission)({
-              refill: { notify: Effect.void, retry: (attempt) => attempt },
-              reserve: () => Effect.succeed(() => Effect.succeed(null)),
-              reconcile: () => Effect.succeed(false),
-            }),
+            admission: allowAllAdmission(),
             afterStartFailure: () => Deferred.succeed(outcome, undefined).pipe(Effect.asVoid),
           }),
         );

@@ -10,7 +10,6 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -21,7 +20,6 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { replaceDecision } from "../../scripts/publish-agent-capacity.ts";
 import { admissionLayer } from "../agentMachines/admission.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
@@ -71,7 +69,6 @@ import { PlacedManagerRpc } from "./placedManagerProtocol.ts";
 import { Reach, ReachError, type ReachShape, unlinkedReach } from "./Reach.ts";
 
 const decodeCommand = Schema.decodeUnknownEffect(OrchestrationCommand);
-const encodeDecision = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const homeId = ProjectId.make("home-project");
 const peerId = ProjectId.make("peer-project");
@@ -81,36 +78,7 @@ const codex = ProviderInstanceId.make("codex");
 const server = (dir: string, machine: string) =>
   Layer.mergeAll(
     OrchestrationEngineLive.pipe(
-      Layer.provideMerge(
-        admissionLayer.pipe(
-          Layer.provide(fixtureCapacityHost),
-          Layer.provide(
-            Layer.effectDiscard(
-              Effect.gen(function* () {
-                const { stateDir } = yield* ServerConfig;
-                const sampledAt = yield* Clock.currentTimeMillis;
-                const demand = { bytes: 1024, millicores: 100 };
-                replaceDecision(
-                  `${stateDir}/agent-capacity.json`,
-                  encodeDecision({
-                    machine,
-                    environmentId: machine,
-                    boot: "fixture",
-                    generation: "test",
-                    execution: { worker: true, manager: true, standing: true },
-                    sampledAt,
-                    expiresAt: sampledAt + 15000,
-                    state: "admit",
-                    available: { bytes: 10240, millicores: 1000 },
-                    projects: { [machine === "home" ? homeId : peerId]: demand },
-                    accounted: {},
-                  }),
-                );
-              }),
-            ),
-          ),
-        ),
-      ),
+      Layer.provideMerge(admissionLayer.pipe(Layer.provide(fixtureCapacityHost))),
       Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(OrchestrationProjectionPipelineLive),
       Layer.provide(ThreadBackgroundLiveness.layer),
