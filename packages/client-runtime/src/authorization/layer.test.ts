@@ -105,7 +105,8 @@ const persistedToken = (
 
 const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (input: {
   readonly initialToken?: TokenStore.RemoteDpopAccessToken;
-  readonly responses: ReadonlyArray<Response>;
+  readonly responses?: ReadonlyArray<Response>;
+  readonly fetchFn?: typeof fetch;
   readonly bootstrap?: RelayEnvironmentConnectResponse;
   readonly beforeBootstrap?: Effect.Effect<void, ManagedRelay.ManagedRelayClientError>;
   readonly beforePut?: Effect.Effect<void>;
@@ -134,7 +135,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
       readonly accessToken?: string;
     }>
   >([]);
-  const fetch = recordedFetch(input.responses);
+  const fetch = recordedFetch(input.responses ?? []);
 
   const tokenStore = TokenStore.RemoteDpopAccessTokenStore.of({
     get: (environmentId) =>
@@ -191,7 +192,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   const layer = RemoteEnvironmentAuthorization.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        remoteHttpClientLayer(fetch.fetchFn),
+        remoteHttpClientLayer(input.fetchFn ?? fetch.fetchFn),
         Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, signer),
         Layer.succeed(ManagedRelay.ManagedRelayClient, relay),
         Layer.succeed(ClientCapabilities.CloudSession, {
@@ -932,6 +933,126 @@ describe("RemoteEnvironmentAuthorization", () => {
       }).pipe(Effect.provide(harness.layer));
       expect(yield* Ref.get(reads)).toBe(2);
       expect(yield* Ref.get(harness.bootstrapCalls)).toBe(1);
+    }),
+  );
+
+  it.effect(
+    "fetches descriptor concurrently with websocket ticket when includeDescriptor is set on a cached DPoP token",
+    () =>
+      Effect.gen(function* () {
+        const seenUrls: Array<string> = [];
+        let releaseBoth!: () => void;
+        const bothStarted = new Promise<void>((resolve) => {
+          releaseBoth = resolve;
+        });
+        const harness = yield* makeHarness({
+          initialToken: persistedToken(),
+          fetchFn: (async (input) => {
+            const url = String(input);
+            seenUrls.push(url);
+            if (seenUrls.length === 2) {
+              releaseBoth();
+            }
+            await bothStarted;
+            if (url.endsWith("/.well-known/t3/environment")) {
+              return Response.json(DESCRIPTOR);
+            }
+            return websocketTicket("parallel-ticket");
+          }) satisfies typeof fetch,
+        });
+
+        const authorized = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          return yield* remote.authorizeDpop({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            includeDescriptor: true,
+          });
+        }).pipe(Effect.provide(harness.layer));
+
+        expect(authorized.socketUrl).toContain("wsTicket=parallel-ticket");
+        expect(authorized.descriptor).toEqual(DESCRIPTOR);
+        expect(seenUrls.sort()).toEqual([
+          "https://environment.example.test/.well-known/t3/environment",
+          "https://environment.example.test/api/auth/websocket-ticket",
+        ]);
+        expect(yield* Ref.get(harness.bootstrapCalls)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "interrupts the concurrent descriptor fetch and renews when a cached DPoP ticket fails",
+    () =>
+      Effect.gen(function* () {
+        let descriptorAborted = false;
+        let descriptorAttempt = 0;
+        let ticketAttempt = 0;
+        let markDescriptorStarted!: () => void;
+        const descriptorStarted = new Promise<void>((resolve) => {
+          markDescriptorStarted = resolve;
+        });
+        const harness = yield* makeHarness({
+          initialToken: persistedToken(),
+          fetchFn: (async (input, init) => {
+            const url = String(input);
+            if (url.endsWith("/.well-known/t3/environment")) {
+              descriptorAttempt += 1;
+              if (descriptorAttempt === 1) {
+                markDescriptorStarted();
+                return await new Promise<Response>((_resolve, reject) => {
+                  init?.signal?.addEventListener("abort", () => {
+                    descriptorAborted = true;
+                    reject(new DOMException("Aborted", "AbortError"));
+                  });
+                });
+              }
+              return Response.json(DESCRIPTOR);
+            }
+            if (url.endsWith("/api/auth/websocket-ticket")) {
+              ticketAttempt += 1;
+              if (ticketAttempt === 1) {
+                await descriptorStarted;
+                return authInvalid();
+              }
+              return websocketTicket("renewed-ticket");
+            }
+            return accessToken("renewed-access-token");
+          }) satisfies typeof fetch,
+        });
+
+        const authorized = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          return yield* remote.authorizeDpop({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            includeDescriptor: true,
+          });
+        }).pipe(Effect.provide(harness.layer));
+
+        expect(descriptorAborted).toBe(true);
+        expect(authorized.socketUrl).toContain("wsTicket=renewed-ticket");
+        expect(authorized.descriptor).toEqual(DESCRIPTOR);
+        expect(yield* Ref.get(harness.bootstrapCalls)).toBe(1);
+      }),
+  );
+
+  it.effect("returns the validated descriptor from authorizeBearer", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        responses: [Response.json(DESCRIPTOR), websocketTicket("bearer-ticket")],
+      });
+
+      const authorized = yield* Effect.gen(function* () {
+        const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+        return yield* remote.authorizeBearer({
+          expectedEnvironmentId: ENVIRONMENT_ID,
+          httpBaseUrl: ENDPOINT.httpBaseUrl,
+          wsBaseUrl: ENDPOINT.wsBaseUrl,
+          bearerToken: "secret-bearer",
+          connectionMethod: "direct",
+        });
+      }).pipe(Effect.provide(harness.layer));
+
+      expect(authorized.descriptor).toEqual(DESCRIPTOR);
+      expect(authorized.socketUrl).toContain("wsTicket=bearer-ticket");
     }),
   );
 });

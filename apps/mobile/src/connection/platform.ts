@@ -12,7 +12,10 @@ import {
   Connectivity,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  awaitManagedRelaySessionReady,
+  managedRelayAccountChanges,
+} from "@t3tools/client-runtime/relay";
 import { AuthStandardClientScopes } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -161,11 +164,11 @@ const capabilitiesLayer = Layer.effectContext(
     return Context.make(
       CloudSession,
       CloudSession.of({
-        identity: Effect.sync(() =>
-          Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
+        identity: awaitManagedRelaySessionReady(appAtomRegistry).pipe(
+          Effect.map(Option.fromNullishOr),
         ),
         clerkToken: Effect.gen(function* () {
-          const session = appAtomRegistry.get(managedRelaySessionAtom);
+          const session = yield* awaitManagedRelaySessionReady(appAtomRegistry);
           if (session === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import * as ConnectionResolver from "./resolver.ts";
@@ -81,6 +82,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly primaryBearerToken?: string;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
+  readonly onDescriptorFetch?: (url: string) => void;
 }) => {
   const profiles = new Map(
     (options?.profiles ?? []).map((profile) => [profile.connectionId, profile]),
@@ -146,8 +148,9 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   });
 
   const dependencies = Layer.mergeAll(
-    remoteHttpClientLayer((() =>
-      Promise.resolve(
+    remoteHttpClientLayer(((input) => {
+      options?.onDescriptorFetch?.(String(input));
+      return Promise.resolve(
         Response.json({
           environmentId: ENVIRONMENT_ID,
           label: "Compatible environment",
@@ -160,7 +163,8 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
               : { orchestrationProtocolVersion: options.descriptorProtocolVersion }),
           capabilities: { repositoryIdentity: true },
         }),
-      )) satisfies typeof fetch),
+      );
+    }) satisfies typeof fetch),
     Layer.succeed(
       ConnectionProfileStore.ConnectionProfileStore,
       options?.profileStore ?? profileStore,
@@ -541,5 +545,131 @@ describe("ConnectionResolver", () => {
 
       expect(error).toBe(authorizationError);
     }),
+  );
+
+  it.effect("reuses a broker-supplied descriptor without fetching metadata a second time", () =>
+    Effect.gen(function* () {
+      const descriptorFetches: Array<string> = [];
+      const includeDescriptorFlags: Array<boolean | undefined> = [];
+      const target = new RelayConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Cloud",
+      });
+      const brokerLayer = yield* makeDependencies({
+        onDescriptorFetch: (url) => descriptorFetches.push(url),
+        authorizeDpop: (input) => {
+          includeDescriptorFlags.push(input.includeDescriptor);
+          return Effect.succeed({
+            environmentId: input.expectedEnvironmentId,
+            label: "Authorized relay environment",
+            httpBaseUrl: ENDPOINT.httpBaseUrl,
+            socketUrl: "wss://authorized.example.test/ws?wsTicket=dpop",
+            httpAuthorization: {
+              _tag: "Dpop" as const,
+              accessToken: "dpop-access-token",
+              expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+            },
+            ...(input.includeDescriptor
+              ? {
+                  descriptor: {
+                    environmentId: ENVIRONMENT_ID,
+                    label: "Authorized relay environment",
+                    platform: { os: "linux", arch: "x64" },
+                    serverVersion: "0.0.0-test",
+                    orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+                    capabilities: { repositoryIdentity: true },
+                  },
+                }
+              : {}),
+          });
+        },
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+
+      const first = yield* broker.prepare(catalogEntry(target));
+      expect(first).not.toHaveProperty("descriptor");
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true]);
+
+      // Within the 5-minute TTL, subsequent prepares skip descriptor fetching completely.
+      yield* TestClock.adjust("4 minutes");
+      yield* broker.prepare(catalogEntry(target));
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true, undefined]);
+
+      // After the 5-minute TTL expires, the resolver requests a fresh descriptor again.
+      yield* TestClock.adjust("2 minutes");
+      yield* broker.prepare(catalogEntry(target));
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true, undefined, true]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "re-fetches the descriptor when the endpoint httpBaseUrl changes within the cache TTL",
+    () =>
+      Effect.gen(function* () {
+        const descriptorFetches: Array<string> = [];
+        let httpBaseUrl = ENDPOINT.httpBaseUrl;
+        const target = new RelayConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Cloud",
+        });
+        const brokerLayer = yield* makeDependencies({
+          onDescriptorFetch: (url) => descriptorFetches.push(url),
+          authorizeDpop: (input) =>
+            Effect.succeed({
+              environmentId: input.expectedEnvironmentId,
+              label: "Authorized relay environment",
+              httpBaseUrl,
+              socketUrl: "wss://authorized.example.test/ws?wsTicket=dpop",
+              httpAuthorization: {
+                _tag: "Dpop" as const,
+                accessToken: "dpop-access-token",
+                expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+              },
+            }),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(brokerLayer),
+        );
+
+        yield* broker.prepare(catalogEntry(target));
+        expect(descriptorFetches).toEqual([
+          "https://environment.example.test/.well-known/t3/environment",
+        ]);
+
+        httpBaseUrl = "https://rotated-environment.example.test";
+        yield* broker.prepare(catalogEntry(target));
+        expect(descriptorFetches).toEqual([
+          "https://environment.example.test/.well-known/t3/environment",
+          "https://rotated-environment.example.test/.well-known/t3/environment",
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("does not cache an incompatible descriptor across retries", () =>
+    Effect.gen(function* () {
+      const descriptorFetches: Array<string> = [];
+      const target = new PrimaryConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Primary",
+        httpBaseUrl: "http://127.0.0.1:3777",
+        wsBaseUrl: "ws://127.0.0.1:3777",
+      });
+      const brokerLayer = yield* makeDependencies({
+        descriptorProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION + 1,
+        onDescriptorFetch: (url) => descriptorFetches.push(url),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+
+      expect(yield* Effect.flip(broker.prepare(catalogEntry(target)))).toMatchObject({
+        reason: "unsupported",
+      });
+      expect(yield* Effect.flip(broker.prepare(catalogEntry(target)))).toMatchObject({
+        reason: "unsupported",
+      });
+      expect(descriptorFetches).toHaveLength(2);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 });

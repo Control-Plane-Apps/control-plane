@@ -1,10 +1,16 @@
-import type { AuthClientPresentationMetadata } from "@t3tools/contracts";
+import type {
+  AuthClientPresentationMetadata,
+  EnvironmentId,
+  ExecutionEnvironmentDescriptor,
+} from "@t3tools/contracts";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import { appendClientConnectionParams } from "../authorization/remote.ts";
@@ -52,6 +58,19 @@ export class ConnectionResolver extends Context.Service<
   }
 >()("@t3tools/client-runtime/connection/resolver/ConnectionResolver") {}
 
+export const DESCRIPTOR_CACHE_TTL_MS = 5 * 60_000;
+
+interface CachedDescriptor {
+  readonly httpBaseUrl: string;
+  readonly descriptor: ExecutionEnvironmentDescriptor;
+  readonly validatedAtEpochMs: number;
+}
+
+interface BrokerPreparedConnection {
+  readonly prepared: PreparedConnection;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
+}
+
 const isBearerProfile = Schema.is(BearerConnectionProfile);
 const isSshProfile = Schema.is(SshConnectionProfile);
 const isBearerCredential = Schema.is(BearerConnectionCredential);
@@ -75,17 +94,19 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 
   return Effect.fn("clientRuntime.connection.broker.primary")(function* (
     target: PrimaryConnectionTarget,
-  ) {
+  ): Effect.fn.Return<BrokerPreparedConnection, ConnectionAttemptError> {
     const bearerToken = yield* auth.bearerToken;
     if (Option.isNone(bearerToken)) {
       return {
-        environmentId: target.environmentId,
-        label: target.label,
-        httpBaseUrl: target.httpBaseUrl,
-        socketUrl: primarySocketUrl(target, presentation.metadata),
-        httpAuthorization: null,
-        target,
-      } satisfies PreparedConnection;
+        prepared: {
+          environmentId: target.environmentId,
+          label: target.label,
+          httpBaseUrl: target.httpBaseUrl,
+          socketUrl: primarySocketUrl(target, presentation.metadata),
+          httpAuthorization: null,
+          target,
+        },
+      };
     }
 
     const authorized = yield* remote.authorizeBearer({
@@ -96,9 +117,16 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       connectionMethod: "direct",
     });
     return {
-      ...authorized,
-      target,
-    } satisfies PreparedConnection;
+      prepared: {
+        environmentId: authorized.environmentId,
+        label: authorized.label,
+        httpBaseUrl: authorized.httpBaseUrl,
+        socketUrl: authorized.socketUrl,
+        httpAuthorization: authorized.httpAuthorization,
+        target,
+      },
+      ...(authorized.descriptor === undefined ? {} : { descriptor: authorized.descriptor }),
+    };
   });
 });
 
@@ -108,7 +136,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
-  ) {
+  ): Effect.fn.Return<BrokerPreparedConnection, ConnectionAttemptError> {
     const target = entry.target;
     const profile = yield* Option.match(entry.profile, {
       onNone: () => Effect.fail(profileMissingError(target.connectionId)),
@@ -145,13 +173,16 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       connectionMethod: "direct",
     });
     return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      target,
-    } satisfies PreparedConnection;
+      prepared: {
+        environmentId: authorized.environmentId,
+        label: authorized.label,
+        httpBaseUrl: authorized.httpBaseUrl,
+        socketUrl: authorized.socketUrl,
+        httpAuthorization: authorized.httpAuthorization,
+        target,
+      },
+      ...(authorized.descriptor === undefined ? {} : { descriptor: authorized.descriptor }),
+    };
   });
 });
 
@@ -159,18 +190,25 @@ const makeRelayBroker = Effect.fn("clientRuntime.connection.broker.makeRelay")(f
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
 
   return Effect.fnUntraced(
-    function* (target: RelayConnectionTarget) {
+    function* (
+      target: RelayConnectionTarget,
+      includeDescriptor: boolean,
+    ): Effect.fn.Return<BrokerPreparedConnection, ConnectionAttemptError> {
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...(includeDescriptor ? { includeDescriptor: true } : {}),
       });
       return {
-        environmentId: authorized.environmentId,
-        label: authorized.label,
-        httpBaseUrl: authorized.httpBaseUrl,
-        socketUrl: authorized.socketUrl,
-        httpAuthorization: authorized.httpAuthorization,
-        target,
-      } satisfies PreparedConnection;
+        prepared: {
+          environmentId: authorized.environmentId,
+          label: authorized.label,
+          httpBaseUrl: authorized.httpBaseUrl,
+          socketUrl: authorized.socketUrl,
+          httpAuthorization: authorized.httpAuthorization,
+          target,
+        },
+        ...(authorized.descriptor === undefined ? {} : { descriptor: authorized.descriptor }),
+      };
     },
     Effect.withSpan("clientRuntime.connection.broker.relay"),
     withRelayClientTracing,
@@ -184,7 +222,7 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
 
   return Effect.fn("clientRuntime.connection.broker.ssh")(function* (
     entry: ConnectionCatalogEntry & { readonly target: SshConnectionTarget },
-  ) {
+  ): Effect.fn.Return<BrokerPreparedConnection, ConnectionAttemptError> {
     const target = entry.target;
     const profile = yield* Option.match(entry.profile, {
       onNone: () => Effect.fail(profileMissingError(target.connectionId)),
@@ -229,13 +267,16 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
       connectionMethod: "ssh",
     });
     return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      target,
-    } satisfies PreparedConnection;
+      prepared: {
+        environmentId: authorized.environmentId,
+        label: authorized.label,
+        httpBaseUrl: authorized.httpBaseUrl,
+        socketUrl: authorized.socketUrl,
+        httpAuthorization: authorized.httpAuthorization,
+        target,
+      },
+      ...(authorized.descriptor === undefined ? {} : { descriptor: authorized.descriptor }),
+    };
   });
 });
 
@@ -246,6 +287,16 @@ export const make = Effect.gen(function* () {
   const relay = yield* makeRelayBroker();
   const ssh = yield* makeSshBroker();
   const httpClient = yield* HttpClient.HttpClient;
+  const descriptorCache = yield* Ref.make<ReadonlyMap<EnvironmentId, CachedDescriptor>>(new Map());
+
+  const hasFreshCachedDescriptor = (
+    cache: ReadonlyMap<EnvironmentId, CachedDescriptor>,
+    environmentId: EnvironmentId,
+    now: number,
+  ): boolean => {
+    const cached = cache.get(environmentId);
+    return cached !== undefined && cached.validatedAtEpochMs + DESCRIPTOR_CACHE_TTL_MS > now;
+  };
 
   const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
     entry: ConnectionCatalogEntry,
@@ -255,24 +306,45 @@ export const make = Effect.gen(function* () {
       "connection.environment.id": target.environmentId,
       "connection.target.kind": target._tag,
     });
-    const prepared = yield* (() => {
+    const startedAt = yield* Clock.currentTimeMillis;
+    const initialCache = yield* Ref.get(descriptorCache);
+    const includeRelayDescriptor = !hasFreshCachedDescriptor(
+      initialCache,
+      target.environmentId,
+      startedAt,
+    );
+    const { prepared, descriptor: brokerDescriptor } = yield* (() => {
       switch (target._tag) {
         case "PrimaryConnectionTarget":
           return primary(target);
         case "BearerConnectionTarget":
           return bearer({ ...entry, target });
         case "RelayConnectionTarget":
-          return relay(target);
+          return relay(target, includeRelayDescriptor);
         case "SshConnectionTarget":
           return ssh({ ...entry, target });
       }
     })();
-    const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-      httpBaseUrl: prepared.httpBaseUrl,
-    }).pipe(
-      Effect.mapError(mapRemoteEnvironmentError),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-    );
+
+    const now = yield* Clock.currentTimeMillis;
+    const cached = (yield* Ref.get(descriptorCache)).get(target.environmentId);
+    const canReuseCachedDescriptor =
+      brokerDescriptor === undefined &&
+      cached !== undefined &&
+      cached.httpBaseUrl === prepared.httpBaseUrl &&
+      cached.validatedAtEpochMs + DESCRIPTOR_CACHE_TTL_MS > now;
+
+    const descriptor =
+      brokerDescriptor ??
+      (canReuseCachedDescriptor
+        ? cached.descriptor
+        : yield* fetchRemoteEnvironmentDescriptor({
+            httpBaseUrl: prepared.httpBaseUrl,
+          }).pipe(
+            Effect.mapError(mapRemoteEnvironmentError),
+            Effect.provideService(HttpClient.HttpClient, httpClient),
+          ));
+
     if (descriptor.environmentId !== target.environmentId) {
       return yield* environmentMismatchError({
         expected: target.environmentId,
@@ -283,6 +355,19 @@ export const make = Effect.gen(function* () {
     if (compatibilityError !== null) {
       return yield* compatibilityError;
     }
+
+    if (!canReuseCachedDescriptor) {
+      yield* Ref.update(descriptorCache, (current) => {
+        const next = new Map(current);
+        next.set(target.environmentId, {
+          httpBaseUrl: prepared.httpBaseUrl,
+          descriptor,
+          validatedAtEpochMs: now,
+        });
+        return next;
+      });
+    }
+
     return { ...prepared, socketUrl: appendOrchestrationProtocol(prepared.socketUrl) };
   });
 

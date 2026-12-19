@@ -1,14 +1,20 @@
 import { ClerkProvider, useAuth } from "@clerk/expo";
 import { tokenCache } from "@clerk/expo/token-cache";
-import { ManagedRelay, setManagedRelaySession } from "@t3tools/client-runtime/relay";
 import {
+  beginManagedRelaySessionBootstrap,
+  finishManagedRelaySessionBootstrap,
+  ManagedRelay,
+  setManagedRelaySession,
+} from "@t3tools/client-runtime/relay";
+import {
+  type AtomCommandResult,
   reportAtomCommandResult,
   settleAsyncResult,
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -52,6 +58,36 @@ export function activateCloudRelayAccount(
     accountId,
     readClerkToken: tokenProvider,
   });
+}
+
+export async function activateCloudAccountAfterTransition(options: {
+  readonly userId: string;
+  readonly transition: Promise<void>;
+  readonly isCancelled: () => boolean;
+  readonly getStoredAccountId: () => Promise<string | null>;
+  readonly cleanUpStoredAccount: (storedAccountId: string) => Promise<void>;
+  readonly activateSession: () => void;
+  readonly restoreDrafts: (userId: string) => Promise<void>;
+  readonly onDraftRestoreResult?: (result: AtomCommandResult<void, never>) => void;
+}): Promise<{ readonly draftRestore: Promise<void> }> {
+  await options.transition;
+  if (options.isCancelled()) return { draftRestore: Promise.resolve() };
+  const storedAccount = await options.getStoredAccountId();
+  if (storedAccount !== null && storedAccount !== options.userId) {
+    await options.cleanUpStoredAccount(storedAccount);
+  }
+  if (options.isCancelled()) return { draftRestore: Promise.resolve() };
+  options.activateSession();
+  // Composer draft restoration hits disk and outbox storage; run it after
+  // activating the relay session so it never delays cold-start connection setup.
+  const draftRestore = settlePromise(() => options.restoreDrafts(options.userId)).then((result) => {
+    if (options.onDraftRestoreResult) {
+      options.onDraftRestoreResult(result);
+    } else {
+      reportAtomCommandResult(result, { label: "cloud composer draft restore" });
+    }
+  });
+  return { draftRestore };
 }
 
 function CloudAuthBridge(props: { readonly children: ReactNode }) {
@@ -149,19 +185,25 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
       }
     };
     const activateAfterTransition = (transition: Promise<void>) => {
-      const activation = (async () => {
-        await transition;
-        if (cancelled) return;
-        const storedAccount = await getComposerCloudAccountId();
-        if (storedAccount !== null && storedAccount !== userId) {
-          await cleanUpAccount(null, storedAccount);
-        }
-        if (cancelled) return;
-        await restoreCloudComposerDrafts(userId);
-        activateSession();
-      })();
-      accountTransitionRef.current = activation;
+      const activation = activateCloudAccountAfterTransition({
+        userId,
+        transition,
+        isCancelled: () => cancelled,
+        getStoredAccountId: getComposerCloudAccountId,
+        cleanUpStoredAccount: (storedAccount) => cleanUpAccount(null, storedAccount),
+        activateSession,
+        restoreDrafts: restoreCloudComposerDrafts,
+      });
+      // Keep subsequent sign-out or account-switch cleanups serialized behind
+      // background draft restoration without blocking session activation.
+      accountTransitionRef.current = activation.then(
+        ({ draftRestore }) => draftRestore,
+        () => undefined,
+      );
       void settlePromise(() => activation).then((result) => {
+        if (result._tag !== "Success" && !cancelled) {
+          finishManagedRelaySessionBootstrap(appAtomRegistry);
+        }
         reportAtomCommandResult(result, { label: "cloud account activation" });
       });
     };
@@ -204,6 +246,15 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
   const publishableKey = config.clerk.publishableKey;
   const relayUrl = config.relay.url;
   const cloudEnabled = hasCloudPublicConfig();
+  // Mark cold-start cloud auth hydration pending synchronously on initial mount
+  // before child components mount and start relay supervisors, so relay
+  // connections wait cleanly for Clerk instead of failing with ConnectionBlockedError.
+  useState(() => {
+    if (cloudEnabled && publishableKey && relayUrl) {
+      beginManagedRelaySessionBootstrap(appAtomRegistry);
+    }
+    return true;
+  });
 
   useEffect(() => {
     if (!cloudEnabled || !publishableKey || !relayUrl) {

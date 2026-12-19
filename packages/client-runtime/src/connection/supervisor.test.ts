@@ -1233,26 +1233,28 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("keeps a healthy connection across a path change without replaying subscriptions", () =>
-    Effect.gen(function* () {
-      const probed = yield* Deferred.make<void>();
-      const harness = yield* makeHarness({
-        probe: () => Deferred.succeed(probed, undefined).pipe(Effect.asVoid),
-      });
-      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
-        initiallyDesired: true,
-      }).pipe(Effect.provide(harness.dependencies));
-      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
-      yield* harness.wake("network-path-changed");
-      yield* Deferred.await(probed);
-      yield* TestClock.adjust("4 seconds");
-      expect(yield* Ref.get(harness.sessionCount)).toBe(1);
-      expect(ConnectionWakeups.shouldResubscribeAfterWakeup("network-path-changed")).toBe(false);
-    }).pipe(Effect.provide(TestClock.layer())),
+  it.effect.each(["network-path-changed", "application-active-probe"] as const)(
+    "keeps a healthy connection across %s without replaying subscriptions",
+    (reason) =>
+      Effect.gen(function* () {
+        const probed = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          probe: () => Deferred.succeed(probed, undefined).pipe(Effect.asVoid),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.wake(reason);
+        yield* Deferred.await(probed);
+        yield* TestClock.adjust("4 seconds");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+        expect(ConnectionWakeups.shouldResubscribeAfterWakeup(reason)).toBe(false);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect.each(["application-active-probe", "network-path-changed"] as const)(
-    "quickly times out a stalled mobile probe on %s",
+    "quickly times out a stalled mobile probe on %s and reconnects immediately",
     (reason) =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({
@@ -1264,21 +1266,91 @@ describe("EnvironmentSupervisor", () => {
 
         yield* awaitState(supervisor.state, (state) => state.phase === "connected");
         yield* harness.wake(reason);
-        yield* TestClock.adjust("9999 millis");
+        yield* TestClock.adjust("1999 millis");
         expect(yield* Ref.get(harness.sessionCount)).toBe(1);
         yield* TestClock.adjust("1 milli");
-        // The timed-out wake probe retries after the short stable delay.
-        yield* awaitState(
-          supervisor.state,
-          (state) => state.phase === "backoff" && state.attempt === 1,
-        );
-        yield* TestClock.adjust("2 seconds");
+        // A timed-out mobile wake probe skips backoff and reconnects immediately.
         yield* awaitState(
           supervisor.state,
           (state) => state.phase === "connected" && state.generation === 2,
         );
 
         expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["application-active-probe", "network-path-changed"] as const)(
+    "reconnects immediately when the dead socket closes during a mobile %s probe",
+    (reason) =>
+      Effect.gen(function* () {
+        const probeStarted = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          probe: (attempt) =>
+            attempt === 1
+              ? Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.void,
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.wake(reason);
+        yield* Deferred.await(probeStarted);
+        yield* harness.closeLatestSession();
+
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "backs off exponentially when an immediate reconnect after a failed mobile wake probe fails",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          probe: (attempt) =>
+            attempt === 1
+              ? Effect.fail(
+                  new ConnectionTransientError({
+                    reason: "network",
+                    detail: "Socket died while backgrounded.",
+                  }),
+                )
+              : Effect.void,
+          prepare: (attempt) =>
+            attempt === 2
+              ? Effect.fail(
+                  new ConnectionTransientError({
+                    reason: "network",
+                    detail: "Host still unreachable.",
+                  }),
+                )
+              : Effect.succeed(PREPARED_CONNECTION),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.wake("application-active-probe");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "backoff" && state.attempt === 2,
+        );
+        expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+
+        yield* TestClock.adjust("3999 millis");
+        expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+        yield* TestClock.adjust("1 milli");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+        expect(yield* Ref.get(harness.prepareCount)).toBe(3);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 

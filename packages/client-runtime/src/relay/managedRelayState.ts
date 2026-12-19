@@ -13,6 +13,7 @@ import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity";
@@ -24,7 +25,10 @@ import { relayProtectedErrorMessage } from "./errorPresentation.ts";
 const DEFAULT_STALE_TIME_MS = 15_000;
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
 const CLERK_TOKEN_EXPIRY_SKEW_MS = 5_000;
+export const MANAGED_RELAY_SESSION_BOOTSTRAP_TIMEOUT_MS = 10_000;
 const isManagedRelayRequestFailedError = Schema.is(ManagedRelay.ManagedRelayRequestFailedError);
+
+export type ManagedRelaySessionBootstrapState = "pending" | "ready";
 
 export interface ManagedRelaySession {
   readonly accountId: string;
@@ -73,7 +77,91 @@ export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(nul
   Atom.withLabel("managed-relay:session"),
 );
 
+/**
+ * Tracks whether the host app is still hydrating initial cloud auth state
+ * (e.g. Clerk cold-start load on mobile). Defaults to `"ready"` so callers
+ * and tests without an auth bootstrapper never wait.
+ */
+export const managedRelaySessionBootstrapAtom = Atom.make<ManagedRelaySessionBootstrapState>(
+  "ready",
+).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:session-bootstrap"));
+
 const managedRelaySessionControls = new WeakMap<ManagedRelaySession, ManagedRelaySessionControl>();
+
+export function beginManagedRelaySessionBootstrap(registry: AtomRegistry.AtomRegistry): void {
+  if (registry.get(managedRelaySessionAtom) !== null) {
+    registry.set(managedRelaySessionBootstrapAtom, "ready");
+    return;
+  }
+  registry.set(managedRelaySessionBootstrapAtom, "pending");
+}
+
+export function finishManagedRelaySessionBootstrap(registry: AtomRegistry.AtomRegistry): void {
+  if (registry.get(managedRelaySessionBootstrapAtom) !== "ready") {
+    registry.set(managedRelaySessionBootstrapAtom, "ready");
+  }
+}
+
+/**
+ * Reads the active managed relay session, waiting while cold-start cloud auth
+ * bootstrap is `"pending"` so relay connections do not immediately fail with a
+ * transient `ConnectionBlockedError("authentication")` before Clerk hydrates.
+ */
+export function awaitManagedRelaySessionReady(
+  registry: AtomRegistry.AtomRegistry,
+  options?: { readonly timeoutMs?: number },
+): Effect.Effect<ManagedRelaySession | null> {
+  const timeoutMs = options?.timeoutMs ?? MANAGED_RELAY_SESSION_BOOTSTRAP_TIMEOUT_MS;
+  return Effect.suspend(() => {
+    const current = registry.get(managedRelaySessionAtom);
+    if (current !== null || registry.get(managedRelaySessionBootstrapAtom) === "ready") {
+      return Effect.succeed(current);
+    }
+    return Effect.callback<ManagedRelaySession | null>((resume) => {
+      let settled = false;
+      let cancelSession: (() => void) | undefined;
+      let cancelBootstrap: (() => void) | undefined;
+
+      const cleanup = () => {
+        cancelSession?.();
+        cancelBootstrap?.();
+      };
+
+      const check = () => {
+        if (settled) return;
+        const session = registry.get(managedRelaySessionAtom);
+        if (session !== null || registry.get(managedRelaySessionBootstrapAtom) === "ready") {
+          settled = true;
+          cleanup();
+          resume(Effect.succeed(session));
+        }
+      };
+
+      cancelSession = registry.subscribe(managedRelaySessionAtom, check, { immediate: false });
+      cancelBootstrap = registry.subscribe(managedRelaySessionBootstrapAtom, check, {
+        immediate: false,
+      });
+      check();
+
+      return Effect.sync(() => {
+        settled = true;
+        cleanup();
+      });
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: timeoutMs,
+        orElse: () =>
+          Effect.sync(() => {
+            // Establish the timed-out `null` baseline so a late Clerk hydration
+            // emits an account change and wakes any blocked supervisors.
+            finishManagedRelaySessionBootstrap(registry);
+            return registry.get(managedRelaySessionAtom);
+          }),
+      }),
+      Effect.withSpan("clientRuntime.relay.sessionBootstrap.await"),
+    );
+  });
+}
 
 export function createManagedRelaySession(input: ManagedRelaySessionInput): ManagedRelaySession {
   let cachedToken: { readonly token: string; readonly expiresAtMillis: number } | null = null;
@@ -152,6 +240,7 @@ export function setManagedRelaySession(
     if (current !== null) {
       registry.set(managedRelaySessionAtom, null);
     }
+    finishManagedRelaySessionBootstrap(registry);
     return;
   }
   if (current?.accountId === input.accountId) {
@@ -160,19 +249,51 @@ export function setManagedRelaySession(
       // Clerk can replace its token reader during routine same-account refreshes.
       // Keep the session stable so those refreshes do not invalidate queries or reconnect leases.
       control.updateReadClerkToken(input.readClerkToken);
+      finishManagedRelaySessionBootstrap(registry);
       return;
     }
   }
   registry.set(managedRelaySessionAtom, createManagedRelaySession(input));
+  finishManagedRelaySessionBootstrap(registry);
 }
 
 export function managedRelayAccountChanges(
   registry: AtomRegistry.AtomRegistry,
 ): Stream.Stream<string | null> {
-  return AtomRegistry.toStream(registry, managedRelaySessionAtom).pipe(
-    Stream.map((session) => session?.accountId ?? null),
-    Stream.changes,
-    Stream.drop(1),
+  return Stream.callback<string | null>((queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        let initialized = false;
+        let lastAccountId: string | null = null;
+        const evaluate = () => {
+          if (registry.get(managedRelaySessionBootstrapAtom) === "pending") {
+            return;
+          }
+          const nextAccountId = registry.get(managedRelaySessionAtom)?.accountId ?? null;
+          if (!initialized) {
+            initialized = true;
+            lastAccountId = nextAccountId;
+            return;
+          }
+          if (nextAccountId !== lastAccountId) {
+            lastAccountId = nextAccountId;
+            Queue.offerUnsafe(queue, nextAccountId);
+          }
+        };
+        const cancelSession = registry.subscribe(managedRelaySessionAtom, evaluate, {
+          immediate: false,
+        });
+        const cancelBootstrap = registry.subscribe(managedRelaySessionBootstrapAtom, evaluate, {
+          immediate: false,
+        });
+        evaluate();
+        return () => {
+          cancelSession();
+          cancelBootstrap();
+        };
+      }),
+      (cancel) => Effect.sync(cancel),
+    ).pipe(Effect.asVoid),
   );
 }
 
