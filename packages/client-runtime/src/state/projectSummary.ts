@@ -31,6 +31,16 @@ export function summaryDecisionQueue<T extends SummaryStatus>(
 }
 
 /**
+ * How many decisions "Make decisions" walks through: the Summary button's
+ * badge on every client. Your move rows are not decisions and never count.
+ */
+export function summaryDecisionCount(
+  statuses: ReadonlyArray<SummaryStatus> | null | undefined,
+): number {
+  return statuses == null ? 0 : summaryDecisionQueue(statuses).length;
+}
+
+/**
  * The decision to show after `answeredId` was answered: the next one in the
  * queue, wrapping to the start, or null when none are left. `answeredId` may
  * already be gone from `queue`.
@@ -206,28 +216,40 @@ type SummaryAgentShell = Pick<
 >;
 
 /**
- * The Project's agents other than its coordinator: those running now, and
- * those whose last turn finished and that are not settled yet.
+ * The Project's agents other than its coordinator: those running now, those
+ * whose last turn failed, and those whose last turn finished cleanly. Failed
+ * and finished ones drop off once settled.
  */
 export function summaryAgents<T extends SummaryAgentShell>(
   threads: ReadonlyArray<T>,
   coordinatorThreadId: string | null,
-): { readonly working: ReadonlyArray<T>; readonly finished: ReadonlyArray<T> } {
+): {
+  readonly working: ReadonlyArray<T>;
+  readonly failed: ReadonlyArray<T>;
+  readonly finished: ReadonlyArray<T>;
+} {
   const working: T[] = [];
+  const failed: T[] = [];
   const finished: T[] = [];
   for (const thread of threads) {
     if (thread.id === coordinatorThreadId || thread.archivedAt !== null) continue;
     const status = resolveSidebarThreadStatus(thread);
-    if (status === "working" || status === "monitoring") working.push(thread);
-    else if (
-      status === "ready" &&
-      thread.settledAt === null &&
-      thread.latestTurn?.state === "completed"
+    if (status === "working" || status === "monitoring") {
+      working.push(thread);
+      continue;
+    }
+    if (thread.settledAt !== null) continue;
+    if (
+      status === "failed" ||
+      thread.latestTurn?.state === "error" ||
+      (status === "ready" && (thread.session?.lastError ?? null) !== null)
     ) {
+      failed.push(thread);
+    } else if (status === "ready" && thread.latestTurn?.state === "completed") {
       finished.push(thread);
     }
   }
-  return { working, finished };
+  return { working, failed, finished };
 }
 
 // Summary on an agent thread: its changes, its pull request and its subagents.
