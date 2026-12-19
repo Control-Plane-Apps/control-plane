@@ -327,7 +327,7 @@ describe("placement deferral", () => {
     const held = { ...local(), ineligibleReason: "another machine was requested", capacity: null };
     const peer = mini(0, "Not enough memory on Mac Mini: 5 GB available, 6 GB cushion");
     for (const decision of [
-      // A peer still on 0.0.127 reports its controller state.
+      // A peer on 0.0.128 or earlier reports its controller state.
       place({ mode: "balanced" }, [busy, mini(0, "capacity controller: unsafe")]),
       place({ mode: "local" }, [busy]),
       place({ mode: "balanced" }, [held, peer]),

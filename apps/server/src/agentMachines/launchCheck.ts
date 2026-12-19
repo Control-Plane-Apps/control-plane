@@ -116,12 +116,12 @@ export const isCapacityShortage = (reason: string | null | undefined) =>
   !!reason &&
   (/^(Not enough memory on |Memory pressure on )/.test(reason) ||
     / is swapping \(/.test(reason) ||
-    // Linked machines still on 0.0.127 report these.
+    // Linked machines on 0.0.128 and earlier report these.
     reason === "insufficient memory after pending demand" ||
     reason === "insufficient CPU after pending demand");
 
 /**
- * Whether a refusal is worth retrying later. Peers on 0.0.127 also report
+ * Whether a refusal is worth retrying later. Peers on 0.0.128 and earlier also report
  * an expired or unsafe controller sample, which clears on its own.
  */
 export const capacityWake = (reason: string | null | undefined): true | undefined =>

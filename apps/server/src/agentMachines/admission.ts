@@ -25,7 +25,7 @@ class ConflictingAgentRoles extends Data.TaggedError("ConflictingAgentRoles")<{
 
 /**
  * What a destination tells a placing home. `headroom` is spare memory in GiB
- * beyond the cushion. `expiresAt` stays for peers on 0.0.127, which require it.
+ * beyond the cushion. `expiresAt` stays for peers on 0.0.128 and earlier, which require it.
  */
 export type Offer = {
   environmentId: string;

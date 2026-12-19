@@ -184,7 +184,7 @@ never refuses or queues a launch.
 **Roles.** A Mac mini (by `hw.model`) runs coordinators, the Assistant and services, never
 workers or managers. An explicit `machine` still wins over automatic placement.
 
-**Older peers.** Peers on 0.0.127 still answer with their controller's reasons, such as
+**Older peers.** Peers on 0.0.128 and earlier still answer with their controller's reasons, such as
 `stale capacity decision` or `capacity controller: unsafe`. They are treated as temporary.
 
 **Offline.** Probes time out at 3 seconds. A failed
