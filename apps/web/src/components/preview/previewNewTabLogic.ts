@@ -170,7 +170,9 @@ export function projectForLocalServer<P extends NewTabProject>(
  * addresses.
  */
 export function runningProjectServers<
-  S extends Pick<DiscoveredLocalServer, "port" | "terminal"> & { readonly cwd?: string | undefined },
+  S extends Pick<DiscoveredLocalServer, "port" | "terminal"> & {
+    readonly cwd?: string | undefined;
+  },
   P extends NewTabProject,
 >(
   servers: ReadonlyArray<S>,
