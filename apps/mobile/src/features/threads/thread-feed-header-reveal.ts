@@ -1,3 +1,6 @@
+import type { ChatLoadingLinesVariant } from "../connection/chatLoadingPresentation";
+import type { ThreadContentPresentation } from "./threadContentPresentation";
+
 /**
  * LegendList can report onLoad before UIKit displays its end offset. Keep
  * measuring the overview, but never reveal it on a clock. An overflowing
@@ -15,6 +18,27 @@ export function threadFeedHeaderVisible(input: {
   if (input.userScroll) return true;
   if (input.empty) return !input.awaitingSync;
   return input.loaded && (input.fits || input.landed);
+}
+
+/**
+ * Covers the feed with fill loading lines whenever nothing visible is painted
+ * yet: uncached loads, non-empty mounts while LegendList holds readyToRender
+ * at opacity 0 before onLoad, and cached empty feeds whose listHeader is still
+ * hidden while awaiting sync. Dismisses immediately on onLoad for non-empty
+ * feeds even when an above-the-fold listHeader stays hidden.
+ */
+export function shouldShowThreadFeedFillSkeleton(input: {
+  readonly loadingLines: ChatLoadingLinesVariant | null;
+  readonly contentKind: ThreadContentPresentation["kind"];
+  readonly presentedFeedLength: number;
+  readonly listLoaded: boolean;
+  readonly hasListHeader: boolean;
+  readonly listHeaderVisible: boolean;
+}): boolean {
+  if (input.loadingLines === "fill") return true;
+  if (input.contentKind !== "ready") return false;
+  if (input.presentedFeedLength > 0) return !input.listLoaded;
+  return input.hasListHeader && !input.listHeaderVisible;
 }
 
 export function nativeEndVisible(event: {

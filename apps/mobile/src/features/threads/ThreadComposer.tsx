@@ -127,17 +127,9 @@ import {
   type NavigationWithFinishTransitioning,
 } from "./use-thread-settings-sheet-presentation";
 
-/**
- * Height of the collapsed composer (pill + vertical padding, excluding safe-area inset).
- * Exported so the parent can compute feed overlap / content insets.
- */
-export const COMPOSER_COLLAPSED_CHROME = 60;
+import { COMPOSER_COLLAPSED_TOP_PADDING, COMPOSER_EXPANDED_TOP_PADDING } from "./composerChrome";
 
-/**
- * Height of the expanded composer (card + toolbar + vertical padding, excluding safe-area inset).
- * Used by the parent to compute the larger feed bottom inset when the composer is focused.
- */
-export const COMPOSER_EXPANDED_CHROME = 156;
+export { COMPOSER_COLLAPSED_CHROME, COMPOSER_EXPANDED_CHROME } from "./composerChrome";
 
 export interface ThreadComposerProps {
   readonly approvalPanel?: ReactNode;
@@ -454,7 +446,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     isExpanded ||
     (phoneComposer && (hasContent || props.replyBar != null || props.approvalPanel != null));
   const phonePill = phoneComposer && !showsToolbarLayout;
-  const composerTopPadding = isExpanded ? 8 : 6;
+  const composerTopPadding = isExpanded
+    ? COMPOSER_EXPANDED_TOP_PADDING
+    : COMPOSER_COLLAPSED_TOP_PADDING;
   const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
   const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
