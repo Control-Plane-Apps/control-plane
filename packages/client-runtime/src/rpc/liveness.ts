@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Socket from "effect/unstable/socket/Socket";
 
@@ -67,11 +68,36 @@ export const makeSocketLiveness = Effect.fnUntraced(function* (
       });
     });
 
+    // The inner pull runs in its own fiber that outlives a lost race. Racing
+    // the inner pull directly would interrupt it, and a batch it had already
+    // taken off the socket in the same tick as a local pong would be dropped.
+    // Instead a pending pull is kept until its batch has been returned.
+    const scope = yield* Effect.scope;
+    let pending: Fiber.Fiber<Effect.Success<Socket.Reader["pull"]>, Socket.SocketError> | undefined;
+    const pull = Effect.gen(function* () {
+      if (pending === undefined) {
+        pending = yield* Effect.forkIn(
+          Effect.tap(innerReader.pull, () => markInbound),
+          scope,
+        );
+      }
+      const fiber = pending;
+      const result = yield* Effect.raceFirst(
+        Effect.map(Fiber.join(fiber), (chunk) => ({ chunk, fromSocket: true as const })),
+        Effect.raceFirst(
+          Effect.as(Queue.take(localPongs), {
+            chunk: [PONG_FRAME] as const,
+            fromSocket: false as const,
+          }),
+          silenceTimeout,
+        ),
+      );
+      if (result.fromSocket && pending === fiber) pending = undefined;
+      return result.chunk;
+    });
+
     return {
-      pull: Effect.raceFirst(
-        Effect.tap(innerReader.pull, () => markInbound),
-        Effect.raceFirst(Effect.as(Queue.take(localPongs), [PONG_FRAME] as const), silenceTimeout),
-      ),
+      pull,
       upgrade: innerReader.upgrade,
     } satisfies Socket.Reader;
   });
