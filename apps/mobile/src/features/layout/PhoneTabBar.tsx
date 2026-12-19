@@ -1,6 +1,14 @@
-import { StackActions } from "@react-navigation/native";
+import { StackActions, useFocusEffect } from "@react-navigation/native";
 import { useCallback } from "react";
 import { Pressable, View } from "react-native";
+import Animated, {
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { cn } from "../../lib/cn";
@@ -8,6 +16,16 @@ import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { AssistantMark } from "../assistant/AssistantMark";
 import { useOpenAssistant } from "../assistant/useAssistantEntry";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
+import {
+  PHONE_TAB_GAP,
+  PHONE_TAB_PILL_SPRING,
+  PHONE_TAB_WIDTH,
+  lastShownPhoneTab,
+  phoneTabPillStart,
+  phoneTabPillX,
+  rememberShownPhoneTab,
+  type PhoneTab,
+} from "./phoneTabPill.logic";
 
 // Fork-owned. The iPhone's two destinations, Assistant and Main screen, as a
 // tab bar at the bottom of both screens (boards Main and Phone-Main-Tiles).
@@ -80,11 +98,9 @@ function TabButton(props: {
       accessibilityLabel={props.label}
       accessibilityState={{ selected: props.current, busy: props.busy === true }}
       onPress={props.current && !props.pressable ? undefined : props.onPress}
-      className={cn(
-        "h-11 w-[72px] items-center justify-center rounded-full",
-        props.current && "bg-thread-selected",
-      )}
+      className="h-11 items-center justify-center rounded-full"
       style={({ pressed }) => ({
+        width: PHONE_TAB_WIDTH,
         opacity: pressed && (!props.current || props.pressable) ? 0.6 : 1,
       })}
     >
@@ -97,7 +113,7 @@ export function PhoneTabBar({
   current,
   onMainRoot = true,
 }: {
-  readonly current: "assistant" | "main";
+  readonly current: PhoneTab;
   /** False on pages under the Main screen (Tasks): Main stays highlighted and goes back to it. */
   readonly onMainRoot?: boolean;
 }) {
@@ -117,6 +133,7 @@ export function PhoneTabBar({
   const assistant = useOpenAssistant({ onOpenThread: openThread });
   const openMain = useCallback(() => navigation.dispatch(StackActions.popToTop()), [navigation]);
   const bottom = phoneTabBarBottom(insets.bottom);
+  const pill = useTabPill(current);
   return (
     <>
       {/* The tabs' own band: solid page color from the bottom edge up to the pill above them.
@@ -129,28 +146,70 @@ export function PhoneTabBar({
       <View
         accessibilityRole="tablist"
         pointerEvents="box-none"
-        className="absolute inset-x-0 flex-row items-center justify-center gap-5"
+        className="absolute inset-x-0 flex-row items-center justify-center"
         style={{ bottom }}
       >
-        <TabButton
-          label="Assistant"
-          current={current === "assistant"}
-          busy={assistant?.opening === true}
-          onPress={() => assistant?.open()}
+        <View
+          pointerEvents="box-none"
+          className="flex-row items-center"
+          style={{ gap: PHONE_TAB_GAP }}
         >
-          <AssistantGlyph current={current === "assistant"} />
-        </TabButton>
-        <TabButton
-          label="Main screen"
-          current={current === "main"}
-          pressable={current === "main" && !onMainRoot}
-          onPress={openMain}
-        >
-          <MainScreenGlyph current={current === "main"} />
-        </TabButton>
+          {/* The highlight: one pill that springs to the current tab. The screens themselves snap. */}
+          <Animated.View
+            pointerEvents="none"
+            className="absolute top-0 left-0 h-11 rounded-full bg-thread-selected"
+            style={[{ width: PHONE_TAB_WIDTH }, pill]}
+          />
+          <TabButton
+            label="Assistant"
+            current={current === "assistant"}
+            busy={assistant?.opening === true}
+            onPress={() => assistant?.open()}
+          >
+            <AssistantGlyph current={current === "assistant"} />
+          </TabButton>
+          <TabButton
+            label="Main screen"
+            current={current === "main"}
+            pressable={current === "main" && !onMainRoot}
+            onPress={openMain}
+          >
+            <MainScreenGlyph current={current === "main"} />
+          </TabButton>
+        </View>
       </View>
     </>
   );
+}
+
+/**
+ * The highlight pill's motion. Every tab screen draws its own bar and the old screen stays
+ * mounted under the new one, so on focus the pill starts where the last shown bar had it and
+ * springs to this bar's tab. Reduce Motion snaps it.
+ */
+function useTabPill(current: PhoneTab) {
+  const reduceMotion = useReducedMotion();
+  const x = useSharedValue(
+    phoneTabPillX(phoneTabPillStart({ lastShown: lastShownPhoneTab(), current, reduceMotion })),
+  );
+  useFocusEffect(
+    useCallback(() => {
+      const start = phoneTabPillStart({ lastShown: lastShownPhoneTab(), current, reduceMotion });
+      rememberShownPhoneTab(current);
+      const target = phoneTabPillX(current);
+      if (start === current) {
+        x.set(target);
+        return;
+      }
+      x.set(
+        withSequence(
+          withTiming(phoneTabPillX(start), { duration: 0 }),
+          withSpring(target, PHONE_TAB_PILL_SPRING),
+        ),
+      );
+    }, [current, reduceMotion, x]),
+  );
+  return useAnimatedStyle(() => ({ transform: [{ translateX: x.get() }] }));
 }
 
 /**
