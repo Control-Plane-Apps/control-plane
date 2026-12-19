@@ -453,27 +453,31 @@ describe("DesktopAppIdentity", () => {
     );
   });
 
-  it.effect("skips LaunchServices re-registration when unpackaged or non-macOS", () => {
-    const registration: RegistrationCalls = {
-      commands: [],
-      writtenFiles: [],
-    };
-
-    return withIdentity(
-      Effect.gen(function* () {
-        const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
-        yield* identity.refreshMacBundleRegistration;
-
-        assert.deepEqual(registration.commands, []);
-      }),
+  for (const [scenario, environment] of [
+    ["unpackaged", { platform: "darwin", isPackaged: false }],
+    ["non-macOS", { platform: "linux", isPackaged: true }],
+    [
+      "packaged macOS with a dev server",
       {
-        registration,
-        environment: {
-          platform: "darwin",
-          isPackaged: false,
-          resourcesPath: "/Applications/Control Plane.app/Contents/Resources",
-        },
+        platform: "darwin",
+        isPackaged: true,
+        env: { VITE_DEV_SERVER_URL: "http://localhost:5173" },
       },
-    );
-  });
+    ],
+  ] as const) {
+    it.effect(`skips LaunchServices re-registration when ${scenario}`, () => {
+      const registration: RegistrationCalls = { commands: [], writtenFiles: [] };
+
+      return withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.refreshMacBundleRegistration;
+
+          assert.deepEqual(registration.commands, []);
+          assert.deepEqual(registration.writtenFiles, []);
+        }),
+        { registration, environment },
+      );
+    });
+  }
 });

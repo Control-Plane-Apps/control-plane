@@ -175,7 +175,7 @@ export const make = Effect.gen(function* () {
   // path), macOS LaunchServices can keep stale metadata/icon records for the
   // bundle. Re-register once per version/path change without blocking startup.
   const refreshMacBundleRegistration = Effect.gen(function* () {
-    if (environment.platform !== "darwin" || !environment.isPackaged) {
+    if (environment.platform !== "darwin" || !environment.isPackaged || environment.isDevelopment) {
       return;
     }
     const bundlePath = resolveMacAppBundlePath(environment.resourcesPath);
