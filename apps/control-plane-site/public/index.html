@@ -3,19 +3,19 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Control Plane · Manage your AI workforce across machines</title>
+    <title>Control Plane · Build bigger, faster on your own network</title>
     <meta
       name="description"
-      content="Run coding agents across linked machines. Delegate work through project coordinators, track decisions and follow progress from your Mac or iPhone."
+      content="When agents hit CPU and memory limits on one computer, Control Plane spreads work across the computers already on your network."
     />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://controlplane.work/" />
-    <meta property="og:title" content="Control Plane · Manage your AI workforce across machines" />
+    <meta property="og:title" content="Control Plane · Build bigger, faster on your own network" />
     <meta
       property="og:description"
-      content="Run coding agents across linked machines. Delegate work through project coordinators, track decisions and follow progress from your Mac or iPhone."
+      content="When agents hit CPU and memory limits on one computer, Control Plane spreads work across the computers already on your network."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://controlplane.work/" />
@@ -25,13 +25,13 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="A coordinator thread on Mac and the same project’s Status board on iPhone."
+      content="Machines shows agent counts, CPU, memory and disk use across three linked computers."
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Control Plane · Manage your AI workforce across machines" />
+    <meta name="twitter:title" content="Control Plane · Build bigger, faster on your own network" />
     <meta
       name="twitter:description"
-      content="Run coding agents across linked machines. Delegate work through project coordinators, track decisions and follow progress from your Mac or iPhone."
+      content="When agents hit CPU and memory limits on one computer, Control Plane spreads work across the computers already on your network."
     />
     <meta name="twitter:image" content="https://controlplane.work/og.png" />
     <link rel="icon" href="/favicon.ico" />
@@ -55,7 +55,11 @@
     </div>
     <main id="main">
       <section class="hero wrap">
-        <h1>Manage your AI workforce across machines.</h1>
+        <h1>Build bigger, faster on your own network.</h1>
+        <p class="lede">
+          Agents can max out one computer’s CPU and memory. Control Plane spreads them across linked
+          computers already on your network.
+        </p>
         <div class="actions">
           <a class="button primary" data-download-location="hero" href="/api/download"
             >Download for Mac <span aria-hidden="true">↗</span></a
@@ -71,39 +75,72 @@
         <p class="note">Free and open source · Mac and iPhone</p>
       </section>
       <div class="wrap">
-        <div class="screens">
-          <img
-            class="desktop"
-            src="/desktop.png"
-            width="2060"
-            height="1240"
-            alt="A project coordinator reports on two checkout agents in the Mac app."
-          />
-          <img
-            class="phone"
-            src="/iphone.png"
-            width="660"
-            height="1392"
-            alt="The iPhone Status board asks whether to include a tracking link in receipts."
-          />
-        </div>
-        <section id="features">
+        <section id="features" class="machines">
+          <div class="machine-view">
+            <table aria-label="Example of linked machines and running agents">
+              <thead>
+                <tr>
+                  <th>Machines</th>
+                  <th>CPU</th>
+                  <th>Memory</th>
+                  <th class="io">Disk I/O</th>
+                  <th>Disk free</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">MacBook<small>1 agent</small></th>
+                  <td>18%<meter min="0" max="100" value="18" aria-label="CPU used"></meter></td>
+                  <td>52%<meter min="0" max="100" value="52" aria-label="Memory used"></meter></td>
+                  <td class="io">3 MB/s</td>
+                  <td>142 GB</td>
+                </tr>
+                <tr>
+                  <th scope="row">Studio<small>3 agents</small></th>
+                  <td>42%<meter min="0" max="100" value="42" aria-label="CPU used"></meter></td>
+                  <td>65%<meter min="0" max="100" value="65" aria-label="Memory used"></meter></td>
+                  <td class="io">24 MB/s</td>
+                  <td>280 GB</td>
+                </tr>
+                <tr>
+                  <th scope="row">Build PC<small>2 agents</small></th>
+                  <td>63%<meter min="0" max="100" value="63" aria-label="CPU used"></meter></td>
+                  <td>73%<meter min="0" max="100" value="73" aria-label="Memory used"></meter></td>
+                  <td class="io">12 MB/s</td>
+                  <td>416 GB</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div>
+            <h2>See where there’s room.</h2>
+            <p>Compare agent counts, CPU and memory use, and free disk space on each computer.</p>
+            <p>
+              Before starting an agent, the destination checks available memory, memory pressure and
+              swap activity.
+            </p>
+          </div>
+        </section>
+        <section class="workflow">
           <h2>Give your coordinator a goal.</h2>
-          <p>
-            Managers delegate work to agents on linked machines. Make decisions in Status.
-          </p>
+          <p>Managers delegate to agents. You make decisions in Status.</p>
+          <div class="screens">
+            <img
+              class="desktop"
+              src="/desktop.png"
+              width="2060"
+              height="1240"
+              alt="A project coordinator reports on two checkout agents in the Mac app."
+            />
+            <img
+              class="phone"
+              src="/iphone.png"
+              width="660"
+              height="1392"
+              alt="The iPhone Status board asks whether to include a tracking link in receipts."
+            />
+          </div>
           <div class="features">
-            <article>
-              <img
-                src="/machines.png"
-                width="800"
-                height="484"
-                loading="lazy"
-                alt="Machines compares CPU, memory and free disk space."
-              />
-              <h3>Machines</h3>
-              <p>Compare computer loads. Each machine checks memory before starting an agent.</p>
-            </article>
             <article>
               <img
                 src="/tasks.png"
