@@ -913,13 +913,51 @@ function PullRequestSurfaceIcon({
 }
 
 /**
- * Default widths for surfaces whose design fixes a width. Each keeps its own
- * remembered width so resizing the diff does not widen the summary.
+ * Starting widths for surfaces whose design fixes a width. They only seed the
+ * panel's first width: the panel keeps one remembered width for every tab, so
+ * switching tabs never resizes it.
  */
 const SURFACE_DEFAULT_WIDTHS: Partial<Record<RightPanelSurface["kind"], number>> = {
   status: 340,
   diff: 560,
 };
+
+/**
+ * Width options for the panel shell. The storage key stays the caller's key
+ * for every surface, and the surface default is captured from the first
+ * active surface for that key, so a tab switch changes neither the stored
+ * width nor the default (which also sets the shell's minimum width).
+ */
+export function useRightPanelWidthOptions(input: {
+  readonly widthStorageKey: string | undefined;
+  readonly defaultWidth: number | undefined;
+  readonly activeSurfaceKind: RightPanelSurface["kind"] | undefined;
+}): { readonly widthStorageKey: string | undefined; readonly defaultWidth: number | undefined } {
+  const surfaceDefaultWidth =
+    input.activeSurfaceKind === undefined
+      ? undefined
+      : SURFACE_DEFAULT_WIDTHS[input.activeSurfaceKind];
+  const [seed, setSeed] = useState(() => ({
+    storageKey: input.widthStorageKey,
+    resolved: input.activeSurfaceKind !== undefined,
+    width: surfaceDefaultWidth,
+  }));
+  const reseed =
+    seed.storageKey !== input.widthStorageKey ||
+    (!seed.resolved && input.activeSurfaceKind !== undefined);
+  if (reseed) {
+    setSeed({
+      storageKey: input.widthStorageKey,
+      resolved: input.activeSurfaceKind !== undefined,
+      width: surfaceDefaultWidth,
+    });
+  }
+  const seededWidth = reseed ? surfaceDefaultWidth : seed.width;
+  return {
+    widthStorageKey: input.widthStorageKey,
+    defaultWidth: input.defaultWidth ?? seededWidth,
+  };
+}
 
 export function RightPanelTabs(props: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
@@ -1213,15 +1251,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
   }, [updateTabScrollState]);
 
   const activeSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
-  const surfaceDefaultWidth =
-    props.defaultWidth === undefined && activeSurface
-      ? SURFACE_DEFAULT_WIDTHS[activeSurface.kind]
-      : undefined;
-  const defaultWidth = surfaceDefaultWidth ?? props.defaultWidth;
-  const widthStorageKey =
-    props.widthStorageKey !== undefined && surfaceDefaultWidth !== undefined && activeSurface
-      ? `${props.widthStorageKey}:${activeSurface.kind}`
-      : props.widthStorageKey;
+  const { widthStorageKey, defaultWidth } = useRightPanelWidthOptions({
+    widthStorageKey: props.widthStorageKey,
+    defaultWidth: props.defaultWidth,
+    activeSurfaceKind: activeSurface?.kind,
+  });
   // The Summary surface on its own reads as a titled panel, not a tab strip.
   const plainTitleSurface =
     props.surfaces.length === 1 && activeSurface?.kind === "status" ? activeSurface : null;
