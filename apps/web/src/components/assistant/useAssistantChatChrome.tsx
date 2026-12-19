@@ -253,7 +253,7 @@ export function useAssistantChatChrome(input: {
             !needsYouState.liveEnvironmentIds.has(machine.environmentId),
         )
       }
-      onOpenQuestions={() => useRightPanelStore.getState().open(ref, "overview")}
+      onOpenQuestions={() => useRightPanelStore.getState().open(ref, "status")}
       now={new Date()}
       onOpenSettings={openSettings}
     />
@@ -302,7 +302,14 @@ export function useAssistantChatChrome(input: {
         memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
       />
     ),
-    statusBoard: <AssistantStatusBoard projects={projects} state={needsYouState} />,
+    statusBoard: (
+      <AssistantStatusBoard
+        projects={projects}
+        state={needsYouState}
+        tasks={tasksReach === "off" ? null : { onOpen: openTasks }}
+        memoryInbox={{ count: memoryWaiting, onOpen: openMemoryInbox }}
+      />
+    ),
     emptyTimeline: todayHome,
     inbox: homeCoversChat ? todayHome : null,
     hiddenMessageIds,

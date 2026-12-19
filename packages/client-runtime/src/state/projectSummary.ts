@@ -1,4 +1,5 @@
 import {
+  isStatusStale,
   sortProjectStatuses,
   statusKindOf,
   visibleProjectStatuses,
@@ -272,6 +273,139 @@ export function summaryAgents<T extends SummaryAgentShell>(
     }
   }
   return { working, failed, finished };
+}
+
+// Summary item pages: one row opens one thing, and the panel title leads back.
+
+/** A page the Summary can show in place of its sections. */
+export type SummaryPage =
+  | { readonly kind: "item"; readonly statusId: string; readonly fromGroup?: string }
+  | { readonly kind: "group"; readonly label: string }
+  | { readonly kind: "all" }
+  | { readonly kind: "agents" };
+
+/** What the panel title reads while a page is open: the way back. */
+export function summaryPageBackLabel(page: SummaryPage): string {
+  return page.kind === "item" && page.fromGroup !== undefined ? page.fromGroup : "Summary";
+}
+
+/** The page before this one: an item opened from a group goes back to it. */
+export function summaryPageParent(page: SummaryPage): SummaryPage | null {
+  return page.kind === "item" && page.fromGroup !== undefined
+    ? { kind: "group", label: page.fromGroup }
+    : null;
+}
+
+/**
+ * What a Waiting on row opens: the group's items, or the item itself when it
+ * is the only one.
+ */
+export function summaryWaitingGroupPage(group: SummaryWaitingGroup): SummaryPage {
+  return group.statusIds.length === 1
+    ? { kind: "item", statusId: group.statusIds[0]! }
+    : { kind: "group", label: group.label };
+}
+
+export type SummaryWorkGroup = "working" | "waiting" | "queued" | "finished";
+
+export const SUMMARY_WORK_GROUP_LABEL: Record<SummaryWorkGroup, string> = {
+  working: "Working",
+  waiting: "Waiting",
+  queued: "Queued",
+  finished: "Finished",
+};
+
+type SummaryWorkStatus = SummaryStatus & Pick<ProjectStatus, "scheduleId" | "doneAt" | "updatedAt">;
+
+/**
+ * View all: every piece of work, one line each, grouped Working, Waiting,
+ * Queued and Finished, empty groups left out. Finished ones (checked off
+ * included) come newest first.
+ */
+export function summaryAllWork<T extends SummaryWorkStatus>(
+  statuses: ReadonlyArray<T>,
+): ReadonlyArray<{ readonly group: SummaryWorkGroup; readonly statuses: ReadonlyArray<T> }> {
+  const visible = sortProjectStatuses(visibleProjectStatuses(statuses));
+  // Hermes-safe: filter returns a copy, so sort it in place.
+  const finished = statuses
+    .filter(
+      (status) =>
+        status.scheduleId === undefined &&
+        (status.state === "done" || statusKindOf(status) === "done"),
+    )
+    .sort(
+      (left, right) =>
+        Date.parse(right.doneAt ?? right.updatedAt) - Date.parse(left.doneAt ?? left.updatedAt),
+    );
+  const groups: Array<[SummaryWorkGroup, ReadonlyArray<T>]> = [
+    ["working", summaryWorking(statuses)],
+    ["waiting", visible.filter((status) => statusKindOf(status) === "waiting")],
+    ["queued", visible.filter((status) => statusKindOf(status) === "queued")],
+    ["finished", finished],
+  ];
+  return groups
+    .filter(([, members]) => members.length > 0)
+    .map(([group, members]) => ({ group, statuses: members }));
+}
+
+/**
+ * After 3 days without news an item asks for an update instead of a
+ * question. Finished work never does.
+ */
+export function summaryAsksForUpdate(
+  status: Pick<ProjectStatus, "state" | "kind" | "decision" | "updatedAt">,
+  nowMs: number,
+): boolean {
+  return statusKindOf(status) !== "done" && isStatusStale(status.updatedAt, nowMs);
+}
+
+/** "now", "12m", "3h", "2d": how long something has been in its state. */
+export function summaryAgeShort(since: string | null | undefined, nowMs: number): string {
+  const at = since == null ? Number.NaN : Date.parse(since);
+  if (!Number.isFinite(at)) return "";
+  const minutes = Math.floor((nowMs - at) / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+/** "just now", "12 minutes", "1 hour", "2 days": how long an item has waited. */
+export function summaryAgeLong(since: string | null | undefined, nowMs: number): string {
+  const at = since == null ? Number.NaN : Date.parse(since);
+  if (!Number.isFinite(at)) return "";
+  const minutes = Math.floor((nowMs - at) / 60_000);
+  const unit = (count: number, name: string) => `${count} ${name}${count === 1 ? "" : "s"}`;
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return unit(minutes, "minute");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return unit(hours, "hour");
+  return unit(Math.floor(hours / 24), "day");
+}
+
+/**
+ * Who is on an item: its linked agent threads this client can see, working
+ * ones first. Working reads how long the turn has run, finished when it ended.
+ */
+export function summaryItemAgents<T extends SummaryAgentShell & { readonly title: string }>(
+  agentIds: ReadonlyArray<string> | undefined,
+  threadsById: ReadonlyMap<string, T>,
+): ReadonlyArray<{ readonly thread: T; readonly working: boolean; readonly since: string | null }> {
+  const rows: Array<{ thread: T; working: boolean; since: string | null }> = [];
+  for (const id of agentIds ?? []) {
+    const thread = threadsById.get(id);
+    if (thread === undefined) continue;
+    const status = resolveSidebarThreadStatus(thread);
+    const working = status === "working" || status === "monitoring";
+    const turn = thread.latestTurn;
+    rows.push({
+      thread,
+      working,
+      since: working ? (turn?.startedAt ?? turn?.requestedAt ?? null) : (turn?.completedAt ?? null),
+    });
+  }
+  return [...rows.filter((row) => row.working), ...rows.filter((row) => !row.working)];
 }
 
 // Summary on an agent thread: its changes, its pull request and its subagents.

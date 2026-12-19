@@ -17,7 +17,15 @@ import {
   summaryDecisionQueue,
   summaryDecisionQueueAcrossProjects,
   summaryAgents,
+  summaryAgeLong,
+  summaryAgeShort,
+  summaryAllWork,
+  summaryAsksForUpdate,
+  summaryItemAgents,
   summaryNeedsYou,
+  summaryPageBackLabel,
+  summaryPageParent,
+  summaryWaitingGroupPage,
   summaryPullRequests,
   summaryWorking,
   visibleSummarySections,
@@ -355,5 +363,100 @@ describe("decisions across Projects", () => {
     expect(summaryWorking(boards[0]!.statuses).map((item) => item.id)).toEqual(["a3"]);
     expect(summaryNeedsYou(boards[1]!.statuses)).toEqual([]);
     expect(summaryDecisionQueue(boards[1]!.statuses).map((item) => item.id)).toEqual(["b1"]);
+  });
+});
+
+describe("Summary item pages", () => {
+  const NOW = Date.parse(AT);
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("opens a lone waiting item directly and a shared reason as a group", () => {
+    const groups = groupSummaryWaiting([
+      status("a", { kind: "waiting", waitingOn: "Machine checks" }),
+      status("b", { kind: "waiting", waitingOn: "machine checks" }),
+      status("c", { kind: "waiting", waitingOn: "Approval" }),
+    ]);
+    expect(groups.map(summaryWaitingGroupPage)).toEqual([
+      { kind: "group", label: "Machine checks" },
+      { kind: "item", statusId: "c" },
+    ]);
+  });
+
+  it("leads back to the group an item was opened from, else to Summary", () => {
+    const fromGroup = { kind: "item", statusId: "a", fromGroup: "Machine checks" } as const;
+    expect(summaryPageBackLabel(fromGroup)).toBe("Machine checks");
+    expect(summaryPageParent(fromGroup)).toEqual({ kind: "group", label: "Machine checks" });
+    expect(summaryPageBackLabel({ kind: "all" })).toBe("Summary");
+    expect(summaryPageParent({ kind: "item", statusId: "a" })).toBeNull();
+  });
+
+  it("groups all work as Working, Waiting, Queued and Finished, newest finished first", () => {
+    const groups = summaryAllWork([
+      status("work", { kind: "in-progress" }),
+      status("wait", { kind: "waiting", waitingOn: "Approval" }),
+      status("old", { state: "done", kind: "done", doneAt: "2026-12-16T10:00:00.000Z" }),
+      status("new", {
+        state: "done",
+        kind: "done",
+        doneAt: "2026-12-17T10:00:00.000Z",
+        dismissedAt: AT,
+      }),
+      status("scheduled", { state: "done", kind: "done", scheduleId: "s" }),
+      status("ask", { state: "needs-you", kind: "your-move" }),
+    ]);
+    expect(groups.map((group) => [group.group, group.statuses.map((item) => item.id)])).toEqual([
+      ["working", ["work"]],
+      ["waiting", ["wait"]],
+      ["finished", ["new", "old"]],
+    ]);
+  });
+
+  it("asks for an update after 3 days without news, never on finished work", () => {
+    const old = new Date(NOW - 3 * DAY).toISOString();
+    expect(summaryAsksForUpdate(status("a", { updatedAt: old }), NOW)).toBe(true);
+    expect(summaryAsksForUpdate(status("b", { updatedAt: AT }), NOW)).toBe(false);
+    expect(summaryAsksForUpdate(status("c", { kind: "done", updatedAt: old }), NOW)).toBe(false);
+  });
+
+  it("formats ages short for rows and long for what an item waits on", () => {
+    expect(summaryAgeShort(new Date(NOW - 12 * 60_000).toISOString(), NOW)).toBe("12m");
+    expect(summaryAgeShort(new Date(NOW - 2 * DAY).toISOString(), NOW)).toBe("2d");
+    expect(summaryAgeLong(new Date(NOW - 2 * DAY).toISOString(), NOW)).toBe("2 days");
+    expect(summaryAgeLong(new Date(NOW - 60 * 60_000).toISOString(), NOW)).toBe("1 hour");
+    expect(summaryAgeShort(null, NOW)).toBe("");
+  });
+
+  it("lists an item's agents working first, with when they started or ended", () => {
+    const shell = (id: string, fields: Record<string, unknown>) =>
+      ({
+        id,
+        title: id,
+        archivedAt: null,
+        settledAt: null,
+        latestTurn: null,
+        hasPendingApprovals: false,
+        hasPendingUserInput: false,
+        session: null,
+        backgroundLiveness: undefined,
+        ...fields,
+      }) as never;
+    const threads = new Map<string, never>([
+      [
+        "done",
+        shell("done", { latestTurn: { state: "completed", completedAt: AT, startedAt: AT } }),
+      ],
+      [
+        "running",
+        shell("running", {
+          session: { status: "running" },
+          latestTurn: { state: "running", startedAt: AT, requestedAt: AT, completedAt: null },
+        }),
+      ],
+    ]);
+    const rows = summaryItemAgents(["done", "running", "missing"], threads);
+    expect(rows.map((row) => [(row.thread as { id: string }).id, row.working, row.since])).toEqual([
+      ["running", true, AT],
+      ["done", false, AT],
+    ]);
   });
 });

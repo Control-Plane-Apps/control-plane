@@ -36,8 +36,11 @@ export function YourMoveActions(props: {
   machineLabel?: string;
   peerSupportsActions?: boolean | undefined;
   onChanged?: () => void;
+  /** "page": a Summary item page, Done first and filled, the link as a pill. */
+  variant?: "page";
 }) {
   const { environmentId, projectId, coordinatorThreadId, status } = props;
+  const page = props.variant === "page";
   const direct = useEnvironment(environmentId);
   const home = useAssistantHomeEnvironment();
   const directlyConnected = direct?.connection.phase === "connected";
@@ -205,7 +208,13 @@ export function YourMoveActions(props: {
       <Button
         size="xs"
         variant="ghost"
-        className={cn(disabledActionStyle, "h-8 rounded-pill bg-(--surface-3) px-3.5 text-[13px]")}
+        className={cn(
+          disabledActionStyle,
+          "h-8 rounded-pill px-3.5 text-[13px]",
+          page
+            ? "bg-(--primary) text-(--on-primary) hover:bg-(--primary) hover:opacity-90"
+            : "bg-(--surface-3)",
+        )}
         disabled={disabled}
         onClick={() => void run(false)}
       >
@@ -213,7 +222,11 @@ export function YourMoveActions(props: {
       </Button>
       {status.url && /^https?:\/\//i.test(status.url) ? (
         <a
-          className="rounded-sm px-1.5 text-xs text-foreground underline underline-offset-2"
+          className={
+            page
+              ? "flex h-8 items-center rounded-pill bg-(--surface-3) px-3.5 text-[13px] font-medium text-(--text) hover:bg-(--hover)"
+              : "rounded-sm px-1.5 text-xs text-foreground underline underline-offset-2"
+          }
           href={status.url}
           target="_blank"
           rel="noopener noreferrer"
