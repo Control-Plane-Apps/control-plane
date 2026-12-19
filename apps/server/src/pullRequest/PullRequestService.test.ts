@@ -3,6 +3,7 @@ import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawne
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -6671,5 +6672,87 @@ it.effect("keeps asking the host after an ordinary failure", () =>
     yield* read;
     yield* read;
     assert.strictEqual(reads, 2);
+  }),
+);
+
+it.effect("caps diffCache and staleDiff at DIFF_CACHE_CAPACITY entries", () =>
+  Effect.gen(function* () {
+    let version = 1;
+    let diffCalls = 0;
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getDiff: ({ number }) =>
+            Effect.sync(() => {
+              diffCalls += 1;
+              return { patch: `v${version}-pr-${number}`, truncated: false, nextCursor: null };
+            }),
+        }),
+      ],
+    });
+
+    const total = PullRequestService.DIFF_CACHE_CAPACITY + 2;
+    for (let number = 1; number <= total; number += 1) {
+      const result = yield* service.diff({
+        projectId: "p1" as ProjectId,
+        repository: "acme/web",
+        number,
+      });
+      assert.strictEqual(result.patch, `v1-pr-${number}`);
+    }
+    assert.strictEqual(diffCalls, total);
+
+    version = 2;
+    // Most recent entry is still held in staleDiff and answers immediately with v1.
+    const recent = yield* service.diff({
+      projectId: "p1" as ProjectId,
+      repository: "acme/web",
+      number: total,
+    });
+    assert.strictEqual(recent.patch, `v1-pr-${total}`);
+
+    // Oldest entry (PR #1) was evicted once capacity exceeded DIFF_CACHE_CAPACITY and fetches v2.
+    const evicted = yield* service.diff({
+      projectId: "p1" as ProjectId,
+      repository: "acme/web",
+      number: 1,
+    });
+    assert.strictEqual(evicted.patch, "v2-pr-1");
+  }),
+);
+
+it.effect("evicts stale diffs from staleDiff and diffCache after DIFF_STALE_WINDOW", () =>
+  Effect.gen(function* () {
+    let version = 1;
+    let diffCalls = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 7 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getDiff: () =>
+            Effect.sync(() => {
+              diffCalls += 1;
+              return { patch: `v${version}-patch`, truncated: false, nextCursor: null };
+            }),
+        }),
+      ],
+    });
+
+    assert.strictEqual((yield* service.diff(reference)).patch, "v1-patch");
+    assert.strictEqual(diffCalls, 1);
+
+    // Advance past DIFF_STALE_WINDOW (10 minutes) without reading so the sweep fiber evicts it.
+    version = 2;
+    yield* TestClock.adjust(
+      Duration.sum(PullRequestService.DIFF_STALE_WINDOW, Duration.seconds(5)),
+    );
+    yield* Effect.yieldNow;
+    yield* Effect.yieldNow;
+
+    // Next read must fetch v2 directly instead of serving a stale v1 snapshot.
+    assert.strictEqual((yield* service.diff(reference)).patch, "v2-patch");
+    assert.strictEqual(diffCalls, 2);
   }),
 );

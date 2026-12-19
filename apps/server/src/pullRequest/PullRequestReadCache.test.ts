@@ -241,4 +241,44 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
         assert.strictEqual(yield* cache.get("summary", Effect.succeed("fresh"), ["pr"]), "fresh");
       }).pipe(Effect.provide(KeyValueStore.layerMemory)),
   );
+
+  it.effect(
+    "caps in-memory entries at PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY and falls back to backing store",
+    () =>
+      Effect.gen(function* () {
+        const backing = yield* KeyValueStore.KeyValueStore;
+        let backingGets = 0;
+        const cache = yield* PullRequestReadCache.make.pipe(
+          Effect.provideService(KeyValueStore.KeyValueStore, {
+            ...backing,
+            get: (key) =>
+              Effect.sync(() => {
+                backingGets += 1;
+              }).pipe(Effect.andThen(backing.get(key))),
+          }),
+        );
+        const total = PullRequestReadCache.PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY + 4;
+        for (let index = 0; index < total; index += 1) {
+          assert.strictEqual(
+            yield* cache.get(`key-${index}`, Effect.succeed(`value-${index}`), ["scope-a"]),
+            `value-${index}`,
+          );
+        }
+
+        backingGets = 0;
+        // Newest entry stays warm in memory without touching the backing store.
+        assert.strictEqual(
+          yield* cache.get(`key-${total - 1}`, Effect.die("unexpected lookup"), ["scope-a"]),
+          `value-${total - 1}`,
+        );
+        assert.strictEqual(backingGets, 0);
+
+        // Oldest entry was evicted from memory and reloads from the backing store without running lookup.
+        assert.strictEqual(
+          yield* cache.get("key-0", Effect.die("unexpected lookup"), ["scope-a"]),
+          "value-0",
+        );
+        assert.isAbove(backingGets, 0);
+      }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
 });
