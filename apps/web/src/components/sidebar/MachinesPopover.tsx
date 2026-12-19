@@ -44,7 +44,7 @@ export function MachinesPopover({
             <SidebarMenuButton
               size="icon"
               aria-label={attention ? "Machines, capacity warning" : "Machines"}
-              className="relative rounded-full data-[popup-open]:bg-(--selected) [&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
+              className="relative overflow-visible rounded-full data-[popup-open]:bg-(--selected) [&>svg]:text-(--text-3) hover:[&>svg]:text-(--text)"
             />
           }
         >
@@ -65,7 +65,7 @@ export function MachinesPopover({
           {attention && (
             <span
               aria-hidden
-              className="absolute top-0.5 right-0.5 size-[7px] rounded-full bg-warning"
+              className="absolute top-[5px] right-[5px] size-[7px] rounded-full bg-warning ring-2 ring-(--selected)"
             />
           )}
         </PopoverTrigger>
