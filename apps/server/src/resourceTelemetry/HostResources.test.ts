@@ -12,7 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
 
 import type { HostMemory } from "../agentMachines/launchCheck.ts";
-import { ServerConfig, type ServerConfigShape } from "../config.ts";
+import { ServerConfig } from "../config.ts";
 import * as HostResources from "./HostResources.ts";
 
 const HEALTHY_LINUX_MEMORY: HostMemory = {
@@ -214,10 +214,12 @@ describe("HostResources service", () => {
             };
           }),
       }).pipe(
-        Effect.provideService(ServerConfig, {
-          worktreesDir: missingWorktreesDir,
-          stateDir,
-        } as ServerConfigShape),
+        Effect.provide(
+          Layer.mock(ServerConfig)({
+            worktreesDir: missingWorktreesDir,
+            stateDir,
+          }),
+        ),
       );
 
       const snapshot = yield* hostResources.read;
