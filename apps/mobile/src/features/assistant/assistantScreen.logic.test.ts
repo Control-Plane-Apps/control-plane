@@ -12,6 +12,7 @@ import {
   isAssistantPending,
   pickAssistantEnvironment,
   withoutAnsweredMessages,
+  summaryUnreachableLabels,
   withoutAskActivities,
 } from "./assistantScreen.logic";
 
@@ -280,5 +281,53 @@ describe("assistantGreeting", () => {
     expect(assistantGreeting(12)).toBe("Good afternoon");
     expect(assistantGreeting(17)).toBe("Good afternoon");
     expect(assistantGreeting(18)).toBe("Good evening");
+  });
+});
+
+describe("summaryUnreachableLabels", () => {
+  const home = EnvironmentId.make("home");
+  const peer = EnvironmentId.make("peer");
+  const direct = EnvironmentId.make("direct");
+
+  it("lists nothing when every machine answers", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: false,
+        live: new Set([home]),
+        machines: [{ environmentId: peer, label: "Office-1", state: "online" }],
+        boards: [{ environmentId: peer, machineLabel: "Office-1", stale: false }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("names an offline peer and an old board, but not one the phone reaches directly", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: false,
+        live: new Set([home, direct]),
+        machines: [
+          { environmentId: peer, label: "Office-2", state: "offline" },
+          { environmentId: direct, label: "MacBook Pro", state: "error" },
+        ],
+        boards: [
+          { environmentId: peer, machineLabel: "Office-2", stale: true },
+          { environmentId: direct, machineLabel: "MacBook Pro", stale: true },
+        ],
+      }),
+    ).toEqual(["Office-2", "Office-2"]);
+  });
+
+  it("names the Assistant's machine when it can't be reached", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: true,
+        live: new Set(),
+        machines: [],
+        boards: [],
+      }),
+    ).toEqual(["Mac mini"]);
   });
 });

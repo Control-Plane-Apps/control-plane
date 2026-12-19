@@ -218,3 +218,35 @@ export function assistantGreeting(hour: number): string {
   if (hour < 18) return "Good afternoon";
   return "Good evening";
 }
+
+/**
+ * Machines Summary on the Assistant is missing, for its one "Can't reach"
+ * line: the Assistant's own when it can't be reached, peers it reports
+ * offline, and boards only seen as old copies. A machine the phone reaches
+ * directly is never listed.
+ */
+export function summaryUnreachableLabels(input: {
+  readonly homeLabel: string | null;
+  readonly homeUnavailable: boolean;
+  readonly live: ReadonlySet<EnvironmentId>;
+  readonly machines: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+    readonly state: string;
+  }>;
+  readonly boards: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly machineLabel: string;
+    readonly stale: boolean;
+  }>;
+}): ReadonlyArray<string> {
+  return [
+    ...(input.homeUnavailable ? [input.homeLabel ?? ""] : []),
+    ...input.machines
+      .filter((machine) => machine.state !== "online" && !input.live.has(machine.environmentId))
+      .map((machine) => machine.label),
+    ...input.boards
+      .filter((board) => board.stale && !input.live.has(board.environmentId))
+      .map((board) => board.machineLabel),
+  ];
+}
