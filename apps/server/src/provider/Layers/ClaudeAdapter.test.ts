@@ -8602,4 +8602,74 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect("does not retain raw SDK payloads in readThread turns across multi-turn sessions", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+
+      const largePayload = "A".repeat(40_000);
+      for (let index = 0; index < 3; index += 1) {
+        const completedFiber = yield* Stream.runHead(
+          Stream.filter(adapter.streamEvents, (event) => event.type === "turn.completed"),
+        ).pipe(Effect.forkChild);
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: `turn-${index}`,
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "user",
+          session_id: "sdk-session-mem",
+          uuid: `user-msg-${index}`,
+          message: { role: "user", content: largePayload },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "assistant",
+          session_id: "sdk-session-mem",
+          uuid: `assistant-msg-${index}`,
+          parent_tool_use_id: null,
+          message: {
+            id: `msg-${index}`,
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-5",
+            content: [{ type: "text", text: largePayload }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: {},
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-mem",
+          uuid: `result-${index}`,
+        } as unknown as SDKMessage);
+
+        yield* Fiber.join(completedFiber);
+      }
+
+      const snapshot = yield* adapter.readThread(session.threadId);
+      assert.equal(snapshot.turns.length, 3);
+      assert.deepEqual(
+        snapshot.turns.map((turn) => turn.items),
+        [[], [], []],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
 });

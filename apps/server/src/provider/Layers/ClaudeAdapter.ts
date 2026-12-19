@@ -124,6 +124,7 @@ import {
 } from "../Errors.ts";
 import { type ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import { spawnAndCollect } from "../providerSnapshot.ts";
+import { setBoundedMapEntry } from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const decodeUnknownJsonStringExit = Schema.decodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -278,7 +279,6 @@ interface ClaudeTurnState {
    * steered instead (the queued message continues the same turn).
    */
   readonly synthetic?: boolean;
-  readonly items: Array<unknown>;
   readonly assistantTextBlocks: Map<number, AssistantTextBlockState>;
   readonly assistantTextBlockOrder: Array<AssistantTextBlockState>;
   readonly capturedProposedPlanKeys: Set<string>;
@@ -397,6 +397,41 @@ interface ClaudeTaskAgentState {
  * lifetime; oldest entries evict first.
  */
 const PENDING_TASK_MODEL_CAP = 64;
+const MAX_CLAUDE_TASKS = 256;
+const MAX_TASK_AGENTS = 256;
+const MAX_WORKFLOW_MEMBER_FINGERPRINTS = 512;
+
+function pruneClaudeTasks(tasks: Map<string, ClaudeTaskState>): void {
+  if (tasks.size <= MAX_CLAUDE_TASKS) {
+    return;
+  }
+  for (const [id, task] of tasks) {
+    if (tasks.size <= MAX_CLAUDE_TASKS) {
+      return;
+    }
+    if (task.status === "completed") {
+      tasks.delete(id);
+    }
+  }
+  for (const id of tasks.keys()) {
+    if (tasks.size <= MAX_CLAUDE_TASKS) {
+      return;
+    }
+    tasks.delete(id);
+  }
+}
+
+function pruneWorkflowMemberFingerprints(
+  fingerprints: Map<string, string>,
+  coordinatorId: string,
+): void {
+  const prefix = `${coordinatorId}:wf:`;
+  for (const key of fingerprints.keys()) {
+    if (key.startsWith(prefix)) {
+      fingerprints.delete(key);
+    }
+  }
+}
 
 /**
  * Buffers a subagent snapshot's authoritative model under its
@@ -436,10 +471,7 @@ interface ClaudeSessionContext {
   resumeSessionId: string | undefined;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
-  readonly turns: Array<{
-    id: TurnId;
-    items: Array<unknown>;
-  }>;
+  readonly turns: Array<TurnId>;
   readonly inFlightTools: Map<number, ToolInFlight>;
   readonly claudeTasks: Map<string, ClaudeTaskState>;
   readonly taskAgents: Map<string, ClaudeTaskAgentState>;
@@ -1214,6 +1246,7 @@ function applyClaudeTaskToolResult(
         blockedBy: new Set(readStringArray(task.blockedBy)),
       });
     }
+    pruneClaudeTasks(tasks);
     return tasks.size > 0;
   }
 
@@ -1230,6 +1263,7 @@ function applyClaudeTaskToolResult(
       status: normalizeClaudeTaskStatus(tool.input.status),
       blockedBy: new Set(readStringArray(tool.input.blockedBy)),
     });
+    pruneClaudeTasks(tasks);
     return true;
   }
 
@@ -2213,9 +2247,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
     return {
       threadId,
-      turns: context.turns.map((turn) => ({
-        id: turn.id,
-        items: [...turn.items],
+      turns: context.turns.map((id) => ({
+        id,
+        items: [],
       })),
     };
   });
@@ -2848,10 +2882,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     }
 
-    context.turns.push({
-      id: turnState.turnId,
-      items: [...turnState.items],
-    });
+    context.turns.push(turnState.turnId);
 
     yield* emitThreadTokenUsage(context, usageSnapshot, {
       rawMethod: "claude/result",
@@ -3218,10 +3249,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    if (context.turnState) {
-      context.turnState.items.push(message.message);
-    }
-
     for (const toolResult of toolResultBlocksFromUserMessage(message)) {
       const toolEntry = Array.from(context.inFlightTools.entries()).find(
         ([, tool]) => tool.itemId === toolResult.toolUseId,
@@ -3341,19 +3368,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : {}),
           };
           const existing = context.taskAgents.get(workflowTaskId);
-          context.taskAgents.set(workflowTaskId, {
-            taskId: workflowTaskId,
-            toolUseId: existing?.toolUseId ?? tool.itemId,
-            description: existing?.description,
-            subagentType: existing?.subagentType,
-            taskType: existing?.taskType ?? "local_workflow",
-            workflowName: existing?.workflowName,
-            skipTranscript: existing?.skipTranscript ?? false,
-            runHandles,
-            owningAgentId: existing?.owningAgentId,
-            model: existing?.model,
-            effort: existing?.effort,
-          });
+          setBoundedMapEntry(
+            context.taskAgents,
+            workflowTaskId,
+            {
+              taskId: workflowTaskId,
+              toolUseId: existing?.toolUseId ?? tool.itemId,
+              description: existing?.description,
+              subagentType: existing?.subagentType,
+              taskType: existing?.taskType ?? "local_workflow",
+              workflowName: existing?.workflowName,
+              skipTranscript: existing?.skipTranscript ?? false,
+              runHandles,
+              owningAgentId: existing?.owningAgentId,
+              model: existing?.model,
+              effort: existing?.effort,
+            },
+            MAX_TASK_AGENTS,
+            (id) => !context.liveTaskIds.has(id),
+          );
         }
       }
 
@@ -3420,7 +3453,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         turnId,
         startedAt,
         synthetic: true,
-        items: [],
         assistantTextBlocks: new Map(),
         assistantTextBlockOrder: [],
         capturedProposedPlanKeys: new Set(),
@@ -3503,7 +3535,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           cwd: path.resolve(context.session.cwd ?? "."),
         });
       }
-      context.turnState.items.push(message.message);
       if (
         normalizeClaudeActiveTokenUsage(
           message.message.usage,
@@ -3599,7 +3630,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       if (context.workflowMemberFingerprints.get(memberTaskId) === fingerprint) {
         continue;
       }
-      context.workflowMemberFingerprints.set(memberTaskId, fingerprint);
+      setBoundedMapEntry(
+        context.workflowMemberFingerprints,
+        memberTaskId,
+        fingerprint,
+        MAX_WORKFLOW_MEMBER_FINGERPRINTS,
+      );
       const stamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({
         ...base,
@@ -3801,19 +3837,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : context.currentEffort);
         // Remember the agent identity so every later task.* payload for this
         // taskId is self-describing (identity must survive activity retention).
-        context.taskAgents.set(message.task_id, {
-          taskId: message.task_id,
-          toolUseId: message.tool_use_id,
-          description: message.description,
-          subagentType: message.subagent_type,
-          taskType: message.task_type,
-          workflowName: message.workflow_name,
-          skipTranscript: message.skip_transcript === true,
-          runHandles: context.taskAgents.get(message.task_id)?.runHandles,
-          owningAgentId,
-          model,
-          effort,
-        });
+        setBoundedMapEntry(
+          context.taskAgents,
+          message.task_id,
+          {
+            taskId: message.task_id,
+            toolUseId: message.tool_use_id,
+            description: message.description,
+            subagentType: message.subagent_type,
+            taskType: message.task_type,
+            workflowName: message.workflow_name,
+            skipTranscript: message.skip_transcript === true,
+            runHandles: context.taskAgents.get(message.task_id)?.runHandles,
+            owningAgentId,
+            model,
+            effort,
+          },
+          MAX_TASK_AGENTS,
+          (id) => !context.liveTaskIds.has(id),
+        );
         context.liveTaskIds.add(message.task_id);
         yield* offerRuntimeEvent({
           ...base,
@@ -3877,6 +3919,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           patch.status !== undefined ? CLAUDE_TASK_PATCH_STATUS[patch.status] : undefined;
         if (status === "completed" || status === "failed" || status === "cancelled") {
           context.liveTaskIds.delete(message.task_id);
+          pruneWorkflowMemberFingerprints(context.workflowMemberFingerprints, message.task_id);
         }
         const endedAt =
           typeof patch.end_time === "number" && Number.isFinite(patch.end_time)
@@ -3901,6 +3944,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       case "task_notification": {
         context.liveTaskIds.delete(message.task_id);
+        const linkage = taskLinkageFor(context.taskAgents, message.task_id);
+        context.taskAgents.delete(message.task_id);
+        pruneWorkflowMemberFingerprints(context.workflowMemberFingerprints, message.task_id);
         yield* emitThreadTokenUsage(
           context,
           normalizeClaudeTaskProgressTokenUsage(message.usage, context),
@@ -3920,7 +3966,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(message.usage ? { usage: message.usage } : {}),
             ...(typedUsage ? { typedUsage } : {}),
             ...(message.output_file ? { outputFile: message.output_file } : {}),
-            ...taskLinkageFor(context.taskAgents, message.task_id),
+            ...linkage,
           },
         });
         return;
@@ -4417,6 +4463,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         providerRefs: {},
       });
     }
+
+    context.claudeTasks.clear();
+    context.taskAgents.clear();
+    context.workflowMemberFingerprints.clear();
+    context.pendingTaskModels.clear();
+    context.inFlightTools.clear();
+    context.turns.length = 0;
 
     if (sessions.get(context.session.threadId) === context) {
       sessions.delete(context.session.threadId);
@@ -5361,7 +5414,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const turnState: ClaudeTurnState = {
         turnId,
         startedAt: yield* nowIso,
-        items: [],
         assistantTextBlocks: new Map(),
         assistantTextBlockOrder: [],
         capturedProposedPlanKeys: new Set(),

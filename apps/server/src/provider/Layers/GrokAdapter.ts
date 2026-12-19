@@ -24,7 +24,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -33,7 +32,6 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
@@ -84,6 +82,12 @@ import {
   XAiExitPlanModeRequest,
 } from "../acp/XAiAcpExtension.ts";
 import { type GrokAdapterShape } from "../Services/GrokAdapter.ts";
+import {
+  DEFAULT_MAX_RETAINED_TURNS,
+  DEFAULT_MAX_RETAINED_TURN_ITEMS,
+  makeKeyedSemaphore,
+  slimAcpPromptTurnItem,
+} from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -212,14 +216,22 @@ function appendPromptResultToTurn(
   promptParts: ReadonlyArray<EffectAcpSchema.ContentBlock>,
   result: EffectAcpSchema.PromptResponse,
 ): void {
+  const retainedItem = slimAcpPromptTurnItem(promptParts, result);
   const existingTurnRecord = ctx.turns.find((turn) => turn.id === turnId);
-  ctx.turns = existingTurnRecord
+  const nextTurns = existingTurnRecord
     ? ctx.turns.map((turn) =>
         turn.id === turnId
-          ? { ...turn, items: [...turn.items, { prompt: promptParts, result }] }
+          ? {
+              ...turn,
+              items: [...turn.items, retainedItem].slice(-DEFAULT_MAX_RETAINED_TURN_ITEMS),
+            }
           : turn,
       )
-    : [...ctx.turns, { id: turnId, items: [{ prompt: promptParts, result }] }];
+    : [...ctx.turns, { id: turnId, items: [retainedItem] }];
+  ctx.turns =
+    nextTurns.length > DEFAULT_MAX_RETAINED_TURNS
+      ? nextTurns.slice(-DEFAULT_MAX_RETAINED_TURNS)
+      : nextTurns;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -375,7 +387,7 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
     };
 
     const sessions = new Map<ThreadId, GrokSessionContext>();
-    const threadLocksRef = yield* SynchronizedRef.make(new Map<string, Semaphore.Semaphore>());
+    const threadLocks = makeKeyedSemaphore<string>();
     const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
     const requestedTurnInactivityTimeoutMs = options?.turnInactivityTimeoutMs;
     const turnInactivityTimeoutMs =
@@ -421,37 +433,13 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
     const offerRuntimeEvent = (event: ProviderRuntimeEvent) =>
       PubSub.publish(runtimeEventPubSub, event).pipe(Effect.asVoid);
 
-    const getThreadSemaphore = (threadId: string) =>
-      SynchronizedRef.modifyEffect(threadLocksRef, (current) => {
-        const existing: Option.Option<Semaphore.Semaphore> = Option.fromNullishOr(
-          current.get(threadId),
-        );
-        return Option.match(existing, {
-          onNone: () =>
-            Semaphore.make(1).pipe(
-              Effect.map((semaphore) => {
-                const next = new Map(current);
-                next.set(threadId, semaphore);
-                return [semaphore, next] as const;
-              }),
-            ),
-          onSome: (semaphore) => Effect.succeed([semaphore, current] as const),
-        });
-      });
-
     const withThreadLock = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
-      Effect.flatMap(getThreadSemaphore(threadId), (semaphore) => semaphore.withPermit(effect));
+      threadLocks.withPermit(threadId, effect);
 
-    const turnQueuesRef = yield* SynchronizedRef.make(new Map<string, Semaphore.Semaphore>());
+    const turnQueues = makeKeyedSemaphore<string>();
     /** One turn per thread at a time; later sends wait in arrival order. */
     const withTurnQueue = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
-      SynchronizedRef.modifyEffect(turnQueuesRef, (current) => {
-        const existing = current.get(threadId);
-        if (existing) return Effect.succeed([existing, current] as const);
-        return Semaphore.make(1).pipe(
-          Effect.map((queue) => [queue, new Map(current).set(threadId, queue)] as const),
-        );
-      }).pipe(Effect.flatMap((queue) => queue.withPermit(effect)));
+      turnQueues.withPermit(threadId, effect);
 
     const signalTurnLiveness = (ctx: GrokSessionContext, turnId: TurnId) =>
       Queue.offer(ctx.livenessSignals, { turnId }).pipe(Effect.asVoid);
@@ -960,6 +948,10 @@ export function makeGrokAdapter(grokSettings: GrokSettings, options?: GrokAdapte
           yield* Fiber.interrupt(ctx.notificationFiber);
         }
         yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+        ctx.turns = [];
+        ctx.pendingApprovals.clear();
+        ctx.pendingUserInputs.clear();
+        ctx.activeToolCallIds.clear();
         sessions.delete(ctx.threadId);
         yield* offerRuntimeEvent({
           type: "session.exited",

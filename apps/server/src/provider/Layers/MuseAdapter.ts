@@ -86,6 +86,7 @@ import {
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import type { ProviderAdapterError } from "../Errors.ts";
+import { pushBoundedTurn } from "./adapterMemoryBounds.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const PROVIDER = ProviderDriverKind.make("muse");
@@ -349,7 +350,10 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       const settled = status !== "inProgress";
       if (item.kind === "subagent" || item.kind === "workflow") {
         if (!settled) ctx.children.set(item.itemId, turn);
-        else ctx.children.delete(item.itemId);
+        else {
+          ctx.children.delete(item.itemId);
+          if (ctx.active !== turn) turn.items.delete(item.itemId);
+        }
       }
       const itemId = RuntimeItemId.make(item.itemId);
       const first = !turn.started.has(item.itemId);
@@ -443,7 +447,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
     Effect.gen(function* () {
       if (ctx.active !== turn) return;
       ctx.active = undefined;
-      for (const item of turn.items.values()) {
+      for (const [itemId, item] of turn.items) {
         // Workflows and subagents outlive a completed turn; a stopped or failed one ends them.
         if (
           (item.kind === "subagent" || item.kind === "workflow") &&
@@ -453,10 +457,12 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           continue;
         if (item.status === "inProgress")
           yield* publishItem(ctx, turn, item, state === "failed" ? "failed" : "declined");
+        turn.items.delete(itemId);
       }
+      turn.streamed.clear();
       for (const [requestId, entry] of ctx.pending)
         if (entry.turnId === turn.turnId) yield* resolvePending(ctx, requestId, entry, {});
-      ctx.turns.push({ id: turn.turnId, items: [...turn.items.values()] });
+      pushBoundedTurn(ctx.turns, { id: turn.turnId, items: [] });
       yield* setSessionState(ctx, state === "failed" ? "error" : "ready", errorMessage);
       ctx.session = { ...ctx.session, activeTurnId: undefined };
       if (ctx.contextUsage)
@@ -815,6 +821,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       for (const [requestId, entry] of ctx.pending)
         yield* resolvePending(ctx, requestId, entry, {});
       yield* setSessionState(ctx, "error", detail);
+      ctx.children.clear();
+      ctx.pending.clear();
+      ctx.turns.length = 0;
       sessions.delete(ctx.threadId);
       yield* publish(ctx, {
         type: "runtime.error",
@@ -834,6 +843,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       if (ctx.active) yield* finishTurn(ctx, ctx.active, "interrupted", "Muse session stopped");
       for (const [requestId, entry] of ctx.pending)
         yield* resolvePending(ctx, requestId, entry, {});
+      ctx.children.clear();
+      ctx.pending.clear();
+      ctx.turns.length = 0;
       sessions.delete(ctx.threadId);
       yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
       yield* publish(ctx, {

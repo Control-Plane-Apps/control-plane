@@ -8115,4 +8115,94 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       NodeAssert.deepEqual(closeCallsDuringRun, []);
     }),
   );
+
+  it.effect("evicts oversized retained assistant text parts after a turn settles", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-text-part-eviction");
+      const sessionID = "http://127.0.0.1:9999/session";
+      const enqueue = makeOpenCodeEventQueue();
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+
+      const largeText = "B".repeat(40_000);
+      const firstCompleted = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId && event.type === "turn.completed"),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Generate large text",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("opencode"),
+          "opencode/kimi-k3",
+        ),
+      });
+      enqueue({
+        type: "message.updated",
+        properties: { sessionID, info: { id: "large-msg-1", role: "assistant" } },
+      });
+      enqueue({
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          part: {
+            id: "large-part-1",
+            messageID: "large-msg-1",
+            sessionID,
+            type: "text",
+            text: largeText,
+            time: { start: 1, end: 2 },
+          },
+        },
+      });
+      enqueue({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
+      yield* Fiber.join(firstCompleted);
+
+      // Because large-msg-1 exceeded the retained text budget, it was evicted when the turn settled.
+      // On the next turn, replaying large-part-1 with an appended suffix emits the full text
+      // rather than diffing against a retained 40 KB prefix.
+      const secondTurnEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.takeUntil((event) => event.type === "turn.completed"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Second turn",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("opencode"),
+          "opencode/kimi-k3",
+        ),
+      });
+      enqueue({
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          part: {
+            id: "large-part-1",
+            messageID: "large-msg-1",
+            sessionID,
+            type: "text",
+            text: `${largeText} tail`,
+            time: { start: 1, end: 3 },
+          },
+        },
+      });
+      enqueue({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
+      const secondTurnEvents = yield* Fiber.join(secondTurnEventsFiber);
+      const deltas = secondTurnEvents
+        .filter((event) => event.type === "content.delta")
+        .map((event) => event.payload.delta);
+      NodeAssert.deepEqual(deltas, [`${largeText} tail`]);
+
+      yield* adapter.stopSession(threadId);
+    }),
+  );
 });
