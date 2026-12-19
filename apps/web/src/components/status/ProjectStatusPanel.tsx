@@ -51,7 +51,6 @@ import {
   statusStallFor,
   type StatusGroup,
 } from "./projectStatus.logic";
-import { PhaseApprovalAction } from "./PhaseApprovalAction";
 import { StatusRefreshButton } from "./StatusRefreshButton";
 import { useStatusRefresh } from "./useStatusRefresh";
 import {
@@ -216,11 +215,6 @@ export function ProjectStatusPanelContent(
       return next;
     });
 
-  const phaseApproval =
-    project.assistant?.coordinatorThreadId === threadRef.threadId &&
-    project.environmentId === threadRef.environmentId ? (
-      <PhaseApprovalAction key={threadKey} project={project} threads={threads} />
-    ) : null;
   const panelIsSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const current = decisions.current;
   const deck =
@@ -261,9 +255,7 @@ export function ProjectStatusPanelContent(
             decisionsOpen={decisions.open}
             onToggleDecisions={decisions.toggle}
             onOpenBoard={openBoard}
-          >
-            {phaseApproval}
-          </ProjectSummary>
+          />
         </ScrollArea>
         {deck}
       </section>
@@ -283,7 +275,6 @@ export function ProjectStatusPanelContent(
             Summary
           </button>
         </div>
-        {phaseApproval}
         {groups.length === 0 ? (
           <div className="flex flex-col gap-1 px-3 py-4 text-muted-foreground">
             {refreshButton !== null ? (

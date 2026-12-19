@@ -37,7 +37,6 @@ export interface ProjectSummaryProps {
   readonly onToggleDecisions?: () => void;
   /** Opens the full board, optionally with one row expanded. Rows are inert without it. */
   readonly onOpenBoard?: (statusId?: string) => void;
-  readonly children?: ReactNode;
 }
 
 export function ProjectSummary(props: ProjectSummaryProps) {
@@ -64,7 +63,6 @@ export function ProjectSummary(props: ProjectSummaryProps) {
 
   return (
     <div className="flex flex-col gap-5 px-5 pt-2 pb-5 text-[13px] leading-5">
-      {props.children}
       {props.onToggleDecisions ? (
         <MakeDecisionsButton
           count={props.decisionCount ?? 0}
