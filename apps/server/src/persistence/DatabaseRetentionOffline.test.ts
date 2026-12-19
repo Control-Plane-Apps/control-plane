@@ -413,5 +413,39 @@ describe("DatabaseRetentionOffline", () => {
         ),
       );
     });
+
+    it.live("--vacuum rewrites an INCREMENTAL database and leaves no free pages", () => {
+      const home = makeHome("cp-offline-cli-revac-");
+      return Effect.gen(function* () {
+        yield* migrate(home.dbPath);
+        seed(home.dbPath);
+        const first = yield* runCli(["--offline", "--vacuum", "--base-dir", home.baseDir]);
+        expect(Exit.isSuccess(first.exit)).toBe(true);
+
+        // Free some pages below the full-VACUUM threshold, as a running server would.
+        const writer = new NodeSqlite.DatabaseSync(home.dbPath);
+        writer.exec("CREATE TABLE scratch(body TEXT)");
+        const insert = writer.prepare("INSERT INTO scratch(body) VALUES (?)");
+        for (let i = 0; i < 200; i += 1) insert.run("x".repeat(8_000));
+        writer.exec("DROP TABLE scratch");
+        expect(
+          (writer.prepare("PRAGMA freelist_count").get() as { freelist_count: number })
+            .freelist_count,
+        ).toBeGreaterThan(100);
+        writer.close();
+
+        const second = yield* runCli(["--offline", "--vacuum", "--base-dir", home.baseDir]);
+        expect(Exit.isSuccess(second.exit)).toBe(true);
+        expect(second.logged.join("\n")).toContain("vacuum: full=true");
+        const db = new NodeSqlite.DatabaseSync(home.dbPath, { readOnly: true });
+        expect(db.prepare("PRAGMA freelist_count").get()).toEqual({ freelist_count: 0 });
+        expect(db.prepare("PRAGMA auto_vacuum").get()).toEqual({ auto_vacuum: 2 });
+        db.close();
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => NodeFS.rmSync(home.baseDir, { recursive: true, force: true })),
+        ),
+      );
+    });
   });
 });

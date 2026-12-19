@@ -351,6 +351,12 @@ export interface DatabaseRetentionRunOptions {
    * incremental_vacuum. Deletion eligibility is unchanged.
    */
   readonly offline?: boolean | undefined;
+  /**
+   * Run the full VACUUM even when auto_vacuum is already INCREMENTAL and the freelist
+   * is under the threshold (offline `db-prune --vacuum`). It rewrites partially empty
+   * pages that incremental_vacuum cannot return. All disk and blocker gates still apply.
+   */
+  readonly forceFullVacuum?: boolean | undefined;
 }
 
 export interface DatabaseRetentionSweepResult {
@@ -2632,8 +2638,9 @@ const make = Effect.gen(function* () {
             // multiplier, and a TRUNCATE checkpoint has emptied the WAL first.
             // In INCREMENTAL mode freed pages are returned by incremental_vacuum instead.
             if (
-              autoVacuumModeBefore !== 2 &&
-              (needsAutoVacuumMigration || exceedsVacuumThreshold)
+              (autoVacuumModeBefore !== 2 &&
+                (needsAutoVacuumMigration || exceedsVacuumThreshold)) ||
+              options.forceFullVacuum === true
             ) {
               if (!exhausted) {
                 fullVacuumSkippedReason = "backlog_not_drained";
