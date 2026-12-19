@@ -29,6 +29,7 @@ import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { encodeScanCache, type ScanCache } from "./usageScanCache.ts";
 import * as UsageService from "./UsageService.ts";
 
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -725,5 +726,142 @@ describe("UsageService", () => {
         `interruption left the next matching request pending at scheduler check ${orphanedAt}`,
       );
     }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "evicts idle caches after IDLE_CACHE_TTL and reloads from disk without refetching rates",
+    () =>
+      Effect.gen(function* () {
+        const { settings, home } = yield* setup;
+        const transcript = NodePath.join(home, "claude", "projects", "idle.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 11)));
+
+        let ratesFetches = 0;
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+
+          const first = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(first), 11);
+          assert.strictEqual(ratesFetches, 1);
+          assert.strictEqual(first.pricing.status, "fresh");
+
+          // Advance past IDLE_CACHE_TTL so in-memory scan index and rate table are evicted.
+          yield* TestClock.adjust(Duration.sum(UsageService.IDLE_CACHE_TTL, Duration.seconds(1)));
+          yield* Effect.yieldNow;
+
+          // Remove the transcript after eviction to prove the next scan reloads the
+          // retained history lazily from usage-scan-cache.ndjson, and loads rates
+          // from usage-model-rates.json without issuing another HTTP fetch.
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+
+          const afterIdle = yield* service.readSummary(WINDOW);
+          assert.deepStrictEqual(afterIdle.buckets, first.buckets);
+          assert.strictEqual(ratesFetches, 1);
+          assert.strictEqual(afterIdle.pricing.status, "cached");
+          assert.strictEqual(afterIdle.pricing.knownModels, 1);
+        }).pipe(
+          Effect.provide(
+            serviceLayers({
+              prefix: "usage-service-idle-evict-test",
+              home,
+              settings,
+              ratesDocument: {
+                "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+              },
+              onRatesFetch: () => {
+                ratesFetches += 1;
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.live(
+    "migrates a legacy v3 usage-scan-cache.json on startup while keeping retained usage",
+    () =>
+      Effect.gen(function* () {
+        const { settings, home } = yield* setup;
+        const projectsDir = yield* Effect.promise(() =>
+          NodeFSP.realpath(NodePath.join(home, "claude", "projects")),
+        );
+        const deletedTranscript = NodePath.join(projectsDir, "deleted-before-upgrade.jsonl");
+
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const legacyPath = NodePath.join(config.stateDir, "usage-scan-cache.json");
+          const ndjsonPath = NodePath.join(config.stateDir, "usage-scan-cache.ndjson");
+
+          const legacyCache: ScanCache = new Map([
+            [
+              deletedTranscript,
+              {
+                size: 150,
+                mtimeMs: yield* Effect.clockWith((clock) => clock.currentTimeMillis),
+                provider: "claude",
+                records: [
+                  {
+                    provider: "claude",
+                    timestampMs: Date.parse("2026-08-01T10:00:00Z"),
+                    model: "claude-fable-5",
+                    sessionId: "legacy-session",
+                    totals: {
+                      uncachedInputTokens: 10,
+                      cachedInputTokens: 0,
+                      cacheCreationTokens: 0,
+                      outputTokens: 17,
+                      reasoningTokens: 0,
+                    },
+                    reportedCostUsd: null,
+                    dedupeKey: "msg_legacy:req_legacy",
+                  },
+                ],
+                tailRecords: [],
+                position: {
+                  resumeOffset: 150,
+                  guardLength: 64,
+                  guardHash: 12345,
+                  codexState: null,
+                },
+              },
+            ],
+          ]);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(legacyPath, JSON.stringify(encodeScanCache(legacyCache)), "utf8"),
+          );
+
+          const service = yield* UsageService.make;
+          const summary = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(summary), 17);
+          assert.strictEqual(summary.sources[0]?.distinctSessions, 1);
+
+          // Migrated to v4 NDJSON and removed legacy v3 JSON.
+          const ndjsonExists = yield* Effect.promise(() =>
+            NodeFSP.stat(ndjsonPath).then(
+              () => true,
+              () => false,
+            ),
+          );
+          const legacyExists = yield* Effect.promise(() =>
+            NodeFSP.stat(legacyPath).then(
+              () => true,
+              () => false,
+            ),
+          );
+          assert.isTrue(ndjsonExists);
+          assert.isFalse(legacyExists);
+        }).pipe(
+          Effect.provide(
+            serviceLayers({
+              prefix: "usage-service-v3-migrate-test",
+              home,
+              settings,
+              ratesDocument: {
+                "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
   );
 });
