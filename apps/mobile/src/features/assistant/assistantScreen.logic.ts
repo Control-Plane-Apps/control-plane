@@ -1,14 +1,17 @@
 import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
+import { summaryDecisionCountAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
   SCHEDULE_MESSAGE_PREFIX,
   findGlobalAssistantProject,
   recommendedAnswerLabel,
+  type AssistantStatusBoard,
   type EnvironmentId,
   type OrchestrationProjectShell,
   type ProjectStatus,
   type ProjectStatusDecision,
 } from "@t3tools/contracts";
+import { pendingDecisionCount } from "../projects/projectPhoneChrome.logic";
 
 // Fork-owned. Pure view logic of the iPhone Assistant screen: which
 // environment hosts it, the morning brief card, where ask cards sit in the
@@ -22,6 +25,19 @@ export function needsYouKey(
   decision: Pick<ProjectStatusDecision, "openedAt">,
 ): string {
   return `${status.id}@${Date.parse(decision.openedAt)}`;
+}
+
+// The overview already selects the same queue as the shared Summary count.
+// Match sent keys only against that queue so stale answers never reduce the count.
+export function pendingAssistantDecisionCount<T>(input: {
+  readonly boards: ReadonlyArray<AssistantStatusBoard>;
+  readonly decisions: ReadonlyArray<T>;
+  readonly sentKeys: ReadonlySet<string>;
+  readonly keyOf: (item: T) => string;
+}): number {
+  return input.sentKeys.size === 0
+    ? summaryDecisionCountAcrossProjects(input.boards)
+    : pendingDecisionCount(input.decisions, input.sentKeys, input.keyOf);
 }
 
 interface BriefMessage {

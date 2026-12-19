@@ -1,5 +1,18 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId, statusDecisionButtonReplyText } from "@t3tools/contracts";
+import {
+  selectAssistantDecisions,
+  type AssistantAskCard,
+} from "@t3tools/client-runtime/state/assistant-home";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  ProjectId,
+  ProjectStatusId,
+  ThreadId,
+  statusDecisionButtonReplyText,
+  type AssistantNeedsYouEntry,
+  type AssistantStatusBoard,
+  type ProjectStatus,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,6 +23,7 @@ import {
   needsYouKey,
   assistantOverviewVisible,
   isAssistantPending,
+  pendingAssistantDecisionCount,
   pickAssistantEnvironment,
   withoutAnsweredMessages,
   summaryUnreachableLabels,
@@ -46,6 +60,119 @@ describe("Needs You reply text", () => {
 
   it("keys one version of one question", () => {
     expect(needsYouKey(status, decision)).toBe(`payments-retry@${Date.parse(decision.openedAt)}`);
+  });
+});
+
+describe("pendingAssistantDecisionCount", () => {
+  const envA = EnvironmentId.make("env-a");
+  const envB = EnvironmentId.make("env-b");
+  const projA = ProjectId.make("proj-a");
+  const projB = ProjectId.make("proj-b");
+  const coordA = ThreadId.make("coord-a");
+  const coordB = ThreadId.make("coord-b");
+
+  const keyOf = (entry: Pick<AssistantNeedsYouEntry, "environmentId" | "projectId" | "status">) =>
+    JSON.stringify([
+      entry.environmentId,
+      entry.projectId,
+      entry.status.id,
+      entry.status.decision.openedAt,
+    ]);
+
+  const makeDecideStatus = (
+    id: string,
+    openedAt = "2026-12-19T10:00:00.000Z",
+    answeredAt?: string,
+  ): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Decision ${id}`,
+    summary: "Needs a call",
+    state: "needs-you",
+    kind: "decide",
+    updatedAt: IsoDateTime.make(openedAt),
+    decision: {
+      question: `Ship ${id}?`,
+      recommendation: "Go ahead",
+      openedAt: IsoDateTime.make(openedAt),
+      ...(answeredAt !== undefined ? { answeredAt: IsoDateTime.make(answeredAt) } : {}),
+    },
+  });
+
+  const makeMoveStatus = (id: string): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Move ${id}`,
+    summary: "Waiting on user action",
+    state: "needs-you",
+    kind: "your-move",
+    updatedAt: IsoDateTime.make("2026-12-19T10:00:00.000Z"),
+  });
+
+  const makeWorkingStatus = (id: string): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Working ${id}`,
+    summary: "In flight",
+    state: "working",
+    kind: "in-progress",
+    updatedAt: IsoDateTime.make("2026-12-19T10:00:00.000Z"),
+  });
+
+  const makeBoard = (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    coordinatorThreadId: ThreadId,
+    statuses: ReadonlyArray<ProjectStatus>,
+  ): AssistantStatusBoard => ({
+    environmentId,
+    machineLabel: "Mac mini",
+    projectId,
+    projectTitle: String(projectId),
+    coordinatorThreadId,
+    stale: false,
+    statuses: [...statuses],
+  });
+
+  function count(boards: AssistantStatusBoard[], sentKeys = new Set<string>()) {
+    return pendingAssistantDecisionCount({
+      boards,
+      decisions: selectAssistantDecisions(boards),
+      sentKeys,
+      keyOf,
+    });
+  }
+
+  it("counts only open decisions across projects, excluding moves and answered rows", () => {
+    const closed = makeDecideStatus(
+      "closed",
+      "2026-12-19T09:00:00.000Z",
+      "2026-12-19T09:05:00.000Z",
+    );
+    const first = makeBoard(envA, projA, coordA, [
+      makeWorkingStatus("w"),
+      makeMoveStatus("m"),
+      closed,
+    ]);
+    expect(count([])).toBe(0);
+    expect(count([first])).toBe(0);
+    expect(
+      count([
+        first,
+        makeBoard(envB, projB, coordB, [makeDecideStatus("d1"), makeDecideStatus("d2")]),
+        makeBoard(envB, projA, coordA, [makeDecideStatus("d1")]),
+      ]),
+    ).toBe(3);
+  });
+
+  it("drops sent answers immediately and keeps reopened decisions and matching ids elsewhere", () => {
+    const first = makeBoard(envA, projA, coordA, [makeDecideStatus("d1")]);
+    const second = makeBoard(envB, projB, coordB, [makeDecideStatus("d1")]);
+    const sent = new Set(selectAssistantDecisions([first]).map(keyOf));
+    expect(count([first, second], sent)).toBe(1);
+    expect(count([first], sent)).toBe(0);
+    expect(count([second], sent)).toBe(1);
+    const reopened = makeBoard(envA, projA, coordA, [
+      makeDecideStatus("d1", "2026-12-19T11:00:00.000Z"),
+    ]);
+    expect(count([reopened, second], sent)).toBe(2);
   });
 });
 

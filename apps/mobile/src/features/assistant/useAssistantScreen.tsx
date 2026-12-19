@@ -9,7 +9,6 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type {
   NativeStackHeaderItem,
   NativeStackHeaderItemButton,
-  NativeStackHeaderItemMenu,
 } from "@react-navigation/native-stack";
 import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
 import { statusKindSince } from "@t3tools/contracts";
@@ -18,6 +17,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { AppState } from "react-native";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
+import { AppText } from "../../components/AppText";
+import { GlassRoundButton } from "../../components/PhoneHeader";
 import { isIPhone } from "../../lib/isIPhone";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { PhoneSideMenu } from "../layout/PhoneSideMenu";
@@ -41,12 +42,13 @@ import {
   assistantOverviewVisible,
   withoutAskActivities,
   latestAssistantBrief,
+  pendingAssistantDecisionCount,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
 import { readAssistantLastViewed, writeAssistantLastViewed } from "./assistantLastViewed";
 import { useComposerDecisions } from "./MakeDecisions";
-import { useMobileStatusOverview, type NeedsYouItem } from "./useMobileNeedsYou";
-import { useNeedsYouActions, useOpenThread } from "./useNeedsYouActions";
+import { sentNeedsYouKey, useMobileStatusOverview, type NeedsYouItem } from "./useMobileNeedsYou";
+import { useNeedsYouActions, useOpenThread, useSentNeedsYouKeys } from "./useNeedsYouActions";
 import { chatComposerPlaceholder } from "../threads/composerPlaceholder";
 
 // Fork-owned. Turns the thread screen into the iPhone Assistant when the open
@@ -55,6 +57,31 @@ import { chatComposerPlaceholder } from "../threads/composerPlaceholder";
 // Needs-you pill above the composer. Null for every other thread.
 
 const NO_DECISIONS: ReadonlyArray<NeedsYouItem> = [];
+
+/**
+ * 44x44 circular glass count button for the iPhone Assistant header. A native
+ * text-label `UIBarButtonItem` renders as a wide capsule on iOS 26 instead of
+ * a circle, so we mount `GlassRoundButton` inside a custom stack item with
+ * `hidesSharedBackground: true`.
+ */
+function AssistantSummaryCountButton(props: {
+  readonly count: number;
+  readonly label: string;
+  readonly onPress: () => void;
+}) {
+  return (
+    <GlassRoundButton label={props.label} onPress={props.onPress}>
+      <AppText
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.75}
+        className="px-1 text-center font-t3-semibold text-[17px] leading-[20px] tabular-nums text-foreground"
+      >
+        {props.count}
+      </AppText>
+    </GlassRoundButton>
+  );
+}
 
 export interface AssistantScreen<E> {
   readonly feed: ReadonlyArray<E>;
@@ -109,7 +136,19 @@ export function useAssistantScreen<
     [environmentProjects],
   );
   const overview = useMobileStatusOverview(active ? environmentId : null);
-  const inputCount = overview.decisions.length + overview.moves.length;
+  const sent = useSentNeedsYouKeys();
+  const decisionCount = useMemo(
+    () =>
+      active
+        ? pendingAssistantDecisionCount({
+            boards: overview.boards,
+            decisions: overview.decisions,
+            sentKeys: sent,
+            keyOf: sentNeedsYouKey,
+          })
+        : 0,
+    [active, overview.boards, overview.decisions, sent],
+  );
   const workingOn = useMemo(() => (active ? assistantWorkingOn(project) : []), [active, project]);
   const brief = useMemo(
     () => (active && detail !== null ? latestAssistantBrief(detail.messages, project.id) : null),
@@ -206,10 +245,12 @@ export function useAssistantScreen<
   );
 
   const header = useMemo(() => {
-    const summaryLabel = inputCount > 0 ? `Summary (${inputCount})` : "Summary";
+    const inputCount = overview.decisions.length + overview.moves.length;
+    const summaryAccessibilityLabel =
+      decisionCount > 0 ? `Summary, ${decisionCount} need you` : "Summary";
     const actions = [
       {
-        label: summaryLabel,
+        label: `Summary, ${inputCount} need you`,
         icon: "tray" as const,
         identifier: "assistant-needs-you",
         onPress: seeAllNeedsYou,
@@ -231,68 +272,53 @@ export function useAssistantScreen<
         onPress: openSettings,
       },
     ];
+    // Boards Main and Phone-Assistant-Chat: the menu on the left, and on the
+    // right a 44x44 glass count circle when decisions wait or the checklist
+    // glass icon button when none wait.
     const iosRightItems: NativeStackHeaderItem[] = isIPhone
-      ? [
-          withNativeGlassHeaderItem<NativeStackHeaderItemMenu>({
-            type: "menu",
-            label: "",
-            accessibilityLabel:
-              inputCount > 0 ? `Assistant actions, ${inputCount} need you` : "Assistant actions",
-            icon: { type: "sfSymbol", name: "ellipsis" },
-            identifier: "assistant-actions",
-            width: 44,
-            menu: {
-              title: "",
-              items: actions.map(({ label, icon, onPress }) => ({
-                type: "action",
-                label,
-                icon: { type: "sfSymbol", name: icon },
-                onPress,
-              })),
+      ? decisionCount > 0
+        ? [
+            {
+              type: "custom",
+              identifier: "assistant-needs-you",
+              hidesSharedBackground: true,
+              element: (
+                <AssistantSummaryCountButton
+                  count={decisionCount}
+                  label={summaryAccessibilityLabel}
+                  onPress={seeAllNeedsYou}
+                />
+              ),
             },
-          }),
-        ]
+          ]
+        : [
+            withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
+              type: "button",
+              label: "",
+              accessibilityLabel: "Summary",
+              icon: { type: "sfSymbol" as const, name: "checklist" },
+              identifier: "assistant-needs-you",
+              width: 44,
+              onPress: seeAllNeedsYou,
+            }),
+          ]
       : actions.map(({ label, icon, identifier, onPress }) =>
           withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
             type: "button",
             label: "",
-            accessibilityLabel:
-              identifier === "assistant-needs-you" ? `Summary, ${inputCount} need you` : label,
+            accessibilityLabel: label,
             icon: { type: "sfSymbol" as const, name: icon },
             identifier,
             onPress,
           }),
         );
     const androidActions: AndroidHeaderAction[] = [
-      ...[
-        {
-          accessibilityLabel: "Summary",
-          icon: "bell.badge" as const,
-          onPress: seeAllNeedsYou,
-        },
-      ],
+      { accessibilityLabel: "Summary", icon: "bell.badge", onPress: seeAllNeedsYou },
       ...(canSchedule
         ? [{ accessibilityLabel: "Schedules", icon: "clock" as const, onPress: openSchedules }]
         : []),
       { accessibilityLabel: "Assistant settings", icon: "gearshape", onPress: openSettings },
     ];
-    if (isIPhone) {
-      // Boards Main and Phone-Assistant-Chat: the menu on the left, the count of
-      // what needs the user on the right.
-      iosRightItems.splice(
-        0,
-        iosRightItems.length,
-        withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
-          type: "button",
-          label: inputCount > 0 ? String(inputCount) : "",
-          accessibilityLabel: inputCount > 0 ? `Summary, ${inputCount} need you` : "Summary",
-          ...(inputCount > 0 ? {} : { icon: { type: "sfSymbol" as const, name: "tray" } }),
-          identifier: "assistant-needs-you",
-          width: 44,
-          onPress: seeAllNeedsYou,
-        }),
-      );
-    }
     const iosLeftItems: NativeStackHeaderItem[] = isIPhone
       ? [
           phoneMenuHeaderItem({
@@ -303,7 +329,15 @@ export function useAssistantScreen<
         ]
       : [];
     return { iosRightItems, iosLeftItems, androidActions };
-  }, [canSchedule, inputCount, openSchedules, openSettings, seeAllNeedsYou]);
+  }, [
+    canSchedule,
+    decisionCount,
+    overview.decisions.length,
+    overview.moves.length,
+    openSchedules,
+    openSettings,
+    seeAllNeedsYou,
+  ]);
 
   const menu = useMemo(
     () =>
