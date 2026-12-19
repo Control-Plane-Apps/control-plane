@@ -191,6 +191,7 @@ import {
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import {
   resolveThreadFeedLiveFollow,
+  restoreThreadFeedOnFocus,
   type ThreadFeedLiveFollowEvent,
   type ThreadWorkGroupScrollPosition,
 } from "./thread-feed-live-follow";
@@ -2763,11 +2764,16 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // A thread switch opens pinned to the end; a send explicitly returns to the
   // live edge (ThreadDetailScreen scrolls the new message into place). Both
   // re-arm follow regardless of where the user had scrolled before.
-  useEffect(() => {
-    clearUserScrollSettle();
-    userScrollSessionRef.current = false;
-    transitionEndFollow({ type: "reset" });
-  }, [clearUserScrollSettle, feedThreadKey, transitionEndFollow]);
+  const lastFocusedFeed = useRef<string | null>(null);
+  useFocusEffect(
+    useCallback(() => {
+      clearUserScrollSettle();
+      userScrollSessionRef.current = false;
+      transitionEndFollow({ type: "reset" });
+      restoreThreadFeedOnFocus(lastFocusedFeed.current, feedThreadKey, props.listRef);
+      lastFocusedFeed.current = feedThreadKey;
+    }, [clearUserScrollSettle, feedThreadKey, props.listRef, transitionEndFollow]),
+  );
   useEffect(() => {
     if (props.submittedMessageId !== null) {
       clearUserScrollSettle();

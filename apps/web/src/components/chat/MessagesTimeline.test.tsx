@@ -1134,12 +1134,24 @@ describe("MessagesTimeline", () => {
       renderer.root.findByProps({ "data-testid": "legend-list" }).props[
         "data-maintain-scroll-at-end-animated"
       ];
+    const viewport = { scrollTop: 0, scrollHeight: 5000, clientHeight: 600 };
+    const listeners = new Map<string, () => void>();
+    const props = buildProps();
+    props.listRef.current = {
+      getScrollableNode: () => viewport,
+      getState: () => ({
+        listen(key: string, callback: () => void) {
+          listeners.set(key, callback);
+          return () => listeners.delete(key);
+        },
+      }),
+    } as unknown as LegendListRef;
     let renderer!: ReactTestRenderer;
     try {
       act(() => {
         renderer = create(
           <MessagesTimeline
-            {...buildProps()}
+            {...props}
             isWorking
             routeThreadKey="env-1:thread-a"
             timelineEntries={entries}
@@ -1147,11 +1159,23 @@ describe("MessagesTimeline", () => {
         );
       });
       expect(animatedAttr(renderer)).toBe(true);
-
+      expect(viewport.scrollTop).toBe(4400);
+      const reading = (routeThreadKey: string) => (
+        <MessagesTimeline
+          {...props}
+          isWorking
+          routeThreadKey={routeThreadKey}
+          timelineEntries={entries}
+          liveFollowEnabled={false}
+        />
+      );
+      act(() => renderer.update(reading("env-1:thread-a")));
+      viewport.scrollTop = 120;
+      viewport.scrollHeight = 14000;
       act(() => {
         renderer.update(
           <MessagesTimeline
-            {...buildProps()}
+            {...props}
             isWorking
             routeThreadKey="env-1:thread-b"
             timelineEntries={entries}
@@ -1159,11 +1183,21 @@ describe("MessagesTimeline", () => {
         );
       });
       expect(animatedAttr(renderer)).toBe(false);
+      expect(viewport.scrollTop).toBe(13400);
 
       // Two frames later the switch has settled and gliding resumes.
       flushFrame();
       flushFrame();
       expect(animatedAttr(renderer)).toBe(true);
+      viewport.scrollHeight += 4000;
+      listeners.get("totalSize")?.();
+      flushFrame();
+      expect(viewport.scrollTop).toBe(17400);
+      listeners.get("totalSize")?.();
+      act(() => renderer.update(reading("env-1:thread-b")));
+      viewport.scrollTop = 1200;
+      flushFrame();
+      expect(viewport.scrollTop).toBe(1200);
     } finally {
       act(() => renderer?.unmount());
       vi.unstubAllGlobals();
