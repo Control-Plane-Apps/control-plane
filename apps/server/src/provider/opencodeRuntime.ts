@@ -39,6 +39,25 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const OPENCODE_EMPTY_CONFIG_CONTENT = "{}";
 
+
+/**
+ * Signals the process group led by `pid` (a child spawned with `detached`).
+ * Only a real child pid above 1 is signalled: `kill(-1)` reaches every process
+ * the user owns (the server, every agent, the login session) and `kill(-0)`
+ * reaches this server's own process group. A fake or missing pid is ignored.
+ */
+export function signalProcessGroup(pid: unknown, signal: NodeJS.Signals): boolean {
+  const groupId = Number(pid);
+  if (!Number.isSafeInteger(groupId) || groupId <= 1 || groupId === process.pid) return false;
+  try {
+    process.kill(-groupId, signal);
+    return true;
+  } catch {
+    // The process group may already have exited.
+    return false;
+  }
+}
+
 export const MINIMUM_OPENCODE_VERSION = "1.14.19";
 const OPENCODE_HEALTH_TIMEOUT = "5 seconds";
 
@@ -610,11 +629,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         hostPlatform === "win32"
           ? child.kill({ killSignal: "SIGKILL" }).pipe(Effect.asVoid)
           : Effect.sync(() => {
-              try {
-                process.kill(-Number(child.pid), "SIGKILL");
-              } catch {
-                // The command and its process group may already have exited.
-              }
+              signalProcessGroup(child.pid, "SIGKILL");
             });
       yield* Effect.addFinalizer(() => terminateCommandGroup.pipe(Effect.ignore));
       const collectOptions =
@@ -729,13 +744,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         hostPlatform === "win32"
           ? child.kill({ killSignal: signal, forceKillAfter: "1 second" }).pipe(Effect.asVoid)
           : Effect.sync(() => {
-              try {
-                process.kill(-Number(child.pid), signal);
-              } catch {
-                // The direct child may already have exited after starting the
-                // server; the process group kill is best-effort cleanup for
-                // any serve process left in that group.
-              }
+              // Best effort: the direct child may already have exited after
+              // starting the server; this cleans up any serve process left in
+              // its group.
+              signalProcessGroup(child.pid, signal);
             });
       const terminateChild = killOpenCodeProcessGroup("SIGTERM").pipe(
         Effect.andThen(Effect.sleep("1 second")),
