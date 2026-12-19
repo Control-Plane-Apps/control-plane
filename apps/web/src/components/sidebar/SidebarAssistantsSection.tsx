@@ -52,6 +52,7 @@ import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.log
 import {
   assistantExpansionKey,
   groupAgentRowsByManager,
+  hasWorkingWorker,
   isAssistantExpanded,
   MANAGER_WORKER_PREVIEW_COUNT,
   orderAssistantModels,
@@ -67,6 +68,8 @@ export interface SidebarAgentRowOptions {
   /** A manager row: its worker count and whether its workers show below it. */
   readonly manager?: {
     readonly workerCount: number;
+    /** Some worker is working: the manager row shows the working dot. */
+    readonly workersWorking: boolean;
     readonly expanded: boolean;
     readonly onSetExpanded: (threadRef: ScopedThreadRef, expanded: boolean) => void;
   };
@@ -561,6 +564,10 @@ function SidebarAssistantRow(props: {
                   {props.renderThreadRow(row.thread, row.section, {
                     manager: {
                       workerCount: workers.length,
+                      workersWorking: hasWorkingWorker(
+                        workers,
+                        ({ thread }) => workerStates[threadKeyOf(thread)],
+                      ),
                       expanded: open,
                       onSetExpanded: setManagerExpanded,
                     },

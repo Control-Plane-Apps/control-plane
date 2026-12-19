@@ -227,6 +227,18 @@ export function groupAgentRowsByManager<
   return { rows: top, workersByManagerId };
 }
 
+/**
+ * Whether any of a manager's workers is actively working, so the manager row
+ * can carry the working dot while it is folded or its own turn is idle.
+ * Finished, waiting and idle workers do not count.
+ */
+export function hasWorkingWorker<T>(
+  workers: readonly T[],
+  stateOf: (worker: T) => string | undefined,
+): boolean {
+  return workers.some((worker) => stateOf(worker) === "working");
+}
+
 /** Rows an open manager shows before its "N more" row. */
 export const MANAGER_WORKER_PREVIEW_COUNT = 5;
 

@@ -10,7 +10,12 @@ import { AppText as Text } from "../../components/AppText";
 import { StatusDot } from "../../components/FoundationSurfaces";
 import { cn } from "../../lib/cn";
 import { useThreadVisitMap } from "../../state/thread-visits";
-import { groupProjectManagers, visibleWorkers, type AgentRunState } from "./projectManagers.logic";
+import {
+  groupProjectManagers,
+  managerRunState,
+  visibleWorkers,
+  type AgentRunState,
+} from "./projectManagers.logic";
 
 // Fork-owned. The "Managers" part of the phone Project menu (boards
 // Clean-Phone-1 to 4): each manager row expands into a card of its workers,
@@ -97,7 +102,7 @@ export function ProjectManagersSection(props: {
       <Text className="pt-6 pb-1.5 text-[15px] leading-5 text-foreground-muted">Managers</Text>
       {groups.map(({ manager, workers }) => {
         const id = String(manager.id);
-        const state = stateOf(manager);
+        const state = managerRunState(stateOf(manager), workers, stateOf);
         const expandable = workers.length > 0;
         const expanded = expandable && open.expanded.has(id);
         const { shown, more } = visibleWorkers(workers, open.showAll.has(id));

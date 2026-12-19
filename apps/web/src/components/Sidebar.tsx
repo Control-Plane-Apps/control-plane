@@ -984,6 +984,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   finishedMark?: boolean | undefined;
   /** A manager row: its worker count (shown on hover) and whether they show below it. */
   workerCount?: number | undefined;
+  /** A manager row: some worker is working, so the row shows the working dot. */
+  workersWorking?: boolean | undefined;
   workersExpanded?: boolean | undefined;
   onSetWorkersExpanded?: ((threadRef: ScopedThreadRef, expanded: boolean) => void) | undefined;
 }) {
@@ -1513,11 +1515,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     )
   ) : null;
 
+  // A manager carries the working dot while any worker works, even when its
+  // own turn is idle or finished. Its title keeps its own state.
+  const dotState = isManager && props.workersWorking ? "working" : titleState;
   const trailingIndicators = (
     <>
       {props.jumpLabel ? <JumpHintBadge inline label={props.jumpLabel} /> : null}
-      {titleState === "working" && <SidebarWorkingDot />}
-      {titleState === "finished" && <SidebarFinishedDot />}
+      {dotState === "working" && <SidebarWorkingDot />}
+      {dotState === "finished" && <SidebarFinishedDot />}
     </>
   );
 
@@ -1539,7 +1544,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           tabIndex={0}
           data-testid="sidebar-row-slim"
           data-selected={props.isActive || isSelected || undefined}
-          aria-description={SIDEBAR_TITLE_LABEL[titleState]}
+          aria-description={SIDEBAR_TITLE_LABEL[dotState]}
           aria-busy={isRegeneratingTitle || undefined}
           aria-keyshortcuts={
             [onMove ? "Alt+ArrowUp Alt+ArrowDown" : null, isManager ? "ArrowRight ArrowLeft" : null]
@@ -4539,6 +4544,7 @@ export default function Sidebar() {
                           onMove={agentOrder?.onMove}
                           finishedMark={finishedMark}
                           workerCount={manager?.workerCount}
+                          workersWorking={manager?.workersWorking}
                           workersExpanded={manager?.expanded}
                           onSetWorkersExpanded={manager?.onSetExpanded}
                         />
