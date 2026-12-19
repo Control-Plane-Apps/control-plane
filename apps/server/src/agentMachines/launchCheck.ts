@@ -65,7 +65,7 @@ export const executionFor = (kind: MachineKind) => ({
 });
 
 // Linux PSI thresholds, as percentages of the last 10 seconds. `full` means
-// every task was stalled on memory; above 10% the machine is thrashing.
+// every task in the cgroup was stalled on memory.
 // `some` above 40% means at least one task waited on memory most of the time.
 const PSI_FULL_LIMIT = 10;
 const PSI_SOME_LIMIT = 40;
@@ -81,6 +81,8 @@ const SWAP_BASELINE_MAX_AGE_MS = 10_000;
 const SWAP_MIN_WINDOW_MS = 250;
 
 export type Pressure = "normal" | "warn" | "critical";
+
+const severity = { normal: 0, warn: 1, critical: 2 };
 
 export interface CgroupMemory {
   /** Tightest `memory.max` along this process's cgroup v2 path. */
@@ -211,19 +213,35 @@ export function parseVmstatSwap(text: string) {
   return field("pswpin") + field("pswpout");
 }
 
-/** Tightest `memory.max` limit and remaining headroom along this process's cgroup v2 path. */
-export async function cgroupHeadroom(
+/** Tightest headroom and worst pressure along this process's cgroup v2 path. */
+export async function readCgroupMemory(
   read: (path: string) => Promise<string> = (path) => NodeFSP.readFile(path, "utf8"),
-): Promise<CgroupMemory | undefined> {
+): Promise<Pick<HostMemory, "cgroup" | "pressure" | "pressureDetail">> {
   const self = await read("/proc/self/cgroup").catch(() => "");
   const path = /^0::(\/.*)$/m.exec(self)?.[1];
-  if (!path) return undefined;
+  if (!path) return { pressure: "normal" };
+  let pressure: Pressure = "normal";
+  let pressureDetail: string | undefined;
   let tightest:
     | { readonly limitBytes: number; readonly headroomBytes: number; readonly spare: number }
     | undefined;
   for (let dir = path; dir !== "/" && dir !== ""; dir = dir.slice(0, dir.lastIndexOf("/")) || "/") {
     const base = "/sys/fs/cgroup" + dir;
-    const max = (await read(base + "/memory.max").catch(() => "max")).trim();
+    // Root PSI includes unrelated jobs stalled inside their own memory limits.
+    const [rawMax, psi] = await Promise.all([
+      read(base + "/memory.max").catch(() => "max"),
+      read(base + "/memory.pressure")
+        .then(parsePsi)
+        .catch(() => undefined),
+    ]);
+    if (psi) {
+      const level = psiPressure(psi);
+      if (pressureDetail === undefined || severity[level] > severity[pressure]) {
+        pressure = level;
+        pressureDetail = `${dir} PSI some ${psi.some}%, full ${psi.full}%`;
+      }
+    }
+    const max = rawMax.trim();
     if (max === "" || max === "max") continue;
     const limitBytes = Number(max);
     const currentRaw = (await read(base + "/memory.current").catch(() => "")).trim();
@@ -240,9 +258,13 @@ export async function cgroupHeadroom(
       tightest = { limitBytes, headroomBytes, spare };
     }
   }
-  return tightest
-    ? { limitBytes: tightest.limitBytes, headroomBytes: tightest.headroomBytes }
-    : undefined;
+  return {
+    ...(tightest
+      ? { cgroup: { limitBytes: tightest.limitBytes, headroomBytes: tightest.headroomBytes } }
+      : {}),
+    pressure,
+    ...(pressureDetail ? { pressureDetail } : {}),
+  };
 }
 
 const readText = (path: string) => NodeFSP.readFile(path, "utf8");
@@ -301,23 +323,19 @@ export async function readLinux(
   read: (path: string) => Promise<string> = readText,
   swap: SwapSampler = linuxSwap,
 ): Promise<HostMemory> {
-  const [meminfo, psi, swapRate, cgroup] = await Promise.all([
+  const [meminfo, swapRate, cgroup] = await Promise.all([
     read("/proc/meminfo").then(parseMeminfo),
-    // Kernels without PSI cannot report pressure; swap and the cushion still apply.
-    read("/proc/pressure/memory").then(parsePsi, () => undefined),
     swap(
       () => read("/proc/vmstat").then(parseVmstatSwap),
       (pages) => pages * 4096,
     ),
-    cgroupHeadroom(read),
+    readCgroupMemory(read),
   ]);
   return {
     kind: "linux",
     totalBytes: meminfo.totalBytes,
     availableBytes: meminfo.availableBytes,
-    ...(cgroup ? { cgroup } : {}),
-    pressure: psi ? psiPressure(psi) : "normal",
-    ...(psi ? { pressureDetail: `PSI some ${psi.some}%, full ${psi.full}%` } : {}),
+    ...cgroup,
     swapBytesPerSecond: swapRate.bytesPerSecond,
   };
 }
