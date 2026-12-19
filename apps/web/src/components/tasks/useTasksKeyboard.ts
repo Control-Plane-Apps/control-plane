@@ -12,6 +12,8 @@ export interface TasksKeyboardOptions {
   readonly onNew: () => void;
   readonly onMove: (id: string) => void;
   readonly onMoveSelection?: () => void;
+  /** "/" opens the ask box, tagging the hovered or only selected task. */
+  readonly onAsk?: (id: string | null) => void;
 }
 
 export function handleTasksKey(event: KeyboardEvent, options: TasksKeyboardOptions) {
@@ -43,6 +45,20 @@ export function handleTasksKey(event: KeyboardEvent, options: TasksKeyboardOptio
     options.hoveredId !== null && options.orderedIds.includes(options.hoveredId)
       ? options.hoveredId
       : null;
+  if (
+    event.key === "/" &&
+    options.onAsk !== undefined &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !typing &&
+    !target?.closest('[role="menu"],[role="dialog"]')
+  ) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    options.onAsk(hoveredId ?? (selectedIds.length === 1 ? selectedIds[0]! : null));
+    return;
+  }
   const deleteIds = selectedIds.length > 0 ? selectedIds : hoveredId === null ? [] : [hoveredId];
   if (
     (event.key === "Delete" || event.key === "Backspace") &&

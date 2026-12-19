@@ -220,4 +220,23 @@ describe("Tasks keyboard", () => {
     press("n", { metaKey: true });
     expect(options.onNew).not.toHaveBeenCalled();
   });
+
+  it("opens the ask box with / and tags the hovered, else the only selected, task", () => {
+    const onAsk = vi.fn();
+    options = { ...options, onAsk, hoveredId: "b" };
+    act(() => renderer.update(<Probe />));
+    expect(press("/").preventDefault).toHaveBeenCalled();
+    expect(onAsk).toHaveBeenLastCalledWith("b");
+    options = { ...options, hoveredId: null };
+    act(() => renderer.update(<Probe />));
+    press("/");
+    expect(onAsk).toHaveBeenLastCalledWith("a");
+    options = { ...options, selectedIds: ["a", "b"] };
+    act(() => renderer.update(<Probe />));
+    press("/");
+    expect(onAsk).toHaveBeenLastCalledWith(null);
+    press("/", { target: new Target(true) });
+    press("/", { metaKey: true });
+    expect(onAsk).toHaveBeenCalledTimes(3);
+  });
 });
