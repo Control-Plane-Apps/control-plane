@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads /proc and runs sysctl with a hard timeout, outside any service.
+// @effect-diagnostics globalTimers:off - the swap sample waits inside a plain Promise reader.
 /**
  * The one capacity check for starting an agent. It runs on the machine that
  * will run the agent, right before launch, and reads live kernel state only:

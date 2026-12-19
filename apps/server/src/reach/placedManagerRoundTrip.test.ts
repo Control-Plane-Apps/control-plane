@@ -112,6 +112,7 @@ const server = (dir: string, machine: string) =>
     Layer.provideMerge(
       Layer.mock(ServerEnvironment)({
         getEnvironmentId: Effect.succeed(EnvironmentId.make(machine)),
+        getDescriptor: Effect.succeed({ label: machine } as never),
       }),
     ),
     Layer.provideMerge(RemoteAgentStoreLive),

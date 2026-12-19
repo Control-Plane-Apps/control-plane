@@ -176,9 +176,10 @@ warning and launches anyway. Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server t
 
 Concurrent starts are not booked against each other. The destination's own check at commit is
 the guard. The check is not a scheduler for build or test jobs inside an agent. To bound one, run it
-under `scripts/memcap GIB [MINUTES] -- COMMAND`, installed on Office hosts as
-`/home/cpagent/tools/memcap`. It only sets a cgroup memory limit (systemd user scope,
-`MemoryMax`, no swap) and never refuses or queues a launch.
+under `scripts/office/memcap GIB [MINUTES] -- COMMAND`, installed on Office hosts as
+`/home/cpagent/tools/memcap` (see `scripts/office/INSTALL.md`). It only sets limits on a
+systemd scope (`MemoryMax`, no swap, `RuntimeMaxSec` from MINUTES) and runs at nice 19. It
+never refuses or queues a launch.
 
 **Roles.** A Mac mini (by `hw.model`) runs coordinators, the Assistant and services, never
 workers or managers. An explicit `machine` still wins over automatic placement.

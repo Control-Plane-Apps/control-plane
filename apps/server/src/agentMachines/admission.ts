@@ -105,7 +105,7 @@ export const makeAdmission = Effect.gen(function* () {
     }).pipe(Effect.orElseSucceed((): LaunchDecision => ({ ok: true })));
 
   /** Placement and readiness: can this machine take an agent right now? */
-  const inspect = (_projectId: string, estimate?: AgentWorkloadEstimate) =>
+  const inspect = (_projectId: string, estimate?: AgentWorkloadEstimate): Effect.Effect<Decision> =>
     Effect.gen(function* () {
       const decision = yield* check(estimate);
       if (!decision.ok) return { reason: decision.reason } satisfies Decision;
