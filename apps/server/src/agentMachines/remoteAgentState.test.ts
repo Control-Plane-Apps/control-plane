@@ -301,6 +301,41 @@ describe("remoteResultText", () => {
     ).toBeUndefined();
   });
 
+  it("reads a completed turn's reply when the peer names a guessed reply id", () => {
+    // Office-1, December 19: a checkpoint renamed the turn's reply to
+    // `assistant:<turnId>`, which never became a message.
+    const latestTurn = { ...turn("t1", "completed"), assistantMessageId: "assistant:t1" as never };
+    const page = [
+      { id: "req", ...user("the request") },
+      { id: "r1", turnId: "t1", ...assistant("thinking aloud") },
+      { id: "r2", turnId: "t1", ...assistant("the answer") },
+    ];
+    expect(
+      remoteResultText({
+        messages: page,
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBe("the answer");
+    expect(
+      remoteResultText({
+        messages: [...page.slice(0, 2), { id: "r2", turnId: "t1", ...assistant("half", true) }],
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBeUndefined();
+    expect(
+      remoteResultText({
+        messages: [page[0]!, { id: "x", turnId: "t0", ...assistant("another turn") }],
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBeUndefined();
+  });
+
   it("never borrows a later turn's reply for an empty request", () => {
     expect(
       remoteResultText({

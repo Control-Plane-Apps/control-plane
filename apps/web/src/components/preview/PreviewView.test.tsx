@@ -436,6 +436,19 @@ describe("PreviewView navigation", () => {
     });
   });
 
+  it("searches typed words with the default engine and keeps them out of history", async () => {
+    renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+
+    mocks.submittedUrl?.("boise weather");
+    await vi.waitFor(() =>
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        TEST_RUNTIME_TAB_ID,
+        "https://www.google.com/search?q=boise%20weather",
+      ),
+    );
+    expect(mocks.recordVisitForThread).not.toHaveBeenCalled();
+  });
+
   it("maps an empty-state localhost server onto the WSL host", async () => {
     mocks.showEmptyState = true;
     renderToStaticMarkup(

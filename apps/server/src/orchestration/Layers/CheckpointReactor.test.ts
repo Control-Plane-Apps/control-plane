@@ -947,6 +947,103 @@ describe("CheckpointReactor", () => {
     }),
   );
 
+  effectIt.effect("names the turn's actual reply, not a mid-turn placeholder's guessed id", () =>
+    Effect.gen(function* () {
+      const harness = yield* Effect.promise(() =>
+        createHarness({ seedFilesystemCheckpoints: false }),
+      );
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-1");
+      const reply = MessageId.make("assistant:item-final");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const session = (status: "running" | "ready") => ({
+        threadId,
+        status,
+        providerName: "codex",
+        runtimeMode: "approval-required" as const,
+        activeTurnId: status === "running" ? turnId : null,
+        lastError: null,
+        updatedAt: createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-guess-running"),
+        threadId,
+        session: session("running"),
+        createdAt,
+      });
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.make("evt-guess-start"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId,
+      });
+      expect(yield* harness.nextReceipt).toMatchObject({ type: "checkpoint.baseline.captured" });
+      yield* harness.engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-guess-delta"),
+        threadId,
+        messageId: reply,
+        delta: "Done.",
+        turnId,
+        createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-guess-complete"),
+        threadId,
+        messageId: reply,
+        turnId,
+        createdAt,
+      });
+      // The provider reports the turn diff after its final reply. The placeholder
+      // checkpoint can only guess the reply id.
+      NodeFS.writeFileSync(NodePath.join(harness.cwd, "early.ts"), "export const early = 1;\n");
+      yield* harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-guess-diff"),
+        threadId,
+        turnId,
+        completedAt: createdAt,
+        checkpointRef: CheckpointRef.make("provider-diff:guess"),
+        assistantMessageId: MessageId.make(`assistant:${turnId}`),
+        status: "missing",
+        files: [],
+        checkpointTurnCount: 1,
+        createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-guess-ready"),
+        threadId,
+        session: session("ready"),
+        createdAt,
+      });
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("evt-guess-complete"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId,
+        payload: { state: "completed" },
+      });
+      yield* Effect.promise(harness.drain);
+      expect(yield* harness.nextReceipt).toMatchObject({
+        type: "checkpoint.diff.finalized",
+        turnId,
+      });
+      yield* Effect.promise(harness.drain);
+      const thread = (yield* Effect.promise(harness.readModel)).threads.find(
+        (entry) => entry.id === threadId,
+      );
+      expect(thread?.checkpoints[0]?.assistantMessageId).toBe(reply);
+      expect(thread?.latestTurn?.assistantMessageId).toBe(reply);
+    }),
+  );
+
   effectIt.effect.each(["turn.completed", "turn.aborted"] as const)(
     "captures every edit after a mid-turn diff update on %s",
     (terminalEventType) =>

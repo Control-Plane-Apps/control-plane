@@ -295,7 +295,13 @@ const seed = (
   h: ReturnType<typeof harness>,
   record: Partial<RemoteAgentRecord>,
   peerThread: Partial<OrchestrationThreadShell> = {},
-  messages: ReadonlyArray<{ id: string; role: string; text: string; streaming?: boolean }> = [],
+  messages: ReadonlyArray<{
+    id: string;
+    role: string;
+    text: string;
+    streaming?: boolean;
+    turnId?: string;
+  }> = [],
 ) =>
   Effect.gen(function* () {
     const store = yield* RemoteAgentStore;
@@ -982,7 +988,7 @@ describe("RemoteAgentBridge delivery", () => {
             },
           ]);
           expect(yield* current).toMatchObject({
-            lastPhase: "stale",
+            lastPhase: "completed",
             inFlight: request(),
             queuedSends: [queued],
           });
@@ -1039,7 +1045,7 @@ describe("RemoteAgentBridge delivery", () => {
             expect(yield* current).toMatchObject({
               inFlight: request(),
               queuedSends: [queued],
-              lastPhase: "stale",
+              lastPhase: "completed",
             });
             expect(h.pushes()).toEqual([]);
             expect(h.enqueued).toEqual([]);
@@ -1064,6 +1070,113 @@ describe("RemoteAgentBridge delivery", () => {
         ]);
         expect(h.enqueued).toEqual([HOME_PROJECT]);
       }),
+  );
+
+  it.effect("delivers a manager's reply at once when the peer names a guessed reply id", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          // Office-1, December 19: the peer's turn named `assistant:<turnId>`, a reply
+          // id that never existed, so the result waited, then read as Offline.
+          yield* seed(
+            h,
+            { manager: true, lastPhase: "running", lastActivityAt: TEST_NOW },
+            {
+              latestTurn: {
+                ...completedTurn(),
+                assistantMessageId: "assistant:turn-1" as never,
+              },
+            },
+            [
+              { id: "cp-agent-message:coordinator:r1", role: "user", text: "Compare plans." },
+              { id: "a0", role: "assistant", text: "Checking.", turnId: "turn-1" },
+              { id: "a1", role: "assistant", text: "Plan B wins.", turnId: "turn-1" },
+            ],
+          );
+          yield* bridge.pollOnce;
+          const record = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(record).toMatchObject({ inFlight: null, lastPhase: "completed" });
+          expect(statusRemoteAgentOfflineAt(projectRemoteAgent(record))).toBeNull();
+        }),
+      );
+      expect(h.appended.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+      expect(h.pushes()).toMatchObject([
+        {
+          threadId: COORDINATOR,
+          message: {
+            text: 'Result from agent "Pricing (on Mac Mini)" (threadId remote-1): finished\n\nPlan B wins.',
+          },
+        },
+      ]);
+    }),
+  );
+
+  it.effect("never shows a reachable manager Offline while its reply waits for verification", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const current = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+          const offline = Effect.map(current, (record) => {
+            const at = statusRemoteAgentOfflineAt(projectRemoteAgent(record));
+            return at !== null && Date.parse(TEST_NOW) + Duration.toMillis(Duration.hours(2)) >= at;
+          });
+          // A standing manager answered the coordinator, but the reply detail is not
+          // readable yet while the machine's shell keeps answering.
+          yield* seed(
+            h,
+            { manager: true, lastPhase: "running", lastActivityAt: TEST_NOW },
+            { latestTurn: completedTurn() },
+            finishedMessages,
+          );
+          h.detail.missing = true;
+          yield* bridge.pollOnce;
+          yield* TestClock.adjust(Duration.seconds(61));
+          yield* bridge.pollOnce;
+          expect((yield* current).lastPhase).toBe("completed");
+          expect(yield* offline).toBe(false);
+          // Nick messages the manager directly and it starts a new turn.
+          h.peer.threads.set(
+            "remote-1",
+            makePeerThread("remote-1", {
+              latestTurn: { ...completedTurn("turn-2"), state: "running" },
+              session: {
+                threadId: "remote-1" as never,
+                status: "running",
+                providerName: "codex",
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: "1970-01-01T00:02:00.000Z",
+              },
+              updatedAt: "1970-01-01T00:02:00.000Z",
+            }),
+          );
+          yield* bridge.pollOnce;
+          expect(yield* current).toMatchObject({
+            lastPhase: "running",
+            lastActivityAt: "1970-01-01T00:02:00.000Z",
+          });
+          expect(yield* offline).toBe(false);
+          h.peer.threads.set(
+            "remote-1",
+            makePeerThread("remote-1", {
+              latestTurn: completedTurn("turn-2"),
+              updatedAt: "1970-01-01T00:03:00.000Z",
+            }),
+          );
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* bridge.pollOnce;
+          expect((yield* current).lastPhase).toBe("completed");
+          expect(yield* offline).toBe(false);
+        }),
+      );
+    }),
   );
 
   it.effect("reports a reply that stays unverifiable once and moves on to the queue", () =>

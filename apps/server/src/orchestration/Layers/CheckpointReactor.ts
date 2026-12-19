@@ -342,11 +342,13 @@ const make = Effect.gen(function* () {
       ),
     );
 
+    // A mid-turn placeholder only guesses its id (`assistant:<turnId>`), so the
+    // turn's actual reply wins. Remote agents read the reply by this id.
     const assistantMessageId =
-      input.assistantMessageId ??
       input.thread.messages
         .toReversed()
         .find((entry) => entry.role === "assistant" && entry.turnId === input.turnId)?.id ??
+      input.assistantMessageId ??
       MessageId.make(`assistant:${input.turnId}`);
 
     yield* orchestrationEngine.dispatch({

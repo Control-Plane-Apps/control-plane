@@ -639,6 +639,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["search engine address bar google duckduckgo bing brave"],
   },
   {
+    id: "browser-search-suggestions",
+    title: "Search suggestions",
+    to: "/settings/browser",
+    searchTerms: ["search suggestions autocomplete address bar google live predictions privacy"],
+  },
+  {
     id: "browser-default-profile",
     title: "Profile",
     to: "/settings/browser",

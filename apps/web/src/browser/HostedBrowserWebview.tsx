@@ -19,7 +19,11 @@ import {
 import { BrowserDeviceToolbar } from "./BrowserDeviceToolbar";
 import { BrowserViewportResizeHandles } from "./BrowserViewportResizeHandles";
 import { acquireDesktopTab, type AcquiredDesktopTab } from "./desktopTabLifetime";
-import { resolveHostedBrowserWebviewWrapperStyle } from "./hostedBrowserWebviewStyle";
+import { setBrowserViewportShownInPanel, useAgentBrowserViewport } from "./agentBrowserViewport";
+import {
+  resolveHostedBrowserHiddenSize,
+  resolveHostedBrowserWebviewWrapperStyle,
+} from "./hostedBrowserWebviewStyle";
 import { usePreviewWebviewConfig } from "./previewWebviewConfigState";
 import { useBrowserViewportResize } from "./useBrowserViewportResize";
 import {
@@ -62,7 +66,7 @@ export function HostedBrowserWebview(props: {
     tabId,
     runtimeTabId,
     initialUrl,
-    viewport,
+    viewport: savedViewport,
     pictureInPicture,
     zoomFactor,
     profileId,
@@ -171,6 +175,8 @@ export function HostedBrowserWebview(props: {
 
   const active = presentation.visible && presentation.rect !== null;
   const lastRect = presentation.rect;
+  const shownInPanel = active && !presentation.fitSourceContent;
+  const viewport = useAgentBrowserViewport(runtimeTabId, savedViewport, shownInPanel);
   const normalizedZoomFactor = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
   const viewportWidth = viewport._tag === "fill" ? null : viewport.width;
   const viewportHeight = viewport._tag === "fill" ? null : viewport.height;
@@ -187,18 +193,21 @@ export function HostedBrowserWebview(props: {
         height: presentation.content.height / presentation.content.scale,
       }
     : null;
-  const hiddenSize =
-    viewport._tag !== "fill"
-      ? {
-          width: viewport.width * normalizedZoomFactor,
-          height: viewport.height * normalizedZoomFactor,
-        }
-      : {
-          width: hiddenContentSize?.width ?? lastRect?.width ?? 1280,
-          height: hiddenContentSize?.height ?? lastRect?.height ?? 800,
-        };
+  const hiddenSize = resolveHostedBrowserHiddenSize({
+    viewport,
+    zoomFactor: normalizedZoomFactor,
+    lastContentSize: hiddenContentSize,
+    lastRect,
+  });
   const containerSize = active && lastRect ? lastRect : hiddenSize;
-  const deviceToolbarVisible = active && viewport._tag !== "fill" && !presentation.fitSourceContent;
+  const deviceToolbarVisible = shownInPanel && viewport._tag !== "fill";
+
+  // In the panel the tab uses the saved size, not an agent's.
+  useEffect(() => {
+    if (!shownInPanel) return;
+    setBrowserViewportShownInPanel(runtimeTabId, true);
+    return () => setBrowserViewportShownInPanel(runtimeTabId, false);
+  }, [runtimeTabId, shownInPanel]);
   const {
     activeDrag,
     commitViewportChange,
@@ -271,7 +280,10 @@ export function HostedBrowserWebview(props: {
   return (
     <div
       ref={wrapperRef}
-      className="fixed overflow-hidden bg-muted/35"
+      className={cn(
+        "group/browser-viewport fixed overflow-hidden",
+        deviceToolbarVisible ? "bg-surface-3" : "bg-muted/35",
+      )}
       style={{ ...wrapperStyle, overscrollBehavior: "contain" }}
       onScroll={syncContentPresentation}
       data-preview-rendering={renderingActive ? "active" : "suspended"}
@@ -321,7 +333,11 @@ export function HostedBrowserWebview(props: {
           aria-hidden={active ? undefined : true}
           className={cn(
             "absolute flex overflow-hidden bg-white",
-            active && !layout.fillsPanel && "ring-1 ring-border/70 shadow-sm",
+            active &&
+              !layout.fillsPanel &&
+              (deviceToolbarVisible
+                ? "ring-1 ring-black/[0.07] dark:ring-white/10"
+                : "ring-1 ring-border/70 shadow-sm"),
           )}
           style={{
             left: layout.viewportX,
@@ -330,6 +346,8 @@ export function HostedBrowserWebview(props: {
             height: layout.viewportHeight / layout.viewportScale,
             transform: layout.viewportScale < 1 ? `scale(${layout.viewportScale})` : undefined,
             transformOrigin: "top left",
+            // Scaled with the page, so divide to keep 12px on screen.
+            borderRadius: deviceToolbarVisible ? 12 / layout.viewportScale : undefined,
           }}
         />
         {active && effectiveViewport._tag !== "fill" && !fittedSourceViewport ? (

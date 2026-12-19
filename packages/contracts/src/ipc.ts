@@ -1392,6 +1392,12 @@ export interface DesktopPreviewBridge {
   /** Drop the HTTP cache for the preview partition (all tabs). */
   clearCache: (environmentId: EnvironmentId, profileId?: string) => Promise<void>;
   /**
+   * Up to four live search suggestions for address bar text, fetched by the
+   * desktop app with no cookies or credentials. Empty when the text looks like
+   * an address or the request fails.
+   */
+  getSearchSuggestions: (query: string) => Promise<ReadonlyArray<string>>;
+  /**
    * One-shot config for mounting a preview `<webview>`. Replaces three
    * earlier round-trip calls (`getBrowserPartition`, `getWebviewPreferences`,
    * `getPickPreloadPath`) so adding a new field here only requires touching

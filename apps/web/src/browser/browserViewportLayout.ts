@@ -19,8 +19,12 @@ export interface BrowserViewportLayout {
   readonly fillsPanel: boolean;
 }
 
-export const BROWSER_DEVICE_TOOLBAR_HEIGHT = 32;
+export const BROWSER_DEVICE_TOOLBAR_HEIGHT = 40;
+/** Gap between the device bar and the page, which sits pinned near the top. */
+export const BROWSER_DEVICE_TOP_GAP = 20;
 export const BROWSER_VIEWPORT_RESIZE_RAIL_SIZE = 10;
+/** Size a hidden tab renders at when nothing has given it one yet. */
+export const DEFAULT_HIDDEN_BROWSER_VIEWPORT = { width: 1280, height: 800 } as const;
 
 export type BrowserViewportResizeDirection =
   | "north"
@@ -64,7 +68,7 @@ export function resolveFittedBrowserViewport(
       ),
     };
   }
-  return { _tag: "freeform", width: 1280, height: 800 };
+  return { _tag: "freeform", ...DEFAULT_HIDDEN_BROWSER_VIEWPORT };
 }
 
 export function resolveBrowserDeviceViewportArea(container: {
@@ -75,7 +79,10 @@ export function resolveBrowserDeviceViewportArea(container: {
     width: Math.max(1, container.width - BROWSER_VIEWPORT_RESIZE_RAIL_SIZE * 2),
     height: Math.max(
       1,
-      container.height - BROWSER_DEVICE_TOOLBAR_HEIGHT - BROWSER_VIEWPORT_RESIZE_RAIL_SIZE,
+      container.height -
+        BROWSER_DEVICE_TOOLBAR_HEIGHT -
+        BROWSER_DEVICE_TOP_GAP -
+        BROWSER_VIEWPORT_RESIZE_RAIL_SIZE,
     ),
   };
 }
@@ -136,7 +143,9 @@ export function resolveBrowserDeviceViewportLayout(
     canvasWidth: Math.max(1, Math.round(container.width)),
     canvasHeight: Math.max(1, Math.round(container.height)),
     viewportX: layout.viewportX + BROWSER_VIEWPORT_RESIZE_RAIL_SIZE,
-    viewportY: layout.viewportY + BROWSER_DEVICE_TOOLBAR_HEIGHT,
+    // Pinned near the top rather than centered, so the page stays put when the
+    // panel grows taller.
+    viewportY: BROWSER_DEVICE_TOOLBAR_HEIGHT + BROWSER_DEVICE_TOP_GAP,
   };
 }
 

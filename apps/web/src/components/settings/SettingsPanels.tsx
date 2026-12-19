@@ -559,6 +559,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.browserLinkTarget,
       settings.browserAutoShowFloatingPreview,
       settings.browserSearchEngine,
+      settings.browserSearchSuggestions,
       settings.browserDownloadsFolder,
       settings.enableAgentBrowserAccess,
       settings.confirmQuit,
@@ -678,6 +679,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       browserLinkTarget: DEFAULT_UNIFIED_SETTINGS.browserLinkTarget,
       browserAutoShowFloatingPreview: DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview,
       browserSearchEngine: DEFAULT_UNIFIED_SETTINGS.browserSearchEngine,
+      browserSearchSuggestions: DEFAULT_UNIFIED_SETTINGS.browserSearchSuggestions,
       browserDownloadsFolder: DEFAULT_UNIFIED_SETTINGS.browserDownloadsFolder,
       // Re-granted like any other default. The confirmation dialog lists it by
       // name, so a user restoring defaults is told the agent regains access

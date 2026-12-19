@@ -10,7 +10,6 @@ import {
   BrowserImportFailureReason,
   BROWSER_PROFILE_MAX_COUNT,
   BROWSER_SEARCH_ENGINES,
-  type BrowserSearchEngine,
   type BrowserLinkTarget,
   type BrowserProfile,
   type EnvironmentId,
@@ -35,6 +34,7 @@ import {
   type PreviewAppearancePreference,
   type PreviewViewportSetting,
 } from "@t3tools/contracts";
+import { browserSearchEngineLabel } from "@t3tools/shared/browserAddress";
 import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
 import { MoreVertical } from "~/icons";
 import { useCallback, useRef, useState } from "react";
@@ -1298,13 +1298,6 @@ export function BrowserClearDataButton({ profiles }: { readonly profiles: Browse
   );
 }
 
-const SEARCH_ENGINE_LABELS: Readonly<Record<BrowserSearchEngine, string>> = {
-  google: "Google",
-  duckduckgo: "DuckDuckGo",
-  bing: "Bing",
-  brave: "Brave Search",
-};
-
 /** "Search with": the engine the address bar uses for text that isn't a URL. */
 export function BrowserSearchEngineRow({ disabled }: { readonly disabled: boolean }) {
   const engine = useClientSettings((settings) => settings.browserSearchEngine);
@@ -1323,16 +1316,38 @@ export function BrowserSearchEngineRow({ disabled }: { readonly disabled: boolea
           }}
         >
           <SettingsSelectTrigger aria-label="Search with">
-            <SelectValue>{SEARCH_ENGINE_LABELS[engine]}</SelectValue>
+            <SelectValue>{browserSearchEngineLabel(engine)}</SelectValue>
           </SettingsSelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
             {BROWSER_SEARCH_ENGINES.map((candidate) => (
               <SelectItem hideIndicator key={candidate} value={candidate}>
-                {SEARCH_ENGINE_LABELS[candidate]}
+                {browserSearchEngineLabel(candidate)}
               </SelectItem>
             ))}
           </SelectPopup>
         </Select>
+      }
+    />
+  );
+}
+
+/** "Search suggestions": live Google suggestions while typing in the address bar. */
+export function BrowserSearchSuggestionsRow({ disabled }: { readonly disabled: boolean }) {
+  const enabled = useClientSettings((settings) => settings.browserSearchSuggestions);
+  const updateSettings = useUpdatePrimarySettings();
+
+  return (
+    <SettingsRow
+      {...searchableSetting("browser-search-suggestions")}
+      control={
+        <Switch
+          disabled={disabled}
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ browserSearchSuggestions: Boolean(checked) })
+          }
+          aria-label="Search suggestions"
+        />
       }
     />
   );
