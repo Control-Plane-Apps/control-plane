@@ -5,8 +5,7 @@ import {
   type PeerMessageLimits,
 } from "@t3tools/contracts";
 import { useId, useState } from "react";
-import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { SettingsNumberInput, SettingsTextButton } from "./SettingsControls";
 
 const LEGACY_MAX_TOTAL = 100;
 
@@ -57,28 +56,45 @@ export function ProjectPeerLimits({
       setSaving(false);
     }
   }
+  const submitIfValid = () => {
+    if (!invalid && changed) void commit({ total, perSender });
+  };
+  // Settings-Project: "Total" and "Per sender" muted labels inline with 48px
+  // number pills. Saves on Enter or when focus leaves both fields.
   return (
     <form
-      className="flex flex-col gap-1.5"
+      className="flex flex-col items-end gap-1.5"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (!invalid && changed) void commit({ total, perSender });
+        submitIfValid();
+      }}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        submitIfValid();
       }}
     >
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2.5">
+        {value || changed ? (
+          <SettingsTextButton
+            type="button"
+            disabled={saving || (!value && !changed)}
+            onClick={() => void commit(null)}
+          >
+            Reset
+          </SettingsTextButton>
+        ) : null}
         {(["total", "perSender"] as const).map((key) => (
-          <label key={key} className="flex flex-col gap-1 text-xs">
-            {key === "total" ? "Total" : "Per sender"}
-            <Input
+          <label key={key} className="flex items-center gap-2.5">
+            <span className="text-[13px] text-settings-muted">
+              {key === "total" ? "Total" : "Per sender"}
+            </span>
+            <SettingsNumberInput
               nativeInput
-              type="number"
-              inputMode="numeric"
+              width="narrow"
+              aria-label={key === "total" ? "Total" : "Per sender"}
               min={1}
               max={maxima[key]}
-              step={1}
-              size="sm"
-              className="w-20"
               disabled={saving}
               value={draft[key]}
               aria-invalid={!!invalid}
@@ -87,24 +103,22 @@ export function ProjectPeerLimits({
                 setDraft({ ...draft, [key]: event.currentTarget.value });
                 setFailed(false);
               }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  submitIfValid();
+                }
+              }}
             />
           </label>
         ))}
-        <Button size="sm" type="submit" disabled={saving || !!invalid || !changed}>
-          Save
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          type="button"
-          disabled={saving || (!value && !changed)}
-          onClick={() => void commit(null)}
-        >
-          Reset
-        </Button>
       </div>
       {error && (
-        <p id={errorId} role="alert" className="text-xs text-destructive">
+        <p
+          id={errorId}
+          role="alert"
+          className="max-w-80 text-right text-[13px] leading-[18px] text-destructive"
+        >
           {error}
         </p>
       )}

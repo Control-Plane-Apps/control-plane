@@ -3,7 +3,13 @@ import { deriveProjectIdentity } from "../../projectIdentity";
 import { ProjectImageIcon } from "../ProjectFavicon";
 import { ProjectMark } from "../ProjectMark";
 import { ProjectMonogram } from "../ProjectMonogram";
-import { ProjectMonogramText, type ProjectIconOverride } from "@t3tools/contracts";
+import {
+  PROJECT_MARK_IDS,
+  ProjectMonogramText,
+  resolveProjectMark,
+  type ProjectIconOverride,
+  type ProjectMarkId,
+} from "@t3tools/contracts";
 import { DynamicIcon, type IconName } from "lucide-react/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -35,6 +41,21 @@ import { Toggle, ToggleGroup } from "../ui/toggle-group";
 const DEFAULT_ICON: IconName = "folder-code";
 const isMonogramText = Schema.is(ProjectMonogramText);
 
+type IconPickerMode = ProjectIconOverride["kind"] | "mark";
+
+/**
+ * Where the picker opens: on Marks when the project shows a mark (an explicit
+ * one, or the automatic mark when no icon is set) and the caller can save
+ * marks; otherwise on the current icon's kind, or Icons.
+ */
+export function initialIconPickerMode(
+  current: ProjectIconOverride | null,
+  marksEnabled: boolean,
+): IconPickerMode {
+  if (current) return current.kind;
+  return marksEnabled ? "mark" : "lucide";
+}
+
 function iconLabel(name: string): string {
   return name
     .split("-")
@@ -50,6 +71,7 @@ export function ProjectIconPickerDialog({
   open,
   onOpenChange,
   onSelect,
+  onSelectMark,
   onClear,
 }: {
   readonly current: ProjectIconOverride | null;
@@ -59,11 +81,18 @@ export function ProjectIconPickerDialog({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSelect: (icon: ProjectIconOverride) => void;
+  /** When given, the picker offers the Project marks as a fifth kind. */
+  readonly onSelectMark?: (mark: ProjectMarkId) => void;
   /** Offered when an icon is set: drops the override so the automatic icon returns. */
   readonly onClear?: () => void;
 }) {
   const automatic = deriveProjectIdentity(projectName);
-  const [mode, setMode] = useState<ProjectIconOverride["kind"]>(current?.kind ?? "lucide");
+  const marksEnabled = onSelectMark !== undefined;
+  const currentMark = resolveProjectMark({ id: projectId, title: projectName, mark });
+  const [mode, setMode] = useState<IconPickerMode>(() =>
+    initialIconPickerMode(current, marksEnabled),
+  );
+  const [selectedMark, setSelectedMark] = useState<ProjectMarkId>(currentMark);
   const [iconName, setIconName] = useState<IconName>(
     current?.kind === "lucide" ? (current.name as IconName) : DEFAULT_ICON,
   );
@@ -87,7 +116,8 @@ export function ProjectIconPickerDialog({
 
   useEffect(() => {
     if (open && !previousOpenRef.current) {
-      setMode(current?.kind ?? "lucide");
+      setMode(initialIconPickerMode(current, marksEnabled));
+      setSelectedMark(currentMark);
       setIconName(current?.kind === "lucide" ? (current.name as IconName) : DEFAULT_ICON);
       setLetters(current?.kind === "monogram" ? current.text : automatic.monogram);
       setEmoji(current?.kind === "emoji" ? current.emoji : "💻");
@@ -97,7 +127,7 @@ export function ProjectIconPickerDialog({
       setCustomEmoji("");
     }
     previousOpenRef.current = open;
-  }, [current, open, automatic.monogram]);
+  }, [current, open, automatic.monogram, marksEnabled, currentMark]);
 
   const icons = useMemo(() => filterProjectIconNames(query), [query]);
   const selectedColorClassName = projectIconColorClassName(color);
@@ -107,6 +137,11 @@ export function ProjectIconPickerDialog({
     mode === "monogram" ? validMonogram : mode === "image" ? imageDataUrl !== null : true;
   const save = () => {
     if (!canSave) return;
+    if (mode === "mark") {
+      onSelectMark?.(selectedMark);
+      onOpenChange(false);
+      return;
+    }
     onSelect(
       mode === "monogram"
         ? { kind: "monogram", text: monogram, color }
@@ -140,8 +175,12 @@ export function ProjectIconPickerDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="w-full sm:w-[32rem]">
         <DialogHeader>
-          <DialogTitle>Choose workspace icon</DialogTitle>
-          <DialogDescription>Choose an icon, emoji, monogram, or image.</DialogDescription>
+          <DialogTitle>{marksEnabled ? "Choose icon" : "Choose workspace icon"}</DialogTitle>
+          <DialogDescription>
+            {marksEnabled
+              ? "Choose a mark, icon, emoji, monogram, or image."
+              : "Choose an icon, emoji, monogram, or image."}
+          </DialogDescription>
         </DialogHeader>
         <DialogPanel className="flex min-h-0 flex-col gap-4">
           <ToggleGroup
@@ -151,6 +190,7 @@ export function ProjectIconPickerDialog({
             onValueChange={(next) => {
               const value = next[0];
               if (
+                (value === "mark" && marksEnabled) ||
                 value === "lucide" ||
                 value === "emoji" ||
                 value === "monogram" ||
@@ -160,13 +200,43 @@ export function ProjectIconPickerDialog({
               }
             }}
           >
+            {marksEnabled ? <Toggle value="mark">Marks</Toggle> : null}
             <Toggle value="lucide">Icons</Toggle>
             <Toggle value="emoji">Emoji</Toggle>
             <Toggle value="monogram">Monogram</Toggle>
             <Toggle value="image">Image</Toggle>
           </ToggleGroup>
 
-          {mode === "lucide" ? (
+          {mode === "mark" ? (
+            <div
+              role="radiogroup"
+              aria-label="Mark"
+              className="grid grid-cols-5 gap-1 p-0.5 sm:grid-cols-10"
+            >
+              {PROJECT_MARK_IDS.map((option) => {
+                const label = option[0]!.toUpperCase() + option.slice(1);
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    role="radio"
+                    aria-label={label}
+                    aria-checked={selectedMark === option}
+                    className={cn(
+                      "flex aspect-square items-center justify-center rounded-md border border-transparent outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+                      selectedMark === option && "border-border bg-accent",
+                    )}
+                    onClick={() => setSelectedMark(option)}
+                  >
+                    <ProjectMark
+                      project={{ id: option, title: label, mark: option }}
+                      className="size-6"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          ) : mode === "lucide" ? (
             <>
               <Input
                 type="search"

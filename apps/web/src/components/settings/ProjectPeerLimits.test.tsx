@@ -92,7 +92,7 @@ it("loads an existing override, saves both boundaries and restores defaults", as
   }
   expect(save).toHaveBeenCalledTimes(2);
   await act(async () => {
-    renderer.root.findAllByType("button")[1]!.props.onClick();
+    renderer.root.findAllByType("button")[0]!.props.onClick();
   });
   expect(save).toHaveBeenLastCalledWith(null);
   expect(inputs().map((i) => i.props.value)).toEqual(["6", "4"]);
@@ -119,7 +119,7 @@ it("limits older servers to 100 and revalidates a draft when capabilities change
   await submit();
   expect(save).toHaveBeenCalledTimes(2);
   await act(async () => {
-    renderer.root.findAllByType("button")[1]!.props.onClick();
+    renderer.root.findAllByType("button")[0]!.props.onClick();
   });
   expect(save).toHaveBeenLastCalledWith(null);
   expect(inputs().map((i) => i.props.value)).toEqual(["6", "4"]);

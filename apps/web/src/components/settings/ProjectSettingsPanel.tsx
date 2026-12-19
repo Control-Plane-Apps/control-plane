@@ -10,7 +10,6 @@ import { AsyncResult } from "effect/unstable/reactivity";
 import { type EnvironmentId, type ProjectIconOverride } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
-import { Trash2Icon } from "~/icons";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { clearRemovedProjectLocalState } from "../../lib/composerDraftUploads";
@@ -25,8 +24,6 @@ import { useThreadShells } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { Button } from "../ui/button";
-import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   SettingResetButton,
@@ -40,7 +37,8 @@ import {
 } from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { AssistantSettingsPanel } from "./AssistantSettingsPanel";
-import { projectGroupTitleNeedsUpdate } from "./ProjectSettingsPanel.logic";
+import { abbreviateHomePath, projectGroupTitleNeedsUpdate } from "./ProjectSettingsPanel.logic";
+import { SettingsPillButton, SettingsTextInput } from "./SettingsControls";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 
 const ProjectIconPickerDialog = lazy(() =>
@@ -127,7 +125,7 @@ export function ProjectSettingsPanel({
 
   if (!selected) {
     return (
-      <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
+      <div className="flex flex-1 items-center justify-center p-8 text-sm text-settings-muted">
         {groups.length === 0
           ? "Add a workspace from the sidebar to configure it here."
           : "This workspace is no longer available."}
@@ -136,7 +134,7 @@ export function ProjectSettingsPanel({
   }
   if (members.length === 0)
     return (
-      <p className="p-8 text-sm text-muted-foreground">
+      <p className="p-8 text-sm text-settings-muted">
         This checkout is no longer available in the selected workspace and environment.
       </p>
     );
@@ -368,16 +366,14 @@ function ProjectDetail({
         <SettingsRow
           key={member.physicalProjectKey}
           title={member.environmentLabel ?? "Environment"}
-          description={member.workspaceRoot}
+          description={abbreviateHomePath(member.workspaceRoot)}
           control={
-            <Button
-              size="sm"
-              variant="outline"
+            <SettingsPillButton
               onClick={() => void removeMembers([member])}
               aria-label={`Remove checkout ${member.workspaceRoot}`}
             >
               Remove
-            </Button>
+            </SettingsPillButton>
           }
         />
       ))}
@@ -386,16 +382,13 @@ function ProjectDetail({
 
   return (
     <>
-      <SettingsPageContainer className="gap-6">
+      <SettingsPageContainer>
         <SettingsSection id="project-overview" title="Workspace" hideTitle>
           <SettingsRow
             title="Name"
-            description="The shared name for this workspace group in the sidebar and thread lists."
             control={
-              <Input
+              <SettingsTextInput
                 key={`${group.projectKey}:${group.displayName}`}
-                size="sm"
-                className="w-full sm:w-64"
                 aria-label="Workspace name"
                 defaultValue={group.displayName}
                 onChange={() => {
@@ -413,7 +406,7 @@ function ProjectDetail({
             }
           />
           <SettingsRow
-            title="Workspace icon"
+            title="Icon"
             description={
               representative.mark
                 ? "Project mark"
@@ -440,66 +433,43 @@ function ProjectDetail({
               ) : null
             }
             control={
-              <div className="flex items-center gap-2">
+              <>
                 <ProjectFavicon project={representative} className="size-6" />
-                <Button
-                  size="sm"
-                  variant="outline"
+                <SettingsPillButton
                   type="button"
                   aria-label="Choose a workspace icon"
                   disabled={isSavingFavicon}
                   onClick={() => setIconPickerOpen(true)}
                 >
                   Choose icon
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
+                </SettingsPillButton>
+                <SettingsPillButton
                   type="button"
                   aria-label="Choose a workspace icon file"
                   disabled={isSavingFavicon}
                   onClick={() => setFaviconPickerOpen(true)}
                 >
                   Choose file
-                </Button>
-              </div>
+                </SettingsPillButton>
+              </>
             }
           />
         </SettingsSection>
         <ProjectActionsSettings />
         {hasMultipleCheckouts ? checkoutChoices : null}
-        <SettingsSection title="Danger">
-          <SettingsRow
-            title={
-              hasOtherMembers
-                ? "Remove checkout"
-                : group.memberProjects.length > 1
-                  ? "Remove this workspace everywhere"
-                  : "Remove workspace"
-            }
-            description={
-              hasOtherMembers
-                ? "Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched."
-                : group.memberProjects.length > 1
-                  ? `Deletes all ${group.memberProjects.length} checkout entries and their threads on every machine. Files on disk are not touched.`
-                  : "Deletes the workspace entry and its threads. Files on disk are not touched."
-            }
-            control={
-              <Button
-                size="sm"
-                variant="destructive-outline"
-                onClick={() => void removeMembers(group.memberProjects)}
-              >
-                <Trash2Icon />
-                {hasOtherMembers
-                  ? "Remove checkout"
-                  : group.memberProjects.length > 1
-                    ? "Remove all entries"
-                    : "Remove workspace"}
-              </Button>
-            }
-          />
-        </SettingsSection>
+        {/* Settings-Project: destructive actions are a plain button row. */}
+        <div className="flex flex-wrap gap-2">
+          <SettingsPillButton
+            tone="danger"
+            onClick={() => void removeMembers(group.memberProjects)}
+          >
+            {hasOtherMembers
+              ? "Remove checkout"
+              : group.memberProjects.length > 1
+                ? "Remove this workspace everywhere"
+                : "Remove workspace"}
+          </SettingsPillButton>
+        </div>
       </SettingsPageContainer>
 
       <ProjectFaviconPickerDialog
