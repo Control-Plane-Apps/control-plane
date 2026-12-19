@@ -1,23 +1,6 @@
-import { assistantTaskAskText, type TaskId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { askPlaceholder, askQuestionLabel, replyFailed, replyKey } from "./askAssistant.logic";
-
-const task = { id: "t1" as TaskId, title: "Reply to Chris" };
-
-describe("askQuestionLabel", () => {
-  it("shows what the user typed without the task tag", () => {
-    expect(askQuestionLabel(assistantTaskAskText("Can this wait?", task))).toBe("Can this wait?");
-  });
-
-  it("falls back to the task title for a bare tag", () => {
-    expect(askQuestionLabel(assistantTaskAskText("", task))).toBe("Reply to Chris");
-  });
-
-  it("leaves an untagged message alone", () => {
-    expect(askQuestionLabel("What can wait until Monday?")).toBe("What can wait until Monday?");
-  });
-});
+import { askPlaceholder, replyFailed, replyKey } from "./askAssistant.logic";
 
 describe("replyFailed", () => {
   const waiting = { messageId: null, working: false };

@@ -1,5 +1,5 @@
 import type { AssistantLatestReply } from "@t3tools/client-runtime/state/assistant-ask";
-import { parseAssistantTaskAsk, type OrchestrationSession } from "@t3tools/contracts";
+import type { OrchestrationSession } from "@t3tools/contracts";
 
 import type { TasksView } from "./tasksRange";
 
@@ -23,12 +23,6 @@ export function askPlaceholder(view: TasksView): string {
     default:
       return "Ask about your tasks";
   }
-}
-
-/** What the user typed, without the task tag line; the task's title when they typed nothing. */
-export function askQuestionLabel(text: string): string {
-  const parsed = parseAssistantTaskAsk(text);
-  return parsed.text.trim() || parsed.task?.title || text.trim();
 }
 
 /**

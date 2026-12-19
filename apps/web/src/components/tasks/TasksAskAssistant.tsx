@@ -13,6 +13,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   assistantTaskAskText,
   findGlobalAssistantProject,
+  parseAssistantTaskAsk,
   type OrchestrationMessage,
   type ScopedThreadRef,
   type Task,
@@ -37,8 +38,9 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { AssistantMark } from "../assistant/AssistantMark";
 import { useOpenAssistant } from "../assistant/useAssistant";
 import ChatMarkdown from "../ChatMarkdown";
+import { TaskAskChip } from "../chat/TaskAskChip";
 import { toastManager } from "../ui/toast";
-import { askPlaceholder, askQuestionLabel, replyFailed, replyKey } from "./askAssistant.logic";
+import { askPlaceholder, replyFailed, replyKey } from "./askAssistant.logic";
 import { useTasksAskStore } from "./askAssistantStore";
 import { useHandToAssistant } from "./handToAssistant";
 import type { TasksView } from "./tasksRange";
@@ -434,11 +436,16 @@ export function TasksAskBox(props: AskContext) {
 function PanelMessage(props: { readonly message: OrchestrationMessage }) {
   const { message } = props;
   if (message.role === "user") {
+    const ask = parseAssistantTaskAsk(message.text);
+    const text = ask.text.trim();
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[300px] whitespace-pre-wrap break-words rounded-(--r-bubble) bg-(--bubble) px-4 py-[9px]">
-          {askQuestionLabel(message.text)}
-        </div>
+      <div className="flex flex-col items-end gap-1.5">
+        {ask.task !== null ? <TaskAskChip title={ask.task.title} /> : null}
+        {text.length > 0 ? (
+          <div className="max-w-[300px] whitespace-pre-wrap break-words rounded-(--r-bubble) bg-(--bubble) px-4 py-[9px]">
+            {text}
+          </div>
+        ) : null}
       </div>
     );
   }

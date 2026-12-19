@@ -19,6 +19,7 @@ import {
   COMPOSER_CONTEXT_KINDS,
   agentMessageToolLabel,
   isAgentOriginatedUserMessage,
+  parseAssistantTaskAsk,
   parseQuoteReply,
   parseStatusReply,
   statusReplyDisplayTitle,
@@ -282,6 +283,7 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { useUiStateStore } from "~/uiStateStore";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
+import { TaskAskChip } from "./TaskAskChip";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 
 import { SkillInlineText } from "./SkillInlineText";
@@ -2209,7 +2211,12 @@ function UserTimelineRow({
     () => parseQuoteReply(statusReply?.body ?? resolvedContext.text),
     [resolvedContext.text, statusReply],
   );
-  const messageBodyText = quoteReply?.body ?? statusReply?.body ?? resolvedContext.text;
+  // Asked from Tasks about one task: the trailing task tag line shows as a chip.
+  const taskAsk = useMemo(
+    () => parseAssistantTaskAsk(quoteReply?.body ?? statusReply?.body ?? resolvedContext.text),
+    [quoteReply, resolvedContext.text, statusReply],
+  );
+  const messageBodyText = taskAsk.text;
   const quoteReplyOriginalPresent =
     quoteReply !== null && ctx.hasTimelineMessage(quoteReply.messageId);
   const quoteAuthor =
@@ -2252,19 +2259,27 @@ function UserTimelineRow({
   );
   const hasVisibleText = useMemo(
     () =>
-      replaceComposerContextReferences(resolvedContext.text, (occurrence) => {
-        const record = asKnownContextRecord(resolvedContext.recordsById.get(occurrence.contextId));
-        return record?.kind === "image" && imageIdsAbove.has(record.attachmentId)
-          ? ""
-          : occurrence.source;
-      }).trim().length > 0,
+      replaceComposerContextReferences(
+        parseAssistantTaskAsk(resolvedContext.text).text,
+        (occurrence) => {
+          const record = asKnownContextRecord(
+            resolvedContext.recordsById.get(occurrence.contextId),
+          );
+          return record?.kind === "image" && imageIdsAbove.has(record.attachmentId)
+            ? ""
+            : occurrence.source;
+        },
+      ).trim().length > 0,
     [imageIdsAbove, resolvedContext],
   );
   const unchippedFiles = otherUserFiles.filter((file) => !chippedAttachmentIds.has(file.id));
   // A message of only images is just its thumbnails, with no empty bubble under them.
   const hasMedia = regularImages.length > 0 || userVideos.length > 0;
   const showBubble =
-    hasVisibleText || unchippedFiles.length > 0 || unknownAttachments.length > 0 || !hasMedia;
+    hasVisibleText ||
+    unchippedFiles.length > 0 ||
+    unknownAttachments.length > 0 ||
+    (!hasMedia && taskAsk.task === null);
   const annotationRecordIds = useMemo(
     () =>
       resolvedContext.records
@@ -2434,6 +2449,7 @@ function UserTimelineRow({
           </Tooltip>
         </div>
       ) : null}
+      {taskAsk.task !== null ? <TaskAskChip title={taskAsk.task.title} /> : null}
       {regularImages.length > 0 || userVideos.length > 0 ? (
         <div className="flex max-w-[80%] flex-wrap justify-end gap-2">
           {regularImages.map((image) => (
