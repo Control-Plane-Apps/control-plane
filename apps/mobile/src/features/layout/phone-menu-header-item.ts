@@ -4,7 +4,8 @@ import { withNativeGlassHeaderItem } from "./native-glass-header-items";
 import { PHONE_MENU_ICON_SOURCE } from "./phone-menu-icon";
 
 // Fork-owned. The iPhone top-left menu button, one for every screen that has
-// one (Assistant, Project coordinator), drawn with ChatGPT's two-bar glyph.
+// one (Assistant, Project coordinator, an agent thread with no back history),
+// drawn with ChatGPT's two-bar glyph.
 
 export function phoneMenuHeaderItem(input: {
   readonly accessibilityLabel: string;
