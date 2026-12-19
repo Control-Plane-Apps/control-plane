@@ -24,7 +24,6 @@ import type {
   MessageId,
   OrchestrationClientOrigin,
   OrchestrationEvent,
-  OrchestrationReadModel,
   ProjectId,
   TaskId,
   ThreadId,
@@ -76,7 +75,6 @@ import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
   type OrchestrationDispatchError,
-  type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import {
   AGENT_FIRST_MESSAGE_PREFIX,
@@ -91,7 +89,7 @@ import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreato
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
-import { createEmptyReadModel, projectEvent } from "../projector.ts";
+import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
@@ -210,25 +208,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-  let commandReadModel = createEmptyReadModel(yield* nowIso);
+  const commandReadModelStore = createCommandReadModelStore(createEmptyReadModel(yield* nowIso));
 
   const commandQueue = yield* Queue.unbounded<CommandEnvelope>();
   const eventPubSub = yield* PubSub.unbounded<OrchestrationEvent>();
 
-  const projectEventsOntoReadModel = (
-    baseReadModel: OrchestrationReadModel,
-    events: ReadonlyArray<OrchestrationEvent>,
-  ): Effect.Effect<OrchestrationReadModel, OrchestrationProjectorDecodeError, never> =>
-    Effect.gen(function* () {
-      let nextReadModel = baseReadModel;
-      for (const event of events) {
-        nextReadModel = yield* projectEvent(nextReadModel, event);
-      }
-      return nextReadModel;
-    });
-
   const processEnvelope = (envelope: CommandEnvelope): Effect.Effect<void> => {
-    const dispatchStartSequence = commandReadModel.snapshotSequence;
+    const dispatchStartSequence = commandReadModelStore.getReadModel().snapshotSequence;
     // Events this dispatch appended. Reconcile republishes only these: a
     // shared state directory can contain events another server already
     // handled, and republishing them starts a second provider turn.
@@ -249,7 +235,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         return;
       }
 
-      commandReadModel = yield* projectEventsOntoReadModel(commandReadModel, persistedEvents);
+      const staged = commandReadModelStore.beginStage();
+      for (const persistedEvent of persistedEvents) {
+        yield* commandReadModelStore.stageEvent(staged, persistedEvent);
+      }
+      commandReadModelStore.commitStage(staged);
 
       for (const persistedEvent of persistedEvents) {
         if (appendedEventIds.has(persistedEvent.eventId)) {
@@ -317,8 +307,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const probe = envelope.command;
         if (probe.type === "thread.archive" && probe.archiveReceiptOnly) {
           const guard = probe.agentLifecycle;
-          const target = commandReadModel.threads.find((t) => t.id === probe.threadId);
-          const project = commandReadModel.projects.find((p) => p.id === guard?.projectId);
+          const target = commandReadModelStore.getThread(probe.threadId);
+          const project =
+            guard?.projectId !== undefined
+              ? commandReadModelStore.getProject(guard.projectId)
+              : undefined;
           if (
             !receipt ||
             !guard ||
@@ -412,18 +405,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           envelope.command.linkedPullRequest !== undefined
         ) {
           const threadId = envelope.command.threadId;
-          const thread = commandReadModel.threads.find((thread) => thread.id === threadId);
+          const thread = commandReadModelStore.getThread(threadId);
           if (thread !== undefined) {
             const project = yield* projectionSnapshotQuery.getProjectShellById(thread.projectId);
             if (Option.isSome(project)) {
-              commandReadModel = {
-                ...commandReadModel,
-                projects: commandReadModel.projects.map((entry) =>
-                  entry.id === thread.projectId
-                    ? { ...entry, repositoryIdentity: project.value.repositoryIdentity }
-                    : entry,
-                ),
-              };
+              const existingProject = commandReadModelStore.getProject(thread.projectId);
+              if (existingProject !== undefined) {
+                commandReadModelStore.setProject({
+                  ...existingProject,
+                  repositoryIdentity: project.value.repositoryIdentity,
+                });
+              }
             }
           }
         }
@@ -435,9 +427,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           ((envelope.command.type === "thread.session.stop" && envelope.command.handoffWaitId) ||
             (envelope.command.type === "thread.archive" && envelope.command.handoff) ||
             (envelope.command.type === "thread.unarchive" && envelope.command.handoffRelease) ||
-            commandReadModel.threads.some(
-              (t) => t.id === aggregateRef.aggregateId && t.archivedAt != null,
-            ))
+            commandReadModelStore.getThread(aggregateRef.aggregateId)?.archivedAt != null)
             ? yield* projectionSnapshotQuery.getHandoffActivities(
                 aggregateRef.aggregateId as ThreadId,
               )
@@ -465,7 +455,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const statusGuard = statusCommand
           ? yield* permitsResultStatusWrite(
               sql,
-              commandReadModel,
+              commandReadModelStore.getReadModel(),
               statusCommand,
               statusPlacements,
               lineage,
@@ -491,15 +481,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           });
         if (!statusGuard) return yield* staleStatus();
         const verifiedManager = envelope.manager
-          ? yield* placedManagerScope(lineage, commandReadModel, probe, envelope.manager)
+          ? yield* placedManagerScope(
+              lineage,
+              commandReadModelStore.getReadModel(),
+              probe,
+              envelope.manager,
+            )
           : undefined;
         if (
           probe.type === "project.meta.update" &&
           probe.assistant &&
-          commandReadModel.projects.find((p) => p.id === probe.projectId)?.assistant == null
+          commandReadModelStore.getProject(probe.projectId)?.assistant == null
         ) {
           // A pin in an Assistant Project would grant unrelated local tools.
-          for (const thread of commandReadModel.threads) {
+          for (const thread of commandReadModelStore.getReadModel().threads) {
             if (
               thread.projectId === probe.projectId &&
               thread.pinnedAt != null &&
@@ -513,7 +508,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
         const managerSettlement =
           (probe.type === "thread.settle" || probe.type === "thread.auto-settle") &&
-          commandReadModel.threads.some((t) => t.id === probe.threadId && t.pinnedAt != null) &&
+          commandReadModelStore.getThread(probe.threadId)?.pinnedAt != null &&
           (yield* remoteManagerCreation(sql, probe.threadId)) !== null;
         const verifiedPlacements =
           statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
@@ -521,9 +516,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 [
                   {
                     projectId: statusCommand.projectId,
-                    assistant: commandReadModel.projects.find(
-                      (project) => project.id === statusCommand.projectId,
-                    )?.assistant,
+                    assistant: commandReadModelStore.getProject(statusCommand.projectId)?.assistant,
                   },
                 ],
                 statusCommand.change.agents,
@@ -543,7 +536,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerSettlement,
           verifiedManager,
           command: envelope.command,
-          readModel: commandReadModel,
+          readModel: commandReadModelStore.getReadModel(),
           ...(verifiedPlacements ? { placements: verifiedPlacements } : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
           ...(Option.isSome(userInputActivity)
@@ -601,7 +594,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             command.message.messageId.startsWith(phasePrefix);
           for (const start of eventBases) {
             if (start.type !== "thread.turn-start-requested") continue;
-            const thread = commandReadModel.threads.find((t) => t.id === start.aggregateId);
+            const thread = commandReadModelStore.getThread(start.aggregateId);
             if (!thread) continue;
             if (!firstAgentTurn && !phaseTurn) {
               const [destination] = yield* agentDestination(start.aggregateId).pipe(
@@ -645,7 +638,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     committedEvents: [],
                     attachmentCleanups: [],
                     lastSequence: concurrent.sequence,
-                    nextCommandReadModel: commandReadModel,
+                    stagedReadModel: null,
                   } as const;
                 }
               }
@@ -733,10 +726,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               if ("agentLifecycle" in command && command.agentLifecycle) {
                 const guard = command.agentLifecycle;
-                const project = commandReadModel.projects.find((p) => p.id === guard.projectId);
-                const target = commandReadModel.threads.find((t) => t.id === command.threadId);
+                const project = commandReadModelStore.getProject(guard.projectId);
+                const target = commandReadModelStore.getThread(command.threadId);
                 const caller = guard.localCaller;
-                const actor = caller && commandReadModel.threads.find((t) => t.id === caller.id);
+                const actor = caller && commandReadModelStore.getThread(caller.id);
                 if (
                   !project ||
                   project.deletedAt != null ||
@@ -824,7 +817,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     committedEvents: [],
                     attachmentCleanups: [],
                     lastSequence: dispatchStartSequence,
-                    nextCommandReadModel: commandReadModel,
+                    stagedReadModel: null,
                   } as const;
                 }
               }
@@ -852,9 +845,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   }
                 }
                 if (event.aggregateKind === "thread") {
-                  const thread = commandReadModel.threads.find(
-                    (entry) => entry.id === event.aggregateId,
-                  );
+                  const thread = commandReadModelStore.getThread(event.aggregateId);
                   if (thread !== undefined) projectIds.add(thread.projectId);
                 }
                 if ("projectId" in event.payload && typeof event.payload.projectId === "string") {
@@ -899,11 +890,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     detail: "The agent is awaiting its original admitted first turn.",
                   });
                 if (firstAgentTurn && envelope.localAgentSender) {
-                  const actor = commandReadModel.threads.find(
-                    (t) => t.id === envelope.localAgentSender,
-                  );
-                  const target = commandReadModel.threads.find((t) => t.id === event.aggregateId);
-                  const project = commandReadModel.projects.find((p) => p.id === target?.projectId);
+                  const actor =
+                    envelope.localAgentSender !== undefined
+                      ? commandReadModelStore.getThread(envelope.localAgentSender)
+                      : undefined;
+                  const target = commandReadModelStore.getThread(event.aggregateId);
+                  const project =
+                    target !== undefined
+                      ? commandReadModelStore.getProject(target.projectId)
+                      : undefined;
                   const prior = yield* sql`SELECT 1 WHERE
                     EXISTS (SELECT 1 FROM projection_turns WHERE thread_id=${event.aggregateId})
                     OR EXISTS (SELECT 1 FROM projection_thread_messages WHERE thread_id=${event.aggregateId} AND role='user')
@@ -1012,14 +1007,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               for (const start of starts) {
                 if (start.type !== "thread.turn-start-requested") continue;
-                const thread = commandReadModel.threads.find((t) => t.id === start.aggregateId);
+                const thread = commandReadModelStore.getThread(start.aggregateId);
+                const threadProject =
+                  thread !== undefined
+                    ? commandReadModelStore.getProject(thread.projectId)
+                    : undefined;
                 if (
                   !admission &&
                   !firstAgentTurn &&
                   !phaseTurn &&
-                  commandReadModel.projects.some(
-                    (p) => p.id === thread?.projectId && p.assistant == null,
-                  )
+                  threadProject !== undefined &&
+                  threadProject.assistant == null
                 )
                   continue;
                 const [destination] = yield* agentDestination(start.aggregateId);
@@ -1082,17 +1080,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     commandType: statusCommand.type,
                     detail: "The Status caller or linked placement changed before dispatch.",
                   });
-                  const actor = commandReadModel.threads.find(
-                    (thread) => thread.id === statusCommand.actorThreadId,
-                  );
+                  const actor = commandReadModelStore.getThread(statusCommand.actorThreadId);
                   if (statusCommand.remoteActor) {
                     const collision = yield* sql`SELECT 1 FROM projection_threads
                       WHERE thread_id = ${statusCommand.actorThreadId}`;
                     if (collision.length) return yield* changed;
                   } else {
-                    const assistant = commandReadModel.projects.find(
-                      (project) => project.id === actor?.projectId,
-                    )?.assistant;
+                    const assistant =
+                      actor !== undefined
+                        ? commandReadModelStore.getProject(actor.projectId)?.assistant
+                        : undefined;
                     if (!actor || !assistant) return yield* changed;
                     const current = yield* sql`
                       SELECT 1 FROM projection_threads t
@@ -1118,7 +1115,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               const committedEvents: OrchestrationEvent[] = [];
               const attachmentCleanups: Effect.Effect<void>[] = [];
-              let nextCommandReadModel = commandReadModel;
+              const stagedReadModel = commandReadModelStore.beginStage();
 
               for (const nextEvent of eventBases) {
                 const assignment =
@@ -1128,7 +1125,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   nextEvent.type === "project.status-updated"
                     ? yield* statusAssignmentAtWrite(
                         sql,
-                        commandReadModel,
+                        commandReadModelStore.getReadModel(),
                         statusCommand,
                         nextEvent.payload.status,
                         yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
@@ -1143,7 +1140,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     : nextEvent,
                 );
                 appendedEventIds.add(savedEvent.eventId);
-                nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
+                yield* commandReadModelStore.stageEvent(stagedReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
                 yield* recordPhaseEvent(
@@ -1198,7 +1195,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 committedEvents,
                 attachmentCleanups,
                 lastSequence: lastSavedEvent.sequence,
-                nextCommandReadModel,
+                stagedReadModel,
               } as const;
             }),
           )
@@ -1210,7 +1207,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             ),
           );
 
-        commandReadModel = committedCommand.nextCommandReadModel;
+        if (committedCommand.stagedReadModel !== null) {
+          commandReadModelStore.commitStage(committedCommand.stagedReadModel);
+        }
         for (const cleanup of committedCommand.attachmentCleanups) {
           yield* cleanup;
         }
@@ -1274,7 +1273,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 ).pipe(
                   Effect.annotateLogs({
                     commandId: envelope.command.commandId,
-                    snapshotSequence: commandReadModel.snapshotSequence,
+                    snapshotSequence: commandReadModelStore.getReadModel().snapshotSequence,
                   }),
                 ),
               ),
@@ -1301,9 +1300,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       "projectId" in envelope.command
                         ? envelope.command.projectId
                         : aggregateRef.aggregateKind === "thread"
-                          ? commandReadModel.threads.find(
-                              (entry) => entry.id === aggregateRef.aggregateId,
-                            )?.projectId
+                          ? commandReadModelStore.getThread(aggregateRef.aggregateId)?.projectId
                           : undefined;
                     // A paused Project must not accumulate permanent refusal receipts
                     // for deliveries that should retry on its active owner.
@@ -1314,7 +1311,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       aggregateKind: aggregateRef.aggregateKind,
                       aggregateId: aggregateRef.aggregateId,
                       acceptedAt: yield* nowIso,
-                      resultSequence: commandReadModel.snapshotSequence,
+                      resultSequence: commandReadModelStore.getReadModel().snapshotSequence,
                       status: "rejected",
                       error: error.message,
                     });
@@ -1331,12 +1328,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   };
 
   yield* projectionPipeline.bootstrap;
-  commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
+  commandReadModelStore.reset(yield* projectionSnapshotQuery.getCommandReadModel());
 
   const worker = Effect.forever(Queue.take(commandQueue).pipe(Effect.flatMap(processEnvelope)));
   yield* Effect.forkScoped(worker);
   yield* Effect.logDebug("orchestration engine started").pipe(
-    Effect.annotateLogs({ sequence: commandReadModel.snapshotSequence }),
+    Effect.annotateLogs({ sequence: commandReadModelStore.getReadModel().snapshotSequence }),
   );
 
   const readEvents: OrchestrationEngineShape["readEvents"] = (fromSequenceExclusive, limit) =>
@@ -1408,9 +1405,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     },
     // The command read model's snapshotSequence tracks the latest committed
     // event sequence (updated on the worker fiber). A plain property read is a
-    // consistent, committed value — reassignment of `commandReadModel` is
+    // consistent, committed value; committing `commandReadModelStore` is
     // atomic on the single-threaded event loop.
-    latestSequence: Effect.sync(() => commandReadModel.snapshotSequence),
+    latestSequence: Effect.sync(() => commandReadModelStore.getReadModel().snapshotSequence),
   } satisfies OrchestrationEngineShape;
 });
 
