@@ -3481,3 +3481,130 @@ describe("composerDraftStore attachment references", () => {
     );
   });
 });
+
+describe("composerDraftStore server model selection sync", () => {
+  const astra = modelSelection(CODEX_DRIVER, "gpt-5.4");
+  const opus = modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6");
+  let counter = 0;
+  function freshThread() {
+    counter += 1;
+    const threadId = ThreadId.make(`thread-model-sync-${counter}`);
+    return { threadId, threadRef: scopeThreadRef(TEST_ENVIRONMENT_ID, threadId) };
+  }
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("shows another device's model once the server changes", () => {
+    const { threadId, threadRef } = freshThread();
+    const store = useComposerDraftStore.getState();
+    // Device B saw Astra on the server and picked it locally earlier.
+    store.syncServerModelSelection(threadRef, astra);
+    store.setModelSelection(threadRef, astra, { explicit: true });
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.activeProvider).toBe(CODEX_INSTANCE);
+
+    // Device A switched to Opus and sent: the server now holds Opus.
+    store.syncServerModelSelection(threadRef, opus);
+
+    // B's stale local choice is gone, so the composer falls back to the thread.
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
+  });
+
+  it("drops a legacy local choice that has no baseline", () => {
+    const { threadId, threadRef } = freshThread();
+    useComposerDraftStore.setState({
+      draftsByThreadKey: {
+        [threadKeyFor(threadId, TEST_ENVIRONMENT_ID)]: {
+          prompt: "half typed",
+          images: [],
+          files: [],
+          nonPersistedImageIds: [],
+          persistedAttachments: [],
+          terminalContexts: [],
+          previewAnnotations: [],
+          reviewComments: [],
+          runtimeMode: null,
+          interactionMode: null,
+          modelSelectionByProvider: { [CODEX_INSTANCE]: astra },
+          activeProvider: CODEX_INSTANCE,
+          modelSelectionExplicit: true,
+        },
+      },
+    });
+
+    useComposerDraftStore.getState().syncServerModelSelection(threadRef, opus);
+
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
+    // The typed text stays; only the model override is dropped.
+    expect(draft?.prompt).toBe("half typed");
+    expect(draft?.modelSelectionByProvider).toEqual({});
+    expect(draft?.activeProvider).toBeNull();
+    expect(draft?.modelSelectionExplicit).toBeUndefined();
+  });
+
+  it("keeps an unsent local change until the server changes", () => {
+    const { threadId, threadRef } = freshThread();
+    const store = useComposerDraftStore.getState();
+    store.syncServerModelSelection(threadRef, astra);
+    store.setModelSelection(threadRef, opus, { explicit: true });
+
+    // Re-renders and remounts with the server still on Astra keep the pick.
+    store.syncServerModelSelection(threadRef, astra);
+    store.syncServerModelSelection(threadRef, { ...astra });
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.activeProvider).toBe(CLAUDE_AGENT_INSTANCE);
+    expect(
+      draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CLAUDE_AGENT_INSTANCE],
+    ).toEqual(opus);
+
+    // The send lands: the server records Opus, so the server value now wins.
+    store.syncServerModelSelection(threadRef, opus);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
+  });
+
+  it("stamps trait edits with the server baseline", () => {
+    const { threadId, threadRef } = freshThread();
+    const store = useComposerDraftStore.getState();
+    store.syncServerModelSelection(threadRef, astra);
+    store.setProviderModelOptions(threadRef, CODEX_DRIVER, toSelections({ fastMode: true }), {
+      model: "gpt-5.4",
+    });
+    store.syncServerModelSelection(threadRef, astra);
+    expect(
+      draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],
+    ).toEqual(modelSelection(CODEX_DRIVER, "gpt-5.4", { fastMode: true }));
+  });
+
+  it("persists the baseline through storage round-trips", async () => {
+    vi.useFakeTimers();
+    try {
+      const { threadId, threadRef } = freshThread();
+      const store = useComposerDraftStore.getState();
+      store.syncServerModelSelection(threadRef, astra);
+      store.setModelSelection(threadRef, opus, { explicit: true });
+      await vi.advanceTimersByTimeAsync(300);
+
+      resetComposerDraftStore();
+      await useComposerDraftStore.persist.rehydrate();
+      // After a reload the server is still on Astra: the unsent pick survives.
+      useComposerDraftStore.getState().syncServerModelSelection(threadRef, astra);
+      expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.activeProvider).toBe(CLAUDE_AGENT_INSTANCE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not create drafts or touch new-thread drafts", () => {
+    const { threadId, threadRef } = freshThread();
+    const store = useComposerDraftStore.getState();
+    store.syncServerModelSelection(threadRef, opus);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
+
+    // New-thread drafts are never synced (no server thread), so their
+    // seeded or picked defaults behave as before.
+    const draftId = DraftId.make("draft-model-sync");
+    store.setModelSelection(draftId, astra, { explicit: true });
+    expect(store.getComposerDraft(draftId)?.activeProvider).toBe(CODEX_INSTANCE);
+    expect(store.getComposerDraft(draftId)?.modelSelectionBaseline).toBeUndefined();
+  });
+});

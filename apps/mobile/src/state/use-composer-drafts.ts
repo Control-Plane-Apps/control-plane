@@ -48,6 +48,7 @@ import {
 import {
   decodeQueuedThreadMessage,
   encodeQueuedThreadMessage,
+  modelSelectionsEqual,
   QueuedThreadMessageSchema,
   type QueuedThreadMessage,
 } from "./thread-outbox-model";
@@ -324,6 +325,13 @@ export interface ComposerDraft {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly importedShareIds?: ReadonlyArray<string>;
   readonly modelSelection?: ModelSelection;
+  /**
+   * The thread's server model selection when `modelSelection` was picked on
+   * this device. The local pick only wins while the server still holds this
+   * value; once the server changes (this device's send landed, or another
+   * device sent with a different model) the server's selection wins.
+   */
+  readonly modelSelectionBaseline?: ModelSelection;
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
@@ -357,7 +365,12 @@ export interface ComposerDraftWorkspaceSelection {
 
 export type ComposerDraftSettingsUpdate = Pick<
   ComposerDraft,
-  "modelSelection" | "runtimeMode" | "interactionMode" | "workspaceSelection" | "project"
+  | "modelSelection"
+  | "modelSelectionBaseline"
+  | "runtimeMode"
+  | "interactionMode"
+  | "workspaceSelection"
+  | "project"
 >;
 
 const ComposerDraftWorkspaceSelectionSchema = Schema.Struct({
@@ -386,6 +399,7 @@ const ComposerDraftSchema = Schema.Struct({
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   importedShareIds: Schema.optional(Schema.Array(Schema.String)),
   modelSelection: Schema.optional(ModelSelectionSchema),
+  modelSelectionBaseline: Schema.optional(ModelSelectionSchema),
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
@@ -1477,6 +1491,26 @@ export function setComposerDraftAttachmentUpload(
   return previous !== undefined;
 }
 
+/**
+ * The model a thread composer should show and send. The server's thread
+ * selection is the source of truth; a local pick wins only while it is an
+ * unsent change made against the server value that is still current. Picks
+ * without a baseline (made before this rule existed) read as stale.
+ */
+export function resolveThreadComposerModelSelection(
+  draft: Pick<ComposerDraft, "modelSelection" | "modelSelectionBaseline"> | null | undefined,
+  threadModelSelection: ModelSelection,
+): ModelSelection {
+  if (
+    draft?.modelSelection === undefined ||
+    draft.modelSelectionBaseline === undefined ||
+    !modelSelectionsEqual(draft.modelSelectionBaseline, threadModelSelection)
+  ) {
+    return threadModelSelection;
+  }
+  return draft.modelSelection;
+}
+
 export function updateComposerDraftSettings(
   draftKey: string,
   settings: Partial<ComposerDraftSettingsUpdate>,
@@ -1509,13 +1543,19 @@ export function clearComposerDraftContentState(
     importedShareIds: _importedShareIds,
     context: _context,
     modelSelection,
+    modelSelectionBaseline,
     workspaceSelection,
     project: _project,
     ...retained
   } = existing;
   const draft = {
     ...retained,
-    ...(options?.clearModelSelection || modelSelection === undefined ? {} : { modelSelection }),
+    ...(options?.clearModelSelection || modelSelection === undefined
+      ? {}
+      : {
+          modelSelection,
+          ...(modelSelectionBaseline === undefined ? {} : { modelSelectionBaseline }),
+        }),
     ...(options?.clearWorkspaceSelection || workspaceSelection === undefined
       ? {}
       : { workspaceSelection }),

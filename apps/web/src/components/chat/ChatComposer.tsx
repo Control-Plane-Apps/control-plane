@@ -111,6 +111,7 @@ import {
   useComposerDraftStore,
   useComposerThreadDraft,
   useEffectiveComposerModelState,
+  useSyncComposerServerModelSelection,
 } from "../../composerDraftStore";
 import {
   MAX_STASH_ENTRIES,
@@ -1231,7 +1232,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadEnvironmentId: _activeThreadEnvironmentId,
     activeThread,
     promptHistoryMessages,
-    isServerThread: _isServerThread,
+    isServerThread,
     isLocalDraftThread: _isLocalDraftThread,
     forceExpandedOnMobile,
     projectSelectionRequired,
@@ -1590,6 +1591,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         applyProviderInstanceSettings(deriveProviderInstanceEntries(providerStatuses), settings),
       ),
     [providerStatuses, settings],
+  );
+  // The server's thread model wins over a local pick made before it changed.
+  useSyncComposerServerModelSelection(
+    composerDraftTarget,
+    isServerThread ? activeThreadModelSelection : null,
   );
   const selectedProviderByThreadId = composerDraft.activeProvider ?? null;
   const {

@@ -188,6 +188,7 @@ import {
   releaseUnusedComposerAttachmentFiles,
   removeComposerDraftsForEnvironment,
   replaceComposerDraftAttachments,
+  resolveThreadComposerModelSelection,
   resetComposerDraftsLoadState,
   retainComposerAttachmentFileForPreview,
   restoreComposerDraftSnapshotState,
@@ -2139,6 +2140,83 @@ describe("mobile composer drafts", () => {
         text: "",
         attachments: [],
       },
+    });
+  });
+
+  describe("thread composer model selection", () => {
+    const astra = { instanceId: ProviderInstanceId.make("codex"), model: "astra-6.3" };
+    const opus = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
+
+    it("shows another device's model once the server changes", () => {
+      // This device picked Astra while the server held Astra, then another
+      // device switched the thread to Opus and sent.
+      const draft: ComposerDraft = {
+        text: "",
+        attachments: [],
+        modelSelection: astra,
+        modelSelectionBaseline: astra,
+      };
+      expect(resolveThreadComposerModelSelection(draft, opus)).toEqual(opus);
+    });
+
+    it("keeps an unsent local change until the server changes", () => {
+      const draft: ComposerDraft = {
+        text: "",
+        attachments: [],
+        modelSelection: opus,
+        modelSelectionBaseline: astra,
+      };
+      expect(resolveThreadComposerModelSelection(draft, { ...astra })).toEqual(opus);
+      // Sending clears content but keeps the pick and its baseline, so a
+      // queued send still shows the pick until the server records it.
+      const draftKey = "environment-1:thread-1";
+      const cleared = clearComposerDraftContentState({ [draftKey]: draft }, draftKey)[draftKey];
+      expect(cleared?.modelSelectionBaseline).toEqual(astra);
+      expect(resolveThreadComposerModelSelection(cleared, astra)).toEqual(opus);
+      // The send lands: the server value wins from now on.
+      expect(resolveThreadComposerModelSelection(cleared, opus)).toEqual(opus);
+      expect(
+        resolveThreadComposerModelSelection(cleared, { ...astra, model: "astra-6.4" }),
+      ).toEqual({ ...astra, model: "astra-6.4" });
+    });
+
+    it("ignores a legacy pick saved without a baseline", () => {
+      const draft: ComposerDraft = { text: "", attachments: [], modelSelection: astra };
+      expect(resolveThreadComposerModelSelection(draft, opus)).toEqual(opus);
+      expect(resolveThreadComposerModelSelection(undefined, opus)).toEqual(opus);
+    });
+
+    it("persists the baseline through decode", () => {
+      const decoded = decodePersistedComposerState({
+        schemaVersion: 1,
+        drafts: {
+          "environment-1:thread-1": {
+            text: "",
+            attachments: [],
+            modelSelection: opus,
+            modelSelectionBaseline: astra,
+          },
+        },
+      });
+      expect(decoded.drafts["environment-1:thread-1"]?.modelSelectionBaseline).toEqual(astra);
+    });
+
+    it("drops the baseline with the model when a new task is sent", () => {
+      const draftKey = "new-task:environment-1:project-1";
+      expect(
+        clearComposerDraftContentState(
+          {
+            [draftKey]: {
+              text: "go",
+              attachments: [],
+              modelSelection: opus,
+              modelSelectionBaseline: astra,
+            },
+          },
+          draftKey,
+          { clearModelSelection: true },
+        ),
+      ).toEqual({});
     });
   });
 
