@@ -11,8 +11,6 @@ import { Link2, Unlink2, X } from "~/icons";
 import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import {
   Select,
   SelectGroup,
@@ -29,6 +27,8 @@ import { commitViewportAndAspectRatio } from "./browserDeviceToolbarState";
 import { ScreenRotationIcon } from "./ScreenRotationIcon";
 
 const RESPONSIVE_VALUE = "responsive";
+const NUM_INPUT_CLASS =
+  "h-7 min-w-6 rounded-md border-0 bg-transparent px-1.5 text-center text-[13px] tabular-nums text-ink-80 outline-none [field-sizing:content] [appearance:textfield] focus-visible:ring-2 focus-visible:ring-ring aria-invalid:text-destructive disabled:opacity-64 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none";
 const SELECT_ITEMS = [
   { value: RESPONSIVE_VALUE, label: "Responsive" },
   ...PREVIEW_VIEWPORT_PRESETS.map((preset) => ({ value: preset.id, label: preset.label })),
@@ -152,9 +152,18 @@ export function BrowserDeviceToolbar({
     onAspectRatioChange(aspectRatio === null ? customWidth / customHeight : null);
   };
 
+  const focusCustomSize = () =>
+    setCustomSize(
+      (current) =>
+        current ?? {
+          width: String(setting.width),
+          height: String(setting.height),
+        },
+    );
+
   return (
     <div
-      className="sticky left-0 top-0 z-50 flex items-center gap-0.5 overflow-x-auto border-b border-border/70 bg-background/95 px-1.5 shadow-xs backdrop-blur-md [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className="sticky left-0 top-0 z-50 flex items-center overflow-x-auto border-t border-border bg-background pl-4 pr-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       style={{ width, height: BROWSER_DEVICE_TOOLBAR_HEIGHT }}
       role="toolbar"
       aria-label="Browser device toolbar"
@@ -174,11 +183,6 @@ export function BrowserDeviceToolbar({
         applyCustomSize();
       }}
     >
-      {width >= 560 ? (
-        <span className="mr-0.5 shrink-0 text-[11px] font-medium text-muted-foreground">
-          Dimensions
-        </span>
-      ) : null}
       <Select
         modal={false}
         value={selectedValue}
@@ -189,15 +193,17 @@ export function BrowserDeviceToolbar({
         <SelectTrigger
           variant="ghost"
           size="xs"
-          className={cn(
-            "shrink-0 justify-between px-1.5 font-medium",
-            width >= 440 ? "w-36" : "w-24",
-          )}
+          className="mr-2.5 h-7 shrink-0 justify-start gap-1.5 px-1.5 text-[13px] font-medium text-foreground sm:h-7 sm:text-[13px]"
           aria-label="Browser device preset"
         >
-          <SelectValue />
+          <SelectValue className="flex-none" />
         </SelectTrigger>
-        <SelectPopup align="start" alignItemWithTrigger={false} className="min-w-64">
+        <SelectPopup
+          align="start"
+          alignItemWithTrigger={false}
+          matchTriggerWidth={false}
+          className="min-w-64"
+        >
           <SelectItem value={RESPONSIVE_VALUE}>Responsive</SelectItem>
           <SelectGroup>
             <SelectGroupLabel>Standard</SelectGroupLabel>
@@ -216,101 +222,60 @@ export function BrowserDeviceToolbar({
       </Select>
 
       <form
-        className="m-0 flex min-w-0 shrink-0 items-center gap-0.5 border-0 p-0"
+        className="m-0 flex min-w-0 shrink-0 items-center border-0 p-0"
         aria-label="Viewport dimensions"
         onSubmit={(event) => {
           event.preventDefault();
           applyCustomSize();
         }}
       >
-        <Input
-          nativeInput
+        <input
           type="number"
           inputMode="numeric"
-          size="sm"
           min={PREVIEW_VIEWPORT_MIN_DIMENSION}
           max={PREVIEW_VIEWPORT_MAX_DIMENSION}
           value={presentedSize.width}
           disabled={pending}
-          onFocus={() =>
-            setCustomSize(
-              (current) =>
-                current ?? {
-                  width: String(setting.width),
-                  height: String(setting.height),
-                },
-            )
-          }
+          onFocus={focusCustomSize}
           onChange={(event) => updateCustomDimension("width", event.target.value)}
           aria-label="Viewport width"
           aria-invalid={!customValid}
-          className={cn(
-            "h-6 rounded-md text-center tabular-nums [&_[data-slot=input]]:h-full [&_[data-slot=input]]:px-1 [&_[data-slot=input]]:text-xs [&_[data-slot=input]]:leading-none [&_[data-slot=input]::-webkit-inner-spin-button]:appearance-none [&_[data-slot=input]]:[appearance:textfield]",
-            width >= 360 ? "w-14" : "w-11",
-          )}
+          className={NUM_INPUT_CLASS}
         />
-        <span className="text-xs text-muted-foreground">×</span>
-        <Input
-          nativeInput
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          type="button"
+          aria-label="Keep proportions"
+          aria-pressed={aspectRatio !== null}
+          className={cn("size-8 sm:size-8", aspectRatio !== null && "text-foreground")}
+          disabled={pending || !customValid}
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={toggleAspectRatio}
+        >
+          {aspectRatio === null ? <Unlink2 className="size-3.5" /> : <Link2 className="size-3.5" />}
+        </Button>
+        <input
           type="number"
           inputMode="numeric"
-          size="sm"
           min={PREVIEW_VIEWPORT_MIN_DIMENSION}
           max={PREVIEW_VIEWPORT_MAX_DIMENSION}
           value={presentedSize.height}
           disabled={pending}
-          onFocus={() =>
-            setCustomSize(
-              (current) =>
-                current ?? {
-                  width: String(setting.width),
-                  height: String(setting.height),
-                },
-            )
-          }
+          onFocus={focusCustomSize}
           onChange={(event) => updateCustomDimension("height", event.target.value)}
           aria-label="Viewport height"
           aria-invalid={!customValid}
-          className={cn(
-            "h-6 rounded-md text-center tabular-nums [&_[data-slot=input]]:h-full [&_[data-slot=input]]:px-1 [&_[data-slot=input]]:text-xs [&_[data-slot=input]]:leading-none [&_[data-slot=input]::-webkit-inner-spin-button]:appearance-none [&_[data-slot=input]]:[appearance:textfield]",
-            width >= 360 ? "w-14" : "w-11",
-          )}
+          className={NUM_INPUT_CLASS}
         />
       </form>
 
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              type="button"
-              aria-label={
-                aspectRatio === null ? "Lock viewport aspect ratio" : "Unlock viewport aspect ratio"
-              }
-              aria-pressed={aspectRatio !== null}
-              className={cn(aspectRatio !== null && "bg-accent text-foreground")}
-              disabled={pending || !customValid}
-              onPointerDown={(event) => event.preventDefault()}
-              onClick={toggleAspectRatio}
-            />
-          }
-        >
-          {aspectRatio === null ? (
-            <Unlink2 className={cn(aspectRatio !== null && "text-foreground")} />
-          ) : (
-            <Link2 className={cn(aspectRatio !== null && "text-foreground")} />
-          )}
-        </TooltipTrigger>
-        <TooltipPopup side="top">
-          {aspectRatio === null ? "Lock aspect ratio" : "Unlock aspect ratio"}
-        </TooltipPopup>
-      </Tooltip>
       <Button
         variant="ghost"
-        size="icon-xs"
+        size="icon-sm"
         type="button"
         aria-label="Rotate viewport"
+        className="size-8 sm:size-8"
         disabled={pending}
         onClick={rotate}
       >
@@ -318,16 +283,16 @@ export function BrowserDeviceToolbar({
       </Button>
       <Button
         variant="ghost"
-        size="icon-xs"
+        size="icon-sm"
         type="button"
-        aria-label="Close device toolbar"
-        className="sticky right-0 ml-auto bg-background/95"
+        aria-label="Back to full panel"
+        className="sticky right-0 ml-auto size-8 bg-background sm:size-8"
         disabled={pending}
         onClick={() => {
           apply({ _tag: "fill" }, null);
         }}
       >
-        <X />
+        <X className="size-3.5" />
       </Button>
     </div>
   );
