@@ -108,11 +108,43 @@ export function getAnchoredTurnMetrics({
   };
 }
 
+export function followTimelineEnd(
+  viewport: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">,
+  state: { listen: (key: "totalSize" | "footerSize", callback: () => void) => () => void },
+  streaming: boolean,
+) {
+  let frame: number | null = null;
+  const pin = (instant: boolean) => {
+    const end = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    // Leave small streamed changes to Legend's smooth follow.
+    if (end - viewport.scrollTop > (instant ? 0 : viewport.clientHeight)) {
+      viewport.scrollTop = end;
+    }
+  };
+  let forcePin = true;
+  const schedule = () => {
+    if (frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      pin(forcePin || !streaming);
+      forcePin = false;
+    });
+  };
+  pin(true);
+  const stopRows = state.listen("totalSize", schedule);
+  const stopFooter = state.listen("footerSize", () => {
+    forcePin = true;
+    schedule();
+  });
+  schedule();
+  return () => {
+    stopRows();
+    stopFooter();
+    if (frame !== null) cancelAnimationFrame(frame);
+  };
+}
+
 export interface RememberedTimelinePosition {
-  readonly rowId: string;
-  readonly offsetWithinRow: number;
-  readonly scrollOffset: number;
-  readonly atEnd: boolean;
   readonly disclosures?: {
     readonly turns: ReadonlySet<TurnId>;
     readonly workGroups: ReadonlySet<string>;
@@ -163,7 +195,10 @@ export function readTimelinePosition(threadKey: string) {
 
 export function rememberTimelinePosition(threadKey: string, position: RememberedTimelinePosition) {
   rememberedTimelinePositions.delete(threadKey);
-  rememberedTimelinePositions.set(threadKey, position);
+  rememberedTimelinePositions.set(
+    threadKey,
+    position.disclosures ? { disclosures: position.disclosures } : {},
+  );
   if (rememberedTimelinePositions.size > 100) {
     const oldest = rememberedTimelinePositions.keys().next().value;
     if (oldest !== undefined) rememberedTimelinePositions.delete(oldest);

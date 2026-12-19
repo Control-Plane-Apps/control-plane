@@ -9,7 +9,6 @@ import {
 import {
   captureTimelinePositions,
   restoreTimelinePositions,
-  rememberTimelinePosition,
   readTimelinePosition,
 } from "./components/chat/timelineScrollAnchoring";
 
@@ -141,12 +140,10 @@ describe("desktop refresh", () => {
     expect(read("later")).toBeNull();
     expect(activate).toHaveBeenCalledOnce();
   });
-  it("restores the scoped reading anchor", () => {
-    const position = { rowId: "a", offsetWithinRow: 2, scrollOffset: 71, atEnd: false };
-    rememberTimelinePosition("host:thread", position);
-    const saved = captureTimelinePositions();
-    rememberTimelinePosition("host:thread", { ...position, atEnd: true });
-    restoreTimelinePositions(saved);
-    expect(readTimelinePosition("host:thread")).toEqual(position);
+  it("discards legacy reading offsets on refresh", () => {
+    const old = { rowId: "a", offsetWithinRow: 2, scrollOffset: 71, atEnd: false };
+    restoreTimelinePositions(JSON.stringify([["host:thread", old]]));
+    expect(readTimelinePosition("host:thread")).toEqual({});
+    expect(captureTimelinePositions()).not.toContain("offsetWithinRow");
   });
 });

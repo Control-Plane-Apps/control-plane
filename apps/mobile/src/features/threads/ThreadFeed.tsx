@@ -2763,11 +2763,20 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // A thread switch opens pinned to the end; a send explicitly returns to the
   // live edge (ThreadDetailScreen scrolls the new message into place). Both
   // re-arm follow regardless of where the user had scrolled before.
-  useEffect(() => {
-    clearUserScrollSettle();
-    userScrollSessionRef.current = false;
-    transitionEndFollow({ type: "reset" });
-  }, [clearUserScrollSettle, feedThreadKey, transitionEndFollow]);
+  const lastFocusedFeed = useRef<string | null>(null);
+  useFocusEffect(
+    useCallback(() => {
+      clearUserScrollSettle();
+      userScrollSessionRef.current = false;
+      transitionEndFollow({ type: "reset" });
+      // A retained navigation screen does not remount its keyed list on back.
+      const list = props.listRef.current;
+      if (lastFocusedFeed.current === feedThreadKey && list && !list.getState().isAtEnd) {
+        void list.scrollToEnd({ animated: false });
+      }
+      lastFocusedFeed.current = feedThreadKey;
+    }, [clearUserScrollSettle, feedThreadKey, props.listRef, transitionEndFollow]),
+  );
   useEffect(() => {
     if (props.submittedMessageId !== null) {
       clearUserScrollSettle();
