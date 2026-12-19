@@ -5,6 +5,7 @@ import {
   type OrchestrationSession,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 
 import {
   LEGACY_PEER_CREATED_AT_WINDOW_MS,
@@ -350,7 +351,7 @@ describe("remoteStartFailureDetail", () => {
 
 describe("matchesLifecyclePeerCreatedAt", () => {
   const home = "2026-12-15T04:08:23.148Z";
-  const at = (ms: number) => new Date(Date.parse(home) + ms).toISOString();
+  const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(Date.parse(home) + ms));
 
   it("accepts a legacy peer thread stamped at or shortly after the home reservation", () => {
     const legacy = { createdAt: home };
@@ -361,7 +362,7 @@ describe("matchesLifecyclePeerCreatedAt", () => {
   });
 
   it("refuses a legacy peer thread stamped before home or far after it", () => {
-    const legacy = { createdAt: home, peerCreatedAt: undefined };
+    const legacy = { createdAt: home };
     expect(matchesLifecyclePeerCreatedAt(legacy, at(-1))).toBe(false);
     expect(matchesLifecyclePeerCreatedAt(legacy, at(LEGACY_PEER_CREATED_AT_WINDOW_MS + 1))).toBe(
       false,
