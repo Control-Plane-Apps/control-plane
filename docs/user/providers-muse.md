@@ -1,10 +1,10 @@
 # Muse Code
 
-Muse Code is a beta integration and is disabled by default. Install
+Muse Code is a beta integration. Install
 [Muse Code](https://dev.meta.ai/docs/muse-code) on the machine hosting your
 environment, then run `muse login` as the account that runs Control Plane.
 
-Open **Settings → Providers**, add or enable **Muse Code**, and set **Binary
+Open **Settings → Providers**, check that **Muse Code** is on, and set **Binary
 path** if Muse is not on the host's `PATH`. Refresh provider status after
 installation or login, then pick a Muse model in a thread's model picker.
 

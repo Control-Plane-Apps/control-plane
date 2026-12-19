@@ -1,4 +1,8 @@
-import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
+import {
+  adoptClientFeatureDefaults,
+  ClientSettingsSchema,
+  type ClientSettings,
+} from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -20,9 +24,10 @@ const decodeClientSettingsValue = Schema.decodeUnknownEffect(ClientSettingsSchem
 const decodeClientSettingsJson = Effect.fnUntraced(function* (raw: string) {
   const document = yield* decodeClientSettingsDocument(raw);
   // Select the shape before validation so invalid legacy settings cannot become defaults.
-  return yield* decodeClientSettingsValue(
+  const settings = yield* decodeClientSettingsValue(
     Object.hasOwn(document, "settings") ? document.settings : document,
   );
+  return adoptClientFeatureDefaults(settings);
 });
 const encodeClientSettingsJson = Schema.encodeEffect(ClientSettingsJson);
 
