@@ -118,8 +118,8 @@ function WorkLogIcon(props: {
                 ? { ios: "bubble.left", android: "chat_bubble" }
                 : props.icon
       }
-      size={14}
-      weight="medium"
+      size={16}
+      weight="regular"
       {...(colorClassName ? { tintColorClassName: colorClassName } : { tintColor: props.color })}
       type="monochrome"
     />
@@ -201,7 +201,7 @@ function ShimmerWorkContent(props: {
       <Text
         className={cn(
           "min-w-0 shrink",
-          props.compact ? "text-xs" : "text-sm",
+          props.compact ? "text-xs" : "text-base",
           props.highlighted ? "text-foreground" : "text-foreground-muted",
           props.textClassName,
         )}
@@ -887,7 +887,7 @@ const ThreadWorkLogRow = memo(function ThreadWorkLogRow(
               ) : null}
               <Text
                 className={cn(
-                  "min-w-0 flex-1 text-sm text-foreground-secondary",
+                  "min-w-0 flex-1 text-base text-foreground-muted",
                   workLabel && "font-mono text-[12.5px] leading-[21px]",
                   iconIsDestructive && "font-t3-medium text-adaptive-rose-600-400",
                 )}
@@ -1054,7 +1054,7 @@ export function ThreadWorkGroupToggle(props: {
             </View>
             <Text
               key={props.rowSizing.textSizeKey}
-              className="min-w-0 flex-1 text-sm text-foreground-muted"
+              className="min-w-0 flex-1 text-base text-foreground-muted"
               numberOfLines={1}
             >
               {props.summary}
@@ -1272,7 +1272,7 @@ export function ThreadReasoningRow(props: {
             </View>
             <Text
               key={props.rowSizing.textSizeKey}
-              className="min-w-0 flex-1 text-sm text-foreground-muted"
+              className="min-w-0 flex-1 text-base text-foreground-muted"
               numberOfLines={1}
             >
               {props.label}

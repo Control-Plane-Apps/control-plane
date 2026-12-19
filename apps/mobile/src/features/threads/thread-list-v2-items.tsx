@@ -6,6 +6,7 @@ import {
 import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
 import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
+import { StatusDot } from "../../components/FoundationSurfaces";
 import { RowPressable } from "../../components/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -930,6 +931,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           {titleState === "working" && (
             <View className="absolute -left-10 w-10 items-center justify-center">
               <HomeWorkingDot />
+            </View>
+          )}
+          {/* Finished rows read at normal weight; the blue dot is the signal. */}
+          {titleState === "finished" && !offline && (
+            <View className="absolute -left-10 w-10 items-center justify-center">
+              <StatusDot state="done" />
             </View>
           )}
           <HomeStateTitle title={thread.title} state={offline ? "idle" : titleState} />

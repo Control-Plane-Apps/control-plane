@@ -73,7 +73,87 @@ function renderSendButton(sendDisabledReason: string | null = null) {
   );
 }
 
+function renderReconnecting(input: { isRunning: boolean; pending?: boolean }) {
+  return renderToStaticMarkup(
+    createElement(ComposerPrimaryActions, {
+      compact: true,
+      pendingAction: input.pending
+        ? {
+            questionIndex: 0,
+            isLastQuestion: true,
+            canAdvance: true,
+            isResponding: false,
+            isComplete: true,
+          }
+        : null,
+      isRunning: input.isRunning,
+      showPlanFollowUpPrompt: false,
+      promptHasText: true,
+      isSendBusy: false,
+      sendDisabledReason: null,
+      isConnecting: false,
+      isEnvironmentUnavailable: false,
+      isEnvironmentReconnecting: true,
+      isPreparingWorktree: false,
+      hasSendableContent: true,
+      onPreviousPendingQuestion: () => {},
+      onInterrupt: () => {},
+      onImplementPlanInNewThread: () => {},
+    }),
+  );
+}
+
+function buttonTag(markup: string, ariaLabel: string): string {
+  const index = markup.indexOf(`aria-label="${ariaLabel}"`);
+  expect(index).toBeGreaterThanOrEqual(0);
+  const start = markup.lastIndexOf("<button", index);
+  return markup.slice(start, markup.indexOf(">", index) + 1);
+}
+
 describe("ComposerPrimaryActions", () => {
+  it("keeps Send enabled while reconnecting so the draft queues", () => {
+    const tag = buttonTag(renderReconnecting({ isRunning: false }), "Queue until reconnected");
+    expect(tag).not.toMatch(/\sdisabled(=""|\s|>)/);
+  });
+
+  it("disables Stop generation while reconnecting but keeps Send enabled", () => {
+    const markup = renderReconnecting({ isRunning: true });
+    expect(buttonTag(markup, "Stop generation")).toMatch(/\sdisabled(=""|\s|>)/);
+    expect(buttonTag(markup, "Queue until reconnected")).not.toMatch(/\sdisabled(=""|\s|>)/);
+  });
+
+  it("disables answering a pending question while reconnecting", () => {
+    const markup = renderReconnecting({ isRunning: false, pending: true });
+    const submitStart = markup.indexOf('type="submit"');
+    const submitTag = markup.slice(
+      markup.lastIndexOf("<button", submitStart),
+      markup.indexOf(">", submitStart) + 1,
+    );
+    expect(submitTag).toMatch(/\sdisabled(=""|\s|>)/);
+  });
+
+  it("still disables Send when the environment is truly unavailable", () => {
+    const markup = renderToStaticMarkup(
+      createElement(ComposerPrimaryActions, {
+        compact: true,
+        pendingAction: null,
+        isRunning: false,
+        showPlanFollowUpPrompt: false,
+        promptHasText: true,
+        isSendBusy: false,
+        sendDisabledReason: null,
+        isConnecting: false,
+        isEnvironmentUnavailable: true,
+        isPreparingWorktree: false,
+        hasSendableContent: true,
+        onPreviousPendingQuestion: () => {},
+        onInterrupt: () => {},
+        onImplementPlanInNewThread: () => {},
+      }),
+    );
+    expect(buttonTag(markup, "Environment disconnected")).toMatch(/\sdisabled(=""|\s|>)/);
+  });
+
   it("disables and labels the send button while feedback is uploading", () => {
     const markup = renderSendButton("Sending feedback");
 

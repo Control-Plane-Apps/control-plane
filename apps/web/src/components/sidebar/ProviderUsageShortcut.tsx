@@ -1,9 +1,7 @@
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { useAtomValue } from "@effect/atom-react";
 import {
   PROVIDER_DISPLAY_NAMES,
@@ -16,7 +14,12 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
-import { quotaWindows, selectedAccounts } from "../usage/providerQuota";
+import {
+  formatResetIn,
+  quotaWindows,
+  selectedAccounts,
+  shortWindowLabel,
+} from "../usage/providerQuota";
 
 type Plans = Pick<ReturnType<typeof useClaudePlans>, "state" | "selectedAccountIds"> & {
   error?: string | null;
@@ -38,10 +41,7 @@ export function enabledProviders(
 }
 
 export function providerReadings(provider: ServerProvider, plans?: Plans) {
-  const name =
-    provider.driver === "codex"
-      ? "ChatGPT / Codex"
-      : (PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver);
+  const name = PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
   const title = [name, provider.displayName !== name && provider.displayName]
     .filter(Boolean)
     .join(" · ");
@@ -89,45 +89,57 @@ export function providerReadings(provider: ServerProvider, plans?: Plans) {
 
 type Reading = ReturnType<typeof providerReadings>[number];
 
-function Track({
+const PROVIDER_COLORS: Record<string, string> = {
+  claudeAgent: "#d97757",
+  codex: "#4185de",
+  grok: "#8c74cc",
+};
+const providerColor = (driver?: string) => (driver && PROVIDER_COLORS[driver]) ?? "var(--primary)";
+
+/** Rings from the outside in, one per provider, as on the Desk-Usage board. */
+const RING_RADII = [8.7, 5.8, 2.9] as const;
+export const MAX_USAGE_RINGS = RING_RADII.length;
+
+/** The tightest limit across a provider's readings: what the ring shows. */
+export function ringRemaining(readings: readonly Reading[]) {
+  const values = readings.flatMap((reading) => reading.windows.map((window) => window.remaining));
+  return values.length ? Math.min(...values) : undefined;
+}
+
+function Ring({
+  index,
   driver,
   remaining,
 }: {
+  index: number;
   driver?: string | undefined;
   remaining?: number | undefined;
 }) {
-  const color =
-    driver === "codex"
-      ? "#4185de"
-      : driver === "claudeAgent"
-        ? "#d97757"
-        : driver === "grok"
-          ? "#8c74cc"
-          : "var(--primary)";
-  if (remaining === undefined)
-    return (
-      <span
-        aria-hidden
-        className="block h-1 w-full border-t-2 border-dashed border-muted-foreground"
-      />
-    );
-  if (remaining === 0)
-    return (
-      <span
-        aria-hidden
-        className="block h-1 w-full rounded outline outline-offset-[-1px] outline-[#d93636]"
-      />
-    );
+  const radius = RING_RADII[index];
+  if (radius === undefined) return null;
+  const circumference = 2 * Math.PI * radius;
+  const filled = ((remaining ?? 0) / 100) * circumference;
   return (
-    <span
-      aria-hidden
-      className="block h-1 w-full overflow-hidden rounded bg-[#d5d5d1] dark:bg-[#525359]"
-    >
-      <span
-        className="block h-full rounded"
-        style={{ width: remaining + "%", backgroundColor: color }}
+    <>
+      <circle
+        cx="10"
+        cy="10"
+        r={radius}
+        className={
+          remaining === 0 ? "stroke-(--bad)" : "stroke-black/[0.11] dark:stroke-white/[0.16]"
+        }
       />
-    </span>
+      {remaining ? (
+        <circle
+          cx="10"
+          cy="10"
+          r={radius}
+          stroke={providerColor(driver)}
+          strokeDasharray={filled.toFixed(2) + " " + circumference.toFixed(2)}
+          transform="rotate(-90 10 10)"
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -143,101 +155,106 @@ export function usageLabel(readings: readonly Reading[]) {
       .filter(Boolean)
       .join(", ");
   });
-  return "Provider usage. " + (summary.join(". ") || "No providers enabled.");
+  return "Usage. " + (summary.join(". ") || "No providers enabled.");
 }
 
-export function UsageReading({
-  readings,
-  compact,
-}: {
-  readings: readonly Reading[];
-  compact: boolean;
-}) {
-  if (compact) {
-    const first = readings[0];
-    const label = usageLabel(readings);
-    return (
-      <Tooltip>
-        <TooltipTrigger render={<span className="block min-h-0 w-full" />}>
-          <span className="sr-only">{label}</span>
-          <Track driver={first?.driver} remaining={first?.windows[0]?.remaining} />
-        </TooltipTrigger>
-        <TooltipPopup className="max-w-64">{label}</TooltipPopup>
-      </Tooltip>
-    );
-  }
+/** One provider's block in the usage popover: its name, then a bar per limit window. */
+export function UsageReading({ readings, now }: { readings: readonly Reading[]; now: number }) {
   return (
     <>
       {readings.map(({ key, driver, title, role, identity, windows }) => (
-        <section key={key + role} className="space-y-2 py-3 last:pb-0">
-          <div className="flex items-center gap-2 [overflow-wrap:anywhere]">
-            <ProviderInstanceIcon
-              driverKind={driver}
-              displayName={title}
-              showBadge={false}
-              iconClassName="size-4"
-            />
-            <strong className="font-medium">
+        <div key={key + role} className="contents">
+          <div className="col-span-4 mt-3 flex min-w-0 items-baseline gap-2">
+            <span className="min-w-0 truncate text-[13px] leading-[22px] font-medium text-foreground">
               {title}
               {role && " · " + role}
-            </strong>
+            </span>
             {identity && (
-              <span className="ml-auto text-right text-muted-foreground">{identity}</span>
+              <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground">
+                {identity}
+              </span>
             )}
           </div>
-          {!windows.length && <p className="text-xs text-muted-foreground">Usage unavailable</p>}
+          {!windows.length && (
+            <p className="col-span-4 h-[22px] text-xs leading-[22px] text-muted-foreground">
+              Usage unavailable
+            </p>
+          )}
           {windows.map((window) => (
-            <div key={window.id} className="space-y-1 text-xs">
-              <div className="flex flex-wrap justify-between gap-x-2">
-                <span className="min-w-0 [overflow-wrap:anywhere]">{window.label}</span>
-                <span className="shrink-0">{window.remaining}% left</span>
-              </div>
-              <Track driver={driver} remaining={window.remaining} />
-              {window.reset && (
-                <div className="text-muted-foreground">
-                  Resets{" "}
-                  <time dateTime={window.reset}>
-                    {new Date(window.reset).toLocaleString(undefined, {
-                      weekday: "short",
-                      month: "short",
-                      day: "numeric",
-                      hour: "numeric",
-                      minute: "2-digit",
-                    })}
-                  </time>
-                </div>
-              )}
+            <div
+              key={window.id}
+              className="col-span-4 grid h-[22px] grid-cols-subgrid items-center text-xs"
+            >
+              <span className="min-w-0 truncate text-(--text-2)">
+                {shortWindowLabel(window.label, window.duration)}
+              </span>
+              <span aria-hidden className="block h-1 overflow-hidden rounded-[3px] bg-(--selected)">
+                <span
+                  className="block h-full rounded-[3px]"
+                  style={{ width: window.remaining + "%", backgroundColor: providerColor(driver) }}
+                />
+              </span>
+              <span
+                className={
+                  window.remaining === 0
+                    ? "text-right text-(--bad-text)"
+                    : "text-right text-foreground"
+                }
+              >
+                {window.remaining}%
+              </span>
+              <span className="text-right whitespace-nowrap text-muted-foreground">
+                {window.reset ? (
+                  <time dateTime={window.reset}>{formatResetIn(window.reset, now)}</time>
+                ) : null}
+              </span>
             </div>
           ))}
-        </section>
+        </div>
       ))}
     </>
   );
 }
 
+export type UsageView = { kind: "ring"; index: number } | { kind: "list"; now: number };
+
+export function ReadingView({ readings, view }: { readings: readonly Reading[]; view: UsageView }) {
+  if (view.kind === "ring")
+    return (
+      <Ring index={view.index} driver={readings[0]?.driver} remaining={ringRemaining(readings)} />
+    );
+  return <UsageReading readings={readings} now={view.now} />;
+}
+
 // The popover mounts a second subscriber on open. Its initial read refreshes
-// this instance's shared plan store, including the always-mounted footer track.
-function ClaudeReading({ provider, compact }: { provider: ServerProvider; compact: boolean }) {
+// this instance's shared plan store, including the always-mounted footer rings.
+function ClaudeReading({ provider, view }: { provider: ServerProvider; view: UsageView }) {
   const plans = useClaudePlans(undefined, provider.instanceId);
-  return <UsageReading readings={providerReadings(provider, plans)} compact={compact} />;
+  return <ReadingView readings={providerReadings(provider, plans)} view={view} />;
 }
 
 export function ProviderUsageButton({
   empty,
+  label,
   children,
   onOpen,
   failed,
 }: {
   empty: boolean;
-  children: (compact: boolean) => React.ReactNode;
+  label: string;
+  children: (view: UsageView) => React.ReactNode;
   onOpen?: () => void;
   failed?: boolean;
 }) {
+  const itemRef = useRef<HTMLLIElement>(null);
+  // Reset countdowns are read against the moment the popover opened.
+  const [now, setNow] = useState(() => Date.now());
   return (
-    <SidebarMenuItem className="shrink-0">
+    <SidebarMenuItem ref={itemRef} className="shrink-0">
       <Popover
         onOpenChange={(open, details) => {
           if (open) {
+            setNow(Date.now());
             onOpen?.();
             return;
           }
@@ -254,31 +271,47 @@ export function ProviderUsageButton({
           render={
             <SidebarMenuButton
               size="icon"
-              className="h-9 w-8 justify-center rounded-[7px] p-0"
-              aria-label={empty ? usageLabel([]) : undefined}
+              className="size-8 justify-center rounded-full p-0 data-[popup-open]:bg-(--selected)"
+              aria-label={label}
             />
           }
         >
-          <span className="flex h-8 w-[19px] flex-col justify-center gap-[3px]">
-            {empty ? <Track /> : children(true)}
-          </span>
+          <svg
+            aria-hidden
+            width="18"
+            height="18"
+            viewBox="0 0 20 20"
+            fill="none"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            className="block shrink-0"
+          >
+            {empty ? <Ring index={0} /> : children({ kind: "ring", index: 0 })}
+          </svg>
         </PopoverTrigger>
         <PopoverPopup
           side="top"
           align="start"
-          alignOffset={-36}
+          // Opens over the sidebar's left edge, above the footer row, whatever sits beside the meter.
+          anchor={() => itemRef.current?.parentElement ?? itemRef.current}
+          alignOffset={10}
           sideOffset={4}
-          className="w-80 max-w-[calc(100vw-20px)] rounded-xl"
-          viewportClassName="max-h-[min(var(--available-height),calc(100dvh-66px))] py-3.5 text-[13px] tabular-nums"
+          className="w-[284px] max-w-[calc(100vw-20px)] rounded-[18px] bg-(--composer) shadow-(--shadow-pop)"
+          viewportClassName="max-h-[min(var(--available-height),calc(100dvh-66px))] px-[15px] py-[13px] [--viewport-inline-padding:15px] tabular-nums"
         >
-          <PopoverTitle className="text-sm font-semibold">Provider usage</PopoverTitle>
+          <PopoverTitle className="flex items-center justify-between text-xs font-normal text-muted-foreground">
+            <span>Usage left</span>
+            <span>Resets in</span>
+          </PopoverTitle>
           {failed && (
             <p role="status" className="mt-2 text-xs text-warning">
               Refresh failed. Readings may be out of date.
             </p>
           )}
           {empty && <p className="mt-3 text-xs text-muted-foreground">No providers enabled.</p>}
-          <div className="divide-y divide-border/60">{children(false)}</div>
+          <div className="mt-3 grid grid-cols-[56px_1fr_38px_50px] gap-x-2 [&>div:first-child>div:first-child]:mt-0">
+            {children({ kind: "list", now })}
+          </div>
         </PopoverPopup>
       </Popover>
     </SidebarMenuItem>
@@ -299,20 +332,34 @@ export function ProviderUsageShortcut() {
     );
     setFailed(result?._tag === "Failure");
   };
+  const label =
+    "Usage. " +
+    (enabled.length
+      ? enabled
+          .map((provider) => PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.displayName)
+          .join(", ")
+      : "No providers enabled.");
   return (
-    <ProviderUsageButton empty={!enabled.length} failed={failed} onOpen={() => void onOpen()}>
-      {(compact) =>
-        enabled.map((provider) =>
-          provider.driver === "claudeAgent" ? (
-            <ClaudeReading key={provider.instanceId} provider={provider} compact={compact} />
+    <ProviderUsageButton
+      empty={!enabled.length}
+      label={label}
+      failed={failed}
+      onOpen={() => void onOpen()}
+    >
+      {(view) =>
+        enabled.map((provider, index) => {
+          if (view.kind === "ring" && index >= MAX_USAGE_RINGS) return null;
+          const own: UsageView = view.kind === "ring" ? { kind: "ring", index } : view;
+          return provider.driver === "claudeAgent" ? (
+            <ClaudeReading key={provider.instanceId} provider={provider} view={own} />
           ) : (
-            <UsageReading
+            <ReadingView
               key={provider.instanceId}
               readings={providerReadings(provider)}
-              compact={compact}
+              view={own}
             />
-          ),
-        )
+          );
+        })
       }
     </ProviderUsageButton>
   );

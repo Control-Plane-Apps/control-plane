@@ -76,9 +76,9 @@ export function HomeStateTitle({
           project ? "text-[16px]" : "text-[15px]",
           state === "failed"
             ? "font-t3-medium text-danger-foreground"
-            : state === "needs-you" || state === "finished"
+            : state === "needs-you"
               ? "font-t3-bold text-foreground"
-              : state === "working"
+              : state === "working" || state === "finished"
                 ? "text-foreground"
                 : project
                   ? "font-t3-medium text-foreground"

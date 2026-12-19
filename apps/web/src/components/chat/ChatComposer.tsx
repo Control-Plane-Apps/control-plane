@@ -82,9 +82,11 @@ import { listContinuationForEnter, listIndentForTab } from "../../composer-list-
 import {
   deriveComposerSendState,
   getAntigravitySendBlockReason,
+  isComposerPromptEditorDisabled,
   readFileAsDataUrl,
   resolveComposerInteractionMode,
   resolveComposerProviderSelection,
+  shouldEnvironmentExpandComposerChrome,
   threadShellHasStarted,
 } from "../ChatView.logic";
 import {
@@ -111,6 +113,7 @@ import {
   useComposerDraftStore,
   useComposerThreadDraft,
   useEffectiveComposerModelState,
+  useSyncComposerServerModelSelection,
 } from "../../composerDraftStore";
 import {
   MAX_STASH_ENTRIES,
@@ -129,7 +132,6 @@ import {
   type ComposerTaskStep,
   type ComposerTasksProgress,
 } from "./ComposerTasksBadge";
-import { ComposerActivityRow } from "./ComposerActivityStatus";
 import {
   reconcileAttachmentContextReferences,
   type RetainedAttachmentContextPayloads,
@@ -934,6 +936,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
+  isEnvironmentReconnecting: boolean;
   hasSendableContent: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   onPreviousPendingQuestion: () => void;
@@ -966,6 +969,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         sendDisabledReason={props.sendDisabledReason}
         isConnecting={props.isConnecting}
         isEnvironmentUnavailable={props.isEnvironmentUnavailable}
+        isEnvironmentReconnecting={props.isEnvironmentReconnecting}
         isPreparingWorktree={props.isPreparingWorktree}
         hasSendableContent={props.hasSendableContent}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
@@ -1092,6 +1096,8 @@ export interface ChatComposerProps {
     readonly label: string;
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
+  /** The reconnect warning grace has elapsed for the active environment. */
+  environmentReconnectGraceElapsed: boolean;
 
   // Pending approvals / inputs
   activePendingApproval: PendingApproval | null;
@@ -1232,7 +1238,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadEnvironmentId: _activeThreadEnvironmentId,
     activeThread,
     promptHistoryMessages,
-    isServerThread: _isServerThread,
+    isServerThread,
     isLocalDraftThread: _isLocalDraftThread,
     forceExpandedOnMobile,
     projectSelectionRequired,
@@ -1243,6 +1249,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
     environmentUnavailable,
+    environmentReconnectGraceElapsed,
     activePendingApproval,
     pendingApprovals,
     pendingUserInputs,
@@ -1591,6 +1598,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         applyProviderInstanceSettings(deriveProviderInstanceEntries(providerStatuses), settings),
       ),
     [providerStatuses, settings],
+  );
+  // The server's thread model wins over a local pick made before it changed.
+  useSyncComposerServerModelSelection(
+    composerDraftTarget,
+    isServerThread ? activeThreadModelSelection : null,
   );
   const selectedProviderByThreadId = composerDraft.activeProvider ?? null;
   const {
@@ -4445,7 +4457,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree ||
     showProviderUnavailable ||
     projectSelectionRequired ||
-    environmentUnavailable !== null ||
+    shouldEnvironmentExpandComposerChrome({
+      phase: environmentUnavailable?.connection.phase ?? null,
+      reconnectGraceElapsed: environmentReconnectGraceElapsed,
+    }) ||
     composerSubmissionError !== null ||
     providerInputSubmissionError !== null ||
     hasImageAttachmentAttention;
@@ -4723,7 +4738,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       instanceEntries={providerInstanceEntries}
       keybindings={keybindings}
       modelOptionsByInstance={modelOptionsByInstance}
-      triggerClassName="h-[1.875rem] min-h-[1.875rem] max-w-full rounded-full px-2.5 text-[length:var(--fs-chip)]! font-normal text-(--text-2) data-popup-open:bg-(--selected)"
+      triggerClassName="max-w-full"
       terminalOpen={terminalOpen}
       open={isComposerModelPickerOpen}
       onOpenChange={setIsComposerModelPickerOpen}
@@ -4743,10 +4758,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeTasksProgress !== null &&
     activeTaskSteps !== null &&
     activeTasksProgress.totalSteps > 0;
+  // Loading and syncing show as lines in the chat itself (ThreadLoadingLines), not here.
   const activityStackContent = hasBannerItems ? (
-    props.threadSyncPhase ? (
-      <ComposerActivityRow phase={props.threadSyncPhase} />
-    ) : !hasBlockingComposerTopDrawer && activeTasksProgress && activeTaskSteps ? (
+    !hasBlockingComposerTopDrawer && activeTasksProgress && activeTaskSteps ? (
       <ComposerTasksContent
         expanded={isTasksDrawerOpen}
         onToggle={toggleTasksDrawer}
@@ -5727,14 +5741,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             className="relative z-0"
             items={bannerStackItems}
           />
-          {!activityStackItem && (props.threadSyncPhase || inlineTasksBadge) ? (
+          {!activityStackItem && inlineTasksBadge ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-activity-strip="true">
-                {props.threadSyncPhase ? (
-                  <ComposerActivityRow phase={props.threadSyncPhase} />
-                ) : (
-                  inlineTasksBadge
-                )}
+                {inlineTasksBadge}
               </ComposerBanner.Root>
             </ComposerBanner.Attachment>
           ) : null}
@@ -5837,10 +5847,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               sendDisabledReason={sendDisabledReason}
                               isConnecting={isConnecting}
                               isEnvironmentUnavailable={
-                                environmentUnavailable !== null ||
-                                noProviderAvailable ||
-                                projectSelectionRequired
+                                noProviderAvailable || projectSelectionRequired
                               }
+                              isEnvironmentReconnecting={environmentUnavailable !== null}
                               isPreparingWorktree={false}
                               hasSendableContent={false}
                               preserveComposerFocusOnPointerDown
@@ -5952,7 +5961,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 "relative px-[1.125rem] pb-2.5 pt-3.5",
                 !isComposerResting &&
                   !isComposerApprovalState &&
-                  "@md/composer-surface:p-(--composer-pad)",
+                  // Desk-Coordinator / Desk-Assistant composer padding.
+                  "@md/composer-surface:p-[15px_10px_10px_18px]",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",
@@ -6395,7 +6405,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isComposerResting && "max-h-8 overflow-hidden whitespace-pre! leading-8",
                     )}
                     placeholderClassName={cn(
-                      "leading-[1.47] text-(--text-3)",
+                      "leading-[1.47] text-(--text-placeholder)",
                       isComposerResting &&
                         "flex items-center overflow-hidden whitespace-nowrap leading-8",
                     )}
@@ -6422,13 +6432,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 ? "Enable a provider in Settings to send a message"
                                 : COMPOSER_PLACEHOLDER
                     }
-                    disabled={
-                      isConnecting ||
-                      isComposerApprovalState ||
-                      projectSelectionRequired ||
-                      isChoiceOnlyPendingQuestion ||
-                      activePendingIsResponding
-                    }
+                    // Typing is never blocked by a missing workspace: while
+                    // the shell rehydrates after a reconnect the draft has no
+                    // project for a moment, and a read-only editor would drop
+                    // keystrokes. Sending still requires a workspace.
+                    disabled={isComposerPromptEditorDisabled({
+                      isConnecting,
+                      isComposerApprovalState,
+                      isChoiceOnlyPendingQuestion,
+                      activePendingIsResponding,
+                    })}
                   />
                 </ComposerContextActionsContext>
                 {isComposerResting ? collapsedComposerImagePreviews : null}
@@ -6446,11 +6459,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={false}
                       hasSendableContent={false}
                       preserveComposerFocusOnPointerDown
@@ -6518,7 +6528,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"
                 data-chat-composer-footer-controls="true"
-                className="flex min-w-0 flex-1 items-center"
+                className="flex min-w-0 flex-1 items-center justify-end"
               >
                 {composerControls}
               </div>
@@ -6553,11 +6563,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={isPreparingWorktree}
                       hasSendableContent={composerSendState.hasSendableContent}
                       preserveComposerFocusOnPointerDown={isMobileViewport || isComposerResting}

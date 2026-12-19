@@ -83,6 +83,8 @@ import { terminalDebugLog } from "../terminal/terminalDebugLog";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { AssistantHeaderTitle } from "../assistant/AssistantHeaderTitle";
 import { useAssistantScreen } from "../assistant/useAssistantScreen";
+import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar } from "../layout/PhoneTabBar";
+import { useProjectPhoneChrome } from "../projects/useProjectPhoneChrome";
 import {
   ThreadGitControls,
   useThreadGitCenterHeaderItems,
@@ -141,7 +143,7 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
 }
 
 function OpeningThreadLoadingScreen() {
-  return <LoadingScreen message="Opening thread…" messagePlacement="above-spinner" />;
+  return <LoadingScreen message="Opening thread…" variant="chat" />;
 }
 
 type ThreadRouteScreenRouteProps = StaticScreenProps<{
@@ -382,6 +384,12 @@ function ThreadRouteContent(
     threadId: selectedThread?.id ?? null,
     detail: selectedThreadDetail,
     feed: composer.selectedThreadFeed,
+  });
+  // A Project coordinator on iPhone: menu button, Summary badge, Make decisions.
+  const projectChrome = useProjectPhoneChrome({
+    project: selectedThreadProject,
+    threadId: selectedThread?.id ?? null,
+    onOpenSummary: handleOpenStatus,
   });
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
@@ -1246,6 +1254,10 @@ function ThreadRouteContent(
             feedListHeader={assistantScreen?.listHeader}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
+            composerAccessory={
+              assistantScreen?.composerAccessory ?? projectChrome?.composerAccessory
+            }
+            composerBottomLift={assistantScreen?.showTabBar ? PHONE_TAB_BAR_COMPOSER_LIFT : 0}
             feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
@@ -1294,6 +1306,9 @@ function ThreadRouteContent(
           showGitControls,
           assistantHeader.iosItems,
           assistantScreen?.iosRightItems ?? null,
+          assistantScreen?.iosLeftItems ?? null,
+          projectChrome?.iosLeftItems ?? null,
+          projectChrome?.iosRightItems ?? null,
         ]}
         options={{
           // Android draws its own in-flow header (AndroidScreenHeader below);
@@ -1324,11 +1339,15 @@ function ThreadRouteContent(
           // Split view always uses its custom left items.
           unstable_headerLeftItems:
             Platform.OS === "ios"
-              ? layout.usesSplitView
-                ? () => splitLeftHeaderItems
-                : canGoBack
-                  ? undefined
-                  : () => compactHomeHeaderItems
+              ? assistantScreen !== null && assistantScreen.iosLeftItems.length > 0
+                ? () => [...assistantScreen.iosLeftItems]
+                : projectChrome !== null
+                  ? () => [...projectChrome.iosLeftItems]
+                  : layout.usesSplitView
+                    ? () => splitLeftHeaderItems
+                    : canGoBack
+                      ? undefined
+                      : () => compactHomeHeaderItems
               : undefined,
           // Search lives in the persistent sidebar, so the split header keeps
           // the git controls on the RIGHT (no center items — center space is
@@ -1336,17 +1355,19 @@ function ThreadRouteContent(
           unstable_headerRightItems:
             Platform.OS === "ios" && assistantScreen !== null
               ? () => [...assistantScreen.iosRightItems]
-              : Platform.OS === "ios"
-                ? () =>
-                    assistantHeader.compactProjectItems !== null
-                      ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
-                      : [
-                          ...assistantHeader.iosItems,
-                          ...(layout.usesSplitView
-                            ? threadCenterHeaderItems
-                            : compactRightHeaderItems),
-                        ]
-                : undefined,
+              : Platform.OS === "ios" && projectChrome !== null
+                ? () => [...projectChrome.iosRightItems]
+                : Platform.OS === "ios"
+                  ? () =>
+                      assistantHeader.compactProjectItems !== null
+                        ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
+                        : [
+                            ...assistantHeader.iosItems,
+                            ...(layout.usesSplitView
+                              ? threadCenterHeaderItems
+                              : compactRightHeaderItems),
+                          ]
+                  : undefined,
           unstable_headerSubtitle:
             assistantScreen !== null || phoneProject
               ? undefined
@@ -1399,6 +1420,9 @@ function ThreadRouteContent(
           !usesNativeHeaderGlass &&
           assistantHeader.compactProjectItems === null,
       )}
+      {assistantScreen?.showTabBar ? <PhoneTabBar current="assistant" /> : null}
+      {assistantScreen?.menu}
+      {projectChrome?.menu}
     </>
   );
 }

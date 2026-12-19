@@ -6,7 +6,6 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { scheduleDeletionWarning } from "@t3tools/client-runtime/state/schedules";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type {
   EnvironmentId,
@@ -153,22 +152,6 @@ export function useAssistantActions() {
         updateAssistant(projectRef, { archived: true }, "Failed to archive Project"),
       unarchive: (projectRef: ScopedProjectRef) =>
         updateAssistant(projectRef, { archived: false }, "Failed to unarchive Project"),
-      moveToTasks: async (project: AssistantActionProject): Promise<boolean> => {
-        const scheduleWarning = scheduleDeletionWarning(project.assistant);
-        const confirmed = await confirm(
-          [
-            `Move "${project.title}" to Tasks?`,
-            "It becomes a plain workspace: the coordinator and agents stay as ordinary threads, and the files stay on disk.",
-            ...(scheduleWarning === null ? [] : [scheduleWarning]),
-          ].join("\n"),
-        );
-        if (!confirmed) return false;
-        return updateAssistant(
-          scopeProjectRef(project.environmentId, project.id),
-          null,
-          "Failed to move Project to Tasks",
-        );
-      },
       requestDelete: (projectRef: ScopedProjectRef) => openDeleteProject(projectRef),
       /** Promote a Local agent; the old coordinator stays as a pinned agent. */
       setCoordinator: async (threadRef: ScopedThreadRef): Promise<boolean> => {
@@ -272,9 +255,6 @@ export function useAssistantProjectMenu() {
           return;
         case "archive":
           await actions.archive(projectRef);
-          return;
-        case "move-to-tasks":
-          await actions.moveToTasks(project);
           return;
         case "delete":
           actions.requestDelete(projectRef);

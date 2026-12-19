@@ -1,4 +1,6 @@
 import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
+import { useChatLoadingPresentation } from "../connection/useChatLoadingPresentation";
+import { ConnectionStatusLine } from "../connection/ConnectionStatusLine";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
@@ -40,6 +42,7 @@ import {
   useRef,
   useState,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import {
   Alert,
@@ -89,6 +92,7 @@ import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
+import { hasNewMessagesBelow, latestFeedMessageId } from "./thread-feed-new-below";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
   FloatingWorkingControl,
@@ -155,8 +159,11 @@ export interface ThreadDetailScreenProps {
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
-  /** Drawn right above the composer (the Assistant's Needs-you pill). */
   readonly composerPlaceholder?: string;
+  /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
+  readonly composerAccessory?: ReactNode;
+  /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
+  readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
   readonly feedFooter?: ReactElement | null;
   readonly environmentId: EnvironmentId;
@@ -338,30 +345,15 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // On iPhone keep the safe area in the measured dock. Translate it below
   // the keyboard as it opens, so the card follows the keyboard frame.
   const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
-  const keyboardDockOffset = phoneComposer ? insets.bottom : 0;
+  const composerLift = phoneComposer ? (props.composerBottomLift ?? 0) : 0;
+  const keyboardDockOffset = phoneComposer ? insets.bottom + composerLift : 0;
   const { progress: keyboardProgress } = useReanimatedKeyboardAnimation();
   const composerBottomInset = phoneComposer
-    ? insets.bottom
+    ? insets.bottom + composerLift
     : (Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused)
       ? 0
       : Math.max(insets.bottom, 12);
   const contentPresentationKind = props.contentPresentation.kind;
-  // The raw sync status enters "synchronizing" on every full fetch, cached or
-  // not. Whether messages are already on screen decides the pill label: no
-  // data yet → "Loading messages", cached data reconciling → "Syncing".
-  const threadSyncLabel = (() => {
-    switch (props.threadSyncStatus) {
-      case "empty":
-      case "cached":
-      case "synchronizing":
-        if (contentPresentationKind === "ready") {
-          return "Syncing messages...";
-        }
-        return contentPresentationKind === "loading" ? "Loading messages..." : null;
-      default:
-        return null;
-    }
-  })();
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer
   // once the feed is settled.
@@ -370,7 +362,23 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     props.connectionStateLabel === "offline",
     props.environmentId,
   );
+  // Loading lines replace the sync pill; on iPhone the connection line takes the composer
+  // placeholder's place, so only iPad and Android keep it in the floating pill.
+  const chatLoading = useChatLoadingPresentation({
+    scope: selectedThreadKey,
+    contentKind: contentPresentationKind,
+    syncStatus: props.threadSyncStatus,
+    connectionPhase: props.connectionStateLabel,
+    environmentLabel: props.environmentLabel,
+  });
+  const composerConnectionLine =
+    phoneComposer && chatLoading.connection !== null ? (
+      <ConnectionStatusLine line={chatLoading.connection} onRetry={props.onReconnectEnvironment} />
+    ) : null;
   const floatingStatus = ((): FloatingWorkingStatus | null => {
+    if (phoneComposer && props.connectionStateLabel !== "connected") {
+      return null;
+    }
     const connectionStatus = connectionFloatingStatus({
       connectionError: props.connectionError,
       connectionState: props.connectionStateLabel,
@@ -394,9 +402,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (props.creationState?.kind === "failed") {
       return null;
     }
-    if (threadSyncLabel !== null) {
-      return { kind: "syncing", label: threadSyncLabel };
-    }
     if (props.isCompacting && contentPresentationKind === "ready") {
       return { kind: "compacting" };
     }
@@ -410,7 +415,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // stable when reconnecting hands off to syncing and then to a running turn.
   const showFloatingStatus =
     showWorkingControl ||
-    props.connectionStateLabel !== "connected" ||
+    (!phoneComposer && props.connectionStateLabel !== "connected") ||
     props.queuedMessages.length > 0 ||
     props.selectedThreadFeed.some(
       (entry) => "acknowledged" in entry && entry.acknowledged === true,
@@ -847,6 +852,20 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   }, [freeze, scrollMessageToEnd]);
 
   const showScrollToEndButton = contentPresentationKind === "ready" && !endFollowEnabled;
+  const latestMessageId = useMemo(
+    () => latestFeedMessageId(props.selectedThreadFeed),
+    [props.selectedThreadFeed],
+  );
+  // The newest message the reader had at the end; anything newer while scrolled up earns the dot.
+  const [seenMessageId, setSeenMessageId] = useState(latestMessageId);
+  if (endFollowEnabled && seenMessageId !== latestMessageId) {
+    setSeenMessageId(latestMessageId);
+  }
+  const newMessagesBelow = hasNewMessagesBelow({
+    followingEnd: endFollowEnabled,
+    latestMessageId,
+    seenMessageId,
+  });
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
 
@@ -964,6 +983,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             }
             renderEntryAccessory={props.renderFeedEntryAccessory}
             footer={props.feedFooter}
+            loadingLines={chatLoading.lines}
           />
         </View>
       ) : (
@@ -997,6 +1017,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 colorScheme={isDarkMode ? "dark" : "light"}
                 status={floatingStatus}
                 showScrollToEnd={showScrollToEndButton}
+                newMessagesBelow={newMessagesBelow}
                 onScrollToEnd={handleScrollToEnd}
               />
               <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
@@ -1032,6 +1053,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       onEditTask={props.creationState.onEditTask}
                     />
                   </Animated.View>
+                ) : null}
+                {props.composerAccessory && activeUserInputRequestId === null ? (
+                  <View className="shrink-0 px-4 pb-3">{props.composerAccessory}</View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View
@@ -1116,6 +1140,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   }
                   contentMaxWidth={contentMaxWidth}
                   connectionState={props.connectionStateLabel}
+                  placeholderAccessory={composerConnectionLine}
                   environmentLabel={props.environmentLabel}
                   selectedThread={props.selectedThread}
                   hasCompactableConversation={hasCompactableConversation && !props.isCompacting}

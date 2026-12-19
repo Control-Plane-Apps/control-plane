@@ -32,7 +32,10 @@ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import { HomeSectionList } from "./HomeSectionList";
 import type { HomeProjectSortOrder } from "./homeThreadList";
-import { useHomeSections } from "./useHomeSections";
+import { useHomeCapabilities, useHomeSections } from "./useHomeSections";
+import { HomeTileGrid } from "./HomeTileGrid";
+import { HomeSearchPill } from "./HomeSearchPill";
+import { PhoneTabBar, usePhoneTabBarInset } from "../layout/PhoneTabBar";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import { useShellListReady } from "./shellListReady";
 
@@ -62,6 +65,8 @@ interface HomeScreenProps {
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onNewAgent: (project: EnvironmentProject) => void;
   readonly onAddWorkspace: () => void;
+  /** iPhone: the bottom Search pill opens the search field. */
+  readonly onStartSearch?: () => void;
 }
 
 /**
@@ -203,6 +208,10 @@ export function HomeScreen(props: HomeScreenProps) {
       <AssistantHomeRow entry={assistantEntry} />
     ) : null;
   useThreadJumpShortcuts(model.sections.jumpThreads, props.onSelectThread);
+  const capabilities = useHomeCapabilities();
+  const tabBarInset = usePhoneTabBarInset();
+  // The iPhone's Main screen is tiles; the thread list returns while searching.
+  const showTiles = isIPhone && !props.searchOpen;
 
   // Cold launch reads the cached shell from disk a beat after the environments
   // register, so "Loading"/"Connecting" would flash before the cached threads
@@ -303,6 +312,36 @@ export function HomeScreen(props: HomeScreenProps) {
         detail={`No threads matching "${props.searchQuery}".`}
       />
     );
+
+  if (showTiles) {
+    return (
+      <View className="flex-1 bg-screen">
+        <HomeTileGrid
+          projects={props.projects}
+          threads={props.threads}
+          environmentId={props.selectedEnvironmentId}
+          scheduleEnvironmentIds={capabilities.schedules}
+          canCreateProject={capabilities.assistants.size > 0}
+          topInset={24}
+          bottomInset={tabBarInset + 72}
+          onOpenProject={(project) => {
+            const coordinatorThreadId = project.assistant?.coordinatorThreadId;
+            if (coordinatorThreadId !== undefined) {
+              props.onSelectThread({
+                environmentId: project.environmentId,
+                id: coordinatorThreadId,
+              });
+            }
+          }}
+          onNewAgent={props.onNewAgent}
+        />
+        {props.onStartSearch ? (
+          <HomeSearchPill bottom={tabBarInset + 14} onPress={props.onStartSearch} />
+        ) : null}
+        <PhoneTabBar current="main" />
+      </View>
+    );
+  }
 
   if (Platform.OS === "android" && items.length === 0) {
     return (

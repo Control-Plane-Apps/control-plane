@@ -4,7 +4,7 @@ import {
   ChartNoAxesColumnIcon,
   CircleCheckIcon,
   EllipsisIcon,
-  SlidersHorizontalIcon,
+  SettingsIcon,
   CommandIcon,
 } from "~/icons";
 import type { ReactNode } from "react";
@@ -43,7 +43,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   return (
     <SidebarHeader
       className={cn(
-        "@container/sidebar-header relative h-12 shrink-0 flex-row items-center px-3 py-0 md:px-0",
+        "@container/sidebar-header relative h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center px-3 py-0 md:px-0",
         isElectron && "drag-region",
       )}
     >
@@ -157,21 +157,23 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   }, [canGoBack, closeMobileSidebar, navigate]);
 
   return (
-    <SidebarMenu className="min-h-12 flex-row flex-nowrap items-center px-2.5 py-1 [&>li]:flex [&>li]:items-center">
+    <SidebarMenu className="h-12 flex-row flex-nowrap items-center gap-1.5 pl-2.5 pr-[8.25px] py-0 [&>li]:flex [&>li]:items-center">
       {currentFooterPage ? (
-        <SidebarMenuItem className="min-w-0 flex-1">
-          <SidebarMenuButton onClick={handleBackClick}>
+        <SidebarMenuItem className="shrink-0">
+          <SidebarMenuButton className="w-auto" onClick={handleBackClick}>
             <ArrowLeftIcon />
             <span>Back</span>
           </SidebarMenuButton>
         </SidebarMenuItem>
       ) : (
         <SidebarUtilityItem
-          icon={<SlidersHorizontalIcon />}
+          icon={<SettingsIcon />}
           label="Settings"
           onClick={handleSettingsClick}
         />
       )}
+      <SidebarMenuItem aria-hidden className="flex-1" />
+      <SidebarUpdatePill />
       <ProviderUsageShortcut />
       <SidebarMenuItem>
         <Menu>
@@ -186,7 +188,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
           >
             <EllipsisIcon />
           </MenuTrigger>
-          <MenuPopup side="top" align="start">
+          <MenuPopup side="top" align="end">
             {children}
             {children ? <MenuSeparator /> : null}
             {pullRequestsSupported ? (
@@ -200,6 +202,10 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
               <ChartNoAxesColumnIcon />
               Usage<MenuShortcut>{usageShortcutLabel}</MenuShortcut>
             </MenuItem>
+            <MenuItem onClick={() => openCommandPalette()}>
+              <CommandIcon />
+              Command palette<MenuShortcut>{paletteShortcut}</MenuShortcut>
+            </MenuItem>
             {onToggleSettledView ? (
               <MenuItem onClick={onToggleSettledView}>
                 <CircleCheckIcon />
@@ -209,30 +215,6 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
             ) : null}
           </MenuPopup>
         </Menu>
-      </SidebarMenuItem>
-      <SidebarUpdatePill />
-      <SidebarMenuItem className="ml-auto">
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                aria-label="Open command palette"
-                onClick={() => openCommandPalette()}
-                className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[0.4375rem] px-2 text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring"
-              />
-            }
-          >
-            {paletteShortcut ? (
-              <kbd className="rounded-[0.3125rem] border border-[var(--border-strong)] px-[0.3125rem] py-px font-sans text-[0.6875rem]">
-                {paletteShortcut}
-              </kbd>
-            ) : (
-              <CommandIcon className="size-4" />
-            )}
-          </TooltipTrigger>
-          <TooltipPopup side="top">Open command palette</TooltipPopup>
-        </Tooltip>
       </SidebarMenuItem>
     </SidebarMenu>
   );

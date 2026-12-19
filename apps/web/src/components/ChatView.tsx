@@ -233,6 +233,13 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+import { DecisionDeckSlot } from "./status/DecisionDeck";
+import { AgentSummary } from "./status/AgentSummary";
+import {
+  agentSummaryChanges,
+  agentSummaryPullRequest,
+  agentSummarySubagents,
+} from "@t3tools/client-runtime/state/projectSummary";
 import { ComposerReplyBar } from "./chat/ComposerReplyBar";
 import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
 import {
@@ -273,6 +280,7 @@ import {
   foldSubagentActivities,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+import { ThreadLoadingLines } from "./chat/ComposerActivityStatus";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
 import {
@@ -485,8 +493,10 @@ import {
   deriveComposerSendState,
   dismissBranchMismatchForSession,
   hasEnvironmentReconnectWarningGraceElapsed,
+  resolveChatConnectionNotice,
   latestTurnStartFailureId,
   scheduleEnvironmentReconnectWarning,
+  resolveEnvironmentUnavailableSubmit,
   hasServerAcknowledgedLocalDispatch,
   isBranchMismatchDismissedForSession,
   shouldDockDraftHeroForSubmission,
@@ -2444,6 +2454,14 @@ export default function ChatView(props: ChatViewProps) {
       connection: activeEnvironment.connection,
     };
   }, [activeEnvironment, activeEnvironmentUnavailable, activeEnvironmentUnavailableLabel]);
+  const chatConnectionNotice =
+    activeEnvironment === null
+      ? null
+      : resolveChatConnectionNotice({
+          phase: activeEnvironmentConnectionPhase,
+          machineLabel: activeEnvironmentUnavailableLabel,
+          reconnectGraceElapsed: reconnectWarningGraceElapsed,
+        });
   const handleReconnectActiveEnvironment = useCallback(
     async (environmentId: EnvironmentId) => {
       const result = await retryEnvironment(environmentId);
@@ -2778,9 +2796,10 @@ export default function ChatView(props: ChatViewProps) {
     // While an update runs, transient connect blips are expected (the server
     // restarts) and the update banner already shows progress. Hard failure
     // phases still surface so the Reconnect action stays reachable.
+    // A plain reconnect shows beside the thread title (chatConnectionNotice),
+    // so the banner only carries the version-skew fold and hard failures.
     const suppressUnavailableBanner =
-      environmentReconnecting &&
-      (updateRunning || (!reconnectingThroughVersionSkew && !reconnectWarningGraceElapsed));
+      environmentReconnecting && (updateRunning || !reconnectingThroughVersionSkew);
     if (activeEnvironmentUnavailableState && unavailableConnection && !suppressUnavailableBanner) {
       if (reconnectingThroughVersionSkew) {
         items.push({
@@ -4797,9 +4816,13 @@ export default function ChatView(props: ChatViewProps) {
   // Overview (Needs you, Working on, Today) is the Assistant's; Status is a
   // coordinator's own board, or in the Assistant a picker over every Project's.
   const overviewSurfaceAvailable = globalAssistantChrome !== null;
+  // Any other agent thread gets its own Summary (changes, pull request, subagents).
+  const agentSummaryAvailable =
+    isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const statusSurfaceAvailable =
-    serverConfig?.environment.capabilities.projectStatus === true &&
-    (statusBoardEnabled || globalAssistantChrome !== null);
+    agentSummaryAvailable ||
+    (serverConfig?.environment.capabilities.projectStatus === true &&
+      (statusBoardEnabled || globalAssistantChrome !== null));
   const addOverviewSurface = useCallback(() => {
     if (activeThreadRef && overviewSurfaceAvailable) {
       useRightPanelStore.getState().open(activeThreadRef, "overview");
@@ -5726,6 +5749,7 @@ export default function ChatView(props: ChatViewProps) {
     activeTimelineAnchorIndexRef.current = null;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(false);
+    setTimelineScrolledUp(false);
     setTimelineAnchor(releaseChatTimelineAnchor);
     requestAnimationFrame(() => {
       void legendListRef.current?.scrollToEnd?.({ animated });
@@ -5986,6 +6010,32 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, []);
 
+  // The caret shows as soon as the user scrolls up at all, not only past the
+  // follow re-arm band. Programmatic offsets (anchoring a new turn, restoring
+  // a position) keep the follow generation, so they never raise it.
+  const [timelineScrolledUp, setTimelineScrolledUp] = useState(false);
+  const onTimelineScrolledUpChange = useCallback((scrolledUp: boolean) => {
+    setTimelineScrolledUp(scrolledUp && liveFollowUserScrollGenerationRef.current === null);
+  }, []);
+  const scrollCaretVisible = showScrollToBottom || timelineScrolledUp;
+  // The caret's dot marks messages that arrived below while it was showing.
+  const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
+  const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
+  const visibleTimelineMessageCount = visibleTimelineMessages.length;
+  useEffect(() => {
+    const baseline = scrollCaretBaselineRef.current;
+    if (!scrollCaretVisible || baseline?.key !== routeThreadKey) {
+      scrollCaretBaselineRef.current = scrollCaretVisible
+        ? { key: routeThreadKey, count: visibleTimelineMessageCount }
+        : null;
+      setScrollCaretHasNewMessages(false);
+      return;
+    }
+    if (visibleTimelineMessageCount > baseline.count) {
+      setScrollCaretHasNewMessages(true);
+    }
+  }, [routeThreadKey, scrollCaretVisible, visibleTimelineMessageCount]);
+
   // Anchored end space intentionally disables LegendList's normal end-follow so
   // the sent message can stay near the top. T3 only owns streaming adjustments
   // during that mode; LegendList owns ordinary end-follow everywhere else.
@@ -6054,6 +6104,7 @@ export default function ChatView(props: ChatViewProps) {
     activeTimelineAnchorIndexRef.current = null;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(!followEnd);
+    setTimelineScrolledUp(false);
     // activeThreadRef resets transitively with the active thread.
   }, [activeThread?.id, routeThreadKey]);
 
@@ -6294,7 +6345,7 @@ export default function ChatView(props: ChatViewProps) {
   useLayoutEffect(() => {
     if (!composerOverlayElement) return;
     publishScrollToEndClearance(composerOverlayHeightRef.current);
-  }, [composerOverlayElement, publishScrollToEndClearance, showScrollToBottom]);
+  }, [composerOverlayElement, publishScrollToEndClearance, scrollCaretVisible]);
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(activeThreadRef);
   const activeThreadReferenceCopyTarget = useMemo(
     () =>
@@ -7851,7 +7902,19 @@ export default function ChatView(props: ChatViewProps) {
       });
       return;
     }
-    if (activeEnvironmentUnavailable) {
+    // While the environment reconnects, the live draft is queued instead of
+    // rejected; queueSendGate flushes it once the environment is back.
+    const environmentUnavailableSubmit = resolveEnvironmentUnavailableSubmit({
+      environmentUnavailable: activeEnvironmentUnavailable,
+      isQueuedMessage: queuedMessage !== undefined,
+      hasDirectAnnotation: directAnnotation !== undefined,
+    });
+    if (environmentUnavailableSubmit === "hold") {
+      notifyDirectAnnotationAttached();
+      return;
+    }
+    const queueUntilReconnected = environmentUnavailableSubmit === "queue";
+    const rejectWhileReconnecting = () => {
       const toastSlot = environmentUnavailableSendToastSlotRef.current;
       environmentUnavailableSendToastSlotRef.current =
         (toastSlot + 1) % ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE;
@@ -7863,8 +7926,7 @@ export default function ChatView(props: ChatViewProps) {
         }),
         id: `chat-send-environment-unavailable:${toastSlot}`,
       });
-      return;
-    }
+    };
     if (activePendingProgress) {
       // A queued message waits until the question is answered; it must not
       // be submitted as the answer.
@@ -7876,11 +7938,19 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const sendCtx = composerRef.current?.getSendContext();
-    if (!sendCtx?.providerAvailable) {
+    // The provider catalog can be missing while reconnecting. A queued draft
+    // checks the provider again when it is flushed.
+    if (!sendCtx || (!sendCtx.providerAvailable && !queueUntilReconnected)) {
       notifyDirectAnnotationAttached();
       return;
     }
     const multipleModelSelections = queuedMessage ? null : sendCtx.multipleModelSelections;
+    // A queued message is sent later with the composer's single model, so a
+    // multiple-model start cannot wait in the queue.
+    if (queueUntilReconnected && multipleModelSelections !== null) {
+      rejectWhileReconnecting();
+      return;
+    }
     if (
       multipleModelSelections !== null &&
       serverConfig?.environment.capabilities.requiredWorktreeBootstrap !== true
@@ -7983,6 +8053,10 @@ export default function ChatView(props: ChatViewProps) {
         ? parseCodexFeedbackCommand(trimmed)
         : null;
     if (feedbackCommand && !queuedMessage && multipleModelSelections === null) {
+      if (queueUntilReconnected) {
+        rejectWhileReconnecting();
+        return;
+      }
       if (!isServerThread || activeThread.session === null) {
         toastManager.add(
           stackedThreadToast({
@@ -8069,6 +8143,11 @@ export default function ChatView(props: ChatViewProps) {
       composerImages.length === 0 &&
       composerFiles.length === 0
     ) {
+      // A plan follow-up answers the plan in place; it is not a queueable turn.
+      if (queueUntilReconnected) {
+        rejectWhileReconnecting();
+        return;
+      }
       const resolvedFollowUp = resolvePlanFollowUpSubmission({
         draftText: promptForSend,
         planMarkdown: activeProposedPlan.planMarkdown,
@@ -8182,9 +8261,10 @@ export default function ChatView(props: ChatViewProps) {
     if (
       !queuedMessage &&
       !directAnnotation &&
-      phase === "running" &&
       activeThreadKey &&
-      (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")
+      (queueUntilReconnected ||
+        (phase === "running" &&
+          (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")))
     ) {
       const queuedPrompt = withReplyHeaders(promptForSend);
       if (composerRef.current?.validateProviderInput(queuedPrompt) === false) {
@@ -8211,6 +8291,16 @@ export default function ChatView(props: ChatViewProps) {
       composerTerminalContextsRef.current = [];
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
+      if (queueUntilReconnected) {
+        toastManager.add({
+          ...stackedThreadToast({
+            type: "info",
+            title: "Message queued",
+            description: "It sends automatically once the environment reconnects.",
+          }),
+          id: "chat-send-queued-until-reconnected",
+        });
+      }
       return;
     }
     const threadIdForSend = activeThread.id;
@@ -10297,6 +10387,15 @@ export default function ChatView(props: ChatViewProps) {
       (globalAssistantChrome?.overview ?? null)
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
+    ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
+      <AgentSummary
+        changes={agentSummaryChanges(gitStatusQuery.data ?? null)}
+        pullRequest={agentSummaryPullRequest(visiblePullRequests)}
+        subagents={agentSummarySubagents(agentPanelModel)}
+        onOpenChanges={isGitRepo ? addDiffSurface : null}
+        onOpenPullRequest={pullRequestsSurfaceAvailable ? addPullRequestsSurface : null}
+        onOpenSubagents={addAgentsSurface}
+      />
     ) : renderedRightPanelSurface?.kind === "status" && activeThreadRef ? (
       <ProjectStatusPanel
         threadRef={activeThreadRef}
@@ -10529,6 +10628,13 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               activeThreadTitle={activeThread.title}
+              connectionNotice={chatConnectionNotice}
+              {...(activeEnvironment
+                ? {
+                    onRetryConnection: () =>
+                      void handleReconnectActiveEnvironment(activeEnvironment.environmentId),
+                  }
+                : {})}
               isServerThread={isServerThread}
               activeProject={activeProject}
               rightPanelOpen={rightPanelOpen}
@@ -10565,8 +10671,8 @@ export default function ChatView(props: ChatViewProps) {
                 </div>
               </div>
             ) : null}
-            {/* Banners overlay the timeline without changing its content height. */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col">
+            {/* Banners sit above the timeline in the flow so they never cover a message. */}
+            <div className="pointer-events-none relative z-20 flex shrink-0 flex-col">
               <ProviderStatusBanner
                 status={visibleProviderStatus}
                 onDismiss={() => setDismissedProviderStatusBannerKey(providerStatusBannerKey)}
@@ -10663,6 +10769,7 @@ export default function ChatView(props: ChatViewProps) {
                   contentInsetEndAdjustment={composerTimelineInset}
                   liveFollowEnabled={!paintOnlyDisplayedTimeline && timelineLiveFollowEnabled}
                   onIsAtEndChange={onIsAtEndChange}
+                  onScrolledUpChange={onTimelineScrolledUpChange}
                   onContentOverflowChange={setTimelineOverflows}
                   onToolOutputCollapsedAtEnd={onToolOutputCollapsedAtEnd}
                   onManualNavigation={cancelTimelineLiveFollowForUserNavigation}
@@ -10699,26 +10806,38 @@ export default function ChatView(props: ChatViewProps) {
                 />,
               )}
 
-              {/* scroll to end pill — shown when user has scrolled away from the live edge */}
-              {showScrollToBottom && (
+              {/* Loading lines fill the chat until a thread with nothing cached loads. */}
+              {threadSyncPhase !== null &&
+              !activeEnvironmentUnavailable &&
+              displayedTimeline.entries.length === 0 ? (
+                <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
+                  <ThreadLoadingLines phase={threadSyncPhase} />
+                </div>
+              ) : null}
+              {/* Scroll caret: shown once the user scrolls up at all; the dot marks new messages below. */}
+              {scrollCaretVisible && (
                 <div
                   className="pointer-events-none absolute left-1/2 z-30 flex -translate-x-1/2 justify-center py-1.5"
                   style={{ bottom: scrollToEndClearance + 4 }}
                 >
-                  <Button
-                    aria-label="Scroll to end"
+                  <button
+                    type="button"
+                    data-chat-scroll-caret="true"
+                    aria-label={
+                      scrollCaretHasNewMessages ? "New messages, scroll to end" : "Scroll to end"
+                    }
                     onPointerDown={(event) => event.preventDefault()}
                     onClick={() => {
                       composerRef.current?.restoreAfterTimelineReachedEnd();
                       scrollToEnd(true);
                     }}
-                    className="pointer-events-auto gap-1.5 rounded-full px-3 text-muted-foreground hover:text-foreground"
-                    size="xs"
-                    variant="glass"
+                    className="chat-scroll-caret pointer-events-auto relative flex size-9 items-center justify-center rounded-full text-foreground"
                   >
-                    <ChevronDownIcon className="size-3.5" />
-                    Scroll to end
-                  </Button>
+                    <ChevronDownIcon className="size-[18px]" strokeWidth={1.75} />
+                    {scrollCaretHasNewMessages ? (
+                      <span aria-hidden="true" className="chat-scroll-caret-dot" />
+                    ) : null}
+                  </button>
                 </div>
               )}
             </div>
@@ -10762,6 +10881,7 @@ export default function ChatView(props: ChatViewProps) {
                       </div>
                     </div>
                   ) : null}
+                  <DecisionDeckSlot className="pb-2.5" />
                   <div
                     className="relative"
                     style={
@@ -10879,6 +10999,7 @@ export default function ChatView(props: ChatViewProps) {
                                 : undefined
                             }
                             environmentUnavailable={activeEnvironmentUnavailableState}
+                            environmentReconnectGraceElapsed={reconnectWarningGraceElapsed}
                             activePendingApproval={activePendingApproval}
                             pendingApprovals={pendingApprovals}
                             pendingUserInputs={pendingUserInputs}

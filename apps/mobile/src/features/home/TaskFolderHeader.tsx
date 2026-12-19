@@ -1,6 +1,5 @@
 import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
 import { memo, useMemo } from "react";
 import { Pressable, View } from "react-native";
 
@@ -8,14 +7,13 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPillMenu } from "../../components/ControlPill";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
-import { scopedProjectKey } from "../../lib/scopedEntities";
-import { buildTaskFolderMenu, resolveTaskFolderMenuAction } from "../projects/projectMenus";
+import { buildTaskFolderMenu } from "../projects/projectMenus";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 
 // Fork-owned. A Tasks folder (workspace) header in the Home list. Same look as
 // the grouped list's folder header it replaces: favicon, title, count and a
 // trailing "+", plus the rolled-up dot while collapsed. Long-press offers New
-// thread and Convert to Project….
+// thread.
 
 // iOS drops a menu's className, so the menu takes the toggle's flex slot by style.
 const MENU_SLOT_STYLE = { flex: 1, minWidth: 0 } as const;
@@ -38,15 +36,10 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
   readonly isFirst: boolean;
   /** Where the "+" starts a thread; null hides it and the long-press menu. */
   readonly newThreadTarget: EnvironmentProject | null;
-  /** The folder's checkouts; Convert offers those on `convertEnvironmentIds`. */
-  readonly members: ReadonlyArray<EnvironmentProject>;
-  readonly convertEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly environmentLabelFor: (environmentId: EnvironmentId) => string | null;
   readonly onToggle: (collapseKey: string) => void;
   readonly onNewThread: (project: EnvironmentProject) => void;
-  readonly onConvert: (project: EnvironmentProject) => void;
 }) {
-  const { newThreadTarget, members, convertEnvironmentIds, environmentLabelFor } = props;
+  const { newThreadTarget } = props;
   const compact = props.pane === "screen";
   const dotColor = props.collapsed ? rollupDotColor(props.rollup) : null;
   const statusLabel = props.collapsed ? rollupDotLabel(props.rollup) : null;
@@ -59,26 +52,9 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
     paddingBottom: compact ? 12 : 8,
   };
 
-  const menuMembers = useMemo(
-    () =>
-      members.map((member) => ({
-        key: scopedProjectKey(member.environmentId, member.id),
-        title: member.title,
-        workspaceRoot: member.workspaceRoot,
-        environmentLabel: environmentLabelFor(member.environmentId),
-        project: member,
-      })),
-    [environmentLabelFor, members],
-  );
   const menu = useMemo(
-    () =>
-      newThreadTarget === null
-        ? null
-        : buildTaskFolderMenu({
-            members: menuMembers,
-            canConvert: (member) => convertEnvironmentIds.has(member.project.environmentId),
-          }),
-    [convertEnvironmentIds, menuMembers, newThreadTarget],
+    () => (newThreadTarget === null ? null : buildTaskFolderMenu()),
+    [newThreadTarget],
   );
 
   const grouped = props.grouped === true && compact;
@@ -153,9 +129,7 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
       <ControlPillMenu
         actions={menu}
         onPressAction={({ nativeEvent }) => {
-          const selection = resolveTaskFolderMenuAction(menuMembers, nativeEvent.event);
-          if (selection?.kind === "new-thread") props.onNewThread(newThreadTarget);
-          if (selection?.kind === "convert") props.onConvert(selection.member.project);
+          if (nativeEvent.event === "new-thread") props.onNewThread(newThreadTarget);
         }}
         shouldOpenOnLongPress
       >
@@ -226,9 +200,7 @@ export const TaskFolderHeader = memo(function TaskFolderHeader(props: {
         <ControlPillMenu
           actions={menu}
           onPressAction={({ nativeEvent }) => {
-            const selection = resolveTaskFolderMenuAction(menuMembers, nativeEvent.event);
-            if (selection?.kind === "new-thread") props.onNewThread(newThreadTarget);
-            if (selection?.kind === "convert") props.onConvert(selection.member.project);
+            if (nativeEvent.event === "new-thread") props.onNewThread(newThreadTarget);
           }}
           shouldOpenOnLongPress
           style={MENU_SLOT_STYLE}

@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { PillNotice } from "../../components/PillNotice";
 import { cn } from "../../lib/cn";
 
 // Fork-owned. Small pieces shared by the Tasks and Status screens.
@@ -83,6 +84,7 @@ export function useTaskPalette(): TaskPalette {
   const card = colorOf(useResolveClassNames("bg-card"), "backgroundColor");
   const ink = colorOf(useResolveClassNames("bg-foreground"), "backgroundColor");
   const paper = colorOf(useResolveClassNames("text-screen"), "color");
+  const danger = colorOf(useResolveClassNames("text-danger-foreground"), "color");
   return {
     accent: primary,
     accentForeground: onPrimary,
@@ -91,7 +93,7 @@ export function useTaskPalette(): TaskPalette {
     done: success,
     doneText: success,
     queued: tertiary,
-    overdue: primary,
+    overdue: danger,
     warningSurface,
     warningBorder,
     warningText,
@@ -119,7 +121,6 @@ export function TaskCheckbox(props: {
   readonly disabled?: boolean;
 }) {
   const palette = useTaskPalette();
-  const round = props.selecting === true;
   return (
     <Pressable
       accessibilityRole="checkbox"
@@ -133,9 +134,9 @@ export function TaskCheckbox(props: {
     >
       <View
         style={{
-          width: 22,
-          height: 22,
-          borderRadius: round ? 11 : 6,
+          width: 24,
+          height: 24,
+          borderRadius: 12,
           borderWidth: props.checked ? 0 : 1.5,
           borderStyle: props.proposed ? "dashed" : "solid",
           borderColor: props.proposed ? palette.dashed : palette.checkboxBorder,
@@ -272,7 +273,6 @@ export function UndoBanner(props: {
   readonly bottomOffset?: number;
   readonly inline?: boolean;
 }) {
-  const palette = useTaskPalette();
   const insets = useSafeAreaInsets();
   if (props.notice === null) return null;
   const notice = props.notice;
@@ -284,58 +284,17 @@ export function UndoBanner(props: {
       pointerEvents="box-none"
       style={
         props.inline
-          ? undefined
+          ? { alignItems: "center" }
           : {
               position: "absolute",
-              left: 16,
-              right: 16,
+              left: 20,
+              right: 20,
               bottom: (props.bottomOffset ?? 0) + Math.max(insets.bottom, 12) + 8,
+              alignItems: "center",
             }
       }
     >
-      <View
-        accessibilityLiveRegion="polite"
-        style={{
-          backgroundColor: palette.accent,
-          borderRadius: 14,
-          minHeight: 48,
-          paddingLeft: 16,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-          shadowColor: palette.shadow,
-          shadowOpacity: 0.18,
-          shadowRadius: 12,
-          shadowOffset: { width: 0, height: 4 },
-        }}
-      >
-        <SymbolView
-          name={symbol("checkmark.circle")}
-          size={17}
-          tintColor={palette.accentForeground}
-          type="monochrome"
-        />
-        <Text
-          className="flex-1 text-[15px]"
-          style={{ color: palette.accentForeground }}
-          numberOfLines={1}
-        >
-          {notice.text}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Undo"
-          onPress={() => {
-            notice.onUndo();
-            props.onDismiss();
-          }}
-          className="h-12 justify-center px-4"
-        >
-          <Text className="text-[15px] font-t3-bold" style={{ color: palette.accentForeground }}>
-            Undo
-          </Text>
-        </Pressable>
-      </View>
+      <PillNotice text={notice.text} onUndo={notice.onUndo} onDismiss={props.onDismiss} />
     </Animated.View>
   );
 }

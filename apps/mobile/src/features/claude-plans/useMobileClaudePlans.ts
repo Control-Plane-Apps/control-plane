@@ -14,9 +14,11 @@ import { environmentServerConfigsAtom } from "../../state/server";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { Alert } from "react-native";
+import { showPillNotice } from "../../components/PillNotice";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { isIPhone } from "../../lib/isIPhone";
 import { useServerConfigs } from "../../state/entities";
+import { showAccountSwitchToast } from "./accountSwitchToast";
 import { findPlanTarget, MobilePlanSelection, planInput } from "./mobileClaudePlans";
 
 const selections = Atom.family((_key: string) => Atom.make(() => new MobilePlanSelection()));
@@ -68,7 +70,7 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
   );
 
   const accounts = state?.accounts ?? target?.accounts ?? [];
-  async function change(input: SetClaudePlanInput, undo = false) {
+  async function change(input: SetClaudePlanInput, undo = false, quiet = false) {
     try {
       const result = await selection.change(
         input,
@@ -76,19 +78,23 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
         read,
       );
       if (!result || undo) return;
+      if (quiet) {
+        const label =
+          result.state.accounts.find((a) => a.id === result.state[input.role].accountId)?.label ??
+          "Default";
+        showAccountSwitchToast({
+          message: `Now using Claude ${label}`,
+          undo: () => void change(result.undo, true),
+        });
+        return;
+      }
       const current = result.state;
       const role = input.role;
-      const other = role === "projects" ? "assistant" : "projects";
       const label = (choice: ClaudePlanRole) =>
         current.accounts.find((a) => a.id === current[choice].accountId)?.label ?? "Default";
-      const machines = current.machines.filter((m) => m.role === role);
-      const switched = machines.filter((m) => m.status === "switched").length;
-      Alert.alert(
-        role === "projects"
-          ? `Projects now use ${label(role)}`
-          : `Assistant now uses ${label(role)}`,
-        `${other === "assistant" ? "Assistant stays" : "Projects stay"} on ${label(other)}. ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched.`,
-        [{ text: "Undo", onPress: () => void change(result.undo, true) }, { text: "Done" }],
+      showPillNotice(
+        role === "projects" ? `Now using ${label(role)}` : `Assistant now uses ${label(role)}`,
+        () => void change(result.undo, true),
       );
     } catch (failure) {
       Alert.alert(
@@ -97,7 +103,11 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
       );
     }
   }
-  function choose(role: ClaudePlanRole, accountId: string) {
+  /**
+   * Switches the plan behind one role. `quiet` confirms with the Undo toast
+   * instead of the alert that names every machine.
+   */
+  function choose(role: ClaudePlanRole, accountId: string, quiet = false) {
     if (pending) return;
     if (!state || !hasOwner) {
       Alert.alert(
@@ -109,7 +119,7 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
       );
       void selection.refresh(read);
     } else if (state[role].accountId !== accountId) {
-      void change(planInput(state, role, accountId));
+      void change(planInput(state, role, accountId), false, quiet);
     }
   }
   return {

@@ -8,7 +8,10 @@ import {
   favoritesFirst,
   modelFavoriteKey,
   modelMatchesCatalogQuery,
-  pendingModelAfterPress,
+  displayModelLabel,
+  effortStopIndex,
+  nearestEffortStop,
+  phoneModelCatalog,
   toggleModelFavorite,
 } from "./thread-settings-sheet-state";
 
@@ -110,40 +113,6 @@ describe("thread settings sheet state", () => {
     );
   });
 
-  it("clears staging when the applied model is pressed", () => {
-    expect(
-      pendingModelAfterPress({
-        current: modelOption("gpt-next"),
-        pressed: modelOption("gpt-current"),
-        pressedIsApplied: true,
-      }),
-    ).toBeNull();
-  });
-
-  it("preserves staged options when the highlighted model is pressed again", () => {
-    const pending = modelOption("gpt-next", [{ id: "effort", value: "high" }]);
-
-    expect(
-      pendingModelAfterPress({
-        current: pending,
-        pressed: modelOption("gpt-next"),
-        pressedIsApplied: false,
-      }),
-    ).toBe(pending);
-  });
-
-  it("stages a different model", () => {
-    const pressed = modelOption("gpt-other");
-
-    expect(
-      pendingModelAfterPress({
-        current: modelOption("gpt-next"),
-        pressed,
-        pressedIsApplied: false,
-      }),
-    ).toBe(pressed);
-  });
-
   it("cannot save a staged model after sign-out removes it from the catalog", () => {
     const pending = modelOption("gemini-native");
     const group = { providerKey: "codex", providerLabel: "Codex", models: [pending] };
@@ -158,5 +127,89 @@ describe("thread settings sheet state", () => {
         },
       ]),
     ).toBe(false);
+  });
+});
+
+function driverModel(driver: string, model: string, patch: Partial<ModelOption> = {}): ModelOption {
+  return {
+    ...modelOption(model),
+    key: `${driver}:${model}`,
+    providerKey: driver,
+    providerLabel: driver,
+    providerDriver: driver,
+    ...patch,
+  };
+}
+
+describe("phone model catalog", () => {
+  const claude = {
+    providerKey: "claudeAgent",
+    providerLabel: "Claude",
+    models: [
+      driverModel("claudeAgent", "opus", { label: "Claude Opus 5.5" }),
+      driverModel("claudeAgent", "old", { label: "Claude Old", isLegacy: true }),
+    ],
+  };
+  const router = {
+    providerKey: "openrouter",
+    providerLabel: "OpenRouter",
+    models: [
+      driverModel("opencode", "a", { label: "Opus 5.5" }),
+      driverModel("opencode", "b", { label: "Llama" }),
+    ],
+  };
+  const labels = (rows: ReturnType<typeof phoneModelCatalog>) => rows.map((row) => row.option.key);
+
+  it("shows everyday models and hides legacy and secondary catalogs until searched", () => {
+    expect(
+      labels(
+        phoneModelCatalog({
+          groups: [claude, router],
+          appliedKey: "claudeAgent:opus",
+          favoriteKeys: new Set(),
+          query: "",
+        }),
+      ),
+    ).toEqual(["claudeAgent:opus"]);
+    expect(
+      labels(
+        phoneModelCatalog({
+          groups: [claude, router],
+          appliedKey: "claudeAgent:opus",
+          favoriteKeys: new Set(),
+          query: "o",
+        }),
+      ),
+    ).toEqual(["claudeAgent:opus", "claudeAgent:old", "opencode:a", "opencode:b"]);
+  });
+
+  it("pins favorites first and names providers when short labels repeat", () => {
+    const rows = phoneModelCatalog({
+      groups: [claude, router],
+      appliedKey: null,
+      favoriteKeys: new Set(["opencode:a"]),
+      query: "",
+    });
+    expect(labels(rows)).toEqual(["opencode:a", "claudeAgent:opus"]);
+    expect(rows.map((row) => row.showProvider)).toEqual([true, true]);
+    expect(displayModelLabel("Claude Opus 5.5")).toBe("Opus 5.5");
+  });
+});
+
+describe("effort slider", () => {
+  const choices = [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }];
+
+  it("places the thumb on the chosen stop", () => {
+    expect(effortStopIndex(choices, "high")).toBe(2);
+    expect(effortStopIndex(choices, "ultrathink")).toBe(0);
+  });
+
+  it("snaps a touch to the nearest stop and clamps at the ends", () => {
+    const track = { start: 37, end: 305, count: 4 };
+    expect(nearestEffortStop({ ...track, x: 37 })).toBe(0);
+    expect(nearestEffortStop({ ...track, x: 140 })).toBe(1);
+    expect(nearestEffortStop({ ...track, x: 230 })).toBe(2);
+    expect(nearestEffortStop({ ...track, x: 400 })).toBe(3);
+    expect(nearestEffortStop({ ...track, x: -10 })).toBe(0);
   });
 });

@@ -1,29 +1,21 @@
+/* Flat shell: the main column sits directly on the surface beside the
+   sidebar's hairline. An inline preview panel is split off by a hairline too. */
 @media (min-width: 768px) {
   .workbench-panes {
-    padding: var(--gap) var(--gap) var(--gap) 0;
-    background: var(--canvas);
-    --workspace-controls-top: var(--gap);
-  }
-
-  [data-sidebar-state="collapsed"] .workbench-panes {
-    padding: 44px var(--gap) var(--gap);
-    --workspace-controls-top: 44px;
-    --workspace-titlebar-content-left: 18px;
+    background: var(--surface);
+    --workspace-controls-top: 0px;
   }
 
   .workbench-panes > [data-chat-column-maximized-away="false"],
   .workbench-panes > [data-preview-panel-mode="inline"][data-preview-panel-open="true"] {
     --background: var(--surface);
     background: var(--surface);
-    border: var(--panel-border);
-    border-radius: var(--r-panel);
-    box-shadow: var(--panel-shadow);
   }
 
   .workbench-panes
     > [data-chat-column-maximized-away="false"]
     + [data-preview-panel-mode="inline"][data-preview-panel-open="true"] {
-    margin-left: var(--gap);
+    border-left: 1px solid var(--border);
   }
 
   .workbench-panes > [data-preview-panel-open="false"] {

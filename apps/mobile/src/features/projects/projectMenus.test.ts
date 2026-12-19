@@ -11,7 +11,6 @@ import {
   matchesProjectName,
   resolveAgentRowState,
   resolveAgentSwipeActions,
-  resolveTaskFolderMenuAction,
 } from "./projectMenus";
 
 const PRESETS: MenuAction[] = [
@@ -40,14 +39,7 @@ const find = (actions: readonly MenuAction[], id: string) =>
 describe("buildProjectRowMenu", () => {
   it("lists New agent, then the desktop Project menu without Open folder", () => {
     const menu = buildProjectRowMenu(false);
-    expect(ids(menu)).toEqual([
-      "new-agent",
-      "rename",
-      "settings",
-      "archive",
-      "move-to-tasks",
-      "delete",
-    ]);
+    expect(ids(menu)).toEqual(["new-agent", "rename", "settings", "archive", "delete"]);
     expect(find(menu, "delete")?.attributes?.destructive).toBe(true);
     expect(menu.every((action) => isProjectRowMenuAction(action.id ?? ""))).toBe(true);
     expect(isProjectRowMenuAction("open-folder")).toBe(false);
@@ -233,54 +225,7 @@ describe("matchesProjectName", () => {
 });
 
 describe("buildTaskFolderMenu", () => {
-  const website = {
-    key: "mac:website",
-    title: "website",
-    workspaceRoot: "/Users/n/code/website",
-    environmentLabel: "MacBook",
-    supportsProjects: true,
-  };
-  const mini = {
-    key: "mini:website",
-    title: "website",
-    workspaceRoot: "/Users/n/website",
-    environmentLabel: "Mac mini",
-    supportsProjects: false,
-  };
-  const canConvert = (member: { readonly supportsProjects: boolean }) => member.supportsProjects;
-
-  it("offers New thread and Convert to Project… for a folder that can convert", () => {
-    const menu = buildTaskFolderMenu({ members: [website], canConvert });
-    expect(ids(menu)).toEqual(["new-thread", "convert"]);
-    expect(find(menu, "convert")?.title).toBe("Convert to Project…");
-    expect(find(menu, "convert")?.subactions).toBeUndefined();
-    expect(resolveTaskFolderMenuAction([website], "convert")).toEqual({
-      kind: "convert",
-      member: website,
-    });
-  });
-
-  it("offers only New thread when no checkout's environment supports Projects", () => {
-    expect(ids(buildTaskFolderMenu({ members: [mini], canConvert }))).toEqual(["new-thread"]);
-    expect(find(buildTaskFolderMenu({ members: [mini], canConvert }), "workspace-settings")).toBe(
-      undefined,
-    );
-  });
-
-  it("lists a grouped folder's convertible checkouts, since Convert moves one", () => {
-    const menu = buildTaskFolderMenu({ members: [website, mini], canConvert });
-    expect(find(menu, "convert")?.subactions).toEqual([
-      { id: "convert:mac:website", title: "MacBook: /Users/n/code/website" },
-    ]);
-    expect(resolveTaskFolderMenuAction([website, mini], "convert:mac:website")).toEqual({
-      kind: "convert",
-      member: website,
-    });
-    // The grouped parent item is only a submenu.
-    expect(resolveTaskFolderMenuAction([website, mini], "convert")).toBeNull();
-    expect(resolveTaskFolderMenuAction([website, mini], "new-thread")).toEqual({
-      kind: "new-thread",
-    });
-    expect(resolveTaskFolderMenuAction([website, mini], "convert:gone")).toBeNull();
+  it("offers only New thread", () => {
+    expect(ids(buildTaskFolderMenu())).toEqual(["new-thread"]);
   });
 });

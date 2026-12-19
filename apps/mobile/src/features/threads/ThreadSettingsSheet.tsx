@@ -6,14 +6,10 @@ import type {
   ProviderOptionSelection,
   RuntimeMode,
 } from "@t3tools/contracts";
-import type { LegendListRenderItemProps } from "@legendapp/list/react-native";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { AnimatedLegendList } from "@legendapp/list/reanimated";
-import { HeaderHeightContext } from "@react-navigation/elements";
 import {
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
-  getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
 import { useNavigation, useRoute, type RouteProp } from "@react-navigation/native";
 import {
@@ -26,22 +22,33 @@ import {
   createContext,
   use,
   useCallback,
-  useEffect,
   useMemo,
+  useRef,
   useState,
+  useEffect,
+  useLayoutEffect,
   type ReactNode,
 } from "react";
-import { Alert, Platform, Pressable, ScrollView, TextInput, View } from "react-native";
-import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanimated";
+import {
+  Alert,
+  FlatList,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  TextInput,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text } from "../../components/AppText";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
-import { MaterialButton } from "../../components/MaterialButton";
-import { MaterialIconButton } from "../../components/MaterialIconButton";
 import { MaterialRadioIndicator } from "../../components/MaterialRadioIndicator";
-import { ProviderIcon } from "../../components/ProviderIcon";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
@@ -49,251 +56,46 @@ import { applyProviderOptionSelection } from "../../lib/providerOptions";
 import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import type { Preferences } from "../../persistence/mobile-preferences";
-import {
-  NativeHeaderToolbar,
-  NativeStackScreenOptions,
-  nativeHeaderScrollEdgeEffects,
-} from "../../native/StackHeader";
-import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
+import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { serverEnvironment } from "../../state/server";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useNewTaskFlow } from "./new-task-flow-provider";
 import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import {
   createProviderCatalogRefreshRunner,
   providerCatalogRefreshError,
 } from "./provider-catalog-refresh";
-import {
-  createNativeMailSearchToolbarItem,
-  NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET,
-  NATIVE_MAIL_SEARCH_TOOLBAR_SUPPORTED,
-} from "../layout/native-mail-search-toolbar";
 import { RUNTIME_MODE_CHOICES, selectableChoices } from "./thread-settings-options";
 import {
   canCommitPendingModel,
-  favoritesFirst,
+  displayModelLabel,
+  effortStopIndex,
   modelFavoriteKey,
-  modelMatchesCatalogQuery,
-  pendingModelAfterPress,
-  providerSectionIsCollapsed,
+  nearestEffortStop,
+  phoneModelCatalog,
   toggleModelFavorite,
 } from "./thread-settings-sheet-state";
 
 /**
- * Everyday harnesses start expanded; every other provider (OpenRouter catalogs
- * and friends) starts folded so a 300-model catalog cannot bury the list. All
- * provider headers remain user-collapsible.
+ * The sheet opens on the effort page at about half height (Phone-Effort) and
+ * can be dragged up; the model list (Phone-Model) and the remaining settings
+ * push inside it. Used by both sheet routes in Stack.tsx.
  */
-const PRIMARY_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
-  "claudeAgent",
-  "codex",
-  "antigravity",
-]);
-/**
- * Keep measured row changes stable, but let catalog mutations use the list's
- * native bounds so a filtered catalog that underflows returns to the top.
- */
-const THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION = {
-  data: false,
-  size: true,
-} as const;
-const THREAD_SETTINGS_CATALOG_LAYOUT_TRANSITION = LinearTransition.duration(180);
-const THREAD_SETTINGS_CATALOG_ENTER_TRANSITION = FadeIn.duration(140);
-const THREAD_SETTINGS_CATALOG_EXIT_TRANSITION = FadeOut.duration(120);
-const THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION = LinearTransition.duration(180);
-const THREAD_SETTINGS_OPTION_ENTER_TRANSITION = FadeIn.duration(140);
-const THREAD_SETTINGS_OPTION_EXIT_TRANSITION = FadeOut.duration(100);
-const THREAD_SETTINGS_HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(
-  Platform.OS,
-  Platform.Version,
-);
+export const THREAD_SETTINGS_SHEET_DETENTS = [0.45, 1];
+
 const EMPTY_MODEL_FAVORITES: ReadonlyArray<{
   readonly provider: ProviderInstanceId;
   readonly model: string;
 }> = [];
-const FAVORITES_PROVIDER_FILTER = "@favorites";
-function ModelRow(props: {
-  readonly option: ModelOption;
-  readonly selected: boolean;
-  readonly onPress: () => void;
-  readonly isFavorite: boolean;
-  readonly favoritesLoaded: boolean;
-  readonly onToggleFavorite: () => void;
-  readonly isFirst: boolean;
-  readonly isLast: boolean;
-}) {
-  const selectedMaterialRow = Platform.OS === "android" && props.selected;
-  return (
-    <View
-      style={Platform.OS === "android" ? { minHeight: 56 } : undefined}
-      className={cn(
-        "mx-4 min-h-11 flex-row items-center gap-2 bg-card px-4",
-        selectedMaterialRow && "bg-thread-selected",
-        props.isFirst && "rounded-t-2xl",
-        props.isLast ? "rounded-b-2xl" : "border-b border-border-subtle",
-      )}
-    >
-      <Pressable
-        accessibilityLabel={[props.option.label, props.option.subtitle].filter(Boolean).join(", ")}
-        accessibilityRole="radio"
-        accessibilityState={{
-          checked: props.selected,
-          disabled: props.option.isUnavailable === true,
-        }}
-        className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 active:opacity-70"
-        disabled={props.option.isUnavailable}
-        onPress={props.onPress}
-      >
-        {Platform.OS === "android" ? <MaterialRadioIndicator selected={props.selected} /> : null}
-        <View className="min-w-0 flex-1">
-          <View className="flex-row items-center gap-2">
-            <Text
-              className="min-w-0 shrink text-base font-t3-medium text-foreground"
-              numberOfLines={Platform.OS === "android" ? 2 : 1}
-            >
-              {props.option.label}
-            </Text>
-            {props.option.isDefault ? (
-              <View className="rounded-md bg-subtle-strong px-1.5 py-0.5">
-                <Text className="text-3xs font-t3-bold text-foreground-muted">Default</Text>
-              </View>
-            ) : null}
-            {props.option.isLegacy ? (
-              <View className="rounded-md bg-subtle px-1.5 py-0.5">
-                <Text className="text-3xs font-t3-bold text-foreground-muted">Legacy</Text>
-              </View>
-            ) : null}
-            {props.option.isUnavailable ? (
-              <Text className="text-xs text-foreground">Unavailable</Text>
-            ) : null}
-          </View>
-          {props.option.subtitle ? (
-            <Text
-              className="text-xs text-foreground-muted"
-              numberOfLines={Platform.OS === "android" ? 2 : 1}
-            >
-              {props.option.subtitle}
-            </Text>
-          ) : null}
-        </View>
-        {props.selected && Platform.OS !== "android" ? (
-          <SymbolView
-            name="checkmark"
-            size={16}
-            tintColorClassName="accent-icon"
-            type="monochrome"
-            weight="semibold"
-          />
-        ) : null}
-      </Pressable>
-      <Pressable
-        accessibilityLabel={`${props.isFavorite ? "Remove from" : "Add to"} favorites: ${
-          props.option.providerLabel
-        }, ${props.option.label}`}
-        accessibilityRole="button"
-        accessibilityState={{ disabled: !props.favoritesLoaded, selected: props.isFavorite }}
-        className="min-h-11 min-w-11 items-center justify-center"
-        disabled={!props.favoritesLoaded}
-        onPress={props.onToggleFavorite}
-      >
-        <SymbolView
-          name={props.isFavorite ? "star.fill" : "star"}
-          size={18}
-          tintColorClassName={props.isFavorite ? "accent-icon" : "accent-icon-subtle"}
-          type="monochrome"
-        />
-      </Pressable>
-    </View>
-  );
-}
+const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set(["reasoningEffort", "effort"]);
+const FAST_MODE_OPTION_ID = "fastMode";
 
-/** Provider catalog header with its harness logo and disclosure state. */
-function ProviderHeader(props: {
-  readonly driver: string | undefined;
-  readonly label: string;
-  readonly collapsible: boolean;
-  readonly collapsed: boolean;
-  readonly modelCount: number;
-  readonly onToggle: () => void;
-}) {
-  const content = (
-    <>
-      <ProviderIcon provider={props.driver} size={15} />
-      <Text className="text-sm font-t3-medium text-foreground-muted">{props.label}</Text>
-      {props.collapsible ? (
-        <>
-          <View className="flex-1" />
-          {props.collapsed ? (
-            <Text className="text-2xs font-t3-medium text-foreground-muted">
-              {props.modelCount}
-            </Text>
-          ) : null}
-          <SymbolView
-            name={props.collapsed ? "chevron.down" : "chevron.up"}
-            size={12}
-            tintColorClassName="accent-icon-subtle"
-            type="monochrome"
-          />
-        </>
-      ) : null}
-    </>
-  );
-
-  if (props.collapsible) {
-    return (
-      <Pressable
-        accessibilityLabel={`${props.label}, ${props.modelCount} models`}
-        accessibilityRole="button"
-        accessibilityState={{ expanded: !props.collapsed }}
-        className="mx-4 mt-1 min-h-11 flex-row items-center gap-2 rounded-xl px-1 pt-2 active:opacity-60"
-        onPress={props.onToggle}
-        style={Platform.OS === "android" ? { minHeight: 48 } : undefined}
-      >
-        {content}
-      </Pressable>
-    );
-  }
-
-  return (
-    <View accessibilityRole="header" className="mx-4 min-h-9 flex-row items-center gap-2 px-1 pt-1">
-      {content}
-    </View>
-  );
-}
-
-/** Compact row that opens a single-choice submenu panel. */
-function DisclosureRow(props: {
-  readonly label: string;
-  readonly value: string | undefined;
-  readonly onPress: () => void;
-  readonly isLast?: boolean;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={props.onPress}
-      style={Platform.OS === "android" ? { minHeight: 56 } : undefined}
-      className={cn(
-        "min-h-11 flex-row items-center gap-2 bg-card px-4 py-2 active:bg-subtle",
-        !props.isLast && "border-b border-border-subtle",
-      )}
-    >
-      <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
-      <View className="flex-1" />
-      {props.value ? (
-        <Text className="text-sm text-foreground-muted" numberOfLines={1}>
-          {props.value}
-        </Text>
-      ) : null}
-      <SymbolView
-        name="chevron.right"
-        size={12}
-        tintColorClassName="accent-icon-subtle"
-        type="monochrome"
-      />
-    </Pressable>
-  );
+/** Blue of the effort level and slider fill (Phone-Effort). */
+function useEffortAccent(): string {
+  const { themeAppearance } = useAppearancePreferences();
+  return themeAppearance === "dark" ? "#3b8ff5" : "#2f86f3";
 }
 
 /** Single option inside a submenu panel. */
@@ -336,6 +138,40 @@ function ChoiceRow(props: {
   );
 }
 
+/** Compact row that opens a single-choice submenu panel. */
+function DisclosureRow(props: {
+  readonly label: string;
+  readonly value: string | undefined;
+  readonly onPress: () => void;
+  readonly isLast?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={props.onPress}
+      style={Platform.OS === "android" ? { minHeight: 56 } : undefined}
+      className={cn(
+        "min-h-12 flex-row items-center gap-2 bg-card px-4 py-2 active:bg-subtle",
+        !props.isLast && "border-b border-border-subtle",
+      )}
+    >
+      <Text className="text-base text-foreground">{props.label}</Text>
+      <View className="flex-1" />
+      {props.value ? (
+        <Text className="text-base text-foreground-muted" numberOfLines={1}>
+          {props.value}
+        </Text>
+      ) : null}
+      <SymbolView
+        name="chevron.right"
+        size={12}
+        tintColorClassName="accent-icon-subtle"
+        type="monochrome"
+      />
+    </Pressable>
+  );
+}
+
 function SwitchRow(props: {
   readonly label: string;
   readonly value: boolean;
@@ -345,16 +181,50 @@ function SwitchRow(props: {
   return (
     <View
       className={cn(
-        "min-h-11 flex-row items-center justify-between bg-card px-4 py-1",
+        "min-h-12 flex-row items-center justify-between bg-card px-4 py-1",
         !props.isLast && "border-b border-border-subtle",
       )}
     >
-      <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
+      <Text className="text-base text-foreground">{props.label}</Text>
       <ThemedSwitch
         accessibilityLabel={props.label}
         onValueChange={props.onValueChange}
         value={props.value}
       />
+    </View>
+  );
+}
+
+/** Round 44pt header button used by the sheet pages (Phone-Model). */
+function SheetCircleButton(props: {
+  readonly accessibilityLabel: string;
+  readonly icon: "close";
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.accessibilityLabel}
+      className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
+      onPress={props.onPress}
+    >
+      <AppGlyph name={props.icon} size={20} colorClassName="accent-icon" />
+    </Pressable>
+  );
+}
+
+function SheetHeader(props: { readonly title: string; readonly left?: ReactNode }) {
+  return (
+    <View className="h-11 flex-row items-center px-4">
+      <View className="w-11">{props.left}</View>
+      <Text
+        accessibilityRole="header"
+        className="flex-1 text-center text-row font-t3-semibold text-foreground"
+        numberOfLines={1}
+      >
+        {props.title}
+      </Text>
+      <View className="w-11" />
     </View>
   );
 }
@@ -420,37 +290,30 @@ export function useExistingThreadSettingsRoutePresentation() {
 type ThreadSettingsSessionValue = {
   readonly machineLabel: string | null;
   readonly environmentId: EnvironmentId | null;
-  readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
+  readonly selectedModel: ModelSelection | null;
+  readonly appliedModel: ModelOption | null;
   readonly favoriteKeys: ReadonlySet<string>;
   readonly favoritesLoaded: boolean;
   readonly toggleFavorite: (option: ModelOption) => void;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
-  readonly displayedDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
-  readonly providerExpansionOverrides: ReadonlySet<string>;
-  readonly hasLegacyModels: boolean;
-  readonly pendingModel: ModelOption | null;
-  readonly providerFilter: string | null;
-  readonly searchQuery: string;
-  readonly showLegacy: boolean;
+  readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly applyOptionChange: (id: string, value: string | boolean) => void;
-  readonly commitPendingModel: () => boolean;
-  readonly isApplied: (option: ModelOption) => boolean;
-  readonly isDisplayed: (option: ModelOption) => boolean;
-  readonly pressModel: (option: ModelOption) => void;
-  readonly setProviderFilter: (providerKey: string | null) => void;
-  readonly setSearchQuery: (query: string) => void;
-  readonly setShowLegacy: (showLegacy: boolean) => void;
-  readonly toggleProvider: (providerKey: string) => void;
+  /** Applies a model at once; false when it left the catalog while the sheet was open. */
+  readonly selectModel: (option: ModelOption) => boolean;
 };
 
 const ThreadSettingsSessionContext = createContext<ThreadSettingsSessionValue | null>(null);
 
-/** Owns the staged model and option state for one picker presentation. */
+/**
+ * Model, effort and runtime changes apply as soon as they are picked, the way
+ * the composer chip expects: there is no staged model and no Save step.
+ */
 function ThreadSettingsSessionProvider(
   props: ThreadSettingsSessionProps & { readonly children: ReactNode },
 ) {
+  const { onSelectModel, onUpdateOptionSelections, optionDescriptors, providerGroups } = props;
   const preferences = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
   const favoritesLoaded = AsyncResult.isSuccess(preferences);
@@ -477,49 +340,24 @@ function ThreadSettingsSessionProvider(
     },
     [favoritesLoaded, savePreferences],
   );
-  const [showLegacyToggle, setShowLegacyToggle] = useState(false);
-  const [providerFilter, setProviderFilter] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [providerExpansionOverrides, setProviderExpansionOverrides] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [pendingModel, setPendingModel] = useState<ModelOption | null>(null);
 
-  const isApplied = useCallback(
-    (option: ModelOption) =>
-      option.selection.instanceId === props.selectedModel?.instanceId &&
-      option.selection.model === props.selectedModel.model,
-    [props.selectedModel],
-  );
-  // The list highlights the staged pick; Save turns it into the applied one.
-  const isDisplayed = useCallback(
-    (option: ModelOption) => (pendingModel ? option.key === pendingModel.key : isApplied(option)),
-    [isApplied, pendingModel],
-  );
+  const appliedModel = useMemo(() => {
+    const selected = props.selectedModel;
+    if (!selected) return null;
+    for (const group of props.providerGroups) {
+      const match = group.models.find(
+        (option) =>
+          option.selection.instanceId === selected.instanceId &&
+          option.selection.model === selected.model,
+      );
+      if (match) return match;
+    }
+    return null;
+  }, [props.providerGroups, props.selectedModel]);
 
-  // While a model is staged, the settings rows describe and edit the staged
-  // model's options (kept on its pending selection); Save applies model and
-  // options together. Otherwise they edit the applied selection directly.
-  const displayedDescriptors = useMemo(
-    () =>
-      pendingModel
-        ? pendingModel.capabilities
-          ? getProviderOptionDescriptors({
-              caps: pendingModel.capabilities,
-              selections: pendingModel.selection.options,
-            })
-          : []
-        : props.optionDescriptors,
-    [pendingModel, props.optionDescriptors],
-  );
-
-  const hasLegacyModels = useMemo(
-    () => props.providerGroups.some((group) => group.models.some((model) => model.isLegacy)),
-    [props.providerGroups],
-  );
-  const commitPendingModel = useCallback(() => {
-    if (pendingModel) {
-      if (!canCommitPendingModel(pendingModel, props.providerGroups)) {
+  const selectModel = useCallback(
+    (option: ModelOption) => {
+      if (!canCommitPendingModel(option, providerGroups)) {
         Alert.alert(
           "Model unavailable",
           "Set up this provider on web or desktop, or select another model.",
@@ -527,103 +365,49 @@ function ThreadSettingsSessionProvider(
         return false;
       }
       void Haptics.selectionAsync();
-      props.onSelectModel(pendingModel);
-    }
-    return true;
-  }, [pendingModel, props.onSelectModel, props.providerGroups]);
+      if (option.key !== appliedModel?.key) onSelectModel(option);
+      return true;
+    },
+    [appliedModel?.key, onSelectModel, providerGroups],
+  );
 
   const applyOptionChange = useCallback(
     (id: string, value: string | boolean) => {
-      const next = applyProviderOptionSelection(displayedDescriptors, { id, value });
-      if (!next) {
-        return;
-      }
-      if (pendingModel) {
-        setPendingModel({
-          ...pendingModel,
-          selection: { ...pendingModel.selection, options: next },
-        });
-      } else {
-        props.onUpdateOptionSelections(next);
-      }
+      const next = applyProviderOptionSelection(optionDescriptors, { id, value });
+      if (next) onUpdateOptionSelections(next);
     },
-    [displayedDescriptors, pendingModel, props.onUpdateOptionSelections],
-  );
-
-  const toggleProvider = useCallback((providerKey: string) => {
-    setProviderExpansionOverrides((current) => {
-      const next = new Set(current);
-      if (!next.delete(providerKey)) {
-        next.add(providerKey);
-      }
-      return next;
-    });
-  }, []);
-
-  const pressModel = useCallback(
-    (option: ModelOption) => {
-      void Haptics.selectionAsync();
-      setPendingModel((current) =>
-        pendingModelAfterPress({
-          current,
-          pressed: option,
-          pressedIsApplied: isApplied(option),
-        }),
-      );
-    },
-    [isApplied],
+    [onUpdateOptionSelections, optionDescriptors],
   );
 
   const value = useMemo<ThreadSettingsSessionValue>(
     () => ({
       machineLabel: props.machineLabel ?? null,
       environmentId: props.environmentId,
-      providerInstanceId: props.providerInstanceId,
       providerGroups: props.providerGroups,
+      selectedModel: props.selectedModel,
+      appliedModel,
+      favoriteKeys,
+      favoritesLoaded,
+      toggleFavorite,
       runtimeMode: props.runtimeMode,
       onUpdateRuntimeMode: props.onUpdateRuntimeMode,
-      displayedDescriptors,
-      favoriteKeys,
-      favoritesLoaded,
-      providerExpansionOverrides,
-      hasLegacyModels,
-      pendingModel,
-      providerFilter,
-      searchQuery,
-      showLegacy: showLegacyToggle,
+      descriptors: props.optionDescriptors,
       applyOptionChange,
-      commitPendingModel,
-      isApplied,
-      isDisplayed,
-      pressModel,
-      setProviderFilter,
-      setSearchQuery,
-      setShowLegacy: setShowLegacyToggle,
-      toggleProvider,
-      toggleFavorite,
+      selectModel,
     }),
     [
+      appliedModel,
       applyOptionChange,
-      commitPendingModel,
-      displayedDescriptors,
       favoriteKeys,
       favoritesLoaded,
-      providerExpansionOverrides,
-      hasLegacyModels,
-      isApplied,
-      isDisplayed,
       props.environmentId,
       props.machineLabel,
-      props.providerInstanceId,
-      pendingModel,
-      pressModel,
-      providerFilter,
       props.onUpdateRuntimeMode,
+      props.optionDescriptors,
       props.providerGroups,
       props.runtimeMode,
-      searchQuery,
-      showLegacyToggle,
-      toggleProvider,
+      props.selectedModel,
+      selectModel,
       toggleFavorite,
     ],
   );
@@ -643,570 +427,10 @@ function useThreadSettingsSession() {
   return value;
 }
 
-type ThreadSettingsProviderCatalog = {
-  readonly key: string;
-  readonly driver: string | undefined;
-  readonly label: string;
-  readonly collapsible: boolean;
-  readonly collapsed: boolean;
-  readonly modelCount: number;
-  readonly models: ReadonlyArray<ModelOption>;
-};
-
-type ThreadSettingsCatalogItem =
-  | {
-      readonly kind: "provider";
-      readonly key: string;
-      readonly provider: ThreadSettingsProviderCatalog;
-    }
-  | {
-      readonly kind: "model";
-      readonly key: string;
-      readonly option: ModelOption;
-      readonly isFirst: boolean;
-      readonly isLast: boolean;
-    }
-  | {
-      readonly kind: "empty";
-      readonly key: "empty";
-    }
-  | {
-      readonly kind: "options";
-      readonly key: "options";
-    };
-
-function ThreadSettingsModelListRow(props: {
-  readonly option: ModelOption;
-  readonly isFirst: boolean;
-  readonly isLast: boolean;
-}) {
-  const session = useThreadSettingsSession();
-  const onPress = useCallback(
-    () => session.pressModel(props.option),
-    [props.option, session.pressModel],
-  );
-
-  return (
-    <ModelRow
-      isFirst={props.isFirst}
-      isLast={props.isLast}
-      onPress={onPress}
-      isFavorite={session.favoriteKeys.has(props.option.key)}
-      favoritesLoaded={session.favoritesLoaded}
-      onToggleFavorite={() => session.toggleFavorite(props.option)}
-      option={props.option}
-      selected={session.isDisplayed(props.option)}
-    />
-  );
-}
-
-function ThreadSettingsProviderListHeader(props: {
-  readonly provider: ThreadSettingsProviderCatalog;
-}) {
-  const session = useThreadSettingsSession();
-  const onToggle = useCallback(
-    () => session.toggleProvider(props.provider.key),
-    [props.provider.key, session.toggleProvider],
-  );
-
-  return (
-    <ProviderHeader
-      collapsible={props.provider.collapsible}
-      collapsed={props.provider.collapsed}
-      driver={props.provider.driver}
-      label={props.provider.label}
-      modelCount={props.provider.modelCount}
-      onToggle={onToggle}
-    />
-  );
-}
-
-function useThreadSettingsCatalogItems(
-  session: ThreadSettingsSessionValue,
-): ReadonlyArray<ThreadSettingsCatalogItem> {
-  return useMemo(() => {
-    const providerItems = session.providerGroups.flatMap((group) => {
-      if (
-        session.providerFilter !== null &&
-        session.providerFilter !== FAVORITES_PROVIDER_FILTER &&
-        group.providerKey !== session.providerFilter
-      ) {
-        return [];
-      }
-      const driver = group.models[0]?.providerDriver ?? group.providerKey;
-      const catalogModels =
-        session.showLegacy || session.providerFilter === FAVORITES_PROVIDER_FILTER
-          ? group.models
-          : group.models.filter(
-              (model) =>
-                !model.isLegacy ||
-                session.isDisplayed(model) ||
-                session.favoriteKeys.has(model.key),
-            );
-      const visibleModels = favoritesFirst(
-        catalogModels.filter(
-          (model) =>
-            (session.providerFilter !== FAVORITES_PROVIDER_FILTER ||
-              session.favoriteKeys.has(model.key)) &&
-            modelMatchesCatalogQuery({
-              model,
-              providerLabel: group.providerLabel,
-              query: session.searchQuery,
-            }),
-        ),
-        session.favoriteKeys,
-      );
-      if (visibleModels.length === 0) {
-        return [];
-      }
-      const isPrimary = driver !== undefined && PRIMARY_PROVIDER_DRIVERS.has(driver);
-      // Staging a model must not change disclosure state. The applied model
-      // stays stable for the lifetime of this picker (Save closes it), so it
-      // is safe to use as the initial selected-provider default.
-      const containsAppliedSelection = group.models.some(session.isApplied);
-      const isNarrowed = session.providerFilter !== null || session.searchQuery.trim().length > 0;
-      const collapsible = !isNarrowed;
-      const collapsed = providerSectionIsCollapsed({
-        defaultExpanded: isPrimary || containsAppliedSelection,
-        hasExpansionOverride: session.providerExpansionOverrides.has(group.providerKey),
-        isNarrowed,
-      });
-      const provider: ThreadSettingsProviderCatalog = {
-        key: group.providerKey,
-        driver,
-        label: group.providerLabel,
-        collapsible,
-        collapsed,
-        modelCount: visibleModels.length,
-        models: collapsed ? [] : visibleModels,
-      };
-      return [
-        {
-          kind: "provider" as const,
-          key: `provider:${group.providerKey}`,
-          provider,
-        },
-        ...provider.models.map((option, index) => ({
-          kind: "model" as const,
-          key: `model:${option.key}`,
-          option,
-          isFirst: index === 0,
-          isLast: index === provider.models.length - 1,
-        })),
-      ];
-    });
-    if (session.providerFilter !== null) {
-      return providerItems;
-    }
-    const favoriteModels: ModelOption[] = [];
-    const seen = new Set<string>();
-    for (const group of session.providerGroups) {
-      for (const model of group.models) {
-        if (
-          !session.favoriteKeys.has(model.key) ||
-          seen.has(model.key) ||
-          !modelMatchesCatalogQuery({
-            model,
-            providerLabel: group.providerLabel,
-            query: session.searchQuery,
-          })
-        ) {
-          continue;
-        }
-        seen.add(model.key);
-        favoriteModels.push(model);
-      }
-    }
-    if (favoriteModels.length === 0) {
-      return providerItems;
-    }
-    return [
-      {
-        kind: "provider" as const,
-        key: "provider:@favorites",
-        provider: {
-          key: FAVORITES_PROVIDER_FILTER,
-          driver: undefined,
-          label: "Favorites",
-          collapsible: false,
-          collapsed: false,
-          modelCount: favoriteModels.length,
-          models: favoriteModels,
-        },
-      },
-      ...favoriteModels.map((option, index) => ({
-        kind: "model" as const,
-        key: `favorite:${option.key}`,
-        option,
-        isFirst: index === 0,
-        isLast: index === favoriteModels.length - 1,
-      })),
-      ...providerItems,
-    ];
-  }, [
-    session.isApplied,
-    session.isDisplayed,
-    session.favoriteKeys,
-    session.providerExpansionOverrides,
-    session.providerFilter,
-    session.providerGroups,
-    session.searchQuery,
-    session.showLegacy,
-  ]);
-}
-
-function ThreadSettingsOptionsItem(props: {
-  readonly animationsReady: boolean;
-  readonly onOpenSubmenu: (submenu: ThreadSettingsSubmenuPage) => void;
-}) {
-  const insets = useSafeAreaInsets();
-  const session = useThreadSettingsSession();
-  const bottomToolbarInset =
-    Platform.OS === "ios" && NATIVE_MAIL_SEARCH_TOOLBAR_SUPPORTED
-      ? NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET
-      : 0;
-
-  return (
-    <View style={{ paddingBottom: insets.bottom + bottomToolbarInset + 12 }}>
-      <Text className="px-5 pb-2 pt-2 text-sm font-t3-medium text-foreground-muted">Options</Text>
-      <Animated.View
-        className="mx-4 overflow-hidden rounded-2xl bg-card"
-        layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
-      >
-        {session.displayedDescriptors.map((descriptor) => {
-          if (descriptor.type === "select") {
-            return (
-              <Animated.View
-                key={descriptor.id}
-                entering={
-                  props.animationsReady ? THREAD_SETTINGS_OPTION_ENTER_TRANSITION : undefined
-                }
-                exiting={props.animationsReady ? THREAD_SETTINGS_OPTION_EXIT_TRANSITION : undefined}
-                layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
-              >
-                <DisclosureRow
-                  label={descriptor.label}
-                  value={getProviderOptionCurrentLabel(descriptor)}
-                  onPress={() => props.onOpenSubmenu({ kind: "descriptor", id: descriptor.id })}
-                />
-              </Animated.View>
-            );
-          }
-          return (
-            <Animated.View
-              key={descriptor.id}
-              entering={props.animationsReady ? THREAD_SETTINGS_OPTION_ENTER_TRANSITION : undefined}
-              exiting={props.animationsReady ? THREAD_SETTINGS_OPTION_EXIT_TRANSITION : undefined}
-              layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
-            >
-              <SwitchRow
-                label={descriptor.label}
-                value={descriptor.currentValue ?? false}
-                onValueChange={(value) => session.applyOptionChange(descriptor.id, value)}
-              />
-            </Animated.View>
-          );
-        })}
-        <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
-          <DisclosureRow
-            isLast
-            label="Runtime"
-            value={
-              RUNTIME_MODE_CHOICES.find((choice) => choice.mode === session.runtimeMode)?.label
-            }
-            onPress={() => props.onOpenSubmenu({ kind: "runtime" })}
-          />
-        </Animated.View>
-      </Animated.View>
-
-      {Platform.OS !== "ios" && session.hasLegacyModels ? (
-        <>
-          <Text className="px-5 pb-2 pt-7 text-sm font-t3-medium text-foreground-muted">
-            Catalog
-          </Text>
-          <View className="mx-4 overflow-hidden rounded-2xl bg-card">
-            <SwitchRow
-              isLast
-              label="Legacy models"
-              onValueChange={session.setShowLegacy}
-              value={session.showLegacy}
-            />
-          </View>
-        </>
-      ) : null}
-    </View>
-  );
-}
-
-/** One native scroll owner for the model catalog and its related settings. */
-function ThreadSettingsMainContent(props: {
-  readonly onOpenSubmenu: (submenu: ThreadSettingsSubmenuPage) => void;
-}) {
-  const session = useThreadSettingsSession();
-  const catalogItems = useThreadSettingsCatalogItems(session);
-  const [animationsReady, setAnimationsReady] = useState(false);
-  const nativeHeaderHeight = use(HeaderHeightContext) ?? 0;
-  const hasActiveCatalogFilter =
-    session.providerFilter !== null || session.searchQuery.trim().length > 0;
-  const usesTransparentNativeHeader = Platform.OS === "ios" && NATIVE_LIQUID_GLASS_SUPPORTED;
-  const listItems = useMemo<ReadonlyArray<ThreadSettingsCatalogItem>>(
-    () => [
-      ...(catalogItems.length === 0 ? ([{ kind: "empty", key: "empty" }] as const) : catalogItems),
-      { kind: "options", key: "options" },
-    ],
-    [catalogItems],
-  );
-  const renderCatalogItem = useCallback(
-    (itemProps: LegendListRenderItemProps<ThreadSettingsCatalogItem>) => {
-      const item = itemProps.item;
-      let content: ReactNode;
-
-      if (item.kind === "provider") {
-        content = <ThreadSettingsProviderListHeader provider={item.provider} />;
-      } else if (item.kind === "model") {
-        content = (
-          <ThreadSettingsModelListRow
-            isFirst={item.isFirst}
-            isLast={item.isLast}
-            option={item.option}
-          />
-        );
-      } else if (item.kind === "empty") {
-        content = (
-          <View className="items-center px-8 py-14">
-            <Text className="text-center text-sm text-foreground-muted">
-              {session.providerFilter === FAVORITES_PROVIDER_FILTER &&
-              session.searchQuery.trim().length === 0
-                ? "No favorite models"
-                : hasActiveCatalogFilter
-                  ? "No matching models"
-                  : "No available models"}
-            </Text>
-          </View>
-        );
-      } else {
-        content = (
-          <ThreadSettingsOptionsItem
-            animationsReady={animationsReady}
-            onOpenSubmenu={props.onOpenSubmenu}
-          />
-        );
-      }
-
-      return (
-        <Animated.View
-          key={item.key}
-          entering={animationsReady ? THREAD_SETTINGS_CATALOG_ENTER_TRANSITION : undefined}
-          exiting={animationsReady ? THREAD_SETTINGS_CATALOG_EXIT_TRANSITION : undefined}
-        >
-          {content}
-        </Animated.View>
-      );
-    },
-    [
-      animationsReady,
-      hasActiveCatalogFilter,
-      props.onOpenSubmenu,
-      session.providerFilter,
-      session.searchQuery,
-    ],
-  );
-
-  return (
-    <AnimatedLegendList
-      automaticallyAdjustsScrollIndicatorInsets
-      className="flex-1 bg-sheet"
-      style={
-        Platform.OS === "android"
-          ? { width: "100%", maxWidth: 720, alignSelf: "center" }
-          : undefined
-      }
-      contentContainerStyle={{ paddingTop: 4 }}
-      contentInsetAdjustmentBehavior={usesTransparentNativeHeader ? "never" : "automatic"}
-      data={listItems}
-      estimatedItemSize={Platform.OS === "android" ? 56 : 48}
-      extraData={animationsReady}
-      getItemType={(item) => item.kind}
-      itemLayoutAnimation={THREAD_SETTINGS_CATALOG_LAYOUT_TRANSITION}
-      keyExtractor={(item) => item.key}
-      keyboardDismissMode="on-drag"
-      keyboardShouldPersistTaps="handled"
-      maintainVisibleContentPosition={THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION}
-      ListHeaderComponent={
-        <>
-          {usesTransparentNativeHeader ? <View style={{ height: nativeHeaderHeight }} /> : null}
-          {session.machineLabel ? (
-            <View className="flex-row items-center justify-between gap-3 px-5 py-3">
-              <Text className="text-sm text-foreground-muted">Machine</Text>
-              <Text className="shrink text-sm text-foreground" numberOfLines={1}>
-                {session.machineLabel}
-              </Text>
-            </View>
-          ) : null}
-          {Platform.OS === "android" ? (
-            <View className="px-4 pb-2 pt-3">
-              <View
-                className="flex-row items-center rounded-full bg-input px-2"
-                style={{ minHeight: 56 }}
-              >
-                <View pointerEvents="none" className="px-2">
-                  <SymbolView
-                    name="magnifyingglass"
-                    size={24}
-                    tintColorClassName="accent-icon-subtle"
-                  />
-                </View>
-                <TextInput
-                  accessibilityLabel="Find a model"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  className="min-w-0 flex-1 px-2 py-0 text-base text-foreground"
-                  style={{ minHeight: 56, includeFontPadding: false, textAlignVertical: "center" }}
-                  onChangeText={session.setSearchQuery}
-                  placeholder="Find a model"
-                  placeholderTextColorClassName="accent-placeholder"
-                  selectionColorClassName="accent-primary/32"
-                  cursorColorClassName="accent-primary"
-                  selectionHandleColorClassName="accent-primary"
-                  value={session.searchQuery}
-                />
-                {session.searchQuery.length > 0 ? (
-                  <MaterialIconButton
-                    accessibilityLabel="Clear model search"
-                    icon="xmark"
-                    onPress={() => session.setSearchQuery("")}
-                  />
-                ) : null}
-              </View>
-              <View className="flex-row gap-2 pt-3">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{
-                    selected: session.providerFilter !== FAVORITES_PROVIDER_FILTER,
-                  }}
-                  className={cn(
-                    "rounded-full px-4 py-2",
-                    session.providerFilter !== FAVORITES_PROVIDER_FILTER
-                      ? "bg-subtle-strong"
-                      : "bg-subtle",
-                  )}
-                  onPress={() => session.setProviderFilter(null)}
-                >
-                  <Text className="text-sm font-t3-medium text-foreground">All</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{
-                    selected: session.providerFilter === FAVORITES_PROVIDER_FILTER,
-                  }}
-                  className={cn(
-                    "rounded-full px-4 py-2",
-                    session.providerFilter === FAVORITES_PROVIDER_FILTER
-                      ? "bg-subtle-strong"
-                      : "bg-subtle",
-                  )}
-                  onPress={() => session.setProviderFilter(FAVORITES_PROVIDER_FILTER)}
-                >
-                  <Text className="text-sm font-t3-medium text-foreground">Favorites</Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-        </>
-      }
-      recycleItems
-      onLoad={() => setAnimationsReady(true)}
-      renderItem={renderCatalogItem}
-      showsVerticalScrollIndicator={false}
-    />
-  );
-}
-
-/** Compact choice page pushed by the picker navigator. */
-function ThreadSettingsChoiceContent(props: {
-  readonly submenu: ThreadSettingsSubmenuPage;
-  readonly onSelected: () => void;
-}) {
-  const insets = useSafeAreaInsets();
-  const session = useThreadSettingsSession();
-  const descriptorId = props.submenu.kind === "descriptor" ? props.submenu.id : null;
-
-  const activeDescriptor =
-    descriptorId !== null
-      ? session.displayedDescriptors.find(
-          (descriptor) => descriptor.type === "select" && descriptor.id === descriptorId,
-        )
-      : undefined;
-
-  const submenuContent =
-    props.submenu.kind === "runtime"
-      ? {
-          rows: RUNTIME_MODE_CHOICES.map((choice) => ({
-            id: choice.mode,
-            label: choice.label,
-            description: choice.description,
-            selected: choice.mode === session.runtimeMode,
-            onPress: () => {
-              void Haptics.selectionAsync();
-              session.onUpdateRuntimeMode(choice.mode);
-              props.onSelected();
-            },
-          })),
-        }
-      : activeDescriptor?.type === "select"
-        ? {
-            rows: selectableChoices(activeDescriptor).map((choice) => ({
-              id: choice.id,
-              label: choice.label,
-              description: undefined,
-              selected: choice.id === getProviderOptionCurrentValue(activeDescriptor),
-              onPress: () => {
-                void Haptics.selectionAsync();
-                session.applyOptionChange(activeDescriptor.id, choice.id);
-                props.onSelected();
-              },
-            })),
-          }
-        : null;
-
-  if (!submenuContent) {
-    return <View className="flex-1 bg-sheet" />;
-  }
-
-  return (
-    <ScrollView
-      className="flex-1 bg-sheet"
-      style={
-        Platform.OS === "android"
-          ? { width: "100%", maxWidth: 720, alignSelf: "center" }
-          : undefined
-      }
-      contentContainerStyle={{
-        paddingBottom: insets.bottom + 12,
-        paddingHorizontal: 16,
-        paddingTop: 16,
-      }}
-      contentInsetAdjustmentBehavior="automatic"
-      showsVerticalScrollIndicator={false}
-    >
-      <View className="overflow-hidden rounded-2xl bg-card">
-        {submenuContent.rows.map((row, index) => (
-          <ChoiceRow
-            key={row.id}
-            description={row.description}
-            isLast={index === submenuContent.rows.length - 1}
-            label={row.label}
-            selected={row.selected}
-            onPress={row.onPress}
-          />
-        ))}
-      </View>
-    </ScrollView>
-  );
-}
-
 type ThreadSettingsPickerStackParams = {
+  ThreadSettingsEffort: undefined;
   ThreadSettingsModels: undefined;
+  ThreadSettingsOptions: undefined;
   ThreadSettingsChoice: ThreadSettingsSubmenuPage & { readonly title: string };
 };
 
@@ -1228,12 +452,276 @@ function useThreadSettingsPickerPresentation() {
   return value;
 }
 
+type PickerNavigation = NativeStackNavigationProp<ThreadSettingsPickerStackParams>;
+
+const SLIDER_HEIGHT = 72;
+const SLIDER_INSET = 13;
+const SLIDER_PILL = SLIDER_HEIGHT - 2 * 12;
+const SLIDER_DOT = 12;
+const SLIDER_THUMB = 40;
+
+/**
+ * Pill slider with one stop per effort level (Phone-Effort). The blue fill
+ * runs from the left edge to the chosen stop. Tap a stop or drag; a drag
+ * previews locally and applies once on release, so the server sees one change.
+ * Handlers read the latest layout and choices through `latest`.
+ */
+function EffortSlider(props: {
+  readonly choices: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+  readonly value: string | undefined;
+  readonly onChange: (id: string) => void;
+}) {
+  const accent = useEffortAccent();
+  const [width, setWidth] = useState(0);
+  const [preview, setPreview] = useState<number | null>(null);
+  const committed = effortStopIndex(props.choices, props.value);
+  const index = preview ?? committed;
+  const count = props.choices.length;
+  const start = SLIDER_INSET + SLIDER_PILL / 2;
+  const end = width - start;
+  const stopX = (stop: number) =>
+    count <= 1 ? start : start + (stop * (end - start)) / (count - 1);
+
+  const latest = useRef({
+    start,
+    end,
+    count,
+    committed,
+    choices: props.choices,
+    onChange: props.onChange,
+  });
+  useLayoutEffect(() => {
+    latest.current = {
+      start,
+      end,
+      count,
+      committed,
+      choices: props.choices,
+      onChange: props.onChange,
+    };
+  });
+  const previewRef = useRef<number | null>(null);
+  const gesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .minDistance(0)
+        .shouldCancelWhenOutside(false)
+        .runOnJS(true)
+        .onBegin((event) => {
+          const next = nearestEffortStop({ ...latest.current, x: event.x });
+          previewRef.current = next;
+          setPreview(next);
+        })
+        .onUpdate((event) => {
+          const next = nearestEffortStop({ ...latest.current, x: event.x });
+          if (next !== previewRef.current) {
+            previewRef.current = next;
+            void Haptics.selectionAsync();
+            setPreview(next);
+          }
+        })
+        .onEnd(() => {
+          const next = previewRef.current;
+          const choice = next === null ? undefined : latest.current.choices[next];
+          if (choice && next !== latest.current.committed) {
+            void Haptics.selectionAsync();
+            latest.current.onChange(choice.id);
+          }
+        })
+        .onFinalize(() => {
+          previewRef.current = null;
+          setPreview(null);
+        }),
+    [],
+  );
+
+  const current = props.choices[index];
+  const step = (delta: number) => {
+    const choice = props.choices[committed + delta];
+    if (choice) props.onChange(choice.id);
+  };
+
+  return (
+    <GestureDetector gesture={gesture}>
+      <View
+        collapsable={false}
+        accessible
+        accessibilityRole="adjustable"
+        accessibilityLabel="Reasoning"
+        accessibilityValue={{ text: current?.label ?? "" }}
+        accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+        onAccessibilityAction={(event) =>
+          step(event.nativeEvent.actionName === "increment" ? 1 : -1)
+        }
+        className="w-full rounded-full bg-subtle"
+        style={{ height: SLIDER_HEIGHT }}
+        onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}
+      >
+        {width > 0 ? (
+          <View pointerEvents="none" className="absolute inset-0">
+            <View
+              className="absolute rounded-full"
+              style={{
+                left: SLIDER_INSET,
+                top: 12,
+                height: SLIDER_PILL,
+                width: stopX(index) + SLIDER_PILL / 2 - SLIDER_INSET,
+                backgroundColor: accent,
+              }}
+            />
+            {props.choices.map((choice, stop) =>
+              stop === index ? null : (
+                <View
+                  key={choice.id}
+                  className={cn(
+                    "absolute rounded-full",
+                    stop > index && "bg-foreground-tertiary opacity-40",
+                  )}
+                  style={{
+                    left: stopX(stop) - SLIDER_DOT / 2,
+                    top: (SLIDER_HEIGHT - SLIDER_DOT) / 2,
+                    width: SLIDER_DOT,
+                    height: SLIDER_DOT,
+                    backgroundColor: stop < index ? "rgba(255,255,255,0.28)" : undefined,
+                  }}
+                />
+              ),
+            )}
+            <View
+              className="absolute rounded-full bg-white"
+              style={{
+                left: stopX(index) - SLIDER_THUMB / 2,
+                top: (SLIDER_HEIGHT - SLIDER_THUMB) / 2,
+                width: SLIDER_THUMB,
+                height: SLIDER_THUMB,
+              }}
+            />
+          </View>
+        ) : null}
+      </View>
+    </GestureDetector>
+  );
+}
+
+/** First page (Phone-Effort): effort level, the model, fast mode and the rest. */
+function ThreadSettingsEffortScreen() {
+  const session = useThreadSettingsSession();
+  const navigation = useNavigation<PickerNavigation>();
+  const insets = useSafeAreaInsets();
+  const accent = useEffortAccent();
+  const effort = session.descriptors.find(
+    (descriptor): descriptor is Extract<ProviderOptionDescriptor, { type: "select" }> =>
+      descriptor.type === "select" && EFFORT_OPTION_IDS.has(descriptor.id),
+  );
+  const fastMode = session.descriptors.find(
+    (descriptor): descriptor is Extract<ProviderOptionDescriptor, { type: "boolean" }> =>
+      descriptor.type === "boolean" && descriptor.id === FAST_MODE_OPTION_ID,
+  );
+  const choices = effort ? selectableChoices(effort) : [];
+  const effortCurrent = effort ? getProviderOptionCurrentValue(effort) : undefined;
+  const effortValue = typeof effortCurrent === "string" ? effortCurrent : undefined;
+  const effortLabel = effort ? getProviderOptionCurrentLabel(effort) : undefined;
+  const modelLabel = displayModelLabel(
+    session.appliedModel?.label ?? session.selectedModel?.model ?? "Choose a model",
+  );
+  const fastOn = fastMode?.currentValue === true;
+
+  return (
+    <View className="flex-1 bg-sheet-solid px-5 pt-6" style={{ paddingBottom: insets.bottom + 16 }}>
+      <NativeStackScreenOptions options={{ headerShown: false }} />
+      <View className="flex-row items-center">
+        <View className="w-11 items-center">
+          {fastMode ? (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel={`Fast mode, ${fastOn ? "on" : "off"}`}
+              accessibilityState={{ checked: fastOn }}
+              className="size-11 items-center justify-center active:opacity-60"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                session.applyOptionChange(fastMode.id, !fastOn);
+              }}
+            >
+              <AppGlyph
+                name="fast-mode"
+                size={22}
+                color={fastOn ? accent : undefined}
+                colorClassName={fastOn ? undefined : "accent-icon-subtle"}
+              />
+            </Pressable>
+          ) : null}
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Change model"
+          accessibilityValue={{
+            text: effortLabel ? `${modelLabel}, ${effortLabel}` : modelLabel,
+          }}
+          className="min-w-0 flex-1 items-center active:opacity-70"
+          onPress={() => navigation.navigate("ThreadSettingsModels")}
+        >
+          {effortLabel ? (
+            <Text
+              className="text-[22px] leading-[30px] font-t3-semibold"
+              style={{ color: accent }}
+              numberOfLines={1}
+            >
+              {effortLabel}
+            </Text>
+          ) : null}
+          <View className="flex-row items-center gap-1">
+            <Text
+              className={cn(
+                "shrink font-t3-medium",
+                effortLabel
+                  ? "text-base leading-6 text-foreground-secondary"
+                  : "text-[22px] leading-[30px] text-foreground",
+              )}
+              numberOfLines={1}
+            >
+              {modelLabel}
+            </Text>
+            <SymbolView
+              name="chevron.right"
+              size={13}
+              tintColorClassName="accent-icon-subtle"
+              type="monochrome"
+            />
+          </View>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="More composer settings"
+          className="size-11 items-center justify-center active:opacity-60"
+          onPress={() => navigation.navigate("ThreadSettingsOptions")}
+        >
+          <AppGlyph name="composer-options" size={22} colorClassName="accent-icon-subtle" />
+        </Pressable>
+      </View>
+      {effort && choices.length > 1 ? (
+        <View className="mt-5">
+          <EffortSlider
+            choices={choices}
+            value={effortValue}
+            onChange={(id) => session.applyOptionChange(effort.id, id)}
+          />
+        </View>
+      ) : (
+        <Text className="mt-6 text-center text-[15px] text-foreground-muted">
+          This model has no reasoning levels.
+        </Text>
+      )}
+    </View>
+  );
+}
+
+/** Model list (Phone-Model): flat rows, the applied one checked, search at the bottom. */
 function ThreadSettingsModelsScreen() {
   const session = useThreadSettingsSession();
   const presentation = useThreadSettingsPickerPresentation();
-  const navigation = useNavigation<NativeStackNavigationProp<ThreadSettingsPickerStackParams>>();
-  const usesNativeMailSearchToolbar = Platform.OS === "ios" && NATIVE_MAIL_SEARCH_TOOLBAR_SUPPORTED;
-  const hasCustomCatalogFilter = session.providerFilter !== null || session.showLegacy;
+  const navigation = useNavigation<PickerNavigation>();
+  const insets = useSafeAreaInsets();
+  const [query, setQuery] = useState("");
   const refreshProvidersCommand = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
@@ -1251,202 +739,299 @@ function ThreadSettingsModelsScreen() {
       if (error) Alert.alert("Could not refresh models", error);
     });
   }, [isRefreshingProviders, refreshProviderCatalog, session.environmentId]);
-  const commitAndClose = useCallback(() => {
-    if (!session.commitPendingModel()) return;
-    presentation.onClose();
-  }, [presentation, session]);
-  const filterMenu = useMemo(
-    () => ({
-      title: "Model filters",
-      items: [
-        {
-          type: "submenu" as const,
-          title: "Provider",
-          items: [
-            {
-              type: "action" as const,
-              title: "All providers",
-              state: session.providerFilter === null ? ("on" as const) : ("off" as const),
-              onPress: () => session.setProviderFilter(null),
-            },
-            {
-              type: "action" as const,
-              title: "Favorites",
-              state:
-                session.providerFilter === FAVORITES_PROVIDER_FILTER
-                  ? ("on" as const)
-                  : ("off" as const),
-              onPress: () => session.setProviderFilter(FAVORITES_PROVIDER_FILTER),
-            },
-            ...session.providerGroups.map((group) => ({
-              type: "action" as const,
-              title: group.providerLabel,
-              state:
-                session.providerFilter === group.providerKey ? ("on" as const) : ("off" as const),
-              onPress: () => session.setProviderFilter(group.providerKey),
-            })),
-          ],
-        },
-        ...(session.hasLegacyModels
-          ? [
-              {
-                type: "action" as const,
-                title: "Show legacy models",
-                state: session.showLegacy ? ("on" as const) : ("off" as const),
-                onPress: () => session.setShowLegacy(!session.showLegacy),
-              },
-            ]
-          : []),
-      ],
-    }),
-    [session],
+
+  const rows = useMemo(
+    () =>
+      phoneModelCatalog({
+        groups: session.providerGroups,
+        appliedKey: session.appliedModel?.key ?? null,
+        favoriteKeys: session.favoriteKeys,
+        query,
+      }),
+    [query, session.appliedModel?.key, session.favoriteKeys, session.providerGroups],
   );
 
   return (
-    <>
-      {Platform.OS === "android" ? (
-        <AndroidScreenHeader
-          actions={[
-            {
-              accessibilityLabel: "Refresh models",
-              disabled: isRefreshingProviders || session.environmentId === null,
-              icon: "arrow.clockwise",
-              onPress: refreshProviders,
-            },
-          ]}
-          trailing={
-            session.pendingModel ? (
-              <MaterialButton label="Save" tone="text" onPress={commitAndClose} />
-            ) : undefined
+    <KeyboardAvoidingView
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      className="flex-1 bg-sheet-solid"
+    >
+      <NativeStackScreenOptions options={{ headerShown: false }} />
+      <View className="pt-4">
+        <SheetHeader
+          title="Model"
+          left={
+            <SheetCircleButton
+              accessibilityLabel="Close"
+              icon="close"
+              onPress={presentation.onClose}
+            />
           }
-          onBack={presentation.onClose}
-          title="Thread settings"
-          hideBottomBorder
         />
-      ) : null}
-      <NativeStackScreenOptions
-        optionsVersion={[
-          session.providerFilter,
-          session.providerGroups.map((group) => group.providerKey),
-          session.showLegacy,
-        ]}
-        options={{
-          unstable_headerToolbarItems: usesNativeMailSearchToolbar
-            ? () => [
-                createNativeMailSearchToolbarItem({
-                  filterButtonId: "thread-settings-model-filter",
-                  filterMenu,
-                  filterSystemImageName: hasCustomCatalogFilter
-                    ? "line.3.horizontal.decrease.circle.fill"
-                    : "line.3.horizontal.decrease",
-                  onSearchTextChange: session.setSearchQuery,
-                  placeholder: "Find a model",
-                  searchTextChangeId: "thread-settings-model-search-text",
-                  showsSearchDismissButton: true,
-                }),
+      </View>
+      <FlatList
+        className="flex-1"
+        contentContainerStyle={{ paddingHorizontal: 10, paddingTop: 12, paddingBottom: 12 }}
+        data={rows}
+        keyExtractor={(row) => row.option.key}
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl refreshing={isRefreshingProviders} onRefresh={refreshProviders} />
+        }
+        ListEmptyComponent={
+          <Text className="px-8 py-10 text-center text-[15px] text-foreground-muted">
+            {query.trim().length > 0 ? "No matching models" : "No available models"}
+          </Text>
+        }
+        renderItem={({ item }) => {
+          const option = item.option;
+          const selected = option.key === session.appliedModel?.key;
+          const favorite = session.favoriteKeys.has(option.key);
+          const label = displayModelLabel(option.label);
+          return (
+            <Pressable
+              accessibilityRole="radio"
+              accessibilityLabel={[
+                label,
+                item.showProvider ? option.providerLabel : null,
+                favorite ? "favorite" : null,
+                option.isUnavailable ? "unavailable" : null,
               ]
-            : undefined,
-          headerShown: Platform.OS !== "android",
-          headerSearchBarOptions:
-            Platform.OS === "ios" && !usesNativeMailSearchToolbar
-              ? {
-                  autoCapitalize: "none",
-                  hideNavigationBar: false,
-                  obscureBackground: false,
-                  onCancelButtonPress: () => session.setSearchQuery(""),
-                  onChangeText: (event) => session.setSearchQuery(event.nativeEvent.text),
-                  placeholder: "Find a model",
-                }
-              : undefined,
+                .filter(Boolean)
+                .join(", ")}
+              accessibilityHint={
+                favorite
+                  ? "Touch and hold to remove from favorites"
+                  : "Touch and hold to add to favorites"
+              }
+              accessibilityState={{ checked: selected, disabled: option.isUnavailable === true }}
+              disabled={option.isUnavailable}
+              className={cn(
+                "h-[46px] flex-row items-center gap-2.5 rounded-[14px] px-3 active:bg-subtle",
+                selected && "bg-subtle",
+                option.isUnavailable && "opacity-50",
+              )}
+              onPress={() => {
+                if (session.selectModel(option)) navigation.goBack();
+              }}
+              onLongPress={() => session.toggleFavorite(option)}
+            >
+              <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
+                <Text className="shrink text-[17px] text-foreground" numberOfLines={1}>
+                  {label}
+                </Text>
+                {item.showProvider ? (
+                  <Text className="shrink text-sm text-foreground-muted" numberOfLines={1}>
+                    {option.providerLabel}
+                  </Text>
+                ) : null}
+              </View>
+              {favorite ? (
+                <SymbolView
+                  name="star.fill"
+                  size={12}
+                  tintColorClassName="accent-icon-subtle"
+                  type="monochrome"
+                />
+              ) : null}
+              {selected ? (
+                <AppGlyph name="done" size={19} colorClassName="accent-icon" strokeWidth={1.64} />
+              ) : null}
+            </Pressable>
+          );
         }}
       />
-      <MaterialScreenContent>
-        <ThreadSettingsMainContent
-          onOpenSubmenu={(submenu) => {
-            const title =
-              submenu.kind === "runtime"
-                ? "Runtime"
-                : (session.displayedDescriptors.find(
-                    (descriptor) => descriptor.type === "select" && descriptor.id === submenu.id,
-                  )?.label ?? "Option");
-            navigation.navigate("ThreadSettingsChoice", { ...submenu, title });
-          }}
-        />
-      </MaterialScreenContent>
-      <NativeHeaderToolbar placement="left">
-        <NativeHeaderToolbar.Button
-          accessibilityLabel="Cancel thread settings"
-          label="Cancel"
-          onPress={presentation.onClose}
-        />
-      </NativeHeaderToolbar>
-      <NativeHeaderToolbar placement="right">
-        <NativeHeaderToolbar.Button
-          accessibilityLabel="Refresh models"
-          disabled={isRefreshingProviders || session.environmentId === null}
-          icon="arrow.clockwise"
-          onPress={refreshProviders}
-          separateBackground
-        />
-        <NativeHeaderToolbar.Button
-          accessibilityLabel={session.pendingModel ? "Save thread settings" : "Done"}
-          label={session.pendingModel ? "Save" : "Done"}
-          onPress={commitAndClose}
-        />
-      </NativeHeaderToolbar>
-      {Platform.OS === "ios" && !usesNativeMailSearchToolbar ? (
-        <NativeHeaderToolbar placement="bottom">
-          <NativeHeaderToolbar.Menu
-            accessibilityLabel="Filter models"
-            icon={
-              hasCustomCatalogFilter
-                ? "line.3.horizontal.decrease.circle.fill"
-                : "line.3.horizontal.decrease.circle"
-            }
-            separateBackground
-            title="Model filters"
-          >
-            <NativeHeaderToolbar.Menu title="Provider">
-              <NativeHeaderToolbar.Label>Provider</NativeHeaderToolbar.Label>
-              <NativeHeaderToolbar.MenuAction
-                isOn={session.providerFilter === null}
-                onPress={() => session.setProviderFilter(null)}
-              >
-                All providers
-              </NativeHeaderToolbar.MenuAction>
-              <NativeHeaderToolbar.MenuAction
-                isOn={session.providerFilter === FAVORITES_PROVIDER_FILTER}
-                onPress={() => session.setProviderFilter(FAVORITES_PROVIDER_FILTER)}
-              >
-                Favorites
-              </NativeHeaderToolbar.MenuAction>
-              {session.providerGroups.map((group) => (
-                <NativeHeaderToolbar.MenuAction
-                  key={group.providerKey}
-                  isOn={session.providerFilter === group.providerKey}
-                  onPress={() => session.setProviderFilter(group.providerKey)}
-                >
-                  {group.providerLabel}
-                </NativeHeaderToolbar.MenuAction>
-              ))}
-            </NativeHeaderToolbar.Menu>
-            {session.hasLegacyModels ? (
-              <NativeHeaderToolbar.MenuAction
-                isOn={session.showLegacy}
-                onPress={() => session.setShowLegacy(!session.showLegacy)}
-              >
-                Show legacy models
-              </NativeHeaderToolbar.MenuAction>
-            ) : null}
-          </NativeHeaderToolbar.Menu>
-        </NativeHeaderToolbar>
+      <View className="px-5 pt-2" style={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
+        <View className="h-12 flex-row items-center gap-3.5 rounded-full border border-hairline bg-card px-[15px]">
+          <AppGlyph name="search" size={22} colorClassName="accent-icon" />
+          <TextInput
+            accessibilityLabel="Search models"
+            autoCapitalize="none"
+            autoCorrect={false}
+            className="min-w-0 flex-1 py-0 text-center text-[17px] text-foreground"
+            style={{ includeFontPadding: false, textAlignVertical: "center" }}
+            placeholder="Search models"
+            placeholderTextColorClassName="accent-placeholder"
+            selectionColorClassName="accent-primary/32"
+            cursorColorClassName="accent-primary"
+            returnKeyType="search"
+            value={query}
+            onChangeText={setQuery}
+          />
+          {query.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear model search"
+              className="size-[22px] items-center justify-center"
+              onPress={() => setQuery("")}
+            >
+              <SymbolView
+                name="xmark"
+                size={14}
+                tintColorClassName="accent-icon-subtle"
+                type="monochrome"
+              />
+            </Pressable>
+          ) : (
+            <View className="w-[22px]" />
+          )}
+        </View>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+/** "More composer settings": every option of the model plus runtime. */
+function ThreadSettingsOptionsScreen() {
+  const session = useThreadSettingsSession();
+  const navigation = useNavigation<PickerNavigation>();
+  const insets = useSafeAreaInsets();
+  const openSubmenu = (submenu: ThreadSettingsSubmenuPage) => {
+    const title =
+      submenu.kind === "runtime"
+        ? "Runtime"
+        : (session.descriptors.find(
+            (descriptor) => descriptor.type === "select" && descriptor.id === submenu.id,
+          )?.label ?? "Option");
+    navigation.navigate("ThreadSettingsChoice", { ...submenu, title });
+  };
+
+  return (
+    <>
+      <NativeStackScreenOptions options={{ headerShown: Platform.OS !== "android" }} />
+      {Platform.OS === "android" ? (
+        <AndroidScreenHeader title="Settings" onBack={() => navigation.goBack()} hideBottomBorder />
       ) : null}
+      <MaterialScreenContent>
+        <ScrollView
+          className="flex-1 bg-sheet-solid"
+          contentContainerStyle={{ paddingBottom: insets.bottom + 16, paddingTop: 12 }}
+          contentInsetAdjustmentBehavior="automatic"
+          showsVerticalScrollIndicator={false}
+        >
+          {session.machineLabel ? (
+            <View className="flex-row items-center justify-between gap-3 px-5 pb-3">
+              <Text className="text-[15px] text-foreground-muted">Machine</Text>
+              <Text className="shrink text-[15px] text-foreground" numberOfLines={1}>
+                {session.machineLabel}
+              </Text>
+            </View>
+          ) : null}
+          <View className="mx-4 overflow-hidden rounded-[24px] border border-hairline bg-card">
+            {session.descriptors.map((descriptor) =>
+              descriptor.type === "select" ? (
+                <DisclosureRow
+                  key={descriptor.id}
+                  label={descriptor.label}
+                  value={getProviderOptionCurrentLabel(descriptor)}
+                  onPress={() => openSubmenu({ kind: "descriptor", id: descriptor.id })}
+                />
+              ) : (
+                <SwitchRow
+                  key={descriptor.id}
+                  label={descriptor.label}
+                  value={descriptor.currentValue ?? false}
+                  onValueChange={(value) => session.applyOptionChange(descriptor.id, value)}
+                />
+              ),
+            )}
+            <DisclosureRow
+              isLast
+              label="Runtime"
+              value={
+                RUNTIME_MODE_CHOICES.find((choice) => choice.mode === session.runtimeMode)?.label
+              }
+              onPress={() => openSubmenu({ kind: "runtime" })}
+            />
+          </View>
+        </ScrollView>
+      </MaterialScreenContent>
     </>
   );
 }
 
+/** Compact choice page pushed by the picker navigator. */
+function ThreadSettingsChoiceContent(props: {
+  readonly submenu: ThreadSettingsSubmenuPage;
+  readonly onSelected: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const session = useThreadSettingsSession();
+  const descriptorId = props.submenu.kind === "descriptor" ? props.submenu.id : null;
+
+  const activeDescriptor =
+    descriptorId !== null
+      ? session.descriptors.find(
+          (descriptor) => descriptor.type === "select" && descriptor.id === descriptorId,
+        )
+      : undefined;
+
+  const rows =
+    props.submenu.kind === "runtime"
+      ? RUNTIME_MODE_CHOICES.map((choice) => ({
+          id: choice.mode,
+          label: choice.label,
+          description: choice.description as string | undefined,
+          selected: choice.mode === session.runtimeMode,
+          onPress: () => {
+            void Haptics.selectionAsync();
+            session.onUpdateRuntimeMode(choice.mode);
+            props.onSelected();
+          },
+        }))
+      : activeDescriptor?.type === "select"
+        ? selectableChoices(activeDescriptor).map((choice) => ({
+            id: choice.id,
+            label: choice.label,
+            description: undefined,
+            selected: choice.id === getProviderOptionCurrentValue(activeDescriptor),
+            onPress: () => {
+              void Haptics.selectionAsync();
+              session.applyOptionChange(activeDescriptor.id, choice.id);
+              props.onSelected();
+            },
+          }))
+        : null;
+
+  if (!rows) {
+    return <View className="flex-1 bg-sheet-solid" />;
+  }
+
+  return (
+    <ScrollView
+      className="flex-1 bg-sheet-solid"
+      style={
+        Platform.OS === "android"
+          ? { width: "100%", maxWidth: 720, alignSelf: "center" }
+          : undefined
+      }
+      contentContainerStyle={{
+        paddingBottom: insets.bottom + 12,
+        paddingHorizontal: 16,
+        paddingTop: 16,
+      }}
+      contentInsetAdjustmentBehavior="automatic"
+      showsVerticalScrollIndicator={false}
+    >
+      <View className="overflow-hidden rounded-[24px] border border-hairline bg-card">
+        {rows.map((row, index) => (
+          <ChoiceRow
+            key={row.id}
+            description={row.description}
+            isLast={index === rows.length - 1}
+            label={row.label}
+            selected={row.selected}
+            onPress={row.onPress}
+          />
+        ))}
+      </View>
+    </ScrollView>
+  );
+}
+
 function ThreadSettingsChoiceScreen() {
-  const navigation = useNavigation<NativeStackNavigationProp<ThreadSettingsPickerStackParams>>();
+  const navigation = useNavigation<PickerNavigation>();
   const route = useRoute<RouteProp<ThreadSettingsPickerStackParams, "ThreadSettingsChoice">>();
 
   return (
@@ -1483,30 +1068,32 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
   return (
     <ThreadSettingsPickerPresentationContext.Provider value={presentation}>
       <ThreadSettingsPickerStack.Navigator
-        initialRouteName="ThreadSettingsModels"
+        initialRouteName="ThreadSettingsEffort"
         screenOptions={{
           animation: Platform.OS === "android" ? "default" : "slide_from_right",
           contentStyle: { backgroundColor: solidSheetBackground },
           gestureEnabled: true,
           headerBackButtonDisplayMode: "minimal",
           headerBackTitle: "",
-          headerShown: Platform.OS !== "android",
+          headerShown: false,
           headerShadowVisible: false,
-          headerStyle: {
-            backgroundColor: NATIVE_LIQUID_GLASS_SUPPORTED ? "transparent" : solidSheetBackground,
-          },
-          headerTransparent: NATIVE_LIQUID_GLASS_SUPPORTED,
+          headerStyle: { backgroundColor: solidSheetBackground },
           headerTintColor: foreground,
-          headerTitleStyle: { fontSize: 17, fontWeight: "700" },
-          scrollEdgeEffects: NATIVE_LIQUID_GLASS_SUPPORTED
-            ? THREAD_SETTINGS_HEADER_SCROLL_EDGE_EFFECTS
-            : undefined,
+          headerTitleStyle: { fontSize: 17, fontWeight: "600" },
         }}
       >
         <ThreadSettingsPickerStack.Screen
+          name="ThreadSettingsEffort"
+          component={ThreadSettingsEffortScreen}
+        />
+        <ThreadSettingsPickerStack.Screen
           name="ThreadSettingsModels"
           component={ThreadSettingsModelsScreen}
-          options={{ headerBackVisible: false, title: "Thread settings" }}
+        />
+        <ThreadSettingsPickerStack.Screen
+          name="ThreadSettingsOptions"
+          component={ThreadSettingsOptionsScreen}
+          options={{ title: "Settings" }}
         />
         <ThreadSettingsPickerStack.Screen
           name="ThreadSettingsChoice"
@@ -1533,7 +1120,7 @@ export function ExistingThreadSettingsRouteScreen() {
   }, [navigation, session]);
 
   if (!session) {
-    return <View className="flex-1 bg-sheet" />;
+    return <View className="flex-1 bg-sheet-solid" />;
   }
 
   const { ownerId: _ownerId, ...settings } = session;
@@ -1548,7 +1135,7 @@ export function ExistingThreadSettingsRouteScreen() {
 /**
  * Native stack hosted by the New Task navigator's form-sheet route. Keeping
  * the sheet presentation in RNS gives UIKit ownership of nested dismissal,
- * while Reasoning and Runtime remain regular pushes inside this navigator.
+ * while the model list and settings remain regular pushes inside this navigator.
  */
 export function NewTaskThreadSettingsRouteScreen() {
   const flow = useNewTaskFlow();

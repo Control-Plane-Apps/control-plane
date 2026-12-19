@@ -7,10 +7,12 @@ import {
   assistantChannelRows,
   assistantExpansionKey,
   flattenAssistantJumpOrder,
+  groupAgentRowsByManager,
   orderAssistantModels,
   orderAssistantsByPreference,
   selectableThreadKeys,
   settleableSelection,
+  visibleManagerWorkers,
 } from "./sidebarAssistants.logic";
 
 const env = EnvironmentId.make("env");
@@ -198,5 +200,96 @@ describe("orderAssistantModels", () => {
     // The partition hands arranged Projects over first and already in key order.
     const rows = [model("x", "d"), model("y", "m"), model("a"), model("b"), model("c")];
     expect(keys(orderAssistantModels(rows, ["c", "y", "a"]))).toEqual(["x", "y", "c", "a", "b"]);
+  });
+});
+
+describe("groupAgentRowsByManager", () => {
+  const coordinator = ThreadId.make("coord");
+  const reply = (id: string, creator: string | null) => ({
+    ...thread(id),
+    ...(creator === null ? {} : { createdByThreadId: ThreadId.make(creator) }),
+  });
+  const rows = (...threads: ReturnType<typeof reply>[]) =>
+    threads.map((entry) => ({ thread: entry, section: "active" as const }));
+
+  it("nests workers under the listed manager that created them", () => {
+    const grouped = groupAgentRowsByManager(
+      rows(reply("m", "coord"), reply("w1", "m"), reply("solo", null), reply("w2", "m")),
+      coordinator,
+    );
+    expect(grouped.rows.map((row) => row.thread.id)).toEqual(["m", "solo"]);
+    expect(grouped.workersByManagerId.get(ThreadId.make("m"))?.map((r) => r.thread.id)).toEqual([
+      "w1",
+      "w2",
+    ]);
+  });
+
+  it("keeps coordinator requests and unlisted managers at the top level", () => {
+    const grouped = groupAgentRowsByManager(
+      rows(reply("a", "coord"), reply("b", "elsewhere")),
+      coordinator,
+    );
+    expect(grouped.rows.map((row) => row.thread.id)).toEqual(["a", "b"]);
+    expect(grouped.workersByManagerId.size).toBe(0);
+  });
+
+  it("keeps every row flat while the server does not send the creator", () => {
+    const grouped = groupAgentRowsByManager(rows(reply("m", null), reply("w", null)), coordinator);
+    expect(grouped.rows.map((row) => row.thread.id)).toEqual(["m", "w"]);
+    expect(grouped.workersByManagerId.size).toBe(0);
+  });
+
+  it("puts a worker's worker under the top manager and survives cycles", () => {
+    const nested = groupAgentRowsByManager(
+      rows(reply("m", null), reply("w", "m"), reply("ww", "w")),
+      coordinator,
+    );
+    expect(nested.rows.map((row) => row.thread.id)).toEqual(["m"]);
+    expect(nested.workersByManagerId.get(ThreadId.make("m"))?.map((r) => r.thread.id)).toEqual([
+      "w",
+      "ww",
+    ]);
+    const cycle = groupAgentRowsByManager(rows(reply("x", "y"), reply("y", "x")), coordinator);
+    expect(cycle.rows.map((row) => row.thread.id)).toEqual(["x", "y"]);
+  });
+});
+
+describe("visibleManagerWorkers", () => {
+  const states: Record<string, string | undefined> = {
+    a: undefined,
+    b: "working",
+    c: "finished",
+    d: undefined,
+    e: "finished",
+    f: undefined,
+    g: undefined,
+  };
+  const workers = Object.keys(states);
+
+  it("orders finished, then working, then the rest, and previews five", () => {
+    const result = visibleManagerWorkers(workers, {
+      stateOf: (id) => states[id],
+      isRoute: () => false,
+      showAll: false,
+    });
+    expect(result.visible).toEqual(["c", "e", "b", "a", "d"]);
+    expect(result.hiddenCount).toBe(2);
+  });
+
+  it("keeps the open worker visible and shows everything on request", () => {
+    expect(
+      visibleManagerWorkers(workers, {
+        stateOf: (id) => states[id],
+        isRoute: (id) => id === "g",
+        showAll: false,
+      }),
+    ).toEqual({ visible: ["c", "e", "b", "a", "d", "g"], hiddenCount: 1 });
+    expect(
+      visibleManagerWorkers(workers, {
+        stateOf: (id) => states[id],
+        isRoute: () => false,
+        showAll: true,
+      }).hiddenCount,
+    ).toBe(0);
   });
 });

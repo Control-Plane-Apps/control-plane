@@ -24,6 +24,11 @@ interface ComposerPrimaryActionsProps {
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
+  /**
+   * The environment is reconnecting. Send stays enabled and queues the draft;
+   * actions that need the live environment (Stop, answers, plan) wait.
+   */
+  isEnvironmentReconnecting?: boolean;
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
@@ -64,6 +69,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   sendDisabledReason,
   isConnecting,
   isEnvironmentUnavailable,
+  isEnvironmentReconnecting = false,
   isPreparingWorktree,
   hasSendableContent,
   preserveComposerFocusOnPointerDown = false,
@@ -75,12 +81,13 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ? { onPointerDown: preventPointerFocus }
     : undefined;
   const isSendDisabled = sendDisabledReason !== null;
+  const needsLiveEnvironment = isEnvironmentUnavailable || isEnvironmentReconnecting;
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <button
       type="button"
       className={cn(
-        "flex cursor-pointer items-center justify-center rounded-full bg-(--surface-3) text-(--text-2) transition-colors hover:bg-(--border-strong) hover:text-(--text)",
+        "flex cursor-pointer items-center justify-center rounded-full bg-(--primary) text-(--on-primary) transition-opacity hover:opacity-85 disabled:pointer-events-none disabled:opacity-30",
         insidePendingAction
           ? "size-8 sm:size-7"
           : hasSendableContent
@@ -89,10 +96,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       )}
       {...pointerFocusProps}
       onClick={onInterrupt}
+      disabled={isEnvironmentReconnecting}
       aria-label="Stop generation"
     >
-      <svg className="size-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-        <rect x="2" y="2" width="8" height="8" rx="1.5" />
+      <svg className="size-2.5" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+        <rect width="10" height="10" rx="2.5" />
       </svg>
     </button>
   );
@@ -136,7 +144,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           )}
           {...pointerFocusProps}
           disabled={
-            isEnvironmentUnavailable ||
+            needsLiveEnvironment ||
             pendingAction.isResponding ||
             (pendingAction.isLastQuestion ? !pendingAction.isComplete : !pendingAction.canAdvance)
           }
@@ -163,7 +171,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             compact ? "h-9 px-3 sm:h-8" : "h-9 px-4 sm:h-8",
           )}
           {...pointerFocusProps}
-          disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
+          disabled={isSendBusy || isSendDisabled || isConnecting || needsLiveEnvironment}
         >
           {isConnecting || isSendBusy ? "Sending..." : "Refine"}
         </Button>
@@ -177,7 +185,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           size="sm"
           className="h-9 rounded-l-full rounded-r-none bg-message-action px-4 text-message-action-foreground hover:bg-message-action-hover sm:h-8"
           {...pointerFocusProps}
-          disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
+          disabled={isSendBusy || isSendDisabled || isConnecting || needsLiveEnvironment}
         >
           {isConnecting || isSendBusy ? "Sending..." : "Implement"}
         </Button>
@@ -190,7 +198,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                 className="h-9 rounded-l-none rounded-r-full border-l-message-action-foreground/20 bg-message-action px-2 text-message-action-foreground hover:bg-message-action-hover sm:h-8"
                 aria-label="Implementation actions"
                 {...pointerFocusProps}
-                disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
+                disabled={isSendBusy || isSendDisabled || isConnecting || needsLiveEnvironment}
               />
             }
           >
@@ -198,7 +206,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           </MenuTrigger>
           <MenuPopup align="end" side="top" {...composerFloatingLayerProps}>
             <MenuItem
-              disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
+              disabled={isSendBusy || isSendDisabled || isConnecting || needsLiveEnvironment}
               onClick={() => void onImplementPlanInNewThread()}
             >
               Implement in a new thread
@@ -233,17 +241,19 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       aria-label={
         isEnvironmentUnavailable
           ? "Environment disconnected"
-          : sendDisabledReason
-            ? sendDisabledReason
-            : isConnecting
-              ? "Connecting"
-              : isPreparingWorktree
-                ? "Preparing worktree"
-                : isSendBusy
-                  ? "Sending"
-                  : isRunning
-                    ? "Queue message"
-                    : "Send message"
+          : isEnvironmentReconnecting && hasSendableContent && !isSendBusy && !isConnecting
+            ? "Queue until reconnected"
+            : sendDisabledReason
+              ? sendDisabledReason
+              : isConnecting
+                ? "Connecting"
+                : isPreparingWorktree
+                  ? "Preparing worktree"
+                  : isSendBusy
+                    ? "Sending"
+                    : isRunning
+                      ? "Queue message"
+                      : "Send message"
       }
     >
       {isConnecting || isSendBusy ? (

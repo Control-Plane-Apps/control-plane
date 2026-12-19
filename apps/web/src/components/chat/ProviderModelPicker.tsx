@@ -1,4 +1,4 @@
-import { ComposerSettings } from "./ComposerSettings";
+import { ComposerSettings, type ComposerSettingsView } from "./ComposerSettings";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderInstanceId,
@@ -50,7 +50,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   terminalOpen?: boolean;
   settingsMenu?: Omit<
     ComponentProps<typeof ComposerSettings>,
-    "modelLabel" | "modelDisabled" | "onOpenModel" | "onClose"
+    "view" | "modelLabel" | "modelDisabled" | "onOpenModel" | "onOpenSettings" | "onClose"
   >;
   effortLabel?: string | null;
   open?: boolean;
@@ -67,10 +67,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
   const isMenuOpen = props.open ?? uncontrolledIsMenuOpen;
-  const [settingsVisible, setSettingsVisible] = useState(false);
+  // The composer settings popover opens on the effort page; the model list is a third page.
+  const [settingsView, setSettingsView] = useState<ComposerSettingsView | "model">("effort");
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const showSettings = isMenuOpen && !!props.settingsMenu && settingsVisible;
-  if (!isMenuOpen && settingsVisible) setSettingsVisible(false);
+  const showSettings = isMenuOpen && !!props.settingsMenu && settingsView !== "model";
+  if (!isMenuOpen && settingsView !== "effort") setSettingsView("effort");
   const size = props.size ?? "sm";
 
   // Resolve the active instance entry by exact routing key. The composer
@@ -212,7 +213,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           setIsMenuOpen(false);
           return;
         }
-        setSettingsVisible(open && !!props.settingsMenu);
+        setSettingsView("effort");
         setIsMenuOpen(open);
       }}
     >
@@ -235,6 +236,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             className={cn(
               "min-w-0 shrink justify-between whitespace-nowrap",
               !props.settingsMenu && "max-w-48 sm:max-w-56",
+              props.settingsMenu &&
+                "h-(--control-h) min-h-(--control-h) gap-[5px] rounded-(--r-pill) bg-transparent px-2.5 text-[length:var(--fs-side)] font-normal text-(--text) hover:bg-(--hover) hover:text-(--text) data-popup-open:bg-(--bubble)",
               props.triggerClassName,
             )}
             disabled={props.disabled && !props.settingsMenu}
@@ -292,8 +295,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               {props.settingsMenu && props.effortLabel && !multipleLabel && (
                 <>
                   {" "}
-                  <span aria-hidden="true">·</span>{" "}
-                  <span className="capitalize">{props.effortLabel}</span>
+                  <span className="text-(--text-3) capitalize">{props.effortLabel}</span>
                 </>
               )}
             </TooltipTrigger>
@@ -306,12 +308,15 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           ) : null}
         </span>
         <span aria-hidden="true" className="flex items-center">
-          <ComposerControlChevron size={size} />
+          <ComposerControlChevron
+            size={size}
+            {...(props.settingsMenu ? { className: "size-[13px] text-(--text-3)" } : {})}
+          />
         </span>
       </PopoverTrigger>
       <PopoverPopup
         {...(props.settingsMenu ? composerFloatingLayerProps : {})}
-        align="start"
+        align={props.settingsMenu ? "end" : "start"}
         {...(showSettings
           ? {
               side: "top" as const,
@@ -320,38 +325,31 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 align: "shift",
                 fallbackAxisSide: "none",
               } as const,
-              sideOffset: ({ side }) => {
-                const chip = triggerRef.current;
-                const card = chip?.closest("[data-chat-composer-form]");
-                if (!chip || !card) return 8;
-                const triggerRect = chip.getBoundingClientRect();
-                const cardRect = card.getBoundingClientRect();
-                const inset =
-                  side === "top"
-                    ? triggerRect.top - cardRect.top
-                    : cardRect.bottom - triggerRect.bottom;
-                return 8 + Math.max(0, inset);
-              },
+              sideOffset: 8,
               "data-composer-settings-popup": true,
-              "aria-label": "Composer settings",
+              "aria-label": settingsView === "settings" ? "Composer settings" : "Model and effort",
             }
           : {})}
         className={cn(
           "before:hidden [--viewport-inline-padding:0]",
-          showSettings && "rounded-[0.875rem] bg-(--surface)! shadow-(--shadow-pop)!",
+          props.settingsMenu && "rounded-(--r-pop) bg-(--composer)! shadow-(--shadow-pop)!",
         )}
         viewportClassName={
           showSettings
             ? "overflow-y-auto p-0"
-            : "overflow-hidden! rounded-[calc(var(--radius-lg)-1px)] p-0 [clip-path:inset(0_round_calc(var(--radius-lg)-1px))]"
+            : props.settingsMenu
+              ? "overflow-hidden! rounded-[19px] p-0 [clip-path:inset(0_round_19px)]"
+              : "overflow-hidden! rounded-[calc(var(--radius-lg)-1px)] p-0 [clip-path:inset(0_round_calc(var(--radius-lg)-1px))]"
         }
       >
         {showSettings && props.settingsMenu ? (
           <ComposerSettings
             {...props.settingsMenu}
+            view={settingsView === "settings" ? "settings" : "effort"}
             modelLabel={props.triggerLabel ?? multipleLabel ?? triggerTitle}
             modelDisabled={props.disabled}
-            onOpenModel={() => setSettingsVisible(false)}
+            onOpenModel={() => setSettingsView("model")}
+            onOpenSettings={() => setSettingsView("settings")}
             onClose={() => setIsMenuOpen(false)}
           />
         ) : (

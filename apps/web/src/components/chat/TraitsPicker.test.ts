@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import { ProviderDriverKind, type ProviderOptionDescriptor } from "@t3tools/contracts";
-import { buildTraitsTriggerDisplay, buildUnavailableModelOptionDescriptors } from "./TraitsPicker";
+import {
+  buildTraitsTriggerDisplay,
+  buildUnavailableModelOptionDescriptors,
+  resolveFastModeToggle,
+} from "./TraitsPicker";
 
 function selectDescriptor(
   id: string,
@@ -186,5 +190,40 @@ describe("buildUnavailableModelOptionDescriptors", () => {
         currentValue: true,
       },
     ]);
+  });
+});
+
+describe("resolveFastModeToggle", () => {
+  it("flips the Codex service tier between Standard and Fast", () => {
+    expect(
+      resolveFastModeToggle({
+        provider: CODEX,
+        descriptors: [EFFORT, serviceTierDescriptor("default")],
+      }),
+    ).toEqual({ descriptorId: "serviceTier", enabled: false, next: "priority" });
+    expect(
+      resolveFastModeToggle({
+        provider: CODEX,
+        descriptors: [EFFORT, serviceTierDescriptor("priority")],
+      }),
+    ).toEqual({ descriptorId: "serviceTier", enabled: true, next: "default" });
+  });
+
+  it("leaves other Codex tiers alone instead of offering a toggle", () => {
+    expect(
+      resolveFastModeToggle({
+        provider: CODEX,
+        descriptors: [EFFORT, serviceTierDescriptor("flex")],
+      }),
+    ).toBeNull();
+  });
+
+  it("toggles a boolean fast mode", () => {
+    expect(
+      resolveFastModeToggle({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        descriptors: [{ id: "fastMode", label: "Fast mode", type: "boolean", currentValue: true }],
+      }),
+    ).toEqual({ descriptorId: "fastMode", enabled: true, next: false });
   });
 });

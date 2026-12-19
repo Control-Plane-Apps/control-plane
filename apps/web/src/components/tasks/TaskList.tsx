@@ -138,9 +138,7 @@ export function TaskDragPreview(props: { readonly task: Task }) {
         </span>
         <TaskCheckbox checked={false} label={props.task.title} onToggle={() => {}} disabled />
       </div>
-      <span className="min-w-0 truncate text-[0.9375rem] leading-[1.375rem]">
-        {props.task.title}
-      </span>
+      <span className="min-w-0 truncate text-sm leading-[1.375rem]">{props.task.title}</span>
     </div>
   );
 }
@@ -153,7 +151,7 @@ export function AddTaskRow(props: {
   const [busy, setBusy] = useState(false);
   return (
     <form
-      className="flex items-center gap-3 rounded-[10px] py-[9px] ps-(--task-content-start) pe-2.5 text-(--text-3) focus-within:bg-(--hover)"
+      className="flex items-center gap-3.5 rounded-[10px] py-3 ps-(--task-content-start) pe-2.5 text-(--text-3) focus-within:bg-(--hover)"
       onSubmit={async (event) => {
         event.preventDefault();
         const title = value.trim();
@@ -164,13 +162,13 @@ export function AddTaskRow(props: {
         setValue("");
       }}
     >
-      <span aria-hidden className="inline-flex w-[17px] shrink-0 justify-center">
-        <PlusIcon className="size-[15px]" />
+      <span aria-hidden className="inline-flex w-[18px] shrink-0 justify-center">
+        <PlusIcon className="size-[17px]" />
       </span>
       <input
         aria-label={props.label ?? "Add a task"}
         placeholder={props.label ?? "Add a task"}
-        className="min-w-0 flex-1 bg-transparent text-[0.9375rem] leading-[1.375rem] text-foreground outline-none placeholder:text-(--text-3)"
+        className="min-w-0 flex-1 bg-transparent text-sm leading-[1.375rem] text-foreground outline-none placeholder:text-(--text-3)"
         value={value}
         maxLength={120}
         disabled={busy}

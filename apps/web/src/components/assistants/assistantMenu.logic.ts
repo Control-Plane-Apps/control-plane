@@ -7,7 +7,6 @@ export type AssistantProjectMenuAction =
   | "status"
   | "open-folder"
   | "archive"
-  | "move-to-tasks"
   | "delete";
 
 /**
@@ -31,7 +30,6 @@ export function buildAssistantProjectMenuItems(input: {
       ? [{ id: "open-folder" as const, label: "Open folder", icon: "folder" }]
       : []),
     { id: "archive", label: "Archive", icon: "archive", separatorBefore: true },
-    { id: "move-to-tasks", label: "Move to Tasks", icon: "folder-tree" },
     { id: "delete", label: "Delete", icon: "trash", destructive: true, separatorBefore: true },
   ];
 }
@@ -44,7 +42,6 @@ export function isAssistantProjectMenuAction(value: string): value is AssistantP
     value === "status" ||
     value === "open-folder" ||
     value === "archive" ||
-    value === "move-to-tasks" ||
     value === "delete"
   );
 }

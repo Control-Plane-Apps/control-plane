@@ -7,7 +7,7 @@ import {
 } from "./sidebarNotices";
 
 const add = (id: string) =>
-  addSidebarNotice({ id, kind: "success", title: id, projectName: "Project", onOpen: () => {} });
+  addSidebarNotice({ id, kind: "success", title: id, body: "Finished", onOpen: () => {} });
 const active = () =>
   useSidebarNotices
     .getState()
@@ -53,8 +53,7 @@ it("replaces the previous plan notice and keeps thread notices in the stack", ()
   add("thread");
   const plan = {
     id: "claude-plan-selection",
-    kind: "success" as const,
-    description: "Assistant stays on Personal · 1 of 3 machines switched",
+    kind: "info" as const,
     onOpen: () => {},
   };
   addSidebarNotice({ ...plan, title: "Projects now use Studio" });

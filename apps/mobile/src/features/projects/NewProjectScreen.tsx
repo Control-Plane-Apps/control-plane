@@ -66,7 +66,6 @@ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import {
   convertSummaryText,
-  defaultCoordinatorMode,
   resolveNewProjectStatus,
   selectProjectEnvironments,
   type CoordinatorMode,
@@ -74,16 +73,15 @@ import {
 import { Footnote, MenuRow, ValueText } from "./ProjectFormRows";
 import { leadingEmoji } from "./projectMenus";
 
-// Fork-owned. New Project and Convert (design A1 and A2) in the Project
+// Fork-owned. New Project (design A1) in the Project
 // sheet: the desktop dialog's flow on native grouped rows. Every path is
 // resolved to an absolute host path before it is matched, dispatched or
 // written to.
 
 export type NewProjectRouteParams = {
-  readonly mode?: "new" | "convert";
-  /** Convert: the workspace checkout to convert. New: the environment to start on. */
+  readonly mode?: "new";
+  /** The environment to start on. */
   readonly environmentId?: string;
-  readonly projectId?: string;
   /** Set by the folder picker, with `pickedAt` so choosing the same folder again applies. */
   readonly existingPath?: string;
   readonly pickedAt?: string;
@@ -185,34 +183,20 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     reportFailure: false,
   });
 
-  // Convert keeps the checkout it was opened on, even if it is renamed meanwhile.
-  const [convertProject] = useState(() =>
-    params?.mode === "convert"
-      ? (projects.find(
-          (project) =>
-            project.environmentId === params.environmentId && project.id === params.projectId,
-        ) ?? null)
-      : null,
-  );
-  const isConvert = convertProject !== null;
-
   const assistantEnvironments = useMemo(
     () => selectProjectEnvironments(environments),
     [environments],
   );
-  const [chosenEnvironmentId, setChosenEnvironmentId] = useState<EnvironmentId | null>(
-    () =>
-      convertProject?.environmentId ??
-      (params?.environmentId ? EnvironmentId.make(params.environmentId) : null),
+  const [chosenEnvironmentId, setChosenEnvironmentId] = useState<EnvironmentId | null>(() =>
+    params?.environmentId ? EnvironmentId.make(params.environmentId) : null,
   );
   const environmentId = chosenEnvironmentId ?? assistantEnvironments[0]?.environmentId ?? null;
   // A chosen environment that dropped off (disconnected) stays chosen, never
   // silently swapped for another host, but the row stays up so it can be changed.
   const showEnvironmentRow =
-    !isConvert &&
-    (assistantEnvironments.length > 1 ||
-      (assistantEnvironments.length > 0 &&
-        !assistantEnvironments.some((entry) => entry.environmentId === environmentId)));
+    assistantEnvironments.length > 1 ||
+    (assistantEnvironments.length > 0 &&
+      !assistantEnvironments.some((entry) => entry.environmentId === environmentId));
   const environment =
     environments.find((candidate) => candidate.environmentId === environmentId) ?? null;
   const serverConfig = environment?.serverConfig ?? null;
@@ -220,15 +204,13 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     environment?.connection.phase === "connected" &&
     serverConfig?.environment.capabilities.assistants === true;
 
-  const [name, setName] = useState(convertProject?.title ?? "");
+  const [name, setName] = useState("");
   // Undefined until the user picks, so an existing workspace keeps its icon.
   const [chosenIcon, setChosenIcon] = useState<ProjectIconOverride | undefined>(undefined);
-  const [folderMode, setFolderMode] = useState<FolderMode>(isConvert ? "existing" : "new");
+  const [folderMode, setFolderMode] = useState<FolderMode>("new");
   // Null follows the default folder; a string is the user's own path.
   const [typedNewPath, setTypedNewPath] = useState<string | null>(null);
-  const [existingPath, setExistingPath] = useState(
-    convertProject?.workspaceRoot ?? params?.existingPath ?? "",
-  );
+  const [existingPath, setExistingPath] = useState(params?.existingPath ?? "");
   // The folder picker hands its choice back through the route params.
   const pickedAt = params?.pickedAt ?? null;
   const [appliedPick, setAppliedPick] = useState(pickedAt);
@@ -347,12 +329,7 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     () => localCoordinatorCandidates(workspaceThreads),
     [workspaceThreads],
   );
-  const coordinatorMode =
-    chosenCoordinatorMode ??
-    defaultCoordinatorMode({
-      mode: isConvert ? "convert" : "new",
-      candidateCount: coordinatorCandidates.length,
-    });
+  const coordinatorMode = chosenCoordinatorMode ?? "new";
   const existingCoordinator =
     existingWorkspace !== null && coordinatorMode === "existing"
       ? (coordinatorCandidates.find((thread) => thread.id === chosenCoordinatorId) ??
@@ -360,9 +337,6 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
         null)
       : null;
   const summary = convertSummary(workspaceThreads, existingCoordinator?.id ?? null);
-  // Submit converts exactly when the resolved folder is a live workspace. Until
-  // the folder resolves, keep the kind the sheet was opened as.
-  const convertsWorkspace = folder.kind === "ok" ? existingWorkspace !== null : isConvert;
   // Like desktop: no pick keeps the workspace's own icon, which the emoji-only
   // picker could not bring back.
   const icon = chosenIcon ?? existingWorkspace?.projectIcon ?? null;
@@ -416,10 +390,7 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
 
   // Swiping the sheet down, Cancel or back never drops typed text silently.
   const dirty =
-    !isSubmitting &&
-    (name !== (convertProject?.title ?? "") ||
-      typedNewPath !== null ||
-      instructions.trim().length > 0);
+    !isSubmitting && (name !== "" || typedNewPath !== null || instructions.trim().length > 0);
   usePreventRemove(dirty, ({ data }) => {
     // A submit that finished before this render still closes the sheet.
     if (submittingRef.current) {
@@ -527,8 +498,8 @@ export function NewProjectScreen({ route }: StaticScreenProps<NewProjectRoutePar
     );
   };
 
-  const title = convertsWorkspace ? "Convert to Project" : "New Project";
-  const submitLabel = convertsWorkspace ? "Convert" : "Create";
+  const title = "New Project";
+  const submitLabel = "Create";
   const iconActions: MenuAction[] = [
     { id: "choose", title: "Choose emoji…", image: "face.smiling" },
     {

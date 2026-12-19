@@ -26,7 +26,6 @@ import {
   resolveScheduleHost,
   resolveScheduleRowState,
   scheduleAuthorLabel,
-  scheduleDeletionWarning,
   scheduleEditorChange,
   scheduleHostProblems,
   scheduleHostProblemText,
@@ -857,16 +856,6 @@ describe("schedule host and notices", () => {
       title: "Schedule missed",
       description: "The thread it runs in is gone. Edit the schedule to pick another.",
     });
-  });
-
-  it("warns Move to Tasks about the schedules it deletes", () => {
-    expect(scheduleDeletionWarning(assistant())).toBeNull();
-    expect(scheduleDeletionWarning(assistant({ schedules: [schedule()] }))).toBe(
-      "1 schedule will be deleted.",
-    );
-    expect(
-      scheduleDeletionWarning(assistant({ schedules: [schedule(), schedule({ id: "b" })] })),
-    ).toBe("2 schedules will be deleted.");
   });
 
   it("times a scheduled prompt's label, with the day once it is not today", () => {

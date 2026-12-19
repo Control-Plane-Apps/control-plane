@@ -22,6 +22,7 @@ import { useAssistantHomeEnvironment } from "../assistant/useAssistant";
 import { useTaskActions } from "../tasks/useTaskActions";
 import { toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
+import { cn } from "~/lib/utils";
 
 const disabledActionStyle =
   "disabled:border-dashed disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100";
@@ -203,8 +204,8 @@ export function YourMoveActions(props: {
       ) : null}
       <Button
         size="xs"
-        variant="outline"
-        className={disabledActionStyle}
+        variant="ghost"
+        className={cn(disabledActionStyle, "h-8 rounded-pill bg-(--surface-3) px-3.5 text-[13px]")}
         disabled={disabled}
         onClick={() => void run(false)}
       >
@@ -223,7 +224,7 @@ export function YourMoveActions(props: {
       <Button
         size="xs"
         variant="ghost"
-        className={disabledActionStyle}
+        className={cn(disabledActionStyle, "h-8 rounded-pill px-2.5 text-[13px] text-(--text-2)")}
         disabled={disabled || !taskActions.available || !taskConnection.connected}
         onClick={() => void run(true)}
       >

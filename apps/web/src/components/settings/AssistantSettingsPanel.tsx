@@ -15,14 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { useNavigate } from "@tanstack/react-router";
-import {
-  ArchiveIcon,
-  ArchiveX,
-  ClockIcon,
-  FolderOpenIcon,
-  FolderTreeIcon,
-  Trash2Icon,
-} from "~/icons";
+import { ArchiveIcon, ArchiveX, ClockIcon, FolderOpenIcon, Trash2Icon } from "~/icons";
 import { lazy, Suspense, useRef, useState } from "react";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -374,21 +367,6 @@ export function AssistantSettingsPanel({ group }: { group: SidebarProjectSnapsho
               }
             />
           )}
-          <SettingsRow
-            title="Move to Tasks"
-            description="Makes it a plain workspace again. Its threads stay, as ordinary threads."
-            control={
-              <Button
-                size="sm"
-                variant="outline"
-                type="button"
-                onClick={() => void actions.moveToTasks(project)}
-              >
-                <FolderTreeIcon />
-                Move to Tasks
-              </Button>
-            }
-          />
           <SettingsRow
             title="Delete Project"
             description="Deletes the coordinator and all agent threads. Files on disk stay."

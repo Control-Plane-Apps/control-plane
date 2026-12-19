@@ -69,6 +69,7 @@ import {
   ExistingThreadSettingsRouteProvider,
   ExistingThreadSettingsRouteScreen,
   NewTaskThreadSettingsRouteScreen,
+  THREAD_SETTINGS_SHEET_DETENTS,
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
@@ -456,7 +457,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },
@@ -685,7 +686,11 @@ export const RootStack = createNativeStackNavigator({
     AssistantNeedsYou: createNativeStackScreen({
       screen: AssistantNeedsYouRouteScreen,
       linking: "assistant/needs-you/:environmentId",
-      options: { ...GLASS_HEADER_OPTIONS, title: "Overview" },
+      // Summary draws its own round Close button over a page sheet.
+      options: {
+        headerShown: false,
+        presentation: Platform.OS === "android" ? ("card" as const) : ("modal" as const),
+      },
     }),
     ThreadTerminal: createNativeStackScreen({
       screen: ThreadTerminalRouteScreen,
@@ -737,7 +742,7 @@ export const RootStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },

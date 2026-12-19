@@ -179,6 +179,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-diff-deletion: var(--diff-deletion);
   --color-diff-addition-foreground: var(--diff-addition-foreground);
   --color-diff-deletion-foreground: var(--diff-deletion-foreground);
+  --color-diff-addition-bg: var(--diff-addition-bg);
+  --color-diff-deletion-bg: var(--diff-deletion-bg);
+  --color-diff-addition-text: var(--diff-addition-text);
+  --color-diff-deletion-text: var(--diff-deletion-text);
   --color-info-foreground: var(--info-foreground);
   --color-info: var(--info);
   --color-attention: var(--attention);
@@ -219,6 +223,38 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-row-selected: var(--sidebar-row-selected);
   --color-sidebar-border: var(--contrast-sidebar-border);
+  /* ChatGPT look ink ramp and accents (see foundations.css). */
+  --color-ink: var(--ink);
+  --color-ink-80: var(--ink-80);
+  --color-ink-65: var(--ink-65);
+  --color-ink-50: var(--ink-50);
+  --color-ink-40: var(--ink-40);
+  --color-ink-25: var(--ink-25);
+  --color-hairline: var(--hairline);
+  --color-link: var(--link);
+  --color-link-hover: var(--link-hover);
+  --color-dot-working: var(--dot-working);
+  --color-dot-done: var(--dot-done);
+  --color-skeleton: var(--skeleton);
+  --color-skeleton-highlight: var(--skeleton-highlight);
+  --color-bubble: var(--bubble);
+  --color-composer: var(--composer);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --radius-row: var(--r-row);
+  --radius-chip: var(--r-chip);
+  --radius-pill: var(--r-pill);
+  --radius-card: var(--r-card);
+  --radius-pop: var(--r-pop);
+  --radius-bubble: var(--r-bubble);
+  --radius-composer: var(--r-composer);
+  --radius-segment: var(--r-segment);
+  --radius-segment-item: var(--r-segment-item);
+  --shadow-card: var(--card-shadow);
+  --shadow-popover: var(--shadow-pop);
+  --shadow-segment: var(--shadow-toggle);
+  --shadow-menu: var(--menu-shadow);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -268,6 +304,147 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       scale: 2;
     }
   }
+}
+
+/* ChatGPT look type scale. Each sets size, line height and weight together so
+   surfaces cannot drift. Desktop values; sizes follow --ui-scale. */
+@utility type-greeting {
+  font-size: var(--fs-greeting);
+  line-height: var(--lh-greeting);
+  letter-spacing: var(--ls-greeting);
+  font-weight: 400;
+}
+
+@utility type-section {
+  font-size: var(--fs-title);
+  line-height: var(--lh-title);
+  font-weight: 600;
+}
+
+@utility type-message {
+  font-size: var(--fs-msg);
+  line-height: var(--lh-msg);
+  font-weight: 400;
+}
+
+@utility type-title {
+  font-size: var(--fs-heading);
+  line-height: var(--lh-heading);
+  font-weight: var(--fw-heading);
+}
+
+@utility type-row {
+  font-size: var(--fs-row);
+  line-height: var(--lh-row);
+  font-weight: 400;
+}
+
+@utility type-side {
+  font-size: var(--fs-side);
+  line-height: var(--lh-side);
+  font-weight: 400;
+}
+
+@utility type-meta {
+  font-size: var(--fs-secondary);
+  line-height: var(--lh-secondary);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+@utility type-tile-title {
+  font-size: var(--fs-tile-title);
+  line-height: var(--lh-tile-title);
+  font-weight: 500;
+}
+
+/* Raised card: white (dark #1b1b1b) with a hairline and the soft drop shadow
+   used by tiles, the composer, pills and the Show earlier chats button. */
+@utility surface-card {
+  background: var(--composer);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--card-shadow);
+}
+
+/* "Thinking" and live activity labels. One band sweep every 2.2s; still under
+   reduced motion. Set --shimmer-base to override the resting color. */
+@utility text-shimmer {
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--shimmer-base, var(--text-3)) 42%,
+    var(--shimmer-band) 50%,
+    var(--shimmer-base, var(--text-3)) 58%
+  );
+  background-size: 300% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: text-shimmer 2.2s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    color: var(--shimmer-base, var(--text-3));
+    background-image: none;
+  }
+}
+
+@keyframes text-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  70%,
+  100% {
+    background-position: 0% 0;
+  }
+}
+
+/* Working dot: 6px, pulses to 30% every 1.6s, still under reduced motion. */
+@keyframes agent-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@utility dot-working {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--dot-working);
+  animation: agent-pulse 1.6s ease-in-out infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+/* Loading line: 14px tall, radius 7, band sweep (Loading-Flow). Still under
+   reduced motion. */
+@utility skeleton-line {
+  height: 14px;
+  border-radius: 7px;
+  background-color: var(--skeleton);
+  background-image: linear-gradient(
+    90deg,
+    var(--skeleton) 30%,
+    var(--skeleton-highlight) 50%,
+    var(--skeleton) 70%
+  );
+  background-size: 300% 100%;
+  background-position: 100% 0;
+  animation: text-shimmer 2.2s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    background-image: none;
+  }
+}
+
+@utility dot-done {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--dot-done);
 }
 
 @utility surface-glass {
@@ -342,18 +519,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 @utility dropdown-glass {
-  background: color-mix(
-    in srgb,
-    var(--popover) 18%,
-    color-mix(in srgb, var(--popover) var(--glass-opacity), transparent)
-  );
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  border: 1px solid color-mix(in srgb, var(--contrast-foreground) 10%, transparent);
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--popover) !important;
-  }
+  /* ChatGPT look: menus and popovers are solid raised surfaces with a hairline
+     edge (the name is kept for existing callers). */
+  background: var(--composer);
+  border: 1px solid var(--hairline);
 }
 
 @utility topbar-scroll-fade {
@@ -695,7 +864,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --secondary-foreground: var(--foreground);
   --muted: var(--surface-2);
   --muted-foreground: var(--text-3);
-  --placeholder: var(--muted-foreground);
+  --placeholder: var(--text-placeholder);
   --secondary-label: var(--text-2);
   --icon-muted: var(--muted-foreground);
   --message-surface: var(--bubble);
@@ -727,7 +896,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --update-surface: var(--agent-surface);
   --sidebar: var(--canvas);
   --sidebar-foreground: var(--foreground);
-  --sidebar-muted-foreground: var(--muted-foreground);
+  --sidebar-muted-foreground: var(--text-2);
   --sidebar-control-surface: var(--accent);
   --sidebar-row-hover: var(--hover);
   --sidebar-row-active: var(--selected);
@@ -743,8 +912,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 :root:not(.dark) {
-  --sidebar: #fbfbfb;
-  --sidebar-row-active: #efefef;
+  --sidebar: #fafafa;
+  --sidebar-row-active: #ebebeb;
+  --sidebar-row-selected: var(--sidebar-row-active);
+}
+
+:root.dark {
+  --sidebar: #121212;
+  --sidebar-row-active: #2a2a2a;
   --sidebar-row-selected: var(--sidebar-row-active);
 }
 

@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { BellIcon } from "~/icons";
+import { BellIcon, ChevronUpIcon } from "~/icons";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -20,6 +20,8 @@ export interface AssistantHeaderProps {
    * right panel is closed, so the header leaves room for them (as ChatHeader does).
    */
   readonly rightPanelOpen: boolean;
+  /** Set while the Assistant home covers the Today conversation. */
+  readonly onShowEarlier?: (() => void) | undefined;
 }
 
 export function AssistantHeader(props: AssistantHeaderProps) {
@@ -60,6 +62,18 @@ export function AssistantHeader(props: AssistantHeaderProps) {
           ) : null}
         </Tooltip>
       </div>
+      {props.onShowEarlier ? (
+        <button
+          type="button"
+          // Centred on the header row; on a phone it sits just below the row so
+          // it never covers the title.
+          className="surface-card absolute top-1/2 left-1/2 flex h-8 -translate-x-1/2 -translate-y-1/2 cursor-pointer max-sm:top-full max-sm:z-10 max-sm:mt-1 max-sm:translate-y-0 items-center gap-1.5 rounded-pill ps-2.5 pe-3.5 text-(length:--fs-secondary) leading-(--lh-secondary) font-medium whitespace-nowrap text-(--text)"
+          onClick={props.onShowEarlier}
+        >
+          <ChevronUpIcon aria-hidden className="size-3.5" />
+          Show earlier chats
+        </button>
+      ) : null}
       <div className="flex shrink-0 items-center gap-2">
         <Button
           ref={triggerRef}

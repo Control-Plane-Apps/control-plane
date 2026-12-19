@@ -28,13 +28,18 @@ export function ComposerAttachmentButton(props: {
       accessibilityLabel="Add attachment"
       accessibilityRole="button"
       accessibilityState={{ disabled: props.disabled }}
-      className="size-11 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70 disabled:opacity-50"
+      // Chat composers draw a bare plus inside the composer card, without a second circle.
+      className={
+        props.chat
+          ? "size-11 shrink-0 items-center justify-center rounded-full active:bg-subtle disabled:opacity-50"
+          : "size-11 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70 disabled:opacity-50"
+      }
       disabled={props.disabled}
       onPress={showMenu ? undefined : () => void props.onPickMedia("library")}
     >
       <SymbolView
         name="plus"
-        size={20}
+        size={props.chat ? 22 : 20}
         weight="regular"
         tintColorClassName="accent-icon"
         type="monochrome"

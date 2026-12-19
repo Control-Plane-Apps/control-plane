@@ -4,6 +4,7 @@ import {
   type ThreadId,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
+import { useAllProjectDecisionCount } from "../status/useAllProjectDecisions";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -41,11 +42,17 @@ import {
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
+import type { ChatConnectionNotice } from "../ChatView.logic";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
   activeThreadTitle: string;
+  /** Reconnecting or offline line beside the title; null while connected. */
+  connectionNotice?: ChatConnectionNotice | null | undefined;
+  /** Retries the thread's machine; clicking a reconnect notice calls it. */
+  onRetryConnection?: (() => void) | undefined;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -54,7 +61,10 @@ interface ChatHeaderProps {
   assistantRole?: AssistantThreadRole | null | undefined;
   /** Toggles the Project's Status panel; absent when its server has no Status board. */
   onToggleStatus?: (() => void) | undefined;
-  /** Workstreams waiting on the user, shown on the Status button. */
+  /**
+   * Ignored: the Summary badge counts every Project's decisions itself
+   * (summaryDecisionCountAcrossProjects), so it matches "Make decisions".
+   */
   statusNeedsCount?: number | undefined;
   statusNeedsCountStale?: boolean | undefined;
   /** Whether the Status panel is the open surface. */
@@ -110,12 +120,13 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
   activeThreadTitle,
+  connectionNotice,
+  onRetryConnection,
   isServerThread,
   activeProject,
   rightPanelOpen,
   assistantRole = null,
   onToggleStatus,
-  statusNeedsCount = 0,
   statusNeedsCountStale = false,
   statusOpen = false,
   onOpenCoordinator,
@@ -124,6 +135,7 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+  const allProjectDecisionCount = useAllProjectDecisionCount();
   const projectCrumbLabel = onOpenCoordinator
     ? `Open ${activeProjectName}`
     : `New thread in ${activeProjectName}`;
@@ -380,12 +392,15 @@ export const ChatHeader = memo(function ChatHeader({
           {isServerThread && coordinatorProject === null ? (
             <ThreadMachineBadge environmentId={activeThreadEnvironmentId} />
           ) : null}
+          {connectionNotice ? (
+            <ChatConnectionNoticeLabel notice={connectionNotice} onRetry={onRetryConnection} />
+          ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
         {onToggleStatus ? (
           <ProjectStatusButton
-            needsCount={statusNeedsCount}
+            needsCount={allProjectDecisionCount}
             stale={statusNeedsCountStale}
             open={statusOpen}
             onToggle={onToggleStatus}
@@ -395,6 +410,60 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
+
+/**
+ * Loading-Flow's connection line. Reconnecting shimmers and an unreachable
+ * machine is plain text, both retry on click; offline never offers a retry.
+ */
+function ChatConnectionNoticeLabel({
+  notice,
+  onRetry,
+}: {
+  notice: ChatConnectionNotice;
+  onRetry: (() => void) | undefined;
+}) {
+  const textClassName = "truncate text-[13px] font-normal text-muted-foreground";
+  if (notice.kind === "unreachable" && onRetry) {
+    return (
+      <button
+        type="button"
+        data-chat-connection-notice={notice.kind}
+        aria-label={`${notice.text}. Retry now`}
+        onClick={onRetry}
+        className={cn(
+          "ml-1 min-w-0 shrink cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+          textClassName,
+        )}
+      >
+        {notice.text}
+      </button>
+    );
+  }
+  if (notice.kind === "reconnecting" && onRetry) {
+    return (
+      <button
+        type="button"
+        data-chat-connection-notice={notice.kind}
+        aria-label={`${notice.text.replace(/…$/u, "")}. Retry now`}
+        onClick={onRetry}
+        className="ml-1 inline-flex min-w-0 shrink cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span ref={observeVisibleAnimation} className={cn("live-tool-shine", textClassName)}>
+          {notice.text}
+        </span>
+      </button>
+    );
+  }
+  return (
+    <span
+      role="status"
+      data-chat-connection-notice={notice.kind}
+      className={cn("ml-1 min-w-0 shrink", textClassName)}
+    >
+      {notice.text}
+    </span>
+  );
+}
 
 /** Names the machine a thread runs on. Hidden until a second machine is connected. */
 export function ThreadMachineBadge({ environmentId }: { environmentId: EnvironmentId }) {
@@ -432,8 +501,8 @@ export function ProjectStatusButton(props: {
   onToggle: () => void;
 }) {
   const { needsCount, stale, open, onToggle } = props;
-  const needsLabel = `${needsCount} ${needsCount === 1 ? "workstream needs" : "workstreams need"} you`;
-  const detail = stale ? `Last known: ${needsLabel}` : needsLabel;
+  const waiting = `${needsCount} ${needsCount === 1 ? "decision" : "decisions"} waiting`;
+  const detail = stale ? `last known ${waiting}` : waiting;
   return (
     <Tooltip>
       <TooltipTrigger
@@ -442,9 +511,9 @@ export function ProjectStatusButton(props: {
             variant="ghost"
             size="icon-sm"
             type="button"
-            aria-label={needsCount > 0 ? `Status, ${detail}` : "Status"}
+            aria-label={needsCount > 0 ? `Summary, ${detail}` : "Summary"}
             aria-pressed={open}
-            className="workbench-header-icon"
+            className="workbench-header-icon relative size-8 rounded-full text-(--text) [&_svg]:size-[18px]"
             onClick={onToggle}
           />
         }
@@ -453,18 +522,13 @@ export function ProjectStatusButton(props: {
         {needsCount > 0 && (
           <span
             aria-hidden
-            className={cn(
-              "pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-primary text-primary-foreground",
-              stale
-                ? "size-2"
-                : "inline-flex h-4 min-w-4 items-center justify-center px-1 text-[10px] font-semibold leading-none tabular-nums",
-            )}
+            className="pointer-events-none absolute -top-px -right-[5px] inline-flex h-4 min-w-4 items-center justify-center rounded-full border-[1.5px] border-(--surface) bg-(--text) px-[3px] text-[10px] leading-[10px] font-semibold text-(--surface) tabular-nums"
           >
-            {stale ? null : needsCount}
+            {needsCount}
           </span>
         )}
       </TooltipTrigger>
-      <TooltipPopup>{needsCount > 0 ? detail : "Workstream status"}</TooltipPopup>
+      <TooltipPopup>{needsCount > 0 ? `Summary, ${detail}` : "Summary"}</TooltipPopup>
     </Tooltip>
   );
 }

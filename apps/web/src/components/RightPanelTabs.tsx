@@ -459,7 +459,7 @@ function RightPanelEmptyState(props: {
       badgeCount: 0,
     },
     {
-      label: "Status",
+      label: "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
@@ -708,7 +708,7 @@ function surfaceTitle(
     case "schedules":
       return "Schedules";
     case "status":
-      return "Status";
+      return "Summary";
     case "overview":
       return "Overview";
     case "device":
@@ -908,6 +908,15 @@ function PullRequestSurfaceIcon({
   return <presentation.Icon className={cn("size-3 shrink-0", presentation.toneClassName)} />;
 }
 
+/**
+ * Default widths for surfaces whose design fixes a width. Each keeps its own
+ * remembered width so resizing the diff does not widen the summary.
+ */
+const SURFACE_DEFAULT_WIDTHS: Partial<Record<RightPanelSurface["kind"], number>> = {
+  status: 340,
+  diff: 560,
+};
+
 export function RightPanelTabs(props: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
@@ -1026,7 +1035,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       onClick: props.onAddOverview,
     },
     {
-      label: "Status",
+      label: "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
@@ -1199,21 +1208,35 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     return () => viewport.removeEventListener("wheel", handleWheel);
   }, [updateTabScrollState]);
 
+  const activeSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const surfaceDefaultWidth =
+    props.defaultWidth === undefined && activeSurface
+      ? SURFACE_DEFAULT_WIDTHS[activeSurface.kind]
+      : undefined;
+  const defaultWidth = surfaceDefaultWidth ?? props.defaultWidth;
+  const widthStorageKey =
+    props.widthStorageKey !== undefined && surfaceDefaultWidth !== undefined && activeSurface
+      ? `${props.widthStorageKey}:${activeSurface.kind}`
+      : props.widthStorageKey;
+  // The Summary surface on its own reads as a titled panel, not a tab strip.
+  const plainTitleSurface =
+    props.surfaces.length === 1 && activeSurface?.kind === "status" ? activeSurface : null;
+
   return (
     <PreviewPanelShell
       mode={props.mode}
       {...(props.maximized !== undefined ? { maximized: props.maximized } : {})}
       {...(props.open !== undefined ? { open: props.open } : {})}
-      {...(props.widthStorageKey !== undefined ? { widthStorageKey: props.widthStorageKey } : {})}
-      {...(props.defaultWidth !== undefined ? { defaultWidth: props.defaultWidth } : {})}
+      {...(widthStorageKey !== undefined ? { widthStorageKey } : {})}
+      {...(defaultWidth !== undefined ? { defaultWidth } : {})}
     >
       <div
         className={cn(
-          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-3.5",
           // The sheet overlays from the viewport top, so its tab bar keeps
           // the titlebar's height: a compact row re-centers the layout
           // controls a few pixels higher and the cluster jumps on open.
-          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
+          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3.5",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar &&
             (props.layoutControls
@@ -1250,6 +1273,17 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
               const audioRuntimeTabId = previewTabId
                 ? (props.previewRuntimeTabId?.(previewTabId) ?? null)
                 : null;
+              if (surface === plainTitleSurface) {
+                return (
+                  <h1
+                    key={surface.id}
+                    onContextMenu={(event) => void handleTabContextMenu(event, surface)}
+                    className="m-0 min-w-0 flex-1 truncate pl-1.5 text-sm leading-5 font-medium text-foreground"
+                  >
+                    {title}
+                  </h1>
+                );
+              }
               return (
                 <div
                   key={surface.id}
@@ -1258,11 +1292,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onAuxClick={(event) => handleTabAuxClick(event, surface)}
                   onContextMenu={(event) => void handleTabContextMenu(event, surface)}
                   className={cn(
-                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[0.8125rem] font-medium",
+                    "cursor-pointer group/tab flex h-8 max-w-40 shrink-0 items-center gap-[7px] rounded-(--r-pill) px-3 text-[0.8125rem] font-medium",
                     ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
                     active
-                      ? "bg-(--selected) text-foreground"
-                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                      ? "bg-(--surface-3) text-foreground"
+                      : "text-muted-foreground hover:bg-(--hover) hover:text-foreground",
                   )}
                 >
                   <PanelTabCloseButton
@@ -1364,7 +1398,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="workbench-header-icon"
+                      className="workbench-header-icon size-8"
                       size="icon-sm"
                       variant="ghost"
                     />

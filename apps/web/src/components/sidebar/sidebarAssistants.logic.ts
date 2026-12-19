@@ -135,3 +135,94 @@ export function settleableSelection<
       ) !== "coordinator",
   );
 }
+
+/**
+ * The thread that created `thread`, when the server sends it. Today the
+ * thread list does not carry `createdByThreadId` (only thread.created has
+ * it), so this returns null and every agent stays a flat row. Kept as one
+ * reader, shared by name with mobile, so it can move to client-runtime.
+ */
+export function readCreatedByThreadId(thread: {
+  readonly createdByThreadId?: ThreadId | null | undefined;
+}): ThreadId | null {
+  return thread.createdByThreadId ?? null;
+}
+
+/**
+ * Nests a Project's agents under the manager that created them, so a manager
+ * row can open to its workers. Only managers listed in `rows` count, the
+ * coordinator is never one (it manages the whole Project), and a worker of a
+ * worker joins the top manager, keeping one level of nesting.
+ */
+export function groupAgentRowsByManager<
+  R extends {
+    readonly thread: Parameters<typeof readCreatedByThreadId>[0] & { readonly id: ThreadId };
+  },
+>(
+  rows: readonly R[],
+  coordinatorId: ThreadId | null,
+): { readonly rows: R[]; readonly workersByManagerId: ReadonlyMap<ThreadId, R[]> } {
+  const rowById = new Map(rows.map((row) => [row.thread.id, row]));
+  const parentOf = (row: R): ThreadId | null => {
+    const creator = readCreatedByThreadId(row.thread);
+    if (creator === null || creator === row.thread.id || creator === coordinatorId) return null;
+    return rowById.has(creator) ? creator : null;
+  };
+  const topManagerOf = (row: R): ThreadId | null => {
+    let managerId = parentOf(row);
+    const seen = new Set<ThreadId>([row.thread.id]);
+    while (managerId !== null) {
+      // A reply cycle has no top: leave its rows where they are.
+      if (seen.has(managerId)) return null;
+      seen.add(managerId);
+      const next = parentOf(rowById.get(managerId)!);
+      if (next === null) return managerId;
+      managerId = next;
+    }
+    return null;
+  };
+  const top: R[] = [];
+  const workersByManagerId = new Map<ThreadId, R[]>();
+  for (const row of rows) {
+    const managerId = topManagerOf(row);
+    if (managerId === null) {
+      top.push(row);
+      continue;
+    }
+    const workers = workersByManagerId.get(managerId);
+    if (workers) workers.push(row);
+    else workersByManagerId.set(managerId, [row]);
+  }
+  return { rows: top, workersByManagerId };
+}
+
+/** Rows an open manager shows before its "N more" row. */
+export const MANAGER_WORKER_PREVIEW_COUNT = 5;
+
+/**
+ * An open manager's workers: finished first, then working, then the rest,
+ * each in list order. Past the preview only the open worker stays visible,
+ * and `hiddenCount` feeds the "N more" row.
+ */
+export function visibleManagerWorkers<T>(
+  workers: readonly T[],
+  options: {
+    readonly stateOf: (worker: T) => string | undefined;
+    readonly isRoute: (worker: T) => boolean;
+    readonly showAll: boolean;
+  },
+): { readonly visible: T[]; readonly hiddenCount: number } {
+  const rank = (worker: T) => {
+    const state = options.stateOf(worker);
+    return state === "finished" ? 0 : state === "working" ? 1 : 2;
+  };
+  const ordered = workers
+    .map((worker, index) => ({ worker, index, rank: rank(worker) }))
+    .toSorted((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.worker);
+  if (options.showAll) return { visible: ordered, hiddenCount: 0 };
+  const visible = ordered.filter(
+    (worker, index) => index < MANAGER_WORKER_PREVIEW_COUNT || options.isRoute(worker),
+  );
+  return { visible, hiddenCount: ordered.length - visible.length };
+}
