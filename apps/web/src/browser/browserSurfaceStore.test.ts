@@ -9,7 +9,7 @@ import {
 
 describe("browserSurfaceStore", () => {
   beforeEach(() => {
-    useBrowserSurfaceStore.setState({ activityByTabId: {}, byTabId: {} });
+    useBrowserSurfaceStore.setState({ activityByTabId: {}, byTabId: {}, lastActiveAtByTabId: {} });
   });
 
   it("keeps concurrent background work active until every lease is released", () => {
@@ -196,5 +196,35 @@ describe("browserSurfaceStore", () => {
       owner: null,
       visible: false,
     });
+  });
+
+  it("records monotonic LRU activity timestamps on visibility and activity transitions without churning on scroll or resize", () => {
+    const leaseA = acquireBrowserSurface("tab-a");
+    leaseA.present({ x: 0, y: 0, width: 800, height: 600 }, true);
+    const firstVisibleAt = useBrowserSurfaceStore.getState().lastActiveAtByTabId["tab-a"];
+    expect(firstVisibleAt).toBeTypeOf("number");
+
+    // Resizing while already visible or syncing scroll content should not churn lastActiveAtByTabId.
+    const refBeforeResize = useBrowserSurfaceStore.getState().lastActiveAtByTabId;
+    leaseA.present({ x: 0, y: 0, width: 900, height: 600 }, true);
+    useBrowserSurfaceStore.getState().presentContent("tab-a", {
+      x: 0,
+      y: 0,
+      width: 900,
+      height: 600,
+      scale: 1,
+      scrollLeft: 0,
+      scrollTop: 120,
+    });
+    expect(useBrowserSurfaceStore.getState().lastActiveAtByTabId).toBe(refBeforeResize);
+
+    const releaseActivity = acquireBrowserSurfaceActivity("tab-b");
+    const activityAt = useBrowserSurfaceStore.getState().lastActiveAtByTabId["tab-b"]!;
+    expect(activityAt).toBeGreaterThan(firstVisibleAt!);
+    releaseActivity();
+
+    leaseA.release();
+    const releasedAt = useBrowserSurfaceStore.getState().lastActiveAtByTabId["tab-a"]!;
+    expect(releasedAt).toBeGreaterThan(activityAt);
   });
 });

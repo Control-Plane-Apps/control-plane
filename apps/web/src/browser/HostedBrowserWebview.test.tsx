@@ -48,7 +48,14 @@ import {
 } from "~/hooks/useSettings";
 import { useBrowserSurfaceStore } from "./browserSurfaceStore";
 import * as desktopTabLifetime from "./desktopTabLifetime";
+import {
+  applyPreviewDesktopState,
+  applyPreviewServerSnapshot,
+  readThreadPreviewState,
+  resetPreviewStateForTests,
+} from "~/previewStateStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
+import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
 let renderer: ReactTestRenderer | undefined;
 
@@ -196,5 +203,88 @@ describe("HostedBrowserWebview settings hydration", () => {
     expect(mocks.registerWebview).toHaveBeenCalledExactlyOnceWith(runtimeTabId, 41);
     expect(mocks.closeTab).not.toHaveBeenCalled();
     expect(mocks.setClientSettings).not.toHaveBeenCalled();
+  });
+
+  it("clears stale desktop overlay on eviction unmount while preserving session URL and metadata", async () => {
+    vi.useFakeTimers();
+    resetPreviewStateForTests();
+    const threadRef = {
+      environmentId: EnvironmentId.make("environment-evict"),
+      threadId: ThreadId.make("thread-evict"),
+    };
+    const tabId = "evict-tab";
+    const runtimeTabId = previewRuntimeTabId(threadRef, "epoch-evict", tabId);
+
+    applyPreviewServerSnapshot(threadRef, {
+      threadId: threadRef.threadId,
+      tabId,
+      navStatus: { _tag: "Success", url: "https://example.com/preserved", title: "Preserved" },
+      canGoBack: true,
+      canGoForward: false,
+      updatedAt: "2026-10-21T10:00:00.000Z",
+    });
+    applyPreviewDesktopState(threadRef, tabId, {
+      hasWebContents: true,
+      canGoBack: true,
+      canGoForward: false,
+      loading: false,
+      zoomFactor: 1,
+      pictureInPicture: false,
+      colorScheme: "system",
+      audioMuted: false,
+      audible: false,
+      controller: "none",
+      favicon: null,
+    });
+
+    mocks.getClientSettings.mockResolvedValueOnce(DEFAULT_CLIENT_SETTINGS);
+    mocks.createTab.mockResolvedValueOnce(undefined);
+    await ensureClientSettingsHydrated();
+
+    const createGuest = vi.fn(() => ({
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      getWebContentsId: vi.fn(() => 99),
+    }));
+
+    await act(() => {
+      renderer = create(
+        <HostedBrowserWebview
+          threadRef={threadRef}
+          tabId={tabId}
+          runtimeTabId={runtimeTabId}
+          initialUrl="https://example.com/preserved"
+          viewport={FILL_PREVIEW_VIEWPORT}
+          pictureInPicture={false}
+          profileId={undefined}
+          zoomFactor={1}
+        />,
+        {
+          createNodeMock: (element) =>
+            element.type === "webview"
+              ? createGuest()
+              : { scrollLeft: 0, scrollTop: 0, scrollTo: () => undefined },
+        },
+      );
+    });
+
+    expect(readThreadPreviewState(threadRef).desktopByTabId[tabId]?.hasWebContents).toBe(true);
+
+    // Unmount simulates LRU eviction from ElectronBrowserHost.
+    await act(() => {
+      renderer?.unmount();
+      renderer = undefined;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const stateAfterEviction = readThreadPreviewState(threadRef);
+    expect(stateAfterEviction.desktopByTabId[tabId]).toBeUndefined();
+    expect(stateAfterEviction.sessions[tabId]?.navStatus).toEqual({
+      _tag: "Success",
+      url: "https://example.com/preserved",
+      title: "Preserved",
+    });
+    expect(mocks.closeTab).toHaveBeenCalledWith(runtimeTabId);
+    resetPreviewStateForTests();
   });
 });

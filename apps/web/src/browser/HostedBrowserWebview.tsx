@@ -8,6 +8,7 @@ import { previewBridge } from "~/components/preview/previewBridge";
 import { usePreviewBridge } from "~/components/preview/usePreviewBridge";
 import { useClientSettingsHydrated } from "~/hooks/useSettings";
 import { cn, isMacPlatform } from "~/lib/utils";
+import { applyPreviewDesktopState } from "~/previewStateStore";
 
 import { resolveBrowserSurfacePanelRect, useBrowserSurfaceStore } from "./browserSurfaceStore";
 import { useActiveBrowserRecordingTabIds } from "./browserRecording";
@@ -18,7 +19,11 @@ import {
 } from "./browserViewportLayout";
 import { BrowserDeviceToolbar } from "./BrowserDeviceToolbar";
 import { BrowserViewportResizeHandles } from "./BrowserViewportResizeHandles";
-import { acquireDesktopTab, type AcquiredDesktopTab } from "./desktopTabLifetime";
+import {
+  acquireDesktopTab,
+  hasActiveDesktopTabLease,
+  type AcquiredDesktopTab,
+} from "./desktopTabLifetime";
 import { setBrowserViewportShownInPanel, useAgentBrowserViewport } from "./agentBrowserViewport";
 import {
   resolveHostedBrowserHiddenSize,
@@ -97,6 +102,7 @@ export function HostedBrowserWebview(props: {
     (state) => (state.activityByTabId[runtimeTabId] ?? 0) > 0,
   );
   const recordingActive = useActiveBrowserRecordingTabIds().has(runtimeTabId);
+  const { environmentId, threadId } = threadRef;
   usePreviewBridge({ threadRef, tabId, runtimeTabId });
 
   useEffect(() => {
@@ -107,8 +113,13 @@ export function HostedBrowserWebview(props: {
     return () => {
       if (tabLeaseRef.current === lease) tabLeaseRef.current = null;
       lease.release();
+      window.setTimeout(() => {
+        if (!hasActiveDesktopTabLease(runtimeTabId)) {
+          applyPreviewDesktopState({ environmentId, threadId }, tabId, null);
+        }
+      }, 0);
     };
-  }, [clientSettingsHydrated, runtimeTabId]);
+  }, [clientSettingsHydrated, environmentId, runtimeTabId, tabId, threadId]);
 
   const [webviewGeneration, setWebviewGeneration] = useState(0);
   const [recoverySrc, setRecoverySrc] = useState(initialSrc);

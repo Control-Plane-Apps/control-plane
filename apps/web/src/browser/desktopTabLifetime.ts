@@ -36,6 +36,10 @@ export interface AcquiredDesktopTab {
   readonly release: () => void;
 }
 
+export function hasActiveDesktopTabLease(tabId: string): boolean {
+  return (leases.get(tabId)?.references ?? 0) > 0;
+}
+
 export function acquireDesktopTab(tabId: string): AcquiredDesktopTab {
   const current =
     leases.get(tabId) ??
