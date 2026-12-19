@@ -37,11 +37,3 @@ export function replyFailed(
     reply !== null && reply.messageId === null && !reply.working && session?.status === "error"
   );
 }
-
-/**
- * Identifies the reply the box shows, so closing it hides that reply until
- * the next one. A reply still on its way is keyed by its question.
- */
-export function replyKey(reply: Pick<AssistantLatestReply, "messageId" | "prompt">): string {
-  return reply.messageId ?? `asking:${reply.prompt ?? ""}`;
-}
