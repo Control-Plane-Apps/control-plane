@@ -10,6 +10,7 @@ import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
+import { createPreloadSyncCache } from "./preloadSyncCache.ts";
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
   "requested",
@@ -62,14 +63,10 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
   return result as Awaited<ReturnType<DesktopBridge["ensureSshEnvironment"]>>;
 }
 
+const syncIpcCache = createPreloadSyncCache(ipcRenderer);
+
 contextBridge.exposeInMainWorld("desktopBridge", {
-  getAppBranding: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
-    if (typeof result !== "object" || result === null) {
-      return null;
-    }
-    return result as ReturnType<DesktopBridge["getAppBranding"]>;
-  },
+  getAppBranding: () => syncIpcCache.getAppBranding(),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   getClientPlatform: () => clientPlatform,
   setNotificationBadge: (badge) =>
@@ -79,23 +76,19 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.on(IpcChannels.SET_NOTIFICATION_BADGE_CHANNEL, handler);
     return () => ipcRenderer.removeListener(IpcChannels.SET_NOTIFICATION_BADGE_CHANNEL, handler);
   },
-  getSystemLocale: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_SYSTEM_LOCALE_CHANNEL);
-    return typeof result === "string" ? result : null;
-  },
-  getLocalEnvironmentBootstraps: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL);
-    if (!Array.isArray(result)) {
-      return [];
-    }
-    return result as ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>;
-  },
+  getSystemLocale: () => syncIpcCache.getSystemLocale(),
+  getLocalEnvironmentBootstraps: () => syncIpcCache.getLocalEnvironmentBootstraps(),
   getLocalEnvironmentBearerToken: () =>
     ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
-  getLocalEnvironmentEnabled: () =>
-    ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false,
-  setLocalEnvironmentEnabled: (enabled) =>
-    ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled),
+  getLocalEnvironmentEnabled: () => syncIpcCache.getLocalEnvironmentEnabled(),
+  setLocalEnvironmentEnabled: (enabled) => {
+    syncIpcCache.invalidateLocalEnvironment();
+    return ipcRenderer
+      .invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled)
+      .finally(() => {
+        syncIpcCache.invalidateLocalEnvironment();
+      });
+  },
   getOpenAtLogin: () => ipcRenderer.invoke(IpcChannels.GET_OPEN_AT_LOGIN_CHANNEL),
   setOpenAtLogin: (enabled) => ipcRenderer.invoke(IpcChannels.SET_OPEN_AT_LOGIN_CHANNEL, enabled),
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
@@ -165,10 +158,24 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.SET_TAILSCALE_SERVE_ENABLED_CHANNEL, input),
   getAdvertisedEndpoints: () => ipcRenderer.invoke(IpcChannels.GET_ADVERTISED_ENDPOINTS_CHANNEL),
   getWslState: () => ipcRenderer.invoke(IpcChannels.GET_WSL_STATE_CHANNEL),
-  setWslBackendEnabled: (enabled) =>
-    ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled),
-  setWslDistro: (distro) => ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro),
-  setWslOnly: (enabled) => ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled),
+  setWslBackendEnabled: (enabled) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
+  setWslDistro: (distro) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
+  setWslOnly: (enabled) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
   pickFolder: (options) => ipcRenderer.invoke(IpcChannels.PICK_FOLDER_CHANNEL, options),
   pickProjectFavicon: (initialPath) =>
     ipcRenderer.invoke(IpcChannels.PICK_PROJECT_FAVICON_CHANNEL, initialPath),

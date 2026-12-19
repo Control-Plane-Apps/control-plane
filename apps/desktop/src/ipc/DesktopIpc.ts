@@ -61,11 +61,23 @@ export type DesktopIpcError = typeof DesktopIpcError.Type;
 export interface DesktopIpcMethod<E, R> {
   readonly channel: string;
   readonly handler: (raw: unknown, event?: DesktopIpcInvokeEvent) => Effect.Effect<unknown, E, R>;
+  /**
+   * Set to false for high-frequency polling/read-only IPC methods so they do
+   * not allocate Effect spans or churn `desktop.trace.ndjson` on every call.
+   * Defaults to true.
+   */
+  readonly trace?: boolean;
 }
 
 export interface DesktopSyncIpcMethod<E, R> {
   readonly channel: string;
   readonly handler: () => Effect.Effect<unknown, E, R>;
+  /**
+   * Synchronous IPC channels are hot read-only getters and default to untraced
+   * (`false`) so they do not allocate Effect spans or churn `desktop.trace.ndjson`.
+   * Set to true to opt in to span recording for a specific sync channel.
+   */
+  readonly trace?: boolean;
 }
 
 export class DesktopIpc extends Context.Service<
@@ -85,10 +97,12 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] =>
     handle: Effect.fn("desktop.ipc.registerInvoke")(function* <E, R>({
       channel,
       handler,
+      trace,
     }: DesktopIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
       const context = yield* Effect.context<R>();
       const runPromise = Effect.runPromiseWith(context);
+      const shouldTrace = trace !== false;
 
       yield* Effect.acquireRelease(
         Effect.try({
@@ -96,10 +110,12 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] =>
             ipcMain.removeHandler(channel);
             ipcMain.handle(channel, (event, raw) =>
               runPromise(
-                Effect.gen(function* () {
-                  yield* Effect.annotateCurrentSpan({ channel });
-                  return yield* handler(raw, event);
-                }).pipe(Effect.annotateLogs({ channel }), Effect.withSpan("desktop.ipc.invoke")),
+                shouldTrace
+                  ? Effect.gen(function* () {
+                      yield* Effect.annotateCurrentSpan({ channel });
+                      return yield* handler(raw, event);
+                    }).pipe(Effect.annotateLogs({ channel }), Effect.withSpan("desktop.ipc.invoke"))
+                  : handler(raw, event),
               ),
             );
           },
@@ -118,10 +134,12 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] =>
     handleSync: Effect.fn("desktop.ipc.registerSync")(function* <E, R>({
       channel,
       handler,
+      trace,
     }: DesktopSyncIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
       const context = yield* Effect.context<R>();
       const runSync = Effect.runSyncWith(context);
+      const shouldTrace = trace === true;
 
       yield* Effect.acquireRelease(
         Effect.try({
@@ -129,13 +147,15 @@ export const make = (ipcMain: DesktopIpcMain): DesktopIpc["Service"] =>
             ipcMain.removeAllListeners(channel);
             ipcMain.on(channel, (event) => {
               event.returnValue = runSync(
-                Effect.gen(function* () {
-                  yield* Effect.annotateCurrentSpan({ channel });
-                  return yield* handler();
-                }).pipe(
-                  Effect.annotateLogs({ channel }),
-                  Effect.withSpan("desktop.ipc.invokeSync"),
-                ),
+                shouldTrace
+                  ? Effect.gen(function* () {
+                      yield* Effect.annotateCurrentSpan({ channel });
+                      return yield* handler();
+                    }).pipe(
+                      Effect.annotateLogs({ channel }),
+                      Effect.withSpan("desktop.ipc.invokeSync"),
+                    )
+                  : handler(),
               );
             });
           },
@@ -184,6 +204,7 @@ export interface DesktopIpcMethodRegistration<
     ResultEncodingServices
   >;
   readonly handler: (input: Payload, event?: DesktopIpcInvokeEvent) => Effect.Effect<Result, E, R>;
+  readonly trace?: boolean;
 }
 
 export const makeIpcMethod = <
@@ -216,15 +237,22 @@ export const makeIpcMethod = <
 > => {
   const decode = Schema.decodeUnknownEffect(method.payload);
   const encode = Schema.encodeUnknownEffect(method.result);
+  const shouldTrace = method.trace !== false;
 
   return {
     channel: method.channel,
-    handler: (raw, event) =>
-      decode(raw).pipe(
+    ...(method.trace !== undefined ? { trace: method.trace } : {}),
+    handler: (raw, event) => {
+      const effect = decode(raw).pipe(
         Effect.flatMap((input) => method.handler(input, event)),
         Effect.flatMap(encode),
-        Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
-      ),
+      );
+      return shouldTrace
+        ? effect.pipe(
+            Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
+          )
+        : effect;
+    },
   };
 };
 
@@ -244,6 +272,7 @@ export interface DesktopSyncIpcMethodRegistration<
     ResultEncodingServices
   >;
   readonly handler: () => Effect.Effect<Result, E, R>;
+  readonly trace?: boolean;
 }
 
 export const makeSyncIpcMethod = <
@@ -264,15 +293,18 @@ export const makeSyncIpcMethod = <
   >,
 ): DesktopSyncIpcMethod<E | Schema.SchemaError, R | ResultEncodingServices> => {
   const encode = Schema.encodeUnknownEffect(method.result);
+  const shouldTrace = method.trace === true;
 
   return {
     channel: method.channel,
-    handler: () =>
-      method
-        .handler()
-        .pipe(
-          Effect.flatMap(encode),
-          Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
-        ),
+    ...(method.trace !== undefined ? { trace: method.trace } : {}),
+    handler: () => {
+      const effect = method.handler().pipe(Effect.flatMap(encode));
+      return shouldTrace
+        ? effect.pipe(
+            Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
+          )
+        : effect;
+    },
   };
 };

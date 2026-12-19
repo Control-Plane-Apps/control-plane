@@ -42,6 +42,7 @@ const rejectedBeforeSession = Layer.succeed(
     getSession: () => Effect.die("getSession must not be reached"),
     clearCookies: () => Effect.die("clearCookies must not be reached"),
     clearCache: () => Effect.die("clearCache must not be reached"),
+    releaseEphemeralSessions: () => Effect.die("releaseEphemeralSessions must not be reached"),
   }),
 );
 
