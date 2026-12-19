@@ -18,6 +18,7 @@ import {
   parseStatusReply,
   stripQuoteReplyHeader,
   isAgentOriginatedUserMessage,
+  parseAssistantTaskAsk,
   type ChatAttachment,
   type ChatFileAttachment,
   type ChatImageAttachment,
@@ -222,6 +223,7 @@ import {
   type QuoteReplyFeedActions,
 } from "./QuoteReplyFeed";
 import { setQuoteReply } from "./replyContextStore";
+import { TaskAskChip } from "./TaskAskChip";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import {
@@ -1760,7 +1762,9 @@ function renderFeedEntry(
     if (isUser) {
       const status = parseStatusReply(renderedText);
       const quote = parseQuoteReply(status?.body ?? renderedText);
-      const body = quote?.body ?? status?.body ?? renderedText;
+      // Asked from Tasks about one task: the trailing task line shows as a chip.
+      const taskAsk = parseAssistantTaskAsk(quote?.body ?? status?.body ?? renderedText);
+      const body = taskAsk.text;
       const referenceIds = new Set(
         collectComposerContextReferences(message.text).map((reference) => reference.contextId),
       );
@@ -1828,6 +1832,9 @@ function renderFeedEntry(
               />
             ) : null}
             {status || quote ? <SentReplyLine status={status} quote={quote} /> : null}
+            {taskAsk.task ? (
+              <TaskAskChip title={taskAsk.task.title} maxWidth={props.userBubbleMaxWidth} />
+            ) : null}
             {hasImages ? (
               <View
                 className="mb-1.5 flex-row flex-wrap justify-end gap-2"
