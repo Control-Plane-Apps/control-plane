@@ -615,6 +615,24 @@ describe("AgentMachines.manage unlink and check", () => {
     }),
   );
 
+  it.effect("fleet reads leave placement health and cached shells alone", () => {
+    const peer = makePeer({ projects: [], threads: [] });
+    return harness({ peer, placement: linkedMini }).run(
+      Effect.gen(function* () {
+        yield* storeToken();
+        const service = yield* AgentMachines;
+        const id = "env-mini";
+        const before = yield* service.healthOf(id);
+        yield* service.shell(id, { telemetry: true });
+        expect(service.cachedShell?.(id)).toBeUndefined();
+        expect(yield* service.healthOf(id)).toEqual(before);
+        peer.state.reachable = false;
+        yield* Effect.exit(service.shell(id, { telemetry: true }));
+        expect(yield* service.healthOf(id)).toEqual(before);
+      }),
+    );
+  });
+
   it.effect(
     "reports peer host resources from statusOf even when the peer has zero matching Projects",
     () =>

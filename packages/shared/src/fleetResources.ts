@@ -1,3 +1,4 @@
+import { LOCAL_AGENT_MACHINE } from "@t3tools/contracts";
 import type {
   AgentMachineStatusKind,
   FleetMachineResources,
@@ -282,7 +283,7 @@ export function summarizeFleetResources(
   let anyStale = false;
 
   for (const machine of machines) {
-    totalRunningAgents += machine.runningAgents;
+    totalRunningAgents += machine.runningAgents ?? 0;
     totalWaitingAgents += machine.waitingAgents;
     if (machine.resourcesStale) anyStale = true;
 
@@ -349,9 +350,24 @@ export function summarizeFleetResources(
   };
 }
 
-export function sortFleetMachines(
-  machines: ReadonlyArray<FleetMachineResources>,
-): ReadonlyArray<FleetMachineResources> {
+type MachineName = Pick<FleetMachineResources, "id" | "label" | "isLocal">;
+
+/** Settings and the environment descriptor are available before the first fleet poll. */
+export function fleetMachineRows(
+  snapshot: FleetResourcesSnapshot | null,
+  localLabel: string,
+  linked: Readonly<Record<string, { readonly label: string }>>,
+): ReadonlyArray<MachineName | FleetMachineResources> {
+  if (snapshot) return sortFleetMachines(snapshot.machines);
+  return sortFleetMachines([
+    { id: LOCAL_AGENT_MACHINE, label: localLabel, isLocal: true },
+    ...Object.entries(linked).map(([id, { label }]) => ({ id, label, isLocal: false })),
+  ]);
+}
+
+export function sortFleetMachines<T extends MachineName>(
+  machines: ReadonlyArray<T>,
+): ReadonlyArray<T> {
   return [...machines].sort((a, b) => {
     return (
       Number(b.isLocal) - Number(a.isLocal) ||

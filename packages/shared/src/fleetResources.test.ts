@@ -2,6 +2,7 @@ import type { FleetMachineResources, FleetResourcesSnapshot } from "@t3tools/con
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  fleetMachineRows,
   formatDiskIoRate,
   formatDiskFree,
   DISK_FREE_LOW_BYTES,
@@ -202,6 +203,14 @@ describe("fleetResources pressure, health, summary, and sorting", () => {
     expect(summary.usedDiskBytes).toBe(800 * GIB);
 
     expect(summary.anyStale).toBe(true);
+  });
+
+  it("shows known names before the first sample and keeps the previous readings during refresh", () => {
+    const rows = fleetMachineRows(null, "Home", { b: { label: "Zeta" }, a: { label: "Alpha" } });
+    expect(rows.map((row) => row.label)).toEqual(["Home", "Alpha", "Zeta"]);
+    expect(rows.every((row) => !("resources" in row))).toBe(true);
+    const machine = makeMachine();
+    expect(fleetMachineRows({ sampledAt: 1, machines: [machine] }, "Home", {})).toEqual([machine]);
   });
 
   it("sorts machines with local first, then label and id regardless of status", () => {

@@ -18,7 +18,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { nativeRunningThreads } from "../agentMachines/nativeActivity.ts";
-import { freshPeerResources, type PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { freshPeerResources, PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -43,6 +43,18 @@ export class FleetResources extends Context.Service<FleetResources, FleetResourc
  */
 export function countNativeRunningAgents(snapshot: OrchestrationShellSnapshot): number {
   return Array.from(nativeRunningThreads(snapshot)).length;
+}
+
+function readPeer<A>(request: Effect.Effect<A, PeerError>) {
+  return Effect.exit(
+    request.pipe(
+      Effect.timeoutOrElse({
+        duration: "3 seconds",
+        orElse: () =>
+          Effect.fail(new PeerError({ kind: "timeout", detail: "Machine telemetry timed out." })),
+      }),
+    ),
+  );
 }
 
 function statusFromPeerError(error: PeerError | null): AgentMachineStatusKind {
@@ -107,7 +119,7 @@ export const make = Effect.fn("makeFleetResources")(function* () {
         resources,
         resourcesStale: false,
         lastSeenAt,
-        runningAgents: localShell ? countNativeRunningAgents(localShell) : 0,
+        runningAgents: localShell ? countNativeRunningAgents(localShell) : null,
         waitingAgents: localWaits.length,
       };
     });
@@ -132,7 +144,10 @@ export const make = Effect.fn("makeFleetResources")(function* () {
             } as PeerError);
 
       const [resourcesExit, shellExit] = yield* Effect.all(
-        [Effect.exit(fetchResources), Effect.exit(agentMachines.shell(machineId, { fresh }))],
+        [
+          readPeer(fetchResources),
+          readPeer(agentMachines.shell(machineId, { fresh, telemetry: true })),
+        ],
         { concurrency: "unbounded" },
       );
 
@@ -184,18 +199,9 @@ export const make = Effect.fn("makeFleetResources")(function* () {
         statusDetail = health.detail ?? resourcesErr?.detail ?? shellErr?.detail ?? null;
       }
 
-      let runningAgents = 0;
-      if (shellOk) {
-        runningAgents = countNativeRunningAgents(shellExit.value);
-      } else if (reachable) {
-        const cachedShell = agentMachines.cachedShell?.(machineId);
-        if (cachedShell) {
-          runningAgents = countNativeRunningAgents(cachedShell);
-        }
-      }
-
+      const runningAgents = shellOk ? countNativeRunningAgents(shellExit.value) : null;
       const lastSeenAt = reachable
-        ? (health.lastSeenAt ?? DateTime.formatIso(DateTime.makeUnsafe(nowMs)))
+        ? DateTime.formatIso(DateTime.makeUnsafe(nowMs))
         : health.lastSeenAt;
 
       return {

@@ -152,7 +152,7 @@ export interface AgentMachinesShape {
   /** Cached for a few seconds unless `fresh`; the bridge polls fresh. */
   readonly shell: (
     machineId: string,
-    options?: { readonly fresh?: boolean },
+    options?: { readonly fresh?: boolean; readonly telemetry?: boolean },
   ) => Effect.Effect<OrchestrationShellSnapshot, PeerError>;
   /** Peek only. Reading a title must never trigger a fetch from a peer. */
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
@@ -379,7 +379,7 @@ const make = Effect.gen(function* () {
       managerLink: boolean;
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity: boolean | "remoteManager" = false,
-    operation: "machine" | "plan" = "machine",
+    operation: "machine" | "plan" | "telemetry" = "machine",
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
@@ -387,7 +387,8 @@ const make = Effect.gen(function* () {
         const config = yield* machineConfig(machineId);
         const stored = yield* readToken(machineId);
         if (Option.isNone(stored)) {
-          yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
+          if (operation !== "telemetry")
+            yield* record(machineId, { status: "needs-relink", detail: "No stored token." });
           return yield* new PeerError({
             kind: "unauthorized",
             detail: "This machine needs to be linked again.",
@@ -402,12 +403,13 @@ const make = Effect.gen(function* () {
               kind: "incompatible",
               detail: "Update Control Plane on this machine to place a manager there.",
             });
-          identities.set(machineId, {
-            verifiedAt: now,
-            statusActions: supportsAssistantStatusActions(descriptor),
-            statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
-            remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
-          });
+          if (operation !== "telemetry")
+            identities.set(machineId, {
+              verifiedAt: now,
+              statusActions: supportsAssistantStatusActions(descriptor),
+              statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+              remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
+            });
         }
         const result = yield* use({
           baseUrl: config.baseUrl,
@@ -430,6 +432,7 @@ const make = Effect.gen(function* () {
         withHttp,
         Effect.tapError((error) =>
           Effect.flatMap(nowMs, (failedAt) => {
+            if (operation === "telemetry") return Effect.void;
             // A local settings fault says nothing about the peer.
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
             // The peer answered: a refusal or deferral says nothing against its liveness.
@@ -499,6 +502,13 @@ const make = Effect.gen(function* () {
           detail: failed.detail ?? "The linked machine is unavailable.",
         });
       }
+      if (options?.telemetry)
+        return yield* withPeer(
+          machineId,
+          ({ baseUrl, token }) => fetchPeerShell(baseUrl, token),
+          false,
+          "telemetry",
+        );
       const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerShell(baseUrl, token),
       ).pipe(
@@ -2107,8 +2117,11 @@ const make = Effect.gen(function* () {
             detail: failed.detail ?? "The linked machine is unavailable.",
           });
         }
-        return yield* withPeer(machineId, ({ baseUrl, token }) =>
-          fetchPeerHostResourcesSnapshot(baseUrl, token),
+        return yield* withPeer(
+          machineId,
+          ({ baseUrl, token }) => fetchPeerHostResourcesSnapshot(baseUrl, token),
+          false,
+          "telemetry",
         );
       }),
     healthOf: (machineId) =>

@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
@@ -116,7 +117,7 @@ describe("FleetResources", () => {
           decision_id, destination_id, action, results_json, approved_sequence,
           blocker, source_json, accepted
         ) VALUES
-          ('phase-1', 'proj-1', 'm1', 'c1', 'asg-1', 'p1', 'd1', 'local', 'spawn', '[]', 1, 'No free worker capacity', '{}', 0),
+          ('phase-1', 'proj-1', 'm1', 'c1', 'asg-1', 'p1', 'd1', 'local', 'spawn', '[]', 1, 'Not enough memory on Office-1', '{}', 0),
           ('phase-2', 'proj-2', 'm1', 'c1', 'asg-2', 'p2', 'd2', 'local', 'spawn', '[]', 2, 'Memory pressure on Office-1', '{}', 0),
           ('phase-3', 'proj-2', 'm1', 'c1', 'asg-3', 'p3', 'd3', 'local', 'spawn', '[]', 3, 'Waiting for review', '{}', 0)
       `;
@@ -196,7 +197,7 @@ describe("FleetResources", () => {
               'd1', 'env-office-1', 'spawn', '[]', 1,
               'local-thread-1',
               '{"destinationId":"env-office-1","alternateDestinationIds":[]}',
-              '{"machineId":"env-office-1"}', 2, 'No free worker capacity', '{}', 0
+              '{"machineId":"env-office-1"}', 2, 'Not enough memory on Office-1', '{}', 0
             ),
             (
               'linked-2', 'proj-1', 'm1', 'c1', 'asg-2', 'p2',
@@ -208,6 +209,7 @@ describe("FleetResources", () => {
         `;
 
         let officeOnline = true;
+        let legacyStalled = false;
         let officeHealth: MachineHealth = {
           status: "connected",
           detail: null,
@@ -253,7 +255,7 @@ describe("FleetResources", () => {
               projectId: "peer-proj-1",
               assignmentId: "peer-asg-1",
               phaseId: "peer-p1",
-              measurement: "No free worker capacity",
+              measurement: "Not enough memory on Office-1",
             },
           ],
         };
@@ -293,7 +295,7 @@ describe("FleetResources", () => {
                         }),
                       );
                 }
-                return Effect.succeed(legacyResources);
+                return legacyStalled ? Effect.never : Effect.succeed(legacyResources);
               }),
             ),
           shell: (machineId) => {
@@ -321,7 +323,7 @@ describe("FleetResources", () => {
                     }),
                   );
             }
-            return Effect.succeed(makeShell());
+            return legacyStalled ? Effect.never : Effect.succeed(makeShell());
           },
           healthOf: (machineId) =>
             Effect.succeed(
@@ -373,8 +375,8 @@ describe("FleetResources", () => {
         expect(office.status).toBe("connected");
         expect(office.resourcesStale).toBe(false);
         expect(office.runningAgents).toBe(3);
-        // 1 native peer wait + 1 RemoteAgentStore queuedSend (deduped with linked-1) + 1 linked-2 phase wait = 3.
-        expect(office.waitingAgents).toBe(3);
+        // 1 native peer wait + 1 RemoteAgentStore queuedSend (deduped with linked-1). The unassigned phase is ambiguous.
+        expect(office.waitingAgents).toBe(2);
         expect(office.resources?.diskMount).toBe("/home");
 
         const legacy = first.machines.find((m) => m.id === "env-legacy")!;
@@ -400,9 +402,9 @@ describe("FleetResources", () => {
         expect(offlineOffice.resourcesStale).toBe(true);
         expect(offlineOffice.resources?.cpuCount).toBe(16);
         expect(offlineOffice.lastSeenAt).toBe("2026-01-01T00:00:05.000Z");
-        expect(offlineOffice.runningAgents).toBe(0);
+        expect(offlineOffice.runningAgents).toBeNull();
         // Home-side linked waits still count even while the peer is offline.
-        expect(offlineOffice.waitingAgents).toBe(2);
+        expect(offlineOffice.waitingAgents).toBe(1);
 
         const callsAfterFresh = yield* Ref.get(peerCalls);
         expect(callsAfterFresh).toHaveLength(4);
@@ -411,6 +413,17 @@ describe("FleetResources", () => {
         yield* TestClock.adjust("61 seconds");
         const stale = yield* fleet.read();
         expect(stale.machines.find((m) => m.id === "env-legacy")?.resourcesStale).toBe(true);
+
+        legacyStalled = true;
+        const pending = yield* Effect.forkChild(fleet.read({ fresh: true }));
+        yield* TestClock.adjust("3 seconds");
+        const timedOut = yield* Fiber.join(pending);
+        expect(timedOut.machines[0]?.isLocal).toBe(true);
+        expect(timedOut.machines.find((m) => m.id === "env-legacy")).toMatchObject({
+          status: "offline",
+          resourcesStale: true,
+          runningAgents: null,
+        });
 
         // Unlinking Legacy-Box prunes it cleanly after cache expires.
         settings = {

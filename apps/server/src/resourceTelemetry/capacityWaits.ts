@@ -5,18 +5,6 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { isCapacityShortage } from "../agentMachines/launchCheck.ts";
 import type { RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 
-/** True when a `manager_phases.blocker` value represents an active capacity wait. */
-export function isCapacityWaitBlocker(blocker: string | null | undefined): boolean {
-  if (!blocker) return false;
-  return (
-    blocker === "No free worker capacity" ||
-    blocker === "capacity controller: hold" ||
-    blocker === "capacity controller: unsafe" ||
-    blocker === "capacity controller: drain" ||
-    isCapacityShortage(blocker)
-  );
-}
-
 interface LocalCapacityWaitRow {
   readonly project_id: string | null;
   readonly assignment_id: string | null;
@@ -38,8 +26,13 @@ export const readLocalCapacityWaits = (
     }
     const rows = yield* sql<LocalCapacityWaitRow>`
       SELECT project_id, assignment_id, phase_id, blocker
-      FROM manager_phases
+      FROM manager_phases q
       WHERE linked_grant IS NULL
+        AND adopted_at IS NULL AND adopted_sequence IS NULL
+        AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=q.request_id)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE command_id=q.request_id)
+        AND NOT EXISTS (SELECT 1 FROM projection_thread_messages WHERE message_id=q.request_id)
+        AND NOT EXISTS (SELECT 1 FROM projection_turns WHERE pending_message_id=q.request_id)
         AND accepted = 0
         AND stopped IS NULL
         AND hold IS NULL
@@ -55,7 +48,7 @@ export const readLocalCapacityWaits = (
       const assignmentId = row.assignment_id?.trim() ?? "";
       const phaseId = row.phase_id?.trim() ?? "";
       const blocker = row.blocker?.trim() ?? "";
-      if (!projectId || !assignmentId || !phaseId || !isCapacityWaitBlocker(blocker)) continue;
+      if (!projectId || !assignmentId || !phaseId || !isCapacityShortage(blocker)) continue;
       if (allowedProjects !== null && !allowedProjects.has(projectId)) continue;
       waits.push({
         projectId,
@@ -69,10 +62,7 @@ export const readLocalCapacityWaits = (
 
 interface LinkedCapacityWaitRow {
   readonly next_worker_id: string | null;
-  readonly linked_grant: string | null;
   readonly linked_route: string | null;
-  readonly linked_sent: number | null;
-  readonly blocker: string | null;
 }
 
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
@@ -118,10 +108,12 @@ export const readLinkedCapacityWaitCountsByMachine = (
       }
     }
 
+    // Only linked_sent=2 records an explicit capacity deferral. A machine
+    // can be ineligible for other reasons, including a missing project.
     const rows = yield* sql<LinkedCapacityWaitRow>`
-      SELECT next_worker_id, linked_grant, linked_route, linked_sent, blocker
+      SELECT next_worker_id, linked_route
       FROM manager_phases
-      WHERE linked_grant IS NOT NULL
+      WHERE linked_grant IS NOT NULL AND linked_sent = 2
         AND linked_completed IS NULL
         AND accepted = 0
         AND stopped IS NULL
@@ -134,24 +126,8 @@ export const readLinkedCapacityWaitCountsByMachine = (
         continue;
       }
       const route = parseJsonObject(row.linked_route);
-      if (row.linked_sent === 2 && typeof route?.machineId === "string" && route.machineId) {
+      if (typeof route?.machineId === "string" && route.machineId) {
         bump(route.machineId);
-        continue;
-      }
-      if (
-        route === null &&
-        (row.blocker === "Waiting for fresh eligible linked capacity" ||
-          isCapacityWaitBlocker(row.blocker))
-      ) {
-        const grant = parseJsonObject(row.linked_grant);
-        const destinationId = typeof grant?.destinationId === "string" ? grant.destinationId : null;
-        const alternates = Array.isArray(grant?.alternateDestinationIds)
-          ? grant.alternateDestinationIds
-          : [];
-        // Only attribute to a specific machine when the grant targets that single destination.
-        if (destinationId && alternates.length === 0) {
-          bump(destinationId);
-        }
       }
     }
 

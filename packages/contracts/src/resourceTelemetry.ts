@@ -51,7 +51,7 @@ export const FleetMachineResources = Schema.Struct({
   /** ISO timestamp of the last successful contact, or null if never seen. */
   lastSeenAt: Schema.NullOr(IsoDateTime),
   /** Active native running agents (live provider session / active turn) on this machine. */
-  runningAgents: NonNegativeInt,
+  runningAgents: Schema.NullOr(NonNegativeInt),
   /** Agents currently held back waiting for capacity on this machine. */
   waitingAgents: NonNegativeInt,
 });
