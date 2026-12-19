@@ -295,7 +295,13 @@ const seed = (
   h: ReturnType<typeof harness>,
   record: Partial<RemoteAgentRecord>,
   peerThread: Partial<OrchestrationThreadShell> = {},
-  messages: ReadonlyArray<{ id: string; role: string; text: string; streaming?: boolean }> = [],
+  messages: ReadonlyArray<{
+    id: string;
+    role: string;
+    text: string;
+    streaming?: boolean;
+    turnId?: string;
+  }> = [],
 ) =>
   Effect.gen(function* () {
     const store = yield* RemoteAgentStore;
@@ -1064,6 +1070,48 @@ describe("RemoteAgentBridge delivery", () => {
         ]);
         expect(h.enqueued).toEqual([HOME_PROJECT]);
       }),
+  );
+
+  it.effect("delivers a manager's reply at once when the peer names a guessed reply id", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          // Office-1, December 19: the peer's turn named `assistant:<turnId>`, a reply
+          // id that never existed, so the result waited, then read as Offline.
+          yield* seed(
+            h,
+            { manager: true, lastPhase: "running", lastActivityAt: TEST_NOW },
+            {
+              latestTurn: {
+                ...completedTurn(),
+                assistantMessageId: "assistant:turn-1" as never,
+              },
+            },
+            [
+              { id: "cp-agent-message:coordinator:r1", role: "user", text: "Compare plans." },
+              { id: "a0", role: "assistant", text: "Checking.", turnId: "turn-1" },
+              { id: "a1", role: "assistant", text: "Plan B wins.", turnId: "turn-1" },
+            ],
+          );
+          yield* bridge.pollOnce;
+          const record = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(record).toMatchObject({ inFlight: null, lastPhase: "completed" });
+          expect(statusRemoteAgentOfflineAt(projectRemoteAgent(record))).toBeNull();
+        }),
+      );
+      expect(h.appended.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+      expect(h.pushes()).toMatchObject([
+        {
+          threadId: COORDINATOR,
+          message: {
+            text: 'Result from agent "Pricing (on Mac Mini)" (threadId remote-1): finished\n\nPlan B wins.',
+          },
+        },
+      ]);
+    }),
   );
 
   it.effect("never shows a reachable manager Offline while its reply waits for verification", () =>
