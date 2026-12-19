@@ -285,6 +285,9 @@ const USER_INPUT_TOGGLE_TIMING = {
   easing: Easing.out(Easing.cubic),
 };
 
+/** Space between the iPhone composer card and the top of the open keyboard. */
+const PHONE_COMPOSER_KEYBOARD_GAP = 8;
+
 export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: ThreadDetailScreenProps) {
   const insets = useSafeAreaInsets();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
@@ -346,10 +349,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const [submittedMessageId, setSubmittedMessageId] = useState<MessageId | null>(null);
   const [endFollowEnabled, setEndFollowEnabled] = useState(true);
   // On iPhone keep the safe area in the measured dock. Translate it below
-  // the keyboard as it opens, so the card follows the keyboard frame.
+  // the keyboard as it opens, so the card follows the keyboard frame, but
+  // keep PHONE_COMPOSER_KEYBOARD_GAP of it so the card does not sit flush on
+  // the keyboard (the composer has no bottom padding of its own on iPhone).
   const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
   const composerLift = phoneComposer ? (props.composerBottomLift ?? 0) : 0;
-  const keyboardDockOffset = phoneComposer ? insets.bottom + composerLift : 0;
+  const keyboardDockOffset = phoneComposer
+    ? Math.max(0, insets.bottom + composerLift - PHONE_COMPOSER_KEYBOARD_GAP)
+    : 0;
   const { progress: keyboardProgress } = useReanimatedKeyboardAnimation();
   const composerBottomInset = phoneComposer
     ? insets.bottom + composerLift
