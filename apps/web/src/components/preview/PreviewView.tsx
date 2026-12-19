@@ -50,7 +50,7 @@ import { openPreviewSession } from "./openPreviewSession";
 import { PreviewChromeRow } from "./PreviewChromeRow";
 import { PreviewEmptyState } from "./PreviewEmptyState";
 import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
-import { buildAddressSuggestions } from "./addressSuggestions";
+import { appendAskText, buildAddressSuggestions } from "./addressSuggestions";
 import { PreviewMoreMenu } from "./PreviewMoreMenu";
 import {
   commitBrowserViewportChange,
@@ -288,8 +288,10 @@ export function PreviewView({
   const handleAsk = useCallback(
     (text: string) => {
       const store = useComposerDraftStore.getState();
-      const current = store.getComposerDraft(threadRef)?.prompt.trimEnd() ?? "";
-      store.setPrompt(threadRef, current.length > 0 ? `${current}\n\n${text}` : text);
+      store.setPrompt(
+        threadRef,
+        appendAskText(store.getComposerDraft(threadRef)?.prompt ?? "", text),
+      );
       dispatchSnapShotComposerFocus();
     },
     [threadRef],

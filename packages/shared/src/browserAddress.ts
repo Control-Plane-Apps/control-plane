@@ -93,7 +93,7 @@ export function resolveBrowserAddress(
     if (scheme !== "http" && scheme !== "https") {
       return {
         _tag: "Invalid",
-        message: `The browser only opens http and https addresses, not ${scheme}:.`,
+        message: `The browser only opens http and https addresses, not ${scheme} addresses.`,
       };
     }
     if (!URL.canParse(text)) {
