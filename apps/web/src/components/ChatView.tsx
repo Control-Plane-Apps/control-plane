@@ -5045,11 +5045,13 @@ export default function ChatView(props: ChatViewProps) {
       userActionRevision: panels.getUserActionRevision(activeThreadRef),
     });
     proactivePanelObservationRef.current = observation;
-    const {
-      runningTurnId: previousRunningTurnId,
-      targetKey: previousTargetKey,
-      userActionRevision,
-    } = observation;
+    const { runningTurnId: previousRunningTurnId, userActionRevision } = observation;
+    // A revisit starts a fresh observation, so fall back to the pull requests the
+    // app already opened for this thread. Otherwise every visit reopens the tab.
+    const previousTargetKey =
+      observation.targetKey === undefined
+        ? (panels.getProactivePullRequestsKey(activeThreadRef) ?? undefined)
+        : observation.targetKey;
     const openSurface = selectActiveRightPanelSurface(panels.byThreadKey, activeThreadRef);
     const previousPullRequest = observedThreadPullRequestRef.current;
     observedThreadPullRequestRef.current = {
@@ -5084,6 +5086,7 @@ export default function ChatView(props: ChatViewProps) {
       targetKey: shouldDeferLink ? (previousTargetKey ?? null) : proactivePullRequestsKey,
     };
     if (eligibleLink && pullRequestsCapabilityKnown) {
+      panels.setProactivePullRequestsKey(activeThreadRef, proactivePullRequestsKey);
       if (
         pullRequestsSurfaceAvailable &&
         (visiblePullRequestCount > 1 || !hasLinkedPullRequestDetail || !supportsPullRequests)
