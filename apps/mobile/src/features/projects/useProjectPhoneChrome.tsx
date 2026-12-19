@@ -14,6 +14,7 @@ import { useMobileStatusOverview, type NeedsYouItem } from "../assistant/useMobi
 import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
+import { phoneMenuHeaderItem } from "../layout/phone-menu-header-item";
 import { ProjectSideMenu } from "./ProjectSideMenu";
 import { useProjectActions } from "./useProjectActions";
 import { summaryButtonLabel } from "./projectManagers.logic";
@@ -68,11 +69,8 @@ export function useProjectPhoneChrome(input: {
   const title = project?.title ?? "";
   const header = useMemo(() => {
     const iosLeftItems: NativeStackHeaderItem[] = [
-      withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
-        type: "button",
-        label: "",
+      phoneMenuHeaderItem({
         accessibilityLabel: `${title} menu and agents`,
-        icon: { type: "sfSymbol", name: "line.3.horizontal" },
         identifier: "project-menu",
         onPress: () => setMenuOpen(true),
       }),
