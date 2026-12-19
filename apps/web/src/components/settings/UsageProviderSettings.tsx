@@ -1,5 +1,4 @@
 import type { EnvironmentId, UnifiedSettings } from "@t3tools/contracts";
-import { PlusIcon } from "~/icons";
 import { useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";
@@ -14,6 +13,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { AddUsageLimitSourceDialog } from "./AddUsageLimitSourceDialog";
+import { SettingsPillButton } from "./SettingsControls";
 import { searchableSetting } from "./settingsSearch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
@@ -39,15 +39,14 @@ export function UsageProviderSettings({
         {...searchableSetting("usage-providers")}
         headerAction={
           !readOnly ? (
-            <Button size="xs" variant="outline" onClick={() => setAdding(true)}>
-              <PlusIcon className="size-3" aria-hidden />
-              Add hub
-            </Button>
+            <SettingsPillButton onClick={() => setAdding(true)}>Add hub</SettingsPillButton>
           ) : null
         }
       >
         {entries.length === 0 ? (
-          <SettingsRow title="No usage providers configured." />
+          <p className="flex min-h-[60px] items-center border-b-0! text-sm text-settings-muted">
+            No usage providers configured.
+          </p>
         ) : (
           entries.map(([id, source]) => {
             const label = source.label?.trim() || source.url;
@@ -97,9 +96,7 @@ function RemoveUsageProviderButton({
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="xs" variant="ghost" onClick={() => setOpen(true)}>
-        Remove
-      </Button>
+      <SettingsPillButton onClick={() => setOpen(true)}>Remove</SettingsPillButton>
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogPopup>
           <AlertDialogHeader>

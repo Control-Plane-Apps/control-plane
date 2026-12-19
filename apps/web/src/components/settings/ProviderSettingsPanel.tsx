@@ -61,7 +61,6 @@ import {
   isProviderUpdateActive,
   type ProviderSettingsUpdateCandidate,
 } from "../ProviderUpdateLaunchNotification.logic";
-import { Button } from "../ui/button";
 import {
   Empty,
   EmptyContent,
@@ -98,12 +97,16 @@ import {
 import {
   PolicyTooltip,
   SettingResetButton,
+  SettingsAdvancedFooter,
   SettingsPageContainer,
+  SettingsPageHeader,
   SettingsRow,
   SettingsSection,
   useRelativeTimeTick,
+  useSettingsPageChrome,
   useSettingsSearchTargetId,
 } from "./settingsLayout";
+import { SettingsMetaButton } from "./SettingsControls";
 import {
   buildProviderEnvironmentOptions,
   classifyProviderEnvironmentAccess,
@@ -156,7 +159,7 @@ function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }
     <span>
       {lastCheckedRelative.suffix ? (
         <>
-          Checked <span className="font-mono tabular-nums">{lastCheckedRelative.value}</span>{" "}
+          Checked <span className="tabular-nums">{lastCheckedRelative.value}</span>{" "}
           {lastCheckedRelative.suffix}
         </>
       ) : (
@@ -174,14 +177,37 @@ function providerEnvironmentDetail(environment: EnvironmentPresentation): string
   return environment.displayUrl ?? "Remote device";
 }
 
-// Shared by the editor grid and the placeholder states so switching devices
-// never changes the card's footprint.
-const providerCardHeightClassName =
-  "@min-[48rem]/providers:h-[min(44rem,calc(100dvh-11rem))] @min-[48rem]/providers:min-h-[32rem]";
+/**
+ * The Providers page header (Settings-Providers.dc.html): the title, then
+ * "Checked <relative>" refresh and the environment pill on the right. The
+ * pill comes from the route through the page chrome's scope controls.
+ */
+function ProvidersPageHeader({ refresh }: { readonly refresh?: ReactNode }) {
+  const chrome = useSettingsPageChrome();
+  const scopeControls = chrome?.scopeControls ?? null;
+  return (
+    <SettingsPageHeader
+      title={chrome?.title ?? "Providers"}
+      actions={
+        refresh || scopeControls ? (
+          <>
+            {refresh}
+            {scopeControls}
+          </>
+        ) : null
+      }
+    />
+  );
+}
+
+/** Device tabs for an unscoped panel, in their own row above the list. */
+function ProviderDeviceTabsRow({ deviceTabs }: { readonly deviceTabs?: ReactNode }) {
+  return deviceTabs ? <div className="flex min-h-11 min-w-0 items-center">{deviceTabs}</div> : null;
+}
 
 /**
- * Same chrome as the provider editor (section heading, floating device tabs,
- * tall card) for states that cannot render provider settings yet.
+ * The page header plus an empty state for states that cannot render provider
+ * settings yet.
  */
 function ProviderSettingsPlaceholder({
   deviceTabs,
@@ -197,24 +223,22 @@ function ProviderSettingsPlaceholder({
   readonly children?: ReactNode;
 }) {
   return (
-    <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
-      {deviceTabs ? (
-        <div className="flex min-h-11 min-w-0 items-center px-3 sm:px-4">{deviceTabs}</div>
-      ) : null}
-      <SettingsGroup
-        divided={false}
-        className={cn(providerCardHeightClassName, "flex overflow-x-hidden overflow-y-auto")}
-      >
-        <Empty className="min-h-88">
-          <EmptyMedia variant="icon">{icon}</EmptyMedia>
-          <EmptyHeader>
-            <EmptyTitle>{title}</EmptyTitle>
-            <EmptyDescription>{description}</EmptyDescription>
-          </EmptyHeader>
-          {children ? <EmptyContent className="max-w-xl">{children}</EmptyContent> : null}
-        </Empty>
-      </SettingsGroup>
-    </SettingsSection>
+    <>
+      <ProvidersPageHeader />
+      <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
+        <ProviderDeviceTabsRow deviceTabs={deviceTabs} />
+        <SettingsGroup divided={false} topRule className="flex overflow-x-hidden overflow-y-auto">
+          <Empty className="min-h-88">
+            <EmptyMedia variant="icon">{icon}</EmptyMedia>
+            <EmptyHeader>
+              <EmptyTitle>{title}</EmptyTitle>
+              <EmptyDescription>{description}</EmptyDescription>
+            </EmptyHeader>
+            {children ? <EmptyContent className="max-w-xl">{children}</EmptyContent> : null}
+          </Empty>
+        </SettingsGroup>
+      </SettingsSection>
+    </>
   );
 }
 
@@ -271,7 +295,7 @@ interface ProviderSettingsTarget {
 
 export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
   return (
-    <SettingsPageContainer width="wide" className="@container/providers gap-8">
+    <SettingsPageContainer header={false} className="@container/providers">
       <ProviderSettingsPanelContent
         key={`${target.environmentId ?? ""}:${target.instanceId ?? ""}`}
         {...target}
@@ -406,6 +430,9 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
         />
       ) : null}
 
+      {options.length > 0 && !targetEnvironmentMissing && !selectedEnvironment ? (
+        <ProvidersPageHeader />
+      ) : null}
       {selectedEnvironment ? (
         <SelectedEnvironmentProviderSettings
           key={selectedEnvironment.environmentId}
@@ -590,6 +617,11 @@ export function EnvironmentProviderSettings({
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const searchTargetId = useSettingsSearchTargetId();
+  // A settings-search jump to the interval opens the Advanced fold.
+  const healthIntervalTargeted =
+    searchTargetId === searchableSetting("provider-health-check-interval").id;
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
   );
@@ -1028,87 +1060,72 @@ export function EnvironmentProviderSettings({
     return card();
   };
 
+  const refreshControl = readOnly ? (
+    <span className="min-w-0 truncate px-1 text-sm text-settings-muted">
+      <ProviderLastChecked lastCheckedAt={lastCheckedAt} />
+    </span>
+  ) : (
+    <SettingsMetaButton
+      aria-label="Refresh provider status"
+      disabled={isRefreshingProviders}
+      aria-busy={isRefreshingProviders}
+      onClick={() => void refreshProviders()}
+    >
+      <RefreshIcon refreshing={isRefreshingProviders} />
+      <span className="hidden min-w-0 truncate sm:inline">
+        {isRefreshingProviders ? (
+          "Refreshing providers"
+        ) : (
+          <ProviderLastChecked lastCheckedAt={lastCheckedAt} />
+        )}
+      </span>
+    </SettingsMetaButton>
+  );
+
   return (
     <>
+      <ProvidersPageHeader refresh={refreshControl} />
       <SettingsSection {...searchableSetting("providers")} hideTitle variant="plain">
-        <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">
-          {deviceTabs}
-          <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2">
-            {readOnly ? (
-              <span className="min-w-0 truncate text-xs text-muted-foreground">
-                <ProviderLastChecked lastCheckedAt={lastCheckedAt} />
-              </span>
-            ) : (
-              <>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        size="xs"
-                        variant="ghost-muted"
-                        disabled={isRefreshingProviders}
-                        aria-busy={isRefreshingProviders}
-                        onClick={() => void refreshProviders()}
-                      >
-                        <RefreshIcon refreshing={isRefreshingProviders} />
-                        <span className="sr-only">Refresh provider status</span>
-                        <span className="hidden min-w-0 truncate sm:inline">
-                          {isRefreshingProviders ? (
-                            "Refreshing providers"
-                          ) : (
-                            <ProviderLastChecked lastCheckedAt={lastCheckedAt} />
-                          )}
-                        </span>
-                      </Button>
-                    }
-                  />
-                  <TooltipPopup side="top">Refresh provider status</TooltipPopup>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        size="icon-xs"
-                        variant="ghost-muted"
-                        onClick={() => setIsAddInstanceDialogOpen(true)}
-                        aria-label="Add provider"
-                      >
-                        <PlusIcon />
-                      </Button>
-                    }
-                  />
-                  <TooltipPopup side="top">Add provider</TooltipPopup>
-                </Tooltip>
-              </>
-            )}
-          </div>
-        </div>
+        <ProviderDeviceTabsRow deviceTabs={deviceTabs} />
         {readOnly ? (
-          <SettingsGroup divided={false} className="overflow-hidden">
+          <SettingsGroup topRule>
             <SettingsRow
               title="Limited permissions"
               description={`This session can view ${environmentLabel}'s providers but can't change their settings.`}
             />
           </SettingsGroup>
         ) : null}
-        <SettingsGroup divided={false} className="divide-y divide-border/50">
+        <SettingsGroup topRule={!readOnly}>
           {targetInstanceMissing && (
-            <p role="status" className="p-4 text-sm text-muted-foreground">
+            <p role="status" className="py-4 text-sm text-settings-muted">
               This provider instance is no longer available on this device.
             </p>
           )}
           {rows.length === 0 && (
-            <p className="p-4 text-sm text-muted-foreground">No providers configured.</p>
+            <p className="py-4 text-sm text-settings-muted">No providers configured.</p>
           )}
           {rows.map((row) => (
             <div key={row.instanceId} className="min-w-0">
               {renderProviderInstance(row, "list")}
               {row === selectedRow && (
-                <div className="space-y-6 p-4">{renderProviderInstance(row, "editor")}</div>
+                <div className="space-y-6 pt-2 pb-6">{renderProviderInstance(row, "editor")}</div>
               )}
             </div>
           ))}
         </SettingsGroup>
+        {readOnly ? null : (
+          <button
+            type="button"
+            onClick={() => setIsAddInstanceDialogOpen(true)}
+            aria-label="Add provider"
+            className="flex h-14 w-full items-center gap-3.5 rounded-md text-left text-sm text-settings-secondary outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="flex w-[22px] shrink-0 justify-center">
+              <PlusIcon aria-hidden className="size-[18px]" />
+            </span>
+            Add provider
+          </button>
+        )}
       </SettingsSection>
 
       <UsageProviderSettings
@@ -1119,78 +1136,84 @@ export function EnvironmentProviderSettings({
         readOnly={readOnly}
       />
 
-      <SettingsSection title="Advanced">
-        <SettingsRow
-          id={searchableSetting("provider-health-check-interval").id}
-          title={
-            <span className="inline-flex items-center gap-1.5">
-              {searchableSetting("provider-health-check-interval").title}
-              <PolicyTooltip>
-                This interval is configured here, then the shared Background activity policy decides
-                whether provider probes may run when the timer fires. Custom intervals appear as
-                Advanced in General settings.
-              </PolicyTooltip>
-            </span>
-          }
-          description="Refresh provider status, versions, and models in the background. Set to 0 to disable."
-          resetAction={
-            providerHealthRefreshIntervalSeconds !== defaultProviderHealthRefreshIntervalSeconds ? (
-              <span inert={readOnly} className={readOnly ? "opacity-50" : undefined}>
-                <SettingResetButton
-                  label="provider health check interval"
-                  onClick={() =>
+      <SettingsAdvancedFooter
+        open={advancedOpen || healthIntervalTargeted}
+        onOpenChange={setAdvancedOpen}
+      >
+        <SettingsSection title="Advanced" hideTitle>
+          <SettingsRow
+            id={searchableSetting("provider-health-check-interval").id}
+            title={
+              <span className="inline-flex items-center gap-1.5">
+                {searchableSetting("provider-health-check-interval").title}
+                <PolicyTooltip>
+                  This interval is configured here, then the shared Background activity policy
+                  decides whether provider probes may run when the timer fires. Custom intervals
+                  appear as Advanced in General settings.
+                </PolicyTooltip>
+              </span>
+            }
+            description="Refresh provider status, versions, and models in the background. Set to 0 to disable."
+            resetAction={
+              providerHealthRefreshIntervalSeconds !==
+              defaultProviderHealthRefreshIntervalSeconds ? (
+                <span inert={readOnly} className={readOnly ? "opacity-50" : undefined}>
+                  <SettingResetButton
+                    label="provider health check interval"
+                    onClick={() =>
+                      updateSettings(
+                        backgroundActivityOverrideSettings(
+                          settings.backgroundActivity,
+                          resolvedBackgroundActivity,
+                          { providerHealthRefreshInterval: undefined },
+                        ),
+                      )
+                    }
+                  />
+                </span>
+              ) : null
+            }
+            control={
+              <div
+                inert={readOnly}
+                aria-disabled={readOnly || undefined}
+                className={cn(
+                  "flex shrink-0 items-center gap-2",
+                  readOnly && "opacity-50 select-none",
+                )}
+              >
+                <NumberField
+                  value={providerHealthRefreshIntervalSeconds}
+                  min={0}
+                  step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
+                  size="sm"
+                  className="w-32 [&_[data-slot=number-field-group]]:rounded-2xl [&_[data-slot=number-field-group]]:border-transparent [&_[data-slot=number-field-group]]:bg-settings-pill [&_[data-slot=number-field-group]]:shadow-none"
+                  onValueChange={(value) =>
                     updateSettings(
                       backgroundActivityOverrideSettings(
                         settings.backgroundActivity,
                         resolvedBackgroundActivity,
-                        { providerHealthRefreshInterval: undefined },
+                        {
+                          providerHealthRefreshInterval: Duration.seconds(
+                            normalizeIntervalSeconds(value),
+                          ),
+                        },
                       ),
                     )
                   }
-                />
-              </span>
-            ) : null
-          }
-          control={
-            <div
-              inert={readOnly}
-              aria-disabled={readOnly || undefined}
-              className={cn(
-                "flex shrink-0 items-center gap-2",
-                readOnly && "opacity-50 select-none",
-              )}
-            >
-              <NumberField
-                value={providerHealthRefreshIntervalSeconds}
-                min={0}
-                step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
-                size="sm"
-                className="w-32"
-                onValueChange={(value) =>
-                  updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      {
-                        providerHealthRefreshInterval: Duration.seconds(
-                          normalizeIntervalSeconds(value),
-                        ),
-                      },
-                    ),
-                  )
-                }
-              >
-                <NumberFieldGroup>
-                  <NumberFieldDecrement aria-label="Decrease provider health check interval" />
-                  <NumberFieldInput aria-label="Provider health check interval in seconds" />
-                  <NumberFieldIncrement aria-label="Increase provider health check interval" />
-                </NumberFieldGroup>
-              </NumberField>
-              <span className="text-xs text-muted-foreground">seconds</span>
-            </div>
-          }
-        />
-      </SettingsSection>
+                >
+                  <NumberFieldGroup>
+                    <NumberFieldDecrement aria-label="Decrease provider health check interval" />
+                    <NumberFieldInput aria-label="Provider health check interval in seconds" />
+                    <NumberFieldIncrement aria-label="Increase provider health check interval" />
+                  </NumberFieldGroup>
+                </NumberField>
+                <span className="text-sm text-settings-muted">seconds</span>
+              </div>
+            }
+          />
+        </SettingsSection>
+      </SettingsAdvancedFooter>
 
       {isAddInstanceDialogOpen ? (
         <AddProviderInstanceDialog
