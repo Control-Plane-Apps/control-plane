@@ -52,7 +52,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
-import { linkTokenSubject } from "../agentMachines/linkToken.ts";
+import {
+  isRenewableLinkSubject,
+  linkSubjectHolder,
+  linkTokenSubject,
+} from "../agentMachines/linkToken.ts";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -254,6 +258,49 @@ export function blocksSchedules(
   last: boolean | undefined,
 ): boolean {
   return kind === "offline" || kind === "timeout" ? last !== false : last === true;
+}
+
+/**
+ * Whether this home asks a linked machine that also runs an Assistant to pause
+ * its copy. Only a copy made after this one: the older Assistant is the one the
+ * user set up and its schedules live here, while a newer one is the duplicate a
+ * client created on a linked machine. Unknown ages (an older build) never ask,
+ * so two homes cannot both pause each other.
+ */
+export function shouldAskToYield(input: {
+  readonly localCreatedAt: string | undefined;
+  readonly remoteCreatedAt: string | undefined;
+}): boolean {
+  const local = input.localCreatedAt === undefined ? Number.NaN : Date.parse(input.localCreatedAt);
+  const remote =
+    input.remoteCreatedAt === undefined ? Number.NaN : Date.parse(input.remoteCreatedAt);
+  return Number.isFinite(local) && Number.isFinite(remote) && remote > local;
+}
+
+/**
+ * Machines that hold a machine link to this one which this one has not linked
+ * back: this machine was linked for agent work and cannot ask them whether
+ * they run the Assistant. `"unknown"` is a link whose holder is not named yet.
+ */
+export function unlinkedLinkHolders(
+  subjects: ReadonlyArray<string>,
+  linkedIds: ReadonlySet<string>,
+): ReadonlyArray<string> {
+  const holders = new Set<string>();
+  for (const subject of subjects) {
+    if (!isRenewableLinkSubject(subject)) continue;
+    const holder = linkSubjectHolder(subject) ?? "unknown";
+    if (!linkedIds.has(holder)) holders.add(holder);
+  }
+  return [...holders].toSorted();
+}
+
+/** Why a home skips its schedules while another linked machine also runs an Assistant. */
+export function duplicateHomeDetail(label: string, yieldFailure?: string): string {
+  const base = `${label} also runs your Assistant, so schedules here are skipped.`;
+  return yieldFailure === undefined
+    ? `${base} Archive the Assistant on ${label}, or move one of them in Settings, Assistant.`
+    : `${base} Asked ${label} to pause its copy, but it could not: ${yieldFailure}`;
 }
 
 /** A confirmed home is not asked again for this long. */
@@ -2212,6 +2259,41 @@ export const make = Effect.gen(function* () {
         Effect.map((described) => described.assistant !== null),
       );
 
+  /** Like `askHosts`, with the Assistant it runs (or null). */
+  const askAssistant = (machine: ReachMachine) =>
+    reach
+      .call(machine, "describe", {}, caller, DescribeResult, {
+        timeout: MOVE_STEP_TIMEOUT,
+        fresh: true,
+      })
+      .pipe(
+        Effect.tap((described) =>
+          DateTime.now.pipe(
+            Effect.map((now) =>
+              noteAssistantHost(machine.id, {
+                hosts: described.assistant !== null,
+                at: DateTime.toEpochMillis(now),
+              }),
+            ),
+          ),
+        ),
+        Effect.map((described) => described.assistant),
+      );
+
+  /**
+   * A linked machine with an inbound link this one cannot answer for (this
+   * machine was linked for agent work, such as an Office PC): refuses a first
+   * Assistant here, since that machine may run one this one cannot see.
+   */
+  const unansweredLinkHolder = Effect.gen(function* () {
+    const linked = new Set((yield* reach.machines).map((machine) => machine.id));
+    const sessions = yield* auth.listSessions().pipe(Effect.orElseSucceed(() => []));
+    return unlinkedLinkHolders(
+      sessions.map((session) => session.subject),
+      linked,
+    )[0];
+  });
+
   /**
    * Before a client creates the Assistant here: refuses while a linked machine
    * runs it, and brings back the copy that moved away from here (archived)
@@ -2226,13 +2308,19 @@ export const make = Effect.gen(function* () {
       }
       const owed = yield* yieldOwed;
       const archived = yield* archivedAssistant;
+      if ((yield* unansweredLinkHolder) !== undefined) {
+        return yield* fail(
+          "This machine is linked for agent work by another machine it cannot check, so it does not run your Assistant. Open the Assistant on the machine that runs it. To run it here, link that machine back first, then move the Assistant in Settings, Assistant.",
+        );
+      }
       for (const machine of yield* reach.machines) {
         if (owed.has(machine.id)) continue;
         const last = lastAssistantHost(machine.id);
-        // Nothing says it runs one, and there is no copy here to bring back: a first Assistant.
-        if (last === false || (last === undefined && archived === undefined)) continue;
+        if (last === false) continue;
         const asked = yield* askHosts(machine).pipe(Effect.result);
         if (asked._tag === "Success" && !asked.success) continue;
+        // Never answered and unreachable, with no copy here to bring back: a first Assistant.
+        if (asked._tag === "Failure" && last === undefined && archived === undefined) continue;
         if (asked._tag === "Success") {
           return yield* fail(
             `Your Assistant runs on ${machine.label}. Open it there, or move it here in Settings, Assistant.`,
@@ -2262,15 +2350,62 @@ export const make = Effect.gen(function* () {
     const answers = yield* Effect.forEach(
       yield* reach.machines,
       (machine) =>
-        askHosts(machine).pipe(
+        askAssistant(machine).pipe(
           Effect.result,
           Effect.map((asked) => ({ machine, asked })),
         ),
       { concurrency: 4 },
     );
+    const local = (yield* localAssistant.pipe(Effect.orElseSucceed(() => undefined)))?.project;
     for (const { machine, asked } of answers) {
-      if (asked._tag === "Success" && asked.success) {
-        return { ok: false, detail: `${machine.label} runs your Assistant.` } as const;
+      if (asked._tag === "Success" && asked.success !== null) {
+        if (local === undefined) {
+          return {
+            ok: false,
+            detail: `${machine.label} runs your Assistant.`,
+            machine: machine.label,
+          } as const;
+        }
+        // Both run one. The newer copy is the duplicate: ask it to pause instead of skipping forever.
+        if (
+          !shouldAskToYield({
+            localCreatedAt: local.createdAt,
+            remoteCreatedAt: asked.success.createdAt,
+          })
+        ) {
+          yield* Effect.logWarning("Assistant also runs on a linked machine", {
+            machine: machine.label,
+          });
+          return {
+            ok: false,
+            detail: duplicateHomeDetail(machine.label),
+            machine: machine.label,
+          } as const;
+        }
+        const told = yield* reach
+          .call(
+            machine,
+            "assistant.yield",
+            {},
+            yield* selfCaller(local.assistant.coordinatorThreadId),
+            YieldResult,
+            { timeout: MOVE_STEP_TIMEOUT },
+          )
+          .pipe(Effect.result);
+        if (told._tag === "Failure") {
+          yield* Effect.logWarning("Duplicate Assistant did not pause", {
+            machine: machine.label,
+            detail: told.failure.detail,
+          });
+          return {
+            ok: false,
+            detail: duplicateHomeDetail(machine.label, told.failure.detail),
+            machine: machine.label,
+          } as const;
+        }
+        yield* Effect.logInfo("Duplicate Assistant paused", { machine: machine.label });
+        noteAssistantHost(machine.id, { hosts: false, at: nowMs });
+        continue;
       }
       if (
         asked._tag === "Failure" &&
@@ -2398,7 +2533,7 @@ export const make = Effect.gen(function* () {
           project.assistant.coordinatorThreadId,
           `assistant-home:yielded:${yield* nowIso}`,
           `Assistant taken back by ${machine.label}`,
-          `This copy is read-only. Your Assistant runs on ${machine.label}, which took it back while this machine was unreachable.`,
+          `This copy is read-only. Your Assistant runs on ${machine.label}, which asked this copy to pause because only one Assistant acts for you.`,
         );
         yield* Effect.forkDetach(refreshTaskAuthority);
         return { paused: true };

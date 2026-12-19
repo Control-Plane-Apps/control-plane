@@ -132,7 +132,14 @@ export const DescribeResult = Schema.Struct({
   environmentId: Schema.String,
   label: Schema.String,
   /** The live global Assistant here, or null. */
-  assistant: Schema.NullOr(Schema.Struct({ threadId: Schema.String, projectId: Schema.String })),
+  assistant: Schema.NullOr(
+    Schema.Struct({
+      threadId: Schema.String,
+      projectId: Schema.String,
+      /** When that Assistant's Project was created; absent from older builds. */
+      createdAt: Schema.optional(Schema.String),
+    }),
+  ),
   /** Environment ids of the machines it has linked; absent from older builds. */
   linked: Schema.optional(Schema.Array(Schema.String)),
   /**

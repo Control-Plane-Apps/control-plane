@@ -47,8 +47,10 @@ import {
   blocksSchedules,
   faultsAllowedFor,
   make as makeAssistantHome,
+  shouldAskToYield,
   suggestedAddresses,
   taskSyncMoveRefusal,
+  unlinkedLinkHolders,
 } from "./AssistantHome.ts";
 import { MoveRecord } from "./assistantMoves.ts";
 import { historyDigest, sha256Hex } from "./assistantHistory.ts";
@@ -96,6 +98,12 @@ const LEGACY_FILE = Buffer.from("roof-photo-bytes");
 let verifyAnswer: "ok" | "short" = "ok";
 /** Whether the mini says it runs a live Assistant. */
 let miniHosts = false;
+/** When the mini's Assistant was created, as its `describe` says (absent: an older build). */
+let miniCreatedAt: string | undefined = undefined;
+/** Subjects of the bearer sessions this machine issued (machine links held by others). */
+let sessionSubjects: ReadonlyArray<string> = [];
+/** When set, the mini refuses `assistant.yield` with this error. */
+let yieldError: string | null = null;
 /** When set, the mini answers `describe` with this error (an older build, a token to relink). */
 let describeError: string | null = null;
 const calls: Array<string> = [];
@@ -111,7 +119,13 @@ const mini: ScriptedMachine = {
         return {
           environmentId: "env-mini",
           label: "Mac mini",
-          assistant: miniHosts ? { threadId: "mini-assistant", projectId: "mini-home" } : null,
+          assistant: miniHosts
+            ? {
+                threadId: "mini-assistant",
+                projectId: "mini-home",
+                ...(miniCreatedAt === undefined ? {} : { createdAt: miniCreatedAt }),
+              }
+            : null,
           linked: [SELF],
         };
       case "overview":
@@ -138,6 +152,8 @@ const mini: ScriptedMachine = {
         return { phase: statusAnswer };
       case "assistant.yield":
         calls.push(op);
+        if (yieldError !== null) throw new Error(yieldError);
+        miniHosts = false;
         return { paused: true };
       case "assistant.history":
         historyPages.push(input as { page: number; messages: ReadonlyArray<unknown> });
@@ -216,7 +232,11 @@ const TestLayer = Layer.effect(AssistantHome, makeAssistantHome).pipe(
       } as ExecutionEnvironmentDescriptor),
     }),
   ),
-  Layer.provideMerge(Layer.mock(EnvironmentAuth)({})),
+  Layer.provideMerge(
+    Layer.mock(EnvironmentAuth)({
+      listSessions: () => Effect.succeed(sessionSubjects.map((subject) => ({ subject }) as never)),
+    }),
+  ),
   Layer.provideMerge(
     Layer.mock(AgentMachines)({
       manage: (input) =>
@@ -424,6 +444,9 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     statusAnswer = "committed";
     mini.online = true;
     miniHosts = false;
+    miniCreatedAt = undefined;
+    sessionSubjects = [];
+    yieldError = null;
     describeError = null;
     noteAssistantHost("env-mini", { hosts: false, at: 0 });
     pairingServerId = "env-mini";
@@ -1890,6 +1913,7 @@ describe("AssistantHome", () => {
         expect(yield* home.confirmHome).toEqual({
           ok: false,
           detail: "Mac mini runs your Assistant.",
+          machine: "Mac mini",
         });
         // Unreachable, last heard running it: not confirmed.
         mini.online = false;
@@ -1900,6 +1924,80 @@ describe("AssistantHome", () => {
       }),
     ),
   );
+
+  it.effect("asks a newer duplicate Assistant on a linked machine to pause, then runs", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedAssistant;
+        const home = yield* AssistantHome;
+        // A client created a second Assistant on the mini after this one.
+        miniHosts = true;
+        miniCreatedAt = "2026-12-16T19:49:52.219Z";
+        expect(yield* home.confirmHome).toEqual({ ok: true });
+        expect(calls).toEqual(["assistant.yield"]);
+        expect((yield* liveAssistant)?.id).toBe("old-home");
+      }),
+    ),
+  );
+
+  it.effect("names the duplicate and why it could not pause, and never pauses an older one", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedAssistant;
+        const home = yield* AssistantHome;
+        miniHosts = true;
+        miniCreatedAt = "2026-12-16T19:49:52.219Z";
+        yieldError = "That machine is not linked.";
+        const refused = yield* home.confirmHome;
+        expect(refused).toMatchObject({ ok: false, machine: "Mac mini" });
+        expect(refused.ok === false && refused.detail).toBe(
+          "Mac mini also runs your Assistant, so schedules here are skipped. Asked Mac mini to pause its copy, but it could not: That machine is not linked.",
+        );
+        // The mini's copy is older (or its age unknown): this home never asks it to pause.
+        calls.length = 0;
+        miniCreatedAt = "2025-01-01T00:00:00.000Z";
+        expect(yield* home.confirmHome).toEqual({
+          ok: false,
+          detail:
+            "Mac mini also runs your Assistant, so schedules here are skipped. Archive the Assistant on Mac mini, or move one of them in Settings, Assistant.",
+          machine: "Mac mini",
+        });
+        miniCreatedAt = undefined;
+        expect((yield* home.confirmHome).ok).toBe(false);
+        expect(calls).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("a machine linked for agent work never creates a first Assistant", () =>
+    run(
+      Effect.gen(function* () {
+        const home = yield* AssistantHome;
+        // Another machine holds a link to this one that this one never linked back.
+        sessionSubjects = ["agent-machine:env-home", "browser-session"];
+        expect((yield* home.guardEnsure.pipe(Effect.flip)).detail).toContain(
+          "linked for agent work by another machine",
+        );
+        // Linked back (the holder is a machine this one can ask): allowed, the mini says no.
+        sessionSubjects = ["agent-machine:env-mini"];
+        yield* home.guardEnsure;
+      }),
+    ),
+  );
+
+  it("picks which linked links and copies count", () => {
+    expect(
+      unlinkedLinkHolders(
+        ["agent-machine:a", "agent-machine:b", "agent-machine-link", "cli"],
+        new Set(["a"]),
+      ),
+    ).toEqual(["b", "unknown"]);
+    const older = "2026-11-21T00:00:00Z";
+    const newer = "2026-12-16T00:00:00Z";
+    expect(shouldAskToYield({ localCreatedAt: older, remoteCreatedAt: newer })).toBe(true);
+    expect(shouldAskToYield({ localCreatedAt: newer, remoteCreatedAt: older })).toBe(false);
+    expect(shouldAskToYield({ localCreatedAt: older, remoteCreatedAt: undefined })).toBe(false);
+  });
 
   it("fires the crash hook only from source, never from a bundled build", () => {
     expect(faultsAllowedFor("file:///repo/apps/server/src/reach/AssistantHome.ts")).toBe(true);

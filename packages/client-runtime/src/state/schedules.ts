@@ -433,7 +433,13 @@ export function resolveScheduleRowState(input: {
     case "target-missing":
       return row("pick-target", "Pick target", { attention });
     case "not-home":
-      return row("missed", "Skipped · your Assistant may run on another machine", { attention });
+      return row(
+        "missed",
+        run.machine === undefined
+          ? "Skipped · your Assistant may run on another machine"
+          : `Skipped · ${run.machine} also runs your Assistant`,
+        { attention },
+      );
     case undefined:
       return row("missed", `Missed ${at(run.slot)}`, { attention });
   }

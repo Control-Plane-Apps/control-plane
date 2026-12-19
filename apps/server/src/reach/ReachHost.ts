@@ -231,7 +231,11 @@ export const make = Effect.gen(function* () {
       assistant:
         assistant?.assistant == null
           ? null
-          : { threadId: assistant.assistant.coordinatorThreadId, projectId: assistant.id },
+          : {
+              threadId: assistant.assistant.coordinatorThreadId,
+              projectId: assistant.id,
+              createdAt: assistant.createdAt,
+            },
     } satisfies DescribeResult;
   });
 
