@@ -3,6 +3,7 @@ import type { SFSymbol } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import Animated, { FadeInDown, FadeOutDown } from "react-native-reanimated";
+import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
@@ -201,24 +202,60 @@ export function TaskChip(props: {
   );
 }
 
+/**
+ * Parts-Spec section label: 15/20 regular grey with its count; red only for
+ * Late. `trailing` sits at the right edge (Upcoming's date).
+ */
 export function SectionLabel(props: {
   readonly children: ReactNode;
-  readonly tone?: "muted" | "warning";
+  readonly count?: number;
+  readonly tone?: "muted" | "late";
   readonly trailing?: ReactNode;
 }) {
   const palette = useTaskPalette();
+  const late = props.tone === "late";
   return (
-    <View className="flex-row items-center gap-1.5 px-5 pt-5 pb-2">
+    <View className="flex-row items-center gap-1.5 px-5 pb-1">
       <Text
-        className={cn(
-          "text-[13px] font-t3-medium",
-          props.tone !== "warning" && "text-foreground-muted",
-        )}
-        style={props.tone === "warning" ? { color: palette.warningText } : undefined}
+        accessibilityRole="header"
+        className={cn("text-detail", !late && "text-settings-section-title")}
+        style={late ? { color: palette.overdue } : undefined}
       >
         {props.children}
       </Text>
-      {props.trailing}
+      {props.count !== undefined && props.count > 0 ? (
+        <Text
+          className={cn("text-detail tabular-nums", !late && "text-foreground-muted")}
+          style={late ? { color: palette.overdue } : undefined}
+        >
+          {props.count}
+        </Text>
+      ) : null}
+      {props.trailing !== undefined ? <View className="ml-auto">{props.trailing}</View> : null}
+    </View>
+  );
+}
+
+/**
+ * Content fades out under a fixed header: solid page color at the top edge,
+ * gone `height` points below it.
+ */
+export function TopFade(props: { readonly height?: number }) {
+  const screen = colorOf(useResolveClassNames("bg-screen"), "backgroundColor");
+  return (
+    <View
+      pointerEvents="none"
+      style={{ position: "absolute", left: 0, right: 0, top: 0, height: props.height ?? 16 }}
+    >
+      <Svg width="100%" height="100%">
+        <Defs>
+          <LinearGradient id="tasks-top-fade" x1="0%" x2="0%" y1="0%" y2="100%">
+            <Stop offset="0%" stopColor={screen} stopOpacity={1} />
+            <Stop offset="100%" stopColor={screen} stopOpacity={0} />
+          </LinearGradient>
+        </Defs>
+        <Rect width="100%" height="100%" fill="url(#tasks-top-fade)" />
+      </Svg>
     </View>
   );
 }

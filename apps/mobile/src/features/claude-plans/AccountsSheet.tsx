@@ -19,7 +19,7 @@ import { useMeterColors, useMinuteClock, useUsageMeter } from "../usage/useUsage
  * Every provider account with what it has left (Phone-Accounts): a titled
  * card per provider with several accounts, then one untitled card for the
  * rest. Claude plans are switchable: tapping one moves Projects to it (the
- * Assistant keeps its own plan, chosen in Settings > Claude plans). Codex and
+ * Assistant keeps its own plan, chosen under Claude account in Settings > Accounts). Codex and
  * other providers' accounts are read-only until the server can select them
  * (GAPS E3), so they show no check mark and do not press.
  *
@@ -40,7 +40,7 @@ export function AccountsList(props: {
     );
   }
   return (
-    <View className="gap-5">
+    <View className="gap-[22px]">
       {sections.map((section) => (
         <View key={section.key}>
           {section.title ? (
