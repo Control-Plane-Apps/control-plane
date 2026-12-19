@@ -1,13 +1,17 @@
 import type { EnvironmentId, ProjectId, ProjectScript } from "@t3tools/contracts";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
-import { useClientSettings, useEnvironmentSettings } from "~/hooks/useSettings";
+import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
+import { useDiscoveredPortsState } from "~/portDiscoveryState";
 import { useProjects } from "~/state/entities";
 
 import { rememberedServerProjectId, scriptForPort } from "./previewNewTabLogic";
-import { classifyUnreachable, previewSearchUrl } from "./previewUnreachableLogic";
+import { classifyUnreachable } from "./previewUnreachableLogic";
+
+/** How long "Start it" watches for the server before leaving it to "Try again". */
+const START_WAIT_MS = 120_000;
 
 interface Props {
   url: string;
@@ -17,7 +21,8 @@ interface Props {
   /** The Project of the thread this browser belongs to. */
   threadProjectId: ProjectId | null;
   onReload: () => void;
-  onOpenUrl: (url: string) => void;
+  /** Searches for the text with the search engine picked in Browser settings. */
+  onSearch: (query: string) => void;
   /** Runs one of the thread Project's scripts, when this client can. */
   onRunScript?: ((script: ProjectScript) => void) | undefined;
 }
@@ -29,10 +34,9 @@ export function PreviewUnreachable({
   environmentId,
   threadProjectId,
   onReload,
-  onOpenUrl,
+  onSearch,
   onRunScript,
 }: Props) {
-  const engine = useClientSettings((settings) => settings.browserSearchEngine);
   const allProjects = useProjects();
   const settings = useEnvironmentSettings(environmentId);
   const failure = useMemo(() => classifyUnreachable({ url, description }), [url, description]);
@@ -57,6 +61,24 @@ export function PreviewUnreachable({
     return { name: project?.title ?? failure.address, address: failure.address, script };
   }, [allProjects, environmentId, failure, onRunScript, settings, threadProjectId]);
 
+  // After "Start it", reload once the server answers. The server's port
+  // discovery publishes a port only after an HTTP probe gets a response, and
+  // re-probes every few seconds, so the port showing up in its snapshot means
+  // the page will load. Subscribed only while waiting, and capped.
+  const [waitingForPort, setWaitingForPort] = useState<number | null>(null);
+  const discovered = useDiscoveredPortsState(waitingForPort === null ? null : environmentId);
+  useEffect(() => {
+    if (waitingForPort === null) return;
+    if (!discovered.servers.some((server) => server.port === waitingForPort)) return;
+    setWaitingForPort(null);
+    onReload();
+  }, [discovered.servers, onReload, waitingForPort]);
+  useEffect(() => {
+    if (waitingForPort === null) return;
+    const timer = window.setTimeout(() => setWaitingForPort(null), START_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [waitingForPort]);
+
   let heading: string;
   let subtitle: string | null = null;
   const actions: Array<{ label: string; onClick: () => void }> = [];
@@ -65,14 +87,21 @@ export function PreviewUnreachable({
     if (stopped.name !== stopped.address) subtitle = stopped.address;
     const script = stopped.script;
     if (script && onRunScript) {
-      actions.push({ label: "Start it", onClick: () => onRunScript(script) });
+      const port = failure.kind === "stopped" ? failure.port : null;
+      actions.push({
+        label: "Start it",
+        onClick: () => {
+          onRunScript(script);
+          setWaitingForPort(port);
+        },
+      });
     }
   } else if (failure.kind === "missing") {
     heading = `Can\u2019t find ${failure.host}`;
     const host = failure.host;
     actions.push({
       label: "Search for it",
-      onClick: () => onOpenUrl(previewSearchUrl(host, engine)),
+      onClick: () => onSearch(host),
     });
   } else {
     heading = `Can\u2019t open ${failure.kind === "stopped" ? failure.address : failure.host}`;

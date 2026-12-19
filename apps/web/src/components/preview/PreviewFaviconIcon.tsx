@@ -34,7 +34,12 @@ function FaviconImageAttempt(props: {
       alt=""
       aria-hidden="true"
       draggable={false}
-      className={props.className}
+      // A hairline that follows the icon's own shape, so a white favicon
+      // (GitHub's) still shows on a light background. Not needed in dark mode.
+      className={cn(
+        "[filter:drop-shadow(0_0_0.5px_rgb(0_0_0/0.45))] dark:[filter:none]",
+        props.className,
+      )}
       onError={() => setFailed((current) => new Set(current).add(source))}
     />
   );

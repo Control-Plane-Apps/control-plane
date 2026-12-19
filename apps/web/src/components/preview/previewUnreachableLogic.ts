@@ -1,4 +1,3 @@
-import type { BrowserSearchEngine } from "@t3tools/contracts";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 
 const NAME_NOT_FOUND_ERRORS = new Set([
@@ -53,16 +52,4 @@ export function classifyUnreachable(input: {
     return { kind: "stopped", address: parsed.host, port };
   }
   return { kind: "failed", host: parsed.hostname };
-}
-
-const SEARCH_URL_PREFIX: Readonly<Record<BrowserSearchEngine, string>> = {
-  google: "https://www.google.com/search?q=",
-  duckduckgo: "https://duckduckgo.com/?q=",
-  bing: "https://www.bing.com/search?q=",
-  brave: "https://search.brave.com/search?q=",
-};
-
-/** Search URL for a raw query with the engine picked in Browser settings. */
-export function previewSearchUrl(query: string, engine: BrowserSearchEngine): string {
-  return `${SEARCH_URL_PREFIX[engine]}${encodeURIComponent(query.trim())}`;
 }

@@ -1,7 +1,21 @@
 "use client";
 
 import type { DesktopPreviewColorScheme, EnvironmentId } from "@t3tools/contracts";
-import { Minus, MoreVertical, Plus as PlusIcon, RotateCcw } from "~/icons";
+import {
+  Camera,
+  CircleDotIcon,
+  Code2,
+  ExternalLink,
+  Minus,
+  MoonIcon,
+  MoreVertical,
+  PictureInPicture2,
+  Plus as PlusIcon,
+  RotateCcw,
+  RotateCwIcon,
+  SmartphoneIcon,
+  Trash2,
+} from "~/icons";
 
 import { Button } from "~/components/ui/button";
 import {
@@ -135,7 +149,11 @@ export function PreviewMoreMenu({
           className="justify-between"
           disabled={tabDisabled}
         >
-          <span>Zoom</span>
+          {/* No icon on the board; the empty slot keeps the label in line. */}
+          <span className="flex items-center gap-2">
+            <span aria-hidden="true" className="-mx-0.5 size-4.5 shrink-0 sm:size-4" />
+            Zoom
+          </span>
           <span className="flex items-center gap-1">
             <Button
               variant="outline"
@@ -175,9 +193,11 @@ export function PreviewMoreMenu({
         </MenuItem>
         <MenuSeparator />
         <MenuItem onClick={() => onCapture(false)} disabled={captureDisabled || recording}>
+          <Camera />
           Screenshot
         </MenuItem>
         <MenuItem onClick={() => onCapture(true)} disabled={captureDisabled && !recording}>
+          <CircleDotIcon />
           {recording ? "Stop recording" : "Record"}
         </MenuItem>
         <MenuCheckboxItem
@@ -186,7 +206,7 @@ export function PreviewMoreMenu({
           onCheckedChange={onFloat}
           disabled={floatDisabled}
         >
-          Float over chat
+          <SwitchLabel icon={<PictureInPicture2 />}>Float over chat</SwitchLabel>
         </MenuCheckboxItem>
         <MenuCheckboxItem
           variant="switch"
@@ -194,22 +214,28 @@ export function PreviewMoreMenu({
           onCheckedChange={onToggleDeviceToolbar}
           disabled={tabDisabled}
         >
-          Device size
+          <SwitchLabel icon={<SmartphoneIcon />}>Device size</SwitchLabel>
         </MenuCheckboxItem>
         <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
+          <Code2 />
           Developer tools
         </MenuItem>
         <MenuSeparator />
         <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
+          <RotateCwIcon />
           Hard reload
         </MenuItem>
         <MenuItem onClick={onNativePictureInPicture} disabled={tabDisabled}>
+          <ExternalLink />
           {nativePictureInPicture
             ? "Close separate preview window"
             : "Open separate preview window"}
         </MenuItem>
         <MenuSub>
-          <MenuSubTrigger disabled={tabDisabled}>Appearance</MenuSubTrigger>
+          <MenuSubTrigger disabled={tabDisabled}>
+            <MoonIcon />
+            Appearance
+          </MenuSubTrigger>
           <MenuSubPopup className="min-w-32">
             <MenuRadioGroup
               value={colorScheme}
@@ -252,15 +278,27 @@ export function PreviewMoreMenu({
               void bridge.clearCookies(environmentId, profileId).catch(() => undefined)
             }
           >
+            <Trash2 />
             Clear cookies
           </MenuItem>
           <MenuItem
             onClick={() => void bridge.clearCache(environmentId, profileId).catch(() => undefined)}
           >
+            <Trash2 />
             Clear cache
           </MenuItem>
         </MenuGroup>
       </MenuPopup>
     </Menu>
+  );
+}
+
+/** A switch row's label with the same leading icon treatment as `MenuItem`. */
+function SwitchLabel({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <span className="flex items-center gap-2 [&>svg]:-mx-0.5 [&>svg]:text-muted-foreground [&>svg]:opacity-80">
+      {icon}
+      {children}
+    </span>
   );
 }

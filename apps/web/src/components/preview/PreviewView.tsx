@@ -14,7 +14,12 @@ import {
   type ProjectScript,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { browserSearchQueryFromUrl, resolveBrowserAddress } from "@t3tools/shared/browserAddress";
+import {
+  type BrowserAddressTarget,
+  browserSearchQueryFromUrl,
+  browserSearchUrl,
+  resolveBrowserAddress,
+} from "@t3tools/shared/browserAddress";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -246,12 +251,10 @@ export function PreviewView({
     [],
   );
 
-  // Typed text from the address bar (and, through it, the new tab page):
-  // open it as a site or search for it. Pages that fail to load show the
-  // unreachable view; failures before that are shown under the address bar.
-  const handleSubmitUrl = useCallback(
-    async (next: string) => {
-      const target = resolveBrowserAddress(next, searchEngine);
+  // Pages that fail to load show the unreachable view; failures before that
+  // are shown under the address bar.
+  const openAddressTarget = useCallback(
+    async (target: BrowserAddressTarget | null) => {
       if (target === null) return;
       if (target._tag === "Invalid") {
         showAddressError(target.message);
@@ -267,7 +270,22 @@ export function PreviewView({
         showAddressError(openFailureMessage(target.url, error));
       }
     },
-    [navigateToResolvedUrl, searchEngine, showAddressError, threadRef],
+    [navigateToResolvedUrl, showAddressError, threadRef],
+  );
+
+  // Typed text from the address bar and the new tab search box: open it as a
+  // site or search for it.
+  const handleSubmitUrl = useCallback(
+    (next: string) => openAddressTarget(resolveBrowserAddress(next, searchEngine)),
+    [openAddressTarget, searchEngine],
+  );
+
+  // "Search for it" on the "Can't find <host>" page: the host already failed
+  // to open, so this always searches, with the engine the address bar uses.
+  const handleSearch = useCallback(
+    (query: string) =>
+      openAddressTarget({ _tag: "Search", url: browserSearchUrl(query, searchEngine), query }),
+    [openAddressTarget, searchEngine],
   );
 
   const handleOpenServerUrl = useCallback(
@@ -305,7 +323,12 @@ export function PreviewView({
 
   const renderAddressPageIcon = useCallback(
     (pageUrl: string) => (
-      <PreviewFaviconIcon threadRef={threadRef} url={pageUrl} className="size-4" />
+      <PreviewFaviconIcon
+        threadRef={threadRef}
+        url={pageUrl}
+        label={hostnameOf(pageUrl)}
+        className="size-4"
+      />
     ),
     [threadRef],
   );
@@ -902,7 +925,7 @@ export function PreviewView({
               environmentId={threadRef.environmentId}
               threadProjectId={projectId ?? null}
               onReload={handleRefresh}
-              onOpenUrl={(next) => void handleSubmitUrl(next)}
+              onSearch={(query) => void handleSearch(query)}
               onRunScript={onRunScript}
             />
           </div>
@@ -910,6 +933,14 @@ export function PreviewView({
       </div>
     </div>
   );
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
 }
 
 function openFailureMessage(url: string, error: unknown): string {

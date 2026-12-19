@@ -10,9 +10,9 @@ import { useProjects, useThreadShells } from "~/state/entities";
 import { PreviewLocalServerCard } from "./PreviewLocalServerCard";
 import { PreviewRecentUrlCard } from "./PreviewRecentUrlCard";
 import {
-  projectForLocalServer,
   recentRows,
   rememberServerProject,
+  runningProjectServers,
   serverAddress,
 } from "./previewNewTabLogic";
 import { useDiscoveredLocalServers } from "./useDiscoveredLocalServers";
@@ -31,7 +31,7 @@ interface Props {
   tiles?: ReactNode;
 }
 
-/** New tab: search box, then Running local servers, then Recent pages. */
+/** New tab: search box, then Running Project servers, then Recent pages. */
 export function PreviewEmptyState({
   threadRef,
   environmentId,
@@ -59,16 +59,12 @@ export function PreviewEmptyState({
     [allThreads, environmentId],
   );
   const running = useMemo(
-    () =>
-      servers
-        .map((server) => ({ server, project: projectForLocalServer(server, projects, threads) }))
-        // Servers that belong to a Project first; the discovery order holds within each.
-        .toSorted((a, b) => Number(b.project !== null) - Number(a.project !== null)),
+    () => runningProjectServers(servers, projects, threads),
     [servers, projects, threads],
   );
   useEffect(() => {
     for (const { server, project } of running) {
-      if (project) rememberServerProject(serverAddress(server), project.id);
+      rememberServerProject(serverAddress(server), project.id);
     }
   }, [running]);
   const recents = useMemo(() => recentRows(recentEntries), [recentEntries]);
@@ -86,7 +82,6 @@ export function PreviewEmptyState({
             {running.map(({ server, project }) => (
               <PreviewLocalServerCard
                 key={`${server.host}:${server.port}`}
-                threadRef={threadRef}
                 server={server}
                 project={project}
                 onOpen={() => onOpenUrl(server.requestedUrl)}

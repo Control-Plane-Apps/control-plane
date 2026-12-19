@@ -129,7 +129,7 @@ function isWithin(path: string, root: string): boolean {
  * The Project a local server belongs to: the thread whose terminal started it,
  * then the deepest Project folder or thread worktree holding its working
  * directory, then a Project script that previews its port. Null when nothing
- * ties it to one, so the caller shows the address instead.
+ * ties it to one.
  */
 export function projectForLocalServer<P extends NewTabProject>(
   server: Pick<DiscoveredLocalServer, "port" | "terminal"> & { readonly cwd?: string | undefined },
@@ -162,6 +162,25 @@ export function projectForLocalServer<P extends NewTabProject>(
     if (best) return best;
   }
   return projects.find((project) => scriptForPort(project, server.port) !== null) ?? null;
+}
+
+/**
+ * The Running list: only servers that belong to a Project, in discovery order.
+ * Servers no Project can be tied to are left out rather than shown as bare
+ * addresses.
+ */
+export function runningProjectServers<
+  S extends Pick<DiscoveredLocalServer, "port" | "terminal"> & { readonly cwd?: string | undefined },
+  P extends NewTabProject,
+>(
+  servers: ReadonlyArray<S>,
+  projects: ReadonlyArray<P>,
+  threads: ReadonlyArray<NewTabThread>,
+): ReadonlyArray<{ readonly server: S; readonly project: P }> {
+  return servers.flatMap((server) => {
+    const project = projectForLocalServer(server, projects, threads);
+    return project ? [{ server, project }] : [];
+  });
 }
 
 // Local servers stop, and their error page still wants the Project's name.

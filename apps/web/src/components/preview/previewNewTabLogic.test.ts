@@ -5,6 +5,7 @@ import {
   isSignInPage,
   projectForLocalServer,
   recentRows,
+  runningProjectServers,
   scriptForPort,
   type NewTabProject,
 } from "./previewNewTabLogic";
@@ -149,6 +150,22 @@ describe("projectForLocalServer", () => {
 
   it("returns null when nothing ties the server to a Project", () => {
     expect(projectForLocalServer({ port: 8080, terminal: null }, projects, threads)).toBeNull();
+  });
+});
+
+describe("runningProjectServers", () => {
+  it("lists only Project servers and drops other local ports", () => {
+    const servers = [
+      { port: 8080, terminal: null },
+      { port: 5173, terminal: null, cwd: "/Users/n/Code/control-plane/apps/web" },
+      { port: 9229, terminal: null, cwd: "/tmp/elsewhere" },
+      { port: 3000, terminal: null },
+    ];
+    const rows = runningProjectServers(servers, [hometrace, controlPlane], []);
+    expect(rows.map((row) => [row.server.port, row.project.title])).toEqual([
+      [5173, "Control Plane"],
+      [3000, "Hometrace"],
+    ]);
   });
 });
 

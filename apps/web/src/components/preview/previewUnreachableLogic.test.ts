@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { classifyUnreachable, previewSearchUrl } from "./previewUnreachableLogic";
+import { classifyUnreachable } from "./previewUnreachableLogic";
 
 describe("classifyUnreachable", () => {
   it("calls an unknown name a missing site", () => {
@@ -31,14 +31,5 @@ describe("classifyUnreachable", () => {
     expect(
       classifyUnreachable({ url: "https://example.com/", description: "ERR_CERT_DATE_INVALID" }),
     ).toEqual({ kind: "failed", host: "example.com" });
-  });
-});
-
-describe("previewSearchUrl", () => {
-  it("builds a search URL for the chosen engine", () => {
-    expect(previewSearchUrl(" hometrce.app ", "google")).toBe(
-      "https://www.google.com/search?q=hometrce.app",
-    );
-    expect(previewSearchUrl("a b", "duckduckgo")).toBe("https://duckduckgo.com/?q=a%20b");
   });
 });
