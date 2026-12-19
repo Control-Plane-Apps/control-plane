@@ -691,6 +691,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             snoozedUntil: null,
             snoozedAt: null,
             pinnedAt: null,
+            createdByThreadId: event.payload.createdByThreadId ?? null,
             pinOrderKey: null,
             activeOrderKey: null,
             titleRegenerationRequestId: null,

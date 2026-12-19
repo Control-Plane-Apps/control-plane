@@ -65,6 +65,16 @@ export function describeRemoteAgent(
   };
 }
 
+// The home's placement records who placed the agent; a linked destination
+// never stores it on its own thread, so prefer the placement.
+export function remoteAgentCreator(
+  agent: StatusRemoteAgent,
+  worker: EnvironmentThreadShell | undefined,
+) {
+  const createdByThreadId = agent.createdByThreadId ?? worker?.createdByThreadId;
+  return createdByThreadId ? { createdByThreadId } : {};
+}
+
 /** A list-only view. An actual thread and its commands always use the worker connection. */
 export function remoteProjectAgentRow(
   project: EnvironmentProject,
@@ -83,7 +93,7 @@ export function remoteProjectAgentRow(
     agent.lastActivityAt != null &&
     Date.parse(worker.updatedAt) > Date.parse(agent.lastActivityAt)
   ) {
-    return { ...worker, remoteAgent: agent };
+    return { ...worker, remoteAgent: agent, ...remoteAgentCreator(agent, worker) };
   }
   const settled = agent.state === "settled" || worker?.settledOverride === "settled";
   return {
@@ -102,6 +112,7 @@ export function remoteProjectAgentRow(
     id: agent.threadId,
     environmentId: agent.machineId,
     remoteAgent: agent,
+    ...remoteAgentCreator(agent, worker),
     title: worker?.title ?? agent.title,
     updatedAt: worker?.updatedAt ?? at,
     settledOverride: settled ? "settled" : (worker?.settledOverride ?? null),

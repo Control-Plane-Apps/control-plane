@@ -28,6 +28,7 @@ export function projectRemoteAgent(record: RemoteAgentRecord): StatusRemoteAgent
     createdAt: record.createdAt,
     lastActivityAt: record.lastActivityAt,
     endedAt: record.endedAt,
+    ...(record.creatorThreadId ? { createdByThreadId: ThreadId.make(record.creatorThreadId) } : {}),
     ...(record.waitId && record.state === "open" ? { verificationRequired: true } : {}),
     ...(record.unreachableSince ? { unreachableSince: record.unreachableSince } : {}),
   };

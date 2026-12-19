@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -178,8 +179,8 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
       yield* store.put(makeRecord({ homeProjectId: "another-project", threadId: "other" }));
       const expected = [
         {
-          threadId: record.threadId,
-          machineId: record.machineId,
+          threadId: ThreadId.make(record.threadId),
+          machineId: EnvironmentId.make(record.machineId),
           machineLabel: record.machineLabel,
           title: record.title,
           phase: record.lastPhase,
@@ -187,6 +188,7 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
           createdAt: record.createdAt,
           lastActivityAt: null,
           endedAt: null,
+          createdByThreadId: coordinator,
         },
       ];
       const initial = (yield* snapshots.getShellSnapshot()).projects.find(
@@ -198,6 +200,65 @@ engineLayer("ProjectionSnapshotQuery agent requests", (it) => {
       yield* store.remove(record.threadId);
       const removed = yield* snapshots.getProjectShells([projectId]);
       assert.isUndefined(removed[0]?.remoteAgents);
+    }),
+  );
+
+  it.effect("carries the creating manager on every thread shell path", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const projectId = ProjectId.make("project-created-by");
+      const coordinator = ThreadId.make("created-by-coordinator");
+      const manager = ThreadId.make("created-by-manager");
+      const worker = ThreadId.make("created-by-worker");
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: nextCommandId("project"),
+        projectId,
+        title: "Created by",
+        workspaceRoot: "/tmp/project-created-by",
+        createdAt,
+      });
+      yield* createThread(coordinator, "Created by", projectId);
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        commandId: nextCommandId("marker"),
+        projectId,
+        assistant: { coordinatorThreadId: coordinator },
+      });
+      yield* createThread(manager, "Manager", projectId);
+      yield* engine.dispatch({
+        type: "thread.create",
+        commandId: nextCommandId("create"),
+        threadId: worker,
+        projectId,
+        title: "Worker",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+        createdByThreadId: manager,
+      });
+
+      const shells = (yield* snapshots.getShellSnapshot()).threads;
+      assert.strictEqual(shells.find((t) => t.id === worker)?.createdByThreadId, manager);
+      // A thread nobody created omits the field, so older clients see no change.
+      assert.notProperty(
+        shells.find((t) => t.id === manager),
+        "createdByThreadId",
+      );
+      const single = Option.getOrThrow(yield* snapshots.getThreadShellById(worker));
+      assert.strictEqual(single.createdByThreadId, manager);
+
+      yield* engine.dispatch({
+        type: "thread.archive",
+        commandId: nextCommandId("archive"),
+        threadId: worker,
+      });
+      const archived = (yield* snapshots.getArchivedShellSnapshot()).threads;
+      assert.strictEqual(archived.find((t) => t.id === worker)?.createdByThreadId, manager);
     }),
   );
 
