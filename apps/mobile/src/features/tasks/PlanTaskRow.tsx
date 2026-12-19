@@ -700,7 +700,7 @@ function StatusInlineCard(props: {
     <View className="gap-2 rounded-xl bg-secondary p-3">
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Open Status for ${status.title}`}
+        accessibilityLabel={`Open Summary for ${status.title}`}
         onPress={props.onOpen}
         className="flex-row items-center gap-2"
       >

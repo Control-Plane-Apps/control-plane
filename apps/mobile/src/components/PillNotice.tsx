@@ -77,8 +77,12 @@ function dismissPillNotice() {
   emit(null);
 }
 
-/** Mount once at the app root, next to the other hosts. */
-export function PillNoticeHost() {
+/**
+ * Mount once at the app root, next to the other hosts. A native sheet covers
+ * the root host, so a sheet that can raise a pill mounts its own with a
+ * smaller `bottomOffset` (no tab bar to clear).
+ */
+export function PillNoticeHost(props: { readonly bottomOffset?: number }) {
   const pill = useSyncExternalStore(
     (listener) => {
       listeners.add(listener);
@@ -106,7 +110,7 @@ export function PillNoticeHost() {
         left: 20,
         right: 20,
         // Clears the floating tab bar (Phone-Accounts-Switched sits the pill 140pt up).
-        bottom: Math.max(insets.bottom, 12) + 106,
+        bottom: Math.max(insets.bottom, 12) + (props.bottomOffset ?? 106),
         alignItems: "center",
       }}
     >

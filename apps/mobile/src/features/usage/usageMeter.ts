@@ -1,5 +1,11 @@
 import type { ClaudePlanState, ServerProviderUsageWindow } from "@t3tools/contracts";
 import { limitsNotice, remainingPercent, type LimitAccount } from "@t3tools/shared/usageLimits";
+import {
+  meterWindowPhrase,
+  pickMeterProvider,
+  type MeterPick,
+  type MeterUsageTotal,
+} from "@t3tools/shared/usageMeterPick";
 
 /**
  * What the usage meter, the Usage card, the Accounts sheet and the "Claude is
@@ -10,6 +16,7 @@ import { limitsNotice, remainingPercent, type LimitAccount } from "@t3tools/shar
 
 export interface MeterWindow {
   readonly key: string;
+  readonly kind: ServerProviderUsageWindow["kind"];
   readonly label: string;
   readonly remaining: number;
   readonly resetsAt: number | null;
@@ -81,6 +88,7 @@ function meterWindows(windows: readonly ServerProviderUsageWindow[]): readonly M
     .sort((left, right) => KIND_ORDER[left.kind] - KIND_ORDER[right.kind])
     .map((window) => ({
       key: `${window.kind}:${window.id}`,
+      kind: window.kind,
       // Two windows of one kind (Antigravity's Gemini pools) keep their own names.
       label:
         window.kind !== "other" && (kindCounts.get(window.kind) ?? 0) === 1
@@ -278,4 +286,36 @@ export function accountsSections(providers: readonly MeterProvider[]): readonly 
   }
   if (singles.length > 0) sections.push({ key: "@single", title: null, rows: singles });
   return sections;
+}
+
+/**
+ * The provider the header ring shows (H0): most used in the last 7 days among
+ * those that report limits, else the first with limits. Claude with two plans
+ * reads the Projects plan, the meter's primary account.
+ */
+export function pickMeterRing(
+  providers: readonly MeterProvider[],
+  usage7d: readonly MeterUsageTotal[] | null,
+): MeterPick<{
+  readonly driver: string;
+  readonly windows: readonly MeterWindow[];
+  readonly provider: MeterProvider;
+}> | null {
+  return pickMeterProvider(
+    usage7d,
+    providers.map((provider) => ({
+      driver: provider.driver,
+      windows: provider.primary.windows,
+      provider,
+    })),
+  );
+}
+
+/** "Usage. Claude 41% left this week", or "Usage. Claude out", for VoiceOver. */
+export function meterRingLabel(pick: ReturnType<typeof pickMeterRing>): string {
+  if (!pick) return "Usage";
+  const label = pick.candidate.provider.label;
+  if (pick.out) return `Usage. ${label} out`;
+  const phrase = meterWindowPhrase(pick.windowKind);
+  return `Usage. ${label} ${pick.remainingPct}% left${phrase ? ` ${phrase}` : ""}`;
 }

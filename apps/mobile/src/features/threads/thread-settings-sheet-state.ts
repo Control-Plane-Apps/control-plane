@@ -80,10 +80,13 @@ export function displayModelLabel(label: string): string {
 }
 
 /**
- * The flat model list of the phone Model sheet: favorites first, then catalog
- * order. Without a query it hides legacy and unavailable models (unless
- * applied or a favorite) and non-primary catalogs. With a query every match
- * shows. Rows whose short label repeats name their provider.
+ * The flat model list of the phone Model sheet, matching web's picker
+ * (`deriveModelPickerList`, Phone-Model board). An empty search shows the
+ * favorites plus the applied model, so its check stays visible. With no
+ * favorite in reach it shows every current model of the everyday catalogs
+ * (legacy and unavailable ones hidden unless applied), so the list is never
+ * empty. Typing searches every model, favorites first. Rows whose short label
+ * repeats name their provider.
  */
 export function phoneModelCatalog(input: {
   readonly groups: ReadonlyArray<ProviderGroup>;
@@ -92,6 +95,9 @@ export function phoneModelCatalog(input: {
   readonly query: string;
 }): ReadonlyArray<{ readonly option: ModelOption; readonly showProvider: boolean }> {
   const searching = input.query.trim().length > 0;
+  const hasFavorite =
+    !searching &&
+    input.groups.some((group) => group.models.some((model) => input.favoriteKeys.has(model.key)));
   const seen = new Set<string>();
   const models: ModelOption[] = [];
   for (const group of input.groups) {
@@ -103,10 +109,14 @@ export function phoneModelCatalog(input: {
       );
     for (const model of group.models) {
       if (seen.has(model.key)) continue;
-      const pinned = model.key === input.appliedKey || input.favoriteKeys.has(model.key);
-      if (!groupVisible && !pinned) continue;
-      if (!searching && !pinned && (model.isLegacy || model.isUnavailable)) continue;
-      if (
+      const applied = model.key === input.appliedKey;
+      const pinned = applied || input.favoriteKeys.has(model.key);
+      if (hasFavorite) {
+        if (!pinned) continue;
+      } else if (!searching) {
+        if (!groupVisible && !applied) continue;
+        if (!applied && (model.isLegacy || model.isUnavailable)) continue;
+      } else if (
         !modelMatchesCatalogQuery({ model, providerLabel: group.providerLabel, query: input.query })
       ) {
         continue;
@@ -115,7 +125,7 @@ export function phoneModelCatalog(input: {
       models.push(model);
     }
   }
-  const ordered = favoritesFirst(models, input.favoriteKeys);
+  const ordered = searching ? favoritesFirst(models, input.favoriteKeys) : models;
   const labelCounts = new Map<string, number>();
   for (const model of ordered) {
     const label = displayModelLabel(model.label);

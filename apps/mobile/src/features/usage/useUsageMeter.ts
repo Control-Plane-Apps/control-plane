@@ -5,7 +5,10 @@ import { useEffect, useMemo, useState } from "react";
 import { environmentPresentations } from "../../state/presentation";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
-import { buildUsageMeter } from "./usageMeter";
+import { makeWindow } from "@t3tools/shared/usageFormat";
+
+import { useUsage } from "../../state/usage";
+import { buildUsageMeter, meterRingLabel, pickMeterRing } from "./usageMeter";
 
 /**
  * Ring and bar colours for the usage meter. Each provider keeps one hue in
@@ -29,6 +32,8 @@ export function useMeterColors() {
                   ? "#b4b4b4"
                   : "#5d5d5d",
       track: dark ? "rgba(255,255,255,0.14)" : "#e2e2e2",
+      /** The header ring's track (Dark-Main-Tiles draws it solid). */
+      ringTrack: dark ? "#333333" : "#e2e2e2",
       out: dark ? "#f2645c" : "#d93636",
     }),
     [dark],
@@ -57,4 +62,23 @@ export function useUsageMeter() {
     [presentations, plans.state],
   );
   return { providers, plans };
+}
+
+/** Token totals for the last 7 days, from the cached query the Usage page also reads. */
+function useUsageLast7Days() {
+  const today = new Date().toDateString();
+  const window = useMemo(() => makeWindow(7, new Date(today)), [today]);
+  const { merged, isPending } = useUsage(window);
+  return isPending ? null : merged.providers;
+}
+
+/**
+ * The single header ring: the meter, the provider the ring follows (most used
+ * in the last 7 days, else Claude) and its VoiceOver label.
+ */
+export function useUsageRing() {
+  const { providers } = useUsageMeter();
+  const usage7d = useUsageLast7Days();
+  const pick = useMemo(() => pickMeterRing(providers, usage7d), [providers, usage7d]);
+  return { providers, pick, label: meterRingLabel(pick) };
 }

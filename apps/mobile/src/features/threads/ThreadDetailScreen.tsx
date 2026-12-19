@@ -90,6 +90,8 @@ import type {
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
+import { ClaudeAccountOutCard } from "../claude-plans/ClaudeAccountOutCard";
+import { isIPhone } from "../../lib/isIPhone";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
 import { hasNewMessagesBelow, latestFeedMessageId } from "./thread-feed-new-below";
@@ -690,6 +692,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       : { width: undefined, right: 0 },
   );
   const selectedInstanceId = props.selectedThread.modelSelection.instanceId;
+  const selectedProviderDriver = props.serverConfig?.providers.find(
+    (candidate) => candidate.instanceId === selectedInstanceId,
+  )?.driver;
   useStreamingHaptics(props.selectedThread.id, props.selectedThreadFeed);
   const selectedProviderSkills = useMemo(() => {
     const provider = props.serverConfig?.providers.find(
@@ -1027,6 +1032,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     onDismiss={() => props.onDismissFeedback(submission.id)}
                   />
                 ))}
+                {/* Phone-Accounts-Chat: when the Claude plan Projects run on is
+                    out, offer the plan with the most left just above the composer. */}
+                {isIPhone && activeUserInputRequestId === null ? (
+                  <ClaudeAccountOutCard
+                    providerDriver={selectedProviderDriver}
+                    style={{ marginHorizontal: 20, marginBottom: 10 }}
+                  />
+                ) : null}
                 {usageLimitsReport && activeUserInputRequestId === null ? (
                   <Animated.View
                     className="shrink-0 px-4 pb-3"

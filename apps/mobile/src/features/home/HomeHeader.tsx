@@ -4,9 +4,10 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 
 import { NativeStackScreenOptions } from "../../native/StackHeader";
-import { useCallback, useMemo } from "react";
+import { createElement, useCallback, useMemo, useState } from "react";
 import { Platform } from "react-native";
 
+import { OverlayPortal } from "../../components/OverlayPortal";
 import { isIPhone } from "../../lib/isIPhone";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
@@ -15,6 +16,9 @@ import {
   createClearFilterHeaderItem,
   createHomeListHeaderItems,
 } from "../threads/sidebar-native-header-items";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+import { UsageCard, UsageRingButton, type UsageRingColors } from "../usage/UsageMeterButton";
+import { useMeterColors, useUsageRing } from "../usage/useUsageMeter";
 import { useWorkspaceConnectionStatus } from "./WorkspaceConnectionTitle";
 import { MaterialThreadListToolbar } from "./MaterialThreadListToolbar";
 import {
@@ -172,7 +176,56 @@ function AndroidHomeHeader(props: HomeHeaderProps) {
   );
 }
 
+/** The iPhone header ring's state, read by the screen and drawn as a custom header item. */
+interface HomeUsageRing {
+  readonly label: string;
+  readonly remaining: number;
+  readonly out: boolean;
+  readonly colors: UsageRingColors;
+  readonly dark: boolean;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+}
+
 function IosHomeHeader(props: HomeHeaderProps) {
+  // Constant per device, so the hook order never changes.
+  return isIPhone && props.onOpenUsage ? (
+    <IphoneHomeHeader {...props} />
+  ) : (
+    <IosHomeHeaderView {...props} usageRing={null} />
+  );
+}
+
+/** iPhone Main screen: one usage ring, no number, for the provider used most this week (H2). */
+function IphoneHomeHeader(props: HomeHeaderProps) {
+  const { providers, pick, label } = useUsageRing();
+  const colors = useMeterColors();
+  const { themeAppearance } = useAppearancePreferences();
+  const [open, setOpen] = useState(false);
+  const usageRing: HomeUsageRing | null = pick
+    ? {
+        label,
+        remaining: pick.remainingPct,
+        out: pick.out,
+        colors: { track: colors.ringTrack, fill: colors.provider(pick.driver), out: colors.out },
+        dark: themeAppearance === "dark",
+        expanded: open,
+        onPress: () => setOpen(true),
+      }
+    : null;
+  return (
+    <>
+      <IosHomeHeaderView {...props} usageRing={usageRing} />
+      {open ? (
+        <OverlayPortal>
+          <UsageCard providers={providers} onClose={() => setOpen(false)} />
+        </OverlayPortal>
+      ) : null}
+    </>
+  );
+}
+
+function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUsageRing | null }) {
   const plans = useMobileClaudePlans();
   const projectPlans = plans.accounts.map((account) => {
     const details = plans.state?.accounts.find((entry) => entry.id === account.id);
@@ -200,6 +253,8 @@ function IosHomeHeader(props: HomeHeaderProps) {
   useHardwareKeyboardCommand("focusSearch", focusSearch);
   const filterMenu = buildHomeListFilterMenu(props);
 
+  const usageRing = props.usageRing;
+  const usageRingElement = usageRing ? createElement(UsageRingButton, usageRing) : null;
   const backTitle = props.filterTitle ?? "";
   const showBack = props.onClearFilter !== undefined;
   const searchOpen = props.searchOpen === true;
@@ -214,6 +269,14 @@ function IosHomeHeader(props: HomeHeaderProps) {
         backTitle,
         searchOpen,
         connectionStatus?.label,
+        usageRing && {
+          label: usageRing.label,
+          remaining: usageRing.remaining,
+          out: usageRing.out,
+          colors: usageRing.colors,
+          dark: usageRing.dark,
+          expanded: usageRing.expanded,
+        },
       ]}
       options={{
         headerShown: !searchOpen,
@@ -224,18 +287,27 @@ function IosHomeHeader(props: HomeHeaderProps) {
         unstable_headerLeftItems: () =>
           showBack && props.onClearFilter
             ? [createClearFilterHeaderItem({ onPress: props.onClearFilter })]
-            : isIPhone && props.onOpenUsage
+            : usageRing
               ? [
-                  withNativeGlassHeaderItem({
-                    type: "button",
-                    label: "",
-                    accessibilityLabel: "Usage",
-                    icon: { type: "sfSymbol", name: "gauge.with.dots.needle.33percent" },
+                  {
+                    type: "custom",
                     identifier: "home-usage",
-                    onPress: props.onOpenUsage,
-                  }),
+                    hidesSharedBackground: true,
+                    element: usageRingElement,
+                  },
                 ]
-              : [],
+              : isIPhone && props.onOpenUsage
+                ? [
+                    withNativeGlassHeaderItem({
+                      type: "button",
+                      label: "",
+                      accessibilityLabel: "Usage",
+                      icon: { type: "sfSymbol", name: "gauge.with.dots.needle.33percent" },
+                      identifier: "home-usage",
+                      onPress: props.onOpenUsage,
+                    }),
+                  ]
+                : [],
         unstable_headerRightItems: () =>
           // The iPhone Main screen searches from its bottom pill, so its header keeps More only.
           createHomeListHeaderItems({

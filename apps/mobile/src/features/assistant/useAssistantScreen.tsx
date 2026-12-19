@@ -3,6 +3,7 @@ import {
   assistantWorkingOn,
   collectAskCards,
   isGlobalAssistant,
+  showsTodayHome,
 } from "@t3tools/client-runtime/state/assistant-home";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type {
@@ -12,7 +13,9 @@ import type {
 } from "@react-navigation/native-stack";
 import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
 import { statusKindSince } from "@t3tools/contracts";
+import { useIsFocused } from "@react-navigation/native";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { AppState } from "react-native";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { isIPhone } from "../../lib/isIPhone";
@@ -35,12 +38,11 @@ import {
   anchorAskCards,
   assistantGreeting,
   assistantOverviewVisible,
-  splitEarlierEntries,
-  startOfLocalDay,
   withoutAskActivities,
   latestAssistantBrief,
   withoutAnsweredMessages,
 } from "./assistantScreen.logic";
+import { readAssistantLastViewed, writeAssistantLastViewed } from "./assistantLastViewed";
 import { useComposerDecisions } from "./MakeDecisions";
 import { useMobileStatusOverview, type NeedsYouItem } from "./useMobileNeedsYou";
 import { useNeedsYouActions, useOpenThread } from "./useNeedsYouActions";
@@ -125,16 +127,32 @@ export function useAssistantScreen<
         : input.feed,
     [active, askCards, input.feed],
   );
-  // The iPhone Assistant opens on today; earlier days wait behind "Show earlier chats".
+  // The welcome covers Today only when it is empty or after 6 h away, the
+  // same rule as web (showsTodayHome); the conversation then waits behind
+  // "Show earlier chats".
   const now = useMinuteNowWhile(active);
-  const todayStart = startOfLocalDay(now);
-  const [showEarlier, setShowEarlier] = useState(false);
+  const homeView = useAssistantHomeView(
+    active && isIPhone,
+    `${environmentId ?? ""}:${input.threadId ?? ""}`,
+  );
+  const homeCoversChat =
+    active &&
+    isIPhone &&
+    detail !== null &&
+    detail.messages.length > 0 &&
+    showsTodayHome({
+      today: true,
+      dismissed: homeView.dismissed,
+      openedAt: homeView.openedAt,
+      lastViewedAt: homeView.lastViewedAt,
+      messages: detail.messages,
+    });
   const split = useMemo(
     () =>
-      active && isIPhone && !showEarlier
-        ? splitEarlierEntries(fullFeed, todayStart)
+      homeCoversChat
+        ? { today: [] as ReadonlyArray<E>, earlierCount: fullFeed.length }
         : { today: fullFeed, earlierCount: 0 },
-    [active, fullFeed, showEarlier, todayStart],
+    [fullFeed, homeCoversChat],
   );
   const feed = split.today;
   const anchoredCards = useMemo(() => anchorAskCards(feed, askCards), [askCards, feed]);
@@ -186,10 +204,10 @@ export function useAssistantScreen<
   );
 
   const header = useMemo(() => {
-    const overviewLabel = inputCount > 0 ? `Overview (${inputCount})` : "Overview";
+    const summaryLabel = inputCount > 0 ? `Summary (${inputCount})` : "Summary";
     const actions = [
       {
-        label: overviewLabel,
+        label: summaryLabel,
         icon: "tray" as const,
         identifier: "assistant-needs-you",
         onPress: seeAllNeedsYou,
@@ -237,7 +255,7 @@ export function useAssistantScreen<
             type: "button",
             label: "",
             accessibilityLabel:
-              identifier === "assistant-needs-you" ? `Overview, ${inputCount} need you` : label,
+              identifier === "assistant-needs-you" ? `Summary, ${inputCount} need you` : label,
             icon: { type: "sfSymbol" as const, name: icon },
             identifier,
             onPress,
@@ -246,7 +264,7 @@ export function useAssistantScreen<
     const androidActions: AndroidHeaderAction[] = [
       ...[
         {
-          accessibilityLabel: "Overview",
+          accessibilityLabel: "Summary",
           icon: "bell.badge" as const,
           onPress: seeAllNeedsYou,
         },
@@ -265,7 +283,7 @@ export function useAssistantScreen<
         withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
           type: "button",
           label: inputCount > 0 ? String(inputCount) : "",
-          accessibilityLabel: inputCount > 0 ? `Overview, ${inputCount} need you` : "Overview",
+          accessibilityLabel: inputCount > 0 ? `Summary, ${inputCount} need you` : "Summary",
           ...(inputCount > 0 ? {} : { icon: { type: "sfSymbol" as const, name: "tray" } }),
           identifier: "assistant-needs-you",
           width: 44,
@@ -362,7 +380,7 @@ export function useAssistantScreen<
     if (!showOverview) return null;
     if (isIPhone) {
       const earlier =
-        earlierCount > 0 ? <ShowEarlierChatsButton onPress={() => setShowEarlier(true)} /> : null;
+        earlierCount > 0 ? <ShowEarlierChatsButton onPress={homeView.dismiss} /> : null;
       if (hasConversation) return earlier;
       return (
         <>
@@ -387,6 +405,7 @@ export function useAssistantScreen<
     brief,
     earlierCount,
     hasConversation,
+    homeView.dismiss,
     now,
     overview,
     todayRows,
@@ -418,4 +437,60 @@ function useMinuteNowWhile(enabled: boolean): number {
     return () => clearInterval(interval);
   }, [enabled]);
   return now;
+}
+
+interface AssistantHomeView {
+  readonly openedAt: number;
+  readonly lastViewedAt: number | null;
+  readonly dismissed: boolean;
+  readonly dismiss: () => void;
+}
+
+/**
+ * Web takes the open time once per thread open. A phone keeps the screen
+ * mounted for days, so an open is also coming back to it: the screen
+ * regaining focus or the app returning to the foreground. The last view is
+ * remembered on open, on leaving the screen and when the app backgrounds.
+ */
+function useAssistantHomeView(enabled: boolean, key: string): AssistantHomeView {
+  const focused = useIsFocused();
+  const visible = enabled && focused;
+  const [view, setView] = useState(() => ({ ...openHomeView(key), visible }));
+  const dismiss = useCallback(() => setView((current) => ({ ...current, dismissed: true })), []);
+  // A new thread, or coming back to this one, is a new open.
+  if (view.key !== key || (visible && !view.visible)) {
+    setView({ ...openHomeView(key), visible });
+  } else if (!visible && view.visible) {
+    setView({ ...view, visible: false });
+  }
+
+  useEffect(() => {
+    if (!visible) return;
+    const remember = () => writeAssistantLastViewed(key, Date.now());
+    remember();
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") setView({ ...openHomeView(key), visible: true });
+      remember();
+    });
+    return () => {
+      subscription.remove();
+      remember();
+    };
+  }, [key, visible]);
+
+  return {
+    openedAt: view.openedAt,
+    lastViewedAt: view.lastViewedAt,
+    dismissed: view.dismissed,
+    dismiss,
+  };
+}
+
+function openHomeView(key: string) {
+  return {
+    key,
+    openedAt: Date.now(),
+    lastViewedAt: readAssistantLastViewed(key),
+    dismissed: false,
+  };
 }

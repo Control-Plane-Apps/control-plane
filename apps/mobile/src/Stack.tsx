@@ -94,6 +94,7 @@ import { SettingsProjectGroupingRouteScreen } from "./features/settings/Settings
 import { SettingsProjectOverviewRouteScreen } from "./features/settings/SettingsProjectOverviewRouteScreen";
 import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
+import { SettingsAccountsRouteScreen } from "./features/settings/SettingsAccountsRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
 import { TaskSyncSettingsRouteScreen } from "./features/tasks/TaskSyncSettingsRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
@@ -173,6 +174,8 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
   presentation: "fullScreenModal",
 };
 
+const SETTINGS_TITLE_STYLE = { fontSize: 17, fontWeight: "600" } as const;
+
 const SettingsContentStack = createNativeStackNavigator({
   initialRouteName: "Settings",
   screenOptions: {
@@ -186,6 +189,8 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "",
       options: {
         title: "Settings",
+        // Phone-Settings: a 600 weight centered title on the native sheet header.
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsEnvironments: createNativeStackScreen({
@@ -254,6 +259,7 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "appearance",
       options: {
         title: "Appearance",
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsProjectGrouping: createNativeStackScreen({
@@ -342,6 +348,12 @@ const SettingsContentStack = createNativeStackNavigator({
       options: {
         title: "License notice",
       },
+    }),
+    // Provider accounts and what each has left (Phone-Accounts as a Settings page).
+    SettingsAccounts: createNativeStackScreen({
+      screen: SettingsAccountsRouteScreen,
+      linking: "accounts",
+      options: { title: "Accounts" },
     }),
     SettingsUsage: createNativeStackScreen({
       screen: UsageRouteScreen,

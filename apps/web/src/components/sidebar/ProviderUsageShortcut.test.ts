@@ -7,10 +7,12 @@ import {
   type ClaudePlanState,
 } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
+import { pickMeterProvider } from "@t3tools/shared/usageMeterPick";
 import {
   enabledProviders,
+  meterCandidate,
   providerReadings,
-  ringRemaining,
+  ringLabel,
   usageLabel,
 } from "./ProviderUsageShortcut";
 
@@ -150,14 +152,68 @@ it("uses the selected custom Claude instance and rejects another instance's plan
     providerReadings(custom, { ...plans, state: undefined, supported: true })[0]?.windows,
   ).toEqual([]);
 });
-it("fills the footer ring with the provider's tightest window", () => {
-  expect(ringRemaining(providerReadings(provider))).toBe(0);
+it("rings the most used provider's tightest window and labels it like the board", () => {
+  const claude = {
+    ...provider,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    usageLimits: {
+      checkedAt,
+      windows: [
+        { id: "five_hour", kind: "session", label: "5 hours", usedPercent: 20 },
+        { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 59 },
+      ],
+    },
+  } satisfies ServerProvider;
+  const candidates = [claude, provider].map((entry) => meterCandidate(providerReadings(entry)));
+  const fallback = pickMeterProvider(null, candidates);
+  expect(fallback).toMatchObject({ driver: "claudeAgent", remainingPct: 41, windowKind: "weekly" });
+  expect(ringLabel(fallback, 2)).toBe("Usage, Claude 41% left");
+  const codex = pickMeterProvider([{ provider: "codex", totalTokens: 10 }], candidates);
+  expect(codex).toMatchObject({ driver: "codex", out: true, windowKind: "session" });
+  expect(ringLabel(codex, 2)).toBe("Usage, Codex out");
+  expect(ringLabel(null, 0)).toBe("Usage. No providers enabled.");
   expect(
-    ringRemaining(
-      providerReadings({
-        ...provider,
-        usageLimits: { ...limits, unavailable: { reason: "probeFailed" } },
-      }),
+    ringLabel(
+      pickMeterProvider(null, [
+        meterCandidate(providerReadings({ ...provider, usageLimits: undefined })),
+      ]),
+      1,
     ),
-  ).toBeUndefined();
+  ).toBe("Usage. No limits reported.");
+});
+it("rings the Projects plan when Claude has two plans", () => {
+  const claude = {
+    ...provider,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+  };
+  const weekly = (usedPercent: number) => ({
+    checkedAt,
+    windows: [{ id: "week", kind: "weekly" as const, label: "Weekly", usedPercent }],
+  });
+  const state: ClaudePlanState = {
+    instanceId: claude.instanceId,
+    ownerEnvironmentId: EnvironmentId.make("local"),
+    machines: [],
+    accounts: [
+      {
+        id: "a",
+        label: "Personal",
+        configDir: "",
+        signInState: "signedIn",
+        usageLimits: weekly(90),
+      },
+      { id: "b", label: "Work", configDir: "b", signInState: "signedIn", usageLimits: weekly(12) },
+    ],
+    assistant: { accountId: "a", revision: 1 },
+    projects: { accountId: "b", revision: 1 },
+  };
+  const readings = providerReadings(claude, {
+    state,
+    selectedAccountIds: { assistant: "a", projects: "b" },
+  });
+  expect(pickMeterProvider(null, [meterCandidate(readings)])).toMatchObject({
+    remainingPct: 88,
+  });
 });

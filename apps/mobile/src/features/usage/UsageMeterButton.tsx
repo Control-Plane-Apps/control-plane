@@ -1,51 +1,89 @@
-import { useState } from "react";
-import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, View } from "react-native";
+import { Circle, Svg } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/AppText";
 import { MOBILE_CARD_SHADOW } from "../../lib/typography";
-import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { OverlayPortal } from "../../components/OverlayPortal";
-import { type MeterProvider, meterSummary, shortDuration } from "./usageMeter";
-import { UsageRings } from "./UsageRings";
-import { useMeterColors, useMinuteClock, useUsageMeter } from "./useUsageMeter";
+import { type MeterProvider, shortDuration } from "./usageMeter";
+import { useMeterColors, useMinuteClock } from "./useUsageMeter";
 
-const MAX_RINGS = 4;
+const RING_RADIUS = 7.6;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+export interface UsageRingColors {
+  readonly track: string;
+  readonly fill: string;
+  readonly out: string;
+}
 
 /**
- * The round usage meter in the main screen header: one ring per provider.
- * Tapping it opens the Usage card over the screen; tapping anywhere closes it.
- * Renders nothing when no provider reports limits.
+ * One ring in a 20 unit box (boards Phone-Main-Tiles, Dark-Main-Tiles): the
+ * provider's colour over a track, filled clockwise from the top by the share
+ * left; a full red ring when it is out. No number.
  */
-export function UsageMeterButton(props: { readonly style?: StyleProp<ViewStyle> }) {
-  const { providers } = useUsageMeter();
-  const [open, setOpen] = useState(false);
-  const { themeAppearance } = useAppearancePreferences();
-  const cardShadow = {
-    shadowOffset: MOBILE_CARD_SHADOW.shadowOffset,
-    shadowRadius: MOBILE_CARD_SHADOW.shadowRadius,
-    ...MOBILE_CARD_SHADOW[themeAppearance === "dark" ? "dark" : "light"],
-  };
-  if (providers.length === 0) return null;
-  const rings = providers.slice(0, MAX_RINGS);
+export function UsageRing(props: {
+  readonly size: number;
+  readonly remaining: number;
+  readonly out: boolean;
+  readonly colors: UsageRingColors;
+}) {
+  const filled = (RING_CIRCUMFERENCE * Math.max(0, Math.min(100, props.remaining))) / 100;
   return (
-    <>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Usage. ${meterSummary(rings)}`}
-        accessibilityState={{ expanded: open }}
-        className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
-        style={[cardShadow, props.style]}
-        onPress={() => setOpen(true)}
-      >
-        <UsageRings size={24} rings={rings} />
-      </Pressable>
-      {open ? (
-        <OverlayPortal>
-          <UsageCard providers={providers} onClose={() => setOpen(false)} />
-        </OverlayPortal>
+    <Svg width={props.size} height={props.size} viewBox="0 0 20 20" accessible={false}>
+      <Circle
+        cx={10}
+        cy={10}
+        r={RING_RADIUS}
+        fill="none"
+        stroke={props.out ? props.colors.out : props.colors.track}
+        strokeWidth={2.2}
+      />
+      {!props.out && filled > 0 ? (
+        <Circle
+          cx={10}
+          cy={10}
+          r={RING_RADIUS}
+          fill="none"
+          stroke={props.colors.fill}
+          strokeWidth={2.2}
+          strokeLinecap="round"
+          strokeDasharray={`${filled} ${RING_CIRCUMFERENCE}`}
+          transform="rotate(-90 10 10)"
+        />
       ) : null}
-    </>
+    </Svg>
+  );
+}
+
+/**
+ * The round usage button in the iPhone Main screen header. Presentational, so
+ * it can render as a native header item: the screen reads the meter, passes
+ * the colours in, and opens the Usage card.
+ */
+export function UsageRingButton(props: {
+  readonly label: string;
+  readonly remaining: number;
+  readonly out: boolean;
+  readonly colors: UsageRingColors;
+  readonly dark: boolean;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ expanded: props.expanded }}
+      className="size-11 items-center justify-center rounded-full border border-hairline bg-card active:opacity-70"
+      style={{
+        shadowOffset: MOBILE_CARD_SHADOW.shadowOffset,
+        shadowRadius: MOBILE_CARD_SHADOW.shadowRadius,
+        ...MOBILE_CARD_SHADOW[props.dark ? "dark" : "light"],
+      }}
+      onPress={props.onPress}
+    >
+      <UsageRing size={24} remaining={props.remaining} out={props.out} colors={props.colors} />
+    </Pressable>
   );
 }
 

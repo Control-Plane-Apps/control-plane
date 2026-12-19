@@ -347,6 +347,10 @@
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
     },
+    "./usageMeterPick": {
+      "types": "./src/usageMeterPick.ts",
+      "import": "./src/usageMeterPick.ts"
+    },
     "./desktopAppControl": {
       "types": "./src/desktopAppControl.ts",
       "import": "./src/desktopAppControl.ts"

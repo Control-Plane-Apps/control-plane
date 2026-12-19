@@ -338,7 +338,7 @@ export function NeedsYouPill(props: {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={props.accessibilityLabel ?? `Status, ${props.count} need you`}
+      accessibilityLabel={props.accessibilityLabel ?? `Summary, ${props.count} need you`}
       onPress={props.onPress}
       hitSlop={8}
       style={({ pressed }) => ({

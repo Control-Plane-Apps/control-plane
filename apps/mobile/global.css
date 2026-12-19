@@ -149,6 +149,15 @@
       --color-skeleton-highlight: #f7f7f7;
       --color-new-messages-dot: #1f6feb;
       --color-shimmer-base: #8e8e8e;
+
+      /* iPhone Settings (Phone-Settings boards, package D0). Dark values are
+         derived: the boards are light only. */
+      --color-settings-page: #f7f7f7;
+      --color-settings-section-title: #6e6e6e;
+      --color-settings-card-border: rgba(0, 0, 0, 0.07);
+      --color-settings-chevron: #b4b4b4;
+      --color-settings-accent: #1f6feb;
+      --color-settings-control-off: #e3e3e4;
     }
 
     @variant dark {
@@ -295,6 +304,13 @@
       --color-skeleton-highlight: #333333;
       --color-new-messages-dot: #5b9bff;
       --color-shimmer-base: #8a8a8a;
+
+      --color-settings-page: #0d0d0d;
+      --color-settings-section-title: #a3a3a3;
+      --color-settings-card-border: rgba(255, 255, 255, 0.09);
+      --color-settings-chevron: #5d5d5d;
+      --color-settings-accent: #5b9bff;
+      --color-settings-control-off: #2a2a2a;
     }
   }
 }
@@ -329,6 +345,9 @@
   --text-row--line-height: 23px;
   --text-detail: 15px;
   --text-detail--line-height: 20px;
+  /* iPhone Settings rows (Phone-Settings): 17/22. */
+  --text-setting: 17px;
+  --text-setting--line-height: 22px;
   --text-greeting: 20px;
   --text-greeting--line-height: 28px;
   --text-chip: 16px;

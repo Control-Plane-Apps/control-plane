@@ -6,7 +6,9 @@ import {
   accountsSections,
   buildUsageMeter,
   claudeOutSuggestion,
+  meterRingLabel,
   meterSummary,
+  pickMeterRing,
   shortDuration,
 } from "./usageMeter";
 
@@ -125,6 +127,47 @@ describe("buildUsageMeter", () => {
   });
 });
 
+describe("pickMeterRing", () => {
+  const meter = buildUsageMeter(
+    [
+      account("codex", "c", [window("session", 12), window("weekly", 27)]),
+      account("claudeAgent", "a", [window("session", 38), window("weekly", 59)]),
+    ],
+    null,
+  );
+
+  it("shows Claude until the 7-day totals answer, naming the window that binds", () => {
+    const pick = pickMeterRing(meter, null);
+    expect(pick).toMatchObject({ driver: "claudeAgent", remainingPct: 41, windowKind: "weekly" });
+    expect(meterRingLabel(pick)).toBe("Usage. Claude 41% left this week");
+  });
+
+  it("follows the most used provider and says when its session window binds", () => {
+    const pick = pickMeterRing(meter, [
+      { provider: "claude", totalTokens: 10 },
+      { provider: "codex", totalTokens: 20 },
+    ]);
+    expect(pick).toMatchObject({ driver: "codex", remainingPct: 73, windowKind: "weekly" });
+    const sessionTight = buildUsageMeter(
+      [account("codex", "c", [window("session", 80), window("weekly", 27)])],
+      null,
+    );
+    expect(meterRingLabel(pickMeterRing(sessionTight, null))).toBe(
+      "Usage. Codex 20% left this session",
+    );
+  });
+
+  it("reads the Projects plan and says out when it is empty", () => {
+    const pick = pickMeterRing(buildUsageMeter([], plans("work")), null);
+    expect(pick?.out).toBe(true);
+    expect(meterRingLabel(pick)).toBe("Usage. Claude out");
+    expect(meterRingLabel(pickMeterRing(buildUsageMeter([], plans("personal")), null))).toBe(
+      "Usage. Claude 88% left this session",
+    );
+    expect(meterRingLabel(null)).toBe("Usage");
+  });
+});
+
 describe("accountsSections", () => {
   it("titles multi-account providers and groups single accounts last", () => {
     const sections = accountsSections(
@@ -141,6 +184,21 @@ describe("accountsSections", () => {
     expect(sections.map((section) => section.title)).toEqual(["Claude", "Codex", null]);
     expect(sections[2]!.rows.map((row) => row.label)).toEqual(["Antigravity", "Grok"]);
     expect(sections[0]!.rows.map((row) => row.account.selected)).toEqual([true, false]);
+  });
+
+  it("keeps Codex accounts read-only until the server can select them (E3)", () => {
+    const [, codex] = accountsSections(
+      buildUsageMeter(
+        [
+          account("codex", "c1", [window("weekly", 27)], "Work"),
+          account("codex", "c2", [window("weekly", 5)], "Personal"),
+        ],
+        plans("work"),
+      ),
+    );
+    expect(codex!.rows.every((row) => !row.provider.switchable)).toBe(true);
+    expect(codex!.rows.every((row) => row.account.planAccountId === null)).toBe(true);
+    expect(codex!.rows.some((row) => row.account.selected)).toBe(false);
   });
 });
 

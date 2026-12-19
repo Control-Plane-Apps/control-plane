@@ -135,17 +135,17 @@ export function useAssistantThreadHeader(input: {
         iosItems.push(
           withNativeGlassHeaderItem({
             type: "button",
-            label: needsYou > 0 ? `Status · ${needsYou} need you` : "Status",
+            label: needsYou > 0 ? `Summary · ${needsYou} need you` : "Summary",
             labelStyle: needsYou > 0 ? { color: statusTint, fontWeight: "600" } : undefined,
-            accessibilityLabel: needsYou > 0 ? `Status, ${needsYou} need you` : "Status",
+            accessibilityLabel: needsYou > 0 ? `Summary, ${needsYou} need you` : "Summary",
             identifier: "thread-right-status",
             onPress: onOpenStatus,
           }),
         );
       if (!usesSplitView && !showCount)
-        folded.push({ label: "Status", icon: "checklist", onPress: onOpenStatus });
+        folded.push({ label: "Summary", icon: "checklist", onPress: onOpenStatus });
       androidActions.push({
-        accessibilityLabel: needsYou > 0 ? `Status, ${needsYou} need you` : "Status",
+        accessibilityLabel: needsYou > 0 ? `Summary, ${needsYou} need you` : "Summary",
         icon: { ios: "checklist", android: "check" },
         onPress: onOpenStatus,
       });

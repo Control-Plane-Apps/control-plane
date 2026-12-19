@@ -18,7 +18,6 @@ import { showPillNotice } from "../../components/PillNotice";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { isIPhone } from "../../lib/isIPhone";
 import { useServerConfigs } from "../../state/entities";
-import { showAccountSwitchToast } from "./accountSwitchToast";
 import { findPlanTarget, MobilePlanSelection, planInput } from "./mobileClaudePlans";
 
 const selections = Atom.family((_key: string) => Atom.make(() => new MobilePlanSelection()));
@@ -82,10 +81,7 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
         const label =
           result.state.accounts.find((a) => a.id === result.state[input.role].accountId)?.label ??
           "Default";
-        showAccountSwitchToast({
-          message: `Now using Claude ${label}`,
-          undo: () => void change(result.undo, true),
-        });
+        showPillNotice(`Now using Claude ${label}`, () => void change(result.undo, true));
         return;
       }
       const current = result.state;
@@ -104,8 +100,8 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
     }
   }
   /**
-   * Switches the plan behind one role. `quiet` confirms with the Undo toast
-   * instead of the alert that names every machine.
+   * Switches the plan behind one role. `quiet` names the provider in the
+   * Undo pill ("Now using Claude Personal", Phone-Accounts-Switched).
    */
   function choose(role: ClaudePlanRole, accountId: string, quiet = false) {
     if (pending) return;
