@@ -14,6 +14,7 @@ import {
   assistantTaskAskText,
   findGlobalAssistantProject,
   parseAssistantTaskAsk,
+  type MessageId,
   type OrchestrationMessage,
   type ScopedThreadRef,
   type Task,
@@ -40,7 +41,7 @@ import { useOpenAssistant } from "../assistant/useAssistant";
 import ChatMarkdown from "../ChatMarkdown";
 import { TaskAskChip } from "../chat/TaskAskChip";
 import { toastManager } from "../ui/toast";
-import { askPlaceholder, replyFailed, replyKey } from "./askAssistant.logic";
+import { askPlaceholder, replyFailed } from "./askAssistant.logic";
 import { useTasksAskStore } from "./askAssistantStore";
 import { useHandToAssistant } from "./handToAssistant";
 import type { TasksView } from "./tasksRange";
@@ -61,7 +62,7 @@ interface AskContext {
 }
 
 /** The Assistant thread, its latest reply and a send that can carry one task. */
-function useTasksAssistant(input: AskContext) {
+function useTasksAssistant(input: AskContext, onAsked?: (id: MessageId) => void) {
   const projects = useProjects();
   const project = findGlobalAssistantProject(projects) ?? null;
   const threadId = project?.assistant?.coordinatorThreadId ?? null;
@@ -95,13 +96,14 @@ function useTasksAssistant(input: AskContext) {
       if (sent) store.tag(null);
       return sent;
     }
+    const messageId = newMessageId();
     store.sent();
     const result = await startTurn({
       environmentId: ref.environmentId,
       input: {
         threadId: ref.threadId,
         message: {
-          messageId: newMessageId(),
+          messageId,
           role: "user",
           text: taggedTask === null ? text : assistantTaskAskText(text, taggedTask),
           attachments: [],
@@ -111,7 +113,10 @@ function useTasksAssistant(input: AskContext) {
         createdAt: new Date().toISOString(),
       },
     });
-    if (result._tag === "Success") return true;
+    if (result._tag === "Success") {
+      onAsked?.(messageId);
+      return true;
+    }
     // Put the question back so nothing typed is lost.
     store.setDraft(text);
     if (taggedTask !== null) store.tag(taggedTask.id);
@@ -124,7 +129,7 @@ function useTasksAssistant(input: AskContext) {
       });
     }
     return false;
-  }, [handToAssistant, ref, shell, startTurn, store, taggedTask]);
+  }, [handToAssistant, onAsked, ref, shell, startTurn, store, taggedTask]);
 
   return {
     ref,
@@ -393,15 +398,18 @@ function ReplyCard(props: {
  * Hidden while the side panel is open, which has its own box.
  */
 export function TasksAskBox(props: AskContext) {
-  const assistant = useTasksAssistant(props);
+  return <TasksAskVisit key={props.view} {...props} />;
+}
+
+function TasksAskVisit(props: AskContext) {
+  const [promptId, setPromptId] = useState<MessageId | null>(null);
+  const assistant = useTasksAssistant(props, setPromptId);
   useHighlightChanges(assistant.latest);
   const panelOpen = useTasksAskStore((state) => state.panelOpen);
   const setPanelOpen = useTasksAskStore((state) => state.setPanelOpen);
-  const dismissedReply = useTasksAskStore((state) => state.dismissedReply);
-  const dismissReply = useTasksAskStore((state) => state.dismissReply);
   if (assistant.ref === null || panelOpen) return null;
   const latest = assistant.latest;
-  const shown = latest !== null && replyKey(latest) !== dismissedReply ? latest : null;
+  const shown = promptId !== null && latest?.promptId === promptId ? latest : null;
   return (
     <>
       <div
@@ -414,8 +422,11 @@ export function TasksAskBox(props: AskContext) {
             <ReplyCard
               reply={shown}
               failed={assistant.failed}
-              onOpenChat={() => setPanelOpen(true)}
-              onClose={() => dismissReply(replyKey(shown))}
+              onOpenChat={() => {
+                setPromptId(null);
+                setPanelOpen(true);
+              }}
+              onClose={() => setPromptId(null)}
             >
               <UndoLine reply={shown} threadRef={assistant.ref} />
             </ReplyCard>

@@ -30,6 +30,7 @@ export interface AssistantTaskChange {
 
 /** What the small Assistant box shows. */
 export interface AssistantLatestReply {
+  readonly promptId: MessageId | null;
   /** The user's message this reply answers, task tag removed; null if none is in the thread. */
   readonly prompt: string | null;
   /** The task the prompt was about, if it was tagged. */
@@ -133,6 +134,7 @@ export function selectAssistantLatestReply(
   const changes = turnId === null ? [] : collectTurnTaskChanges(thread.activities, turnId);
   const undone = turnId !== null && isTurnTaskChangesUndone(thread.activities, turnId);
   return {
+    promptId: messages[promptIndex]?.id ?? null,
     prompt: parsed === null ? null : parsed.text,
     promptTask: parsed?.task ?? null,
     messageId: current?.id ?? null,

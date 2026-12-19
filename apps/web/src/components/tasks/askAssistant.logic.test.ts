@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { askPlaceholder, replyFailed, replyKey } from "./askAssistant.logic";
+import { askPlaceholder, replyFailed } from "./askAssistant.logic";
 
 describe("replyFailed", () => {
   const waiting = { messageId: null, working: false };
@@ -16,13 +16,6 @@ describe("replyFailed", () => {
     );
     expect(replyFailed(waiting, { status: "ready" })).toBe(false);
     expect(replyFailed(null, { status: "error" })).toBe(false);
-  });
-});
-
-describe("replyKey", () => {
-  it("keys a reply by its message, and a pending one by its question", () => {
-    expect(replyKey({ messageId: "m1" as never, prompt: "Hi" })).toBe("m1");
-    expect(replyKey({ messageId: null, prompt: "Hi" })).toBe("asking:Hi");
   });
 });
 
