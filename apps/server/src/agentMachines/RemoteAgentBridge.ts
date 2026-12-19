@@ -1011,14 +1011,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               thread,
               sentAgeMs: now - toMs(request.sentAt),
             });
-      const wait = request && detailWaits.get(agentPushId(record.threadId, request.messageId));
-      const detailOverdue =
-        wait && verdict?.kind === "done" && now - wait.since >= REMOTE_AGENT_OUTAGE_GRACE_MS;
+      // The shell just answered, so the machine is reachable. A reply that cannot
+      // be verified yet stays in flight and is reported to the recipient by
+      // finishRequest; it must not read as "stale", which every client shows as Offline.
       yield* setPhase(
         record,
         remotePhase({
           thread,
-          reachable: !detailOverdue,
+          reachable: true,
           requestPending: verdict !== null && verdict.kind === "waiting",
         }),
         thread.updatedAt,
