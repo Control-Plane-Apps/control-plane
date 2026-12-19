@@ -68,6 +68,17 @@ describe("deriveModelPickerList", () => {
     expect(slugs(derive({ query: "haiku" }))).toEqual([haiku.slug]);
   });
 
+  it("searches model names only, so luna finds Luna and no legacy Claude", () => {
+    const luna = model(codexId, "gpt-5.6-luna", "GPT-5.6 Luna");
+    const legacySonnet = model(claudeId, "claude-sonnet-4", "Claude Sonnet 4 (Legacy)", {
+      isLegacy: true,
+    });
+    expect(slugs(derive({ models: [...all, luna, legacySonnet], query: "luna" }))).toEqual([
+      luna.slug,
+    ]);
+    expect(slugs(derive({ query: "codex" }))).toEqual([]);
+  });
+
   it("shows every current model when there are no favorites", () => {
     expect(slugs(derive({ favoriteKeys: new Set() }))).toEqual([
       opus.slug,

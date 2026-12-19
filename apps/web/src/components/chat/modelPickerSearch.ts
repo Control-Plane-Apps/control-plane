@@ -1,17 +1,14 @@
 import { normalizeSearchQuery, scoreQueryMatch } from "@t3tools/shared/searchRanking";
 
+/**
+ * What the model picker search reads: the model's own names only. Provider,
+ * sub-provider and instance names are left out, and there is no fuzzy
+ * letter-by-letter matching, so a query like "luna" finds Luna models and
+ * nothing that merely contains those letters in order.
+ */
 type ModelPickerSearchableModel = {
-  /** Driver kind — indexed so "codex" still matches a Codex Personal instance. */
-  driverKind: string;
-  /**
-   * Instance display name (e.g. "Codex Personal"). Indexed as a search
-   * field so typing the custom instance's user-authored name matches its
-   * models directly instead of just the driver kind.
-   */
-  providerDisplayName: string;
   name: string;
   shortName?: string;
-  subProvider?: string;
   isFavorite?: boolean;
 };
 
@@ -21,10 +18,6 @@ function getModelPickerSearchFields(model: ModelPickerSearchableModel): string[]
   return [
     normalizeSearchQuery(model.name),
     ...(model.shortName ? [normalizeSearchQuery(model.shortName)] : []),
-    ...(model.subProvider ? [normalizeSearchQuery(model.subProvider)] : []),
-    normalizeSearchQuery(model.driverKind),
-    normalizeSearchQuery(model.providerDisplayName),
-    buildModelPickerSearchText(model),
   ];
 }
 
@@ -40,13 +33,12 @@ function scoreModelPickerSearchToken(
     prefixBase: fieldBase + 2,
     boundaryBase: fieldBase + 4,
     includesBase: fieldBase + 6,
-    ...(token.length >= 3 ? { fuzzyBase: fieldBase + 100 } : {}),
   });
 }
 
 export function buildModelPickerSearchText(model: ModelPickerSearchableModel): string {
   return normalizeSearchQuery(
-    [model.name, model.shortName, model.subProvider, model.driverKind, model.providerDisplayName]
+    [model.name, model.shortName]
       .filter((value): value is string => typeof value === "string" && value.length > 0)
       .join(" "),
   );

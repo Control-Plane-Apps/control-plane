@@ -64,6 +64,19 @@ export function showsTodayHome(input: {
   return input.openedAt - lastActivity >= TODAY_HOME_AWAY_MS;
 }
 
+/**
+ * The "Show earlier chats" pill: whenever the welcome stands in front of
+ * earlier conversation. That is the home covering Today, or a welcome shown
+ * because nothing is loaded yet while older turns exist on the server.
+ */
+export function showsEarlierChatsPill(input: {
+  readonly homeCoversChat: boolean;
+  readonly loadedMessages: number;
+  readonly hasOlderTurns: boolean;
+}): boolean {
+  return input.homeCoversChat || (input.loadedMessages === 0 && input.hasOlderTurns);
+}
+
 /** "1d", "3h", "now": the card's age label. */
 export function cardAge(iso: string, nowMs: number): string {
   const diff = nowMs - Date.parse(iso);

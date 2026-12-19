@@ -6,6 +6,10 @@ import {
   isGlobalAssistant,
 } from "@t3tools/client-runtime/state/assistant-home";
 import { taskCounts } from "@t3tools/client-runtime/state/projects";
+import {
+  requestOlderThreadTurns,
+  threadHasOlderTurns,
+} from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
@@ -25,6 +29,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { useAssistantOverviewStore } from "./assistantOverviewStore";
 import { useProjects, useThreadShellsForProjectRefs } from "~/state/entities";
 import { useTaskToday, useTasks } from "~/state/tasks";
+import { useEnvironmentThread } from "~/state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { AssistantHeader } from "./AssistantHeader";
 import { AssistantInbox } from "./AssistantInbox";
@@ -32,7 +37,7 @@ import { useAssistantInboxState } from "./useAssistantInboxState";
 import { AssistantOverview } from "./AssistantOverview";
 import { AssistantStatusBoard } from "./AssistantStatusBoard";
 import { AssistantTodayEmpty } from "./AssistantTodayEmpty";
-import { showsTodayHome } from "./assistantTodayHome.logic";
+import { showsEarlierChatsPill, showsTodayHome } from "./assistantTodayHome.logic";
 import {
   AssistantTimelineCardsContext,
   type AssistantTimelineCardsValue,
@@ -94,6 +99,13 @@ export function useAssistantChatChrome(input: {
     [enabled, project],
   );
   const homeThreads = useThreadShellsForProjectRefs(projectRefs);
+  // Older turns on the server that this client has not loaded: an empty
+  // timeline is not an empty conversation.
+  const threadState = useEnvironmentThread(
+    enabled ? environmentId : null,
+    enabled ? threadId : null,
+  );
+  const hasOlderTurns = threadHasOlderTurns(threadState);
 
   const asks = useMemo(
     () => (enabled ? collectAskCards(input.activities, input.messages) : []),
@@ -266,7 +278,17 @@ export function useAssistantChatChrome(input: {
         onInboxOpenChange={onOpenChange}
         rightPanelOpen={input.rightPanelOpen}
         onShowEarlier={
-          homeCoversChat ? () => setHomeView((view) => ({ ...view, dismissed: true })) : undefined
+          showsEarlierChatsPill({
+            homeCoversChat,
+            loadedMessages: input.messages.length,
+            hasOlderTurns,
+          })
+            ? () => {
+                setHomeView((view) => ({ ...view, dismissed: true }));
+                if (input.messages.length === 0 && environmentId !== null && threadId !== null)
+                  requestOlderThreadTurns(environmentId, threadId);
+              }
+            : undefined
         }
       />
     ),
