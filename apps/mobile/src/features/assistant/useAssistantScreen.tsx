@@ -204,10 +204,10 @@ export function useAssistantScreen<
   );
 
   const header = useMemo(() => {
-    const overviewLabel = inputCount > 0 ? `Overview (${inputCount})` : "Overview";
+    const summaryLabel = inputCount > 0 ? `Summary (${inputCount})` : "Summary";
     const actions = [
       {
-        label: overviewLabel,
+        label: summaryLabel,
         icon: "tray" as const,
         identifier: "assistant-needs-you",
         onPress: seeAllNeedsYou,
@@ -255,7 +255,7 @@ export function useAssistantScreen<
             type: "button",
             label: "",
             accessibilityLabel:
-              identifier === "assistant-needs-you" ? `Overview, ${inputCount} need you` : label,
+              identifier === "assistant-needs-you" ? `Summary, ${inputCount} need you` : label,
             icon: { type: "sfSymbol" as const, name: icon },
             identifier,
             onPress,
@@ -264,7 +264,7 @@ export function useAssistantScreen<
     const androidActions: AndroidHeaderAction[] = [
       ...[
         {
-          accessibilityLabel: "Overview",
+          accessibilityLabel: "Summary",
           icon: "bell.badge" as const,
           onPress: seeAllNeedsYou,
         },
@@ -283,7 +283,7 @@ export function useAssistantScreen<
         withNativeGlassHeaderItem<NativeStackHeaderItemButton>({
           type: "button",
           label: inputCount > 0 ? String(inputCount) : "",
-          accessibilityLabel: inputCount > 0 ? `Overview, ${inputCount} need you` : "Overview",
+          accessibilityLabel: inputCount > 0 ? `Summary, ${inputCount} need you` : "Summary",
           ...(inputCount > 0 ? {} : { icon: { type: "sfSymbol" as const, name: "tray" } }),
           identifier: "assistant-needs-you",
           width: 44,
