@@ -908,6 +908,15 @@ function PullRequestSurfaceIcon({
   return <presentation.Icon className={cn("size-3 shrink-0", presentation.toneClassName)} />;
 }
 
+/**
+ * Default widths for surfaces whose design fixes a width. Each keeps its own
+ * remembered width so resizing the diff does not widen the summary.
+ */
+const SURFACE_DEFAULT_WIDTHS: Partial<Record<RightPanelSurface["kind"], number>> = {
+  status: 340,
+  diff: 560,
+};
+
 export function RightPanelTabs(props: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
@@ -1199,13 +1208,27 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     return () => viewport.removeEventListener("wheel", handleWheel);
   }, [updateTabScrollState]);
 
+  const activeSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const surfaceDefaultWidth =
+    props.defaultWidth === undefined && activeSurface
+      ? SURFACE_DEFAULT_WIDTHS[activeSurface.kind]
+      : undefined;
+  const defaultWidth = surfaceDefaultWidth ?? props.defaultWidth;
+  const widthStorageKey =
+    props.widthStorageKey !== undefined && surfaceDefaultWidth !== undefined && activeSurface
+      ? `${props.widthStorageKey}:${activeSurface.kind}`
+      : props.widthStorageKey;
+  // The Summary surface on its own reads as a titled panel, not a tab strip.
+  const plainTitleSurface =
+    props.surfaces.length === 1 && activeSurface?.kind === "status" ? activeSurface : null;
+
   return (
     <PreviewPanelShell
       mode={props.mode}
       {...(props.maximized !== undefined ? { maximized: props.maximized } : {})}
       {...(props.open !== undefined ? { open: props.open } : {})}
-      {...(props.widthStorageKey !== undefined ? { widthStorageKey: props.widthStorageKey } : {})}
-      {...(props.defaultWidth !== undefined ? { defaultWidth: props.defaultWidth } : {})}
+      {...(widthStorageKey !== undefined ? { widthStorageKey } : {})}
+      {...(defaultWidth !== undefined ? { defaultWidth } : {})}
     >
       <div
         className={cn(
@@ -1250,6 +1273,17 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
               const audioRuntimeTabId = previewTabId
                 ? (props.previewRuntimeTabId?.(previewTabId) ?? null)
                 : null;
+              if (surface === plainTitleSurface) {
+                return (
+                  <h1
+                    key={surface.id}
+                    onContextMenu={(event) => void handleTabContextMenu(event, surface)}
+                    className="m-0 min-w-0 flex-1 truncate pl-1.5 text-sm leading-5 font-medium text-foreground"
+                  >
+                    {title}
+                  </h1>
+                );
+              }
               return (
                 <div
                   key={surface.id}

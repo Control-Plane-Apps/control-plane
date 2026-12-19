@@ -188,14 +188,7 @@ export function UsageReading({ readings, now }: { readings: readonly Reading[]; 
               <span className="min-w-0 truncate text-(--text-2)">
                 {shortWindowLabel(window.label, window.duration)}
               </span>
-              <span
-                aria-hidden
-                className={
-                  window.remaining === 0
-                    ? "block h-1 overflow-hidden rounded-[3px] outline outline-offset-[-1px] outline-(--bad)"
-                    : "block h-1 overflow-hidden rounded-[3px] bg-(--selected)"
-                }
-              >
+              <span aria-hidden className="block h-1 overflow-hidden rounded-[3px] bg-(--selected)">
                 <span
                   className="block h-full rounded-[3px]"
                   style={{ width: window.remaining + "%", backgroundColor: providerColor(driver) }}
@@ -316,7 +309,7 @@ export function ProviderUsageButton({
             </p>
           )}
           {empty && <p className="mt-3 text-xs text-muted-foreground">No providers enabled.</p>}
-          <div className="mt-3 grid grid-cols-[minmax(56px,max-content)_1fr_38px_50px] gap-x-2 [&>div:first-child>div:first-child]:mt-0">
+          <div className="mt-3 grid grid-cols-[56px_1fr_38px_50px] gap-x-2 [&>div:first-child>div:first-child]:mt-0">
             {children({ kind: "list", now })}
           </div>
         </PopoverPopup>
