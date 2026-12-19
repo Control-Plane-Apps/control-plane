@@ -12,9 +12,11 @@ import type {
   SearchResult,
 } from "@ff-labs/fff-node";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as LayerMap from "effect/LayerMap";
+import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
 
 import type {
@@ -38,7 +40,8 @@ const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
-const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
+export const WORKSPACE_INDEX_IDLE_TTL = Duration.minutes(5);
+export const WORKSPACE_INDEX_MAX_OPEN = 8;
 const CONTENT_SEARCH_TIME_BUDGET_MS = 250;
 const CONTENT_SEARCH_MAX_MATCHES_PER_FILE = 100;
 
@@ -585,10 +588,119 @@ export const layer = (key: string) => {
   return Layer.effect(WorkspaceSearchIndex, make(cwd, variant));
 };
 
+export interface WorkspaceSearchIndexMapOptions {
+  readonly maxOpen?: number;
+  readonly idleTimeToLive?: Duration.Input;
+}
+
+function makeWorkspaceSearchIndexMap(options?: WorkspaceSearchIndexMapOptions) {
+  return Effect.gen(function* () {
+    const maxOpen = Math.max(1, options?.maxOpen ?? WORKSPACE_INDEX_MAX_OPEN);
+    const inner = yield* LayerMap.make(layer, {
+      idleTimeToLive: options?.idleTimeToLive ?? WORKSPACE_INDEX_IDLE_TTL,
+    });
+    // Insertion order tracks key recency (oldest first, most recently used last).
+    const lruOrder = new Set<string>();
+    // Count active checkouts per key so LRU eviction never invalidates an index
+    // while a caller is actively using it.
+    const activeRefs = new Map<string, number>();
+
+    const touchKey = (key: string) => {
+      lruOrder.delete(key);
+      lruOrder.add(key);
+    };
+
+    const evictIdleOverflow = Effect.gen(function* () {
+      const liveKeys = new Set(yield* RcMap.keys(inner.rcMap));
+      for (const trackedKey of lruOrder) {
+        if (!liveKeys.has(trackedKey) && (activeRefs.get(trackedKey) ?? 0) === 0) {
+          lruOrder.delete(trackedKey);
+        }
+      }
+      if (liveKeys.size <= maxOpen) {
+        return;
+      }
+      const victims: Array<string> = [];
+      for (const trackedKey of lruOrder) {
+        if (liveKeys.size - victims.length <= maxOpen) {
+          break;
+        }
+        if (liveKeys.has(trackedKey) && (activeRefs.get(trackedKey) ?? 0) === 0) {
+          victims.push(trackedKey);
+        }
+      }
+      for (const victim of victims) {
+        lruOrder.delete(victim);
+        yield* inner.invalidate(victim).pipe(Effect.ignore);
+      }
+    });
+
+    const retainKey = (key: string) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          activeRefs.set(key, (activeRefs.get(key) ?? 0) + 1);
+          touchKey(key);
+        }),
+        () =>
+          Effect.suspend(() => {
+            const remaining = (activeRefs.get(key) ?? 1) - 1;
+            if (remaining <= 0) {
+              activeRefs.delete(key);
+            } else {
+              activeRefs.set(key, remaining);
+            }
+            return evictIdleOverflow;
+          }),
+      );
+
+    const contextEffect = (key: string) =>
+      Effect.gen(function* () {
+        yield* retainKey(key);
+        const context = yield* inner.contextEffect(key);
+        yield* evictIdleOverflow;
+        return context;
+      });
+
+    const contextEffectOption = (key: string) =>
+      Effect.gen(function* () {
+        yield* retainKey(key);
+        return yield* inner.contextEffectOption(key);
+      });
+
+    const get = (key: string) => Layer.effectContext(contextEffect(key));
+
+    const invalidate = (key: string) =>
+      Effect.suspend(() => {
+        lruOrder.delete(key);
+        return inner.invalidate(key);
+      });
+
+    return {
+      ...inner,
+      get,
+      contextEffect,
+      contextEffectOption,
+      invalidate,
+    } satisfies LayerMap.LayerMap<
+      string,
+      WorkspaceSearchIndex,
+      WorkspaceSearchIndexCreateFailed | WorkspaceSearchIndexScanTimedOut
+    >;
+  });
+}
+
 export class WorkspaceSearchIndexMap extends LayerMap.Service<WorkspaceSearchIndexMap>()(
   "t3/workspace/WorkspaceSearchIndexMap",
   {
     lookup: layer,
     idleTimeToLive: WORKSPACE_INDEX_IDLE_TTL,
   },
-) {}
+) {
+  static override readonly layer = Layer.effect(
+    WorkspaceSearchIndexMap,
+    makeWorkspaceSearchIndexMap(),
+  );
+
+  static readonly makeLayer = (options?: WorkspaceSearchIndexMapOptions) =>
+    Layer.effect(WorkspaceSearchIndexMap, makeWorkspaceSearchIndexMap(options));
+}

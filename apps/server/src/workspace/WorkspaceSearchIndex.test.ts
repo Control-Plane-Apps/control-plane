@@ -7,7 +7,12 @@ import {
 } from "@ff-labs/fff-node";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as RcMap from "effect/RcMap";
+import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 import * as Exit from "effect/Exit";
 import { vi } from "vite-plus/test";
 
@@ -412,5 +417,144 @@ it.effect("continues whole-word searches after a filtered grep page", () =>
       expect(grep).toHaveBeenCalledTimes(2);
       expect(grep.mock.calls[1]?.[1]?.cursor).toBe(nextCursor);
     }),
+  ),
+);
+
+it.effect(
+  "evicts least-recently-used idle indexes via destroy() when exceeding WORKSPACE_INDEX_MAX_OPEN",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const created = new Map<string, ReturnType<typeof vi.fn>>();
+        vi.spyOn(FileFinder, "create").mockImplementation(({ basePath }) => {
+          const destroy = vi.fn();
+          created.set(basePath, destroy);
+          const finder = {
+            destroy,
+            waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
+            mixedSearch: vi.fn(() => ({
+              ok: true as const,
+              value: { items: [], scores: [], totalMatched: 0, totalFiles: 0 },
+            })),
+          } as unknown as FileFinder;
+          return { ok: true as const, value: finder };
+        });
+
+        const map = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
+        const total = WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_OPEN + 2;
+        const keyFor = (index: number) =>
+          WorkspaceSearchIndex.workspaceSearchIndexKey(`/workspace/lru-${index}`, "paths");
+
+        for (let index = 0; index < WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_OPEN; index += 1) {
+          yield* Effect.gen(function* () {
+            const idx = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
+            yield* idx.search("q", 1);
+          }).pipe(Effect.provide(map.get(keyFor(index))));
+        }
+
+        // Touch workspace 0 so workspace 1 and workspace 2 become the least recently used.
+        yield* Effect.gen(function* () {
+          const idx = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
+          yield* idx.search("q", 1);
+        }).pipe(Effect.provide(map.get(keyFor(0))));
+
+        for (let index = WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_OPEN; index < total; index += 1) {
+          yield* Effect.gen(function* () {
+            const idx = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
+            yield* idx.search("q", 1);
+          }).pipe(Effect.provide(map.get(keyFor(index))));
+        }
+
+        const liveKeys = Array.from(yield* RcMap.keys(map.rcMap));
+        expect(liveKeys).toHaveLength(WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_OPEN);
+        expect(liveKeys).toContain(keyFor(0));
+        expect(liveKeys).not.toContain(keyFor(1));
+        expect(liveKeys).not.toContain(keyFor(2));
+        expect(created.get("/workspace/lru-0")).not.toHaveBeenCalled();
+        expect(created.get("/workspace/lru-1")).toHaveBeenCalledTimes(1);
+        expect(created.get("/workspace/lru-2")).toHaveBeenCalledTimes(1);
+      }).pipe(Effect.provide(WorkspaceSearchIndex.WorkspaceSearchIndexMap.layer)),
+    ),
+);
+
+it.effect("does not evict actively checked-out indexes until their scope closes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const destroyed = new Map<string, ReturnType<typeof vi.fn>>();
+      vi.spyOn(FileFinder, "create").mockImplementation(({ basePath }) => {
+        const destroy = vi.fn();
+        destroyed.set(basePath, destroy);
+        const finder = {
+          destroy,
+          waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
+        } as unknown as FileFinder;
+        return { ok: true as const, value: finder };
+      });
+
+      const map = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
+      const scope0 = yield* Scope.make();
+      const scope1 = yield* Scope.make();
+      const scope2 = yield* Scope.make();
+      const k0 = WorkspaceSearchIndex.workspaceSearchIndexKey("/workspace/active-0", "paths");
+      const k1 = WorkspaceSearchIndex.workspaceSearchIndexKey("/workspace/active-1", "paths");
+      const k2 = WorkspaceSearchIndex.workspaceSearchIndexKey("/workspace/active-2", "paths");
+
+      yield* map.contextEffect(k0).pipe(Effect.provideService(Scope.Scope, scope0));
+      yield* map.contextEffect(k1).pipe(Effect.provideService(Scope.Scope, scope1));
+      yield* map.contextEffect(k2).pipe(Effect.provideService(Scope.Scope, scope2));
+
+      // All 3 are actively held, so none may be destroyed yet.
+      expect(destroyed.get("/workspace/active-0")).not.toHaveBeenCalled();
+      expect(destroyed.get("/workspace/active-1")).not.toHaveBeenCalled();
+      expect(destroyed.get("/workspace/active-2")).not.toHaveBeenCalled();
+
+      // Releasing scope0 makes k0 idle while total is 3 > maxOpen (2), so k0 is evicted immediately.
+      yield* Scope.close(scope0, Exit.void);
+      expect(destroyed.get("/workspace/active-0")).toHaveBeenCalledTimes(1);
+      expect(destroyed.get("/workspace/active-1")).not.toHaveBeenCalled();
+      expect(destroyed.get("/workspace/active-2")).not.toHaveBeenCalled();
+
+      yield* Scope.close(scope1, Exit.void);
+      yield* Scope.close(scope2, Exit.void);
+    }).pipe(Effect.provide(WorkspaceSearchIndex.WorkspaceSearchIndexMap.makeLayer({ maxOpen: 2 }))),
+  ),
+);
+
+it.effect("disposes idle indexes after WORKSPACE_INDEX_IDLE_TTL (5 minutes)", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const destroy = vi.fn();
+      vi.spyOn(FileFinder, "create").mockReturnValueOnce({
+        ok: true,
+        value: {
+          destroy,
+          waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
+          mixedSearch: vi.fn(() => ({
+            ok: true as const,
+            value: { items: [], scores: [], totalMatched: 0, totalFiles: 0 },
+          })),
+        } as unknown as FileFinder,
+      });
+
+      const map = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
+      const key = WorkspaceSearchIndex.workspaceSearchIndexKey("/workspace/ttl-test", "paths");
+      yield* Effect.gen(function* () {
+        const idx = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
+        yield* idx.search("q", 1);
+      }).pipe(Effect.provide(map.get(key)));
+
+      yield* TestClock.adjust(Duration.seconds(299));
+      yield* Effect.yieldNow;
+      expect(destroy).not.toHaveBeenCalled();
+
+      yield* TestClock.adjust(Duration.seconds(2));
+      yield* Effect.yieldNow;
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(Array.from(yield* RcMap.keys(map.rcMap))).toHaveLength(0);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(WorkspaceSearchIndex.WorkspaceSearchIndexMap.layer, TestClock.layer()),
+      ),
+    ),
   ),
 );
