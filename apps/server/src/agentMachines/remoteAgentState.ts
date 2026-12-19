@@ -16,6 +16,35 @@ import { agentPushId } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
 
+/**
+ * How far after the home reservation a legacy peer thread may have been
+ * stamped. Before linked creates kept the home time (December 17, 2026), the
+ * peer stamped its thread on receipt, a moment after the home reservation.
+ */
+export const LEGACY_PEER_CREATED_AT_WINDOW_MS = 60_000;
+
+/**
+ * Whether a peer thread's `createdAt` identifies this record's thread for a
+ * terminal Stop or Settle. A stored `peerCreatedAt` must match exactly. A
+ * record without one accepts its home time or a peer time shortly after it,
+ * never before. Anything that starts or resumes work keeps the exact check.
+ */
+export function matchesLifecyclePeerCreatedAt(
+  record: Pick<RemoteAgentRecord, "createdAt" | "peerCreatedAt">,
+  observed: string,
+): boolean {
+  if (record.peerCreatedAt != null) return observed === record.peerCreatedAt;
+  if (observed === record.createdAt) return true;
+  const home = Date.parse(record.createdAt);
+  const peer = Date.parse(observed);
+  return (
+    Number.isFinite(home) &&
+    Number.isFinite(peer) &&
+    peer >= home &&
+    peer - home <= LEGACY_PEER_CREATED_AT_WINDOW_MS
+  );
+}
+
 export const isActivePlacement = (record: RemoteAgentRecord) =>
   record.state === "open" &&
   record.endedAt === null &&
