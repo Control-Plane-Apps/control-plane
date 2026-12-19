@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { TODAY_HOME_AWAY_MS, cardAge, homeCards, showsTodayHome } from "./assistantTodayHome.logic";
+import {
+  TODAY_HOME_AWAY_MS,
+  cardAge,
+  homeCards,
+  showsEarlierChatsPill,
+  showsTodayHome,
+} from "./assistantTodayHome.logic";
 
 const item = (key: string) => ({ key });
 
@@ -70,5 +76,28 @@ describe("cardAge", () => {
     expect(cardAge("2026-12-18T11:15:00.000Z", now)).toBe("45m");
     expect(cardAge("2026-12-18T07:00:00.000Z", now)).toBe("5h");
     expect(cardAge("2026-12-16T11:00:00.000Z", now)).toBe("2d");
+  });
+});
+
+describe("showsEarlierChatsPill", () => {
+  it("shows on the empty-day welcome whenever earlier chats exist", () => {
+    expect(
+      showsEarlierChatsPill({ homeCoversChat: false, loadedMessages: 0, hasOlderTurns: true }),
+    ).toBe(true);
+  });
+
+  it("shows while the home covers a loaded conversation", () => {
+    expect(
+      showsEarlierChatsPill({ homeCoversChat: true, loadedMessages: 4, hasOlderTurns: false }),
+    ).toBe(true);
+  });
+
+  it("hides with no earlier chats, or once the conversation is on screen", () => {
+    expect(
+      showsEarlierChatsPill({ homeCoversChat: false, loadedMessages: 0, hasOlderTurns: false }),
+    ).toBe(false);
+    expect(
+      showsEarlierChatsPill({ homeCoversChat: false, loadedMessages: 4, hasOlderTurns: true }),
+    ).toBe(false);
   });
 });
