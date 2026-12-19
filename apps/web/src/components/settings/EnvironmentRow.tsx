@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { cn } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
+import { useSettingsSearchTarget } from "./settingsLayout";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 
 export function formatDesktopSshTarget(target: DesktopSshEnvironmentTarget): string {
@@ -37,6 +38,7 @@ export function environmentTransportLabel(environment: EnvironmentPresentation):
  * uses this so the lists share one rhythm.
  */
 export function EnvironmentRow({
+  targetId,
   kind,
   label,
   subtitle,
@@ -45,6 +47,7 @@ export function EnvironmentRow({
   className,
   children,
 }: {
+  readonly targetId?: string;
   readonly kind: EnvironmentMachineKind;
   readonly label: string;
   readonly subtitle: ReactNode;
@@ -54,8 +57,12 @@ export function EnvironmentRow({
   readonly className?: string;
   readonly children?: ReactNode;
 }) {
+  const targetRef = useSettingsSearchTarget<HTMLDivElement>(targetId);
   return (
     <div
+      ref={targetRef}
+      id={targetId}
+      tabIndex={targetId ? -1 : undefined}
       className={cn(
         "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-2.5 sm:px-4",
         dimmed && "opacity-60",

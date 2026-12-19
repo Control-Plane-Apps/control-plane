@@ -13,7 +13,8 @@ import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { shortcutLabelForCommand } from "../../keybindings";
 import { cn } from "../../lib/utils";
-import { useEnvironments } from "../../state/environments";
+import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { useActiveEnvironmentId } from "../../state/entities";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import {
   SidebarFooter,
@@ -28,6 +29,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "../ui/menu";
+import { MachinesShortcut } from "./MachinesShortcut";
 import { ProviderUsageShortcut } from "./ProviderUsageShortcut";
 import { SidebarNoticeStack } from "./SidebarNoticeStack";
 import { SidebarProviderUpdatePrompt } from "./SidebarProviderUpdatePrompt";
@@ -118,6 +120,14 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
               : null,
   });
   const { environments } = useEnvironments();
+  const primaryId = usePrimaryEnvironmentId();
+  const activeId = useActiveEnvironmentId();
+  const fleetHost =
+    environments.find((env) => env.environmentId === primaryId) ??
+    environments.find(
+      (env) => env.environmentId === activeId && env.connection.phase === "connected",
+    ) ??
+    environments.find((env) => env.connection.phase === "connected");
   // The page reads every connected server, so one of them offering pull requests is enough for
   // the link to lead somewhere.
   const pullRequestsSupported = environments.some(
@@ -174,6 +184,21 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
       )}
       <SidebarMenuItem aria-hidden className="flex-1" />
       <SidebarUpdatePill />
+      {fleetHost && (
+        <MachinesShortcut
+          key={fleetHost.environmentId}
+          environment={fleetHost}
+          onSelect={(id) => {
+            closeMobileSidebar();
+            void navigate({
+              to: "/settings/connections",
+              search: { machine: fleetHost.environmentId, project: undefined, checkout: undefined },
+              hash: "agent-machines/" + id,
+              hashScrollIntoView: false,
+            });
+          }}
+        />
+      )}
       <ProviderUsageShortcut />
       <SidebarMenuItem>
         <Menu>

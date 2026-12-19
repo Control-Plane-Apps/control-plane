@@ -107,6 +107,7 @@ vi.mock("effect/Effect", async (original) => {
 
 vi.mock("../projectOrderOverrides", () => ({ useProjectsWithOrderOverrides: () => projects }));
 vi.mock("../state/entities", () => ({
+  useActiveEnvironmentId: () => "home",
   useThreadShells: () => threads,
   useShellCachesSettled: () => false,
   useAllEnvironmentProjectSnapshotsReady: () => false,
