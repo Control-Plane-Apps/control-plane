@@ -53,11 +53,6 @@
   font-weight: 600;
 }
 
-:is(.workbench-sidebar-title, .workbench-sidebar-project-title)[data-state="failed"] {
-  color: var(--bad-text);
-  font-weight: 500;
-}
-
 .workbench-working-dot,
 .workbench-finished-dot {
   width: calc(6px * var(--ui-scale));
@@ -84,8 +79,10 @@
   }
 }
 
-/* The Assistant's count reads like every other row count. */
-.workbench-sidebar-assistant-count {
+/* Trailing row counts (Assistant, Tasks) end on the same far-right edge as
+   the state dots: no box around the digits, so they sit flush right. */
+.workbench-sidebar-assistant-count,
+:is(a, button) > .workbench-sidebar-row-count:last-child {
   min-width: 0;
   padding-inline: 0;
 }

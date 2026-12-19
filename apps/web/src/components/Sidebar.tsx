@@ -1603,12 +1603,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
             </span>
           )}
           {trailingIndicators}
-          {titleState === "finished" && (
-            <span
-              aria-hidden
-              className="size-[calc(6px*var(--ui-scale))] shrink-0 rounded-full bg-primary"
-            />
-          )}
         </div>
       </li>
     );
