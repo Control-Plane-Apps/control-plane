@@ -7,8 +7,10 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  LEGACY_PEER_CREATED_AT_WINDOW_MS,
   REMOTE_START_GRACE_MS,
   judgeRequest,
+  matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
   remoteResultText,
@@ -343,5 +345,35 @@ describe("remoteStartFailureDetail", () => {
     expect(detail([failed(null), failed("req"), failed({ requestId: "other" })])).toBeNull();
     expect(detail([failed({ requestId: "req", detail: "" })])).toBeNull();
     expect(detail([failed({ requestId: "req", detail: 42 })])).toBeNull();
+  });
+});
+
+describe("matchesLifecyclePeerCreatedAt", () => {
+  const home = "2026-12-15T04:08:23.148Z";
+  const at = (ms: number) => new Date(Date.parse(home) + ms).toISOString();
+
+  it("accepts a legacy peer thread stamped at or shortly after the home reservation", () => {
+    const legacy = { createdAt: home };
+    expect(matchesLifecyclePeerCreatedAt(legacy, home)).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, "2026-12-15T04:08:23.648Z")).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(2_700))).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(LEGACY_PEER_CREATED_AT_WINDOW_MS))).toBe(true);
+  });
+
+  it("refuses a legacy peer thread stamped before home or far after it", () => {
+    const legacy = { createdAt: home, peerCreatedAt: undefined };
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(-1))).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(LEGACY_PEER_CREATED_AT_WINDOW_MS + 1))).toBe(
+      false,
+    );
+    expect(matchesLifecyclePeerCreatedAt(legacy, "not-a-date")).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt({ createdAt: "not-a-date" }, at(10))).toBe(false);
+  });
+
+  it("requires an exact match once peerCreatedAt is stored", () => {
+    const verified = { createdAt: home, peerCreatedAt: at(500) };
+    expect(matchesLifecyclePeerCreatedAt(verified, at(500))).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(verified, at(501))).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt(verified, home)).toBe(false);
   });
 });

@@ -2750,6 +2750,131 @@ describe("remote lifecycle identity", () => {
     }),
   );
 
+  it.effect("settles a legacy held agent whose peer thread was stamped just after home", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          // Before peerCreatedAt was stored, the peer stamped its own thread a moment later.
+          const peerCreatedAt = "1970-01-01T00:00:00.500Z";
+          const held = (threadId: string) => ({
+            threadId,
+            waitId: `${threadId}:1797535813082`,
+            lastPhase: "stale" as const,
+          });
+          const settled = makeRecord(held("legacy-settled"));
+          expect(settled.peerCreatedAt).toBeUndefined();
+          yield* store.put(settled);
+          peer.threads.set(
+            settled.threadId,
+            makePeerThread(settled.threadId, {
+              createdAt: peerCreatedAt,
+              settledAt: TEST_NOW,
+              settledOverride: "settled",
+            }),
+          );
+          yield* remote.settle(settled, { archive: false });
+          expect(peer.commands).toEqual([]);
+          const after = Option.getOrThrow(yield* store.get(settled.threadId));
+          expect(after).toMatchObject({ state: "settled", waitId: null });
+          // The home identity is unchanged so existing bindings keep matching.
+          expect(after.peerCreatedAt).toBeUndefined();
+
+          // Idle but open on its machine: the settle command names the peer's own time.
+          const open = makeRecord(held("legacy-open"));
+          yield* store.put(open);
+          peer.threads.set(
+            open.threadId,
+            makePeerThread(open.threadId, { createdAt: peerCreatedAt }),
+          );
+          yield* remote.settle(open, { archive: false });
+          expect(peer.commands).toMatchObject([
+            {
+              type: "thread.settle",
+              threadId: "legacy-open",
+              agentLifecycle: { createdAt: peerCreatedAt },
+            },
+          ]);
+          expect(Option.getOrThrow(yield* store.get(open.threadId)).state).toBe("settled");
+        }),
+      );
+    }),
+  );
+
+  for (const [name, overrides, peerCreatedAt] of [
+    ["a legacy peer thread stamped long after home", {}, "1970-01-01T00:02:00.000Z"],
+    ["a legacy peer thread stamped before home", {}, "1969-12-31T23:59:59.500Z"],
+    [
+      "a near miss of a stored peerCreatedAt",
+      { peerCreatedAt: "1970-01-01T00:00:00.400Z" },
+      "1970-01-01T00:00:00.500Z",
+    ],
+  ] as const) {
+    it.effect(`refuses to settle ${name}`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness();
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const record = makeRecord({
+              ...overrides,
+              waitId: "remote-1:1797535813082",
+              lastPhase: "stale",
+            });
+            yield* store.put(record);
+            peer.threads.set(
+              record.threadId,
+              makePeerThread(record.threadId, {
+                createdAt: peerCreatedAt,
+                settledAt: TEST_NOW,
+                settledOverride: "settled",
+              }),
+            );
+            const error = yield* Effect.flip(remote.settle(record, { archive: false }));
+            expect(error.detail).toBe("The linked agent is busy or on hold.");
+            expect(Option.getOrThrow(yield* store.get(record.threadId))).toEqual(record);
+            expect(peer.commands).toEqual([]);
+          }),
+        );
+      }),
+    );
+  }
+
+  it.effect("settles a held agent whose stored peerCreatedAt matches exactly", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const peerCreatedAt = "1970-01-01T00:00:00.500Z";
+          const record = makeRecord({
+            peerCreatedAt,
+            waitId: "remote-1:1797535813082",
+            lastPhase: "stale",
+          });
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { createdAt: peerCreatedAt }),
+          );
+          yield* remote.settle(record, { archive: false });
+          expect(peer.commands).toMatchObject([
+            { type: "thread.settle", agentLifecycle: { createdAt: peerCreatedAt } },
+          ]);
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+            state: "settled",
+            waitId: null,
+            peerCreatedAt,
+          });
+        }),
+      );
+    }),
+  );
+
   it.effect("refuses a recreated linked worker before issuing a command", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

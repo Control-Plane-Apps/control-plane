@@ -47,6 +47,7 @@ import {
   isActiveManager,
   isActivePlacement,
   isThreadBusy,
+  matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
   type PeerThreadView,
@@ -1522,6 +1523,9 @@ const make = Effect.gen(function* () {
     if (options.oneOffOnly && record.manager)
       return yield* new RemoteAgentError({ detail: "Only the coordinator can manage this role." });
     let reconcileArchive = false;
+    // A legacy record's peer thread carries its own creation time. Lifecycle
+    // commands must name that time; the record's identity stays unchanged.
+    let observedPeerCreatedAt: string | undefined;
     // The registry owns lineage. The peer owns current pins and live requests.
     if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
       const shell = yield* machines
@@ -1542,7 +1546,7 @@ const make = Effect.gen(function* () {
         reconcileArchive = true;
       } else if (
         !thread ||
-        thread.createdAt !== (record.peerCreatedAt ?? record.createdAt) ||
+        !matchesLifecyclePeerCreatedAt(record, thread.createdAt) ||
         !project ||
         thread.archivedAt !== null ||
         thread.pinnedAt != null ||
@@ -1551,6 +1555,7 @@ const make = Effect.gen(function* () {
         return yield* new RemoteAgentError({
           detail: "This is no longer a managed one-off agent.",
         });
+      if (thread && !reconcileArchive) observedPeerCreatedAt = thread.createdAt;
       if (
         settling &&
         thread &&
@@ -1594,7 +1599,7 @@ const make = Effect.gen(function* () {
       if (
         !thread ||
         thread.projectId !== current.peerProjectId ||
-        thread.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
+        !matchesLifecyclePeerCreatedAt(current, thread.createdAt) ||
         thread.archivedAt !== null ||
         isThreadBusy(thread) ||
         thread.latestTurn?.state === "running" ||
@@ -1602,10 +1607,17 @@ const make = Effect.gen(function* () {
       )
         return yield* new RemoteAgentError({ detail: "The linked agent is busy or on hold." });
       peerSettled = thread.settledAt !== null;
+      observedPeerCreatedAt = thread.createdAt;
     }
     if (reconcileArchive && current.stoppingAt !== record.stoppingAt)
       return yield* lostError(record);
-    return { current, reconcileArchive, peerSettled };
+    const lifecycle =
+      current.peerCreatedAt == null &&
+      observedPeerCreatedAt !== undefined &&
+      observedPeerCreatedAt !== current.createdAt
+        ? { ...current, peerCreatedAt: observedPeerCreatedAt }
+        : current;
+    return { current, lifecycle, reconcileArchive, peerSettled };
   });
 
   const sendLifecycle = (
@@ -2514,7 +2526,7 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(
           record.threadId,
           lifecycleTarget(record, options, false).pipe(
-            Effect.flatMap(({ current, reconcileArchive }) => {
+            Effect.flatMap(({ current, lifecycle, reconcileArchive }) => {
               if (reconcileArchive)
                 return Effect.gen(function* () {
                   yield* sendLifecycle(
@@ -2543,7 +2555,7 @@ const make = Effect.gen(function* () {
                     .pipe(Effect.mapError(storeFailed));
                   return { stopped: true, archived: true };
                 });
-              return stop(current, options).pipe(
+              return stop(lifecycle, options).pipe(
                 Effect.catch((error) =>
                   retireRefused(current, error).pipe(Effect.as({ stopped: true, archived: false })),
                 ),
@@ -2559,8 +2571,8 @@ const make = Effect.gen(function* () {
           record.threadId,
           clearSettledStop(record).pipe(
             Effect.andThen(lifecycleTarget(record, options, true)),
-            Effect.flatMap(({ current, peerSettled }) =>
-              settle(current, options, peerSettled).pipe(
+            Effect.flatMap(({ current, lifecycle, peerSettled }) =>
+              settle(lifecycle, options, peerSettled).pipe(
                 Effect.catch((error) =>
                   retireRefused(current, error).pipe(Effect.as({ archived: false })),
                 ),
