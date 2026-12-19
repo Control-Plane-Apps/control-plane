@@ -1940,6 +1940,10 @@ describe("reconcileMountedTerminalThreadIds", () => {
     ).toEqual(["thread-b", "thread-c", "thread-a"]);
   });
 
+  it("caps hidden mounted terminal drawers to 3 background threads by default", () => {
+    expect(MAX_HIDDEN_MOUNTED_TERMINAL_THREADS).toBe(3);
+  });
+
   it("drops closed threads and enforces the hidden mounted cap", () => {
     const ids = Array.from(
       { length: MAX_HIDDEN_MOUNTED_TERMINAL_THREADS + 2 },

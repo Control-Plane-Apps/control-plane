@@ -10,7 +10,12 @@ import {
 } from "@t3tools/client-runtime/state/terminal";
 
 import { writeTerminalOutputUpdate } from "../../components/ThreadTerminalDrawer";
-import { GHOSTTY_CELL_WIDE, GhosttyTerminalCore, ghosttyCellText } from "./core";
+import {
+  GHOSTTY_CELL_WIDE,
+  GhosttyTerminalCore,
+  ghosttyCellText,
+  MAX_SCROLLBACK_ROWS,
+} from "./core";
 import { loadGhosttyRuntime } from "./runtime";
 
 vi.mock("./vendor/ghostty-vt.wasm?url", async () => ({
@@ -376,5 +381,58 @@ describe("GhosttyTerminalCore snapshots", () => {
     writeTerminalOutputUpdate(core, reattached);
     reference.resetAndWrite("hello");
     expect(core.snapshot()).toEqual(reference.snapshot());
+  });
+
+  it("caps per-terminal scrollback at 2,500 rows", () => {
+    expect(MAX_SCROLLBACK_ROWS).toBe(2_500);
+  });
+
+  it("drops the shared GhosttyRuntime singleton when all active terminals dispose so linear memory resets", async () => {
+    const first = await createCore();
+    const firstRuntime = await loadGhosttyRuntime();
+    expect(firstRuntime.activeTerminalCount).toBe(1);
+
+    // A second concurrent terminal shares the same runtime instance.
+    const second = await createCore();
+    expect(await loadGhosttyRuntime()).toBe(firstRuntime);
+    expect(firstRuntime.activeTerminalCount).toBe(2);
+
+    // Grow the shared WASM heap by writing substantial scrollback to both terminals.
+    const chunk = ("x".repeat(78) + "\r\n").repeat(200);
+    for (let i = 0; i < 40; i += 1) {
+      first.write(chunk);
+      second.write(chunk);
+    }
+    const grownBytes = firstRuntime.memory.buffer.byteLength;
+    expect(grownBytes).toBeGreaterThan(2 * 1024 * 1024);
+
+    // Disposing only one terminal keeps the shared runtime alive for the remaining terminal.
+    first.dispose();
+    expect(firstRuntime.activeTerminalCount).toBe(1);
+    expect(await loadGhosttyRuntime()).toBe(firstRuntime);
+
+    // Disposing the last active terminal releases the singleton reference so a fresh
+    // WebAssembly.Instance with minimal initial linear memory is created next time.
+    second.dispose();
+    expect(firstRuntime.activeTerminalCount).toBe(0);
+
+    const third = await createCore();
+    const freshRuntime = await loadGhosttyRuntime();
+    expect(freshRuntime).not.toBe(firstRuntime);
+    expect(freshRuntime.activeTerminalCount).toBe(1);
+    expect(freshRuntime.memory.buffer.byteLength).toBeLessThan(grownBytes);
+    third.dispose();
+    expect(freshRuntime.activeTerminalCount).toBe(0);
+  });
+
+  it("keeps the shared runtime intact across concurrent terminal creations when one disposes early", async () => {
+    const [a, b] = await Promise.all([createCore(), createCore()]);
+    const runtime = await loadGhosttyRuntime();
+    expect(runtime.activeTerminalCount).toBe(2);
+    a.dispose();
+    expect(runtime.activeTerminalCount).toBe(1);
+    expect(await loadGhosttyRuntime()).toBe(runtime);
+    b.dispose();
+    expect(runtime.activeTerminalCount).toBe(0);
   });
 });

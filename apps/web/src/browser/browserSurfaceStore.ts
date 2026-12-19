@@ -32,6 +32,7 @@ export interface BrowserSurfaceContentPresentation {
 interface BrowserSurfaceStoreState {
   readonly activityByTabId: Record<string, number>;
   readonly byTabId: Record<string, BrowserSurfacePresentation>;
+  readonly lastActiveAtByTabId: Record<string, number>;
   readonly acquireActivity: (tabId: string) => () => void;
   readonly claim: (tabId: string, owner: symbol, fitSourceContent: boolean) => void;
   readonly present: (
@@ -71,15 +72,28 @@ const rectEquals = (left: BrowserSurfaceRect | null, right: BrowserSurfaceRect):
   left.width === right.width &&
   left.height === right.height;
 
+let lastActivityTimestamp = 0;
+
+function nextActivityTimestamp(): number {
+  lastActivityTimestamp = Math.max(Date.now(), lastActivityTimestamp + 1);
+  return lastActivityTimestamp;
+}
+
 export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) => ({
   activityByTabId: {},
   byTabId: {},
+  lastActiveAtByTabId: {},
   acquireActivity: (tabId) => {
     let released = false;
+    const touchedAt = nextActivityTimestamp();
     set((state) => ({
       activityByTabId: {
         ...state.activityByTabId,
         [tabId]: (state.activityByTabId[tabId] ?? 0) + 1,
+      },
+      lastActiveAtByTabId: {
+        ...state.lastActiveAtByTabId,
+        [tabId]: touchedAt,
       },
     }));
     return () => {
@@ -128,11 +142,20 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
       ) {
         return state;
       }
+      const becameVisible = visible && !current.visible;
       return {
         byTabId: {
           ...state.byTabId,
           [tabId]: { ...current, rect, visible, cornerRadius, zIndex, updatedAt: Date.now() },
         },
+        ...(becameVisible
+          ? {
+              lastActiveAtByTabId: {
+                ...state.lastActiveAtByTabId,
+                [tabId]: nextActivityTimestamp(),
+              },
+            }
+          : {}),
       };
     }),
   presentContent: (tabId, content) =>
@@ -200,6 +223,14 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
             owner: null,
           },
         },
+        ...(current.visible
+          ? {
+              lastActiveAtByTabId: {
+                ...state.lastActiveAtByTabId,
+                [tabId]: nextActivityTimestamp(),
+              },
+            }
+          : {}),
       };
     }),
 }));
