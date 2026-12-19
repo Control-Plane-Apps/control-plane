@@ -88,6 +88,10 @@ export function decideInitialLaunch(input: {
 // budget runs inside the existing launch cap and does not reset on route churn.
 export const LAUNCH_CACHE_BUDGET_MS = 250;
 
+export const LaunchFeedReady = createContext<
+  ((environmentId: string, threadId: string) => void) | null
+>(null);
+
 export function launchThread(url: string | null) {
   const match = url?.match(
     /^t3code(?:-dev|-preview)?:\/\/threads\/([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/,

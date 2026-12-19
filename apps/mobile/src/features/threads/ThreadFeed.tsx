@@ -1,3 +1,4 @@
+import { LaunchFeedReady } from "../../lib/initialLaunchIntent";
 import { AssistantLinkedBrief } from "../assistant/AssistantLinkedBrief";
 import { ChatLoadingLines } from "../connection/ChatLoadingLines";
 import type { ChatLoadingLinesVariant } from "../connection/chatLoadingPresentation";
@@ -2849,6 +2850,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     hasListHeader,
     listHeaderVisible,
   });
+  const launchFeedReady = useContext(LaunchFeedReady);
+  useEffect(() => {
+    if (!showFillSkeleton) launchFeedReady?.(props.environmentId, props.threadId);
+  }, [launchFeedReady, showFillSkeleton, props.environmentId, props.threadId]);
   const handleListLoad = useCallback(() => {
     const state = props.listRef.current?.getState();
     const fits =
