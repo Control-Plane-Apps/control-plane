@@ -32,6 +32,8 @@ const DEFAULT_MAX_AGE_MS = 14 * DAY_MS;
 const DEFAULT_RETENTION_CHECK_INTERVAL_MS = 5 * 60 * 1_000;
 const DEFAULT_MAX_BUFFERED_BYTES = MEBIBYTE;
 const DEFAULT_MAX_BUFFERED_RECORDS = 512;
+const DEFAULT_MAX_OPEN_SINKS = 64;
+const DEFAULT_SINK_IDLE_TTL_MS = 15 * 60 * 1_000;
 const MAX_RECORD_CHARACTERS = 64 * 1024;
 const MAX_RECORD_FIELDS = 1_024;
 const MAX_RECORD_DEPTH = 16;
@@ -72,6 +74,7 @@ export interface EventNdjsonLogger {
 export interface EventNdjsonLogStore {
   readonly filePath: string;
   readonly logger: (stream: EventNdjsonStream) => EventNdjsonLogger;
+  readonly closeThread: (threadId: ThreadId | null) => Effect.Effect<void>;
   readonly close: () => Effect.Effect<void>;
 }
 
@@ -84,6 +87,8 @@ export interface EventNdjsonLogStoreOptions {
   readonly retentionCheckIntervalMs?: number;
   readonly maxBufferedBytes?: number;
   readonly maxBufferedRecords?: number;
+  readonly maxOpenSinks?: number;
+  readonly sinkIdleTtlMs?: number;
   readonly attribution?: ResourceAttribution["Service"];
 }
 
@@ -130,6 +135,8 @@ interface ResolvedOptions {
   readonly retentionCheckIntervalMs: number;
   readonly maxBufferedBytes: number;
   readonly maxBufferedRecords: number;
+  readonly maxOpenSinks: number;
+  readonly sinkIdleTtlMs: number;
   readonly attribution: ResourceAttribution["Service"] | undefined;
 }
 
@@ -140,10 +147,15 @@ export interface PendingRecord {
   readonly bytes: number;
 }
 
+interface SinkEntry {
+  readonly sink: RotatingFileSink;
+  readonly lastUsedAt: number;
+}
+
 interface StoreState {
   readonly pending: Array<PendingRecord>;
   readonly pendingBytes: number;
-  readonly sinks: ReadonlyMap<string, RotatingFileSink>;
+  readonly sinks: ReadonlyMap<string, SinkEntry>;
   readonly flushScheduled: boolean;
   readonly closed: boolean;
   readonly lastRetentionAt: number;
@@ -501,6 +513,8 @@ function resolveOptions(
       options.retentionCheckIntervalMs ?? DEFAULT_RETENTION_CHECK_INTERVAL_MS,
     maxBufferedBytes: options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES,
     maxBufferedRecords: options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS,
+    maxOpenSinks: options.maxOpenSinks ?? DEFAULT_MAX_OPEN_SINKS,
+    sinkIdleTtlMs: options.sinkIdleTtlMs ?? DEFAULT_SINK_IDLE_TTL_MS,
     attribution: options.attribution,
   } satisfies ResolvedOptions;
 
@@ -513,6 +527,8 @@ function resolveOptions(
     ["retentionCheckIntervalMs", resolved.retentionCheckIntervalMs, 1],
     ["maxBufferedBytes", resolved.maxBufferedBytes, 1],
     ["maxBufferedRecords", resolved.maxBufferedRecords, 1],
+    ["maxOpenSinks", resolved.maxOpenSinks, 1],
+    ["sinkIdleTtlMs", resolved.sinkIdleTtlMs, 1],
   ] as const;
 
   for (const [option, value, minimum] of validations) {
@@ -551,7 +567,8 @@ function drainPending(input: {
 
   for (const [threadSegment, records] of recordsBySegment) {
     const filePath = providerLogPath(input.directory, input.filePrefix, threadSegment);
-    let sink = sinks.get(threadSegment);
+    const existingEntry = sinks.get(threadSegment);
+    let sink = existingEntry?.sink;
     if (!sink) {
       try {
         sink = new RotatingFileSink({
@@ -560,12 +577,13 @@ function drainPending(input: {
           maxFiles: input.options.maxFiles,
           throwOnError: true,
         });
-        sinks.set(threadSegment, sink);
       } catch (cause) {
         failures.push({ filePath, cause });
         continue;
       }
     }
+    sinks.delete(threadSegment);
+    sinks.set(threadSegment, { sink, lastUsedAt: input.now });
 
     try {
       writeBatchedMessages(sink, records, input.options.maxBytes, (writtenRecords) => {
@@ -583,6 +601,21 @@ function drainPending(input: {
     } catch (cause) {
       sinks.delete(threadSegment);
       failures.push({ filePath, cause });
+    }
+  }
+
+  if (input.close) {
+    sinks.clear();
+  } else {
+    for (const [threadSegment, entry] of sinks) {
+      if (input.now - entry.lastUsedAt >= input.options.sinkIdleTtlMs) {
+        sinks.delete(threadSegment);
+      }
+    }
+    while (sinks.size > input.options.maxOpenSinks) {
+      const oldest = sinks.keys().next();
+      if (oldest.done) break;
+      sinks.delete(oldest.value);
     }
   }
 
@@ -729,6 +762,38 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     );
   });
 
+  const closeThread = Effect.fnUntraced(function* (threadId: ThreadId | null) {
+    const threadSegment = resolveThreadSegment(threadId);
+    const hasPendingForThread = yield* SynchronizedRef.modify(stateRef, (state) => {
+      if (state.closed) {
+        return [false, state] as const;
+      }
+      if (state.pending.some((record) => record.threadSegment === threadSegment)) {
+        return [true, state] as const;
+      }
+      if (!state.sinks.has(threadSegment)) {
+        return [false, state] as const;
+      }
+      const sinks = new Map(state.sinks);
+      sinks.delete(threadSegment);
+      return [false, { ...state, sinks }] as const;
+    });
+    if (!hasPendingForThread) return;
+    yield* flush(false, false);
+    yield* SynchronizedRef.update(stateRef, (state) => {
+      if (
+        state.closed ||
+        !state.sinks.has(threadSegment) ||
+        state.pending.some((record) => record.threadSegment === threadSegment)
+      ) {
+        return state;
+      }
+      const sinks = new Map(state.sinks);
+      sinks.delete(threadSegment);
+      return { ...state, sinks };
+    });
+  });
+
   const close = Effect.fnUntraced(function* () {
     yield* flush(false, true);
     yield* Scope.close(timerScope, Exit.void);
@@ -786,7 +851,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     return view;
   };
 
-  return { filePath, logger, close } satisfies EventNdjsonLogStore;
+  return { filePath, logger, closeThread, close } satisfies EventNdjsonLogStore;
 });
 
 export const makeEventNdjsonLogger = Effect.fnUntraced(function* (
