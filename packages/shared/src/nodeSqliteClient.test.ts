@@ -44,6 +44,29 @@ layer("NodeSqliteClient", (it) => {
   );
 });
 
+it.layer(SqliteClient.layerMemory())("NodeSqliteClient incremental vacuum", (it) => {
+  it.effect("PRAGMA incremental_vacuum frees every free page, not just one", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const pragma = (name: string) =>
+        sql
+          .unsafe<Record<string, number>>(`PRAGMA ${name}`)
+          .pipe(Effect.map((rows) => Number(Object.values(rows[0] ?? {})[0] ?? 0)));
+
+      yield* sql.unsafe("PRAGMA auto_vacuum = INCREMENTAL");
+      yield* sql`CREATE TABLE blobs(id INTEGER PRIMARY KEY, body TEXT NOT NULL)`;
+      for (let i = 0; i < 200; i += 1) {
+        yield* sql`INSERT INTO blobs(body) VALUES (${"x".repeat(8_000)})`;
+      }
+      yield* sql`DELETE FROM blobs`;
+      assert.isAbove(yield* pragma("freelist_count"), 100);
+
+      yield* sql.unsafe("PRAGMA incremental_vacuum");
+      assert.equal(yield* pragma("freelist_count"), 0);
+    }),
+  );
+});
+
 it.effect("returns a typed failure when the database cannot be opened", () =>
   Effect.gen(function* () {
     const error = yield* Effect.flip(

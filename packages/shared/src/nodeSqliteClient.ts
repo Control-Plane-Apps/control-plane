@@ -123,13 +123,17 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       }).pipe(Effect.orDie),
     );
 
+    const INCREMENTAL_VACUUM_PATTERN = /^\s*PRAGMA\s+(?:[\w"]+\.)?incremental_vacuum\b/i;
     const statementReaderCache = new WeakMap<NodeSqlite.StatementSync, boolean>();
     const hasRows = (statement: NodeSqlite.StatementSync): boolean => {
       const cached = statementReaderCache.get(statement);
       if (cached !== undefined) {
         return cached;
       }
-      const value = statement.columns().length > 0;
+      // PRAGMA incremental_vacuum has no result columns but frees one page per
+      // step, so run() (a single step) would free a single page. Step it to the end.
+      const value =
+        statement.columns().length > 0 || INCREMENTAL_VACUUM_PATTERN.test(statement.sourceSQL);
       statementReaderCache.set(statement, value);
       return value;
     };

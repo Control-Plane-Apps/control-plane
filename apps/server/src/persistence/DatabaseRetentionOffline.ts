@@ -284,6 +284,7 @@ export const runOfflinePrune = (input: {
         ...(input.now === undefined ? {} : { now: input.now }),
         policyOverride,
         offline: true,
+        forceFullVacuum: true,
       });
       if (reclaimed.skippedReason === null) {
         addDeletedRows(deletedRows, reclaimed.deletedRows);
