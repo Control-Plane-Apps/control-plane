@@ -226,6 +226,61 @@ const reply = {
 };
 
 describe("AssistantNeedsYou", () => {
+  it.effect("reads local boards without loading the full shell snapshot", () =>
+    run(
+      Effect.gen(function* () {
+        const worker = ThreadId.make("acme-worker");
+        yield* dispatch({
+          type: "thread.create",
+          commandId: cid(),
+          threadId: worker,
+          projectId: ACME,
+          title: "Worker",
+          modelSelection: { instanceId: CODEX, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: AT,
+        });
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          change: {
+            kind: "upsert",
+            id: QUESTION.id,
+            title: QUESTION.title,
+            state: QUESTION.state,
+            summary: QUESTION.summary,
+            question: QUESTION.decision!.question,
+            recommendation: QUESTION.decision!.recommendation,
+            answer: "Proceed",
+            agents: [ACME_COORD, worker],
+          },
+          createdAt: AT,
+        });
+        yield* dispatch({ type: "thread.archive", commandId: cid(), threadId: worker });
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const expectedSequence = (yield* snapshots.getSnapshotSequence()).snapshotSequence;
+        const service = yield* make.pipe(
+          Effect.provideService(ProjectionSnapshotQuery, {
+            ...snapshots,
+            getShellSnapshot: () => Effect.die(new Error("full shell snapshot read")),
+          }),
+        );
+        const result = yield* service.read;
+        const local = result.boards?.find((board) => board.environmentId === SELF);
+        // Archived agents get no title, matching the shell snapshot's active threads.
+        expect(local?.agentTitles).toEqual({ [ACME_COORD]: "Acme" });
+        expect(result.machines.find((m) => m.environmentId === SELF)?.snapshotSequence).toBe(
+          expectedSequence,
+        );
+        expect(result.items.map((item) => item.environmentId)).toContain(SELF);
+      }),
+    ),
+  );
   it.effect("aggregates a server-only Project and keeps identical local IDs separate", () =>
     run(
       Effect.gen(function* () {

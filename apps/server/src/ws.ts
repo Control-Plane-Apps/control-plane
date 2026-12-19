@@ -114,6 +114,10 @@ import {
 import { makeThreadLiveEventCoalescer } from "./orchestration/ThreadLiveEventCoalescer.ts";
 import { makeLiveStreamBudget, type RetainedLiveItem } from "./orchestration/LiveStreamBudget.ts";
 import {
+  batchShellLiveQueue,
+  makeUnchangedThreadFilter,
+} from "./orchestration/ShellLiveBatches.ts";
+import {
   cleanupFailedUploadedAttachments,
   normalizeDispatchCommand,
 } from "./orchestration/Normalizer.ts";
@@ -1102,6 +1106,21 @@ const makeWsRpcLayer = (
       // traffic so it can't serialize the shell stream behind per-event DB reads.
       const SHELL_COALESCE_WINDOW = Duration.millis(50);
       const SHELL_COALESCE_MAX_CHUNK = 512;
+      // A streaming thread changes its shell on every delta. Send it at most
+      // about 4 times a second per subscription; the last change still goes out.
+      const SHELL_THREAD_THROTTLE_WINDOW = Duration.millis(250);
+      const SHELL_UNTHROTTLED_THREAD_EVENTS: ReadonlySet<string> = new Set([
+        "thread.created",
+        "thread.deleted",
+        "thread.archived",
+        "thread.unarchived",
+      ]);
+      const shellThrottleKey = ({ value }: RetainedLiveItem<ShellLiveInput>) =>
+        value.kind === "event" &&
+        value.event.aggregateKind === "thread" &&
+        !SHELL_UNTHROTTLED_THREAD_EVENTS.has(value.event.type)
+          ? value.event.aggregateId
+          : undefined;
       const coalesceShellStream = <E, R>(
         stream: Stream.Stream<OrchestrationEvent, E, R>,
       ): Stream.Stream<OrchestrationShellStreamEvent, E, R> =>
@@ -2195,18 +2214,24 @@ const makeWsRpcLayer = (
                 ),
                 { startImmediately: true },
               );
+              const skipUnchangedThreads = makeUnchangedThreadFilter();
               const coalesceRetainedInputs = (
                 items: ReadonlyArray<RetainedLiveItem<ShellLiveInput>>,
               ) =>
                 coalesceShellLiveInputs(items.map((item) => item.value)).pipe(
+                  Effect.map(skipUnchangedThreads),
                   Effect.flatMap((output) => liveBudget.replace(items, output)),
                 );
               // Range views read tasks from this shell: roll expired commitments
               // first. The live buffer is attached, so a pass that outlasts the
               // short wait still reaches the client as task updates.
               if (Option.isSome(commitmentRollover)) yield* commitmentRollover.value.beforeRead;
-              const bufferedLiveStream = Stream.fromQueue(liveBuffer).pipe(
-                Stream.groupedWithin(SHELL_COALESCE_MAX_CHUNK, SHELL_COALESCE_WINDOW),
+              const bufferedLiveStream = batchShellLiveQueue(liveBuffer, {
+                maxItems: SHELL_COALESCE_MAX_CHUNK,
+                window: SHELL_COALESCE_WINDOW,
+                throttleWindow: SHELL_THREAD_THROTTLE_WINDOW,
+                throttleKey: shellThrottleKey,
+              }).pipe(
                 Stream.mapEffect(coalesceRetainedInputs),
                 Stream.flatMap((items) => Stream.fromIterable(items)),
               );

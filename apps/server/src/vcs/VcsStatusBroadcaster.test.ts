@@ -1027,4 +1027,99 @@ describe("VcsStatusBroadcaster", () => {
       assert.isTrue(Option.isSome(yield* Deferred.poll(remoteInterrupted)));
     }).pipe(Effect.provide(testLayer));
   });
+  it.live("caps concurrent initial git reads and shares one load per cwd", () => {
+    let active = 0;
+    let peak = 0;
+    const localCalls = new Map<string, number>();
+    const testLayer = VcsStatusBroadcaster.layer.pipe(
+      Layer.provideMerge(NodeServices.layer),
+      // No background demand, so only the initial local loads run.
+      Layer.provide(makeBackgroundPolicyLayer(() => false)),
+      Layer.provide(
+        Layer.mock(GitWorkflowService.GitWorkflowService)({
+          localStatus: ({ cwd }) =>
+            Effect.gen(function* () {
+              localCalls.set(cwd, (localCalls.get(cwd) ?? 0) + 1);
+              active += 1;
+              peak = Math.max(peak, active);
+              yield* Effect.sleep(Duration.millis(20));
+              active -= 1;
+              return baseLocalStatus;
+            }),
+          remoteStatus: () => Effect.succeed(baseRemoteStatus),
+          invalidateLocalStatus: () => Effect.void,
+          invalidateRemoteStatus: () => Effect.void,
+          invalidateStatus: () => Effect.void,
+        }),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const cwds = Array.from({ length: 10 }, (_, index) => `/missing/vcs-cap-${index}`);
+      // Two subscribers per cwd, all at once, as after a mass reconnect.
+      const snapshots = yield* Effect.forEach(
+        [...cwds, ...cwds],
+        (cwd) =>
+          broadcaster
+            .streamStatus({ cwd })
+            .pipe(Stream.take(1), Stream.runHead, Effect.map(Option.getOrThrow)),
+        { concurrency: "unbounded" },
+      );
+
+      assert.equal(snapshots.length, 20);
+      assert.isTrue(snapshots.every((event) => event._tag === "snapshot"));
+      assert.equal(peak, VcsStatusBroadcaster.VCS_STATUS_LOCAL_LOAD_CONCURRENCY);
+      assert.deepStrictEqual(
+        cwds.map((cwd) => localCalls.get(cwd)),
+        cwds.map(() => 1),
+      );
+    }).pipe(Effect.provide(testLayer), Effect.scoped);
+  });
+
+  it.live("caps concurrent remote polls across cwds", () => {
+    let active = 0;
+    let peak = 0;
+    let started = 0;
+    const testLayer = VcsStatusBroadcaster.layer.pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provide(makeBackgroundPolicyLayer(() => true)),
+      Layer.provide(
+        Layer.mock(GitWorkflowService.GitWorkflowService)({
+          localStatus: () => Effect.succeed(baseLocalStatus),
+          remoteStatus: () =>
+            Effect.gen(function* () {
+              started += 1;
+              active += 1;
+              peak = Math.max(peak, active);
+              yield* Effect.sleep(Duration.millis(20));
+              active -= 1;
+              return baseRemoteStatus;
+            }),
+          invalidateLocalStatus: () => Effect.void,
+          invalidateRemoteStatus: () => Effect.void,
+          invalidateStatus: () => Effect.void,
+        }),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const remoteUpdates = yield* Deferred.make<void>();
+      let updates = 0;
+      for (let index = 0; index < 9; index += 1) {
+        yield* Stream.runForEach(
+          broadcaster.streamStatus({ cwd: `/missing/vcs-remote-cap-${index}` }),
+          (event) =>
+            event._tag === "remoteUpdated" && ++updates === 9
+              ? Deferred.succeed(remoteUpdates, undefined).pipe(Effect.ignore)
+              : Effect.void,
+        ).pipe(Effect.forkScoped);
+      }
+      yield* Deferred.await(remoteUpdates);
+
+      assert.equal(started, 9);
+      assert.equal(peak, VcsStatusBroadcaster.VCS_STATUS_REMOTE_POLL_CONCURRENCY);
+    }).pipe(Effect.provide(testLayer), Effect.scoped);
+  });
 });

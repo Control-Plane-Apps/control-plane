@@ -27,6 +27,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -154,15 +155,16 @@ export const make = Effect.gen(function* () {
     ),
   );
   const peerReads = new Map<string, PeerCache>();
+  const projectsReadFailed = () =>
+    new AssistantNeedsYouError({ detail: "Could not read the Assistant's Projects." });
   const context = Effect.gen(function* () {
-    const snapshot = yield* snapshots
-      .getShellSnapshot()
-      .pipe(
-        Effect.mapError(
-          () => new AssistantNeedsYouError({ detail: "Could not read the Assistant's Projects." }),
-        ),
-      );
-    const home = findGlobalAssistantProject(snapshot.projects);
+    // Read only the Projects (not every thread shell): this runs on every client poll.
+    // The sequence is read first so it never claims newer state than the Projects hold.
+    const { snapshotSequence } = yield* snapshots
+      .getSnapshotSequence()
+      .pipe(Effect.mapError(projectsReadFailed));
+    const projects = yield* snapshots.getProjectShells().pipe(Effect.mapError(projectsReadFailed));
+    const home = findGlobalAssistantProject(projects);
     if (home?.assistant == null)
       return yield* new AssistantNeedsYouError({
         detail: "This machine does not run the Assistant. Reopen the Assistant and try again.",
@@ -174,7 +176,8 @@ export const make = Effect.gen(function* () {
       ),
     );
     return {
-      snapshot,
+      snapshotSequence,
+      projects,
       settings: current.assistant,
       caller: { threadId: home.assistant.coordinatorThreadId, threadTitle: "Assistant" },
     };
@@ -380,7 +383,7 @@ export const make = Effect.gen(function* () {
         label: self.label,
         statusActions: true,
         statusQuestions: true,
-        snapshotSequence: current.snapshot.snapshotSequence,
+        snapshotSequence: current.snapshotSequence,
         state: "online",
       },
     ];
@@ -398,10 +401,27 @@ export const make = Effect.gen(function* () {
         items.push({ ...source, status: { ...status, decision: status.decision } });
       }
     };
-    const threadsById = new Map(current.snapshot.threads.map((thread) => [thread.id, thread]));
-    for (const project of current.snapshot.projects) {
-      if (!isLiveProject(project) || !isProjectInAssistantReach(current.settings, project.id))
-        continue;
+    const localProjects = current.projects.filter(
+      (project) =>
+        isLiveProject(project) && isProjectInAssistantReach(current.settings, project.id),
+    );
+    // Only threads named by visible rows need titles.
+    const agentIds = localProjects.flatMap((project) =>
+      (project.assistant!.statuses ?? []).flatMap((row) =>
+        isStatusBoardVisible(row) ? (row.agents ?? []) : [],
+      ),
+    );
+    const agentThreads = yield* Effect.forEach(
+      new Set(agentIds),
+      (threadId) => snapshots.getThreadRuntimeContext(threadId),
+      { concurrency: 1 },
+    ).pipe(Effect.mapError(projectsReadFailed));
+    const threadsById = new Map(
+      agentThreads.flatMap((thread) =>
+        Option.isSome(thread) ? [[thread.value.id, thread.value] as const] : [],
+      ),
+    );
+    for (const project of localProjects) {
       add(
         {
           environmentId: self.environmentId,

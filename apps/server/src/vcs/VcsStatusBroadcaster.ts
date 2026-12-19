@@ -1,5 +1,6 @@
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -33,6 +34,12 @@ const DEFAULT_VCS_STATUS_REFRESH_INTERVAL = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
 const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
+// Git subprocesses started on behalf of stream subscriptions. A client that
+// resubscribes to every worktree at once would otherwise spawn one `git status`
+// and one remote refresh per cwd simultaneously. Separate pools keep slow
+// network refreshes from delaying the local snapshot a subscriber waits for.
+export const VCS_STATUS_LOCAL_LOAD_CONCURRENCY = 3;
+export const VCS_STATUS_REMOTE_POLL_CONCURRENCY = 3;
 const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
 
 function boundedDiagnosticValue(value: string): string {
@@ -244,6 +251,13 @@ export const make = Effect.gen(function* () {
     return lock.withPermits(1)(effect);
   };
   const pollersRef = yield* SynchronizedRef.make(new Map<string, ActiveRemotePoller>());
+  const localLoadSlots = Semaphore.makeUnsafe(VCS_STATUS_LOCAL_LOAD_CONCURRENCY);
+  const remotePollSlots = Semaphore.makeUnsafe(VCS_STATUS_REMOTE_POLL_CONCURRENCY);
+  // One in-flight initial load per cwd, shared by every subscriber that needs it.
+  const localLoads = new Map<
+    string,
+    Deferred.Deferred<VcsStatusLocalResult, GitManagerServiceError>
+  >();
 
   const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
     cwd: string,
@@ -360,6 +374,28 @@ export const make = Effect.gen(function* () {
     return yield* updateCachedLocalStatus(cwd, local);
   });
 
+  // The load runs in the broadcaster scope, so one subscriber disconnecting
+  // does not interrupt the load other subscribers are waiting on.
+  const startLocalLoad = (cwd: string) =>
+    Effect.suspend(() => {
+      const existing = localLoads.get(cwd);
+      if (existing !== undefined) return Effect.succeed(existing);
+      const loaded = Deferred.makeUnsafe<VcsStatusLocalResult, GitManagerServiceError>();
+      localLoads.set(cwd, loaded);
+      return localLoadSlots
+        .withPermits(1)(loadLocalStatus(cwd))
+        .pipe(
+          Effect.exit,
+          Effect.flatMap((exit) =>
+            Effect.sync(() => localLoads.delete(cwd)).pipe(
+              Effect.andThen(Deferred.done(loaded, exit)),
+            ),
+          ),
+          Effect.forkIn(broadcasterScope),
+          Effect.as(loaded),
+        );
+    });
+
   const getOrLoadLocalStatus = Effect.fn("VcsStatusBroadcaster.getOrLoadLocalStatus")(function* (
     cwd: string,
   ) {
@@ -367,7 +403,7 @@ export const make = Effect.gen(function* () {
     if (cached?.local) {
       return cached.local.value;
     }
-    return yield* loadLocalStatus(cwd);
+    return yield* Deferred.await(yield* startLocalLoad(cwd));
   });
 
   const withFileSystem = Effect.provideService(FileSystem.FileSystem, fs);
@@ -456,17 +492,21 @@ export const make = Effect.gen(function* () {
       readonly policyCwds?: ReadonlyArray<string>;
     },
   ) {
+    // Take a poll slot inside the cwd lock so a poll waiting on an explicit
+    // refresh of its cwd does not hold one of the shared slots meanwhile.
     return yield* withRemoteWriteLock(
       cwd,
-      Effect.gen(function* () {
-        if (options?.refreshUpstream !== false) {
-          yield* workflow.invalidateRemoteStatus(cwd);
-        }
-        const remote = yield* workflow.remoteStatus({ cwd }, options);
-        const pulled = yield* maybeAutoPull(cwd, remote, options?.policyCwds ?? [cwd]);
-        if (pulled !== null) return pulled.remote;
-        return yield* updateCachedRemoteStatus(cwd, remote, { publish: true });
-      }),
+      remotePollSlots.withPermits(1)(
+        Effect.gen(function* () {
+          if (options?.refreshUpstream !== false) {
+            yield* workflow.invalidateRemoteStatus(cwd);
+          }
+          const remote = yield* workflow.remoteStatus({ cwd }, options);
+          const pulled = yield* maybeAutoPull(cwd, remote, options?.policyCwds ?? [cwd]);
+          if (pulled !== null) return pulled.remote;
+          return yield* updateCachedRemoteStatus(cwd, remote, { publish: true });
+        }),
+      ),
     );
   });
 
