@@ -1,6 +1,5 @@
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { quietTimeline } from "./quietThread.logic";
 
 function timestamp(value: string) {
   const date = new Date(value);
@@ -13,84 +12,11 @@ function timestamp(value: string) {
 
 interface QuietProps {
   state: QuietThreadState;
-  timeline: ReturnType<typeof quietTimeline>;
   conversation: boolean;
   draftRevision?: number | undefined;
   projectName?: ((id: string) => string) | undefined;
-  openThread: (id: string) => void;
   openDecision: (target: QuietDecision, order: readonly QuietDecision[]) => void;
   onRead?: (revision: number) => void;
-}
-
-function Activity({ state, timeline, openThread }: QuietProps) {
-  const [expanded, setExpanded] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
-  const active = state.activeCount > 0;
-  const last = state.activity.at(-1);
-  if (!active && !last && !timeline.hidden.length && !timeline.details.length) return null;
-  return (
-    <details
-      className="mb-4 text-sm text-(--text-3)"
-      onToggle={(e) => setExpanded(e.currentTarget.open)}
-    >
-      <summary className="w-fit cursor-pointer">
-        <span className={active ? "text-shimmer" : undefined}>
-          {active ? "Coordinating work" : "Activity"}
-        </span>
-        {active && <span className="ms-2 text-xs">{state.activeCount} active</span>}
-      </summary>
-      {expanded && (
-        <div
-          className="mt-2 max-h-72 overflow-auto overscroll-contain rounded-lg bg-(--surface-2) px-3 py-2 text-(--text-2)"
-          tabIndex={0}
-          role="region"
-          aria-label="Work activity"
-        >
-          {last && <p>Last confirmed activity {timestamp(last.at)}</p>}
-          <ol className="space-y-2">
-            {state.activity.map((event) => (
-              <li key={event.id}>
-                {timestamp(event.at)} · {event.source} · {event.action}
-                {event.result && <p className="whitespace-pre-wrap">{event.result}</p>}
-                {event.threadId && (
-                  <button
-                    type="button"
-                    className="cursor-pointer underline"
-                    onClick={() => {
-                      if (event.threadId) openThread(event.threadId);
-                    }}
-                  >
-                    View thread
-                  </button>
-                )}
-              </li>
-            ))}
-          </ol>
-          {(timeline.hidden.length > 0 || timeline.details.length > 0) && (
-            <details className="mt-2" onToggle={(e) => setShowRaw(e.currentTarget.open)}>
-              <summary className="cursor-pointer">Conversation details</summary>
-              {showRaw &&
-                timeline.hidden.map((message) => (
-                  <p key={message.id} className="mt-2 whitespace-pre-wrap">
-                    {timestamp(message.createdAt)} ·{" "}
-                    {message.source?.kind === "agent"
-                      ? (message.source.threadTitle ?? "Agent")
-                      : message.role}{" "}
-                    · {message.text}
-                  </p>
-                ))}
-              {showRaw &&
-                timeline.details.map((entry) => (
-                  <p key={entry.id} className="mt-2 whitespace-pre-wrap">
-                    {timestamp(entry.createdAt)} · {entry.label} {entry.detail ?? entry.command}
-                  </p>
-                ))}
-            </details>
-          )}
-        </div>
-      )}
-    </details>
-  );
 }
 
 function urgent(item: QuietRevision["items"][number]) {
@@ -125,7 +51,9 @@ function Revision({
   const items = snapshot.items.filter((item, index) => index < limit - count || urgent(item));
   const hidden = total - Math.min(3, count) - items.length;
   const label = (projectId: string, projectTitle?: string) =>
-    projectName ? <span className="text-(--text-3)">{projectTitle ?? projectName(projectId)} · </span> : null;
+    projectName ? (
+      <span className="text-(--text-3)">{projectTitle ?? projectName(projectId)} · </span>
+    ) : null;
   return (
     <>
       {count > 0 && (
@@ -238,7 +166,11 @@ export function QuietThread(props: QuietProps) {
   );
   return (
     <div className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)">
-      <Activity {...props} />
+      {state.activeCount > 0 && (
+        <p className="mb-4 text-sm text-(--text-3)">
+          Coordinating work · {state.activeCount} active
+        </p>
+      )}
       <span className="sr-only" role="status">
         {unread && hasUpdate ? `Update ${state.revision}, ${state.decisions.length} decisions` : ""}
       </span>

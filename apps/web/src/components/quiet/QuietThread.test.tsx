@@ -6,7 +6,6 @@ import { requestDecision } from "./decisionRequest";
 import { QuietThread } from "./QuietThread";
 import { useQuietDraft } from "./useQuietDraft";
 import { useDecisionRound } from "../status/useDecisionRound";
-import { quietTimeline } from "./quietThread.logic";
 
 vi.mock("../status/useAllProjectDecisions", () => ({
   decisionEntryKey: (entry: AssistantNeedsYouEntry) =>
@@ -106,9 +105,7 @@ it("keeps decisions reachable and does not collapse an expanded rollup on routin
   const view = (activeCount: number) => (
     <QuietThread
       state={{ ...state, decisions, activeCount }}
-      timeline={quietTimeline(state, [], [])}
       conversation
-      openThread={() => {}}
       openDecision={() => {}}
     />
   );
@@ -131,9 +128,7 @@ it("keeps routine progress compact while typing, but shows a hold immediately", 
           { id: "x", projectId: "p", statusId: "release", updatedAt: at, text: "Release", kind },
         ],
       }}
-      timeline={quietTimeline(state, [], [])}
       conversation
-      openThread={() => {}}
       openDecision={() => {}}
     />
   );

@@ -1,4 +1,4 @@
-import { quietMessageGroups } from "@t3tools/contracts";
+import { quietMessageGroups, TurnId } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
@@ -24,28 +24,55 @@ export function quietTimeline(
   work: readonly WorkLogEntry[],
 ) {
   const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
-  const details: WorkLogEntry[] = [];
-  if (!state) return { messages, work, hidden, details, automated };
-  const entries = work.filter((entry) => {
-    if (
-      !entry.turnId ||
-      !automated.has(entry.turnId) ||
-      entry.tone === "error" ||
-      !/^(tool|task)\.(started|updated|completed|progress)$/.test(entry.sourceActivityKind ?? "") ||
-      entry.requestKind ||
-      entry.questionAnswer ||
-      entry.assistantCard ||
-      entry.sourceActivityKind?.endsWith(".requested")
-    )
-      return true;
-    details.push(entry);
-    return false;
-  });
+  if (!state) return { messages, work, hidden, automated };
+
+  // Provider commands already carry their own lifecycle and call identity. Never
+  // attach another command's output by label, time proximity or shared turn.
+  const receipts: WorkLogEntry[] = [];
+  const remaining = new Map<string, ChatMessage>(hidden.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  for (const event of state.activity) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    // Scoped reports retain the original message id as the event id.
+    const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);
+    const message = messageId ? remaining.get(messageId) : undefined;
+    if (message) remaining.delete(message.id);
+    const threadId =
+      event.threadId ?? (message?.source?.kind === "agent" ? message.source.threadId : undefined);
+    const result = message?.text || event.result;
+    receipts.push({
+      id: "quiet:event:" + event.id,
+      createdAt: message?.createdAt ?? event.at,
+      turnId: message?.turnId ?? (event.turnId ? TurnId.make(event.turnId) : null),
+      tone: "tool",
+      label: event.source + " · " + event.action,
+      detail: result ? event.at + "\n" + result : event.at,
+      quietReceipt: threadId ? { threadId } : {},
+    });
+  }
+  for (const message of remaining.values()) {
+    const source = message.source?.kind === "agent" ? message.source : undefined;
+    receipts.push({
+      id: "quiet:message:" + message.id,
+      createdAt: message.createdAt,
+      turnId: message.turnId ?? null,
+      tone: "tool",
+      label: source
+        ? (source.threadTitle ?? "Agent") + " · Reported"
+        : message.role === "reasoning"
+          ? "Thought"
+          : "Assistant update",
+      detail: message.createdAt + "\n" + message.text,
+      quietReceipt: source?.threadId ? { threadId: source.threadId } : {},
+    });
+  }
   return {
-    messages: hidden.length ? visible : messages,
-    work: details.length ? entries : work,
+    messages: visible,
+    work: receipts.length
+      ? [...work, ...receipts].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      : work,
     hidden,
-    details,
     automated,
   };
 }

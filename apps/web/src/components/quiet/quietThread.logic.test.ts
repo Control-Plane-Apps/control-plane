@@ -98,9 +98,53 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline(quietState("coordinator", state), messages, work);
     expect(view.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
     expect(view.hidden.map((m) => m.id)).toEqual(["request", "routine"]);
-    expect(view.work.map((e) => e.id)).toEqual(["permission", "failure"]);
-    expect(view.details.map((e) => e.id)).toEqual(["receipt"]);
+    expect(view.work.slice(0, 3)).toEqual(work);
+    expect(view.work.slice(3).map((e) => e.id)).toEqual([
+      "quiet:event:auto",
+      "quiet:message:request",
+      "quiet:message:routine",
+    ]);
     expect(messages).toHaveLength(5);
+  });
+  it("keeps overlapping same-label commands separate and joins only exact reports after reload", () => {
+    const commands = ["first", "second", "later"].map((id, index) => ({
+      id,
+      label: "Running ssh",
+      command: "ssh " + id,
+      detail: id + " result",
+      tone: "tool" as const,
+      createdAt: new Date(Date.parse(at) + index * 1000).toISOString(),
+      turnId: TurnId.make(index === 2 ? "later" : "auto"),
+    }));
+    const report = {
+      id: "report",
+      source: "Agent",
+      action: "Reported",
+      at,
+      messageId: "request",
+      result: "Nothing",
+    };
+    const snapshot = {
+      ...state,
+      activity: [
+        ...state.activity,
+        report,
+        report,
+        { id: "unrelated", source: "Other", action: "Reported", at, result: "Independent" },
+      ],
+    };
+    const view = quietTimeline(snapshot, messages, commands);
+    expect(view.work.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
+    expect(view.work.filter((e) => !e.quietReceipt)).toEqual(commands);
+    expect(view.work.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
+    expect(view.work.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe(
+      "worker",
+    );
+    expect(view.work.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
+    expect(
+      quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(commands))
+        .work,
+    ).toEqual(view.work);
   });
   it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);

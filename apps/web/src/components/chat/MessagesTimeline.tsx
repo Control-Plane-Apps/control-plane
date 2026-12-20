@@ -29,6 +29,7 @@ import {
   type ScopedThreadRef,
   type ServerProviderSkill,
   type ToolActivityIcon,
+  ThreadId,
   type TurnId,
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
@@ -4561,11 +4562,7 @@ function buildToolCallExpandedBody(
   }
   const command = workEntry.command?.trim();
   const raw = workEntryRawCommand(workEntry);
-  if (command === visibleLabel.trim()) {
-    seen.add(command);
-  } else {
-    addBlock(raw ?? command);
-  }
+  addBlock(raw ?? command);
   const detail = workEntry.detail?.trim();
   if (detail !== viewedImagePath?.trim()) {
     addBlock(detail);
@@ -4587,7 +4584,7 @@ function buildToolCallExpandedBody(
   if (changedFiles.length > 0) {
     addBlock([...new Set(changedFiles)].join("\n"));
   }
-  return blocks.length > 0 ? blocks.join("\n\n") : null;
+  return blocks.length > 0 ? blocks.join("\n\n") : command || detail || null;
 }
 
 const toolCallExpandedBodyClassName =
@@ -5083,6 +5080,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   const accessibleDisplayText = showFailedIndicator
     ? `${accessiblePreview}, tool call failed`
     : accessiblePreview;
+  const receiptThread = workEntry.quietReceipt?.threadId;
   const rowToggleProps = canExpand
     ? {
         role: "button" as const,
@@ -5091,6 +5089,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
         "aria-expanded": expanded,
         onClick: toggleExpanded,
         onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             toggleExpanded();
@@ -5232,6 +5231,15 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           onPointerDown={stopRowToggle}
         >
           <pre className={toolCallExpandedBodyClassName}>{expandedBody}</pre>
+          {receiptThread && assistantTimeline && (
+            <button
+              type="button"
+              className="cursor-pointer underline"
+              onClick={() => assistantTimeline.onOpenThread(ThreadId.make(receiptThread))}
+            >
+              View thread
+            </button>
+          )}
         </div>
       ) : null}
     </div>

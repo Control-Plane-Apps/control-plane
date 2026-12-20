@@ -3640,13 +3640,7 @@ export default function ChatView(props: ChatViewProps) {
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
   const hasQuietFooter =
     quiet &&
-    (quiet.activeCount ||
-      quiet.activity.length ||
-      quiet.items.length ||
-      quiet.history.length ||
-      quiet.decisions.length ||
-      quietView.hidden.length ||
-      quietView.details.length);
+    (quiet.activeCount || quiet.items.length || quiet.history.length || quiet.decisions.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -10751,7 +10745,6 @@ export default function ChatView(props: ChatViewProps) {
                         state={quiet}
                         draftRevision={draftRevision}
                         onRead={markQuietRead}
-                        timeline={quietView}
                         conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={
                           globalAssistantChrome
@@ -10762,11 +10755,6 @@ export default function ChatView(props: ChatViewProps) {
                                     project.environmentId === activeThreadRef.environmentId,
                                 )?.title ?? "Project"
                             : undefined
-                        }
-                        openThread={(id) =>
-                          openLinkedThread(
-                            scopeThreadRef(activeThreadRef.environmentId, ThreadId.make(id)),
-                          )
                         }
                         openDecision={(target, order) => {
                           requestDecision({ threadKey: activeThreadKey, target, order });

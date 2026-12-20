@@ -65,6 +65,7 @@ export {
 } from "@t3tools/client-runtime/work-log/presentation";
 
 export interface WorkLogEntry {
+  quietReceipt?: { threadId?: string };
   questionAnswer?: UserInputAttachmentAnswerPayload;
   id: string;
   createdAt: string;
