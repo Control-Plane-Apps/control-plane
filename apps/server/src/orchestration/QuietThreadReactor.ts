@@ -344,6 +344,7 @@ export const layer = Layer.effect(
                     machineLabel: self.label,
                     projectId: b.id,
                     projectTitle: b.title,
+                    ...(b.mark ? { mark: b.mark } : {}),
                     coordinatorThreadId: b.assistant!.coordinatorThreadId,
                     stale: false,
                     statuses: b.assistant!.statuses ?? [],

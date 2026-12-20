@@ -1,3 +1,5 @@
+import { ProjectMark } from "../../components/ProjectMark";
+import { SymbolView } from "../../components/AppSymbol";
 import { useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
@@ -223,6 +225,50 @@ export function useQuietDeck(
   };
 }
 
+function WaitingProject({
+  items,
+  children,
+}: {
+  items: QuietRevision["items"];
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const project = items[0]!;
+  const title = project.projectTitle ?? "Project";
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${title}, ${items.length} waiting`}
+        accessibilityState={{ expanded: open }}
+        className="min-h-11 flex-row items-center gap-2.5 pr-2"
+        onPress={() => setOpen(!open)}
+      >
+        <ProjectMark
+          projectId={project.projectId}
+          projectTitle={title}
+          mark={project.projectMark}
+          size={18}
+        />
+        <Text numberOfLines={1} className="shrink text-[16px]">
+          {title}
+        </Text>
+        <SymbolView
+          name={open ? "chevron.down" : "chevron.right"}
+          size={13}
+          tintColorClassName="accent-icon-subtle"
+          type="monochrome"
+          weight="semibold"
+        />
+        <Text className="ml-auto text-[13px] text-foreground-muted tabular-nums">
+          {items.length}
+        </Text>
+      </Pressable>
+      {open ? <View className="pl-7">{children}</View> : null}
+    </>
+  );
+}
+
 function AssistantSummary({
   state,
   deck,
@@ -296,9 +342,9 @@ function AssistantSummary({
           </Text>
         ) : null}
         {Array.from(list.groups, ([key, items]) => (
-          <Disclosure key={key} title={`${items[0]?.projectTitle ?? "Project"} · ${items.length}`}>
-            <View className="pl-7">{items.map(renderItem)}</View>
-          </Disclosure>
+          <WaitingProject key={key} items={items}>
+            {items.map(renderItem)}
+          </WaitingProject>
         ))}
         {list.updates.map(renderItem)}
         {children}

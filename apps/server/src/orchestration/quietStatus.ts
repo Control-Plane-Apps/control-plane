@@ -130,6 +130,7 @@ export function quietStatus(
         statusId,
         kind: kind === "waiting" ? (row.signal ?? kind) : kind,
         title: row.title,
+        ...(kind === "waiting" && scoped && project.mark ? { projectMark: project.mark } : {}),
         ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
         text: global
           ? (scoped ? project.projectTitle : project.title) + ": " + row.title

@@ -19,6 +19,7 @@ export const QuietSummaryItem = Schema.Struct({
   environmentId: Schema.optionalKey(Schema.String),
   coordinatorThreadId: Schema.optionalKey(Schema.String),
   projectTitle: Schema.optionalKey(Schema.String),
+  projectMark: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),

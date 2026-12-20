@@ -290,8 +290,15 @@ it("projects waiting verbatim and escalates only explicit signals", () => {
       updatedAt: at,
       ...(signal ? { signal } : {}),
     };
-    expect(quietStatus([board("m", status)], true, new Set(), new Set()).items).toMatchObject([
-      { kind: signal ?? "waiting", title: status.title, waitingOn: "Approval" },
+    expect(
+      quietStatus([{ ...board("m", status), mark: "ring" }], true, new Set(), new Set()).items,
+    ).toMatchObject([
+      {
+        kind: signal ?? "waiting",
+        projectMark: "ring",
+        title: status.title,
+        waitingOn: "Approval",
+      },
     ]);
   }
 });

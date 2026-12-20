@@ -89,6 +89,7 @@ const itemValue = (item: QuietSummaryItem) =>
     item.kind,
     item.text,
     item.url,
+    ...(item.kind === "waiting" && item.projectMark ? [item.projectMark] : []),
     ...(item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);

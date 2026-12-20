@@ -1,3 +1,4 @@
+import { ProjectMark } from "../ProjectMark";
 import { quietItemLabel, quietStopList } from "@t3tools/contracts";
 import { ChevronDownIcon, ChevronRightIcon, QuestionsIcon, ProblemIcon } from "~/icons";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
@@ -194,6 +195,39 @@ function Revision({
   );
 }
 
+function WaitingProject({
+  title,
+  items,
+  children,
+}: {
+  title: string;
+  items: QuietRevision["items"];
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const project = items[0]!;
+  const Chevron = open ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-md pe-2 text-sm hover:bg-(--surface-2) focus-visible:outline-offset-[-2px]"
+      >
+        <ProjectMark
+          project={{ id: project.projectId, title, mark: project.projectMark }}
+          className="size-[18px]"
+        />
+        <span className="min-w-0 truncate">{title}</span>
+        <Chevron aria-hidden className="size-[13px] shrink-0 text-(--text-3)" strokeWidth={2.1} />
+        <span className="ms-auto text-[13px] text-(--text-3) tabular-nums">{items.length}</span>
+      </button>
+      {open && <div className="ms-7 text-sm text-(--text-2)">{children}</div>}
+    </div>
+  );
+}
+
 function StopList({
   state,
   projectName,
@@ -279,14 +313,13 @@ function StopList({
               Waiting <span className="text-(--text-3)">{list.waiting}</span>
             </h3>
           )}
-          {Array.from(list.groups, ([key, items]) => (
-            <details key={key}>
-              <summary className="cursor-pointer text-(--text-2)">
-                {name(items[0]!)} · {items.length}
-              </summary>
-              <div className="ms-7">{items.map(itemRow)}</div>
-            </details>
-          ))}
+          <div>
+            {Array.from(list.groups, ([key, items]) => (
+              <WaitingProject key={key} title={name(items[0]!) ?? "Project"} items={items}>
+                {items.map(itemRow)}
+              </WaitingProject>
+            ))}
+          </div>
           {list.updates.map(itemRow)}
           {children}
         </div>
