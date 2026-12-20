@@ -168,5 +168,5 @@ export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target
 }
 
 export function quietPreview(state: QuietThreadState, assistant = false) {
-  return quietLine(assistant ? quietAssistantState(state) : state, assistant)?.text;
+  return quietLine(assistant ? quietAssistantState(state) : state, assistant, Date.now())?.text;
 }

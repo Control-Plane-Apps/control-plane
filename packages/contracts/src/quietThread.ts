@@ -19,7 +19,10 @@ export function quietActivityLabel(
   result?: string,
 ) {
   const detail = event.action === "Reported" ? result?.trim().split("\n", 1)[0]?.trim() : undefined;
-  const time = new Date(event.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const timestamp = Date.parse(event.at);
+  const time = Number.isFinite(timestamp)
+    ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(timestamp)
+    : undefined;
   const description = detail && detail.length > 100 ? detail.slice(0, 99) + "…" : detail;
   return [event.source, description || event.action, time].filter(Boolean).join(" · ");
 }
@@ -372,7 +375,11 @@ export function quietVersions(state: QuietThreadState) {
   ];
 }
 
-export function quietLine(state: QuietThreadState, assistant = false, now = Date.now()) {
+export function quietLine(
+  state: QuietThreadState,
+  assistant = false,
+  now = Date.parse(state.updatedAt),
+) {
   const unread = state.revision > state.readRevision;
   const items = state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
   const project = (item: QuietDecision | QuietSummaryItem) =>

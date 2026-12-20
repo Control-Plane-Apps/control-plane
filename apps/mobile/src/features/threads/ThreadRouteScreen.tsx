@@ -1250,6 +1250,38 @@ function ThreadRouteContent(
     [navigation],
   );
 
+  const renderFeedFooter = useCallback<NonNullable<ThreadDetailScreenProps["feedFooter"]>>(
+    (scrollCaretVisible) => (
+      <>
+        {quiet && selectedThreadProject ? (
+          <QuietThreadSummary
+            key={routeThreadIdentity}
+            owner={selectedThreadProject}
+            state={quiet}
+            history={quietHistory}
+            messages={selectedThreadDetail?.messages ?? []}
+            deck={quietDeck}
+            scrollCaretVisible={scrollCaretVisible}
+            reading={markReadingQuiet}
+            conversing={conversing}
+          />
+        ) : null}
+        {selectedThread ? <ThreadTasksFooter threadId={selectedThread.id} /> : null}
+      </>
+    ),
+    [
+      quiet,
+      selectedThreadProject,
+      routeThreadIdentity,
+      quietHistory,
+      selectedThreadDetail?.messages,
+      quietDeck,
+      markReadingQuiet,
+      conversing,
+      selectedThread,
+    ],
+  );
+
   if (!environmentId || !threadId) {
     return <OpeningThreadLoadingScreen />;
   }
@@ -1424,24 +1456,7 @@ function ThreadRouteContent(
                 : undefined
             }
             quietUnread={!!quiet && quiet.readRevision < quiet.revision}
-            feedFooter={(scrollCaretVisible) => (
-              <>
-                {quiet && selectedThreadProject ? (
-                  <QuietThreadSummary
-                    key={routeThreadIdentity}
-                    owner={selectedThreadProject}
-                    state={quiet}
-                    history={quietHistory}
-                    messages={selectedThreadDetail?.messages ?? []}
-                    deck={quietDeck}
-                    scrollCaretVisible={scrollCaretVisible}
-                    reading={markReadingQuiet}
-                    conversing={conversing}
-                  />
-                ) : null}
-                <ThreadTasksFooter threadId={selectedThread.id} />
-              </>
-            )}
+            feedFooter={renderFeedFooter}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
             threadCwd={selectedThreadCwd}
