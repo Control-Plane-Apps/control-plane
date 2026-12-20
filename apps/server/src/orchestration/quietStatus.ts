@@ -181,7 +181,13 @@ export function numberedChoices(
   const seen =
     state.revision === revision ? state : state.history.find((h) => h.revision === revision);
   if (!seen) return { error: "That decision list changed. Review the current questions." };
-  if (!seen.decisions.length) return;
+  if (!seen.decisions.length)
+    return state.decisions.length
+      ? {
+          error:
+            "This draft predates the questions. Choose the current questions before answering.",
+        }
+      : undefined;
   if (project.assistant.scope === "global") {
     return { error: "Answer each question on its current Project card." };
   }

@@ -385,22 +385,33 @@ function StopList({
 
   return (
     <>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-label={line.unread ? line.text + ", unread" : line.text}
-        onClick={() => setOpen(!open)}
-        className="flex min-h-7 w-full cursor-pointer items-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) text-sm text-(--text-2) hover:text-(--text)"
-      >
-        <LineGlyph line={line} />
-        <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
-          {line.visibleText}
-        </span>
-        {!scrollCaretVisible && line.unread && (
-          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)" />
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={line.unread ? line.text + ", unread" : line.text}
+          onClick={() => setOpen(!open)}
+          className="flex min-h-7 min-w-0 cursor-pointer items-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) text-sm text-(--text-2) hover:text-(--text)"
+        >
+          <LineGlyph line={line} />
+          <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
+            {line.visibleText}
+          </span>
+          {!scrollCaretVisible && line.unread && (
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)" />
+          )}
+          <LineChevron open={open} />
+        </button>
+        {!historical && line.decision && (
+          <button
+            type="button"
+            className="min-h-7 cursor-pointer text-[13px] font-medium hover:underline"
+            onClick={() => openDecision(line.decision!, state.decisions)}
+          >
+            Answer
+          </button>
         )}
-        <LineChevron open={open} />
-      </button>
+      </div>
       {open && (
         <div
           className="mt-1 flex max-h-[min(340px,45dvh)] flex-col gap-2 overflow-auto overscroll-contain px-0.5 py-1 select-text"
@@ -579,6 +590,8 @@ export function QuietThread(props: QuietProps) {
     </div>
   );
   const summary = quietSummary(snapshot, line);
+  const summaryDecisions =
+    latest && line?.decision && summary.decisions.length === 1 ? [] : summary.decisions;
   return (
     <section
       ref={content}
@@ -591,35 +604,46 @@ export function QuietThread(props: QuietProps) {
         </StopList>
       ) : (
         <>
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-label={line ? line.text + (line.unread ? ", unread" : "") : undefined}
-            onClick={() => {
-              setOpen(!open);
-              setSelected(undefined);
-            }}
-            className={`flex min-h-7 max-w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
-          >
-            <LineGlyph line={line} />
-            <span
-              aria-live="polite"
-              className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-label={line ? line.text + (line.unread ? ", unread" : "") : undefined}
+              onClick={() => {
+                setOpen(!open);
+                setSelected(undefined);
+              }}
+              className={`flex min-h-7 max-w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
             >
-              {line?.visibleText ?? "Coordinated work"}
-            </span>
-            {!props.scrollCaretVisible && line?.unread && (
+              <LineGlyph line={line} />
               <span
-                aria-label="Unread"
-                className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"
-              />
+                aria-live="polite"
+                className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
+              >
+                {line?.visibleText ?? "Coordinated work"}
+              </span>
+              {!props.scrollCaretVisible && line?.unread && (
+                <span
+                  aria-label="Unread"
+                  className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"
+                />
+              )}
+              <LineChevron open={open} />
+            </button>
+            {latest && line?.decision && (
+              <button
+                type="button"
+                className="min-h-7 cursor-pointer text-[13px] font-medium hover:underline"
+                onClick={() => props.openDecision(line.decision!, state.decisions)}
+              >
+                Answer
+              </button>
             )}
-            <LineChevron open={open} />
-          </button>
-          {!compact && (summary.items.length > 0 || summary.decisions.length > 0 || open) && (
+          </div>
+          {!compact && (summary.items.length > 0 || summaryDecisions.length > 0 || open) && (
             <article aria-label="Work summary" className={latest ? "mt-2" : "mt-2 text-(--text-2)"}>
               <Revision
-                snapshot={summary}
+                snapshot={{ ...summary, decisions: summaryDecisions }}
                 lineTitle={latest ? line?.item?.title : undefined}
                 projectName={undefined}
                 {...(latest ? { openDecision: props.openDecision } : {})}

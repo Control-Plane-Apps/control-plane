@@ -277,6 +277,7 @@ export function quietStopList(state: QuietRevision, expanded = false) {
   const updates: QuietSummaryItem[] = [];
   let waiting = 0;
   for (const item of state.items) {
+    if (item.id.startsWith("handoff:")) continue;
     if (stopKinds.has(item.kind)) stops.push(item);
     else if (item.kind === "your-move") moves.push(item);
     else if (item.kind === "waiting") {
@@ -365,6 +366,7 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
     needs = false,
     alarm = false,
     item?: QuietSummaryItem,
+    decision?: QuietDecision,
   ) => ({
     text,
     visibleText:
@@ -378,6 +380,7 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
     unread,
     ink: needs || unread,
     item,
+    decision,
   });
   const itemText = (i: QuietSummaryItem) =>
     quietRevisionText(
@@ -398,7 +401,8 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
   const urgent = state.decisions.find(
     (d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000),
   );
-  if (urgent) return result(project(urgent) + urgent.question, "question", true, true);
+  if (urgent)
+    return result(project(urgent) + urgent.question, "question", true, true, undefined, urgent);
   const failed = items.find((i) => i.kind === "failed");
   if (failed) return result(itemText(failed), "failure", true, true, failed);
   const lost = items.find((i) =>
@@ -407,10 +411,12 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
   if (lost) return result(itemText(lost), "delay", true, false, lost);
   if (assistant) {
     const list = quietStopList(state);
-    return list.need ? result(list.line, "question", true) : null;
+    return list.need
+      ? result(list.line, "question", true, false, undefined, state.decisions[0])
+      : null;
   }
   const choice = state.decisions[0];
-  if (choice) return result(choice.question, "question", true);
+  if (choice) return result(choice.question, "question", true, false, undefined, choice);
   const move = items.find((i) => ["your-move", "review"].includes(i.kind));
   if (move) return result(itemText(move), "question", true, false, move);
   const updates = items
@@ -483,7 +489,7 @@ export function quietIntervals<T extends { createdAt: string }>(
 }
 
 export function quietSummary(snapshot: QuietRevision, line: ReturnType<typeof quietLine>) {
-  const items = snapshot.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
+  const items = snapshot.items.filter((i) => !i.id.startsWith("handoff:"));
   const lead = line?.item;
   return {
     ...snapshot,

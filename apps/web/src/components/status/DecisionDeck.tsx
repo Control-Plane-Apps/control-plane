@@ -96,6 +96,15 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         <div className="-mb-2 flex min-w-0 items-center gap-1.5 pe-2 text-[13px] leading-[18px] text-(--text-3)">
           <ProjectMark project={props.project} className="size-4 shrink-0" />
           <span className="min-w-0 truncate">{props.project.title}</span>
+          {decision.deadline ? (
+            <time dateTime={decision.deadline} className="ms-auto text-(--bad-text)">
+              Answer by{" "}
+              {new Date(decision.deadline).toLocaleTimeString(undefined, {
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+            </time>
+          ) : null}
         </div>
       ) : null}
       <div className="flex gap-2 pe-2">

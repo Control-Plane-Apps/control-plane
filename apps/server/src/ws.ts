@@ -1873,11 +1873,7 @@ const makeWsRpcLayer = (
         if (command.type !== "thread.turn.start" || command.message.source || command.bootstrap)
           return command;
         const correction = isDecisionCorrection(command.message.text);
-        if (
-          !correction &&
-          (command.quietRevision === undefined || !parseNumberedAnswers(command.message.text))
-        )
-          return command;
+        if (!correction && !parseNumberedAnswers(command.message.text)) return command;
         const shell = Option.getOrUndefined(
           yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
         );
@@ -1887,7 +1883,8 @@ const makeWsRpcLayer = (
             shell.quietThread.revision === command.quietRevision
               ? shell.quietThread
               : shell.quietThread.history.find((h) => h.revision === command.quietRevision);
-          if (seen && !seen.decisions.length) return command;
+          if (!shell.quietThread.decisions.length && (!seen || !seen.decisions.length))
+            return command;
         }
         const home = Option.getOrUndefined(
           yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),

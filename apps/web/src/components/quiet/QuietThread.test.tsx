@@ -86,7 +86,7 @@ it("retains the draft revision across an update, then releases it for the next d
   function Draft({ revision, editing }: { revision: number; editing: boolean }) {
     const value = useQuietDraft("conversation", { ...state, revision }, editing);
     useLayoutEffect(() => {
-      captured = value;
+      captured = value.revision;
     }, [value]);
     return null;
   }

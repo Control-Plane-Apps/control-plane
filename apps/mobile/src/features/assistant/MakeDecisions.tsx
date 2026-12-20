@@ -67,6 +67,7 @@ export function DecisionDeck(props: {
 }) {
   const pending = usePendingNeedsYouKeys();
   const sent = useSentNeedsYouKeys();
+  const [why, setWhy] = useState(false);
   const [answeredHere, setAnsweredHere] = useState(0);
   const [passed, setPassed] = useState<ReadonlySet<string>>(() => new Set());
   const [composingFor, setComposingFor] = useState<string | null>(null);
@@ -128,6 +129,15 @@ export function DecisionDeck(props: {
           <Text className="min-w-0 flex-1 text-[15px] text-foreground-muted" numberOfLines={1}>
             {item.projectTitle}
           </Text>
+          {status.decision.deadline ? (
+            <Text className="text-[13px] text-destructive">
+              Answer by{" "}
+              {new Date(status.decision.deadline).toLocaleTimeString(undefined, {
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+            </Text>
+          ) : null}
         </View>
       )}
       <View accessibilityRole="summary" className="flex-row gap-2 pr-2">
@@ -144,7 +154,7 @@ export function DecisionDeck(props: {
           accessibilityLabel="Close decisions"
           hitSlop={10}
           onPress={props.onClose}
-          className="h-[23px] w-7 items-end justify-center"
+          className="min-h-11 min-w-11 items-end justify-center"
         >
           <AppGlyph name="close" size={18} colorClassName="accent-foreground-muted" />
         </Pressable>
@@ -174,6 +184,11 @@ export function DecisionDeck(props: {
             onPress={() => {
               if (disabled || isDecisionPending(key)) return;
               // In the coordinator chat, reply in place without pushing a second copy of this thread.
+              if (item.direct && props.focused) {
+                props.onClose();
+                props.actions.reply(item);
+                return;
+              }
               if (item.direct && !props.projectChat && !props.focused) {
                 // The coordinator's composer takes it from here; move on.
                 setPassed((current) => new Set(current).add(key));
@@ -183,12 +198,8 @@ export function DecisionDeck(props: {
             }}
           />
         </View>
-        {props.focused && status.decision.why ? (
-          <ChatPill
-            tone="ghost"
-            label="Why?"
-            onPress={() => Alert.alert(status.decision.recommendation, status.decision.why)}
-          />
+        {props.focused ? (
+          <ChatPill tone="ghost" label="Why?" onPress={() => setWhy((current) => !current)} />
         ) : item.canAsk && !props.focused?.changed ? (
           <OverviewQuestionAction
             {...item}
@@ -196,6 +207,11 @@ export function DecisionDeck(props: {
           />
         ) : null}
       </View>
+      {props.focused && why ? (
+        <Text className="text-[15px] text-foreground-muted">
+          {status.decision.why ?? status.decision.recommendation}
+        </Text>
+      ) : null}
       {props.focused?.changed ? (
         <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
           This question changed or closed. Check the latest update before replying.

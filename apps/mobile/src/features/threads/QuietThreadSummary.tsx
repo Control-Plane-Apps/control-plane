@@ -140,6 +140,7 @@ function Toggle({
   );
 }
 function Disclosure({
+  answer,
   title,
   activityIcon,
   scrollCaretVisible,
@@ -150,19 +151,25 @@ function Disclosure({
   children: ReactNode;
   activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
   scrollCaretVisible?: boolean | undefined;
+  answer?: ReactNode;
   line?: ReturnType<typeof quietLine>;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Toggle
-        activityIcon={activityIcon}
-        scrollCaretVisible={scrollCaretVisible}
-        title={title}
-        line={line}
-        open={open}
-        toggle={() => setOpen(!open)}
-      />
+      <View className="flex-row items-center gap-3">
+        <View className="shrink">
+          <Toggle
+            activityIcon={activityIcon}
+            scrollCaretVisible={scrollCaretVisible}
+            title={title}
+            line={line}
+            open={open}
+            toggle={() => setOpen(!open)}
+          />
+        </View>
+        {answer}
+      </View>
       {open && children}
     </>
   );
@@ -559,7 +566,16 @@ function AssistantSummary({
     );
   };
   return (
-    <Disclosure scrollCaretVisible={scrollCaretVisible} title={line.visibleText} line={line}>
+    <Disclosure
+      scrollCaretVisible={scrollCaretVisible}
+      title={line.visibleText}
+      line={line}
+      answer={
+        !historical && line.decision ? (
+          <Answer decision={line.decision} state={state} deck={deck} />
+        ) : null
+      }
+    >
       <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
         {!historical && (
           <>
@@ -667,6 +683,7 @@ export function QuietThreadSummary({
   const latest = snapshot === state;
   const index = versions.indexOf(snapshot);
   const line = quietLine(state, assistant, now);
+  const singleOnLine = !!line?.decision && count === 1;
   const { decisionLimit, items, hidden } = visibleSummary(
     {
       ...state,
@@ -722,53 +739,61 @@ export function QuietThreadSummary({
         </AssistantSummary>
       ) : (
         <>
-          <Toggle
-            scrollCaretVisible={scrollCaretVisible}
-            activityIcon={line ? undefined : "agent-messages"}
-            title={line?.visibleText ?? "Coordinated work"}
-            line={line}
-            open={open}
-            toggle={() => {
-              setOpen(!open);
-              select(undefined);
-            }}
-          />
+          <View className="flex-row items-center gap-3">
+            <View className="shrink">
+              <Toggle
+                scrollCaretVisible={scrollCaretVisible}
+                activityIcon={line ? undefined : "agent-messages"} title={line?.visibleText ?? "Coordinated work"}
+                line={line}
+                open={open}
+                toggle={() => {
+                  setOpen(!open);
+                  select(undefined);
+                }}
+              />
+            </View>
+            {latest && line?.decision ? (
+              <Answer decision={line.decision} state={state} deck={deck} />
+            ) : null}
+          </View>
           {!latest ? (
             <Revision assistant={false} revision={quietSummary(snapshot, line)} />
           ) : (
             (!compact || open) && (
               <>
-                {count ? (
+                {count && !singleOnLine ? (
                   <Text className="text-[13px] text-foreground-muted">
                     {count} {count === 1 ? "decision" : "decisions"} for you
                   </Text>
                 ) : null}
-                {state.decisions.slice(0, decisionLimit).map((decision, index) => {
-                  const card = cardForDecision(decision, deck.decisions);
-                  const pending = card && deck.sent.has(sentNeedsYouKey(card));
-                  const project =
-                    decision.projectId === projectId
-                      ? null
-                      : (decision.projectTitle ??
-                        card?.projectTitle ??
-                        deck.boards.find((board) => board.projectId === decision.projectId)
-                          ?.projectTitle);
-                  return (
-                    <Pressable
-                      key={decision.id}
-                      accessibilityRole="button"
-                      disabled={Boolean(pending)}
-                      onPress={() => deck.open(decision, index + 1, count)}
-                      className="min-h-11 justify-center py-1"
-                    >
-                      <Text className="text-[17px] leading-[23px]">
-                        {index + 1}. {project ? project + " · " : ""}
-                        {decision.question}
-                        {pending ? " (submitted)" : ""}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
+                {state.decisions
+                  .slice(0, singleOnLine ? 0 : decisionLimit)
+                  .map((decision, index) => {
+                    const card = cardForDecision(decision, deck.decisions);
+                    const pending = card && deck.sent.has(sentNeedsYouKey(card));
+                    const project =
+                      decision.projectId === projectId
+                        ? null
+                        : (decision.projectTitle ??
+                          card?.projectTitle ??
+                          deck.boards.find((board) => board.projectId === decision.projectId)
+                            ?.projectTitle);
+                    return (
+                      <Pressable
+                        key={decision.id}
+                        accessibilityRole="button"
+                        disabled={Boolean(pending)}
+                        onPress={() => deck.open(decision, index + 1, count)}
+                        className="min-h-11 justify-center py-1"
+                      >
+                        <Text className="text-[17px] leading-[23px]">
+                          {index + 1}. {project ? project + " · " : ""}
+                          {decision.question}
+                          {pending ? " (submitted)" : ""}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 {items.map((item) => {
                   const project =
                     item.projectId === projectId
@@ -824,5 +849,28 @@ export function QuietThreadSummary({
         </>
       )}
     </View>
+  );
+}
+
+function Answer({
+  decision,
+  state,
+  deck,
+}: {
+  decision: QuietDecision;
+  state: QuietThreadState;
+  deck: ReturnType<typeof useQuietDeck>;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={"Answer " + decision.question}
+      className="min-h-11 min-w-11 justify-center"
+      onPress={() =>
+        deck.open(decision, state.decisions.indexOf(decision) + 1, state.decisions.length)
+      }
+    >
+      <Text className="font-t3-semibold text-[15px]">Answer</Text>
+    </Pressable>
   );
 }
