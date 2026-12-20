@@ -216,7 +216,7 @@ export function useQuietDeck(
         items={[changed ? focused.item : (current ?? focused.item)]}
         actions={actions}
         focused={{ position: focused.position, total: focused.total, changed: Boolean(changed) }}
-        onClose={() => select(null)}
+        onClose={() => select((current) => (current === focused ? null : current))}
       />
     ) : null,
   };

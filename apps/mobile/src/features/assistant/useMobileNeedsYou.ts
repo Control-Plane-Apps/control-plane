@@ -166,12 +166,4 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
   ]);
 }
 
-export function sentNeedsYouKey(item: NeedsYouItem): string {
-  return JSON.stringify([
-    item.environmentId,
-    item.projectId,
-    item.coordinatorThreadId,
-    item.status.id,
-    item.status.decision.openedAt,
-  ]);
-}
+export { sentNeedsYouKey } from "../../state/decision-delivery";

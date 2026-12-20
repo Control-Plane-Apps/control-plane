@@ -10,7 +10,13 @@ import { LinkedStatusComposer } from "./LinkedStatusComposer";
 import { decisionDeckView } from "./makeDecisions.logic";
 import { OverviewQuestionAction } from "./OverviewQuestionAction";
 import { sentNeedsYouKey } from "./useMobileNeedsYou";
-import { useSentNeedsYouKeys, type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
+import { isDecisionPending } from "../../state/decision-delivery";
+import {
+  usePendingNeedsYouKeys,
+  useSentNeedsYouKeys,
+  type NeedsYouActions,
+  type NeedsYouItem,
+} from "./useNeedsYouActions";
 
 // Fork-owned. Make decisions (design Phone-Assistant-Decide, Phone-Decide,
 // Phone-Status-Simple): a black pill with the open count opens a card that
@@ -59,6 +65,7 @@ export function DecisionDeck(props: {
   };
   readonly style?: StyleProp<ViewStyle>;
 }) {
+  const pending = usePendingNeedsYouKeys();
   const sent = useSentNeedsYouKeys();
   const [answeredHere, setAnsweredHere] = useState(0);
   const [passed, setPassed] = useState<ReadonlySet<string>>(() => new Set());
@@ -79,10 +86,13 @@ export function DecisionDeck(props: {
   if (item === null) return null;
 
   const key = sentNeedsYouKey(item);
+  const disabled = pending.has(key) || item.stale || props.focused?.changed === true;
+  const closeEditor = () => setComposingFor((current) => (current === key ? null : current));
   const { status } = item;
   const label = needsYouAnswerLabel(status.decision);
   const advance = () => setAnsweredHere((count) => count + 1);
   const answer = async (body: string) => {
+    if (isDecisionPending(key)) return false;
     if (props.focused && item.stale) {
       Alert.alert(
         "Project offline",
@@ -99,7 +109,7 @@ export function DecisionDeck(props: {
     }
     const ok = await props.actions.answer(item, body);
     if (ok) {
-      setComposingFor(null);
+      closeEditor();
       advance();
     }
     return ok;
@@ -142,16 +152,17 @@ export function DecisionDeck(props: {
           <ChatPill
             tone="primary"
             label={label}
-            disabled={item.stale || props.focused?.changed === true}
+            disabled={disabled}
             accessibilityLabel={`${label}, the recommended answer to ${status.title}`}
             onPress={() => void answer(label)}
           />
           <ChatPill
             tone="ghost"
             label="Other"
-            disabled={item.stale || props.focused?.changed === true}
+            disabled={disabled}
             accessibilityLabel={`Other, reply to ${status.title}`}
             onPress={() => {
+              if (disabled || isDecisionPending(key)) return;
               // In the coordinator chat, reply in place without pushing a second copy of this thread.
               if (item.direct && !props.projectChat && !props.focused) {
                 // The coordinator's composer takes it from here; move on.
@@ -186,9 +197,10 @@ export function DecisionDeck(props: {
       ) : null}
       {composingFor === key && (!item.stale || props.focused) ? (
         <LinkedStatusComposer
+          key={key}
           title={status.title}
           onSend={answer}
-          onClose={() => setComposingFor(null)}
+          onClose={closeEditor}
         />
       ) : null}
     </RaisedCard>

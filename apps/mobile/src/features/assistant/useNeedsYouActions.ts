@@ -4,7 +4,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
-import { sentNeedsYouKey, type NeedsYouItem } from "./useMobileNeedsYou";
+import type { NeedsYouItem } from "./useMobileNeedsYou";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { StackActions } from "@react-navigation/native";
@@ -12,7 +12,8 @@ import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tool
 import {
   enqueueDecision,
   sentNeedsYouKeysAtom,
-  submitDecision,
+  deliverDecision,
+  pendingNeedsYouKeysAtom,
 } from "../../state/decision-delivery";
 import { useCallback, useMemo } from "react";
 import { Alert } from "react-native";
@@ -33,6 +34,10 @@ import { statusReplyTagFor } from "../status/projectStatus.logic";
 // open the coordinator.
 
 export type { NeedsYouItem } from "./useMobileNeedsYou";
+
+export function usePendingNeedsYouKeys(): ReadonlySet<string> {
+  return useAtomValue(pendingNeedsYouKeysAtom);
+}
 
 export function useSentNeedsYouKeys(): ReadonlySet<string> {
   return useAtomValue(sentNeedsYouKeysAtom);
@@ -71,20 +76,19 @@ export function useNeedsYouActions(): NeedsYouActions {
       const coordinatorThreadId = item.coordinatorThreadId;
       const route = needsYouAnswerRoute(item, label);
       if (route === null) return false;
-      const key = sentNeedsYouKey(item);
       const coordinator =
         threads.find(
           (thread) =>
-            thread.environmentId === item.project.environmentId &&
-            thread.id === coordinatorThreadId,
+            thread.environmentId === item.environmentId && thread.id === coordinatorThreadId,
         ) ?? null;
       const metadata = makeQueuedMessageMetadata();
       try {
-        return await submitDecision(key, () =>
+        return await deliverDecision(item, threadOutboxManager, () =>
           route.kind === "direct"
             ? enqueueDecision(
                 {
-                  environmentId: item.project.environmentId,
+                  environmentId: item.environmentId,
+                  decisionProjectId: item.projectId,
                   threadId: coordinatorThreadId,
                   messageId: MessageId.make(metadata.messageId),
                   commandId: CommandId.make(metadata.commandId),

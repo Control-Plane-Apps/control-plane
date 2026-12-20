@@ -1,4 +1,5 @@
 import {
+  deliverDecision,
   enqueueDecision,
   submitDecision,
   sentNeedsYouKeysAtom,
@@ -144,7 +145,13 @@ import {
   clearPendingThreadCreationOutcome,
   pendingThreadCreationOutcomesAtom,
 } from "./pending-thread-creation";
-import type { QueuedThreadMessage } from "./thread-outbox-model";
+import {
+  decodeQueuedThreadMessage,
+  encodeQueuedThreadMessage,
+  type QueuedThreadMessage,
+} from "./thread-outbox-model";
+import { createThreadOutboxManager } from "./thread-outbox-manager";
+import { needsYouAnswerRoute } from "../features/assistant/needsYouAnswerRoute";
 import * as composerDrafts from "./use-composer-drafts";
 import { recoverFailedThreadDraft } from "./recover-failed-thread-draft";
 import { editingQueuedMessageIdsAtom } from "./use-thread-outbox";
@@ -821,17 +828,75 @@ it("releases only a rejected decision version after durable recovery and accepts
   expect(sent().has(key)).toBe(true);
 });
 
-it("blocks a replay of the same queued question after a restart", async () => {
-  const text = "Re: Launch [status:launch@1735689600000]\n\nOnly in Boise";
-  await harness.manager.enqueue(queuedMessage({ messageId: "before-restart", text }));
-  await expect(
-    enqueueDecision(
-      queuedMessage({ messageId: "after-restart", text: text.replace("Boise", "Idaho") }),
-      harness.manager,
-    ),
-  ).rejects.toThrow("already queued");
-  expect(remainingMessages()).toHaveLength(1);
-});
+it.each([true, false])(
+  "checks persisted direct answers before sending via either route (direct %s)",
+  async (direct) => {
+    appAtomRegistry.set(sentNeedsYouKeysAtom, new Set<string>());
+    const openedAt = "2025-01-01T00:00:00.000Z";
+    const owner = {
+      environmentId: EnvironmentId.make("environment-1"),
+      projectId: ProjectId.make("launch-project"),
+      coordinatorThreadId: ThreadId.make("thread-1"),
+      homeId: EnvironmentId.make("assistant-home"),
+      projectTitle: "Site",
+      machineLabel: "Owner",
+      stale: false,
+      direct,
+      status: {
+        id: "launch",
+        title: "Launch",
+        summary: "Ready",
+        state: "needs-you" as const,
+        updatedAt: openedAt,
+        decision: { question: "Where?", recommendation: "Anywhere", openedAt },
+      },
+    };
+    const original = needsYouAnswerRoute({ ...owner, direct: true }, "Boise only");
+    if (original?.kind !== "direct") throw new Error("Missing original route");
+    const legacy = queuedMessage({
+      messageId: "legacy",
+      text: original.text.replace("launch@", "legacy@"),
+    });
+    const persisted = encodeQueuedThreadMessage({
+      ...queuedMessage({ messageId: "before-restart", text: original.text }),
+      decisionProjectId: owner.projectId,
+    });
+    const outbox = createThreadOutboxManager({
+      registry: appAtomRegistry,
+      storage: {
+        load: async () => ({
+          messages: [decodeQueuedThreadMessage(persisted), legacy],
+          errors: [],
+        }),
+        write: async () => {},
+        remove: async () => {},
+      },
+    });
+    const send = vi.fn(async (_route: ReturnType<typeof needsYouAnswerRoute>) => {});
+    const attempt = (item: typeof owner) =>
+      deliverDecision(item, outbox, () => send(needsYouAnswerRoute(item, "Idaho")));
+    await expect(attempt(owner)).rejects.toThrow("already queued");
+    await expect(attempt({ ...owner, status: { ...owner.status, id: "legacy" } })).rejects.toThrow(
+      "already queued",
+    );
+    expect(send).not.toHaveBeenCalled();
+    const changed = { ...owner.status.decision, openedAt: "2025-01-01T00:00:00.001Z" };
+    for (const other of [
+      { ...owner, status: { ...owner.status, decision: changed } },
+      { ...owner, status: { ...owner.status, id: "other" } },
+      { ...owner, projectId: ProjectId.make("another-project") },
+      { ...owner, environmentId: EnvironmentId.make("another-environment") },
+      { ...owner, coordinatorThreadId: ThreadId.make("another-owner") },
+    ]) {
+      expect(await attempt(other)).toBe(true);
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: direct ? "direct" : "linked" }),
+      );
+    }
+    await expect(attempt(owner)).rejects.toThrow("already queued");
+    expect(send).toHaveBeenCalledTimes(5);
+  },
+);
 
 it("never marks an original decision sent when the acknowledged payload changed", async () => {
   const message = queuedMessage({
