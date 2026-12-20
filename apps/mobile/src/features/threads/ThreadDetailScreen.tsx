@@ -1,3 +1,4 @@
+import { useQuietRead } from "./useQuietRead";
 import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
 import { useChatLoadingPresentation } from "../connection/useChatLoadingPresentation";
 import { ConnectionStatusLine } from "../connection/ConnectionStatusLine";
@@ -168,6 +169,8 @@ export interface ThreadDetailScreenProps {
   readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
   readonly feedFooter?: ReactElement | null;
+  readonly quietRevision?: number | undefined;
+  readonly unreadRevision?: number | undefined;
   readonly environmentId: EnvironmentId;
   readonly projectWorkspaceRoot: string | null;
   readonly threadCwd: string | null;
@@ -867,6 +870,18 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     });
   }, [freeze, scrollMessageToEnd]);
 
+  useQuietRead(
+    props.environmentId,
+    props.selectedThread.id,
+    showContent &&
+      endFollowEnabled &&
+      contentPresentationKind === "ready" &&
+      props.threadSyncStatus === "live" &&
+      !props.activePendingApproval &&
+      !props.activePendingUserInput
+      ? props.unreadRevision
+      : undefined,
+  );
   const showScrollToEndButton = contentPresentationKind === "ready" && !endFollowEnabled;
   const latestMessageId = useMemo(
     () => latestFeedMessageId(props.selectedThreadFeed),
@@ -877,11 +892,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   if (endFollowEnabled && seenMessageId !== latestMessageId) {
     setSeenMessageId(latestMessageId);
   }
-  const newMessagesBelow = hasNewMessagesBelow({
-    followingEnd: endFollowEnabled,
-    latestMessageId,
-    seenMessageId,
-  });
+  const [seenRevision, setSeenRevision] = useState(props.quietRevision);
+  if (endFollowEnabled && seenRevision !== props.quietRevision) {
+    setSeenRevision(props.quietRevision);
+  }
+  const newMessagesBelow =
+    (!endFollowEnabled && (props.quietRevision ?? 0) > (seenRevision ?? 0)) ||
+    hasNewMessagesBelow({
+      followingEnd: endFollowEnabled,
+      latestMessageId,
+      seenMessageId,
+    });
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
 

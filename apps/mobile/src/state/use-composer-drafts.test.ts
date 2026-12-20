@@ -2989,3 +2989,14 @@ it("discards late media after Send even when the next draft repeats the selected
   await paste;
   expect(getComposerDraftSnapshot(key)).toMatchObject({ text, attachments: [] });
 });
+
+it("freezes the first quiet revision through edits and persistence until the draft is cleared", () => {
+  setComposerDraftText("thread", "yes to", 4);
+  setComposerDraftText("thread", "yes to 2", 5);
+  const saved = getComposerDraftSnapshot("thread");
+  const restored = decodePersistedComposerState({ schemaVersion: 1, drafts: { thread: saved } });
+  expect(restored.drafts.thread?.quietRevision).toBe(4);
+  setComposerDraftText("thread", "", 5);
+  setComposerDraftText("thread", "yes to 1", 6);
+  expect(getComposerDraftSnapshot("thread").quietRevision).toBe(6);
+});

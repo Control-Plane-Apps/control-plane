@@ -390,6 +390,7 @@ export async function restoreRejectedQueuedMessage(
       stampRecoveryDraftProject(queuedMessage, draftKey);
       await mergeComposerDraftContent(draftKey, {
         text: queuedMessage.text,
+        quietRevision: queuedMessage.quietRevision,
         context: queuedMessage.context,
         attachments: queuedMessage.attachments,
       });
@@ -804,6 +805,9 @@ export function useThreadOutboxDrain(): void {
         input: {
           commandId: queuedMessage.commandId,
           threadId: queuedMessage.threadId,
+          ...(queuedMessage.quietRevision !== undefined
+            ? { quietRevision: queuedMessage.quietRevision }
+            : {}),
           message: {
             messageId: queuedMessage.messageId,
             role: "user",

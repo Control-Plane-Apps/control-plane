@@ -320,6 +320,7 @@ export class ComposerDraftPersistenceError extends Schema.TaggedError<ComposerDr
 }
 
 export interface ComposerDraft {
+  readonly quietRevision?: number | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -350,6 +351,7 @@ export interface ComposerDraftProject {
 }
 
 export interface ComposerDraftContent {
+  readonly quietRevision?: number | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -394,6 +396,7 @@ const PersistedComposerContextSchema = Schema.Struct({
 });
 
 const ComposerDraftSchema = Schema.Struct({
+  quietRevision: Schema.optional(Schema.Number),
   text: Schema.String,
   context: Schema.optional(PersistedComposerContextSchema),
   attachments: Schema.Array(DraftComposerAttachmentSchema),
@@ -1286,12 +1289,19 @@ export function setStickyComposerModelSelection(modelSelection: ModelSelection):
   schedulePersistComposerState();
 }
 
-export function setComposerDraftText(draftKey: string, value: string): void {
+export function setComposerDraftText(
+  draftKey: string,
+  value: string,
+  quietRevision?: number,
+): void {
   let removed: ReadonlyArray<DraftComposerAttachment> = [];
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
     const context = referencedComposerContext(value, existing.context);
-    const draft = withReferencedContextFiles(existing, value, context);
+    const edited = withReferencedContextFiles(existing, value, context);
+    const revision = value.trim() ? (existing.quietRevision ?? quietRevision) : undefined;
+    const draft =
+      edited.quietRevision === revision ? edited : { ...edited, quietRevision: revision };
     removed = existing.attachments.filter((attachment) => !draft.attachments.includes(attachment));
     return withComposerDraft(current, draftKey, draft);
   });
@@ -1658,6 +1668,9 @@ export function mergeComposerDraftContentState(
     ...current,
     [draftKey]: {
       ...existing,
+      ...(content.quietRevision !== undefined && existing.quietRevision === undefined
+        ? { quietRevision: content.quietRevision }
+        : {}),
       text,
       attachments,
       context,
