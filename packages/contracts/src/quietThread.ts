@@ -490,3 +490,70 @@ export function quietSummary(snapshot: QuietRevision, line: ReturnType<typeof qu
     items: lead && items.includes(lead) ? [lead, ...items.filter((i) => i !== lead)] : items,
   };
 }
+
+export function quietDraftChanged(
+  state: QuietThreadState | undefined,
+  revision: number | undefined,
+) {
+  if (!state || revision === undefined || revision === state.revision) return false;
+  const seen = state.history.find((row) => row.revision === revision);
+  if (!seen) return state.decisions.length > 0;
+  return (
+    seen.decisions.length !== state.decisions.length ||
+    seen.decisions.some(
+      (d, i) => d.id !== state.decisions[i]?.id || d.version !== state.decisions[i]?.version,
+    )
+  );
+}
+
+export function quietAutoDecision(
+  state: QuietThreadState | undefined,
+  assistant: boolean,
+  now: number,
+  lastDirectAt?: string,
+) {
+  if (
+    !state ||
+    state.items.some((i) => ["hold", "release-hold", "risk", "safety"].includes(i.kind))
+  )
+    return;
+  const pending = state.decisions.filter(
+    (d) => !lastDirectAt || Date.parse(d.openedAt) > Date.parse(lastDirectAt),
+  );
+  return (
+    pending.find((d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000)) ??
+    (assistant ? undefined : pending[0])
+  );
+}
+
+export function quietReceiptLabel(
+  receipts: readonly QuietAnswerReceipt[] | undefined,
+  messageId: string,
+) {
+  const entries = receipts?.filter((r) => r.messageId === messageId);
+  if (!entries?.length) return;
+  const labels = {
+    received: "Received",
+    queued: "Queued for the coordinator",
+    delivered: "Delivered",
+    confirmed: "Confirmed",
+    failed: "Not delivered",
+    held: "Delivery held",
+    replaced: "Replaced by your newer answer",
+  };
+  const stages = [...new Set(entries.map((r) => r.stage))];
+  const text = stages
+    .map((stage) => {
+      const count = entries.filter((r) => r.stage === stage).length;
+      if (entries.length === 1) return labels[stage];
+      if (stage === "delivered" || stage === "confirmed")
+        return count + " " + (count === 1 ? "answer" : "answers") + " " + stage;
+      return count + " " + labels[stage].toLowerCase();
+    })
+    .join(" · ");
+  return {
+    text,
+    failed: stages.includes("failed"),
+    retryable: entries.every((r) => r.stage === "failed" && r.retryable),
+  };
+}

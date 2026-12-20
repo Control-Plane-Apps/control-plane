@@ -469,9 +469,7 @@ export function useThreadComposerState() {
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: composeReplyText(text, quote, replyTag),
-      ...(quietThread && !replyTag
-        ? { quietRevision: draft.quietRevision ?? quietThread.revision }
-        : {}),
+      ...(quietThread && !replyTag ? { quietRevision: draft.quietRevision ?? 0 } : {}),
       attachments,
       context: draft.context,
       modelSelection,
@@ -531,7 +529,7 @@ export function useThreadComposerState() {
       }
 
       const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-      setComposerDraftText(threadKey, value, quietThread?.revision);
+      setComposerDraftText(threadKey, value, quietThread?.revision ?? 0);
     },
     [selectedThreadShell, quietThread?.revision],
   );

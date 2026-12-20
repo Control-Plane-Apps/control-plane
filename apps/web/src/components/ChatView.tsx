@@ -238,6 +238,11 @@ import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
 import { useQuietRead } from "./quiet/useQuietRead";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
+import {
+  quietAutoDecision,
+  quietDraftChanged,
+  statusDecisionButtonReplyText,
+} from "@t3tools/contracts";
 import { requestDecision } from "./quiet/decisionRequest";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { AgentSummary } from "./status/AgentSummary";
@@ -253,7 +258,6 @@ import {
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
-  statusDecisionButtonReplyText,
   sentRecommendationKeys,
 } from "./status/projectStatus.logic";
 import {
@@ -3632,7 +3636,11 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadShell?.quietThread,
     activeServerThread?.quietThread,
   );
-  const draftRevision = useQuietDraft(activeThreadKey, quiet, composerHasUnsentContent);
+  const { revision: draftRevision, switchRevision } = useQuietDraft(
+    activeThreadKey,
+    quiet,
+    composerHasUnsentContent,
+  );
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
   const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
@@ -6397,6 +6405,66 @@ export default function ChatView(props: ChatViewProps) {
   const supportsPinning = serverConfig?.environment.capabilities.threadPinning === true;
   const activeThreadPinned = supportsPinning && activeThreadShell?.pinnedAt != null;
   const nowMinute = useNowMinute();
+  const attemptedQuestion = useRef<string | null>(null);
+  const latestDirect = quietView.messages.findLast(
+    (message) => message.role === "user" && !message.source,
+  );
+  const autoQuestion = quietAutoDecision(
+    quiet,
+    activeProject?.assistant?.scope === "global" || !!globalAssistantChrome,
+    Date.parse(nowMinute + ":00Z"),
+    latestDirect?.createdAt,
+  );
+  useEffect(() => {
+    if (!activeThreadKey || !activeThreadRef || !quiet || !autoQuestion || threadSyncPhase !== null)
+      return;
+    const identity = JSON.stringify([activeThreadKey, autoQuestion.id, autoQuestion.version]);
+    if (attemptedQuestion.current === identity) return;
+    attemptedQuestion.current = identity;
+    if (
+      composerHasUnsentContent ||
+      statusReplyTag ||
+      quoteReplyDraft ||
+      !timelineLiveFollowEnabled ||
+      !isAtEndRef.current ||
+      document.visibilityState !== "visible" ||
+      (isWorking && !quietWorking)
+    )
+      return;
+    requestDecision({
+      threadKey: activeThreadKey,
+      target: autoQuestion,
+      order: quiet.decisions,
+      automatic: true,
+    });
+    useRightPanelStore.getState().open(activeThreadRef, "status");
+  }, [
+    activeThreadKey,
+    activeThreadRef,
+    quiet,
+    autoQuestion,
+    threadSyncPhase,
+    composerHasUnsentContent,
+    statusReplyTag,
+    quoteReplyDraft,
+    timelineLiveFollowEnabled,
+    isWorking,
+    quietWorking,
+  ]);
+  const updatedQuestion =
+    statusReplyTag?.openedAt &&
+    !statusReplyTag.relay &&
+    !statusReplyTag.asking &&
+    statusReplySource?.decision &&
+    !statusReplySource.decision.answeredAt &&
+    statusReplySource.decision.openedAt !== statusReplyTag.openedAt
+      ? statusReplySource
+      : undefined;
+  const changedDraft =
+    !statusReplyTag &&
+    !quoteReplyDraft &&
+    composerHasUnsentContent &&
+    quietDraftChanged(quiet, draftRevision);
   const snoozeNow = new Date().toISOString();
   const activeThreadSnoozed =
     activeThreadShell !== null &&
@@ -10743,6 +10811,7 @@ export default function ChatView(props: ChatViewProps) {
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
                   threadTitle={heldTimelineShell?.title ?? activeThread.title}
+                  answerReceipts={paintOnlyDisplayedTimeline ? undefined : quiet?.answerReceipts}
                   quietFooter={
                     !paintOnlyDisplayedTimeline &&
                     hasQuietFooter &&
@@ -10948,6 +11017,25 @@ export default function ChatView(props: ChatViewProps) {
                     </div>
                   ) : null}
                   <DecisionDeckSlot className="pb-2.5" />
+                  {updatedQuestion || changedDraft ? (
+                    <div className="pb-2 text-[13px] text-(--text-2)" role="status">
+                      {updatedQuestion
+                        ? "This question changed. "
+                        : "The decision list changed while you were typing. "}
+                      {quiet?.decisions.length || updatedQuestion ? (
+                        <button
+                          type="button"
+                          className="cursor-pointer font-medium text-(--text) underline"
+                          onClick={() => {
+                            if (updatedQuestion) startStatusReply(updatedQuestion);
+                            switchRevision();
+                          }}
+                        >
+                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div
                     className="relative"
                     style={

@@ -78,7 +78,8 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   const decision = status.decision;
   const card = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (props.focusRequest) card.current?.focus({ preventScroll: true });
+    if (props.focusRequest && !("automatic" in props.focusRequest && props.focusRequest.automatic))
+      card.current?.focus({ preventScroll: true });
   }, [props.focusRequest]);
   const [why, setWhy] = useState(false);
   if (decision === undefined) return null;

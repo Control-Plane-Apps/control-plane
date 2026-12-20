@@ -1,5 +1,8 @@
 import { quietMobileHistory } from "./quietThread";
 import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
+import { AppText as Text } from "../../components/AppText";
+import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import {
@@ -444,6 +447,15 @@ function ThreadRouteContent(
     composer.draftMessage.trim().length > 0 ||
     (selectedThread?.session?.status === "running" &&
       composer.conversation?.messages.at(-1)?.role === "user");
+  const quietNow = useMinuteNow();
+  const autoDecision = quietAutoDecision(
+    quiet,
+    selectedThreadProject?.assistant?.scope === "global",
+    quietNow,
+    composer.conversation?.messages.findLast(
+      (message) => message.role === "user" && !message.source,
+    )?.createdAt,
+  );
   const hasSummary =
     quiet &&
     (quiet.items.length ||
@@ -1332,7 +1344,30 @@ function ThreadRouteContent(
             assistantTimeline={assistantTimeline}
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
             renderBeforeMessage={renderBeforeMessage}
-            renderFeedEntryAccessory={renderFeedEntryAccessory}
+            renderFeedEntryAccessory={
+              quiet?.answerReceipts?.length
+                ? (entry, markdown) => {
+                    const receipt = quietReceiptLabel(quiet.answerReceipts, entry.id);
+                    return (
+                      <>
+                        {receipt ? (
+                          <Text
+                            accessibilityLiveRegion="polite"
+                            className={
+                              receipt.failed
+                                ? "text-right text-[12px] text-destructive"
+                                : "text-right text-[12px] text-foreground-muted"
+                            }
+                          >
+                            {receipt.text}
+                          </Text>
+                        ) : null}
+                        {renderFeedEntryAccessory?.(entry, markdown)}
+                      </>
+                    );
+                  }
+                : renderFeedEntryAccessory
+            }
             composerPlaceholder={assistantScreen?.composerPlaceholder}
             replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
             composerAccessory={
@@ -1340,6 +1375,34 @@ function ThreadRouteContent(
             }
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
+            }
+            quietDecisionContext={
+              quiet
+                ? {
+                    state: quiet,
+                    draftRevision: composer.draftQuietRevision,
+                    statuses: selectedThreadProject?.assistant?.statuses ?? [],
+                    auto:
+                      autoDecision &&
+                      !conversing &&
+                      !quietDeck.deck &&
+                      quietDeck.decisions.some(
+                        (item) =>
+                          item.status.id === autoDecision.statusId &&
+                          item.status.decision.openedAt === autoDecision.version,
+                      )
+                        ? {
+                            target: autoDecision,
+                            open: () =>
+                              quietDeck.open(
+                                autoDecision,
+                                quiet.decisions.indexOf(autoDecision) + 1,
+                                quiet.decisions.length,
+                              ),
+                          }
+                        : undefined,
+                  }
+                : undefined
             }
             quietRevision={quiet?.revision}
             unreadRevision={
