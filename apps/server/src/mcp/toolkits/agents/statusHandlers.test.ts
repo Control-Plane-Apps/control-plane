@@ -1082,7 +1082,11 @@ describe("StatusDeadlineReactor", () => {
         expect(sent.map((message) => message.messageId)).toEqual([
           statusReminderMessageId(PROJECT_ID, "payouts", NOW),
         ]);
-        expect(sent[0]?.source).toEqual({ kind: "agent", threadTitle: "Status" });
+        expect(sent[0]?.source).toEqual({
+          kind: "agent",
+          threadTitle: "Status",
+          quietOrigin: true,
+        });
         // Delivered like a schedule run: the coordinator's next idle moment starts a turn on it.
         const deliveries = yield* makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
           PROJECT_ID,
@@ -2041,7 +2045,11 @@ describe("Stalled rows", () => {
         expect(sent.map((message) => message.messageId)).toEqual([
           statusStallMessageId(PROJECT_ID, "pdf", Date.parse(NOW)),
         ]);
-        expect(sent[0]?.source).toEqual({ kind: "agent", threadTitle: "Status" });
+        expect(sent[0]?.source).toEqual({
+          kind: "agent",
+          threadTitle: "Status",
+          quietOrigin: true,
+        });
         expect(sent[0]?.text).toContain('"Report PDF export" [status:pdf]');
         expect(sent[0]?.text).toContain("No agent running for 15m");
         expect(sent[0]?.text).toContain("cp_status_set");

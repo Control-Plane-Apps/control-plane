@@ -642,7 +642,7 @@ export const ManagerBacklogRequirements = Schema.Struct({
 
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
-export const OrchestrationAgentMessageSource = Schema.Struct({
+const ClientAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
   threadTitle: Schema.optional(TrimmedNonEmptyString),
@@ -695,6 +695,11 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   /** The Project schedule that sent this prompt; `threadTitle` is its name. */
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   backlog: Schema.optionalKey(ManagerBacklogRequirements),
+});
+export const OrchestrationAgentMessageSource = Schema.Struct({
+  ...ClientAgentMessageSource.fields,
+  /** Only server deliveries can mark a coordinator request as routine activity. */
+  quietOrigin: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationAgentMessageSource = typeof OrchestrationAgentMessageSource.Type;
 
@@ -1706,7 +1711,7 @@ export const ClientThreadTurnStartCommand = Schema.Struct({
     attachments: Schema.Array(Schema.Union([UploadChatAttachment, ChatAttachment])),
     context: Schema.optional(OrchestrationMessageContext),
     // Remote user provenance is minted only by the server after verifying the Assistant machine.
-    source: Schema.optional(OrchestrationAgentMessageSource),
+    source: Schema.optional(ClientAgentMessageSource),
   }),
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),

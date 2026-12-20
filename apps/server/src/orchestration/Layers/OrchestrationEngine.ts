@@ -30,6 +30,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   agentManagerRole,
+  isStatusMessageId,
   canManageAgent,
   OrchestrationCommand,
   taskIntentKey,
@@ -555,6 +556,30 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           ),
         );
         const plannedEvents = Array.isArray(eventBase) ? eventBase : [eventBase];
+        // An agent-shaped client message alone is not trusted provenance.
+        // Only an internal append or a locally authenticated sender can fold a turn.
+        const internalDelivery =
+          envelope.command.type === "thread.message.user.append" || !!envelope.localAgentSender;
+        if (internalDelivery) {
+          for (const event of plannedEvents) {
+            if (event.type !== "thread.message-sent" || event.payload.role !== "user") continue;
+            const source = event.payload.source;
+            if (
+              source?.kind !== "agent" ||
+              source.scheduleId ||
+              (!source.threadId && !isStatusMessageId(event.payload.messageId))
+            )
+              continue;
+            const target = commandReadModelStore.getThread(event.payload.threadId);
+            if (
+              !target ||
+              commandReadModelStore.getProject(target.projectId)?.assistant?.coordinatorThreadId !==
+                target.id
+            )
+              continue;
+            Object.assign(event.payload, { source: { ...source, quietOrigin: true } });
+          }
+        }
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =

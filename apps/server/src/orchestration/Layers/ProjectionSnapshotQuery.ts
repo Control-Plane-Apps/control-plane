@@ -1078,7 +1078,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const agentTurn = sql`coordinator.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projection_thread_messages request
         WHERE request.thread_id = turns.thread_id AND request.message_id = turns.pending_message_id
           AND request.role = 'user' AND json_extract(request.source_json, '$.kind') = 'agent'
-          AND json_extract(request.source_json, '$.threadId') IS NOT NULL
+          AND json_extract(request.source_json, '$.quietOrigin')=1
           AND json_extract(request.source_json, '$.scheduleId') IS NULL)`;
   const noticeSourceColumn = () => sql`CASE
       WHEN coordinator.project_id IS NULL THEN NULL
@@ -3985,7 +3985,7 @@ pending_approval_requests AS (
           JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
           JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
           WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
-            AND json_extract(m.source_json,'$.threadId') IS NOT NULL
+            AND json_extract(m.source_json,'$.quietOrigin')=1
             AND json_extract(m.source_json,'$.scheduleId') IS NULL
         `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
         for (const row of rows) agentTurnIds.add(row.turnId);

@@ -16,10 +16,14 @@ it("leaves worker history untouched and folds only linked agent requests and the
   };
   const messages = [
     { id: "human", role: "user" },
-    { id: "report", role: "user", source: { kind: "agent", threadId: "worker" } },
+    {
+      id: "report",
+      role: "user",
+      source: { kind: "agent", threadId: "worker", quietOrigin: true },
+    },
     { id: "reply", role: "assistant", turnId: "direct" },
     { id: "automatic", role: "assistant", turnId: "automatic" },
-    { id: "unknown", role: "user", source: { kind: "agent" } },
+    { id: "unknown", role: "user", source: { kind: "agent", threadId: "worker" } },
     {
       id: "brief",
       role: "user",

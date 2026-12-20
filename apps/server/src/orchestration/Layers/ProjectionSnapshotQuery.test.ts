@@ -158,7 +158,12 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
       revision: 4,
       readRevision: 3,
       activeCount: 2,
-      activity: [],
+      activity: Array.from({ length: 200 }, (_, i) => ({
+        id: String(i),
+        at: now,
+        source: "Worker",
+        action: "Reported",
+      })),
       history: [],
       items: [],
       decisions: [],
@@ -167,7 +172,7 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     };
     yield* sql`UPDATE projection_threads SET quiet_thread_json=${encodeJson(quietThread)} WHERE thread_id='manager-1'`;
     yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at,source_json)
-      VALUES ('report','manager-1',NULL,'user','hi',0,${now},${now},json_object('kind','agent','threadId','agent-1'))`;
+      VALUES ('report','manager-1',NULL,'user','hi',0,${now},${now},json_object('kind','agent','threadId','agent-1','quietOrigin',json('true')))`;
     yield* sql`UPDATE projection_turns SET pending_message_id='report' WHERE thread_id='manager-1'`;
     const coordinator = (yield* snapshot).threads.find((t) => t.id === "manager-1");
     assert.deepStrictEqual(coordinator?.quietThread, quietThread);

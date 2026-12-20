@@ -73,6 +73,7 @@ export const layer = Layer.effect(
       yield* Effect.forkScoped(
         settings.streamChanges.pipe(Stream.runForEach(() => Queue.offer(queue, "refresh"))),
       );
+      const activeCounts = new Map<ThreadId, number>();
       const pendingFinishes = new Map<ThreadId, string[]>();
       const refresh = Effect.fn("quiet.refresh")(function* (
         events: readonly (OrchestrationEvent | "refresh" | "deadline")[],
@@ -82,6 +83,17 @@ export const layer = Layer.effect(
         );
         const access = (yield* settings.getSettings).assistant;
         const changed = new Set<string>();
+        const dirty = new Set<string>();
+        const reconnect = events.some(
+          (e) =>
+            e === "refresh" ||
+            (typeof e !== "string" &&
+              (e.type === "project.meta-updated" ||
+                e.type === "project.created" ||
+                e.type === "project.deleted" ||
+                e.type === "thread.unarchived")),
+        );
+
         const due = new Set(engine.due());
         const activity = new Map<ThreadId, QuietActivity[]>();
         const requested = new Set<string>();
@@ -93,6 +105,7 @@ export const layer = Layer.effect(
         for (const event of events) {
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
+            dirty.add(event.payload.projectId);
             changed.add(JSON.stringify([event.payload.projectId, event.payload.statusId]));
             continue;
           }
@@ -104,12 +117,12 @@ export const layer = Layer.effect(
           const at = event.occurredAt;
           if (event.type === "thread.message-sent") {
             const { threadId, messageId, source, text } = event.payload;
-            if (source?.kind === "agent" && source.threadId && !source.scheduleId) {
+            if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
               add(threadId, {
                 id: messageId,
                 at,
                 source: source.threadTitle ?? "Agent",
-                threadId: source.threadId,
+                ...(source.threadId ? { threadId: source.threadId } : {}),
                 action: "Reported",
                 messageId,
                 result: text.slice(0, 240),
@@ -131,7 +144,7 @@ export const layer = Layer.effect(
           ON t.thread_id=m.thread_id AND t.pending_message_id=m.message_id
           WHERE t.thread_id=${threadId} AND t.turn_id=${turnId}
           AND json_extract(m.source_json,'$.kind')='agent'
-          AND json_extract(m.source_json,'$.threadId') IS NOT NULL
+          AND json_extract(m.source_json,'$.quietOrigin')=1
           AND json_extract(m.source_json,'$.scheduleId') IS NULL`;
             if (agent)
               add(threadId, {
@@ -158,6 +171,20 @@ export const layer = Layer.effect(
           const boards = global
             ? projects.filter((b) => !b.assistant?.scope && isProjectInAssistantReach(access, b.id))
             : [p];
+          const activeCount = active
+            .filter((a) => boards.some((b) => b.id === a.project))
+            .reduce((sum, a) => sum + a.count, 0);
+          // A session change elsewhere should never fetch and rewrite every
+          // coordinator's message history, thread shell and durable rollup.
+          if (
+            !reconnect &&
+            activeCounts.get(threadId) === activeCount &&
+            !due.has(threadId) &&
+            !activity.has(threadId) &&
+            !requested.has(threadId) &&
+            !boards.some((board) => dirty.has(board.id))
+          )
+            continue;
           const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
           if (!current) continue;
           due.delete(threadId);
@@ -174,15 +201,8 @@ export const layer = Layer.effect(
           );
           const next = engine.sync(threadId, {
             ...outcome,
-            reconnect: events.some(
-              (e) =>
-                e === "refresh" ||
-                (e !== "deadline" &&
-                  (e.type === "thread.unarchived" || e.type === "project.meta-updated")),
-            ),
-            activeCount: active
-              .filter((a) => boards.some((b) => b.id === a.project))
-              .reduce((sum, a) => sum + a.count, 0),
+            reconnect,
+            activeCount,
             activity: activity.get(threadId) ?? [],
             requested: requested.has(threadId),
           });
@@ -196,6 +216,7 @@ export const layer = Layer.effect(
                 })),
               }
             : next;
+          activeCounts.set(threadId, activeCount);
           if (NodeUtil.isDeepStrictEqual(previous, state)) continue;
           yield* commands.dispatch({
             type: "thread.quiet.publish",
@@ -229,7 +250,8 @@ export const layer = Layer.effect(
                 Effect.gen(function* () {
                   yield* Effect.logWarning("Quiet thread synchronization failed", cause);
                   yield* Effect.sleep("1 second");
-                  yield* Queue.offer(queue, "refresh");
+                  // Retain original event IDs through transient projection failures.
+                  yield* Queue.offerAll(queue, [...batch, "refresh" as const]);
                 }),
               ),
             );

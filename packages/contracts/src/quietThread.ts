@@ -63,7 +63,7 @@ interface QuietMessage {
   readonly source?:
     | {
         readonly kind: string;
-        readonly threadId?: string | undefined;
+        readonly quietOrigin?: boolean | undefined;
         readonly scheduleId?: string | undefined;
       }
     | undefined;
@@ -84,7 +84,7 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
     if (message.role === "user") {
       return !(
         message.source?.kind === "agent" &&
-        message.source.threadId &&
+        message.source.quietOrigin &&
         !message.source.scheduleId
       );
     }
