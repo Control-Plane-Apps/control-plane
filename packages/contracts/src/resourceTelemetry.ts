@@ -7,8 +7,23 @@ import { DesktopUpdateStateSchema } from "./ipc.ts";
 
 export const RESOURCE_MONITOR_PROTOCOL_VERSION = 3 as const;
 
+/** Null counters mean no verified cgroup measurement for that agent. */
+export const AgentCgroupUsage = Schema.Struct({
+  threadId: TrimmedNonEmptyString,
+  title: Schema.optionalKey(TrimmedNonEmptyString),
+  cpuMillicores: Schema.NullOr(NonNegativeInt),
+  peakCpuMillicores: Schema.NullOr(NonNegativeInt),
+  memoryBytes: Schema.NullOr(NonNegativeInt),
+  peakMemoryBytes: Schema.NullOr(NonNegativeInt),
+});
+export type AgentCgroupUsage = typeof AgentCgroupUsage.Type;
+
 /** Whole-host capacity, independent of T3's process diagnostics. */
 export const HostResourcesSnapshot = Schema.Struct({
+  limitingFactor: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  memoryHeadroomBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  cpuHeadroomMillicores: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  agentUsage: Schema.optionalKey(Schema.Array(AgentCgroupUsage)),
   capacityWaits: Schema.optionalKey(Schema.Array(AgentCapacityWait)),
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
