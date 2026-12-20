@@ -27,8 +27,10 @@ export function quietStatus(
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
   delivery: ReadonlyMap<string, string> = new Map(),
+  now = Date.now(),
 ) {
   const decisions: QuietDecision[] = [];
+  const blockingIds: string[] = [];
   const checkpoints = [];
   const items: QuietSummaryItem[] = [];
   for (const project of boards) {
@@ -61,13 +63,14 @@ export function quietStatus(
             due,
             nextCheck: "when the linked machine reconnects",
             lastConfirmed: agent.lastActivityAt,
-            disconnected: due <= Date.now(),
+            disconnected: due <= now,
           });
           break;
         }
       }
       const d = row.decision;
       if (d && isStatusBoardVisible(row) && isStatusNeedingUser(row)) {
+        if (d.blocking) blockingIds.push(id);
         decisions.push({
           ...route,
           id,
@@ -133,12 +136,12 @@ export function quietStatus(
       });
     }
   }
-  return { checkpoints, decisions, items, blockingIds: decisions.map((d) => d.id) };
+  return { checkpoints, decisions, items, blockingIds };
 }
 
 export function parseNumberedAnswers(text: string) {
   const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
-  if (!/^(yes|no)(?: to)? #?\d/.test(normalized)) return;
+  if (!/^(?:yes|no)(?: to)? #?\d+(?:\s*(?:,|\band\b)|$)/.test(normalized)) return;
   const choices = new Map<number, boolean>();
   let yes = false;
   for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
@@ -161,24 +164,26 @@ export function numberedChoices(
   state: QuietThreadState | undefined,
   project: OrchestrationProject | undefined,
 ) {
+  if (revision === undefined || (state?.revision === revision && !state.decisions.length)) return;
   const parsed = parseNumberedAnswers(text);
   if (!parsed) return;
   if (!parsed.choices) return { error: parsed.error };
   if (
     !state ||
-    revision === undefined ||
     !project?.assistant ||
     project.assistant.archivedAt ||
     project.assistant.retiredAt
   ) {
     return { error: "That decision list changed. Review the current questions." };
   }
-  if (project.assistant.scope === "global") {
-    return { error: "Answer each question on its current Project card." };
-  }
+
   const seen =
     state.revision === revision ? state : state.history.find((h) => h.revision === revision);
   if (!seen) return { error: "That decision list changed. Review the current questions." };
+  if (!seen.decisions.length) return;
+  if (project.assistant.scope === "global") {
+    return { error: "Answer each question on its current Project card." };
+  }
   const { choices } = parsed;
   const replies: string[] = [];
   const receipt: string[] = [];
@@ -361,11 +366,12 @@ export function isDecisionCorrection(text: string) {
   );
 }
 
-export function correctedAnswers(text: string, statuses: readonly ProjectStatus[]) {
+function correctionRows(text: string, statuses: readonly ProjectStatus[]) {
   if (!isDecisionCorrection(text)) return [];
   const reply = parseStatusReply(text);
   const body = (reply?.body ?? text).trim().toLowerCase();
   const candidates = statuses.filter((s) => isStatusBoardVisible(s) && s.decision?.answerMessageId);
+  if (!reply?.statusId && /^(?:stop|cancel)(?: all)?[.!]?$/.test(body)) return candidates;
   const named = candidates.filter((s) =>
     reply?.statusId
       ? s.id === reply.statusId &&
@@ -376,30 +382,69 @@ export function correctedAnswers(text: string, statuses: readonly ProjectStatus[
   );
   // An unqualified withdrawal holds pending answers. It never selects a replacement.
   const withdrawal =
-    /^(?:correction\b|(?:stop|cancel|wait)[.!]?$|i (?:meant|said|changed my mind)\b)|\b(?:decision|recommendation|answer|approval|split|instead|wrong)\b/i;
+    /^(?:correction\b|(?:stop|cancel|wait)(?: all)?[.!]?$|i (?:meant|said|changed my mind)\b)|\b(?:decision|recommendation|answer|approval|split|instead|wrong)\b/i;
   const affected = named.length || reply?.statusId || !withdrawal.test(body) ? named : candidates;
-  return [...new Set(affected.map((s) => s.decision!.answerMessageId!))];
+  return affected;
 }
 
-export function assistantCorrection(text: string, boards: readonly AssistantStatusBoard[]) {
+export function correctedAnswers(text: string, statuses: readonly ProjectStatus[]) {
+  return [...new Set(correctionRows(text, statuses).map((s) => s.decision!.answerMessageId!))];
+}
+
+export function assistantCorrections(text: string, boards: readonly AssistantStatusBoard[]) {
   const candidates = boards
     .filter((b) => !b.stale)
     .flatMap((board) =>
-      board.statuses.filter((row) => row.decision?.answerMessageId).map((row) => ({ board, row })),
+      board.statuses
+        .filter((row) => isStatusBoardVisible(row) && row.decision?.answerMessageId)
+        .map((row) => ({ board, row })),
     );
-  const affected = correctedAnswers(
+  // Message IDs are local to a machine. Never match a similarly named answer
+  // on a different route just because the two message IDs happen to agree.
+  const affected = correctionRows(
     text,
-    candidates.map((entry) => entry.row),
+    candidates.map(({ row }) => row),
   );
-  const matches = candidates.filter(({ row }) => affected.includes(row.decision!.answerMessageId!));
-  const match = matches[0];
-  if (!match || matches.length !== 1) return;
-  const { board, row } = match;
-  return {
-    environmentId: board.environmentId,
-    projectId: board.projectId,
-    coordinatorThreadId: board.coordinatorThreadId,
-    statusId: row.id,
-    openedAt: row.decision!.openedAt,
-  };
+  return candidates
+    .filter(({ row }) => affected.includes(row))
+    .map(({ board, row }) => ({
+      environmentId: board.environmentId,
+      projectId: board.projectId,
+      coordinatorThreadId: board.coordinatorThreadId,
+      statusId: row.id,
+      openedAt: row.decision!.openedAt,
+    }));
 }
+
+export const holdAssistantAnswers = Effect.fn("holdAssistantAnswers")(function* (
+  text: string,
+  boards: readonly AssistantStatusBoard[],
+  hold: AssistantNeedsYouShape["hold"],
+) {
+  const targets = assistantCorrections(text, boards);
+  const stop = /^(?:stop|cancel)(?: all)?[.!]?$/i.test(text.trim());
+  if (
+    !targets.length &&
+    !stop &&
+    !/\b(?:question|decision|approval|answer|correction|recommendation)\b/i.test(text)
+  )
+    return;
+  const results = yield* Effect.forEach(
+    targets,
+    (target) =>
+      hold ? hold(target).pipe(Effect.orElseSucceed(() => false)) : Effect.succeed(false),
+    { concurrency: 4 },
+  );
+  const recorded = results.filter(Boolean).length;
+  const guidance = [
+    recorded
+      ? "Holds recorded for " + recorded + " of " + targets.length + " matching answers."
+      : "No decision hold confirmed.",
+  ];
+  if (targets.length > 1 && !stop)
+    guidance.push("Clarify which Project and question you meant before proceeding.");
+  if (!recorded || recorded < targets.length)
+    guidance.push("Check unconfirmed deliveries with the owning coordinators.");
+  guidance.push("Verify whether work already started. No replacement authorized.");
+  return guidance.join(" ");
+});

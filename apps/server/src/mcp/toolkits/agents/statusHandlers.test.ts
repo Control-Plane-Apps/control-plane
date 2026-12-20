@@ -2566,7 +2566,7 @@ it.effect(
     assistantTest(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        yield* tools.set(COORDINATOR, PAYOUTS);
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, blocking: true });
         const engine = yield* OrchestrationEngineService;
         const receipts = yield* engine.streamDomainEvents.pipe(
           Stream.filter(
@@ -2763,4 +2763,84 @@ it.effect("refuses numbered answers without a verified owner or snapshot", () =>
       ).toBeUndefined();
     }),
   ),
+);
+
+it.effect(
+  "recovers a projected revision after a failed owner read without delaying the Assistant",
+  () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, blocking: true });
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          threadId: COORDINATOR,
+          commandId: nextCommandId(),
+          createdAt: NOW,
+          quietThread: {
+            revision: 9,
+            readRevision: 8,
+            activeCount: 0,
+            updatedAt: NOW,
+            items: [],
+            decisions: [],
+            activity: [],
+            history: [],
+            alertIds: [],
+          },
+        });
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const engine = yield* OrchestrationEngineService;
+        const published = (id: ThreadId) =>
+          engine.streamDomainEvents.pipe(
+            Stream.filter(
+              (e) =>
+                e.type === "thread.meta-updated" &&
+                e.aggregateId === id &&
+                e.payload.quietThread?.decisions.length === 1,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        const assistant = yield* published(ASSISTANT);
+        const owner = yield* published(COORDINATOR);
+        let failed = false;
+        const environmentId = EnvironmentId.make("local");
+        const start = yield* Quiet.QuietThreadReactor.pipe(
+          Effect.provide(Quiet.layer),
+          Effect.provideService(ProjectionSnapshotQuery, {
+            ...snapshots,
+            getThreadShellById: (id) => {
+              if (id === COORDINATOR && !failed) {
+                failed = true;
+                return Effect.die("synthetic projection failure");
+              }
+              return snapshots.getThreadShellById(id);
+            },
+          }),
+          Effect.provideService(ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(environmentId),
+            getDescriptor: Effect.succeed({
+              environmentId,
+              label: "Local",
+            } as ExecutionEnvironmentDescriptor),
+          }),
+        );
+        yield* start;
+        yield* Fiber.join(assistant);
+        const current = Effect.map(
+          snapshots.getShellSnapshot(),
+          (snapshot) => snapshot.threads.find((t) => t.id === COORDINATOR)?.quietThread,
+        );
+        expect((yield* current)?.revision).toBe(9);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(owner);
+        expect(yield* current).toMatchObject({
+          revision: 10,
+          readRevision: 8,
+          history: [{ revision: 9 }],
+        });
+      }),
+    ),
 );

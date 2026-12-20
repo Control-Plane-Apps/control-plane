@@ -185,7 +185,7 @@ import {
   deliverAssistantAnswers,
   parseNumberedAnswers,
   assistantBoards,
-  assistantCorrection,
+  holdAssistantAnswers,
   isDecisionCorrection,
 } from "./orchestration/quietStatus.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
@@ -1886,6 +1886,13 @@ const makeWsRpcLayer = (
           yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
         );
         if (!shell?.quietThread) return command;
+        if (!correction) {
+          const seen =
+            shell.quietThread.revision === command.quietRevision
+              ? shell.quietThread
+              : shell.quietThread.history.find((h) => h.revision === command.quietRevision);
+          if (seen && !seen.decisions.length) return command;
+        }
         const home = Option.getOrUndefined(
           yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),
         );
@@ -1896,28 +1903,15 @@ const makeWsRpcLayer = (
         });
         if (shell.archivedAt || owner.archivedAt || owner.retiredAt) return yield* unavailable;
         if (correction) {
-          if (!shell.quietThread.history.length && !shell.quietThread.decisions.length)
-            return command;
           const result = yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read).pipe(
             Effect.option,
           );
-          const hold = Option.isSome(result)
-            ? assistantCorrection(command.message.text, assistantBoards(result.value))
-            : undefined;
-          if (
-            !hold &&
-            !/\b(?:question|decision|approval|answer|correction|recommendation)\b/i.test(
-              command.message.text,
-            )
-          )
-            return command;
-          const recorded =
-            hold && assistantNeedsYou.hold
-              ? yield* assistantNeedsYou.hold(hold).pipe(Effect.orElseSucceed(() => false))
-              : false;
-          const guidance = recorded
-            ? "A hold was recorded for the pending answer. Verify whether delivery already occurred."
-            : "No decision hold confirmed. Clarify the affected Project and check delivery before acting.";
+          const guidance = yield* holdAssistantAnswers(
+            command.message.text,
+            Option.isSome(result) ? assistantBoards(result.value) : [],
+            assistantNeedsYou.hold,
+          );
+          if (!guidance) return command;
           return {
             ...command,
             message: { ...command.message, text: command.message.text + "\n\n" + guidance },

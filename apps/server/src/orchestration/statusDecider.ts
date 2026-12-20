@@ -77,6 +77,7 @@ function optionalText(value: string | undefined, stored: string | undefined): st
 
 function hasDecisionFields(change: UpsertChange): boolean {
   return (
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
@@ -93,6 +94,7 @@ function nextDecision(
   // An empty "why" only clears; it never opens or reshapes a decision.
   const setsWhy = change.why !== undefined && change.why.trim().length > 0;
   const touchesDecision =
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
@@ -129,6 +131,7 @@ function nextDecision(
   const reworded =
     (change.question !== undefined && change.question !== stored?.question) ||
     (change.recommendation !== undefined && change.recommendation !== stored?.recommendation);
+  const blocking = change.blocking ?? (!reworded && stored?.blocking);
   const answer = change.answer ?? (reworded ? undefined : stored?.answer);
   // The why explains one recommendation; a reworded decision needs its own.
   const why = optionalText(change.why, reworded ? undefined : stored?.why);
@@ -142,8 +145,14 @@ function nextDecision(
     stored.answer === answer &&
     stored.deadline === deadline
   ) {
-    const { why: _why, ...rest } = stored;
-    return { decision: why !== undefined ? { ...rest, why } : rest };
+    const { why: _why, blocking: _blocking, ...rest } = stored;
+    return {
+      decision: {
+        ...rest,
+        ...(blocking ? { blocking } : {}),
+        ...(why !== undefined ? { why } : {}),
+      },
+    };
   }
   // Every new version carries a short answer label for its button; records
   // from before labels existed keep working until the question is re-asked.
@@ -161,6 +170,7 @@ function nextDecision(
       answer,
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
+      ...(blocking ? { blocking } : {}),
       openedAt: nextStatusVersion(stored?.openedAt, now),
     },
   };

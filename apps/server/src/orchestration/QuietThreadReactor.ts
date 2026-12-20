@@ -9,6 +9,7 @@ import {
   type AssistantStatusBoard,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
@@ -75,7 +76,9 @@ export const layer = Layer.effect(
         ),
         (connection) => Effect.sync(() => connection.close()),
       );
-      const engine = new QuietThreadEngine(db);
+      const clock = yield* Clock.Clock;
+      const now = () => clock.currentTimeMillisUnsafe();
+      const engine = new QuietThreadEngine(db, now);
       const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
         commands.streamDomainEvents.pipe(
@@ -96,9 +99,7 @@ export const layer = Layer.effect(
         if (!assistantActive) return;
         const generation = ++linkedGeneration;
         const machines = yield* reach.machines;
-        const result = machines.length
-          ? yield* needsYou.read.pipe(Effect.option)
-          : Option.none();
+        const result = machines.length ? yield* needsYou.read.pipe(Effect.option) : Option.none();
         const next = Option.isSome(result)
           ? assistantBoards(result.value).filter((b) => b.environmentId !== self.environmentId)
           : [];
@@ -110,7 +111,10 @@ export const layer = Layer.effect(
       });
       const activeCounts = new Map<ThreadId, number>();
       const failedAnswers = new Map<ThreadId, string[]>();
-      const pendingFinishes = new Map<ThreadId, string[]>();
+      const retry = new Map<
+        ThreadId,
+        { activity: QuietActivity[]; changed: Set<string>; requested: boolean; at: number }
+      >();
       const refresh = Effect.fn("quiet.refresh")(function* (
         events: readonly (OrchestrationEvent | "refresh" | "deadline")[],
       ) {
@@ -135,6 +139,10 @@ export const layer = Layer.effect(
         );
 
         const due = new Set(engine.due());
+        for (const [id, entry] of retry) {
+          if (!projects.some((p) => p.assistant?.coordinatorThreadId === id)) retry.delete(id);
+          else if (entry.at <= now()) due.add(id);
+        }
         const activity = new Map<ThreadId, QuietActivity[]>();
         const requested = new Set<string>();
         const sessions = new Set<string>();
@@ -158,6 +166,18 @@ export const layer = Layer.effect(
           const at = event.occurredAt;
           if (event.type === "thread.session-set" || event.type === "thread.activity-appended")
             sessions.add(event.payload.threadId);
+          if (event.type === "thread.activity-appended") {
+            const receipt = event.payload.activity;
+            if (receipt.kind === "provider.user-steer.accepted" && receipt.turnId) {
+              add(event.payload.threadId, {
+                id: receipt.id,
+                at,
+                source: "User",
+                action: "Direct steer",
+                turnId: receipt.turnId,
+              });
+            }
+          }
           if (event.type === "thread.message-sent") {
             const { threadId, messageId, source, text } = event.payload;
             if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
@@ -232,95 +252,124 @@ export const layer = Layer.effect(
             !boards.some((board) => dirty.has(board.id))
           )
             continue;
-          const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
-          if (!current) continue;
           due.delete(threadId);
-          const previous = current.quietThread;
-          if (previous?.readRevision) engine.markRead(threadId, previous.readRevision);
-          const visible = new Set(previous?.items.map((item) => item.id));
-          // Keep a newly completed item through the coalescing window, even
-          // when unrelated events arrive before its publication deadline.
-          for (const id of pendingFinishes.get(threadId) ?? []) visible.add(id);
-          const answers =
-            p.assistant?.statuses?.flatMap((row) =>
-              row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
-            ) ?? [];
-          const delivery = new Map<string, string>();
-          if (!global && answers.length) {
-            const rows = yield* sql<{
-              id: string;
-              state: string;
-            }>`SELECT pending_message_id AS id,state
+          const prior = retry.get(threadId);
+          const updates = {
+            activity: [...(prior?.activity ?? []), ...(activity.get(threadId) ?? [])],
+            changed: new Set([...(prior?.changed ?? []), ...changed]),
+            requested: requested.has(threadId) || !!prior?.requested,
+          };
+          yield* Effect.gen(function* () {
+            const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
+            if (!current) {
+              retry.delete(threadId);
+              engine.sync(threadId, { offline: true });
+              return;
+            }
+            const previous = current.quietThread;
+            const pending = engine.reconcile(threadId, previous, global);
+            const visible = new Set(previous?.items.map((item) => item.id));
+            // Keep a newly completed item through the coalescing window, even
+            // when unrelated events arrive before its publication deadline.
+            for (const item of pending) if (item.kind === "done") visible.add(item.id);
+            const answers =
+              p.assistant?.statuses?.flatMap((row) =>
+                row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+              ) ?? [];
+            const delivery = new Map<string, string>();
+            if (!global && answers.length) {
+              const rows = yield* sql<{
+                id: string;
+                state: string;
+              }>`SELECT pending_message_id AS id,state
               FROM projection_turns WHERE thread_id=${threadId}
               AND pending_message_id IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
               ORDER BY requested_at`;
-            for (const row of rows) delivery.set(row.id, row.state);
-            const receipts = yield* sql<{ id: string; kind: string }>`
+              for (const row of rows) delivery.set(row.id, row.state);
+              const receipts = yield* sql<{ id: string; kind: string }>`
               SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,kind
               FROM projection_thread_activities WHERE thread_id=${threadId}
               AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
               AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
                 IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
               ORDER BY rowid`;
-            for (const row of receipts) {
-              if (row.kind === "provider.user-steer.accepted") {
-                delivery.set(row.id, "running");
-                continue;
-              }
-              const prior = delivery.get(row.id);
-              if (prior !== "completed" && prior !== "running" && prior !== "corrected")
-                delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
-            }
-          }
-          const shared = global ? [
-            ...boards.map((b) => ({
-              environmentId: self.environmentId,
-              machineLabel: self.label,
-              projectId: b.id,
-              projectTitle: b.title,
-              coordinatorThreadId: b.assistant!.coordinatorThreadId,
-              stale: false,
-              statuses: b.assistant!.statuses ?? [],
-              failedAnswerIds: failedAnswers.get(b.assistant!.coordinatorThreadId) ?? [],
-            })),
-            ...linked.filter((b) => isProjectInAssistantReach(access, b.projectId)),
-          ] : [];
-          const outcome = quietStatus(global ? shared : boards, global, visible, changed, delivery);
-          if (!global) {
-            const failed = outcome.items.flatMap((item) =>
-              item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : []);
-            if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
-              failedAnswers.set(threadId, failed);
-              dirty.add(p.id);
-            }
-          }
-          pendingFinishes.set(
-            threadId,
-            outcome.items.filter((i) => i.kind === "done").map((i) => i.id),
-          );
-          const state = engine.sync(threadId, {
-            ...outcome,
-            reconnect: global || reconnect,
-            ...(global
-              ? {
-                  assistantRoutes: new Set(
-                    shared.map((b) => JSON.stringify([b.environmentId, b.projectId, b.coordinatorThreadId])),
-                  ),
+              for (const row of receipts) {
+                if (row.kind === "provider.user-steer.accepted") {
+                  delivery.set(row.id, "running");
+                  continue;
                 }
-              : {}),
-            activeCount,
-            activity: activity.get(threadId) ?? [],
-            requested: requested.has(threadId),
-          });
-          activeCounts.set(threadId, activeCount);
-          if (NodeUtil.isDeepStrictEqual(previous, state)) continue;
-          yield* commands.dispatch({
-            type: "thread.quiet.publish",
-            threadId,
-            quietThread: state,
-            commandId: CommandId.make("quiet:" + NodeCrypto.randomUUID()),
-            createdAt: new Date().toISOString(),
-          });
+                const prior = delivery.get(row.id);
+                if (prior !== "completed" && prior !== "running" && prior !== "corrected")
+                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
+              }
+            }
+            const shared = global
+              ? [
+                  ...boards.map((b) => ({
+                    environmentId: self.environmentId,
+                    machineLabel: self.label,
+                    projectId: b.id,
+                    projectTitle: b.title,
+                    coordinatorThreadId: b.assistant!.coordinatorThreadId,
+                    stale: false,
+                    statuses: b.assistant!.statuses ?? [],
+                    failedAnswerIds: failedAnswers.get(b.assistant!.coordinatorThreadId) ?? [],
+                  })),
+                  ...linked.filter((b) => isProjectInAssistantReach(access, b.projectId)),
+                ]
+              : [];
+            const outcome = quietStatus(
+              global ? shared : boards,
+              global,
+              visible,
+              updates.changed,
+              delivery,
+              now(),
+            );
+            if (!global) {
+              const failed = outcome.items.flatMap((item) =>
+                item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : [],
+              );
+              if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
+                failedAnswers.set(threadId, failed);
+                dirty.add(p.id);
+              }
+            }
+            const state = engine.sync(threadId, {
+              ...outcome,
+              resume: true,
+              ...(global
+                ? {
+                    assistantRoutes: new Set(
+                      shared.map((b) =>
+                        JSON.stringify([b.environmentId, b.projectId, b.coordinatorThreadId]),
+                      ),
+                    ),
+                  }
+                : {}),
+              activeCount,
+              activity: updates.activity,
+              requested: updates.requested,
+            });
+            activeCounts.set(threadId, activeCount);
+            if (NodeUtil.isDeepStrictEqual(previous, state)) return;
+            yield* commands.dispatch({
+              type: "thread.quiet.publish",
+              threadId,
+              quietThread: state,
+              commandId: CommandId.make("quiet:" + NodeCrypto.randomUUID()),
+              createdAt: new Date(now()).toISOString(),
+            });
+          }).pipe(
+            Effect.tap(() => Effect.sync(() => retry.delete(threadId))),
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("Quiet thread synchronization failed", threadId, cause);
+                engine.defer(threadId);
+                retry.set(threadId, { ...updates, at: now() + 1000 });
+              }),
+            ),
+          );
         }
         // Deleted and archived coordinators must not leave an overdue timer
         // spinning after their board disappears.
@@ -333,12 +382,13 @@ export const layer = Layer.effect(
       yield* Effect.forkScoped(
         Effect.forever(
           Effect.gen(function* () {
-            const due = engine.nextDeadline();
+            let due = engine.nextDeadline();
+            for (const entry of retry.values()) due = Math.min(due ?? Infinity, entry.at);
             const first =
               due === null
                 ? yield* Queue.take(queue)
                 : yield* Queue.take(queue).pipe(
-                    Effect.timeoutOption(Math.max(0, due - Date.now())),
+                    Effect.timeoutOption(Math.max(0, due - now())),
                     Effect.map(Option.getOrElse(() => "deadline" as const)),
                   );
             const batch = [first, ...(yield* Queue.clear(queue))];

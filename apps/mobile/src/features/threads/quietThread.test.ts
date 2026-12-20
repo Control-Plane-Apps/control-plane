@@ -1,3 +1,4 @@
+import { collectAskCards } from "@t3tools/client-runtime/state/assistant-home";
 import {
   EnvironmentId,
   EventId,
@@ -10,7 +11,13 @@ import {
   type OrchestrationThreadActivity,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { cardForDecision, quietConversation, quietStateFor, visibleSummary } from "./quietThread";
+import {
+  cardForDecision,
+  loadedQuietActivity,
+  quietConversation,
+  quietStateFor,
+  visibleSummary,
+} from "./quietThread";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
 import { askSheetState } from "../tasks/askAssistant";
 
@@ -210,4 +217,60 @@ it("keeps the release hold visible while writing and beyond the three-item cutof
   expect(visibleSummary(busy, false, true).items.map((item) => item.kind)).toEqual(["hold"]);
   expect(visibleSummary(busy, false, false).hidden).toBe(1);
   expect(visibleSummary(busy, true, true).items).toEqual(items);
+});
+
+it("reconstructs older loaded receipts and multi-part answers beyond 200 without duplicating recent activity", () => {
+  const old = TurnId.make("older");
+  const messages = [
+    {
+      ...message("report", "user"),
+      turnId: null,
+      source: {
+        kind: "agent" as const,
+        quietOrigin: true as const,
+        threadId: ThreadId.make("worker"),
+      },
+    },
+    { ...message("first", "assistant"), turnId: old, quiet: true },
+    { ...message("second", "assistant"), turnId: old, quiet: true },
+    { ...message("recent", "assistant"), quiet: true },
+    { ...message("direct", "assistant"), turnId: TurnId.make("direct") },
+  ];
+  const expanded = loadedQuietActivity(state, messages);
+  expect(expanded).toHaveLength(202);
+  expect(expanded.slice(0, 2).map((event) => event.id)).toEqual(["report", "turn:older"]);
+  expect(expanded.slice(2)).toEqual(state.activity);
+});
+
+it("matches an Assistant ask against raw detail while its trusted result stays out of the feed", () => {
+  const askId = "abc123def456";
+  const detail = {
+    activities: [
+      {
+        ...event,
+        kind: "assistant.ask",
+        payload: {
+          askId,
+          question: "What shipped?",
+          targets: [{ projectId: "a", title: "A", coordinatorThreadId: "a-coord" }],
+        },
+      },
+    ],
+    messages: [
+      {
+        ...message(`cp-push:a-coord:cp-send:a-coord:ask:${askId}:uuid`, "user"),
+        source: {
+          kind: "agent" as const,
+          quietOrigin: true as const,
+          threadId: ThreadId.make("a-coord"),
+        },
+        text: 'Result from agent "A" (threadId a-coord): completed\n\nE-sign shipped.',
+      },
+    ],
+  };
+  const feed = quietConversation(detail, state);
+  expect(feed.messages).toEqual([]);
+  expect(collectAskCards(detail.activities, detail.messages)[0]?.targets[0]?.answer?.text).toBe(
+    "E-sign shipped.",
+  );
 });

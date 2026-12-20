@@ -29,6 +29,7 @@ export interface QuietSync {
   blockingIds?: readonly string[];
   checkpoints?: readonly QuietCheckpoint[];
   reconnect?: boolean;
+  resume?: boolean;
   assistantRoutes?: ReadonlySet<string>;
   requested?: boolean;
   offline?: boolean;
@@ -66,14 +67,27 @@ interface Round {
 }
 
 const iso = (now: number) => new Date(now).toISOString();
-const key = (item: { projectId: string; statusId: string; environmentId?: string; coordinatorThreadId?: string }) =>
-  JSON.stringify(item.environmentId
-    ? [item.environmentId, item.projectId, item.coordinatorThreadId, item.statusId]
-    : [item.projectId, item.statusId]);
+const key = (item: {
+  projectId: string;
+  statusId: string;
+  environmentId?: string;
+  coordinatorThreadId?: string;
+}) =>
+  JSON.stringify(
+    item.environmentId
+      ? [item.environmentId, item.projectId, item.coordinatorThreadId, item.statusId]
+      : [item.projectId, item.statusId],
+  );
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
 const finished = new Set(["done", "resolved", "verified", "completed"]);
 const itemValue = (item: QuietSummaryItem) =>
-  JSON.stringify([key(item), item.kind, item.text, item.url, ...(item.answerMessageId ? [item.answerMessageId] : [])]);
+  JSON.stringify([
+    key(item),
+    item.kind,
+    item.text,
+    item.url,
+    ...(item.answerMessageId ? [item.answerMessageId] : []),
+  ]);
 const choiceValue = (d: QuietDecision) =>
   JSON.stringify([
     key(d),
@@ -131,8 +145,12 @@ export class QuietThreadEngine {
   read(threadId: string, revision?: number): QuietThreadState | undefined {
     const round = this.store.load<Round>(threadId);
     if (revision === undefined) return round?.state;
-    if (round?.assistant && round.state.revision !== revision &&
-        !round.state.history.some((h) => h.revision === revision)) return;
+    if (
+      round?.assistant &&
+      round.state.revision !== revision &&
+      !round.state.history.some((h) => h.revision === revision)
+    )
+      return;
     return this.store.load<QuietThreadState>(threadId, revision);
   }
 
@@ -163,6 +181,42 @@ export class QuietThreadEngine {
   }
   nextDeadline() {
     return this.store.nextDeadline();
+  }
+
+  // A restored main database can be ahead of its rebuildable sidecar.
+  // Start from the revision clients already saw, before comparing live Status.
+  reconcile(threadId: string, projected: QuietThreadState | undefined, assistant: boolean) {
+    const stored = this.store.load<Round>(threadId);
+    if (projected && (!stored || stored.state.revision < projected.revision)) {
+      this.store.transaction(() => {
+        const round = initial(this.now());
+        round.state = projected;
+        round.assistant = assistant;
+        round.items = projected.items;
+        round.decisions = projected.decisions;
+        round.publishedBlocking = projected.decisions.map((d) => d.id);
+        for (const revision of [...projected.history, projected]) {
+          this.store.restore(threadId, revision.revision, {
+            ...projected,
+            ...revisionOf(revision),
+            history: [],
+            activity: [],
+            alertIds: [],
+          });
+        }
+        for (const event of projected.activity) this.store.record(threadId, event.id, event);
+        for (const id of projected.alertIds) this.store.claim(id, threadId, this.now());
+        this.save(threadId, round);
+      });
+      return projected.items;
+    }
+    if (projected?.readRevision) this.markRead(threadId, projected.readRevision);
+    // These include finishes waiting for the first publication deadline.
+    return stored?.items ?? [];
+  }
+
+  defer(threadId: string) {
+    this.store.defer(threadId, this.now() + 1000);
   }
 
   markRead(threadId: string, revision: number) {
@@ -196,9 +250,11 @@ export class QuietThreadEngine {
       const round = this.store.load<Round>(threadId) ?? initial(now);
       const previous = round.state;
       const routes = input.assistantRoutes;
-      const permitted = (h: QuietRevision) => !routes || [...h.items, ...h.decisions].every((row) =>
-        routes.has(JSON.stringify([row.environmentId, row.projectId, row.coordinatorThreadId])),
-      );
+      const permitted = (h: QuietRevision) =>
+        !routes ||
+        [...h.items, ...h.decisions].every((row) =>
+          routes.has(JSON.stringify([row.environmentId, row.projectId, row.coordinatorThreadId])),
+        );
       if (routes) round.assistant = true;
       // Generic agent activity carries no trustworthy Project identity. Keep
       // timing and turn classification, never mirror an unscoped result.
@@ -250,7 +306,8 @@ export class QuietThreadEngine {
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };
       if (input.offline) round.offlineSince ??= now;
-      if (input.reconnect && round.offlineSince !== null) {
+      const resumed = (input.resume || input.reconnect) && round.offlineSince !== null;
+      if (resumed && round.offlineSince !== null) {
         round.offlineDelay = Math.max(0, now - round.offlineSince);
         round.offlineSince = null;
       }
@@ -336,7 +393,13 @@ export class QuietThreadEngine {
       const due = Object.values(pending).some((at) => at <= now);
       if (
         round.offlineSince === null &&
-        (routes || due || input.requested || input.reconnect || input.milestone)
+        (!permitted(previous) ||
+          !previous.history.every(permitted) ||
+          resumed ||
+          due ||
+          input.requested ||
+          input.reconnect ||
+          input.milestone)
       ) {
         const changed =
           (routes && !previous.history.every(permitted)) ||
@@ -348,7 +411,9 @@ export class QuietThreadEngine {
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {
           round.publishedBlocking = round.blocking;
-          const alertIds = input.assistantRoutes ? [] : alerts.filter((id) => this.store.claim(id, threadId, now));
+          const alertIds = input.assistantRoutes
+            ? []
+            : alerts.filter((id) => this.store.claim(id, threadId, now));
           const revision = previous.revision + 1;
           round.state = {
             ...round.state,

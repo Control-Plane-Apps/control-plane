@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
   AssistantNeedsYouError,
@@ -14,7 +16,10 @@ import {
   deliverAssistantAnswers,
   assistantAnswers,
   assistantBoards,
-  assistantCorrection,
+  assistantCorrections,
+  holdAssistantAnswers,
+  numberedChoices,
+  parseNumberedAnswers,
   correctedAnswers,
   quietStatus,
 } from "./quietStatus.ts";
@@ -116,14 +121,16 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(correctedAnswers("How is the marketing site?", [answered])).toEqual([]);
   expect(correctedAnswers(correction, [row])).toEqual([]);
   const target = board("two", answered);
-  expect(assistantCorrection(correction, [target])).toEqual({
-    environmentId: target.environmentId,
-    projectId: target.projectId,
-    coordinatorThreadId: target.coordinatorThreadId,
-    statusId: row.id,
-    openedAt: at,
-  });
-  expect(assistantCorrection(correction, [target, board("one", answered)])).toBeUndefined();
+  expect(assistantCorrections(correction, [target])).toEqual([
+    {
+      environmentId: target.environmentId,
+      projectId: target.projectId,
+      coordinatorThreadId: target.coordinatorThreadId,
+      statusId: row.id,
+      openedAt: at,
+    },
+  ]);
+  expect(assistantCorrections(correction, [target, board("one", answered)])).toHaveLength(2);
   const shared = (id: string) =>
     quietStatus([{ ...target, failedAnswerIds: [id] }], true, new Set(), new Set());
   expect(shared(answerMessageId).items).toMatchObject([{ kind: "failed", statusId: row.id }]);
@@ -200,4 +207,69 @@ it("returns one receipt when another Project becomes unavailable during delivery
     "3. No alternative authorized. Choose Other to clarify.",
     "Verification pending.",
   ]);
+});
+
+it("holds all matching answers on Stop, including partial failure, and flags ambiguous corrections", async () => {
+  const answered = {
+    ...row,
+    decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("shared") },
+  };
+  const targets = [board("one", { ...answered, title: "Stop" }), board("two", answered)];
+  const calls: string[] = [];
+  const receipt = await Effect.runPromise(
+    holdAssistantAnswers("Stop", targets, (input) => {
+      calls.push(input.environmentId);
+      return Effect.succeed(input.environmentId === first.environmentId);
+    }),
+  );
+  expect(calls.sort()).toEqual(["one", "two"]);
+  expect(receipt).toContain("1 of 2");
+  expect(receipt).toContain("unconfirmed");
+  expect(
+    await Effect.runPromise(
+      holdAssistantAnswers("Correction: keep the marketing site", targets, () =>
+        Effect.succeed(true),
+      ),
+    ),
+  ).toContain("Clarify");
+  expect(
+    assistantCorrections("Stop", [board("one", row), { ...targets[1]!, stale: true }]),
+  ).toEqual([]);
+});
+
+it("preserves conversational replies, older clients and explicitly empty snapshots", () => {
+  expect(parseNumberedAnswers("Yes 2 days works")).toBeUndefined();
+  expect(numberedChoices("Yes 2 days works", 2, state, undefined)).toBeUndefined();
+  expect(numberedChoices("yes to 2", undefined, state, undefined)).toBeUndefined();
+  expect(numberedChoices("yes to 2", 2, { ...state, decisions: [] }, undefined)).toBeUndefined();
+  expect(numberedChoices("yes to 2", 1, state, undefined)).toHaveProperty("error");
+});
+
+it("uses the production adapter to group routine questions but surface blockers and imminent deadlines immediately", () => {
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  let now = Date.parse(at);
+  try {
+    const engine = new QuietThreadEngine(db, () => now);
+    const sync = (id: string, decision = question as NonNullable<ProjectStatus["decision"]>) => {
+      const source = board("one", { ...row, decision });
+      const status = quietStatus([source], true, new Set(), new Set(), new Map(), now);
+      return engine.sync(id, {
+        ...status,
+        assistantRoutes: new Set([
+          JSON.stringify([source.environmentId, source.projectId, source.coordinatorThreadId]),
+        ]),
+      });
+    };
+    expect(sync("ordinary").revision).toBe(0);
+    expect(sync("blocked", { ...question, blocking: true }).revision).toBe(1);
+    expect(
+      sync("deadline", { ...question, deadline: new Date(now + 20000).toISOString() }).revision,
+    ).toBe(1);
+    now += 29000;
+    expect(sync("ordinary").revision).toBe(0);
+    now += 1000;
+    expect(sync("ordinary").revision).toBe(1);
+  } finally {
+    db.close();
+  }
 });

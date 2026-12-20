@@ -55,10 +55,20 @@ export class QuietStore {
       .run(thread, JSON.stringify(data), due);
   }
 
+  restore(thread: string, revision: number, data: unknown) {
+    this.db
+      .prepare("INSERT OR REPLACE INTO quiet_revisions VALUES (?,?,?)")
+      .run(thread, revision, JSON.stringify(data));
+  }
+
   snapshot(thread: string, revision: number, data: unknown) {
     this.db
       .prepare("INSERT INTO quiet_revisions VALUES (?,?,?)")
       .run(thread, revision, JSON.stringify(data));
+  }
+
+  defer(thread: string, until: number) {
+    this.db.prepare("UPDATE quiet_threads SET due=? WHERE thread=?").run(until, thread);
   }
 
   claim(issue: string, thread: string, now: number) {

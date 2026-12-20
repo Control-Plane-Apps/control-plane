@@ -408,7 +408,8 @@ function ThreadRouteContent(
   const assistantScreen = useAssistantScreen({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
-    detail: composer.conversation,
+    // Ask cards match agent results against raw history. Only the feed is folded.
+    detail: selectedThreadDetail,
     feed: composer.selectedThreadFeed,
   });
   const quiet = composer.quietThread;

@@ -90,11 +90,13 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
   const receipt = (m: M) =>
     m.role === "user" && m.source?.kind === "agent" && m.source.quietOrigin && !m.source.scheduleId;
   for (const event of thread.quietThread.activity) {
+    if (event.action === "Direct steer" && event.turnId) direct.add(event.turnId);
     if (event.action === "Agent turn" && event.turnId) automated.add(event.turnId);
   }
   for (const message of thread.messages) {
     if (!message.turnId) continue;
     if (message.quiet) automated.add(message.turnId);
+    if (message.quiet === false) direct.add(message.turnId);
     if (message.role === "user" && !receipt(message)) direct.add(message.turnId);
   }
   for (const id of direct) automated.delete(id);

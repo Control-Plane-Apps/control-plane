@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   turnError: false,
   replyTo: null as string | null,
   quietThread: undefined as unknown,
+  steered: false,
   coordinatorCompletedAt: undefined as string | null | undefined,
   add: vi.fn(
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
@@ -77,7 +78,8 @@ vi.mock("@effect/atom-react", () => ({
                 session: null,
                 latestTurn: {
                   turnId: "turn-coordinator",
-                  quiet: !!state.quietThread,
+                  quiet: !!state.quietThread && !state.steered,
+                  replyTo: state.steered ? "owner" : undefined,
                   assistantMessageId: "final",
                   state: state.coordinatorCompletedAt ? "completed" : "running",
                   completedAt: state.coordinatorCompletedAt,
@@ -152,6 +154,7 @@ beforeEach(() => {
     replyTo: null,
     coordinatorCompletedAt: undefined,
     quietThread: undefined,
+    steered: false,
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", new EventTarget());
@@ -311,6 +314,24 @@ describe("thread notifications", () => {
     await render();
     expect(state.notice).toHaveBeenCalledTimes(1);
     expect(state.notice).toHaveBeenCalledWith(expect.objectContaining({ body: "Release on hold" }));
+  });
+
+  it("alerts once for a direct steer on an automated request with a reply target", async () => {
+    state.coordinatorCompletedAt = null;
+    state.quietThread = {
+      revision: 0,
+      readRevision: 0,
+      activity: [],
+      decisions: [],
+      items: [],
+      alertIds: [],
+    };
+    await render();
+    state.steered = true;
+    state.coordinatorCompletedAt = "2026-12-20T00:00:00Z";
+    await render();
+    await render();
+    expect(state.notice).toHaveBeenCalledTimes(1);
   });
 
   it("does not replay completed threads on first load or reconnect", async () => {

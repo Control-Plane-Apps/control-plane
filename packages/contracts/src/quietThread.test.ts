@@ -40,3 +40,29 @@ it("leaves worker history untouched and folds only linked agent requests and the
     "prompt",
   ]);
 });
+
+it("keeps a directly steered reply visible live and on an older page with no user turn ID", () => {
+  const at = "2026-12-20T00:00:00Z";
+  const automatic = { id: "1", source: "Worker", action: "Agent turn", at, turnId: "t" };
+  const accepted = { ...automatic, id: "2", action: "Direct steer" };
+  const state = {
+    revision: 0,
+    readRevision: 0,
+    activeCount: 1,
+    items: [],
+    decisions: [],
+    history: [],
+    alertIds: [],
+    updatedAt: at,
+    activity: [automatic, accepted],
+  };
+  const messages = [
+    { id: "human", role: "user", turnId: null },
+    { id: "reply", role: "assistant", turnId: "t", quiet: true },
+  ];
+  expect(quietVisibleMessages({ messages, quietThread: state })).toEqual(messages);
+  const page = [{ ...messages[1]!, quiet: false }];
+  expect(
+    quietVisibleMessages({ messages: page, quietThread: { ...state, activity: [automatic] } }),
+  ).toEqual(page);
+});

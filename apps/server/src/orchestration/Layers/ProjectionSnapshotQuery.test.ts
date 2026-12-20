@@ -183,6 +183,17 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     assert.isTrue(
       Option.getOrUndefined(detail)?.thread.messages.find((m) => m.role === "assistant")?.quiet,
     );
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('steer','manager-1',NULL,'user','One more question',0,${now},${now})`;
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('accepted','manager-1','manager-turn-1','info','provider.user-steer.accepted','Received','{"requestId":"steer"}',${now})`;
+    const steered = (yield* snapshot).threads.find((t) => t.id === "manager-1");
+    assert.isFalse(steered?.latestTurn?.quiet);
+    assert.isDefined(steered?.noticePreview);
+    const page = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.isFalse(
+      Option.getOrThrow(page).thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
     yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id='report'`;
     assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
   }).pipe(Effect.provide(layer));

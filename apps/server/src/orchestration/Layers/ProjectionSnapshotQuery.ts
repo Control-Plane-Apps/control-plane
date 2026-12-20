@@ -200,7 +200,7 @@ const ProjectionLatestTurnDbRowSchema = Schema.Struct({
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlanThreadId: Schema.NullOr(ThreadId),
   sourceProposedPlanId: Schema.NullOr(OrchestrationProposedPlanId),
-  quiet: Schema.optionalKey(Schema.Number),
+  quiet: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   replyTo: Schema.NullOr(ThreadId),
 });
 // SQLite counts Unicode code points for substr. Fetch one extra to detect clipping.
@@ -405,7 +405,7 @@ function mapLatestTurn(
           },
         }
       : {}),
-    ...(row.quiet ? { quiet: true } : {}),
+    ...(row.quiet == null ? {} : { quiet: row.quiet === 1 }),
     ...(row.replyTo ? { replyTo: row.replyTo } : {}),
   };
 }
@@ -1075,11 +1075,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     lower(json_extract(${payload}, '$.detail')) LIKE '%unknown pending user input request%' OR
     lower(json_extract(${payload}, '$.detail')) LIKE '%unknown pending codex user input request%'
   )`;
-  const agentTurn = sql`coordinator.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projection_thread_messages request
+  // NULL for ordinary turns, false for an automated request steered by a user.
+  const agentTurn = sql`CASE WHEN coordinator.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projection_thread_messages request
         WHERE request.thread_id = turns.thread_id AND request.message_id = turns.pending_message_id
           AND request.role = 'user' AND json_extract(request.source_json, '$.kind') = 'agent'
           AND json_extract(request.source_json, '$.quietOrigin')=1
-          AND json_extract(request.source_json, '$.scheduleId') IS NULL)`;
+          AND json_extract(request.source_json, '$.scheduleId') IS NULL)
+      THEN NOT EXISTS (SELECT 1 FROM projection_thread_activities steer
+        WHERE steer.thread_id=turns.thread_id AND steer.turn_id=turns.turn_id
+          AND steer.kind='provider.user-steer.accepted') END`;
   const noticeSourceColumn = () => sql`CASE
       WHEN coordinator.project_id IS NULL THEN NULL
       WHEN threads.pending_approval_count > 0 THEN (
@@ -1112,7 +1116,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           )
         ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1
       )
-      WHEN turns.state = 'completed' AND NOT (${agentTurn}) THEN (
+      WHEN turns.state = 'completed' AND NOT coalesce(${agentTurn},0) THEN (
         SELECT substr(m.text, 1, ${NOTICE_SOURCE_LIMIT + 1}) FROM projection_thread_messages m
         WHERE m.message_id = turns.assistant_message_id AND m.thread_id = turns.thread_id
           AND m.turn_id = turns.turn_id AND m.role = 'assistant' AND m.is_streaming = 0
@@ -3977,18 +3981,22 @@ pending_approval_requests AS (
 
       // Resolve the page's original turn requests independently of the bounded
       // activity disclosure. Older replies must stay quiet after a reconnect.
-      const agentTurnIds = new Set<string>();
+      const agentTurnIds = new Map<string, boolean>();
       if (threadRow.value.quietThread && messageRows.length) {
         const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
-        const rows = yield* sql<{ turnId: string }>`
-          SELECT t.turn_id AS turnId FROM json_each(${JSON.stringify(ids)}) page
+        const rows = yield* sql<{ turnId: string; direct: number }>`
+          SELECT t.turn_id AS turnId, EXISTS (
+            SELECT 1 FROM projection_thread_activities steer
+            WHERE steer.thread_id=t.thread_id AND steer.turn_id=t.turn_id
+              AND steer.kind='provider.user-steer.accepted'
+          ) AS direct FROM json_each(${JSON.stringify(ids)}) page
           JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
           JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
           WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
             AND json_extract(m.source_json,'$.quietOrigin')=1
             AND json_extract(m.source_json,'$.scheduleId') IS NULL
         `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
-        for (const row of rows) agentTurnIds.add(row.turnId);
+        for (const row of rows) agentTurnIds.set(row.turnId, !row.direct);
       }
       return Option.some({
         threadRow: threadRow.value,
@@ -4054,7 +4062,7 @@ pending_approval_requests AS (
             ...(row.turnId &&
             core.agentTurnIds.has(row.turnId) &&
             (row.role === "assistant" || row.role === "reasoning")
-              ? { quiet: true }
+              ? { quiet: core.agentTurnIds.get(row.turnId)! }
               : {}),
             id: row.messageId,
             role: row.role,

@@ -228,12 +228,14 @@ it("drops a revoked revision as a unit without moving another answer into its sl
   const engine = start();
   const a = { ...decision("site"), environmentId: "a", coordinatorThreadId: "owner" };
   const b = { ...a, environmentId: "b" };
-  const sync = (rows: typeof a[]) => engine.sync("assistant", {
-    decisions: rows,
-    assistantRoutes: new Set(rows.map((d) =>
-      JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId]))),
-    reconnect: true,
-  });
+  const sync = (rows: (typeof a)[]) =>
+    engine.sync("assistant", {
+      decisions: rows,
+      assistantRoutes: new Set(
+        rows.map((d) => JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId])),
+      ),
+      reconnect: true,
+    });
   const both = sync([a, b, a]);
   expect(both.decisions).toEqual([a, b]);
   expect(both.alertIds).toEqual([]);
@@ -245,4 +247,52 @@ it("drops a revoked revision as a unit without moving another answer into its sl
   expect(restored.history.map((h) => h.revision)).toEqual([revoked.revision]);
   expect(restored.alertIds).toEqual([]);
   expect(engine.decisionAt("assistant", both.revision, 1)).toBeUndefined();
+});
+
+it("rebases a missing or stale sidecar on the durable revision and preserves frozen answers", () => {
+  const engine = start();
+  const projected = {
+    ...engine.sync("source", { decisions: [decision("terms")], requested: true }),
+    revision: 9,
+    readRevision: 8,
+    history: [{ revision: 8, updatedAt: iso(0), items: [], decisions: [decision("other")] }],
+  };
+  engine.sync("stale", { decisions: [decision("wrong")], requested: true });
+  for (const id of ["missing", "stale"]) {
+    engine.reconcile(id, projected, false);
+    expect(engine.read(id, 8)?.decisions[0]?.id).toBe("other");
+    expect(engine.read(id)).toEqual(projected);
+    const next = engine.sync(id, { decisions: [decision("updated")], blockingIds: ["updated"] });
+    expect(next.revision).toBe(10);
+    expect(next.history.map((h) => h.revision)).toEqual([8, 9]);
+    engine.reconcile(id, projected, false);
+    expect(engine.read(id)?.revision).toBe(10);
+  }
+});
+
+it("retains unpublished finishes across restart before replacing the Status snapshot", () => {
+  const engine = start();
+  const done = item("done");
+  const projected = engine.sync("c", { items: [done] });
+  expect(projected.items).toEqual([]);
+  now = 30000;
+  const restarted = new QuietThreadEngine(db, () => now);
+  const pending = restarted.reconcile("c", projected, false);
+  expect(pending).toEqual([done]);
+  restarted.sync("c", { items: pending, resume: true });
+  expect(restarted.nextDeadline()).toBe(60000);
+  now = 60000;
+  expect(restarted.sync("c").items).toEqual([done]);
+});
+
+it("defers one failing thread without blocking a different due thread", () => {
+  const engine = start();
+  for (const id of ["first", "second"]) engine.sync(id, { decisions: [decision(id)] });
+  now = 30000;
+  engine.defer("first");
+  expect(engine.due()).toEqual(["second"]);
+  expect(engine.sync("second").revision).toBe(1);
+  expect(engine.nextDeadline()).toBe(31000);
+  now = 31000;
+  expect(engine.sync("first").revision).toBe(1);
 });

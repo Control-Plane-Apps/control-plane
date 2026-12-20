@@ -1,5 +1,10 @@
 import { quietMessageGroups } from "@t3tools/contracts";
-import type { OrchestrationThread, QuietDecision, QuietThreadState } from "@t3tools/contracts";
+import type {
+  OrchestrationThread,
+  QuietActivity,
+  QuietDecision,
+  QuietThreadState,
+} from "@t3tools/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
 
 export function quietStateFor(
@@ -43,24 +48,27 @@ export function quietConversation(
 }
 
 export function cardForDecision(decision: QuietDecision, cards: readonly NeedsYouItem[]) {
-  const matches = cards.filter(({ projectId, status, environmentId, coordinatorThreadId, stale }) => {
-    const current = status.decision;
-    return (
-      !stale &&
-      (decision.environmentId === undefined || decision.environmentId === environmentId) &&
-      (decision.coordinatorThreadId === undefined || decision.coordinatorThreadId === coordinatorThreadId) &&
-      projectId === decision.projectId &&
-      current.openedAt === decision.version &&
-      status.id === decision.statusId &&
-      current.answeredAt === undefined &&
-      current.openedAt === decision.openedAt &&
-      current.question === decision.question &&
-      current.recommendation === decision.recommendation &&
-      current.answer === decision.answer &&
-      current.why === decision.why &&
-      current.deadline === decision.deadline
-    );
-  });
+  const matches = cards.filter(
+    ({ projectId, status, environmentId, coordinatorThreadId, stale }) => {
+      const current = status.decision;
+      return (
+        !stale &&
+        (decision.environmentId === undefined || decision.environmentId === environmentId) &&
+        (decision.coordinatorThreadId === undefined ||
+          decision.coordinatorThreadId === coordinatorThreadId) &&
+        projectId === decision.projectId &&
+        current.openedAt === decision.version &&
+        status.id === decision.statusId &&
+        current.answeredAt === undefined &&
+        current.openedAt === decision.openedAt &&
+        current.question === decision.question &&
+        current.recommendation === decision.recommendation &&
+        current.answer === decision.answer &&
+        current.why === decision.why &&
+        current.deadline === decision.deadline
+      );
+    },
+  );
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -79,4 +87,39 @@ export function visibleSummary(state: QuietThreadState, expanded: boolean, conve
     items,
     hidden: state.items.length - items.length + state.decisions.length - decisionLimit,
   };
+}
+
+// Reconstruct only the loaded portion outside the bounded activity summary.
+// Multiple streamed parts share a single expandable turn.
+export function loadedQuietActivity(
+  state: QuietThreadState,
+  messages: OrchestrationThread["messages"],
+) {
+  const earlier: QuietActivity[] = [];
+  const represented = new Set(state.activity.map((event) => event.id));
+  const turns = new Set(state.activity.flatMap((event) => (event.turnId ? [event.turnId] : [])));
+  for (const event of state.activity) if (event.messageId) represented.add(event.messageId);
+  for (const message of quietMessageGroups({ quietThread: state, messages }).hidden) {
+    if (message.role === "user") {
+      if (represented.has(message.id)) continue;
+      represented.add(message.id);
+      earlier.push({
+        id: message.id,
+        messageId: message.id,
+        at: message.createdAt,
+        action: "Reported",
+        source: "Agent",
+      });
+    } else if (message.turnId && !turns.has(message.turnId)) {
+      turns.add(message.turnId);
+      earlier.push({
+        id: "turn:" + message.turnId,
+        turnId: message.turnId,
+        at: message.createdAt,
+        action: "Agent turn",
+        source: "Agent",
+      });
+    }
+  }
+  return earlier.length ? [...earlier, ...state.activity] : state.activity;
 }

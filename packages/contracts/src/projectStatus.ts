@@ -105,6 +105,7 @@ export const ProjectStatusDecision = Schema.Struct({
   answer: Schema.optional(TrimmedNonEmptyString),
   /** One or two sentences on why, shown when the row is expanded. */
   why: Schema.optional(TrimmedNonEmptyString),
+  blocking: Schema.optional(Schema.Boolean),
   deadline: Schema.optional(IsoDateTime),
   openedAt: IsoDateTime,
   /**
@@ -261,6 +262,7 @@ export const ProjectStatusChange = Schema.Union([
     answer: Schema.optional(TrimmedNonEmptyString),
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
+    blocking: Schema.optional(Schema.Boolean),
     deadline: Schema.optional(Schema.NullOr(IsoDateTime)),
     pinned: Schema.optional(Schema.Boolean),
     clearDecision: Schema.optional(Schema.Boolean),

@@ -21,7 +21,7 @@ import {
   useSentNeedsYouKeys,
   useOpenThread,
 } from "../assistant/useNeedsYouActions";
-import { cardForDecision, visibleSummary } from "./quietThread";
+import { cardForDecision, visibleSummary, loadedQuietActivity } from "./quietThread";
 
 function timestamp(at: string) {
   return new Date(at).toLocaleString(undefined, {
@@ -88,11 +88,11 @@ function Activity({
         byTurn.set(message.turnId, parts);
       }
     }
-    return { byId, byTurn };
-  }, [messages]);
+    return { byId, byTurn, activity: loadedQuietActivity(state, messages) };
+  }, [messages, state]);
   return (
     <View className="gap-3 pl-3">
-      {state.activity.slice(-limit).map((event) => {
+      {details.activity.slice(-limit).map((event) => {
         const source = event.threadId ? sources.get(event.threadId) : undefined;
         const body = event.messageId
           ? details.byId.get(event.messageId)
@@ -125,7 +125,7 @@ function Activity({
           </View>
         );
       })}
-      {state.activity.length > limit ? (
+      {details.activity.length > limit ? (
         <Pressable
           accessibilityRole="button"
           className="min-h-11 justify-center"
@@ -143,7 +143,8 @@ function Revision({ revision }: { readonly revision: QuietRevision }) {
     <Disclosure title={`Revision ${revision.revision} · ${timestamp(revision.updatedAt)}`}>
       {revision.decisions.map((decision, index) => (
         <Text selectable key={decision.id}>
-          {index + 1}. {decision.projectTitle ? decision.projectTitle + " · " : ""}{decision.question}
+          {index + 1}. {decision.projectTitle ? decision.projectTitle + " · " : ""}
+          {decision.question}
           {"\n"}
           {decision.recommendation}
           {decision.answer ? " (" + decision.answer + ")" : ""}
@@ -241,7 +242,16 @@ export function QuietThreadSummary({
   const count = state.decisions.length;
   const total = count + state.items.length;
   const { decisionLimit, items, hidden } = visibleSummary(state, all, conversing);
-  const hasActivity = state.activeCount > 0 || state.activity.length > 0;
+  const hasActivity =
+    state.activeCount > 0 ||
+    state.activity.length > 0 ||
+    messages.some(
+      (message) =>
+        message.quiet ||
+        (message.source?.kind === "agent" &&
+          message.source.quietOrigin &&
+          !message.source.scheduleId),
+    );
   if (!hasActivity && !total && !state.history.length) return null;
   return (
     <View className="px-4 pb-3">
@@ -269,7 +279,8 @@ export function QuietThreadSummary({
         const project =
           decision.projectId === projectId
             ? null
-            : (decision.projectTitle ?? card?.projectTitle ??
+            : (decision.projectTitle ??
+              card?.projectTitle ??
               deck.boards.find((board) => board.projectId === decision.projectId)?.projectTitle);
         return (
           <Pressable
@@ -291,7 +302,8 @@ export function QuietThreadSummary({
         const project =
           item.projectId === projectId
             ? null
-            : item.projectTitle ?? deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle;
+            : (item.projectTitle ??
+              deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle);
         const url = item.url;
         return (
           <View key={item.id} className="py-1">
