@@ -167,6 +167,7 @@ const stopKinds = new Set([
   "safety",
   "release-hold",
   "delayed",
+  "disconnected",
 ]);
 
 export function quietHasStopHistory(state: QuietThreadState) {
@@ -266,7 +267,6 @@ export function quietVersions(state: QuietThreadState) {
 
 export function quietLine(state: QuietThreadState, assistant = false, now = Date.now()) {
   const unread = state.revision > state.readRevision;
-  const list = quietStopList(state);
   const items = state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
   const project = (item: QuietDecision | QuietSummaryItem) =>
     assistant ? (item.projectTitle ?? "Project") + " · " : "";
@@ -275,7 +275,8 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
     icon: "risk" | "question" | "failure" | "delay" | "running" | "waiting" | "update" | "hold",
     needs = false,
     alarm = false,
-  ) => ({ text, icon, alarm, unread, ink: needs || unread });
+    item?: QuietSummaryItem,
+  ) => ({ text, icon, alarm, unread, ink: needs || unread, item });
   const itemText = (i: QuietSummaryItem) =>
     quietRevisionText(
       { ...i, text: i.title || i.text },
@@ -284,28 +285,31 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
   const stop = items.find((i) => ["risk", "safety", "hold", "release-hold"].includes(i.kind));
   if (stop) {
     const risk = stop.kind === "risk" || stop.kind === "safety";
-    return result(itemText(stop), risk ? "risk" : "hold", true, risk);
+    return result(itemText(stop), risk ? "risk" : "hold", risk, risk, stop);
   }
   const urgent = state.decisions.find(
     (d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000),
   );
   if (urgent) return result(project(urgent) + urgent.question, "question", true, true);
   const failed = items.find((i) => i.kind === "failed");
-  if (failed) return result(itemText(failed), "failure", true, true);
+  if (failed) return result(itemText(failed), "failure", true, true, failed);
   const lost = items.find((i) =>
     ["delayed", "disconnected", "blocked", "blocking"].includes(i.kind),
   );
-  if (lost) return result(itemText(lost), "delay", true);
-  if (assistant) return list.need ? result(list.line, "question", true) : null;
+  if (lost) return result(itemText(lost), "delay", true, false, lost);
+  if (assistant) {
+    const list = quietStopList(state);
+    return list.need ? result(list.line, "question", true) : null;
+  }
   const choice = state.decisions[0];
   if (choice) return result(choice.question, "question", true);
   const move = items.find((i) => ["your-move", "review"].includes(i.kind));
-  if (move) return result(itemText(move), "question", true);
+  if (move) return result(itemText(move), "question", true, false, move);
   const updates = items
     .filter((i) => !["waiting", "queued"].includes(i.kind))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const update = updates[0];
-  if (unread && update) return result(itemText(update), "update");
+  if (unread && update) return result(itemText(update), "update", false, false, update);
   if (
     unread &&
     !items.length &&
@@ -318,19 +322,31 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
       "running",
     );
   const waiting = items.find((i) => ["waiting", "queued"].includes(i.kind));
-  return waiting ? result(itemText(waiting), "waiting") : null;
+  return waiting ? result(itemText(waiting), "waiting", false, false, waiting) : null;
 }
 
 export function quietFold(events: readonly QuietActivity[]) {
-  const agents = new Set(events.map((e) => e.threadId ?? e.source));
+  const reports = events.filter((e) => e.action === "Reported");
+  const agents = new Set(
+    (reports.length ? reports : events.filter((e) => e.action === "Agent turn")).map(
+      (e) => e.threadId ?? e.source,
+    ),
+  );
+  if (!agents.size) return "Coordinated work";
   const count = agents.size;
   const duration = Math.max(0, Date.parse(events.at(-1)!.at) - Date.parse(events[0]!.at));
   const minutes = Math.round(duration / 60000);
+  const elapsed = [
+    minutes >= 60 ? Math.floor(minutes / 60) + "h" : "",
+    minutes % 60 ? (minutes % 60) + "m" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
     "Coordinated " +
     count +
     (count === 1 ? " agent" : " agents") +
-    (minutes ? " for " + minutes + "m" : "")
+    (elapsed ? " for " + elapsed : "")
   );
 }
 
@@ -338,6 +354,7 @@ export function quietFold(events: readonly QuietActivity[]) {
 export function quietIntervals<T extends { createdAt: string }>(
   messages: readonly (QuietMessage & { createdAt: string })[],
   rows: readonly T[],
+  running?: (row: T) => boolean,
 ) {
   const sends = messages.filter((m) => m.role === "user" && m.source?.kind !== "agent");
   const before = new Map<string, T[]>();
@@ -346,7 +363,7 @@ export function quietIntervals<T extends { createdAt: string }>(
   for (const row of rows) {
     while (index < sends.length && sends[index]!.createdAt <= row.createdAt) index++;
     const send = sends[index];
-    if (!send) {
+    if (!send || running?.(row)) {
       tail.push(row);
       continue;
     }
@@ -355,4 +372,13 @@ export function quietIntervals<T extends { createdAt: string }>(
     before.set(send.id, group);
   }
   return { before, tail, lastSend: sends.at(-1)?.createdAt };
+}
+
+export function quietSummary(snapshot: QuietRevision, line: ReturnType<typeof quietLine>) {
+  const items = snapshot.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
+  const lead = line?.item;
+  return {
+    ...snapshot,
+    items: lead && items.includes(lead) ? [lead, ...items.filter((i) => i !== lead)] : items,
+  };
 }

@@ -101,7 +101,11 @@ export function quietTimeline(
   ]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(-200);
-  const { before, tail, lastSend } = quietIntervals(visible, rows);
+  const { before, tail, lastSend } = quietIntervals(
+    visible,
+    rows,
+    (e) => e.toolLifecycleStatus === "inProgress",
+  );
   const folded: WorkLogEntry[] = [];
   for (const [id, entries] of before) {
     const events = state.activity.filter(

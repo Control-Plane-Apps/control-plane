@@ -9,6 +9,7 @@ import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
   quietRevisionText,
   quietLine,
+  quietSummary,
   quietFold,
   quietVersions,
   quietOwner,
@@ -64,7 +65,7 @@ function Toggle({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={title}
+      accessibilityLabel={line?.unread ? title + ", unread" : title}
       accessibilityState={{ expanded: open }}
       className="min-h-11 flex-row items-center gap-2"
       onPress={toggle}
@@ -73,17 +74,21 @@ function Toggle({
         <SymbolView
           size={16}
           name={
-            icon === "risk"
-              ? "exclamationmark.triangle"
-              : icon === "question"
-                ? "text.bubble"
-                : icon === "running"
-                  ? "text.bubble"
-                  : icon === "waiting" || icon === "delay"
-                    ? "clock"
-                    : icon === "update"
-                      ? "checkmark"
-                      : "exclamationmark.circle"
+            line.item?.kind === "disconnected"
+              ? "wifi.slash"
+              : line.item?.kind === "your-move"
+                ? "desktopcomputer"
+                : icon === "risk"
+                  ? "exclamationmark.triangle"
+                  : icon === "question"
+                    ? "text.bubble"
+                    : icon === "running"
+                      ? "text.bubble"
+                      : icon === "waiting" || icon === "delay"
+                        ? "clock"
+                        : icon === "update"
+                          ? "checkmark"
+                          : "exclamationmark.circle"
           }
           tintColorClassName={line.alarm ? "accent-danger-foreground" : "accent-foreground-muted"}
         />
@@ -217,7 +222,13 @@ function Revision({
         </Text>
       ))}
       {revision.items.map((item) => (
-        <Text selectable key={item.id}>
+        <Text selectable key={item.id} className="text-foreground-muted">
+          {!assistant && item.title && item.title !== item.text && (
+            <Text className="font-t3-semibold">
+              {item.title}
+              {"\n"}
+            </Text>
+          )}
           {assistant
             ? quietRevisionText(
                 { kind: item.kind, text: item.title ?? item.text },
@@ -420,7 +431,11 @@ function AssistantSummary({
   state,
   deck,
   children,
-}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & { children: ReactNode }) {
+  historical,
+}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & {
+  children: ReactNode;
+  historical: boolean;
+}) {
   const [all, setAll] = useState(false);
   const list = quietStopList(state, all);
   const projects = useProjects();
@@ -462,9 +477,9 @@ function AssistantSummary({
   };
   const line = quietLine(state, true, now);
   if (!line) return null;
-  const lead = list.stops.find((i) => line.text.includes(i.title ?? i.text));
+  const lead = line.item;
   const renderItem = (item: QuietRevision["items"][number]) => {
-    const owner = item === lead ? ownerAction(item) : undefined;
+    const owner = ownerAction(item);
     const url = item.url;
     return (
       <View key={item.id} className="py-1">
@@ -513,67 +528,73 @@ function AssistantSummary({
   return (
     <Disclosure title={line.text} line={line}>
       <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
-        {list.stops.map(renderItem)}
-        {list.need ? (
-          <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
-            Need you{" "}
-            <Text className="text-[14px] text-foreground-tertiary tabular-nums">{list.need}</Text>
-          </Text>
-        ) : null}
-        {list.decisions.map((decision, index) => {
-          const card = cardForDecision(decision, deck.decisions);
-          const pending = Boolean(card && deck.sent.has(sentNeedsYouKey(card)));
-          return (
-            <Pressable
-              key={decision.id}
-              ref={index === 5 ? firstNew : undefined}
-              accessibilityRole="button"
-              accessibilityState={{ disabled: pending }}
-              disabled={pending}
-              className="min-h-11 flex-row items-center gap-2.5 pr-2 py-1"
-              onPress={() => deck.open(decision, index + 1, state.decisions.length)}
-            >
-              <ProjectMark
-                projectId={decision.projectId}
-                projectTitle={decision.projectTitle ?? "Project"}
-                mark={decision.projectMark}
-                size={18}
-              />
-              <Text className="flex-1 text-[16px] leading-[22px]">
-                {index + 1}. {decision.projectTitle} · {decision.question}
-                {pending ? " (submitted)" : ""}
+        {!historical && (
+          <>
+            {list.stops.map(renderItem)}
+            {list.need ? (
+              <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+                Need you{" "}
+                <Text className="text-[14px] text-foreground-tertiary tabular-nums">
+                  {list.need}
+                </Text>
               </Text>
-              <Text className="text-[14px] text-foreground-muted tabular-nums">
-                {summaryAgeShort(decision.openedAt, now)}
+            ) : null}
+            {list.decisions.map((decision, index) => {
+              const card = cardForDecision(decision, deck.decisions);
+              const pending = Boolean(card && deck.sent.has(sentNeedsYouKey(card)));
+              return (
+                <Pressable
+                  key={decision.id}
+                  ref={index === 5 ? firstNew : undefined}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: pending }}
+                  disabled={pending}
+                  className="min-h-11 flex-row items-center gap-2.5 pr-2 py-1"
+                  onPress={() => deck.open(decision, index + 1, state.decisions.length)}
+                >
+                  <ProjectMark
+                    projectId={decision.projectId}
+                    projectTitle={decision.projectTitle ?? "Project"}
+                    mark={decision.projectMark}
+                    size={18}
+                  />
+                  <Text className="flex-1 text-[16px] leading-[22px]">
+                    {index + 1}. {decision.projectTitle} · {decision.question}
+                    {pending ? " (submitted)" : ""}
+                  </Text>
+                  <Text className="text-[14px] text-foreground-muted tabular-nums">
+                    {summaryAgeShort(decision.openedAt, now)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {list.moves.map((item, i) => actionRow(item, list.decisions.length + i))}
+            {list.remaining ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: all }}
+                className="min-h-11 justify-center"
+                onPress={() => setAll(!all)}
+              >
+                <Text>{all ? "Show less" : `Show ${list.remaining} more`}</Text>
+              </Pressable>
+            ) : null}
+            {list.waiting ? (
+              <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+                Waiting{" "}
+                <Text className="text-[14px] text-foreground-tertiary tabular-nums">
+                  {list.waiting}
+                </Text>
               </Text>
-            </Pressable>
-          );
-        })}
-        {list.moves.map((item, i) => actionRow(item, list.decisions.length + i))}
-        {list.remaining ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: all }}
-            className="min-h-11 justify-center"
-            onPress={() => setAll(!all)}
-          >
-            <Text>{all ? "Show less" : `Show ${list.remaining} more`}</Text>
-          </Pressable>
-        ) : null}
-        {list.waiting ? (
-          <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
-            Waiting{" "}
-            <Text className="text-[14px] text-foreground-tertiary tabular-nums">
-              {list.waiting}
-            </Text>
-          </Text>
-        ) : null}
-        {Array.from(list.groups, ([key, items]) => (
-          <WaitingProject key={key} items={items}>
-            {items.map((item) => actionRow(item))}
-          </WaitingProject>
-        ))}
-        {list.updates.map(renderItem)}
+            ) : null}
+            {Array.from(list.groups, ([key, items]) => (
+              <WaitingProject key={key} items={items}>
+                {items.map((item) => actionRow(item))}
+              </WaitingProject>
+            ))}
+            {list.updates.map(renderItem)}
+          </>
+        )}
         {children}
       </ScrollView>
     </Disclosure>
@@ -612,7 +633,7 @@ export function QuietThreadSummary({
   const { decisionLimit, items, hidden } = visibleSummary(
     {
       ...state,
-      items: state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed"),
+      items: quietSummary(state, line).items,
     },
     all,
     false,
@@ -648,7 +669,8 @@ export function QuietThreadSummary({
       </Pressable>
     </View>
   );
-  if (!line && (!events.length || assistant) && draftRevision === undefined) return null;
+  const hasUpdate = !!line || (!assistant && !!history?.tail.length);
+  if (!hasUpdate && (draftRevision === undefined || draftRevision === state.revision)) return null;
   return (
     <View className="px-4 pb-3">
       {draftRevision !== undefined && draftRevision !== state.revision && (
@@ -656,8 +678,8 @@ export function QuietThreadSummary({
           Numbered replies refer to revision {draftRevision}.
         </Text>
       )}
-      {assistant ? (
-        <AssistantSummary state={state} deck={deck}>
+      {!hasUpdate ? null : assistant ? (
+        <AssistantSummary state={state} deck={deck} historical={!latest}>
           {!latest && <Revision assistant revision={snapshot} />}
           {pager}
         </AssistantSummary>
@@ -673,7 +695,7 @@ export function QuietThreadSummary({
             }}
           />
           {!latest ? (
-            <Revision assistant={false} revision={snapshot} />
+            <Revision assistant={false} revision={quietSummary(snapshot, line)} />
           ) : (
             (!compact || open) && (
               <>
@@ -719,7 +741,7 @@ export function QuietThreadSummary({
                   return (
                     <View key={item.id} className="py-1">
                       <Text selectable className="text-[17px] leading-[23px]">
-                        {item.title && item.title !== item.text && (
+                        {item.title && item.title !== item.text && item !== line?.item && (
                           <Text className="font-t3-semibold">
                             {item.title}
                             {"\n"}

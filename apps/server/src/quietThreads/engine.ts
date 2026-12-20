@@ -92,8 +92,7 @@ const itemValue = (item: QuietSummaryItem, includePresentation = true) =>
     item.text,
     item.url,
     ...(includePresentation && item.since !== undefined ? [item.since, item.projectMark] : []),
-    item.title,
-    item.waitingOn,
+    ...(includePresentation || item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
 const choiceValue = (d: QuietDecision) =>

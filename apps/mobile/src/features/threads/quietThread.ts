@@ -94,41 +94,6 @@ export function visibleSummary(state: QuietThreadState, expanded: boolean, conve
   };
 }
 
-// Reconstruct only the loaded portion outside the bounded activity summary.
-// Multiple streamed parts share a single expandable turn.
-export function loadedQuietActivity(
-  state: QuietThreadState,
-  messages: OrchestrationThread["messages"],
-) {
-  const earlier: QuietActivity[] = [];
-  const represented = new Set(state.activity.map((event) => event.id));
-  const turns = new Set(state.activity.flatMap((event) => (event.turnId ? [event.turnId] : [])));
-  for (const event of state.activity) if (event.messageId) represented.add(event.messageId);
-  for (const message of quietMessageGroups({ quietThread: state, messages }).hidden) {
-    if (message.role === "user") {
-      if (represented.has(message.id)) continue;
-      represented.add(message.id);
-      earlier.push({
-        id: message.id,
-        messageId: message.id,
-        at: message.createdAt,
-        action: "Reported",
-        source: "Agent",
-      });
-    } else if (message.turnId && !turns.has(message.turnId)) {
-      turns.add(message.turnId);
-      earlier.push({
-        id: "turn:" + message.turnId,
-        turnId: message.turnId,
-        at: message.createdAt,
-        action: "Agent turn",
-        source: "Agent",
-      });
-    }
-  }
-  return earlier.length ? [...earlier, ...state.activity] : state.activity;
-}
-
 export function quietMobileHistory(
   state: QuietThreadState,
   messages: OrchestrationThread["messages"],
@@ -145,7 +110,7 @@ export function quietMobileHistory(
         /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind),
     ),
   );
-  const events: QuietActivity[] = [...state.activity.filter((e) => e.action !== "Direct steer")];
+  const events: QuietActivity[] = state.activity.filter((e) => e.action !== "Direct steer");
   const known = new Set(events.map((e) => e.messageId ?? e.id));
   for (const m of hidden) {
     if (known.has(m.id)) continue;
@@ -159,7 +124,9 @@ export function quietMobileHistory(
       ...(source?.threadId ? { threadId: source.threadId } : {}),
     });
   }
-  for (const entry of commands) {
+  const running = new Set<string>();
+  for (const entry of commands.slice(-200)) {
+    if (entry.toolLifecycleStatus === "inProgress") running.add("command:" + entry.id);
     const result = buildWorkEntryExpandedBody(entry);
     events.push({
       id: "command:" + entry.id,
@@ -175,5 +142,6 @@ export function quietMobileHistory(
       .sort((a, b) => a.at.localeCompare(b.at))
       .slice(-200)
       .map((e) => ({ ...e, createdAt: e.at })),
+    (e) => running.has(e.id),
   );
 }

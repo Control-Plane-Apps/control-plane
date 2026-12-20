@@ -1,3 +1,4 @@
+import { quietTimeline } from "./quietThread.logic";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -200,4 +201,55 @@ it("distinguishes coordinator revisions and keeps only history when the Assistan
   expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
   await act(() => renderer.update(view(true)));
   expect(renderer.toJSON()).toBeNull();
+});
+
+it("keeps an older page selected on an incoming update and excludes later activity", async () => {
+  const revision = (revision: number) => ({
+    revision,
+    updatedAt: "2026-12-19T21:0" + revision + ":00Z",
+    items: [
+      {
+        id: "id",
+        kind: "done",
+        text: "body" + revision,
+        projectId: "p",
+        statusId: "s",
+        updatedAt: at,
+      },
+    ],
+    decisions: [],
+  });
+  const view = (n: number) => {
+    const value = {
+      ...state,
+      ...revision(n),
+      history: Array.from({ length: n - 1 }, (_, i) => revision(i + 1)),
+      activity: Array.from({ length: n }, (_, i) => ({
+        id: String(i),
+        source: "Agent",
+        action: "Result" + (i + 1),
+        at: revision(i + 1).updatedAt,
+      })),
+    };
+    return (
+      <QuietThread
+        state={value}
+        conversation={false}
+        timeline={quietTimeline(value, [], [])}
+        openDecision={() => {}}
+        renderRows={(rows) => rows.map((r) => r.label).join(" ")}
+      />
+    );
+  };
+  await act(() => {
+    renderer = create(view(4));
+  });
+  await act(() => renderer.root.findAllByType("button")[0]!.props.onClick());
+  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
+  await act(() => renderer.update(view(5)));
+  const output = JSON.stringify(renderer.toJSON());
+  expect(output).toContain("body3");
+  expect(output).toContain("Result3");
+  expect(output).not.toContain("Result4");
+  expect(output).not.toContain("Result5");
 });

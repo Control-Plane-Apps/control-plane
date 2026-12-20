@@ -16,7 +16,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import {
   cardForDecision,
-  loadedQuietActivity,
+  quietMobileHistory,
   quietConversation,
   quietStateFor,
   visibleSummary,
@@ -222,7 +222,7 @@ it("keeps the release hold visible while writing and beyond the three-item cutof
   expect(visibleSummary(busy, true, true).items).toEqual(items);
 });
 
-it("reconstructs older loaded receipts and multi-part answers beyond 200 without duplicating recent activity", () => {
+it("caps loaded activity and hidden messages together without exposing direct replies", () => {
   const old = TurnId.make("older");
   const messages = [
     {
@@ -239,10 +239,10 @@ it("reconstructs older loaded receipts and multi-part answers beyond 200 without
     { ...message("recent", "assistant"), quiet: true },
     { ...message("direct", "assistant"), turnId: TurnId.make("direct") },
   ];
-  const expanded = loadedQuietActivity(state, messages);
-  expect(expanded).toHaveLength(202);
-  expect(expanded.slice(0, 2).map((event) => event.id)).toEqual(["report", "turn:older"]);
-  expect(expanded.slice(2)).toEqual(state.activity);
+  const expanded = quietMobileHistory(state, messages, []).tail;
+  expect(expanded).toHaveLength(200);
+  expect(expanded.some((e) => e.id === "direct")).toBe(false);
+  expect(expanded.at(-1)?.id).toBe("recent");
 });
 
 it("matches an Assistant ask against raw detail while its trusted result stays out of the feed", () => {

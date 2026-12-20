@@ -3,6 +3,8 @@ import { expect, it } from "vite-plus/test";
 import {
   QuietSummaryItem,
   quietRevisionText,
+  quietLine,
+  quietFold,
   quietItemLabel,
   quietHasStopHistory,
   quietOwner,
@@ -249,4 +251,83 @@ it("round trips explicit stops through a pre-title reader without double prefixe
       }),
     ).toBe(false);
   }
+});
+
+it("chooses the highest priority signal without changing numbered order", () => {
+  const at = "2026-12-20T00:00:00.000Z";
+  const row = (kind: string) => ({
+    kind,
+    id: kind,
+    projectId: "p",
+    projectTitle: "Site",
+    statusId: kind,
+    updatedAt: at,
+    title: kind,
+    text: "details",
+  });
+  const decision = {
+    ...row("decision"),
+    openedAt: at,
+    version: at,
+    question: "Ship?",
+    recommendation: "Wait",
+  };
+  const state: QuietThreadState = {
+    revision: 2,
+    readRevision: 1,
+    items: [
+      row("waiting"),
+      row("done"),
+      row("your-move"),
+      row("delayed"),
+      { ...row("failed"), id: "handoff:x" },
+    ],
+    decisions: [decision],
+    updatedAt: at,
+    activity: [],
+    history: [],
+    activeCount: 6,
+    alertIds: [],
+  };
+  const urgent = { ...decision, id: "u", blocking: true, question: "Stop?" };
+  const mixed = { ...state, decisions: [decision, urgent] };
+  expect(quietLine({ ...mixed, items: [...state.items, row("hold")] }, true)).toMatchObject({
+    text: "Hold · Site · hold",
+    alarm: false,
+  });
+  expect(quietLine(mixed, true)).toMatchObject({ text: "Site · Stop?", alarm: true });
+  expect(mixed.decisions[0]).toBe(decision);
+  expect(
+    quietLine(
+      { ...state, decisions: [{ ...decision, deadline: at }] },
+      false,
+      Date.parse(at) - 30000,
+    )?.alarm,
+  ).toBe(true);
+  expect(quietLine(state, true)).toMatchObject({ text: "Site · failed", alarm: true });
+  const next = { ...state, items: state.items.slice(0, 4) };
+  expect(quietLine(next)?.icon).toBe("delay");
+  const ordinary = { ...state, items: state.items.slice(0, 3) };
+  expect(quietLine(ordinary, true)?.text).toBe("2 need you · 1 waiting");
+  expect(quietLine(ordinary)?.text).toBe("Ship?");
+  expect(quietLine({ ...ordinary, decisions: [] })?.text).toBe("your-move");
+  const progress = { ...ordinary, decisions: [], items: state.items.slice(0, 2) };
+  expect(quietLine(progress)?.text).toBe("done");
+  expect(quietLine(progress, true)).toBeNull();
+  const read = { ...progress, readRevision: 2 };
+  expect(quietLine(read)?.text).toBe("Coordinating 6 agents");
+  expect(quietLine({ ...read, activeCount: 0 })?.text).toBe("waiting");
+  expect(quietLine({ ...read, activeCount: 0, items: [] })).toBeNull();
+});
+it("groups six reporting threads without counting command rows as extra agents", () => {
+  const reports = Array.from({ length: 6 }, (_, i) => ({
+    id: String(i),
+    threadId: String(i),
+    source: "Worker",
+    action: "Reported",
+    at: "2026-12-20T00:00:00Z",
+  }));
+  expect(
+    quietFold([...reports, { id: "cmd", action: "Build", source: "", at: "2026-12-20T00:46:00Z" }]),
+  ).toBe("Coordinated 6 agents for 46m");
 });

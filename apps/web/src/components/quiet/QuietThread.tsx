@@ -3,6 +3,7 @@ import { ProjectMark } from "../ProjectMark";
 import {
   quietRevisionText,
   quietLine,
+  quietSummary,
   quietVersions,
   quietVisibleItemLabel,
   quietStopList,
@@ -17,6 +18,9 @@ import {
   QuestionsIcon,
   ProblemIcon,
   TriangleAlertIcon,
+  WifiOffIcon,
+  MonitorIcon,
+  ShieldIcon,
 } from "~/icons";
 import type {
   QuietSummaryItem,
@@ -69,10 +73,12 @@ function Revision({
   snapshot,
   projectName,
   openDecision,
+  lineTitle,
 }: {
   snapshot: QuietRevision;
   projectName: QuietProps["projectName"];
   openDecision?: QuietProps["openDecision"];
+  lineTitle?: string | undefined;
 }) {
   const [showAll, setShowAll] = useState(false);
   const count = snapshot.decisions.length;
@@ -120,7 +126,7 @@ function Revision({
       )}
       {items.map((item) => (
         <p key={item.id} className="mt-3 first:mt-0">
-          {!projectName && item.title && item.title !== item.text && (
+          {!projectName && item.title && item.title !== item.text && item.title !== lineTitle && (
             <strong className="block font-semibold">{item.title}</strong>
           )}
           {projectName
@@ -260,6 +266,28 @@ function WaitingProject({
   );
 }
 
+function LineGlyph({ line }: { line: ReturnType<typeof quietLine> }) {
+  const className = line?.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0";
+  if (line?.item?.kind === "disconnected") return <WifiOffIcon aria-hidden className={className} />;
+  if (line?.item?.kind === "your-move") return <MonitorIcon aria-hidden className={className} />;
+  switch (line?.icon) {
+    case "risk":
+      return <ShieldIcon aria-hidden className={className} />;
+    case "question":
+      return <QuestionsIcon aria-hidden className={className} />;
+    case "running":
+      return <MessageCircleIcon aria-hidden className={className} />;
+    case "update":
+    case undefined:
+      return <CheckIcon aria-hidden className={className} />;
+    case "waiting":
+    case "delay":
+      return <ClockIcon aria-hidden className={className} />;
+    default:
+      return <ProblemIcon aria-hidden className={className} />;
+  }
+}
+
 function StopList({
   state,
   projectName,
@@ -267,7 +295,8 @@ function StopList({
   now = Date.parse(state.updatedAt),
   openDecision,
   children,
-}: QuietProps & { children: ReactNode }) {
+  historical,
+}: QuietProps & { children: ReactNode; historical: boolean }) {
   const [open, setOpen] = useState(false);
   const [all, setAll] = useState(false);
   const list = quietStopList(state, all);
@@ -282,16 +311,10 @@ function StopList({
     const delta = next.getBoundingClientRect().bottom - region.getBoundingClientRect().bottom;
     if (delta > 0) region.scrollTop += delta;
   }, [all]);
-  if (!list.line) return null;
+
   const line = quietLine(state, true, now);
   if (!line) return null;
-  const lead = list.stops.find((item) => line.text.includes(item.title ?? item.text));
-  const Glyph =
-    line.icon === "risk"
-      ? TriangleAlertIcon
-      : line.icon === "question"
-        ? QuestionsIcon
-        : ProblemIcon;
+  const lead = line.item;
   const openLead = open && lead ? ownerAction?.(lead) : undefined;
   const name = (item: QuietDecision | QuietRevision["items"][number]) =>
     item.projectTitle ?? projectName?.(item.projectId);
@@ -304,39 +327,44 @@ function StopList({
       ownerAction={ownerAction}
     />
   );
-  const itemRow = (item: QuietRevision["items"][number]) => (
-    <p key={item.id}>
-      {item.kind === "risk" && (
-        <>
-          <TriangleAlertIcon className="me-1 inline size-4" aria-hidden />
-          <span className="sr-only">Risk · </span>
-        </>
-      )}
-      {quietVisibleItemLabel(item, name(item))}
-      {item.url && /^https?:\/\//i.test(item.url) && (
-        <>
-          {" "}
-          <a className="underline" href={item.url} target="_blank" rel="noreferrer">
-            View details
-          </a>
-        </>
-      )}
-    </p>
-  );
+  const itemRow = (item: QuietRevision["items"][number]) => {
+    const owner = ownerAction?.(item);
+    return (
+      <p key={item.id}>
+        {item.kind === "risk" && (
+          <>
+            <TriangleAlertIcon className="me-1 inline size-4" aria-hidden />
+            <span className="sr-only">Risk · </span>
+          </>
+        )}
+        {quietVisibleItemLabel(item, name(item))}
+        {owner && (
+          <button type="button" className="ms-2 text-sm hover:underline" onClick={owner}>
+            Open {name(item)}
+          </button>
+        )}
+        {item.url && /^https?:\/\//i.test(item.url) && (
+          <>
+            {" "}
+            <a className="underline" href={item.url} target="_blank" rel="noreferrer">
+              View details
+            </a>
+          </>
+        )}
+      </p>
+    );
+  };
   const Icon = open ? ChevronDownIcon : ChevronRightIcon;
   return (
     <>
       <button
         type="button"
         aria-expanded={open}
-        aria-label={line.text}
+        aria-label={line.unread ? line.text + ", unread" : line.text}
         onClick={() => setOpen(!open)}
         className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
       >
-        <Glyph
-          aria-hidden
-          className={line.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0"}
-        />
+        <LineGlyph line={line} />
         <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
           {line.text}
         </span>
@@ -352,79 +380,87 @@ function StopList({
           role="region"
           aria-label="Outstanding work"
         >
-          {lead && (
-            <div className="flex items-center gap-3 text-[13px] text-(--text-3)">
-              <span>
-                {lead.kind === "risk" && "Risk · "}
-                {timestamp(lead.updatedAt)}
-              </span>
-              {openLead && (
-                <button type="button" className="text-(--text) hover:underline" onClick={openLead}>
-                  Open {name(lead)}
+          {!historical && (
+            <>
+              {lead && (
+                <div className="flex items-center gap-3 text-[13px] text-(--text-3)">
+                  <span>
+                    {lead.kind === "risk" && "Risk · "}
+                    {timestamp(lead.updatedAt)}
+                  </span>
+                  {openLead && (
+                    <button
+                      type="button"
+                      className="text-(--text) hover:underline"
+                      onClick={openLead}
+                    >
+                      Open {name(lead)}
+                    </button>
+                  )}
+                  {lead.url && /^https?:\/\//i.test(lead.url) && (
+                    <a className="underline" href={lead.url} target="_blank" rel="noreferrer">
+                      View details
+                    </a>
+                  )}
+                </div>
+              )}
+              {list.stops.filter((i) => i !== lead).map(itemRow)}
+              {!!list.need && (
+                <h3 className="text-[13px] text-(--text-2)">
+                  Need you <span className="text-(--text-3)">{list.need}</span>
+                </h3>
+              )}
+              {list.decisions.map((decision, index) => (
+                <button
+                  type="button"
+                  key={decision.id}
+                  data-quiet-action=""
+                  className="flex min-h-7 shrink-0 items-center gap-2.5 pe-2 text-start text-sm hover:underline"
+                  onClick={() => openDecision(decision, state.decisions)}
+                >
+                  <ProjectMark
+                    project={{
+                      id: decision.projectId,
+                      title: name(decision) ?? "Project",
+                      mark: decision.projectMark,
+                    }}
+                    className="size-[18px]"
+                  />
+                  <span className="min-w-0 flex-1 truncate">
+                    {index + 1}. {name(decision)} · {decision.question}
+                  </span>
+                  <span className="text-[13px] text-(--text-3) tabular-nums">
+                    {summaryAgeShort(decision.openedAt, now)}
+                  </span>
+                </button>
+              ))}
+              {list.moves.map(actionRow)}
+              {!!list.remaining && (
+                <button
+                  type="button"
+                  ref={more}
+                  aria-expanded={all}
+                  className="cursor-pointer text-start text-sm text-(--text-2)"
+                  onClick={() => setAll(!all)}
+                >
+                  {all ? "Show less" : `Show ${list.remaining} more`}
                 </button>
               )}
-              {lead.url && /^https?:\/\//i.test(lead.url) && (
-                <a className="underline" href={lead.url} target="_blank" rel="noreferrer">
-                  View details
-                </a>
+              {!!list.waiting && (
+                <h3 className="text-[13px] text-(--text-2)">
+                  Waiting <span className="text-(--text-3)">{list.waiting}</span>
+                </h3>
               )}
-            </div>
+              <div>
+                {Array.from(list.groups, ([key, items]) => (
+                  <WaitingProject key={key} title={name(items[0]!) ?? "Project"} items={items}>
+                    {items.map(actionRow)}
+                  </WaitingProject>
+                ))}
+              </div>
+              {list.updates.map(itemRow)}
+            </>
           )}
-          {list.stops.filter((i) => i !== lead).map(itemRow)}
-          {!!list.need && (
-            <h3 className="text-[13px] text-(--text-2)">
-              Need you <span className="text-(--text-3)">{list.need}</span>
-            </h3>
-          )}
-          {list.decisions.map((decision, index) => (
-            <button
-              type="button"
-              key={decision.id}
-              data-quiet-action=""
-              className="flex min-h-7 shrink-0 items-center gap-2.5 pe-2 text-start text-sm hover:underline"
-              onClick={() => openDecision(decision, state.decisions)}
-            >
-              <ProjectMark
-                project={{
-                  id: decision.projectId,
-                  title: name(decision) ?? "Project",
-                  mark: decision.projectMark,
-                }}
-                className="size-[18px]"
-              />
-              <span className="min-w-0 flex-1 truncate">
-                {index + 1}. {name(decision)} · {decision.question}
-              </span>
-              <span className="text-[13px] text-(--text-3) tabular-nums">
-                {summaryAgeShort(decision.openedAt, now)}
-              </span>
-            </button>
-          ))}
-          {list.moves.map(actionRow)}
-          {!!list.remaining && (
-            <button
-              type="button"
-              ref={more}
-              aria-expanded={all}
-              className="cursor-pointer text-start text-sm text-(--text-2)"
-              onClick={() => setAll(!all)}
-            >
-              {all ? "Show less" : `Show ${list.remaining} more`}
-            </button>
-          )}
-          {!!list.waiting && (
-            <h3 className="text-[13px] text-(--text-2)">
-              Waiting <span className="text-(--text-3)">{list.waiting}</span>
-            </h3>
-          )}
-          <div>
-            {Array.from(list.groups, ([key, items]) => (
-              <WaitingProject key={key} title={name(items[0]!) ?? "Project"} items={items}>
-                {items.map(actionRow)}
-              </WaitingProject>
-            ))}
-          </div>
-          {list.updates.map(itemRow)}
           {children}
         </div>
       )}
@@ -480,16 +516,19 @@ export function QuietThread(props: QuietProps) {
       document.removeEventListener("visibilitychange", read);
     };
   }, [onRead, unread, compact, hasUpdate, state.revision]);
-  if (!hasUpdate && props.draftRevision === undefined) return null;
+  if (!hasUpdate && (props.draftRevision === undefined || props.draftRevision === state.revision))
+    return null;
   const rows = timeline?.tail.filter((e) => latest || e.createdAt <= snapshot.updatedAt) ?? [];
   const pager = versions.length > 1 && (
     <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
       <button
         type="button"
-        className="grid size-7 place-items-center disabled:opacity-40"
+        className="grid size-7 place-items-center aria-disabled:opacity-40"
         aria-label="Earlier version"
-        disabled={!index}
-        onClick={() => setSelected(versions[index - 1]?.revision)}
+        aria-disabled={!index}
+        onClick={() => {
+          if (index) setSelected(versions[index - 1]?.revision);
+        }}
       >
         <ChevronLeftIcon className="size-3.5" />
       </button>
@@ -498,33 +537,19 @@ export function QuietThread(props: QuietProps) {
       </span>
       <button
         type="button"
-        className="grid size-7 place-items-center disabled:opacity-40"
+        className="grid size-7 place-items-center aria-disabled:opacity-40"
         aria-label="Later version"
-        disabled={latest}
-        onClick={() =>
-          setSelected(index + 2 === versions.length ? undefined : versions[index + 1]?.revision)
-        }
+        aria-disabled={latest}
+        onClick={() => {
+          if (!latest)
+            setSelected(index + 2 === versions.length ? undefined : versions[index + 1]?.revision);
+        }}
       >
         <ChevronRightIcon className="size-3.5" />
       </button>
     </div>
   );
-  const Glyph =
-    line?.icon === "risk"
-      ? TriangleAlertIcon
-      : line?.icon === "question"
-        ? QuestionsIcon
-        : line?.icon === "running"
-          ? MessageCircleIcon
-          : line?.icon === "update"
-            ? CheckIcon
-            : line?.icon === "waiting" || line?.icon === "delay"
-              ? ClockIcon
-              : ProblemIcon;
-  const summary = {
-    ...snapshot,
-    items: snapshot.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed"),
-  };
+  const summary = quietSummary(snapshot, line);
   return (
     <section
       ref={content}
@@ -535,8 +560,8 @@ export function QuietThread(props: QuietProps) {
           Numbered replies refer to revision {props.draftRevision}.
         </p>
       )}
-      {assistant ? (
-        <StopList {...props}>
+      {!hasUpdate ? null : assistant ? (
+        <StopList {...props} historical={!latest}>
           {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
           {pager}
         </StopList>
@@ -551,10 +576,7 @@ export function QuietThread(props: QuietProps) {
             }}
             className={`flex min-h-7 max-w-full items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
           >
-            <Glyph
-              aria-hidden
-              className={line?.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0"}
-            />
+            <LineGlyph line={line} />
             <span
               aria-live="polite"
               className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
@@ -576,6 +598,7 @@ export function QuietThread(props: QuietProps) {
             <article aria-label="Work summary" className={latest ? "mt-2" : "mt-2 text-(--text-2)"}>
               <Revision
                 snapshot={summary}
+                lineTitle={latest ? line?.item?.title : undefined}
                 projectName={undefined}
                 {...(latest ? { openDecision: props.openDecision } : {})}
               />
