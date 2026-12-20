@@ -161,6 +161,7 @@ export interface ThreadDetailScreenProps {
   /** The Assistant's overview above the conversation. */
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
+  readonly renderBeforeMessage?: ThreadFeedProps["renderBeforeMessage"];
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
   readonly composerPlaceholder?: string;
   /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
@@ -1014,6 +1015,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 props.connectionStateLabel === "connecting" ||
                 props.connectionStateLabel === "reconnecting")
             }
+            renderBeforeMessage={props.renderBeforeMessage}
             renderEntryAccessory={props.renderFeedEntryAccessory}
             footer={props.feedFooter}
             loadingLines={chatLoading.lines}

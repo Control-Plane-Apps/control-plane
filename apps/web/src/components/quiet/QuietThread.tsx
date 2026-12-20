@@ -2,12 +2,17 @@ import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
 import {
   quietRevisionText,
-  quietLine, quietVersions,
+  quietLine,
+  quietVersions,
   quietVisibleItemLabel,
   quietStopList,
 } from "@t3tools/contracts";
 import {
-  ChevronDownIcon, ChevronLeftIcon, ClockIcon, MessageCircleIcon, CheckIcon,
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ClockIcon,
+  MessageCircleIcon,
+  CheckIcon,
   ChevronRightIcon,
   QuestionsIcon,
   ProblemIcon,
@@ -39,7 +44,7 @@ interface QuietProps {
   now?: number;
   ownerAction?: (item: QuietSummaryItem) => (() => void) | undefined;
   timeline?: ReturnType<typeof quietTimeline>;
-  renderRows?: (entries:ReturnType<typeof quietTimeline>["tail"])=>ReactNode;
+  renderRows?: (entries: ReturnType<typeof quietTimeline>["tail"]) => ReactNode;
   openDecision: (target: QuietDecision, order: readonly QuietDecision[]) => void;
   onRead?: (revision: number) => void;
 }
@@ -115,7 +120,9 @@ function Revision({
       )}
       {items.map((item) => (
         <p key={item.id} className="mt-3 first:mt-0">
-          {!projectName && item.title && item.title!==item.text && <strong className="block font-semibold">{item.title}</strong>}
+          {!projectName && item.title && item.title !== item.text && (
+            <strong className="block font-semibold">{item.title}</strong>
+          )}
           {projectName
             ? quietRevisionText(
                 { kind: item.kind, text: item.title ?? item.text },
@@ -276,10 +283,15 @@ function StopList({
     if (delta > 0) region.scrollTop += delta;
   }, [all]);
   if (!list.line) return null;
-  const line=quietLine(state,true,now);
-  if(!line)return null;
-  const lead = list.stops.find(item=>line.text.includes(item.title??item.text));
-  const Glyph = line.icon==="risk"?TriangleAlertIcon:line.icon==="question"?QuestionsIcon:ProblemIcon;
+  const line = quietLine(state, true, now);
+  if (!line) return null;
+  const lead = list.stops.find((item) => line.text.includes(item.title ?? item.text));
+  const Glyph =
+    line.icon === "risk"
+      ? TriangleAlertIcon
+      : line.icon === "question"
+        ? QuestionsIcon
+        : ProblemIcon;
   const openLead = open && lead ? ownerAction?.(lead) : undefined;
   const name = (item: QuietDecision | QuietRevision["items"][number]) =>
     item.projectTitle ?? projectName?.(item.projectId);
@@ -321,10 +333,16 @@ function StopList({
         onClick={() => setOpen(!open)}
         className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
       >
-        <Glyph aria-hidden className={line.alarm?"size-4 shrink-0 text-(--bad)":"size-4 shrink-0"} />
+        <Glyph
+          aria-hidden
+          className={line.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0"}
+        />
         <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
           {line.text}
-        </span>{line.unread && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"/>}
+        </span>
+        {line.unread && (
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)" />
+        )}
         <Icon aria-hidden className="size-4 shrink-0" />
       </button>
       {open && (
@@ -352,7 +370,7 @@ function StopList({
               )}
             </div>
           )}
-          {list.stops.filter(i=>i!==lead).map(itemRow)}
+          {list.stops.filter((i) => i !== lead).map(itemRow)}
           {!!list.need && (
             <h3 className="text-[13px] text-(--text-2)">
               Need you <span className="text-(--text-3)">{list.need}</span>
@@ -415,20 +433,24 @@ function StopList({
 }
 
 export function QuietThread(props: QuietProps) {
-  const {state,onRead,timeline}=props;
- const assistant=!!props.projectName;
- const [open,setOpen]=useState(false);
- const [selected,setSelected]=useState<number>();
- const versions=useMemo(()=>quietVersions(state),[state]);
- const snapshot=versions.find(v=>v.revision===selected)??state;
- const index=versions.indexOf(snapshot);
- const latest=snapshot===state;
- const content=useRef<HTMLElement>(null);
- const unread=state.revision>state.readRevision;
- const line=quietLine(state,assistant,props.now);
- const start=state.activity.find(e=>e.action!=="Direct steer")?.at??versions[0]!.updatedAt;
- const compact=!assistant && !open && (props.conversation || !!(timeline?.lastSend && timeline.lastSend>=start));
- const hasUpdate=!!line || (!assistant && !!timeline?.tail.length);
+  const { state, onRead, timeline } = props;
+  const assistant = !!props.projectName;
+  const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState<number>();
+  const versions = useMemo(() => quietVersions(state), [state]);
+  const snapshot = versions.find((v) => v.revision === selected) ?? state;
+  const index = versions.indexOf(snapshot);
+  const latest = snapshot === state;
+  const content = useRef<HTMLElement>(null);
+  const unread = state.revision > state.readRevision;
+  const line = quietLine(state, assistant, props.now);
+  const start =
+    state.activity.find((e) => e.action !== "Direct steer")?.at ?? versions[0]!.updatedAt;
+  const compact =
+    !assistant &&
+    !open &&
+    (props.conversation || !!(timeline?.lastSend && timeline.lastSend >= start));
+  const hasUpdate = !!line || (!assistant && !!timeline?.tail.length);
   useEffect(() => {
     const element = content.current;
     if (
@@ -458,29 +480,111 @@ export function QuietThread(props: QuietProps) {
       document.removeEventListener("visibilitychange", read);
     };
   }, [onRead, unread, compact, hasUpdate, state.revision]);
- if(!hasUpdate && props.draftRevision===undefined)return null;
- const rows=timeline?.tail.filter(e=>latest || e.createdAt<=snapshot.updatedAt)??[];
- const pager=versions.length>1 && <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
- <button type="button" className="grid size-7 place-items-center disabled:opacity-40" aria-label="Earlier version" disabled={!index} onClick={()=>setSelected(versions[index-1]?.revision)}><ChevronLeftIcon className="size-3.5"/></button>
- <span aria-live="polite">{timestamp(snapshot.updatedAt)} · {index+1} of {versions.length}</span>
- <button type="button" className="grid size-7 place-items-center disabled:opacity-40" aria-label="Later version" disabled={latest} onClick={()=>setSelected(index+2===versions.length?undefined:versions[index+1]?.revision)}><ChevronRightIcon className="size-3.5"/></button>
- </div>;
- const Glyph=line?.icon==="risk"?TriangleAlertIcon:line?.icon==="question"?QuestionsIcon:line?.icon==="running"?MessageCircleIcon:line?.icon==="update"?CheckIcon:line?.icon==="waiting"||line?.icon==="delay"?ClockIcon:ProblemIcon;
- const summary={...snapshot,items:snapshot.items.filter(i=>!i.id.startsWith("handoff:") || i.kind==="failed")};
- return <section ref={content} className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)">
- {props.draftRevision!==undefined && props.draftRevision!==state.revision && <p role="status" className="mb-2 text-sm text-(--text-2)">Numbered replies refer to revision {props.draftRevision}.</p>}
- {assistant ? <StopList {...props}>{!latest && <Revision snapshot={snapshot} projectName={props.projectName}/>}{pager}</StopList>:<>
- <button type="button" aria-expanded={open} onClick={()=>{setOpen(!open);setSelected(undefined)}} className={`flex min-h-7 max-w-full items-center gap-2 text-start text-sm ${line?.ink?"text-(--text)":"text-(--text-3)"}`}>
- <Glyph aria-hidden className={line?.alarm?"size-4 shrink-0 text-(--bad)":"size-4 shrink-0"}/>
- <span aria-live="polite" className={`${open?"":"truncate"} ${line?.icon==="running"?"text-shimmer":""}`}>{line?.text??"Coordinated work"}</span>
- {line?.unread && <span aria-label="Unread" className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"/>}
- <ChevronRightIcon aria-hidden className={open?"size-[13px] shrink-0 rotate-90":"size-[13px] shrink-0"}/>
- </button>
- {!compact && (summary.items.length>0 || summary.decisions.length>0 || open) && <article aria-label="Work summary" className={latest?"mt-2":"mt-2 text-(--text-2)"}>
- <Revision snapshot={summary} projectName={undefined} {...(latest?{openDecision:props.openDecision}:{})}/>
- {open && pager}
- </article>}
- {open && rows.length>0 && props.renderRows?.(rows)}
- </>}
- </section>
+  if (!hasUpdate && props.draftRevision === undefined) return null;
+  const rows = timeline?.tail.filter((e) => latest || e.createdAt <= snapshot.updatedAt) ?? [];
+  const pager = versions.length > 1 && (
+    <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
+      <button
+        type="button"
+        className="grid size-7 place-items-center disabled:opacity-40"
+        aria-label="Earlier version"
+        disabled={!index}
+        onClick={() => setSelected(versions[index - 1]?.revision)}
+      >
+        <ChevronLeftIcon className="size-3.5" />
+      </button>
+      <span aria-live="polite">
+        {timestamp(snapshot.updatedAt)} · {index + 1} of {versions.length}
+      </span>
+      <button
+        type="button"
+        className="grid size-7 place-items-center disabled:opacity-40"
+        aria-label="Later version"
+        disabled={latest}
+        onClick={() =>
+          setSelected(index + 2 === versions.length ? undefined : versions[index + 1]?.revision)
+        }
+      >
+        <ChevronRightIcon className="size-3.5" />
+      </button>
+    </div>
+  );
+  const Glyph =
+    line?.icon === "risk"
+      ? TriangleAlertIcon
+      : line?.icon === "question"
+        ? QuestionsIcon
+        : line?.icon === "running"
+          ? MessageCircleIcon
+          : line?.icon === "update"
+            ? CheckIcon
+            : line?.icon === "waiting" || line?.icon === "delay"
+              ? ClockIcon
+              : ProblemIcon;
+  const summary = {
+    ...snapshot,
+    items: snapshot.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed"),
+  };
+  return (
+    <section
+      ref={content}
+      className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)"
+    >
+      {props.draftRevision !== undefined && props.draftRevision !== state.revision && (
+        <p role="status" className="mb-2 text-sm text-(--text-2)">
+          Numbered replies refer to revision {props.draftRevision}.
+        </p>
+      )}
+      {assistant ? (
+        <StopList {...props}>
+          {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
+          {pager}
+        </StopList>
+      ) : (
+        <>
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => {
+              setOpen(!open);
+              setSelected(undefined);
+            }}
+            className={`flex min-h-7 max-w-full items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
+          >
+            <Glyph
+              aria-hidden
+              className={line?.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0"}
+            />
+            <span
+              aria-live="polite"
+              className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
+            >
+              {line?.text ?? "Coordinated work"}
+            </span>
+            {line?.unread && (
+              <span
+                aria-label="Unread"
+                className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"
+              />
+            )}
+            <ChevronRightIcon
+              aria-hidden
+              className={open ? "size-[13px] shrink-0 rotate-90" : "size-[13px] shrink-0"}
+            />
+          </button>
+          {!compact && (summary.items.length > 0 || summary.decisions.length > 0 || open) && (
+            <article aria-label="Work summary" className={latest ? "mt-2" : "mt-2 text-(--text-2)"}>
+              <Revision
+                snapshot={summary}
+                projectName={undefined}
+                {...(latest ? { openDecision: props.openDecision } : {})}
+              />
+              {open && pager}
+            </article>
+          )}
+          {open && rows.length > 0 && props.renderRows?.(rows)}
+        </>
+      )}
+    </section>
+  );
 }

@@ -1,3 +1,4 @@
+import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
 import { SymbolView } from "../../components/AppSymbol";
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
@@ -7,7 +8,9 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
   quietRevisionText,
-  quietHasStopHistory,
+  quietLine,
+  quietFold,
+  quietVersions,
   quietOwner,
   quietItemLabel,
   quietVisibleItemLabel,
@@ -15,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
+  QuietActivity,
   QuietDecision,
   QuietRevision,
   QuietSummaryItem,
@@ -34,7 +38,7 @@ import {
   useSentNeedsYouKeys,
   useOpenThread,
 } from "../assistant/useNeedsYouActions";
-import { cardForDecision, visibleSummary, loadedQuietActivity } from "./quietThread";
+import { cardForDecision, visibleSummary, type quietMobileHistory } from "./quietThread";
 
 function timestamp(at: string) {
   return new Date(at).toLocaleString(undefined, {
@@ -45,51 +49,103 @@ function timestamp(at: string) {
   });
 }
 
+function Toggle({
+  title,
+  line,
+  open,
+  toggle,
+}: {
+  title: string;
+  line?: ReturnType<typeof quietLine>;
+  open: boolean;
+  toggle: () => void;
+}) {
+  const icon = line?.icon;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      accessibilityState={{ expanded: open }}
+      className="min-h-11 flex-row items-center gap-2"
+      onPress={toggle}
+    >
+      {line && (
+        <SymbolView
+          size={16}
+          name={
+            icon === "risk"
+              ? "exclamationmark.triangle"
+              : icon === "question"
+                ? "text.bubble"
+                : icon === "running"
+                  ? "text.bubble"
+                  : icon === "waiting" || icon === "delay"
+                    ? "clock"
+                    : icon === "update"
+                      ? "checkmark"
+                      : "exclamationmark.circle"
+          }
+          tintColorClassName={line.alarm ? "accent-danger-foreground" : "accent-foreground-muted"}
+        />
+      )}
+      {icon === "running" ? (
+        <ShimmeringWorkContent
+          className="shrink"
+          label={title}
+          showIcon={false}
+          iconSubtleColor="transparent"
+        />
+      ) : (
+        <Text
+          numberOfLines={open ? undefined : 1}
+          className={
+            line?.ink
+              ? "shrink text-[15px] text-foreground"
+              : "shrink text-[15px] text-foreground-muted"
+          }
+        >
+          {title}
+        </Text>
+      )}
+      {line?.unread && <View className="size-1.5 rounded-full bg-dot-done" />}
+      <SymbolView
+        name={open ? "chevron.down" : "chevron.right"}
+        size={13}
+        tintColorClassName="accent-foreground-muted"
+      />
+    </Pressable>
+  );
+}
 function Disclosure({
   title,
   children,
-  risk = false,
+  line,
 }: {
-  readonly title: string;
-  readonly children: ReactNode;
-  readonly risk?: boolean;
+  title: string;
+  children: ReactNode;
+  line?: ReturnType<typeof quietLine>;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        className="min-h-11 flex-row items-center gap-2"
-        accessibilityLabel={risk ? "Risk · " + title : title}
-        onPress={() => setOpen(!open)}
-      >
-        {risk ? (
-          <SymbolView
-            name="exclamationmark.triangle"
-            size={16}
-            tintColorClassName="accent-foreground-muted"
-          />
-        ) : null}
-        <Text className="shrink text-[15px] text-foreground-muted">
-          {title} {open ? "⌃" : "⌄"}
-        </Text>
-      </Pressable>
-      {open ? children : null}
+      <Toggle title={title} line={line} open={open} toggle={() => setOpen(!open)} />
+      {open && children}
     </>
   );
 }
-
-function Activity({
-  project,
-  state,
-  messages,
-}: {
-  readonly project: EnvironmentProject;
-  readonly state: QuietThreadState;
-  readonly messages: OrchestrationThread["messages"];
-}) {
-  const [limit, setLimit] = useState(12);
+type ActivityProps = {
+  project: EnvironmentProject;
+  events: readonly QuietActivity[];
+  messages: OrchestrationThread["messages"];
+};
+export function FrozenQuietActivity(props: ActivityProps) {
+  return (
+    <Disclosure title={quietFold(props.events)}>
+      <Activity {...props} />
+    </Disclosure>
+  );
+}
+function Activity({ project, events, messages }: ActivityProps) {
   const openThread = useOpenThread();
   const threads = useThreadShells();
   const sources = useMemo(
@@ -106,67 +162,42 @@ function Activity({
       ),
     [threads, project],
   );
-  const details = useMemo(() => {
-    const byId = new Map<string, string>();
-    const byTurn = new Map<string, string[]>();
-    for (const message of messages) {
-      byId.set(message.id, message.text);
-      if (message.role === "assistant" && message.turnId) {
-        const parts = byTurn.get(message.turnId) ?? [];
-        parts.push(message.text);
-        byTurn.set(message.turnId, parts);
-      }
-    }
-    return { byId, byTurn, activity: loadedQuietActivity(state, messages) };
-  }, [messages, state]);
+  const byId = useMemo(
+    () => new Map<string, string>(messages.map((m) => [m.id, m.text])),
+    [messages],
+  );
   return (
-    <View className="gap-3 pl-3">
-      {details.activity.slice(-limit).map((event) => {
+    <ScrollView nestedScrollEnabled style={{ maxHeight: 340 }}>
+      {events.map((event) => {
         const source = event.threadId ? sources.get(event.threadId) : undefined;
-        const body = event.messageId
-          ? details.byId.get(event.messageId)
-          : event.turnId
-            ? details.byTurn.get(event.turnId)?.join("\n")
-            : undefined;
-        return (
-          <View key={event.id}>
-            <Text className="text-[14px] text-foreground-muted">
-              {timestamp(event.at)} · {event.source}
-            </Text>
-            <Text selectable>
-              {event.action}
-              {event.result ? "\n" + event.result : ""}
-            </Text>
-            {body && body !== event.result && body !== event.action ? (
-              <Disclosure title="Details">
-                <Text selectable>{body}</Text>
-              </Disclosure>
-            ) : null}
-            {source ? (
+        const result = (event.messageId ? byId.get(event.messageId) : undefined) ?? event.result;
+        const label = [event.source, event.action, timestamp(event.at)].filter(Boolean).join(" · ");
+        return result || source ? (
+          <Disclosure key={event.id} title={label}>
+            {result && (
+              <Text selectable className="pl-6 font-mono text-[13px] text-foreground-muted">
+                {result}
+              </Text>
+            )}
+            {source && (
               <Pressable
                 accessibilityRole="link"
                 className="min-h-11 justify-center"
                 onPress={() => openThread(source.environmentId, source.id)}
               >
-                <Text className="underline">Open {source.title}</Text>
+                <Text>Open {source.title}</Text>
               </Pressable>
-            ) : null}
-          </View>
+            )}
+          </Disclosure>
+        ) : (
+          <Text key={event.id} className="py-2 text-[14px] text-foreground-muted">
+            {label}
+          </Text>
         );
       })}
-      {details.activity.length > limit ? (
-        <Pressable
-          accessibilityRole="button"
-          className="min-h-11 justify-center"
-          onPress={() => setLimit(limit + 24)}
-        >
-          <Text>Earlier activity</Text>
-        </Pressable>
-      ) : null}
-    </View>
+    </ScrollView>
   );
 }
-
 function Revision({
   revision,
   assistant,
@@ -175,7 +206,7 @@ function Revision({
   readonly assistant: boolean;
 }) {
   return (
-    <Disclosure title={`Revision ${revision.revision} · ${timestamp(revision.updatedAt)}`}>
+    <View>
       {revision.decisions.map((decision, index) => (
         <Text selectable key={decision.id}>
           {index + 1}. {decision.projectTitle ? decision.projectTitle + " · " : ""}
@@ -195,7 +226,7 @@ function Revision({
             : quietRevisionText(item)}
         </Text>
       ))}
-    </Disclosure>
+    </View>
   );
 }
 
@@ -429,7 +460,9 @@ function AssistantSummary({
       />
     );
   };
-  const lead = list.stops[0];
+  const line = quietLine(state, true, now);
+  if (!line) return null;
+  const lead = list.stops.find((i) => line.text.includes(i.title ?? i.text));
   const renderItem = (item: QuietRevision["items"][number]) => {
     const owner = item === lead ? ownerAction(item) : undefined;
     const url = item.url;
@@ -478,7 +511,7 @@ function AssistantSummary({
     );
   };
   return (
-    <Disclosure title={list.line} risk={lead?.kind === "risk"}>
+    <Disclosure title={line.text} line={line}>
       <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
         {list.stops.map(renderItem)}
         {list.need ? (
@@ -554,147 +587,181 @@ export function QuietThreadSummary({
   owner,
   draftRevision,
   conversing,
+  history,
 }: {
   readonly state: QuietThreadState;
   readonly deck: ReturnType<typeof useQuietDeck>;
   readonly messages: OrchestrationThread["messages"];
   readonly owner: EnvironmentProject;
   readonly conversing: boolean;
+  history?: ReturnType<typeof quietMobileHistory> | undefined;
   readonly draftRevision: number | undefined;
 }) {
   const assistant = owner.assistant?.scope === "global";
   const projectId = owner.id;
   const [all, setAll] = useState(false);
   const count = state.decisions.length;
-  const total = count + state.items.length;
-  const { decisionLimit, items, hidden } = visibleSummary(state, all, conversing);
-  const hasActivity =
-    state.activeCount > 0 ||
-    state.activity.length > 0 ||
-    messages.some(
-      (message) =>
-        message.quiet ||
-        (message.source?.kind === "agent" &&
-          message.source.quietOrigin &&
-          !message.source.scheduleId),
-    );
-  if (!hasActivity && !total && !state.history.length) return null;
-  const historyControls = (
-    <>
-      {state.history.length ? (
-        <Disclosure title="Revision history">
-          {state.history.map((revision) => (
-            <Revision key={revision.revision} revision={revision} assistant={assistant} />
-          ))}
-        </Disclosure>
-      ) : null}
-    </>
+  const now = useMinuteNow();
+  const [open, setOpen] = useState(false);
+  const [selected, select] = useState<number>();
+  const versions = quietVersions(state);
+  const snapshot = versions.find((v) => v.revision === selected) ?? state;
+  const latest = snapshot === state;
+  const index = versions.indexOf(snapshot);
+  const line = quietLine(state, assistant, now);
+  const { decisionLimit, items, hidden } = visibleSummary(
+    {
+      ...state,
+      items: state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed"),
+    },
+    all,
+    false,
   );
-  const silent = assistant && !quietStopList(state).line;
-  if (
-    silent &&
-    !quietHasStopHistory(state) &&
-    (draftRevision === undefined || draftRevision === state.revision)
-  )
-    return null;
+  const events = history?.tail.filter((e) => latest || e.at <= snapshot.updatedAt) ?? [];
+  const start =
+    state.activity.find((e) => e.action !== "Direct steer")?.at ?? versions[0]!.updatedAt;
+  const compact = conversing || !!(history?.lastSend && history.lastSend >= start);
+  const pager = versions.length > 1 && (
+    <View className="flex-row items-center">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Earlier version"
+        disabled={!index}
+        onPress={() => select(versions[index - 1]?.revision)}
+        className="size-11 items-center justify-center"
+      >
+        <SymbolView name="chevron.left" size={14} tintColorClassName="accent-foreground-muted" />
+      </Pressable>
+      <Text accessibilityLiveRegion="polite" className="text-[13px] text-foreground-muted">
+        {timestamp(snapshot.updatedAt)} · {index + 1} of {versions.length}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Later version"
+        disabled={latest}
+        onPress={() =>
+          select(index + 2 === versions.length ? undefined : versions[index + 1]?.revision)
+        }
+        className="size-11 items-center justify-center"
+      >
+        <SymbolView name="chevron.right" size={14} tintColorClassName="accent-foreground-muted" />
+      </Pressable>
+    </View>
+  );
+  if (!line && (!events.length || assistant) && draftRevision === undefined) return null;
   return (
     <View className="px-4 pb-3">
-      {!assistant && hasActivity ? (
-        <Disclosure
-          title={state.activeCount ? `Coordinating work · ${state.activeCount} active` : "Activity"}
-        >
-          <Activity project={owner} state={state} messages={messages} />
-        </Disclosure>
-      ) : null}
-      {draftRevision !== undefined && draftRevision !== state.revision ? (
+      {draftRevision !== undefined && draftRevision !== state.revision && (
         <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
-          Your draft refers to revision {draftRevision}. Check revision history for the original
-          order.
+          Numbered replies refer to revision {draftRevision}.
         </Text>
-      ) : null}
-      {silent ? (
-        historyControls
-      ) : assistant ? (
+      )}
+      {assistant ? (
         <AssistantSummary state={state} deck={deck}>
-          {historyControls}
+          {!latest && <Revision assistant revision={snapshot} />}
+          {pager}
         </AssistantSummary>
       ) : (
         <>
-          {count ? (
-            <Text className="font-t3-semibold text-[17px]">
-              {count} {count === 1 ? "decision" : "decisions"} for you
-            </Text>
-          ) : null}
-          {state.decisions.slice(0, decisionLimit).map((decision, index) => {
-            const card = cardForDecision(decision, deck.decisions);
-            const pending = card && deck.sent.has(sentNeedsYouKey(card));
-            const project =
-              decision.projectId === projectId
-                ? null
-                : (decision.projectTitle ??
-                  card?.projectTitle ??
-                  deck.boards.find((board) => board.projectId === decision.projectId)
-                    ?.projectTitle);
-            return (
-              <Pressable
-                key={decision.id}
-                accessibilityRole="button"
-                disabled={Boolean(pending)}
-                onPress={() => deck.open(decision, index + 1, count)}
-                className="min-h-11 justify-center py-1"
-              >
-                <Text className="text-[17px] leading-[23px]">
-                  {index + 1}. {project ? project + " · " : ""}
-                  {decision.question}
-                  {pending ? " (submitted)" : ""}
-                </Text>
-              </Pressable>
-            );
-          })}
-          {items.map((item) => {
-            const project =
-              item.projectId === projectId
-                ? null
-                : (item.projectTitle ??
-                  deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle);
-            const url = item.url;
-            return (
-              <View key={item.id} className="py-1">
-                <Text selectable className="text-[17px] leading-[23px]">
-                  {quietRevisionText(item, project ?? undefined)}
-                </Text>
-                {url && /^https?:\/\//i.test(url) ? (
+          <Toggle
+            title={line?.text ?? "Coordinated work"}
+            line={line}
+            open={open}
+            toggle={() => {
+              setOpen(!open);
+              select(undefined);
+            }}
+          />
+          {!latest ? (
+            <Revision assistant={false} revision={snapshot} />
+          ) : (
+            (!compact || open) && (
+              <>
+                {count ? (
+                  <Text className="font-t3-semibold text-[17px]">
+                    {count} {count === 1 ? "decision" : "decisions"} for you
+                  </Text>
+                ) : null}
+                {state.decisions.slice(0, decisionLimit).map((decision, index) => {
+                  const card = cardForDecision(decision, deck.decisions);
+                  const pending = card && deck.sent.has(sentNeedsYouKey(card));
+                  const project =
+                    decision.projectId === projectId
+                      ? null
+                      : (decision.projectTitle ??
+                        card?.projectTitle ??
+                        deck.boards.find((board) => board.projectId === decision.projectId)
+                          ?.projectTitle);
+                  return (
+                    <Pressable
+                      key={decision.id}
+                      accessibilityRole="button"
+                      disabled={Boolean(pending)}
+                      onPress={() => deck.open(decision, index + 1, count)}
+                      className="min-h-11 justify-center py-1"
+                    >
+                      <Text className="text-[17px] leading-[23px]">
+                        {index + 1}. {project ? project + " · " : ""}
+                        {decision.question}
+                        {pending ? " (submitted)" : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {items.map((item) => {
+                  const project =
+                    item.projectId === projectId
+                      ? null
+                      : (item.projectTitle ??
+                        deck.boards.find((board) => board.projectId === item.projectId)
+                          ?.projectTitle);
+                  const url = item.url;
+                  return (
+                    <View key={item.id} className="py-1">
+                      <Text selectable className="text-[17px] leading-[23px]">
+                        {item.title && item.title !== item.text && (
+                          <Text className="font-t3-semibold">
+                            {item.title}
+                            {"\n"}
+                          </Text>
+                        )}
+                        {quietRevisionText(item, project ?? undefined)}
+                      </Text>
+                      {url && /^https?:\/\//i.test(url) ? (
+                        <Pressable
+                          accessibilityRole="link"
+                          className="min-h-11 justify-center"
+                          onPress={() =>
+                            void Linking.openURL(url).catch(() =>
+                              Alert.alert("Could not open the link"),
+                            )
+                          }
+                        >
+                          <Text className="underline">{url}</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  );
+                })}
+                {hidden || all ? (
                   <Pressable
-                    accessibilityRole="link"
                     className="min-h-11 justify-center"
-                    onPress={() =>
-                      void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
-                    }
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: all }}
+                    onPress={() => setAll(!all)}
                   >
-                    <Text className="underline">{url}</Text>
+                    <Text>{all ? "Show less" : `Show ${hidden} more`}</Text>
                   </Pressable>
                 ) : null}
-              </View>
-            );
-          })}
-          {hidden || all ? (
-            <Pressable
-              className="min-h-11 justify-center"
-              accessibilityRole="button"
-              accessibilityState={{ expanded: all }}
-              onPress={() => setAll(!all)}
-            >
-              <Text>{all ? "Show less" : conversing ? "Update ready" : `Show ${hidden} more`}</Text>
-            </Pressable>
-          ) : null}
-          {total || state.history.length ? (
-            <Text accessibilityLiveRegion="polite" className="text-[14px] text-foreground-muted">
-              Updated {timestamp(state.updatedAt)} · Revision {state.revision}
-            </Text>
-          ) : null}
+              </>
+            )
+          )}
+          {open && pager}
+          {open && !!events.length && (
+            <Activity events={events} messages={messages} project={owner} />
+          )}
         </>
       )}
-      {!assistant && historyControls}
     </View>
   );
 }

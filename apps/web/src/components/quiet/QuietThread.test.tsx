@@ -195,9 +195,9 @@ it("distinguishes coordinator revisions and keeps only history when the Assistan
     renderer = create(view(false));
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Review");
-  await act(()=>renderer.root.findAllByType("button")[0]!.props.onClick());
- await act(()=>renderer.root.findByProps({"aria-label":"Earlier version"}).props.onClick());
- expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
- await act(()=>renderer.update(view(true)));
- expect(renderer.toJSON()).toBeNull();
+  await act(() => renderer.root.findAllByType("button")[0]!.props.onClick());
+  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
+  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
+  await act(() => renderer.update(view(true)));
+  expect(renderer.toJSON()).toBeNull();
 });

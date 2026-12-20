@@ -202,8 +202,15 @@ export function useThreadComposerState() {
     selectedThreadShell,
   );
   const conversation = useMemo(
-    () => (selectedThreadDetail ? quietConversation(selectedThreadDetail, quietThread) : null),
-    [selectedThreadDetail, quietThread],
+    () =>
+      selectedThreadDetail
+        ? quietConversation(
+            selectedThreadDetail,
+            quietThread,
+            selectedThreadProject?.assistant?.scope === "global",
+          )
+        : null,
+    [selectedThreadDetail, quietThread, selectedThreadProject?.assistant?.scope],
   );
   const selectedThreadMessages = conversation?.messages;
   const selectedThreadActivities = conversation?.activities;

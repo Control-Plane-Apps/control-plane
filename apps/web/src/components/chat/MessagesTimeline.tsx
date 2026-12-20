@@ -4793,12 +4793,41 @@ function AgentSpawnMemberRow({
   );
 }
 
-export function QuietRows({entries}:{entries: readonly TimelineWorkEntry[]}) {
- return <div role="region" aria-label="Work history" tabIndex={0} className="max-h-[min(340px,45dvh)] overflow-auto overscroll-contain">{entries.map(entry=><PlainWorkEntryRow key={entry.id} workEntry={entry} workspaceRoot={undefined} isExpandedToolGroupEntry />)}</div>
+export function QuietRows({ entries }: { entries: readonly TimelineWorkEntry[] }) {
+  return (
+    <div
+      role="region"
+      aria-label="Work history"
+      tabIndex={0}
+      className="max-h-[min(340px,45dvh)] overflow-auto overscroll-contain"
+    >
+      {entries.map((entry) => (
+        <PlainWorkEntryRow
+          key={entry.id}
+          workEntry={entry}
+          workspaceRoot={undefined}
+          isExpandedToolGroupEntry
+        />
+      ))}
+    </div>
+  );
 }
-function FoldedQuietRows({entry}:{entry:TimelineWorkEntry}){
- const [open,setOpen]=useState(false);
- return <><button type="button" className="flex items-center gap-2 text-sm text-(--text-3)" aria-expanded={open} onClick={()=>setOpen(!open)}>{entry.label}<ChevronRightIcon aria-hidden className={open?"size-3 rotate-90":"size-3"} /></button>{open && <QuietRows entries={entry.quietReceipt!.entries!}/>}</>
+function FoldedQuietRows({ entry }: { entry: TimelineWorkEntry }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className="flex items-center gap-2 text-sm text-(--text-3)"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {entry.label}
+        <ChevronRightIcon aria-hidden className={open ? "size-3 rotate-90" : "size-3"} />
+      </button>
+      {open && <QuietRows entries={entry.quietReceipt!.entries!} />}
+    </>
+  );
 }
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   workEntry: TimelineWorkEntry;
@@ -4808,7 +4837,7 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   onToggleEntry?: ((collapsed: boolean) => void) | undefined;
 }) {
   const { workEntry, workspaceRoot, isExpandedToolGroupEntry, displayLabel } = props;
-  if(workEntry.quietReceipt?.entries)return <FoldedQuietRows entry={workEntry}/>;
+  if (workEntry.quietReceipt?.entries) return <FoldedQuietRows entry={workEntry} />;
   if (workEntry.assistantCard !== undefined) {
     return <AssistantTimelineCard workEntry={workEntry} />;
   }

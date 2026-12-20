@@ -346,6 +346,7 @@ export interface ThreadFeedProps {
   readonly listHeader?: ReactNode;
   readonly awaitingEmptyFeedSync?: boolean;
   /** Extra content drawn under an entry (the Assistant's ask cards). */
+  readonly renderBeforeMessage?: ((id: string) => ReactNode) | undefined;
   readonly renderEntryAccessory?: (
     entry: { readonly id: string },
     renderMarkdown: (markdown: string) => ReactNode,
@@ -3371,6 +3372,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         entering={disclosureToggleSettling ? THREAD_FEED_DISCLOSURE_ENTER_TRANSITION : undefined}
       >
         <ThreadMediaVisibility>
+          {info.item.type === "message" && props.renderBeforeMessage?.(info.item.message.id)}
           {renderFeedEntry(info, {
             environmentId: props.environmentId,
             dispatchingMessageId: props.dispatchingMessageId,
@@ -3455,6 +3457,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.onUseArtifactTemplate,
       props.skills,
       props.assistantTimeline,
+      props.renderBeforeMessage,
       props.renderEntryAccessory,
       renderCardMarkdown,
       renderResults,

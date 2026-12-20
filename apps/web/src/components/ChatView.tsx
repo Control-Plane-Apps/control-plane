@@ -3633,16 +3633,20 @@ export default function ChatView(props: ChatViewProps) {
   );
   const draftRevision = useQuietDraft(activeThreadKey, quiet, composerHasUnsentContent);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
-  const quietAssistant=activeProject?.assistant?.scope==="global" || !!globalAssistantChrome;
+  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
-    () => quietTimeline(quiet, channelMessages, workLogEntries,quietAssistant),
+    () => quietTimeline(quiet, channelMessages, workLogEntries, quietAssistant),
     [quiet, channelMessages, workLogEntries, quietAssistant],
   );
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
   const hasQuietFooter =
     quiet &&
-    (quietView.tail.length || quiet.activeCount || quiet.items.length || quiet.history.length || quiet.decisions.length);
+    (quietView.tail.length ||
+      quiet.activeCount ||
+      quiet.items.length ||
+      quiet.history.length ||
+      quiet.decisions.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -10757,7 +10761,7 @@ export default function ChatView(props: ChatViewProps) {
                           return () => openLinkedThread(ref);
                         }}
                         timeline={quietView}
-                        renderRows={entries=><QuietRows entries={entries}/>}
+                        renderRows={(entries) => <QuietRows entries={entries} />}
                         conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={
                           quietAssistant

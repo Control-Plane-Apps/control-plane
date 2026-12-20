@@ -135,7 +135,7 @@ describe("quiet coordinator timeline", () => {
     };
     const view = quietTimeline(snapshot, messages, commands);
     expect(view.tail.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
-    expect([...view.tail,...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
+    expect([...view.tail, ...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
     expect(view.tail.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
     expect(view.tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe(
       "worker",
@@ -146,19 +146,23 @@ describe("quiet coordinator timeline", () => {
         .work,
     ).toEqual(view.work);
   });
-  it("never rebuilds Assistant reports or automated commands",()=>{
- const result=quietTimeline(state,messages,work,true);
- expect(result.hidden).toEqual([]);
- expect(result.tail).toEqual([]);
- expect(result.work).toEqual([]);
- expect(result.messages.map(m=>m.id)).toEqual(["person","reply","unknown"]);
- });
- it("freezes completed work once before a direct send",()=>{
- const result=quietTimeline(state,[...messages.slice(0,2),{...messages[2]!,createdAt:"2026-12-19T22:46:00.000Z"}],work);
- expect(result.work.filter(e=>e.quietReceipt?.entries)).toHaveLength(1);
- expect(result.tail).toEqual([]);
- });
- it("keeps a reply to a person who steers an automated turn", () => {
+  it("never rebuilds Assistant reports or automated commands", () => {
+    const result = quietTimeline(state, messages, work, true);
+    expect(result.hidden).toEqual([]);
+    expect(result.tail).toEqual([]);
+    expect(result.work).toEqual([]);
+    expect(result.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
+  });
+  it("freezes completed work once before a direct send", () => {
+    const result = quietTimeline(
+      state,
+      [...messages.slice(0, 2), { ...messages[2]!, createdAt: "2026-12-19T22:46:00.000Z" }],
+      work,
+    );
+    expect(result.work.filter((e) => e.quietReceipt?.entries)).toHaveLength(1);
+    expect(result.tail).toEqual([]);
+  });
+  it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
   });

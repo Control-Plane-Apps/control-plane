@@ -255,62 +255,104 @@ export function quietOwner<
 }
 
 export function quietVersions(state: QuietThreadState) {
-  return [...state.history.filter(r=>r.revision < state.revision).sort((a,b)=>a.revision-b.revision).slice(-10),state];
+  return [
+    ...state.history
+      .filter((r) => r.revision < state.revision)
+      .sort((a, b) => a.revision - b.revision)
+      .slice(-10),
+    state,
+  ];
 }
 
-export function quietLine(state:QuietThreadState, assistant=false, now=Date.now()) {
- const unread=state.revision>state.readRevision;
- const list=quietStopList(state);
- const items=state.items.filter(i=>!i.id.startsWith("handoff:") || i.kind==="failed");
- const project=(item:QuietDecision|QuietSummaryItem)=>assistant?(item.projectTitle??"Project")+" · ":"";
- const result=(text:string, icon:"risk"|"question"|"failure"|"delay"|"running"|"waiting"|"update"|"hold", needs=false, alarm=false)=>({text,icon,alarm,unread,ink:needs||unread});
- const itemText=(i:QuietSummaryItem)=>quietRevisionText({...i,text:i.title||i.text},assistant?i.projectTitle??"Project":undefined);
- const stop=items.find(i=>["risk","safety","hold","release-hold"].includes(i.kind));
- if(stop){
- const risk=stop.kind==="risk"||stop.kind==="safety";
- return result(itemText(stop),risk?"risk":"hold",true,risk);
- }
- const urgent=state.decisions.find(d=>d.blocking || (d.deadline && Date.parse(d.deadline)<=now+30000));
- if(urgent)return result(project(urgent)+urgent.question,"question",true,true);
- const failed=items.find(i=>i.kind==="failed");
- if(failed)return result(itemText(failed),"failure",true,true);
- const lost=items.find(i=>["delayed","disconnected","blocked","blocking"].includes(i.kind));
- if(lost)return result(itemText(lost),"delay",true);
- if(assistant)return list.need?result(list.line,"question",true):null;
- const choice=state.decisions[0];
- if(choice)return result(choice.question,"question",true);
- const move=items.find(i=>["your-move","review"].includes(i.kind));
- if(move)return result(itemText(move),"question",true);
- const updates=items.filter(i=>!["waiting","queued"].includes(i.kind)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
- const update=updates[0];
- if(unread && update)return result(itemText(update),"update");
- if(unread && !items.length && state.history.at(-1)?.items.some(i=>!i.id.startsWith("handoff:")))return result("Resolved","update");
- if(state.activeCount)return result("Coordinating "+state.activeCount+(state.activeCount===1?" agent":" agents"),"running");
- const waiting=items.find(i=>["waiting","queued"].includes(i.kind));
- return waiting?result(itemText(waiting),"waiting"):null;
+export function quietLine(state: QuietThreadState, assistant = false, now = Date.now()) {
+  const unread = state.revision > state.readRevision;
+  const list = quietStopList(state);
+  const items = state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
+  const project = (item: QuietDecision | QuietSummaryItem) =>
+    assistant ? (item.projectTitle ?? "Project") + " · " : "";
+  const result = (
+    text: string,
+    icon: "risk" | "question" | "failure" | "delay" | "running" | "waiting" | "update" | "hold",
+    needs = false,
+    alarm = false,
+  ) => ({ text, icon, alarm, unread, ink: needs || unread });
+  const itemText = (i: QuietSummaryItem) =>
+    quietRevisionText(
+      { ...i, text: i.title || i.text },
+      assistant ? (i.projectTitle ?? "Project") : undefined,
+    );
+  const stop = items.find((i) => ["risk", "safety", "hold", "release-hold"].includes(i.kind));
+  if (stop) {
+    const risk = stop.kind === "risk" || stop.kind === "safety";
+    return result(itemText(stop), risk ? "risk" : "hold", true, risk);
+  }
+  const urgent = state.decisions.find(
+    (d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000),
+  );
+  if (urgent) return result(project(urgent) + urgent.question, "question", true, true);
+  const failed = items.find((i) => i.kind === "failed");
+  if (failed) return result(itemText(failed), "failure", true, true);
+  const lost = items.find((i) =>
+    ["delayed", "disconnected", "blocked", "blocking"].includes(i.kind),
+  );
+  if (lost) return result(itemText(lost), "delay", true);
+  if (assistant) return list.need ? result(list.line, "question", true) : null;
+  const choice = state.decisions[0];
+  if (choice) return result(choice.question, "question", true);
+  const move = items.find((i) => ["your-move", "review"].includes(i.kind));
+  if (move) return result(itemText(move), "question", true);
+  const updates = items
+    .filter((i) => !["waiting", "queued"].includes(i.kind))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const update = updates[0];
+  if (unread && update) return result(itemText(update), "update");
+  if (
+    unread &&
+    !items.length &&
+    state.history.at(-1)?.items.some((i) => !i.id.startsWith("handoff:"))
+  )
+    return result("Resolved", "update");
+  if (state.activeCount)
+    return result(
+      "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents"),
+      "running",
+    );
+  const waiting = items.find((i) => ["waiting", "queued"].includes(i.kind));
+  return waiting ? result(itemText(waiting), "waiting") : null;
 }
 
-export function quietFold(events:readonly QuietActivity[]) {
- const agents=new Set(events.map(e=>e.threadId??e.source));
- const count=agents.size;
- const duration=Math.max(0,Date.parse(events.at(-1)!.at)-Date.parse(events[0]!.at));
- const minutes=Math.round(duration/60000);
- return "Coordinated "+count+(count===1?" agent":" agents")+(minutes?" for "+minutes+"m":"");
+export function quietFold(events: readonly QuietActivity[]) {
+  const agents = new Set(events.map((e) => e.threadId ?? e.source));
+  const count = agents.size;
+  const duration = Math.max(0, Date.parse(events.at(-1)!.at) - Date.parse(events[0]!.at));
+  const minutes = Math.round(duration / 60000);
+  return (
+    "Coordinated " +
+    count +
+    (count === 1 ? " agent" : " agents") +
+    (minutes ? " for " + minutes + "m" : "")
+  );
 }
 
 // A direct message closes the preceding interval. Agent requests never do.
-export function quietIntervals<T extends {createdAt:string}>(messages: readonly (QuietMessage & {createdAt:string})[], rows:readonly T[]) {
- const sends=messages.filter(m=>m.role==="user" && m.source?.kind!=="agent");
- const before=new Map<string,T[]>();
- const tail:T[]=[];
- let index=0;
- for(const row of rows){
- while(index<sends.length && sends[index]!.createdAt<=row.createdAt)index++;
- const send=sends[index];
- if(!send){tail.push(row);continue;}
- const group=before.get(send.id)??[];
- group.push(row);
- before.set(send.id,group);
- }
- return {before,tail,lastSend:sends.at(-1)?.createdAt};
+export function quietIntervals<T extends { createdAt: string }>(
+  messages: readonly (QuietMessage & { createdAt: string })[],
+  rows: readonly T[],
+) {
+  const sends = messages.filter((m) => m.role === "user" && m.source?.kind !== "agent");
+  const before = new Map<string, T[]>();
+  const tail: T[] = [];
+  let index = 0;
+  for (const row of rows) {
+    while (index < sends.length && sends[index]!.createdAt <= row.createdAt) index++;
+    const send = sends[index];
+    if (!send) {
+      tail.push(row);
+      continue;
+    }
+    const group = before.get(send.id) ?? [];
+    group.push(row);
+    before.set(send.id, group);
+  }
+  return { before, tail, lastSend: sends.at(-1)?.createdAt };
 }

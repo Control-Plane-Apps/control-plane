@@ -1,4 +1,9 @@
-import { quietMessageGroups } from "@t3tools/contracts";
+import {
+  deriveWorkLogEntries,
+  workEntryRowLabel,
+  buildWorkEntryExpandedBody,
+} from "../../lib/threadActivity";
+import { quietIntervals, quietMessageGroups } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietActivity,
@@ -28,6 +33,7 @@ export function quietStateFor(
 export function quietConversation(
   detail: Pick<OrchestrationThread, "messages" | "activities">,
   state: QuietThreadState | undefined,
+  assistant = false,
 ) {
   if (!state) return detail;
   const { visible, automated: turns } = quietMessageGroups({
@@ -38,11 +44,10 @@ export function quietConversation(
     messages: visible,
     activities: detail.activities.filter(
       (event) =>
-        event.tone === "approval" ||
-        event.tone === "error" ||
+        (!assistant && (event.tone === "approval" || event.tone === "error")) ||
         !event.turnId ||
         !turns.has(event.turnId) ||
-        !/^(tool|task)\.(started|updated|completed|progress)$/.test(event.kind),
+        (!assistant && !/^(tool|task)\.(started|updated|completed|progress)$/.test(event.kind)),
     ),
   };
 }
@@ -122,4 +127,53 @@ export function loadedQuietActivity(
     }
   }
   return earlier.length ? [...earlier, ...state.activity] : state.activity;
+}
+
+export function quietMobileHistory(
+  state: QuietThreadState,
+  messages: OrchestrationThread["messages"],
+  activities: OrchestrationThread["activities"],
+) {
+  const { visible, automated, hidden } = quietMessageGroups({ quietThread: state, messages });
+  const commands = deriveWorkLogEntries(
+    activities.filter(
+      (e) =>
+        e.turnId &&
+        automated.has(e.turnId) &&
+        e.tone !== "approval" &&
+        e.tone !== "error" &&
+        /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind),
+    ),
+  );
+  const events: QuietActivity[] = [...state.activity.filter((e) => e.action !== "Direct steer")];
+  const known = new Set(events.map((e) => e.messageId ?? e.id));
+  for (const m of hidden) {
+    if (known.has(m.id)) continue;
+    const source = m.source?.kind === "agent" ? m.source : undefined;
+    events.push({
+      id: m.id,
+      at: m.createdAt,
+      source: source?.threadTitle ?? "Coordinator",
+      action: source ? "Reported" : m.role === "reasoning" ? "Thought" : "Update",
+      result: m.text,
+      ...(source?.threadId ? { threadId: source.threadId } : {}),
+    });
+  }
+  for (const entry of commands) {
+    const result = buildWorkEntryExpandedBody(entry);
+    events.push({
+      id: "command:" + entry.id,
+      at: entry.createdAt,
+      source: "",
+      action: workEntryRowLabel(entry),
+      ...(result ? { result } : {}),
+    });
+  }
+  return quietIntervals(
+    visible,
+    events
+      .sort((a, b) => a.at.localeCompare(b.at))
+      .slice(-200)
+      .map((e) => ({ ...e, createdAt: e.at })),
+  );
 }

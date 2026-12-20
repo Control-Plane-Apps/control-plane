@@ -1,4 +1,5 @@
-import { QuietThreadSummary, useQuietDeck } from "./QuietThreadSummary";
+import { quietMobileHistory } from "./quietThread";
+import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import {
@@ -414,6 +415,30 @@ function ThreadRouteContent(
     feed: composer.selectedThreadFeed,
   });
   const quiet = composer.quietThread;
+  const quietHistory = useMemo(
+    () =>
+      quiet && selectedThreadDetail && selectedThreadProject?.assistant?.scope !== "global"
+        ? quietMobileHistory(quiet, selectedThreadDetail.messages, selectedThreadDetail.activities)
+        : undefined,
+    [quiet, selectedThreadDetail, selectedThreadProject?.assistant?.scope],
+  );
+  const renderBeforeMessage = useMemo(
+    () =>
+      quietHistory && selectedThreadProject
+        ? (id: string) => {
+            const events = quietHistory.before.get(id);
+            return events ? (
+              <FrozenQuietActivity
+                key={id}
+                project={selectedThreadProject}
+                events={events}
+                messages={selectedThreadDetail?.messages ?? []}
+              />
+            ) : null;
+          }
+        : undefined,
+    [quietHistory, selectedThreadProject, selectedThreadDetail],
+  );
   const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
   const conversing =
     composer.draftMessage.trim().length > 0 ||
@@ -1306,6 +1331,7 @@ function ThreadRouteContent(
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
+            renderBeforeMessage={renderBeforeMessage}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
             replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
@@ -1328,6 +1354,7 @@ function ThreadRouteContent(
                     key={routeThreadIdentity}
                     owner={selectedThreadProject}
                     state={quiet}
+                    history={quietHistory}
                     messages={selectedThreadDetail?.messages ?? []}
                     deck={quietDeck}
                     draftRevision={composer.draftQuietRevision}
