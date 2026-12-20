@@ -2,6 +2,7 @@ import type { FleetResourcesSnapshot } from "@t3tools/contracts";
 import {
   fleetMachineRows,
   machineCapacityLines,
+  nativeCapacityExpired,
   formatDiskFree,
   formatDiskIoRate,
   formatMachineStatusLabel,
@@ -27,7 +28,7 @@ export function machinesView(
     const unavailable =
       data && data.status !== "connected" ? formatMachineStatusLabel(data.status) : null;
     const sample = unavailable ? null : data?.resources;
-    const stale = failed || !!data?.resourcesStale;
+    const stale = failed || !!data?.resourcesStale || nativeCapacityExpired(sample, now);
     const waiting = unavailable || failed ? 0 : (data?.waitingAgents ?? 0);
     const running = data?.runningAgents;
     const count = running == null ? "-" : running + " " + (running === 1 ? "agent" : "agents");
@@ -69,5 +70,5 @@ export function machinesView(
       ariaLabel: [identity, description, ...capacity].join(", "),
     };
   });
-  return { rows, attention: !failed && hasFleetAttention(snapshot) };
+  return { rows, attention: !failed && hasFleetAttention(snapshot, now) };
 }

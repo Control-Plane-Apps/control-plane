@@ -1,6 +1,7 @@
 import {
   formatDiskFree,
   machineCapacityLines,
+  nativeCapacityExpired,
   formatMachineStatusLabel,
   formatResourcePercent,
   getCpuUsedPercent,
@@ -14,6 +15,7 @@ export function machineRow(
   machine: ReturnType<typeof fleetMachineRows>[number],
   offline = false,
   failed = false,
+  now = Date.now(),
 ) {
   const { id, label } = machine;
   const live = "status" in machine ? machine : null;
@@ -22,7 +24,10 @@ export function machineRow(
     : live && live.status !== "connected"
       ? formatMachineStatusLabel(live.status)
       : null;
-  const resources = unavailable || failed || live?.resourcesStale ? null : live?.resources;
+  const resources =
+    unavailable || failed || live?.resourcesStale || nativeCapacityExpired(live?.resources, now)
+      ? null
+      : live?.resources;
   const waiting = !unavailable && !!live?.waitingAgents;
   const count = live?.runningAgents;
   const detail =
@@ -40,7 +45,7 @@ export function machineRow(
     : detail === "-"
       ? "Agent count unavailable"
       : detail;
-  const capacity = live && !unavailable ? machineCapacityLines(live, Date.now(), failed) : [];
+  const capacity = live && !unavailable ? machineCapacityLines(live, now, failed) : [];
   const accessibilityLabel = [
     label,
     ...(unavailable

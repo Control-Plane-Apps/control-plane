@@ -18,19 +18,64 @@ export function isDiskFreeLow(resources: Sample): boolean {
   return free != null && free >= 0 && free < DISK_FREE_LOW_BYTES;
 }
 
-export function isMachineTight(machine: FleetMachineResources): boolean {
+function hasNativeCapacity(sample: Sample) {
+  return (
+    !!sample &&
+    (sample.agentUsage !== undefined ||
+      sample.limitingFactor !== undefined ||
+      sample.memoryHeadroomBytes !== undefined ||
+      sample.cpuHeadroomMillicores !== undefined)
+  );
+}
+
+const nativeLifetimeMs = 5000;
+// @effect-diagnostics-next-line globalDate:off - UI expiry compares the viewer's clock to sample timestamps.
+const capacityNow = () => Date.now();
+
+export function nativeCapacityExpired(sample: Sample, now: number) {
+  return (
+    !!sample &&
+    hasNativeCapacity(sample) &&
+    (now < sample.sampledAt || now - sample.sampledAt > nativeLifetimeMs)
+  );
+}
+
+// Closed panels poll once a minute. Expire displayed readings without another request.
+export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now = capacityNow()) {
+  let next: number | null = null;
+  for (const { status, resources, resourcesStale } of snapshot?.machines ?? []) {
+    if (
+      status !== "connected" ||
+      resourcesStale ||
+      !resources ||
+      !hasNativeCapacity(resources) ||
+      nativeCapacityExpired(resources, now)
+    )
+      continue;
+    const expiry = resources.sampledAt + nativeLifetimeMs + 1;
+    if (next === null || expiry < next) next = expiry;
+  }
+  return next;
+}
+
+export function isMachineTight(machine: FleetMachineResources, now = capacityNow()): boolean {
   return (
     machine.status === "connected" &&
     !machine.resourcesStale &&
+    !nativeCapacityExpired(machine.resources, now) &&
     (isMemoryTight(machine.resources) || isDiskFreeLow(machine.resources))
   );
 }
 
-export function hasFleetAttention(snapshot: FleetResourcesSnapshot | null | undefined): boolean {
+export function hasFleetAttention(
+  snapshot: FleetResourcesSnapshot | null | undefined,
+  now = capacityNow(),
+): boolean {
   return (
     snapshot?.machines.some(
       (machine) =>
-        machine.status === "connected" && (machine.waitingAgents > 0 || isMachineTight(machine)),
+        machine.status === "connected" &&
+        (machine.waitingAgents > 0 || isMachineTight(machine, now)),
     ) ?? false
   );
 }
@@ -396,12 +441,8 @@ export function machineCapacityLines(machine: FleetMachineResources, now: number
   const sample = machine.resources;
   if (!sample) return ["Capacity unknown"];
   const age = now - sample.sampledAt;
-  const native =
-    sample.agentUsage !== undefined ||
-    sample.limitingFactor !== undefined ||
-    sample.memoryHeadroomBytes !== undefined ||
-    sample.cpuHeadroomMillicores !== undefined;
-  if (failed || machine.resourcesStale || (native && (age < 0 || age > 5000))) {
+  const native = hasNativeCapacity(sample);
+  if (failed || machine.resourcesStale || nativeCapacityExpired(sample, now)) {
     return ["Stale sample · Headroom and agent usage unknown"];
   }
   if (!native && sample.platform !== "linux") return [];

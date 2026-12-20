@@ -4,7 +4,11 @@ import {
   startFleetResourcesPolling,
   type FleetResourcesPoller,
 } from "@t3tools/client-runtime/state/fleet-resources";
-import { fleetMachineRows, hasFleetAttention } from "@t3tools/shared/fleetResources";
+import {
+  fleetMachineRows,
+  hasFleetAttention,
+  nextCapacityExpiry,
+} from "@t3tools/shared/fleetResources";
 import { Atom } from "effect/unstable/reactivity";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { AppState } from "react-native";
@@ -58,6 +62,16 @@ export function useMobileFleet(open: boolean) {
   }, [open, poller]);
   const state = result && selectFleetResourcesState(result);
   const snapshot = state?.snapshot ?? null;
+  const [, refreshExpiry] = useState(0);
+  const expiry = nextCapacityExpiry(snapshot);
+  useEffect(() => {
+    if (expiry === null) return;
+    const timer = setTimeout(
+      () => refreshExpiry((value) => value + 1),
+      Math.max(0, expiry - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [expiry]);
   const rows = host
     ? fleetMachineRows(
         snapshot,

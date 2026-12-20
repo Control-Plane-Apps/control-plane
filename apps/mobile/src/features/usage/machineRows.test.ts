@@ -101,3 +101,27 @@ it("does not announce cached capacity as current after a failed poll", () => {
   expect(row.accessibilityLabel).toContain("Stale sample");
   expect(row.accessibilityLabel).not.toContain("Limit · CPU");
 });
+
+it("expires native resource warnings without expiring the waiting count", () => {
+  const machine = {
+    ...local,
+    waitingAgents: 1,
+    resources: {
+      ...resources,
+      platform: "linux",
+      sampledAt: 1000,
+      memoryHeadroomBytes: 0,
+      memoryTight: true,
+      diskAvailableBytes: 1,
+    },
+  };
+  expect(machineRow(machine, false, false, 6000)).toMatchObject({
+    memoryWarning: true,
+    diskWarning: true,
+  });
+  expect(machineRow(machine, false, false, 6001)).toMatchObject({
+    memoryWarning: false,
+    diskWarning: false,
+    waiting: true,
+  });
+});

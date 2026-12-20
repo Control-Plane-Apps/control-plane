@@ -132,6 +132,29 @@ describe("Linux capacity", () => {
       failed,
       now,
     ).rows[0];
+  it("expires native alerts with the detail even when the fleet poll is fresh", () => {
+    const machine = {
+      ...host,
+      resources: { ...resources, memoryTight: true, diskAvailableBytes: 1 },
+    };
+    const alerts = (now: number, waitingAgents = 0) =>
+      machinesView(
+        { sampledAt: now, machines: [{ ...machine, waitingAgents }] },
+        "Local",
+        {},
+        null,
+        false,
+        now,
+      );
+    expect(alerts(15000).attention).toBe(true);
+    expect(alerts(15001).attention).toBe(false);
+    expect(alerts(15001).rows[0]).toMatchObject({
+      stale: true,
+      memoryTight: false,
+      diskLow: false,
+    });
+    expect(alerts(15001, 1).attention).toBe(true);
+  });
   it("shows measured headroom and per-agent peaks without treating unknown as zero", () => {
     expect(row(11000)?.capacity).toEqual([
       "Headroom · 1.5 cores · 2.0 GiB",

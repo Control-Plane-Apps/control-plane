@@ -4,6 +4,7 @@ import {
   startFleetResourcesPolling,
 } from "@t3tools/client-runtime/state/fleet-resources";
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
+import { nextCapacityExpiry } from "@t3tools/shared/fleetResources";
 import { useContext, useEffect, useState } from "react";
 import { isElectron } from "~/env";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
@@ -65,6 +66,16 @@ export function MachinesShortcut({
       unsubscribe?.();
     };
   }, [registry, environmentId, open]);
+  const [, refreshExpiry] = useState(0);
+  const expiry = nextCapacityExpiry(snapshot);
+  useEffect(() => {
+    if (expiry === null) return;
+    const timer = setTimeout(
+      () => refreshExpiry((value) => value + 1),
+      Math.max(0, expiry - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [expiry]);
   const desktopLabel =
     isElectron &&
     (environment.entry.target._tag === "PrimaryConnectionTarget" ||

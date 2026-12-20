@@ -7,6 +7,7 @@ import {
   formatDiskFree,
   DISK_FREE_LOW_BYTES,
   isMachineTight,
+  nextCapacityExpiry,
   hasFleetAttention,
   formatCpuSummary,
   formatDiskSummary,
@@ -224,4 +225,19 @@ describe("fleetResources pressure, health, summary, and sorting", () => {
 
     expect(sorted.map((m) => m.id)).toEqual(["local", "conn-a", "off-b", "attn-a", "conn-b"]);
   });
+});
+
+it("schedules only the next connected native expiration between polls", () => {
+  const host = makeMachine();
+  const native = (sampledAt: number) =>
+    makeMachine({
+      resources: { ...host.resources!, platform: "linux", sampledAt, memoryHeadroomBytes: 1 },
+    });
+  const snapshot = {
+    sampledAt: 1000,
+    machines: [host, native(1000), native(500), { ...native(100), resourcesStale: true }],
+  };
+  expect(nextCapacityExpiry(snapshot, 1000)).toBe(5501);
+  expect(nextCapacityExpiry(snapshot, 5501)).toBe(6001);
+  expect(nextCapacityExpiry(snapshot, 6001)).toBeNull();
 });
