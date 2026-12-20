@@ -108,6 +108,16 @@ describe("quiet thread projection", () => {
     expect(raw.messages).toHaveLength(202);
     expect(raw.activities).toHaveLength(2);
   });
+  it("preserves tools and replies if a human intervenes during automation", () => {
+    const messages = [
+      message("intervention", "user"),
+      { ...message("reply", "assistant"), quiet: true },
+    ];
+    expect(quietConversation({ messages, activities: [event] }, state)).toEqual({
+      messages,
+      activities: [event],
+    });
+  });
   it("never masks a human or system prompt even with a bad reference", () => {
     const messages = [message("1", "user"), message("2", "system")];
     expect(quietConversation({ ...raw, messages }, state).messages).toEqual(messages);
@@ -120,6 +130,7 @@ describe("quiet thread projection", () => {
     };
     const scheduled = {
       ...message("scheduled", "user"),
+      turnId: TurnId.make("scheduled"),
       source: { ...source, scheduleId: "daily" },
     };
     const activities = [

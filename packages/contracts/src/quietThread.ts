@@ -70,27 +70,45 @@ interface QuietMessage {
   readonly turnId?: string | null | undefined;
 }
 
-/** Agent receipts have user role. Never infer provenance from their text or a nearby turn. */
+/** The recorded request can be automated even when a person steers the
+ * same turn later. In that case preserve the answer and its tools. */
+export function quietMessageGroups<M extends QuietMessage>(thread: {
+  readonly quietThread?: QuietThreadState | undefined;
+  readonly messages: readonly M[];
+}) {
+  const automated = new Set<string>();
+  const hidden: M[] = [];
+  if (!thread.quietThread) return { visible: thread.messages, hidden, automated };
+  const direct = new Set<string>();
+  const receipt = (m: M) =>
+    m.role === "user" && m.source?.kind === "agent" && m.source.quietOrigin && !m.source.scheduleId;
+  for (const event of thread.quietThread.activity) {
+    if (event.action === "Agent turn" && event.turnId) automated.add(event.turnId);
+  }
+  for (const message of thread.messages) {
+    if (!message.turnId) continue;
+    if (message.quiet) automated.add(message.turnId);
+    if (message.role === "user" && !receipt(message)) direct.add(message.turnId);
+  }
+  for (const id of direct) automated.delete(id);
+  const visible = thread.messages.filter((message) => {
+    if (
+      receipt(message) ||
+      ((message.role === "assistant" || message.role === "reasoning") &&
+        message.turnId &&
+        automated.has(message.turnId))
+    ) {
+      hidden.push(message);
+      return false;
+    }
+    return true;
+  });
+  return { visible: hidden.length ? visible : thread.messages, hidden, automated };
+}
+
 export function quietVisibleMessages<M extends QuietMessage>(thread: {
   readonly quietThread?: QuietThreadState | undefined;
   readonly messages: readonly M[];
-}): readonly M[] {
-  if (!thread.quietThread) return thread.messages;
-  const turns = new Set<string>();
-  for (const item of thread.quietThread.activity) {
-    if (item.turnId && item.action === "Agent turn") turns.add(item.turnId);
-  }
-  return thread.messages.filter((message) => {
-    if (message.role === "user") {
-      return !(
-        message.source?.kind === "agent" &&
-        message.source.quietOrigin &&
-        !message.source.scheduleId
-      );
-    }
-    return !(
-      (message.role === "assistant" || message.role === "reasoning") &&
-      (message.quiet || (message.turnId && turns.has(message.turnId)))
-    );
-  });
+}) {
+  return quietMessageGroups(thread).visible;
 }

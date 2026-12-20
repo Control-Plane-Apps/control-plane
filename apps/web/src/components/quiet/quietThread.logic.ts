@@ -1,4 +1,4 @@
-import { quietVisibleMessages } from "@t3tools/contracts";
+import { quietMessageGroups } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
@@ -23,38 +23,9 @@ export function quietTimeline(
   messages: readonly ChatMessage[],
   work: readonly WorkLogEntry[],
 ) {
-  const automated = new Set<string>();
-  if (!state) return { messages, work, hidden: [], details: [], automated };
-  for (const event of state.activity) {
-    if (event.action === "Agent turn" && event.turnId) automated.add(event.turnId);
-  }
-  const direct = new Set<string>();
-  for (const message of messages) {
-    if (!message.turnId) continue;
-    if (message.quiet) automated.add(message.turnId);
-    if (
-      message.role === "user" &&
-      !(
-        message.source?.kind === "agent" &&
-        message.source.quietOrigin &&
-        !message.source.scheduleId
-      )
-    )
-      direct.add(message.turnId);
-  }
-  for (const id of direct) automated.delete(id);
-  const allowed = new Set(quietVisibleMessages({ quietThread: state, messages }));
-  const hidden: ChatMessage[] = [];
+  const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
   const details: WorkLogEntry[] = [];
-  const visible = messages.filter((message) => {
-    if (
-      allowed.has(message) ||
-      (message.role !== "user" && message.turnId && direct.has(message.turnId))
-    )
-      return true;
-    hidden.push(message);
-    return false;
-  });
+  if (!state) return { messages, work, hidden, details, automated };
   const entries = work.filter((entry) => {
     if (
       !entry.turnId ||

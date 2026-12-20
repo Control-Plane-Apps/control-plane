@@ -1,4 +1,4 @@
-import { quietVisibleMessages } from "@t3tools/contracts";
+import { quietMessageGroups } from "@t3tools/contracts";
 import type { OrchestrationThread, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
 
@@ -25,16 +25,12 @@ export function quietConversation(
   state: QuietThreadState | undefined,
 ) {
   if (!state) return detail;
-  const turns = new Set(
-    state.activity.flatMap((event) =>
-      event.action === "Agent turn" && event.turnId ? [event.turnId] : [],
-    ),
-  );
-  for (const message of detail.messages) {
-    if (message.quiet && message.turnId) turns.add(message.turnId);
-  }
+  const { visible, automated: turns } = quietMessageGroups({
+    quietThread: state,
+    messages: detail.messages,
+  });
   return {
-    messages: quietVisibleMessages({ quietThread: state, messages: detail.messages }),
+    messages: visible,
     activities: detail.activities.filter(
       (event) =>
         event.tone === "approval" ||
