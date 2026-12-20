@@ -25,6 +25,7 @@ import {
   ThreadId,
   TurnId,
   statusReminderMessageId,
+  statusAnswerMessageId,
   statusReplyText,
   statusStallMessageId,
   type OrchestrationCommand,
@@ -1276,6 +1277,37 @@ describe("StatusDeadlineReactor", () => {
       createdAt: NOW,
     });
 
+  it.effect("withdraws a queued answer without replacing it or consuming another question", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, PAYOUTS);
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, id: "terms", title: "Terms" });
+        const before = yield* readMarker(PROJECT_ID);
+        const openedAt = statusOf(before, PAYOUTS.id).decision!.openedAt;
+        const id = statusAnswerMessageId(PROJECT_ID, PAYOUTS.id, openedAt);
+        yield* dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(id),
+          threadId: COORDINATOR,
+          message: {
+            messageId: MessageId.make(id),
+            text: statusReplyText(PAYOUTS.title, PAYOUTS.answer, { statusId: PAYOUTS.id, openedAt }),
+            attachments: [],
+          },
+          createdAt: NOW,
+        });
+        const deliveries = makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(PROJECT_ID);
+        expect((yield* deliveries).map((d) => d.messageId)).toContain(id);
+        yield* userMessage("Correction: don't proceed with the payouts pilot.");
+        expect((yield* deliveries).map((d) => d.messageId)).not.toContain(id);
+        const after = yield* readMarker(PROJECT_ID);
+        expect(statusOf(after, "terms").decision).toEqual(statusOf(before, "terms").decision);
+        expect(statusOf(after, PAYOUTS.id).decision?.answerMessageId).toBe(id);
+      }),
+    ),
+  );
+
   it.effect("records a Re: reply with the message itself, so the deadline stops", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -1434,6 +1466,7 @@ describe("StatusDeadlineReactor", () => {
         }) as unknown as OrchestrationReadModel;
       const reply = (state: "working" | "needs-you") =>
         statusReplyEvents(readModel(state), {
+          messageId: MessageId.make("status-model-answer"),
           threadId: COORDINATOR,
           text: statusReplyText("PDF export", "Ship it.", { statusId: "pdf", openedAt }),
           commandId: nextCommandId(),

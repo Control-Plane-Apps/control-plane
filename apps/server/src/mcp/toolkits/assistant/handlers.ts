@@ -85,7 +85,7 @@ function threadPhase(thread: OrchestrationThreadShell | undefined): string {
 /** A Project the Assistant can read and ask: live, marked, not the Assistant itself. */
 export function isReachableProject(project: OrchestrationProjectShell): boolean {
   const marker = project.assistant;
-  return marker != null && marker.archivedAt == null && marker.scope !== "global";
+  return marker != null && marker.archivedAt == null && marker.retiredAt == null && marker.scope !== "global";
 }
 
 /** Every reachable Project on this server as the overview lists it; the caller applies reach. */
@@ -94,12 +94,17 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
   return snapshot.projects.filter(isReachableProject).map((project) => {
     const marker = project.assistant!;
     const statuses = sortProjectStatuses(marker.statuses ?? []).filter(isStatusBoardVisible);
+    const failedAnswerIds = threadsById.get(marker.coordinatorThreadId)?.quietThread?.items
+      .flatMap((item) => item.kind === "failed" && item.answerMessageId &&
+        statuses.some((s) => s.id === item.statusId && s.decision?.answerMessageId === item.answerMessageId)
+        ? [item.answerMessageId] : []);
     return {
       projectId: project.id as string,
       ...(project.mark ? { mark: project.mark } : {}),
       title: project.title,
       coordinatorThreadId: marker.coordinatorThreadId,
       coordinatorPhase: threadPhase(threadsById.get(marker.coordinatorThreadId)),
+      ...(failedAnswerIds?.length ? { failedAnswerIds } : {}),
       statuses,
       agentTitles: statusAgentTitles(project.id, statuses, threadsById),
       needsYou: statuses.flatMap((status) =>

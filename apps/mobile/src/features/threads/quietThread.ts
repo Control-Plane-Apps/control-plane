@@ -43,9 +43,12 @@ export function quietConversation(
 }
 
 export function cardForDecision(decision: QuietDecision, cards: readonly NeedsYouItem[]) {
-  const matches = cards.filter(({ projectId, status }) => {
+  const matches = cards.filter(({ projectId, status, environmentId, coordinatorThreadId, stale }) => {
     const current = status.decision;
     return (
+      !stale &&
+      (decision.environmentId === undefined || decision.environmentId === environmentId) &&
+      (decision.coordinatorThreadId === undefined || decision.coordinatorThreadId === coordinatorThreadId) &&
       projectId === decision.projectId &&
       current.openedAt === decision.version &&
       status.id === decision.statusId &&

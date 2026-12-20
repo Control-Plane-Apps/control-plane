@@ -51,9 +51,12 @@ export function quietTimeline(
 }
 
 export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target: QuietDecision) {
-  const matches = entries.filter(({ projectId, status }) => {
+  const matches = entries.filter(({ projectId, status, environmentId, coordinatorThreadId, stale }) => {
     const decision = status.decision;
     return (
+      !stale &&
+      (target.environmentId === undefined || target.environmentId === environmentId) &&
+      (target.coordinatorThreadId === undefined || target.coordinatorThreadId === coordinatorThreadId) &&
       projectId === target.projectId &&
       status.id === target.statusId &&
       decision.answeredAt === undefined &&

@@ -55,6 +55,7 @@ import {
   MemorySyncResult,
   OverviewResult,
   ResultsResult,
+  StatusHoldResult,
   ThreadFindResult,
   ThreadSendResult,
   type ReachOp,
@@ -566,6 +567,12 @@ describe("ReachHost", () => {
             value: { queued: false },
           });
           expect((yield* call("status.reply", input, AssistantNeedsYouReplyResult)).ok).toBe(false);
+          expect(yield* call("status.hold", { ...input, openedAt: "stale" }, StatusHoldResult))
+            .toEqual({ ok: true, value: { recorded: false } });
+          expect(yield* call("status.hold", input, StatusHoldResult))
+            .toEqual({ ok: true, value: { recorded: true } });
+          expect(yield* call("status.hold", input, StatusHoldResult))
+            .toEqual({ ok: true, value: { recorded: true } });
           const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
             threadId: ACME_COORD,
           });

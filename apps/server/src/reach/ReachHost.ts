@@ -68,7 +68,7 @@ import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 import { ProjectCoordinatorMove } from "./ProjectCoordinatorMove.ts";
 import { AssistantHome } from "./AssistantHome.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
-import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
+import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionReply.ts";
 import {
   AttachmentChunkInput,
   LegacyAttachmentInput,
@@ -92,6 +92,7 @@ import {
   ThreadFindInput,
   ThreadSendInput,
   StatusReplyInput,
+  StatusHoldInput,
   type AskResult,
   type DescribeResult,
   type OverviewResult,
@@ -125,6 +126,7 @@ export const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
   const statusAction = yield* makeStatusUserAction;
+  const holdAnswer = yield* makeStatusAnswerHold;
   const statusQuestionReply = yield* makeStatusQuestionReply;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const sql = yield* SqlClient.SqlClient;
@@ -511,6 +513,7 @@ export const make = Effect.gen(function* () {
       case "thread.find":
         return threadFind(request);
       case "status.action":
+      case "status.hold":
       case "status.reply":
         return Effect.gen(function* () {
           const assistant = yield* reach.findAssistant;
@@ -523,6 +526,8 @@ export const make = Effect.gen(function* () {
               "Only the machine running the Assistant may send a user answer.",
             );
           }
+          if (request.op === "status.hold")
+            return yield* holdAnswer(yield* decode(StatusHoldInput)(request.input));
           if (request.op === "status.action")
             return yield* statusAction(yield* decode(AssistantStatusActionInput)(request.input));
           const input = yield* decode(StatusReplyInput)(request.input);

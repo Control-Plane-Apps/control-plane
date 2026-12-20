@@ -6,6 +6,7 @@ import {
   isProjectInAssistantReach,
   type OrchestrationEvent,
   type QuietActivity,
+  type AssistantStatusBoard,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -21,7 +22,10 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
-import { quietStatus } from "./quietStatus.ts";
+import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
+import { Reach } from "../reach/Reach.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { assistantBoards, quietStatus } from "./quietStatus.ts";
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -35,6 +39,13 @@ function relevant(event: OrchestrationEvent) {
       return true;
     case "thread.message-sent":
       return event.payload.role === "user";
+    case "thread.activity-appended":
+      return [
+        "provider.turn.start.failed",
+        "status.answer-held",
+        "agent-send.dropped",
+        "provider.user-steer.accepted",
+      ].includes(event.payload.activity.kind);
     case "thread.meta-updated":
       return !!event.payload.quietThread;
     default:
@@ -54,6 +65,9 @@ export const layer = Layer.effect(
     const commands = yield* OrchestrationEngineService;
     const snapshots = yield* ProjectionSnapshotQuery;
     const sql = yield* SqlClient.SqlClient;
+    const needsYou = yield* AssistantNeedsYou;
+    const reach = yield* Reach;
+    const environment = yield* ServerEnvironment;
     return Effect.gen(function* () {
       const db = yield* Effect.acquireRelease(
         Effect.sync(
@@ -73,7 +87,29 @@ export const layer = Layer.effect(
       yield* Effect.forkScoped(
         settings.streamChanges.pipe(Stream.runForEach(() => Queue.offer(queue, "refresh"))),
       );
+      const self = yield* environment.getDescriptor;
+      let linked: AssistantStatusBoard[] = [];
+      let assistantActive = false;
+      let linkedGeneration = 0;
+      // Network reads must never stall a local hold or a settings revocation.
+      const refreshLinked = Effect.gen(function* () {
+        if (!assistantActive) return;
+        const generation = ++linkedGeneration;
+        const machines = yield* reach.machines;
+        const result = machines.length
+          ? yield* needsYou.read.pipe(Effect.option)
+          : Option.none();
+        const next = Option.isSome(result)
+          ? assistantBoards(result.value).filter((b) => b.environmentId !== self.environmentId)
+          : [];
+        if (generation !== linkedGeneration || !assistantActive) return;
+        if (!NodeUtil.isDeepStrictEqual(next, linked)) {
+          linked = next;
+          yield* Queue.offer(queue, "refresh");
+        }
+      });
       const activeCounts = new Map<ThreadId, number>();
+      const failedAnswers = new Map<ThreadId, string[]>();
       const pendingFinishes = new Map<ThreadId, string[]>();
       const refresh = Effect.fn("quiet.refresh")(function* (
         events: readonly (OrchestrationEvent | "refresh" | "deadline")[],
@@ -81,6 +117,10 @@ export const layer = Layer.effect(
         const projects = (yield* snapshots.getProjectShells()).filter(
           (p) => p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt,
         );
+        const wasActive = assistantActive;
+        assistantActive = projects.some((p) => p.assistant?.scope === "global");
+        if (!assistantActive) linked = [];
+        if (!wasActive && assistantActive) yield* Effect.forkScoped(refreshLinked);
         const access = (yield* settings.getSettings).assistant;
         const changed = new Set<string>();
         const dirty = new Set<string>();
@@ -116,7 +156,8 @@ export const layer = Layer.effect(
           )
             continue;
           const at = event.occurredAt;
-          if (event.type === "thread.session-set") sessions.add(event.payload.threadId);
+          if (event.type === "thread.session-set" || event.type === "thread.activity-appended")
+            sessions.add(event.payload.threadId);
           if (event.type === "thread.message-sent") {
             const { threadId, messageId, source, text } = event.payload;
             if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
@@ -214,29 +255,63 @@ export const layer = Layer.effect(
               AND pending_message_id IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
               ORDER BY requested_at`;
             for (const row of rows) delivery.set(row.id, row.state);
+            const receipts = yield* sql<{ id: string; kind: string }>`
+              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,kind
+              FROM projection_thread_activities WHERE thread_id=${threadId}
+              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
+              AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
+                IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
+              ORDER BY rowid`;
+            for (const row of receipts) {
+              if (row.kind === "provider.user-steer.accepted") {
+                delivery.set(row.id, "running");
+                continue;
+              }
+              const prior = delivery.get(row.id);
+              if (prior !== "completed" && prior !== "running" && prior !== "corrected")
+                delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
+            }
           }
-          const outcome = quietStatus(boards, global, visible, changed, delivery);
+          const shared = global ? [
+            ...boards.map((b) => ({
+              environmentId: self.environmentId,
+              machineLabel: self.label,
+              projectId: b.id,
+              projectTitle: b.title,
+              coordinatorThreadId: b.assistant!.coordinatorThreadId,
+              stale: false,
+              statuses: b.assistant!.statuses ?? [],
+              failedAnswerIds: failedAnswers.get(b.assistant!.coordinatorThreadId) ?? [],
+            })),
+            ...linked.filter((b) => isProjectInAssistantReach(access, b.projectId)),
+          ] : [];
+          const outcome = quietStatus(global ? shared : boards, global, visible, changed, delivery);
+          if (!global) {
+            const failed = outcome.items.flatMap((item) =>
+              item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : []);
+            if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
+              failedAnswers.set(threadId, failed);
+              dirty.add(p.id);
+            }
+          }
           pendingFinishes.set(
             threadId,
             outcome.items.filter((i) => i.kind === "done").map((i) => i.id),
           );
-          const next = engine.sync(threadId, {
+          const state = engine.sync(threadId, {
             ...outcome,
-            reconnect,
+            reconnect: global || reconnect,
+            ...(global
+              ? {
+                  assistantRoutes: new Set(
+                    shared.map((b) => JSON.stringify([b.environmentId, b.projectId, b.coordinatorThreadId])),
+                  ),
+                }
+              : {}),
             activeCount,
             activity: activity.get(threadId) ?? [],
             requested: requested.has(threadId),
           });
-          const state = global
-            ? {
-                ...next,
-                history: next.history.map((h) => ({
-                  ...h,
-                  items: h.items.filter((i) => boards.some((b) => b.id === i.projectId)),
-                  decisions: h.decisions.filter((d) => boards.some((b) => b.id === d.projectId)),
-                })),
-              }
-            : next;
           activeCounts.set(threadId, activeCount);
           if (NodeUtil.isDeepStrictEqual(previous, state)) continue;
           yield* commands.dispatch({
@@ -252,6 +327,9 @@ export const layer = Layer.effect(
         for (const id of due) engine.sync(id, { offline: true });
       });
       yield* Queue.offer(queue, "refresh");
+      yield* Effect.forkScoped(
+        Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(refreshLinked))),
+      );
       yield* Effect.forkScoped(
         Effect.forever(
           Effect.gen(function* () {

@@ -124,8 +124,8 @@ function Revision({
   const limit = showAll ? total : 3;
   const items = snapshot.items.filter((item, index) => index < limit - count || urgent(item));
   const hidden = total - Math.min(3, count) - items.length;
-  const label = (projectId: string) =>
-    projectName ? <span className="text-(--text-3)">{projectName(projectId)} · </span> : null;
+  const label = (projectId: string, projectTitle?: string) =>
+    projectName ? <span className="text-(--text-3)">{projectTitle ?? projectName(projectId)} · </span> : null;
   return (
     <>
       {count > 0 && (
@@ -142,12 +142,12 @@ function Revision({
                     type="button"
                     onClick={() => openDecision(decision, snapshot.decisions)}
                   >
-                    {label(decision.projectId)}
+                    {label(decision.projectId, decision.projectTitle)}
                     {decision.question}
                   </button>
                 ) : (
                   <>
-                    {label(decision.projectId)}
+                    {label(decision.projectId, decision.projectTitle)}
                     {decision.question}{" "}
                     <span className="text-(--text-2)">
                       {decision.recommendation}
@@ -163,8 +163,8 @@ function Revision({
       {items.map((item) => (
         <p key={item.id} className="mt-3 first:mt-0">
           {projectName &&
-            !item.text.startsWith(projectName(item.projectId) + ":") &&
-            label(item.projectId)}
+            !item.text.startsWith((item.projectTitle ?? projectName(item.projectId)) + ":") &&
+            label(item.projectId, item.projectTitle)}
           {item.text}
           {item.url && /^https?:\/\//i.test(item.url) && (
             <>

@@ -16,7 +16,11 @@ export type QuietActivity = typeof QuietActivity.Type;
 export const QuietSummaryItem = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
+  environmentId: Schema.optionalKey(Schema.String),
+  coordinatorThreadId: Schema.optionalKey(Schema.String),
+  projectTitle: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
+  answerMessageId: Schema.optionalKey(Schema.String),
   text: Schema.String,
   kind: Schema.String,
   updatedAt: IsoDateTime,
@@ -27,6 +31,9 @@ export type QuietSummaryItem = typeof QuietSummaryItem.Type;
 export const QuietDecision = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
+  environmentId: Schema.optionalKey(Schema.String),
+  coordinatorThreadId: Schema.optionalKey(Schema.String),
+  projectTitle: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   version: Schema.String,
   question: Schema.String,

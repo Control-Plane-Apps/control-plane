@@ -143,7 +143,7 @@ function Revision({ revision }: { readonly revision: QuietRevision }) {
     <Disclosure title={`Revision ${revision.revision} · ${timestamp(revision.updatedAt)}`}>
       {revision.decisions.map((decision, index) => (
         <Text selectable key={decision.id}>
-          {index + 1}. {decision.question}
+          {index + 1}. {decision.projectTitle ? decision.projectTitle + " · " : ""}{decision.question}
           {"\n"}
           {decision.recommendation}
           {decision.answer ? " (" + decision.answer + ")" : ""}
@@ -269,7 +269,7 @@ export function QuietThreadSummary({
         const project =
           decision.projectId === projectId
             ? null
-            : (card?.projectTitle ??
+            : (decision.projectTitle ?? card?.projectTitle ??
               deck.boards.find((board) => board.projectId === decision.projectId)?.projectTitle);
         return (
           <Pressable
@@ -291,7 +291,7 @@ export function QuietThreadSummary({
         const project =
           item.projectId === projectId
             ? null
-            : deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle;
+            : item.projectTitle ?? deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle;
         const url = item.url;
         return (
           <View key={item.id} className="py-1">

@@ -314,6 +314,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   userInputActivity,
   handoffActivities,
+  heldAnswers,
   remoteManager,
   managerSettlement,
   placements,
@@ -325,6 +326,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readonly remoteManager?: RemoteManagerIdentity;
   readonly managerSettlement?: boolean;
   readonly placements?: readonly StatusPlacement[];
+  readonly heldAnswers?: readonly string[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
 }): Effect.fn.Return<
@@ -2058,7 +2060,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const numbered =
         !persistedUserMessage &&
         command.message.source === undefined &&
-        (command.quietRevision !== undefined || targetThread.quietThread?.decisions.length)
+        (command.quietRevision !== undefined || targetThread.quietThread !== undefined)
           ? numberedChoices(
               command.message.text,
               command.quietRevision,
@@ -2165,7 +2167,32 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         });
       }
       const statusReplies: PlannedOrchestrationEvent[] = [];
-      if (userMessageEvent) {
+      if (userMessageEvent && heldAnswers?.length) {
+        for (const requestId of heldAnswers) {
+          const base = yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          });
+          statusReplies.push({
+            ...base,
+            type: "thread.activity-appended",
+            payload: {
+              threadId: command.threadId,
+              activity: {
+                id: base.eventId,
+                kind: "status.answer-held",
+                summary: "Pending decision delivery held for clarification",
+                tone: "info",
+                turnId: null,
+                createdAt: command.createdAt,
+                payload: { requestId },
+              },
+            },
+          });
+        }
+      } else if (userMessageEvent) {
         for (const text of numbered?.replies ?? [command.message.text]) {
           statusReplies.push(
             ...(yield* statusReplyEvents(readModel, {

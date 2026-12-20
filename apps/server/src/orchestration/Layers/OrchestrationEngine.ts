@@ -1,3 +1,5 @@
+import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
+import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
@@ -532,7 +534,26 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 ),
               )
             : undefined;
+        let heldAnswers: readonly string[] = [];
+        if (probe.type === "thread.turn.start" && !probe.message.source && !envelope.localAgentSender) {
+          const target = commandReadModelStore.getThread(probe.threadId);
+          const board = target && commandReadModelStore.getProject(target.projectId)?.assistant;
+          if (board && !board.scope && board.coordinatorThreadId === probe.threadId && !board.archivedAt && !board.retiredAt) {
+            const candidates = correctedAnswers(probe.message.text, board.statuses ?? []);
+            if (candidates.length) {
+              const pending = yield* pendingStatusAnswers(sql, probe.threadId, candidates).pipe(
+                Effect.mapError((cause) => new OrchestrationCommandInvariantError({
+                  commandType: probe.type,
+                  detail: "Could not verify pending decision deliveries.",
+                  cause,
+                })),
+              );
+              heldAnswers = pending.map((row) => row.id);
+            }
+          }
+        }
         const eventBase = yield* decideOrchestrationCommand({
+          heldAnswers,
           ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
           managerSettlement,
           verifiedManager,

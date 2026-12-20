@@ -223,3 +223,26 @@ it("groups simultaneous risks, persists read state, and permits a single blockin
   expect(state.readRevision).toBe(1);
   expect(engine.sync("c", { decisions }).revision).toBe(2);
 });
+
+it("drops a revoked revision as a unit without moving another answer into its slot", () => {
+  const engine = start();
+  const a = { ...decision("site"), environmentId: "a", coordinatorThreadId: "owner" };
+  const b = { ...a, environmentId: "b" };
+  const sync = (rows: typeof a[]) => engine.sync("assistant", {
+    decisions: rows,
+    assistantRoutes: new Set(rows.map((d) =>
+      JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId]))),
+    reconnect: true,
+  });
+  const both = sync([a, b, a]);
+  expect(both.decisions).toEqual([a, b]);
+  expect(both.alertIds).toEqual([]);
+  const revoked = sync([b]);
+  expect(revoked.history).toEqual([]);
+  expect(engine.read("assistant", both.revision)).toBeUndefined();
+  expect(revoked.decisions).toEqual([b]);
+  const restored = sync([a, b]);
+  expect(restored.history.map((h) => h.revision)).toEqual([revoked.revision]);
+  expect(restored.alertIds).toEqual([]);
+  expect(engine.decisionAt("assistant", both.revision, 1)).toBeUndefined();
+});

@@ -29,6 +29,7 @@ export interface QuietSync {
   blockingIds?: readonly string[];
   checkpoints?: readonly QuietCheckpoint[];
   reconnect?: boolean;
+  assistantRoutes?: ReadonlySet<string>;
   requested?: boolean;
   offline?: boolean;
   milestone?: boolean;
@@ -49,6 +50,7 @@ export interface QuietHandoff {
 }
 
 interface Round {
+  assistant?: boolean;
   handoffs: Record<string, QuietHandoff>;
   answered: Record<string, string>;
   state: QuietThreadState;
@@ -64,16 +66,19 @@ interface Round {
 }
 
 const iso = (now: number) => new Date(now).toISOString();
-const key = (item: { projectId: string; statusId: string }) =>
-  JSON.stringify([item.projectId, item.statusId]);
+const key = (item: { projectId: string; statusId: string; environmentId?: string; coordinatorThreadId?: string }) =>
+  JSON.stringify(item.environmentId
+    ? [item.environmentId, item.projectId, item.coordinatorThreadId, item.statusId]
+    : [item.projectId, item.statusId]);
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
 const finished = new Set(["done", "resolved", "verified", "completed"]);
 const itemValue = (item: QuietSummaryItem) =>
-  JSON.stringify([key(item), item.kind, item.text, item.url]);
+  JSON.stringify([key(item), item.kind, item.text, item.url, ...(item.answerMessageId ? [item.answerMessageId] : [])]);
 const choiceValue = (d: QuietDecision) =>
   JSON.stringify([
     key(d),
     d.id,
+    d.projectTitle,
     d.version,
     d.question,
     d.recommendation,
@@ -124,8 +129,11 @@ export class QuietThreadEngine {
   }
 
   read(threadId: string, revision?: number): QuietThreadState | undefined {
-    if (revision !== undefined) return this.store.load<QuietThreadState>(threadId, revision);
-    return this.store.load<Round>(threadId)?.state;
+    const round = this.store.load<Round>(threadId);
+    if (revision === undefined) return round?.state;
+    if (round?.assistant && round.state.revision !== revision &&
+        !round.state.history.some((h) => h.revision === revision)) return;
+    return this.store.load<QuietThreadState>(threadId, revision);
   }
 
   // A number has meaning only in the revision the reader saw. Status must
@@ -187,8 +195,25 @@ export class QuietThreadEngine {
       const now = this.now();
       const round = this.store.load<Round>(threadId) ?? initial(now);
       const previous = round.state;
-      const activity = [...previous.activity];
-      for (const event of input.activity ?? []) {
+      const routes = input.assistantRoutes;
+      const permitted = (h: QuietRevision) => !routes || [...h.items, ...h.decisions].every((row) =>
+        routes.has(JSON.stringify([row.environmentId, row.projectId, row.coordinatorThreadId])),
+      );
+      if (routes) round.assistant = true;
+      // Generic agent activity carries no trustworthy Project identity. Keep
+      // timing and turn classification, never mirror an unscoped result.
+      const scopedActivity = (event: QuietActivity): QuietActivity =>
+        routes
+          ? {
+              id: event.id,
+              at: event.at,
+              action: event.action,
+              source: "Agent",
+              ...(event.turnId ? { turnId: event.turnId } : {}),
+            }
+          : event;
+      const activity = previous.activity.map(scopedActivity);
+      for (const event of (input.activity ?? []).map(scopedActivity)) {
         if (this.store.record(threadId, event.id, event)) activity.push(event);
       }
       const fresh = input.sequence === undefined || input.sequence > round.sequence;
@@ -220,6 +245,7 @@ export class QuietThreadEngine {
       }
       round.state = {
         ...previous,
+        ...(routes ? { alertIds: [] } : {}),
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };
@@ -310,9 +336,10 @@ export class QuietThreadEngine {
       const due = Object.values(pending).some((at) => at <= now);
       if (
         round.offlineSince === null &&
-        (due || input.requested || input.reconnect || input.milestone)
+        (routes || due || input.requested || input.reconnect || input.milestone)
       ) {
         const changed =
+          (routes && !previous.history.every(permitted)) ||
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
           ) ||
@@ -321,7 +348,7 @@ export class QuietThreadEngine {
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {
           round.publishedBlocking = round.blocking;
-          const alertIds = alerts.filter((id) => this.store.claim(id, threadId, now));
+          const alertIds = input.assistantRoutes ? [] : alerts.filter((id) => this.store.claim(id, threadId, now));
           const revision = previous.revision + 1;
           round.state = {
             ...round.state,
@@ -330,7 +357,10 @@ export class QuietThreadEngine {
             items,
             decisions: round.decisions,
             alertIds,
-            history: previous.revision ? [...previous.history.slice(-9), revisionOf(previous)] : [],
+            // Never renumber a frozen reply by filtering individual questions.
+            history: previous.revision
+              ? [...previous.history.slice(-9), revisionOf(previous)].filter(permitted)
+              : [],
           };
           this.store.snapshot(threadId, revision, { ...round.state, history: [], activity: [] });
         }
