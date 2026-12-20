@@ -118,3 +118,8 @@ export const PHONE_CHAT_ROW_GLYPH_SIZE = 18;
 export function glyphStrokeWidth(size: number, pen: number): number {
   return (pen * 24) / size;
 }
+
+export const QUIET_GLYPH_PATHS = {
+  shield: "M12 2.5Q16 5 20 5.5V11Q20 18 12 21.5 4 18 4 11V5.5Q8 5 12 2.5Z",
+  pause: "M21.25 12a9.25 9.25 0 1 1-18.5 0 9.25 9.25 0 1 1 18.5 0ZM9.5 8.5V15.5M14.5 8.5V15.5",
+} as const;

@@ -4822,6 +4822,7 @@ function FoldedQuietRows({ entry }: { entry: TimelineWorkEntry }) {
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
+        <AgentMessagesIcon aria-hidden className="size-4 shrink-0" />
         {entry.label}
         <ChevronRightIcon aria-hidden className={open ? "size-3 rotate-90" : "size-3"} />
       </button>

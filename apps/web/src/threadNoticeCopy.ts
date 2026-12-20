@@ -34,7 +34,13 @@ export function resolveThreadNoticeCopy(
 
   const turn = thread.latestTurn;
   if (event === "completion" && thread.quietThread && turn?.quiet) {
-    return { ...noticeLines(quietPreview(thread.quietThread) ?? "Coordinating work"), projectName };
+    return {
+      ...noticeLines(
+        quietPreview(thread.quietThread, project?.assistant?.scope === "global") ??
+          "Coordinating work",
+      ),
+      projectName,
+    };
   }
   const preview = thread.noticePreview;
   if (preview && preview.turnId === turn?.turnId && preview.kind === event) {

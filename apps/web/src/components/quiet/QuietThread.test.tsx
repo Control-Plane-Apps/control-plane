@@ -280,3 +280,56 @@ it.each([true, false])(
     expect(dots()).toHaveLength(1);
   },
 );
+
+it("shows only project stops and decisions through the Assistant pager", async () => {
+  const row = {
+    id: JSON.stringify(["e", "p", "c", "s"]),
+    projectId: "p",
+    environmentId: "e",
+    coordinatorThreadId: "c",
+    projectTitle: "Atlas",
+    statusId: "s",
+    updatedAt: at,
+    kind: "risk",
+    title: "Review rollout",
+    text: "Private result",
+    url: "https://private.invalid",
+  };
+  const progress = { ...row, kind: "in-progress", title: "3 of 4 checks passed" };
+  const legacy = {
+    id: "checkpoint:x",
+    projectId: "p",
+    statusId: "x",
+    kind: "hold",
+    updatedAt: at,
+    text: "Private worker",
+    url: row.url,
+  };
+  const data = {
+    ...state,
+    revision: 3,
+    items: [progress, row, legacy],
+    history: [
+      { ...state, decisions: [choice("prior")], items: [progress, legacy] },
+      { ...state, revision: 2, decisions: [], items: [progress] },
+    ],
+  };
+  await act(() => {
+    renderer = create(
+      <QuietThread state={data} projectName={() => "Atlas"} conversation openDecision={() => {}} />,
+    );
+  });
+  const trigger = renderer.root.findByType("button");
+  expect(trigger.props["aria-label"]).toContain("Risk · Atlas · Review rollout");
+  await act(() => trigger.props.onClick());
+  const check = () => {
+    expect(JSON.stringify(renderer.toJSON())).not.toMatch(/Private|private.invalid|checks passed/);
+    expect(renderer.root.findAllByType("a")).toHaveLength(0);
+  };
+  check();
+  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
+  check();
+  expect(JSON.stringify(renderer.toJSON())).toContain("Choose prior?");
+  expect(JSON.stringify(renderer.toJSON())).toContain("On hold");
+  expect(trigger.props["aria-label"]).toContain("Review rollout");
+});

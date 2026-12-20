@@ -1,5 +1,6 @@
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { SymbolView } from "../../components/AppSymbol";
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { useMinuteNow } from "../../lib/useMinuteNow";
@@ -7,6 +8,7 @@ import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
+  quietAssistantState,
   quietActivityLabel,
   quietRevisionText,
   quietLine,
@@ -60,7 +62,7 @@ function Toggle({
   toggle,
 }: {
   title: string;
-  activityIcon?: "text.bubble" | "terminal" | undefined;
+  activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
   scrollCaretVisible?: boolean | undefined;
   line?: ReturnType<typeof quietLine>;
   open: boolean;
@@ -75,31 +77,37 @@ function Toggle({
       className="min-h-11 flex-row items-center gap-2"
       onPress={toggle}
     >
-      {activityIcon && (
+      {activityIcon && activityIcon !== "agent-messages" && (
         <SymbolView name={activityIcon} size={16} tintColorClassName="accent-foreground-muted" />
       )}
-      {line && (
-        <SymbolView
+      {activityIcon === "agent-messages" || line?.icon === "running" ? (
+        <AppGlyph name="agent-messages" size={16} colorClassName="accent-foreground-muted" />
+      ) : icon === "risk" || icon === "hold" ? (
+        <AppGlyph
+          name={icon === "risk" ? "shield" : "pause"}
           size={16}
-          name={
-            line.item?.kind === "disconnected"
-              ? "wifi.slash"
-              : line.item?.kind === "your-move"
-                ? "desktopcomputer"
-                : icon === "risk"
-                  ? "exclamationmark.triangle"
+          colorClassName={icon === "risk" ? "accent-danger-foreground" : "accent-foreground-muted"}
+        />
+      ) : (
+        line && (
+          <SymbolView
+            size={16}
+            name={
+              line.item?.kind === "disconnected"
+                ? "wifi.slash"
+                : line.item?.kind === "your-move"
+                  ? "desktopcomputer"
                   : icon === "question"
                     ? "text.bubble"
-                    : icon === "running"
-                      ? "text.bubble"
-                      : icon === "waiting" || icon === "delay"
-                        ? "clock"
-                        : icon === "update"
-                          ? "checkmark"
-                          : "exclamationmark.circle"
-          }
-          tintColorClassName={line.alarm ? "accent-danger-foreground" : "accent-foreground-muted"}
-        />
+                    : icon === "waiting" || icon === "delay"
+                      ? "clock"
+                      : icon === "update"
+                        ? "checkmark"
+                        : "exclamationmark.circle"
+            }
+            tintColorClassName={line.alarm ? "accent-danger-foreground" : "accent-foreground-muted"}
+          />
+        )
       )}
       {icon === "running" ? (
         <ShimmeringWorkContent
@@ -140,7 +148,7 @@ function Disclosure({
 }: {
   title: string;
   children: ReactNode;
-  activityIcon?: "text.bubble" | "terminal" | undefined;
+  activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
   scrollCaretVisible?: boolean | undefined;
   line?: ReturnType<typeof quietLine>;
 }) {
@@ -166,7 +174,7 @@ type ActivityProps = {
 };
 export function FrozenQuietActivity(props: ActivityProps) {
   return (
-    <Disclosure title={quietFold(props.events)}>
+    <Disclosure activityIcon="agent-messages" title={quietFold(props.events)}>
       <Activity {...props} />
     </Disclosure>
   );
@@ -231,6 +239,20 @@ function Activity({ project, events, messages }: ActivityProps) {
     </ScrollView>
   );
 }
+function AssistantItem({ item }: { item: QuietSummaryItem }) {
+  return (
+    <View className="flex-row items-center gap-2">
+      {item.kind === "risk" || item.kind === "safety" ? (
+        <AppGlyph name="shield" size={16} colorClassName="accent-danger-foreground" />
+      ) : item.kind === "hold" || item.kind === "release-hold" ? (
+        <AppGlyph name="pause" size={16} colorClassName="accent-foreground-muted" />
+      ) : null}
+      <Text selectable accessibilityLabel={quietItemLabel(item)} className="shrink text-[16px]">
+        {quietVisibleItemLabel(item)}
+      </Text>
+    </View>
+  );
+}
 function Revision({
   revision,
   assistant,
@@ -249,22 +271,21 @@ function Revision({
           {decision.answer ? " (" + decision.answer + ")" : ""}
         </Text>
       ))}
-      {revision.items.map((item) => (
-        <Text selectable key={item.id} className="text-foreground-muted">
-          {!assistant && item.title && item.title !== item.text && (
-            <Text className="font-t3-semibold">
-              {item.title}
-              {"\n"}
-            </Text>
-          )}
-          {assistant
-            ? quietRevisionText(
-                { kind: item.kind, text: item.title ?? item.text },
-                item.projectTitle,
-              )
-            : quietRevisionText(item)}
-        </Text>
-      ))}
+      {revision.items.map((item) =>
+        assistant ? (
+          <AssistantItem key={item.id} item={item} />
+        ) : (
+          <Text selectable key={item.id} className="text-foreground-muted">
+            {item.title && item.title !== item.text && (
+              <Text className="font-t3-semibold">
+                {item.title}
+                {"\n"}
+              </Text>
+            )}
+            {quietRevisionText(item)}
+          </Text>
+        ),
+      )}
     </View>
   );
 }
@@ -516,22 +537,7 @@ function AssistantSummary({
         {item === lead ? (
           <Text className="text-[13px] text-foreground-tertiary">{timestamp(item.updatedAt)}</Text>
         ) : (
-          <View className="flex-row items-center gap-2">
-            {item.kind === "risk" ? (
-              <SymbolView
-                name="exclamationmark.triangle"
-                size={16}
-                tintColorClassName="accent-danger-foreground"
-              />
-            ) : null}
-            <Text
-              selectable
-              accessibilityLabel={quietItemLabel(item)}
-              className="shrink text-[16px]"
-            >
-              {quietVisibleItemLabel(item)}
-            </Text>
-          </View>
+          <AssistantItem item={item} />
         )}
         {owner ? (
           <Pressable accessibilityRole="button" className="min-h-11 justify-center" onPress={owner}>
@@ -629,7 +635,7 @@ function AssistantSummary({
 }
 
 export function QuietThreadSummary({
-  state,
+  state: rawState,
   deck,
   messages,
   owner,
@@ -646,6 +652,10 @@ export function QuietThreadSummary({
   readonly scrollCaretVisible?: boolean;
 }) {
   const assistant = owner.assistant?.scope === "global";
+  const state = useMemo(
+    () => (assistant ? quietAssistantState(rawState) : rawState),
+    [assistant, rawState],
+  );
   const projectId = owner.id;
   const [all, setAll] = useState(false);
   const count = state.decisions.length;
@@ -714,6 +724,7 @@ export function QuietThreadSummary({
         <>
           <Toggle
             scrollCaretVisible={scrollCaretVisible}
+            activityIcon={line ? undefined : "agent-messages"}
             title={line?.visibleText ?? "Coordinated work"}
             line={line}
             open={open}
@@ -728,7 +739,7 @@ export function QuietThreadSummary({
             (!compact || open) && (
               <>
                 {count ? (
-                  <Text className="font-t3-semibold text-[17px]">
+                  <Text className="text-[13px] text-foreground-muted">
                     {count} {count === 1 ? "decision" : "decisions"} for you
                   </Text>
                 ) : null}

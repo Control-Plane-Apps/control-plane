@@ -2,6 +2,7 @@ import {
   quietActivityLabel,
   quietMessageGroups,
   TurnId,
+  quietAssistantState,
   quietLine,
   quietFold,
   quietIntervals,
@@ -168,6 +169,6 @@ export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function quietPreview(state: QuietThreadState) {
-  return quietLine(state)?.text;
+export function quietPreview(state: QuietThreadState, assistant = false) {
+  return quietLine(assistant ? quietAssistantState(state) : state, assistant)?.text;
 }

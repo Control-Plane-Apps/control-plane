@@ -1,6 +1,7 @@
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
 import {
+  quietAssistantState,
   quietRevisionText,
   quietLine,
   quietSummary,
@@ -12,12 +13,13 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ClockIcon,
-  MessageCircleIcon,
+  AgentMessagesIcon,
+  PauseCircleIcon,
   CheckIcon,
   ChevronRightIcon,
   QuestionsIcon,
   ProblemIcon,
-  TriangleAlertIcon,
+  ShieldIcon,
   WifiOffIcon,
   MonitorIcon,
 } from "~/icons";
@@ -68,6 +70,27 @@ function urgent(item: QuietRevision["items"][number]) {
   );
 }
 
+function AssistantItem({ item, project }: { item: QuietSummaryItem; project: string | undefined }) {
+  return (
+    <>
+      {" "}
+      {(item.kind === "risk" || item.kind === "safety") && (
+        <>
+          <ShieldIcon className="me-1 inline size-4 text-(--bad)" aria-hidden />
+          <span className="sr-only">Risk · </span>
+        </>
+      )}
+      {(item.kind === "hold" || item.kind === "release-hold") && (
+        <>
+          <PauseCircleIcon className="me-1 inline size-4 text-(--text-3)" aria-hidden />
+          <span className="sr-only">Hold · </span>
+        </>
+      )}
+      {quietVisibleItemLabel(item, project)}
+    </>
+  );
+}
+
 function Revision({
   snapshot,
   projectName,
@@ -93,9 +116,9 @@ function Revision({
     <>
       {count > 0 && (
         <>
-          <strong className="font-semibold">
+          <h3 className="text-[13px] text-(--text-2)">
             {count} {count === 1 ? "decision" : "decisions"} for you
-          </strong>
+          </h3>
           <ol className="mt-2 list-decimal space-y-2 ps-5">
             {snapshot.decisions.slice(0, limit).map((decision) => (
               <li key={decision.id} className="[overflow-wrap:anywhere]">
@@ -128,12 +151,11 @@ function Revision({
           {!projectName && item.title && item.title !== item.text && item.title !== lineTitle && (
             <strong className="block font-semibold">{item.title}</strong>
           )}
-          {projectName
-            ? quietRevisionText(
-                { kind: item.kind, text: item.title ?? item.text },
-                item.projectTitle ?? projectName(item.projectId),
-              )
-            : quietRevisionText(item)}
+          {projectName ? (
+            <AssistantItem item={item} project={item.projectTitle ?? projectName(item.projectId)} />
+          ) : (
+            quietRevisionText(item)
+          )}
           {item.url && /^https?:\/\//i.test(item.url) && (
             <>
               {" "}
@@ -280,13 +302,16 @@ function LineGlyph({ line }: { line: ReturnType<typeof quietLine> }) {
   if (line?.item?.kind === "your-move") return <MonitorIcon aria-hidden className={className} />;
   switch (line?.icon) {
     case "risk":
-      return <TriangleAlertIcon aria-hidden className={className} />;
+      return <ShieldIcon aria-hidden className={className} />;
+    case "hold":
+      return <PauseCircleIcon aria-hidden className="size-4 shrink-0 text-(--text-3)" />;
     case "question":
       return <QuestionsIcon aria-hidden className={className} />;
     case "running":
-      return <MessageCircleIcon aria-hidden className={className} />;
-    case "update":
+      return <AgentMessagesIcon aria-hidden className={className} />;
     case undefined:
+      return <AgentMessagesIcon aria-hidden className={className} />;
+    case "update":
       return <CheckIcon aria-hidden className={className} />;
     case "waiting":
     case "delay":
@@ -340,13 +365,7 @@ function StopList({
     const owner = ownerAction?.(item);
     return (
       <p key={item.id}>
-        {item.kind === "risk" && (
-          <>
-            <TriangleAlertIcon className="me-1 inline size-4 text-(--bad)" aria-hidden />
-            <span className="sr-only">Risk · </span>
-          </>
-        )}
-        {quietVisibleItemLabel(item, name(item))}
+        <AssistantItem item={item} project={name(item)} />
         {owner && (
           <button type="button" className="ms-2 text-sm hover:underline" onClick={owner}>
             Open {name(item)}
@@ -475,8 +494,12 @@ function StopList({
 }
 
 export function QuietThread(props: QuietProps) {
-  const { state, onRead, timeline } = props;
+  const { onRead, timeline } = props;
   const assistant = !!props.projectName;
+  const state = useMemo(
+    () => (assistant ? quietAssistantState(props.state) : props.state),
+    [assistant, props.state],
+  );
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<number>();
   const versions = useMemo(() => quietVersions(state), [state]);
@@ -562,7 +585,7 @@ export function QuietThread(props: QuietProps) {
       className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)"
     >
       {assistant ? (
-        <StopList {...props} historical={!latest}>
+        <StopList {...props} state={state} historical={!latest}>
           {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
           {pager}
         </StopList>

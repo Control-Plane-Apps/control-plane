@@ -133,7 +133,8 @@ it("caps six actions at five and keeps an explicit hold first through a live upd
   expect(quietStopList(state).moves).toHaveLength(5);
   const hold = { ...items[0]!, id: "hold", kind: "hold", title: "Review", projectTitle: "Site" };
   const updated = quietStopList({ ...state, items: [...items, hold] }, true);
-  expect(updated.line).toBe("Hold · Site · Review · 6 need you");
+  expect(updated.line).toBe("Site · Review · 6 need you");
+  expect(updated.accessibleLine).toBe("Hold · Site · Review · 6 need you");
   expect(updated.moves).toEqual(items);
 });
 it("only opens a live owner on the exact route", () => {

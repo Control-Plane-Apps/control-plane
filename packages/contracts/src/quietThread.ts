@@ -159,14 +159,14 @@ export function quietVisibleItemLabel(item: QuietSummaryItem, projectTitle = ite
         .filter(Boolean)
         .join(" · ")
     : item.text;
-  if (item.kind === "risk")
-    return label.startsWith("Risk · ") ? label.slice("Risk · ".length) : label;
-  return quietRevisionText({ kind: item.kind, text: label });
+  if (item.kind === "risk" || item.kind === "safety") return label.replace(/^Risk · /, "");
+  if (item.kind === "hold" || item.kind === "release-hold") return label.replace(/^Hold · /, "");
+  return label;
 }
 
 export function quietItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
   const label = quietVisibleItemLabel(item, projectTitle);
-  return item.kind === "risk" ? "Risk · " + label : label;
+  return quietRevisionText({ kind: item.kind === "safety" ? "risk" : item.kind, text: label });
 }
 
 const stopKinds = new Set([
@@ -180,6 +180,61 @@ const stopKinds = new Set([
   "delayed",
   "disconnected",
 ]);
+
+// Only the status board supplies a scoped title. Older item text, checkpoints
+// and handoff receipts can contain worker output. Never use them as copy.
+export function quietAssistantState(state: QuietThreadState): QuietThreadState {
+  function projectItems(items: QuietRevision["items"]): QuietSummaryItem[] {
+    const result: QuietSummaryItem[] = [];
+    for (const item of items) {
+      const { id, environmentId, projectId, coordinatorThreadId, statusId, updatedAt, kind } = item;
+      if (!stopKinds.has(kind) && kind !== "waiting" && kind !== "your-move") continue;
+      const scoped =
+        environmentId &&
+        coordinatorThreadId &&
+        id === JSON.stringify([environmentId, projectId, coordinatorThreadId, statusId]);
+      const title =
+        (scoped && item.title?.trim()) ||
+        (kind === "risk" || kind === "safety"
+          ? "Safety concern"
+          : kind === "hold" || kind === "release-hold"
+            ? "On hold"
+            : kind === "your-move"
+              ? "Action needed"
+              : id.startsWith("handoff:")
+                ? "Delivery interrupted"
+                : kind[0]!.toUpperCase() + kind.slice(1));
+      result.push({
+        id,
+        projectId,
+        statusId,
+        updatedAt,
+        kind,
+        title,
+        text: title,
+        ...(environmentId && coordinatorThreadId ? { environmentId, coordinatorThreadId } : {}),
+        ...(item.projectTitle ? { projectTitle: item.projectTitle } : {}),
+        ...(item.projectMark ? { projectMark: item.projectMark } : {}),
+        ...(item.since ? { since: item.since } : {}),
+        ...(scoped && kind === "waiting" && item.waitingOn ? { waitingOn: item.waitingOn } : {}),
+      });
+    }
+    return result;
+  }
+  return {
+    ...state,
+    items: projectItems(state.items),
+    activity: [],
+    history: state.history
+      .map(({ revision, updatedAt, decisions, items }) => ({
+        revision,
+        updatedAt,
+        decisions,
+        items: projectItems(items),
+      }))
+      .filter((r) => r.decisions.length || r.items.length),
+  };
+}
 
 export function quietHasStopHistory(state: QuietThreadState) {
   return state.history.some(
@@ -230,7 +285,7 @@ export function quietStopList(state: QuietRevision, expanded = false) {
     stops,
     updates,
     groups: new Map(ordered),
-    accessibleLine: first?.kind === "risk" ? "Risk · " + line : line,
+    accessibleLine: first ? [quietItemLabel(first), counts].filter(Boolean).join(" · ") : line,
     waiting,
     need,
     decisions: state.decisions.slice(0, limit),
@@ -289,7 +344,12 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
     item?: QuietSummaryItem,
   ) => ({
     text,
-    visibleText: icon === "risk" ? text.replace(/^Risk · /, "") : text,
+    visibleText:
+      icon === "risk"
+        ? text.replace(/^Risk · /, "")
+        : icon === "hold"
+          ? text.replace(/^Hold · /, "")
+          : text,
     icon,
     alarm,
     unread,
