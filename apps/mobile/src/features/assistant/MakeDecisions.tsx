@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
+import { Alert, Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
@@ -52,6 +52,11 @@ export function DecisionDeck(props: {
   readonly actions: NeedsYouActions;
   readonly onClose: () => void;
   readonly projectChat?: boolean;
+  readonly focused?: {
+    readonly position: number;
+    readonly total: number;
+    readonly changed: boolean;
+  };
   readonly style?: StyleProp<ViewStyle>;
 }) {
   const sent = useSentNeedsYouKeys();
@@ -78,6 +83,20 @@ export function DecisionDeck(props: {
   const label = needsYouAnswerLabel(status.decision);
   const advance = () => setAnsweredHere((count) => count + 1);
   const answer = async (body: string) => {
+    if (props.focused && item.stale) {
+      Alert.alert(
+        "Project offline",
+        "Keep your reply here and try again when the Project reconnects.",
+      );
+      return false;
+    }
+    if (props.focused?.changed) {
+      Alert.alert(
+        "Question changed",
+        "Your reply has not been sent. Check the latest question before answering.",
+      );
+      return false;
+    }
     const ok = await props.actions.answer(item, body);
     if (ok) {
       setComposingFor(null);
@@ -106,7 +125,7 @@ export function DecisionDeck(props: {
           {status.decision.question || status.title}
         </Text>
         <Text className="text-[15px] leading-[23px] tabular-nums text-foreground-muted">
-          {view.position} of {view.total}
+          {props.focused?.position ?? view.position} of {props.focused?.total ?? view.total}
         </Text>
         <Pressable
           accessibilityRole="button"
@@ -123,18 +142,18 @@ export function DecisionDeck(props: {
           <ChatPill
             tone="primary"
             label={label}
-            disabled={item.stale}
+            disabled={item.stale || props.focused?.changed === true}
             accessibilityLabel={`${label}, the recommended answer to ${status.title}`}
             onPress={() => void answer(label)}
           />
           <ChatPill
             tone="ghost"
             label="Other"
-            disabled={item.stale}
+            disabled={item.stale || props.focused?.changed === true}
             accessibilityLabel={`Other, reply to ${status.title}`}
             onPress={() => {
               // In the coordinator chat, reply in place without pushing a second copy of this thread.
-              if (item.direct && !props.projectChat) {
+              if (item.direct && !props.projectChat && !props.focused) {
                 // The coordinator's composer takes it from here; move on.
                 setPassed((current) => new Set(current).add(key));
                 advance();
@@ -143,19 +162,29 @@ export function DecisionDeck(props: {
             }}
           />
         </View>
-        {item.canAsk ? (
+        {props.focused && status.decision.why ? (
+          <ChatPill
+            tone="ghost"
+            label="Why?"
+            onPress={() => Alert.alert(status.decision.recommendation, status.decision.why)}
+          />
+        ) : item.canAsk && !props.focused?.changed ? (
           <OverviewQuestionAction
             {...item}
             renderTrigger={(ask) => <ChatPill tone="ghost" label="Why?" onPress={ask} />}
           />
         ) : null}
       </View>
-      {item.stale ? (
+      {props.focused?.changed ? (
+        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
+          This question changed or closed. Check the latest update before replying.
+        </Text>
+      ) : item.stale ? (
         <Text className="text-[15px] text-foreground-muted">
           {item.machineLabel} isn't reachable.
         </Text>
       ) : null}
-      {composingFor === key && !item.stale ? (
+      {composingFor === key && (!item.stale || props.focused) ? (
         <LinkedStatusComposer
           title={status.title}
           onSend={answer}

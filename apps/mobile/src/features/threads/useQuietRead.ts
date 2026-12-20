@@ -1,0 +1,55 @@
+import { useFocusEffect } from "@react-navigation/native";
+import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  CommandId,
+  ORCHESTRATION_WS_METHODS,
+  type EnvironmentId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { useCallback, useRef } from "react";
+import { AppState, AccessibilityInfo, Platform } from "react-native";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { uuidv4 } from "../../lib/uuid";
+import { useAtomCommand } from "../../state/use-atom-command";
+
+const readCommand = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  tag: ORCHESTRATION_WS_METHODS.dispatchCommand,
+  label: "mobile:quiet:read",
+});
+
+// Prefetches, background screens, activity disclosures and a reader above
+// the end of the feed must not acknowledge a revision.
+export function useQuietRead(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  revision: number | undefined,
+) {
+  const send = useAtomCommand(readCommand, { reportFailure: false });
+  const lastAnnounced = useRef<string | null>(null);
+  useFocusEffect(
+    useCallback(() => {
+      if (!revision) return;
+      const acknowledge = () => {
+        if (AppState.currentState !== "active") return;
+        const identity = JSON.stringify([environmentId, threadId, revision]);
+        if (Platform.OS === "ios" && lastAnnounced.current !== identity) {
+          lastAnnounced.current = identity;
+          AccessibilityInfo.announceForAccessibility("New work summary available.");
+        }
+        void send({
+          environmentId,
+          input: {
+            type: "thread.quiet.read",
+            threadId,
+            revision,
+            commandId: CommandId.make(uuidv4()),
+            createdAt: new Date().toISOString(),
+          },
+        });
+      };
+      acknowledge();
+      const listener = AppState.addEventListener("change", acknowledge);
+      return () => listener.remove();
+    }, [environmentId, threadId, revision, send]),
+  );
+}

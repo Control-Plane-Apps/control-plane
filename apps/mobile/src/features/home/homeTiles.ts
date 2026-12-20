@@ -38,7 +38,7 @@ export function buildHomeProjectTiles(
       !working &&
       threads.some((thread) =>
         hasUnseenCompletion({
-          latestTurn: thread.latestTurn,
+          ...thread,
           lastVisitedAt: lastVisitedAtById[scopedThreadKey(thread.environmentId, thread.id)],
         }),
       );
