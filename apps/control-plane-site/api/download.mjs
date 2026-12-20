@@ -2,6 +2,19 @@ const RELEASES_URL = "https://github.com/Control-Plane-Apps/control-plane/releas
 const LATEST_RELEASE_API =
   "https://api.github.com/repos/Control-Plane-Apps/control-plane/releases/latest";
 
+function isMacDownload(asset) {
+  if (typeof asset?.name !== "string") return false;
+  const version = /^Control-Plane-(\d+\.\d+\.\d+)-arm64\.dmg$/.exec(asset.name)?.[1];
+  if (!version) return false;
+
+  // GitHub can return either owner during the repository transfer.
+  return ["Control-Plane-Apps", "hometrace-apps"].some(
+    (owner) =>
+      asset.browser_download_url ===
+      `https://github.com/${owner}/control-plane/releases/download/${version}/${asset.name}`,
+  );
+}
+
 export default async function handler(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.setHeader("Allow", "GET, HEAD");
@@ -21,13 +34,7 @@ export default async function handler(req, res) {
     });
     if (response.ok) {
       const release = await response.json();
-      const asset = release.assets?.find(
-        (item) =>
-          /^Control-Plane-\d+\.\d+\.\d+-arm64\.dmg$/.test(item.name) &&
-          item.browser_download_url?.startsWith(
-            "https://github.com/Control-Plane-Apps/control-plane/releases/download/",
-          ),
-      );
+      const asset = release.assets?.find(isMacDownload);
       if (asset) destination = asset.browser_download_url;
     }
   } catch {
