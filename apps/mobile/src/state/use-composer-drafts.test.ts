@@ -113,6 +113,15 @@ const incomingShareStorageMocks = vi.hoisted(() => ({
   ),
 }));
 
+vi.mock("expo-image-manipulator", () => ({
+  SaveFormat: { JPEG: "jpeg" },
+  ImageManipulator: {
+    manipulate: () => ({
+      renderAsync: async () => ({ width: 1, height: 1, release: () => {} }),
+    }),
+  },
+}));
+
 vi.mock("expo-file-system", () => ({
   Directory: composerDraftFileMocks.Directory,
   File: composerDraftFileMocks.File,
