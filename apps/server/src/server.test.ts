@@ -6050,7 +6050,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               {
                 providerInstances: {
                   [ProviderInstanceId.make("claudeAgent")]: {
-                    driver: "claudeAgent" as const,
+                    driver: ProviderDriverKind.make("claudeAgent"),
                     config: { accounts: [] },
                   },
                 },
@@ -6596,7 +6596,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   it.effect("counts macOS reclaimable memory once and shares concurrent samples", () =>
     Effect.gen(function* () {
       const commandCalls = yield* Ref.make(0);
-      const hostResources = yield* HostResources.make().pipe(
+      const hostResources = yield* HostResources.make({
+        readDiskIoBytes: () => Effect.succeed(null),
+      }).pipe(
         Effect.provideService(HostProcessPlatform, "darwin"),
         Effect.provide(
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
@@ -6625,7 +6627,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();
       const commandCalls = yield* Ref.make(0);
-      const hostResources = yield* HostResources.make().pipe(
+      const hostResources = yield* HostResources.make({
+        readDiskIoBytes: () => Effect.succeed(null),
+      }).pipe(
         Effect.provideService(HostProcessPlatform, "darwin"),
         Effect.provide(
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({

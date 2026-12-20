@@ -150,8 +150,8 @@ describe("HostResources service", () => {
         const hostResources = yield* HostResources.make({ cpuSampleDelay: "10 millis" });
         const snapshot = yield* hostResources.read;
 
-        expect(snapshot.platform).toBe("linux");
-        expect(snapshot.arch).toBe("x64");
+        expect(snapshot.platform).toBe(yield* HostProcessPlatform);
+        expect(snapshot.arch).toBe(yield* HostProcessArchitecture);
         expect(snapshot.diskTotalBytes).toBeTypeOf("number");
         expect(snapshot.diskTotalBytes!).toBeGreaterThan(0);
         expect(snapshot.diskAvailableBytes).toBeTypeOf("number");
@@ -162,10 +162,14 @@ describe("HostResources service", () => {
         expect(snapshot.diskUsedPercent!).toBeLessThanOrEqual(100);
         expect(snapshot.diskMount).toBeTypeOf("string");
         expect(snapshot.diskMount!.length).toBeGreaterThan(0);
-        expect(snapshot.diskIoBytesPerSecond).toBeTypeOf("number");
-        expect(snapshot.diskIoBytesPerSecond!).toBeGreaterThanOrEqual(0);
+        if (snapshot.platform === "linux" || snapshot.platform === "darwin") {
+          expect(snapshot.diskIoBytesPerSecond).toBeTypeOf("number");
+          expect(snapshot.diskIoBytesPerSecond!).toBeGreaterThanOrEqual(0);
+        } else {
+          expect(snapshot.diskIoBytesPerSecond).toBeNull();
+        }
         expect(snapshot.memoryTight).toBeTypeOf("boolean");
-      }).pipe(Effect.provide(testLayer), TestClock.withLive),
+      }).pipe(Effect.provide(NodeServices.layer), TestClock.withLive),
   );
 
   it.effect("degrades cleanly to null disk fields when disk path cannot be statfs'd", () =>
