@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
+  quietRevisionText,
   recommendationReplyText,
   recommendedAnswerLabel,
   type AssistantStatusBoard,
@@ -125,18 +126,22 @@ export function quietStatus(
       if (kind === "decide" || kind === "queued") continue;
       if (kind === "done" && !previouslyVisible.has(id) && !changed.has(id)) continue;
       if (global && kind !== "your-move" && kind !== "waiting") continue;
+      const itemKind = kind === "waiting" ? (row.signal ?? kind) : kind;
       items.push({
         ...route,
         id,
         projectId,
         statusId,
-        kind: kind === "waiting" ? (row.signal ?? kind) : kind,
+        kind: itemKind,
         title: row.title,
         ...(global ? { since: statusKindSince(row) } : {}),
         ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
-        text: global
-          ? (scoped ? project.projectTitle : project.title) + ": " + row.title
-          : [row.summary, row.action ?? row.waitingOn].filter(Boolean).join(" "),
+        text: quietRevisionText({
+          kind: itemKind,
+          text: global
+            ? (scoped ? project.projectTitle : project.title) + ": " + row.title
+            : [row.summary, row.action ?? row.waitingOn].filter(Boolean).join(" "),
+        }),
         updatedAt: row.updatedAt,
         ...(row.url ? { url: row.url } : {}),
       });

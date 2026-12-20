@@ -1,5 +1,10 @@
+import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 import {
+  QuietSummaryItem,
+  quietRevisionText,
+  quietItemLabel,
+  quietHasStopHistory,
   quietOwner,
   quietStopList,
   quietVisibleMessages,
@@ -194,4 +199,44 @@ it("sorts waiting groups by size then name and keeps each distinct stop", () => 
     "Zulu",
     "Alpha",
   ]);
+});
+
+it("round trips explicit stops through a pre-title reader without double prefixes", () => {
+  const { id, projectId, statusId, text, kind, updatedAt } = QuietSummaryItem.fields;
+  const legacy = Schema.Struct({ id, projectId, statusId, text, kind, updatedAt });
+  for (const signal of ["risk", "hold"]) {
+    const label = signal === "risk" ? "Risk · Review" : "Hold · Review";
+    const old = Schema.decodeUnknownSync(legacy)({
+      id: "i",
+      projectId: "p",
+      statusId: "s",
+      kind: signal,
+      title: "Review",
+      text: label,
+      updatedAt: "2026-12-20T00:00:00Z",
+    });
+    expect(old).not.toHaveProperty("title");
+    const decoded = Schema.decodeUnknownSync(QuietSummaryItem)(old);
+    expect(quietRevisionText(decoded)).toBe(label);
+    expect(quietItemLabel(decoded)).toBe(label);
+    expect(quietRevisionText({ ...decoded, text: "Review" })).toBe(label);
+    const prior = { revision: 1, updatedAt: decoded.updatedAt, decisions: [], items: [decoded] };
+    const cleared = {
+      ...prior,
+      revision: 2,
+      items: [],
+      history: [prior],
+      activity: [],
+      readRevision: 1,
+      activeCount: 0,
+      alertIds: [],
+    };
+    expect(quietHasStopHistory(cleared)).toBe(true);
+    expect(
+      quietHasStopHistory({
+        ...cleared,
+        history: [{ ...prior, items: [{ ...decoded, kind: "waiting" }] }],
+      }),
+    ).toBe(false);
+  }
 });

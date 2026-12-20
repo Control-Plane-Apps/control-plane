@@ -173,3 +173,44 @@ it("keeps waiting-only Assistant threads silent and never renders raw Assistant 
   expect(JSON.stringify(renderer.toJSON())).not.toContain("Private");
   expect(renderer.root.findByProps({ role: "region" })).toBeDefined();
 });
+
+it("distinguishes coordinator revisions and keeps only history when the Assistant stop clears", async () => {
+  const item = {
+    id: "i",
+    projectId: "p",
+    statusId: "s",
+    updatedAt: at,
+    text: "Review",
+    kind: "risk",
+  };
+  const prior = { revision: 1, updatedAt: at, items: [item], decisions: [] };
+  const view = (assistant: boolean) => (
+    <QuietThread
+      state={{
+        ...state,
+        decisions: [],
+        revision: 2,
+        history: [prior],
+        items: [{ ...item, kind: assistant ? "waiting" : "hold" }],
+      }}
+      timeline={quietTimeline(state, [], [])}
+      conversation
+      {...(assistant ? { projectName: () => "Site" } : {})}
+      openThread={() => {}}
+      openDecision={() => {}}
+    />
+  );
+  await act(() => {
+    renderer = create(view(false));
+  });
+  expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Review");
+  const button = renderer.root
+    .findAllByType("button")
+    .find((b) => b.children.includes("Revision history"));
+  await act(() => button?.props.onClick());
+  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
+  await act(() => renderer.update(view(true)));
+  expect(renderer.root.findAllByType("button")).toHaveLength(1);
+  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Site · Review");
+  expect(JSON.stringify(renderer.toJSON())).not.toContain("waiting");
+});

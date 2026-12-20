@@ -1,5 +1,8 @@
 import { collectAskCards } from "@t3tools/client-runtime/state/assistant-home";
 import {
+  quietRevisionText,
+  quietHasStopHistory,
+  quietStopList,
   EnvironmentId,
   EventId,
   MessageId,
@@ -273,4 +276,27 @@ it("matches an Assistant ask against raw detail while its trusted result stays o
   expect(collectAskCards(detail.activities, detail.messages)[0]?.targets[0]?.answer?.text).toBe(
     "E-sign shipped.",
   );
+});
+
+it("keeps mobile revision history available after an explicit hold returns to waiting", () => {
+  const item = {
+    id: "i",
+    projectId: "p",
+    statusId: "s",
+    updatedAt: at,
+    text: "Review",
+    kind: "hold",
+  };
+  const prior = { ...state, decisions: [], items: [item] };
+  const waiting = {
+    ...prior,
+    revision: 8,
+    history: [prior],
+    items: [{ ...item, kind: "waiting" }],
+  };
+  const [current] = visibleSummary(prior, false, true).items;
+  expect(quietRevisionText(current!)).toBe("Hold · Review");
+  expect(quietStopList(waiting).line).toBe("");
+  expect(quietHasStopHistory(waiting)).toBe(true);
+  expect(quietRevisionText(waiting.history[0]!.items[0]!)).toBe("Hold · Review");
 });

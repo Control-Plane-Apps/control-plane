@@ -359,3 +359,22 @@ it("publishes routine waiting after five minutes silently and interrupts on expl
     engine.sync("c", { items: [item("risk", "Approval withdrawn", now)] }).alertIds,
   ).toHaveLength(1);
 });
+
+it("publishes signal changes and removal immediately without a clearing alert", () => {
+  const engine = start();
+  const sync = (kind?: string) =>
+    engine.sync("c", { items: kind ? [item(kind, "Review", ++now)] : [] });
+  expect(sync("risk").revision).toBe(1);
+  expect(sync("hold")).toMatchObject({ revision: 2, history: [{ items: [{ kind: "risk" }] }] });
+  expect(sync("waiting")).toMatchObject({
+    revision: 3,
+    items: [{ kind: "waiting" }],
+    alertIds: [],
+  });
+  expect(engine.nextDeadline()).toBeNull();
+  expect(sync("risk").revision).toBe(4);
+  const cleared = sync();
+  expect(cleared).toMatchObject({ revision: 5, items: [], alertIds: [] });
+  expect(cleared.history.at(-1)?.items[0]?.kind).toBe("risk");
+  expect(engine.nextDeadline()).toBeNull();
+});

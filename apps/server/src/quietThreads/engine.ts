@@ -82,6 +82,8 @@ const key = (item: {
       : [item.projectId, item.statusId],
   );
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
+const explicitStop = (kind: string) =>
+  kind === "hold" || kind === "risk" || kind === "release-hold";
 const finished = new Set(["done", "resolved", "verified", "completed"]);
 const itemValue = (item: QuietSummaryItem, includePresentation = true) =>
   JSON.stringify([
@@ -383,7 +385,10 @@ export class QuietThreadEngine {
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
         const immediate =
-          urgent.has(item.kind) || item.kind === "delayed" || item.id.startsWith("handoff:");
+          (old && explicitStop(old.kind)) ||
+          urgent.has(item.kind) ||
+          item.kind === "delayed" ||
+          item.id.startsWith("handoff:");
         const action = item.kind === "your-move" || item.kind === "review";
         schedule(
           "item:" + itemKey(item),
@@ -398,7 +403,8 @@ export class QuietThreadEngine {
         );
         if (urgent.has(item.kind) || action) alerts.push(itemValue(item, false));
       }
-      for (const id of oldItems.keys()) schedule("item:" + id, now + 60000);
+      for (const [id, old] of oldItems)
+        schedule("item:" + id, explicitStop(old.kind) ? now : now + 60000);
       const oldChoices = new Map(previous.decisions.map((d) => [key(d), d]));
       for (const d of round.decisions) {
         const old = oldChoices.get(key(d));

@@ -127,6 +127,18 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
   return quietMessageGroups(thread).visible;
 }
 
+// The text field is also the entire display on older clients. Only recognize
+// our exact display prefix after the structured kind has established the signal.
+export function quietRevisionText(
+  { kind, text }: Pick<QuietSummaryItem, "kind" | "text">,
+  project?: string,
+) {
+  const prefix =
+    kind === "risk" ? "Risk · " : kind === "hold" || kind === "release-hold" ? "Hold · " : "";
+  const body = text.startsWith(prefix) ? text.slice(prefix.length) : text;
+  return prefix + (project && !body.startsWith(project + ":") ? project + " · " : "") + body;
+}
+
 // Risk rows carry a warning glyph. Keep the explicit signal in spoken
 // labels and notifications without trying to interpret the author's wording.
 export function quietVisibleItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
@@ -135,7 +147,9 @@ export function quietVisibleItemLabel(item: QuietSummaryItem, projectTitle = ite
         .filter(Boolean)
         .join(" · ")
     : item.text;
-  return item.kind === "hold" || item.kind === "release-hold" ? "Hold · " + label : label;
+  if (item.kind === "risk")
+    return label.startsWith("Risk · ") ? label.slice("Risk · ".length) : label;
+  return quietRevisionText({ kind: item.kind, text: label });
 }
 
 export function quietItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
@@ -153,6 +167,15 @@ const stopKinds = new Set([
   "release-hold",
   "delayed",
 ]);
+
+export function quietHasStopHistory(state: QuietThreadState) {
+  return state.history.some(
+    (revision) =>
+      revision.revision !== state.revision &&
+      (revision.decisions.length > 0 ||
+        revision.items.some((item) => item.kind === "your-move" || stopKinds.has(item.kind))),
+  );
+}
 
 /** Keep the decision order intact for versioned numbered replies. Legacy holds
  * remain stops because the old wire format cannot distinguish their cause. */

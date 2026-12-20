@@ -6,6 +6,8 @@ import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
+  quietRevisionText,
+  quietHasStopHistory,
   quietOwner,
   quietItemLabel,
   quietVisibleItemLabel,
@@ -165,7 +167,13 @@ function Activity({
   );
 }
 
-function Revision({ revision }: { readonly revision: QuietRevision }) {
+function Revision({
+  revision,
+  assistant,
+}: {
+  readonly revision: QuietRevision;
+  readonly assistant: boolean;
+}) {
   return (
     <Disclosure title={`Revision ${revision.revision} · ${timestamp(revision.updatedAt)}`}>
       {revision.decisions.map((decision, index) => (
@@ -179,7 +187,12 @@ function Revision({ revision }: { readonly revision: QuietRevision }) {
       ))}
       {revision.items.map((item) => (
         <Text selectable key={item.id}>
-          {item.text}
+          {assistant
+            ? quietRevisionText(
+                { kind: item.kind, text: item.title ?? item.text },
+                item.projectTitle,
+              )
+            : quietRevisionText(item)}
         </Text>
       ))}
     </Disclosure>
@@ -571,14 +584,19 @@ export function QuietThreadSummary({
       {state.history.length ? (
         <Disclosure title="Revision history">
           {state.history.map((revision) => (
-            <Revision key={revision.revision} revision={revision} />
+            <Revision key={revision.revision} revision={revision} assistant={assistant} />
           ))}
         </Disclosure>
       ) : null}
     </>
   );
   const silent = assistant && !quietStopList(state).line;
-  if (silent && (draftRevision === undefined || draftRevision === state.revision)) return null;
+  if (
+    silent &&
+    !quietHasStopHistory(state) &&
+    (draftRevision === undefined || draftRevision === state.revision)
+  )
+    return null;
   return (
     <View className="px-4 pb-3">
       {!assistant && hasActivity ? (
@@ -643,8 +661,7 @@ export function QuietThreadSummary({
             return (
               <View key={item.id} className="py-1">
                 <Text selectable className="text-[17px] leading-[23px]">
-                  {project && !item.text.startsWith(project + ": ") ? project + " · " : ""}
-                  {item.text}
+                  {quietRevisionText(item, project ?? undefined)}
                 </Text>
                 {url && /^https?:\/\//i.test(url) ? (
                   <Pressable

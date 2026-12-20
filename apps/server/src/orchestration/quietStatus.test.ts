@@ -330,3 +330,26 @@ it("keeps raw action, summary and worker details out of Assistant items", () => 
       ?.projectMark,
   ).toBe("leaf");
 });
+
+it("distinguishes the same waiting text in legacy coordinator and Assistant revisions", () => {
+  for (const signal of ["risk", "hold"] as const) {
+    const status: ProjectStatus = {
+      id: "gate",
+      title: "Release",
+      summary: "Internal review",
+      updatedAt: at,
+      state: "working",
+      kind: "waiting",
+      waitingOn: "Approval",
+      signal,
+    };
+    const label = signal === "risk" ? "Risk" : "Hold";
+    const project = board("one", status);
+    expect(quietStatus([project], false, new Set(), new Set()).items[0]?.text).toBe(
+      label + " · Internal review Approval",
+    );
+    expect(quietStatus([project], true, new Set(), new Set()).items[0]?.text).toBe(
+      label + " · Site: Release",
+    );
+  }
+});

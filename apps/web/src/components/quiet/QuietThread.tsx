@@ -1,6 +1,11 @@
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
-import { quietVisibleItemLabel, quietStopList } from "@t3tools/contracts";
+import {
+  quietRevisionText,
+  quietHasStopHistory,
+  quietVisibleItemLabel,
+  quietStopList,
+} from "@t3tools/contracts";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -181,10 +186,12 @@ function Revision({
       )}
       {items.map((item) => (
         <p key={item.id} className="mt-3 first:mt-0">
-          {projectName &&
-            !item.text.startsWith((item.projectTitle ?? projectName(item.projectId)) + ":") &&
-            label(item.projectId, item.projectTitle)}
-          {item.text}
+          {projectName
+            ? quietRevisionText(
+                { kind: item.kind, text: item.title ?? item.text },
+                item.projectTitle ?? projectName(item.projectId),
+              )
+            : quietRevisionText(item)}
           {item.url && /^https?:\/\//i.test(item.url) && (
             <>
               {" "}
@@ -551,6 +558,7 @@ export function QuietThread(props: QuietProps) {
   const assistantLine = assistant ? quietStopList(state).accessibleLine : undefined;
   if (
     assistantLine === "" &&
+    !quietHasStopHistory(state) &&
     (props.draftRevision === undefined || props.draftRevision === state.revision)
   )
     return null;
