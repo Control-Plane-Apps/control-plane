@@ -92,7 +92,7 @@ const itemValue = (item: QuietSummaryItem, includePresentation = true) =>
     item.text,
     item.url,
     ...(includePresentation && item.since !== undefined ? [item.since, item.projectMark] : []),
-    ...(item.waitingOn ? [item.title, item.waitingOn] : []),
+    item.title, item.waitingOn,
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
 const choiceValue = (d: QuietDecision) =>
@@ -107,6 +107,7 @@ const choiceValue = (d: QuietDecision) =>
     d.answer,
     d.why,
     d.deadline,
+    d.blocking,
     d.openedAt,
   ]);
 

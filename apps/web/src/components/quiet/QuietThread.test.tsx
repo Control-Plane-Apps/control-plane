@@ -6,7 +6,6 @@ import { requestDecision } from "./decisionRequest";
 import { QuietThread } from "./QuietThread";
 import { useQuietDraft } from "./useQuietDraft";
 import { useDecisionRound } from "../status/useDecisionRound";
-import { quietTimeline } from "./quietThread.logic";
 
 vi.mock("../status/useAllProjectDecisions", () => ({
   decisionEntryKey: (entry: AssistantNeedsYouEntry) =>
@@ -106,9 +105,7 @@ it("keeps decisions reachable and does not collapse an expanded rollup on routin
   const view = (activeCount: number) => (
     <QuietThread
       state={{ ...state, decisions, activeCount }}
-      timeline={quietTimeline(state, [], [])}
-      conversation
-      openThread={() => {}}
+      conversation={false}
       openDecision={() => {}}
     />
   );
@@ -121,7 +118,7 @@ it("keeps decisions reachable and does not collapse an expanded rollup on routin
   expect(renderer.root.findAllByType("li")).toHaveLength(4);
   expect(renderer.root.findAllByType("article")).toHaveLength(1);
 });
-it("keeps routine progress compact while typing, but shows a hold immediately", async () => {
+it("keeps routine progress compact while typing, and prioritizes a hold on the line", async () => {
   const view = (kind: string) => (
     <QuietThread
       state={{
@@ -131,9 +128,7 @@ it("keeps routine progress compact while typing, but shows a hold immediately", 
           { id: "x", projectId: "p", statusId: "release", updatedAt: at, text: "Release", kind },
         ],
       }}
-      timeline={quietTimeline(state, [], [])}
       conversation
-      openThread={() => {}}
       openDecision={() => {}}
     />
   );
@@ -142,7 +137,7 @@ it("keeps routine progress compact while typing, but shows a hold immediately", 
   });
   expect(renderer.root.findAllByType("article")).toHaveLength(0);
   await act(() => renderer.update(view("hold")));
-  expect(renderer.root.findAllByType("article")).toHaveLength(1);
+  expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Release");
 });
 
 it("keeps waiting-only Assistant threads silent and never renders raw Assistant activity", async () => {
@@ -156,10 +151,8 @@ it("keeps waiting-only Assistant threads silent and never renders raw Assistant 
         ],
         items: [{ id: "i", projectId: "p", statusId: "s", updatedAt: at, text: "Review", kind }],
       }}
-      timeline={quietTimeline(state, [], [])}
       conversation
       projectName={() => "Project"}
-      openThread={() => {}}
       openDecision={() => {}}
     />
   );
@@ -193,10 +186,8 @@ it("distinguishes coordinator revisions and keeps only history when the Assistan
         history: [prior],
         items: [{ ...item, kind: assistant ? "waiting" : "hold" }],
       }}
-      timeline={quietTimeline(state, [], [])}
       conversation
       {...(assistant ? { projectName: () => "Site" } : {})}
-      openThread={() => {}}
       openDecision={() => {}}
     />
   );
@@ -204,13 +195,9 @@ it("distinguishes coordinator revisions and keeps only history when the Assistan
     renderer = create(view(false));
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Review");
-  const button = renderer.root
-    .findAllByType("button")
-    .find((b) => b.children.includes("Revision history"));
-  await act(() => button?.props.onClick());
-  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
-  await act(() => renderer.update(view(true)));
-  expect(renderer.root.findAllByType("button")).toHaveLength(1);
-  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Site · Review");
-  expect(JSON.stringify(renderer.toJSON())).not.toContain("waiting");
+  await act(()=>renderer.root.findAllByType("button")[0]!.props.onClick());
+ await act(()=>renderer.root.findByProps({"aria-label":"Earlier version"}).props.onClick());
+ expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
+ await act(()=>renderer.update(view(true)));
+ expect(renderer.toJSON()).toBeNull();
 });

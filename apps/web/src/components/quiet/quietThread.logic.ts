@@ -1,4 +1,4 @@
-import { quietMessageGroups, quietStopList, quietItemLabel } from "@t3tools/contracts";
+import { quietMessageGroups, TurnId, quietLine, quietFold, quietIntervals } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
@@ -22,32 +22,62 @@ export function quietTimeline(
   state: QuietThreadState | undefined,
   messages: readonly ChatMessage[],
   work: readonly WorkLogEntry[],
+  assistant=false,
 ) {
   const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
-  const details: WorkLogEntry[] = [];
-  if (!state) return { messages, work, hidden, details, automated };
-  const entries = work.filter((entry) => {
-    if (
-      !entry.turnId ||
-      !automated.has(entry.turnId) ||
-      entry.tone === "error" ||
-      !/^(tool|task)\.(started|updated|completed|progress)$/.test(entry.sourceActivityKind ?? "") ||
-      entry.requestKind ||
-      entry.questionAnswer ||
-      entry.assistantCard ||
-      entry.sourceActivityKind?.endsWith(".requested")
-    )
-      return true;
-    details.push(entry);
-    return false;
-  });
-  return {
-    messages: hidden.length ? visible : messages,
-    work: details.length ? entries : work,
-    hidden,
-    details,
-    automated,
-  };
+  if (!state) return { messages, work, hidden, automated, tail:[],lastSend:undefined };
+  const normal=work.filter(e=>!e.turnId || !automated.has(e.turnId) || (!assistant && (e.tone==="error" || e.sourceActivityKind?.startsWith("approval."))));
+  if(assistant)return {messages:visible,work:normal,hidden:[],automated,tail:[],lastSend:undefined};
+
+  // Provider commands already carry their own lifecycle and call identity. Never
+  // attach another command's output by label, time proximity or shared turn.
+  const receipts: WorkLogEntry[] = [];
+  const remaining = new Map<string, ChatMessage>(hidden.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  for (const event of state.activity) {
+    if (event.action==="Direct steer" || seen.has(event.id)) continue;
+    seen.add(event.id);
+    // Scoped reports retain the original message id as the event id.
+    const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);
+    const message = messageId ? remaining.get(messageId) : undefined;
+    if (message) remaining.delete(message.id);
+    const threadId =
+      event.threadId ?? (message?.source?.kind === "agent" ? message.source.threadId : undefined);
+    const result = message?.text || event.result;
+    receipts.push({
+      id: "quiet:event:" + event.id,
+      createdAt: message?.createdAt ?? event.at,
+      turnId: message?.turnId ?? (event.turnId ? TurnId.make(event.turnId) : null),
+      tone: "tool",
+      label: event.source + " · " + event.action,
+      detail: result ? event.at + "\n" + result : event.at,
+      quietReceipt: threadId ? { threadId } : {},
+    });
+  }
+  for (const message of remaining.values()) {
+    const source = message.source?.kind === "agent" ? message.source : undefined;
+    receipts.push({
+      id: "quiet:message:" + message.id,
+      createdAt: message.createdAt,
+      turnId: message.turnId ?? null,
+      tone: "tool",
+      label: source
+        ? (source.threadTitle ?? "Agent") + " · Reported"
+        : message.role === "reasoning"
+          ? "Thought"
+          : "Assistant update",
+      detail: message.createdAt + "\n" + message.text,
+      quietReceipt: source?.threadId ? { threadId: source.threadId } : {},
+    });
+  }
+  const rows=[...work.filter(e=>e.turnId && automated.has(e.turnId) && e.tone!=="error" && !e.sourceActivityKind?.startsWith("approval.")),...receipts].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)).slice(-200);
+ const {before,tail,lastSend}=quietIntervals(visible,rows);
+ const folded:WorkLogEntry[]=[];
+ for(const [id,entries] of before){
+ const events=state.activity.filter(e=>e.action!=="Direct steer" && e.at>=entries[0]!.createdAt && e.at<=entries.at(-1)!.createdAt);
+ folded.push({id:"quiet:before:"+id,createdAt:entries[0]!.createdAt,turnId:null,tone:"tool",label:events.length?quietFold(events):"Coordinated work",quietReceipt:{entries}});
+ }
+ return {messages:visible,work:folded.length?[...normal,...folded].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)):normal,hidden,automated,tail,lastSend};
 }
 
 export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target: QuietDecision) {
@@ -73,19 +103,5 @@ export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target
 }
 
 export function quietPreview(state: QuietThreadState) {
-  const stop = quietStopList(state).stops[0];
-  if (stop) return quietItemLabel(stop);
-  const previous = state.history.at(-1);
-  const question = state.decisions.find(
-    (d) => !previous?.decisions.some((old) => old.id === d.id && old.version === d.version),
-  );
-  const changed = state.items.find(
-    (item) =>
-      !previous?.items.some(
-        (old) => old.id === item.id && old.text === item.text && old.kind === item.kind,
-      ),
-  );
-  return (
-    question?.question ?? changed?.text ?? state.decisions[0]?.question ?? state.items[0]?.text
-  );
+  return quietLine(state)?.text;
 }

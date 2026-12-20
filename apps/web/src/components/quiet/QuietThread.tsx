@@ -2,12 +2,12 @@ import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
 import {
   quietRevisionText,
-  quietHasStopHistory,
+  quietLine, quietVersions,
   quietVisibleItemLabel,
   quietStopList,
 } from "@t3tools/contracts";
 import {
-  ChevronDownIcon,
+  ChevronDownIcon, ChevronLeftIcon, ClockIcon, MessageCircleIcon, CheckIcon,
   ChevronRightIcon,
   QuestionsIcon,
   ProblemIcon,
@@ -33,86 +33,15 @@ function timestamp(value: string) {
 
 interface QuietProps {
   state: QuietThreadState;
-  timeline: ReturnType<typeof quietTimeline>;
   conversation: boolean;
   draftRevision?: number | undefined;
   projectName?: ((id: string) => string) | undefined;
   now?: number;
   ownerAction?: (item: QuietSummaryItem) => (() => void) | undefined;
-  openThread: (id: string) => void;
+  timeline?: ReturnType<typeof quietTimeline>;
+  renderRows?: (entries:ReturnType<typeof quietTimeline>["tail"])=>ReactNode;
   openDecision: (target: QuietDecision, order: readonly QuietDecision[]) => void;
   onRead?: (revision: number) => void;
-}
-
-function Activity({ state, timeline, openThread }: QuietProps) {
-  const [expanded, setExpanded] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
-  const active = state.activeCount > 0;
-  const last = state.activity.at(-1);
-  if (!active && !last && !timeline.hidden.length && !timeline.details.length) return null;
-  return (
-    <details
-      className="mb-4 text-sm text-(--text-3)"
-      onToggle={(e) => setExpanded(e.currentTarget.open)}
-    >
-      <summary className="w-fit cursor-pointer">
-        <span className={active ? "text-shimmer" : undefined}>
-          {active ? "Coordinating work" : "Activity"}
-        </span>
-        {active && <span className="ms-2 text-xs">{state.activeCount} active</span>}
-      </summary>
-      {expanded && (
-        <div
-          className="mt-2 max-h-72 overflow-auto overscroll-contain rounded-lg bg-(--surface-2) px-3 py-2 text-(--text-2)"
-          tabIndex={0}
-          role="region"
-          aria-label="Work activity"
-        >
-          {last && <p>Last confirmed activity {timestamp(last.at)}</p>}
-          <ol className="space-y-2">
-            {state.activity.map((event) => (
-              <li key={event.id}>
-                {timestamp(event.at)} · {event.source} · {event.action}
-                {event.result && <p className="whitespace-pre-wrap">{event.result}</p>}
-                {event.threadId && (
-                  <button
-                    type="button"
-                    className="cursor-pointer underline"
-                    onClick={() => {
-                      if (event.threadId) openThread(event.threadId);
-                    }}
-                  >
-                    View thread
-                  </button>
-                )}
-              </li>
-            ))}
-          </ol>
-          {(timeline.hidden.length > 0 || timeline.details.length > 0) && (
-            <details className="mt-2" onToggle={(e) => setShowRaw(e.currentTarget.open)}>
-              <summary className="cursor-pointer">Conversation details</summary>
-              {showRaw &&
-                timeline.hidden.map((message) => (
-                  <p key={message.id} className="mt-2 whitespace-pre-wrap">
-                    {timestamp(message.createdAt)} ·{" "}
-                    {message.source?.kind === "agent"
-                      ? (message.source.threadTitle ?? "Agent")
-                      : message.role}{" "}
-                    · {message.text}
-                  </p>
-                ))}
-              {showRaw &&
-                timeline.details.map((entry) => (
-                  <p key={entry.id} className="mt-2 whitespace-pre-wrap">
-                    {timestamp(entry.createdAt)} · {entry.label} {entry.detail ?? entry.command}
-                  </p>
-                ))}
-            </details>
-          )}
-        </div>
-      )}
-    </details>
-  );
 }
 
 function urgent(item: QuietRevision["items"][number]) {
@@ -186,6 +115,7 @@ function Revision({
       )}
       {items.map((item) => (
         <p key={item.id} className="mt-3 first:mt-0">
+          {!projectName && item.title && item.title!==item.text && <strong className="block font-semibold">{item.title}</strong>}
           {projectName
             ? quietRevisionText(
                 { kind: item.kind, text: item.title ?? item.text },
@@ -346,8 +276,10 @@ function StopList({
     if (delta > 0) region.scrollTop += delta;
   }, [all]);
   if (!list.line) return null;
-  const lead = list.stops[0];
-  const Glyph = lead?.kind === "risk" ? TriangleAlertIcon : lead ? ProblemIcon : QuestionsIcon;
+  const line=quietLine(state,true,now);
+  if(!line)return null;
+  const lead = list.stops.find(item=>line.text.includes(item.title??item.text));
+  const Glyph = line.icon==="risk"?TriangleAlertIcon:line.icon==="question"?QuestionsIcon:ProblemIcon;
   const openLead = open && lead ? ownerAction?.(lead) : undefined;
   const name = (item: QuietDecision | QuietRevision["items"][number]) =>
     item.projectTitle ?? projectName?.(item.projectId);
@@ -385,14 +317,14 @@ function StopList({
       <button
         type="button"
         aria-expanded={open}
-        aria-label={list.accessibleLine}
+        aria-label={line.text}
         onClick={() => setOpen(!open)}
         className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
       >
-        <Glyph aria-hidden className="size-4 shrink-0" />
+        <Glyph aria-hidden className={line.alarm?"size-4 shrink-0 text-(--bad)":"size-4 shrink-0"} />
         <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
-          {list.line}
-        </span>
+          {line.text}
+        </span>{line.unread && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"/>}
         <Icon aria-hidden className="size-4 shrink-0" />
       </button>
       {open && (
@@ -420,7 +352,7 @@ function StopList({
               )}
             </div>
           )}
-          {list.stops.slice(1).map(itemRow)}
+          {list.stops.filter(i=>i!==lead).map(itemRow)}
           {!!list.need && (
             <h3 className="text-[13px] text-(--text-2)">
               Need you <span className="text-(--text-3)">{list.need}</span>
@@ -483,20 +415,20 @@ function StopList({
 }
 
 export function QuietThread(props: QuietProps) {
-  const { state, conversation, onRead } = props;
-  const [revealed, setRevealed] = useState<number | null>(null);
-  const [history, setHistory] = useState(false);
-  const content = useRef<HTMLElement>(null);
-  const hasUpdate = state.decisions.length + state.items.length + state.history.length > 0;
-  const unread = state.revision > state.readRevision;
-  const assistant = !!props.projectName;
-  const compact =
-    !assistant &&
-    conversation &&
-    unread &&
-    revealed !== state.revision &&
-    !state.decisions.length &&
-    !state.items.some(urgent);
+  const {state,onRead,timeline}=props;
+ const assistant=!!props.projectName;
+ const [open,setOpen]=useState(false);
+ const [selected,setSelected]=useState<number>();
+ const versions=useMemo(()=>quietVersions(state),[state]);
+ const snapshot=versions.find(v=>v.revision===selected)??state;
+ const index=versions.indexOf(snapshot);
+ const latest=snapshot===state;
+ const content=useRef<HTMLElement>(null);
+ const unread=state.revision>state.readRevision;
+ const line=quietLine(state,assistant,props.now);
+ const start=state.activity.find(e=>e.action!=="Direct steer")?.at??versions[0]!.updatedAt;
+ const compact=!assistant && !open && (props.conversation || !!(timeline?.lastSend && timeline.lastSend>=start));
+ const hasUpdate=!!line || (!assistant && !!timeline?.tail.length);
   useEffect(() => {
     const element = content.current;
     if (
@@ -526,83 +458,29 @@ export function QuietThread(props: QuietProps) {
       document.removeEventListener("visibilitychange", read);
     };
   }, [onRead, unread, compact, hasUpdate, state.revision]);
-  const revisions = useMemo(
-    () => (history ? state.history.filter((r) => r.revision !== state.revision).toReversed() : []),
-    [history, state.history, state.revision],
-  );
-  const historyControls = (
-    <>
-      <div className="mt-2 flex gap-3 text-xs text-(--text-3)">
-        {!assistant && <span>Updated {timestamp(state.updatedAt)}</span>}
-        {state.history.length > 0 && (
-          <button
-            type="button"
-            aria-expanded={history}
-            className="cursor-pointer hover:underline"
-            onClick={() => setHistory(!history)}
-          >
-            Revision history
-          </button>
-        )}
-      </div>
-      {revisions.map((snapshot) => (
-        <details className="mt-2 text-sm" key={snapshot.revision}>
-          <summary className="cursor-pointer">
-            Revision {snapshot.revision} · {timestamp(snapshot.updatedAt)}
-          </summary>
-          <Revision snapshot={snapshot} projectName={props.projectName} />
-        </details>
-      ))}
-    </>
-  );
-  const assistantLine = assistant ? quietStopList(state).accessibleLine : undefined;
-  if (
-    assistantLine === "" &&
-    !quietHasStopHistory(state) &&
-    (props.draftRevision === undefined || props.draftRevision === state.revision)
-  )
-    return null;
-  return (
-    <div className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)">
-      {!assistant && <Activity {...props} />}
-      <span className="sr-only" role="status">
-        {unread && hasUpdate
-          ? (assistantLine ?? `Update ${state.revision}, ${state.decisions.length} decisions`)
-          : ""}
-      </span>
-      {props.draftRevision !== undefined && props.draftRevision !== state.revision && (
-        <p role="status" className="mb-2 text-sm text-(--text-2)">
-          Updated while you were typing. Numbered replies refer to revision {props.draftRevision}.
-        </p>
-      )}
-      {hasUpdate &&
-        (compact ? (
-          <button
-            type="button"
-            className="cursor-pointer text-sm text-(--text-2) hover:underline"
-            onClick={() => setRevealed(state.revision)}
-          >
-            Update ready · {timestamp(state.updatedAt)}
-          </button>
-        ) : (
-          <article aria-label="Work summary" ref={content}>
-            {assistant ? (
-              <StopList {...props}>{historyControls}</StopList>
-            ) : (
-              <>
-                {state.decisions.length === 0 && state.items.length === 0 && (
-                  <p className="text-sm text-(--text-2)">Previous update</p>
-                )}
-                <Revision
-                  snapshot={state}
-                  projectName={props.projectName}
-                  openDecision={props.openDecision}
-                />
-              </>
-            )}
-            {!assistantLine && historyControls}
-          </article>
-        ))}
-    </div>
-  );
+ if(!hasUpdate && props.draftRevision===undefined)return null;
+ const rows=timeline?.tail.filter(e=>latest || e.createdAt<=snapshot.updatedAt)??[];
+ const pager=versions.length>1 && <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
+ <button type="button" className="grid size-7 place-items-center disabled:opacity-40" aria-label="Earlier version" disabled={!index} onClick={()=>setSelected(versions[index-1]?.revision)}><ChevronLeftIcon className="size-3.5"/></button>
+ <span aria-live="polite">{timestamp(snapshot.updatedAt)} · {index+1} of {versions.length}</span>
+ <button type="button" className="grid size-7 place-items-center disabled:opacity-40" aria-label="Later version" disabled={latest} onClick={()=>setSelected(index+2===versions.length?undefined:versions[index+1]?.revision)}><ChevronRightIcon className="size-3.5"/></button>
+ </div>;
+ const Glyph=line?.icon==="risk"?TriangleAlertIcon:line?.icon==="question"?QuestionsIcon:line?.icon==="running"?MessageCircleIcon:line?.icon==="update"?CheckIcon:line?.icon==="waiting"||line?.icon==="delay"?ClockIcon:ProblemIcon;
+ const summary={...snapshot,items:snapshot.items.filter(i=>!i.id.startsWith("handoff:") || i.kind==="failed")};
+ return <section ref={content} className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)">
+ {props.draftRevision!==undefined && props.draftRevision!==state.revision && <p role="status" className="mb-2 text-sm text-(--text-2)">Numbered replies refer to revision {props.draftRevision}.</p>}
+ {assistant ? <StopList {...props}>{!latest && <Revision snapshot={snapshot} projectName={props.projectName}/>}{pager}</StopList>:<>
+ <button type="button" aria-expanded={open} onClick={()=>{setOpen(!open);setSelected(undefined)}} className={`flex min-h-7 max-w-full items-center gap-2 text-start text-sm ${line?.ink?"text-(--text)":"text-(--text-3)"}`}>
+ <Glyph aria-hidden className={line?.alarm?"size-4 shrink-0 text-(--bad)":"size-4 shrink-0"}/>
+ <span aria-live="polite" className={`${open?"":"truncate"} ${line?.icon==="running"?"text-shimmer":""}`}>{line?.text??"Coordinated work"}</span>
+ {line?.unread && <span aria-label="Unread" className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"/>}
+ <ChevronRightIcon aria-hidden className={open?"size-[13px] shrink-0 rotate-90":"size-[13px] shrink-0"}/>
+ </button>
+ {!compact && (summary.items.length>0 || summary.decisions.length>0 || open) && <article aria-label="Work summary" className={latest?"mt-2":"mt-2 text-(--text-2)"}>
+ <Revision snapshot={summary} projectName={undefined} {...(latest?{openDecision:props.openDecision}:{})}/>
+ {open && pager}
+ </article>}
+ {open && rows.length>0 && props.renderRows?.(rows)}
+ </>}
+ </section>
 }

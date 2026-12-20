@@ -436,7 +436,7 @@ import { createPageScrollController, type PageScrollKey } from "./chat/pageScrol
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
-import { MessagesTimeline } from "./chat/MessagesTimeline";
+import { MessagesTimeline, QuietRows } from "./chat/MessagesTimeline";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
@@ -3633,21 +3633,16 @@ export default function ChatView(props: ChatViewProps) {
   );
   const draftRevision = useQuietDraft(activeThreadKey, quiet, composerHasUnsentContent);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
+  const quietAssistant=activeProject?.assistant?.scope==="global" || !!globalAssistantChrome;
   const quietView = useMemo(
-    () => quietTimeline(quiet, channelMessages, workLogEntries),
-    [quiet, channelMessages, workLogEntries],
+    () => quietTimeline(quiet, channelMessages, workLogEntries,quietAssistant),
+    [quiet, channelMessages, workLogEntries, quietAssistant],
   );
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
   const hasQuietFooter =
     quiet &&
-    (quiet.activeCount ||
-      quiet.activity.length ||
-      quiet.items.length ||
-      quiet.history.length ||
-      quiet.decisions.length ||
-      quietView.hidden.length ||
-      quietView.details.length);
+    (quietView.tail.length || quiet.activeCount || quiet.items.length || quiet.history.length || quiet.decisions.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -10762,9 +10757,10 @@ export default function ChatView(props: ChatViewProps) {
                           return () => openLinkedThread(ref);
                         }}
                         timeline={quietView}
+                        renderRows={entries=><QuietRows entries={entries}/>}
                         conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={
-                          globalAssistantChrome
+                          quietAssistant
                             ? (id) =>
                                 allProjects.find(
                                   (project) =>
@@ -10772,11 +10768,6 @@ export default function ChatView(props: ChatViewProps) {
                                     project.environmentId === activeThreadRef.environmentId,
                                 )?.title ?? "Project"
                             : undefined
-                        }
-                        openThread={(id) =>
-                          openLinkedThread(
-                            scopeThreadRef(activeThreadRef.environmentId, ThreadId.make(id)),
-                          )
                         }
                         openDecision={(target, order) => {
                           requestDecision({ threadKey: activeThreadKey, target, order });
@@ -10889,7 +10880,7 @@ export default function ChatView(props: ChatViewProps) {
                     data-chat-scroll-caret="true"
                     aria-label={
                       unreadQuietUpdate
-                        ? "Update ready, scroll to summary"
+                        ? "New update, scroll to end"
                         : scrollCaretHasNewMessages
                           ? "New messages, scroll to end"
                           : "Scroll to end"

@@ -81,6 +81,7 @@ export function quietStatus(
           projectId,
           statusId,
           version: d.openedAt,
+          ...(d.blocking ? { blocking: true } : {}),
           openedAt: d.openedAt,
           question: d.question,
           recommendation: d.recommendation,
@@ -123,7 +124,7 @@ export function quietStatus(
         });
         continue;
       }
-      if (kind === "decide" || kind === "queued") continue;
+      if (kind === "decide" || (global && kind === "queued")) continue;
       if (kind === "done" && !previouslyVisible.has(id) && !changed.has(id)) continue;
       if (global && kind !== "your-move" && kind !== "waiting") continue;
       const itemKind = kind === "waiting" ? (row.signal ?? kind) : kind;

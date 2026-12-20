@@ -98,11 +98,67 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline(quietState("coordinator", state), messages, work);
     expect(view.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
     expect(view.hidden.map((m) => m.id)).toEqual(["request", "routine"]);
-    expect(view.work.map((e) => e.id)).toEqual(["permission", "failure"]);
-    expect(view.details.map((e) => e.id)).toEqual(["receipt"]);
+    expect(view.work).toEqual(work.slice(1));
+    expect(view.tail.slice(1).map((e) => e.id)).toEqual([
+      "quiet:event:auto",
+      "quiet:message:request",
+      "quiet:message:routine",
+    ]);
     expect(messages).toHaveLength(5);
   });
-  it("keeps a reply to a person who steers an automated turn", () => {
+  it("keeps overlapping same-label commands separate and joins only exact reports after reload", () => {
+    const commands = ["first", "second", "later"].map((id, index) => ({
+      id,
+      label: "Running ssh",
+      command: "ssh " + id,
+      detail: id + " result",
+      tone: "tool" as const,
+      createdAt: new Date(Date.parse(at) + index * 1000).toISOString(),
+      turnId: TurnId.make(index === 2 ? "later" : "auto"),
+    }));
+    const report = {
+      id: "report",
+      source: "Agent",
+      action: "Reported",
+      at,
+      messageId: "request",
+      result: "Nothing",
+    };
+    const snapshot = {
+      ...state,
+      activity: [
+        ...state.activity,
+        report,
+        report,
+        { id: "unrelated", source: "Other", action: "Reported", at, result: "Independent" },
+      ],
+    };
+    const view = quietTimeline(snapshot, messages, commands);
+    expect(view.tail.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
+    expect([...view.tail,...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
+    expect(view.tail.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
+    expect(view.tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe(
+      "worker",
+    );
+    expect(view.tail.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
+    expect(
+      quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(commands))
+        .work,
+    ).toEqual(view.work);
+  });
+  it("never rebuilds Assistant reports or automated commands",()=>{
+ const result=quietTimeline(state,messages,work,true);
+ expect(result.hidden).toEqual([]);
+ expect(result.tail).toEqual([]);
+ expect(result.work).toEqual([]);
+ expect(result.messages.map(m=>m.id)).toEqual(["person","reply","unknown"]);
+ });
+ it("freezes completed work once before a direct send",()=>{
+ const result=quietTimeline(state,[...messages.slice(0,2),{...messages[2]!,createdAt:"2026-12-19T22:46:00.000Z"}],work);
+ expect(result.work.filter(e=>e.quietReceipt?.entries)).toHaveLength(1);
+ expect(result.tail).toEqual([]);
+ });
+ it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
   });

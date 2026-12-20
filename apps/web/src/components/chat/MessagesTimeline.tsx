@@ -29,6 +29,7 @@ import {
   type ScopedThreadRef,
   type ServerProviderSkill,
   type ToolActivityIcon,
+  ThreadId,
   type TurnId,
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
@@ -4561,11 +4562,7 @@ function buildToolCallExpandedBody(
   }
   const command = workEntry.command?.trim();
   const raw = workEntryRawCommand(workEntry);
-  if (command === visibleLabel.trim()) {
-    seen.add(command);
-  } else {
-    addBlock(raw ?? command);
-  }
+  addBlock(raw ?? command);
   const detail = workEntry.detail?.trim();
   if (detail !== viewedImagePath?.trim()) {
     addBlock(detail);
@@ -4587,7 +4584,7 @@ function buildToolCallExpandedBody(
   if (changedFiles.length > 0) {
     addBlock([...new Set(changedFiles)].join("\n"));
   }
-  return blocks.length > 0 ? blocks.join("\n\n") : null;
+  return blocks.length > 0 ? blocks.join("\n\n") : command || detail || null;
 }
 
 const toolCallExpandedBodyClassName =
@@ -4796,6 +4793,13 @@ function AgentSpawnMemberRow({
   );
 }
 
+export function QuietRows({entries}:{entries: readonly TimelineWorkEntry[]}) {
+ return <div role="region" aria-label="Work history" tabIndex={0} className="max-h-[min(340px,45dvh)] overflow-auto overscroll-contain">{entries.map(entry=><PlainWorkEntryRow key={entry.id} workEntry={entry} workspaceRoot={undefined} isExpandedToolGroupEntry />)}</div>
+}
+function FoldedQuietRows({entry}:{entry:TimelineWorkEntry}){
+ const [open,setOpen]=useState(false);
+ return <><button type="button" className="flex items-center gap-2 text-sm text-(--text-3)" aria-expanded={open} onClick={()=>setOpen(!open)}>{entry.label}<ChevronRightIcon aria-hidden className={open?"size-3 rotate-90":"size-3"} /></button>{open && <QuietRows entries={entry.quietReceipt!.entries!}/>}</>
+}
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   workEntry: TimelineWorkEntry;
   workspaceRoot: string | undefined;
@@ -4804,6 +4808,7 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   onToggleEntry?: ((collapsed: boolean) => void) | undefined;
 }) {
   const { workEntry, workspaceRoot, isExpandedToolGroupEntry, displayLabel } = props;
+  if(workEntry.quietReceipt?.entries)return <FoldedQuietRows entry={workEntry}/>;
   if (workEntry.assistantCard !== undefined) {
     return <AssistantTimelineCard workEntry={workEntry} />;
   }
@@ -5083,6 +5088,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   const accessibleDisplayText = showFailedIndicator
     ? `${accessiblePreview}, tool call failed`
     : accessiblePreview;
+  const receiptThread = workEntry.quietReceipt?.threadId;
   const rowToggleProps = canExpand
     ? {
         role: "button" as const,
@@ -5091,6 +5097,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
         "aria-expanded": expanded,
         onClick: toggleExpanded,
         onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             toggleExpanded();
@@ -5232,6 +5239,15 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           onPointerDown={stopRowToggle}
         >
           <pre className={toolCallExpandedBodyClassName}>{expandedBody}</pre>
+          {receiptThread && assistantTimeline?.projectThreadTitle(ThreadId.make(receiptThread)) && (
+            <button
+              type="button"
+              className="cursor-pointer underline"
+              onClick={() => assistantTimeline.onOpenThread(ThreadId.make(receiptThread))}
+            >
+              View thread
+            </button>
+          )}
         </div>
       ) : null}
     </div>
