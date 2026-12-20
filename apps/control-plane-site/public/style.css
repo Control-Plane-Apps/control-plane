@@ -474,7 +474,7 @@ footer nav a {
     order: -1;
   }
   .badge img {
-    width: auto;
+    width: calc(3 * var(--action-height));
     height: var(--action-height);
   }
   .actions .primary {
