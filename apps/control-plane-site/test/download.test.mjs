@@ -65,7 +65,7 @@ NodeTest.test("rejects URLs outside the exact release asset paths", async () => 
     await handler({ method: "HEAD" }, res);
     NodeAssert.equal(
       res.headers.get("Location"),
-      "https://github.com/Control-Plane-Apps/control-plane/releases/latest",
+      "https://github.com/hometrace-apps/control-plane/releases/latest",
       invalid,
     );
     NodeAssert.equal(res.headers.get("Cache-Control"), "no-store");
@@ -82,7 +82,7 @@ NodeTest.test("falls back to releases without caching an API failure", async () 
 
   NodeAssert.equal(
     res.headers.get("Location"),
-    "https://github.com/Control-Plane-Apps/control-plane/releases/latest",
+    "https://github.com/hometrace-apps/control-plane/releases/latest",
   );
   NodeAssert.equal(res.headers.get("Cache-Control"), "no-store");
 });

@@ -23,6 +23,6 @@ test("no page links to Support in its navigation", async () => {
 
 test("the docs page sends people to GitHub Issues, not an email address", async () => {
   const docs = await read("docs.html");
-  assert.match(docs, /href="https:\/\/github\.com\/Control-Plane-Apps\/control-plane\/issues"/);
+  assert.match(docs, /href="https:\/\/github\.com\/hometrace-apps\/control-plane\/issues"/);
   assert.doesNotMatch(docs, /mailto:/);
 });

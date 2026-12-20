@@ -47,7 +47,7 @@ describe("isSignInPage", () => {
   });
 
   it.each([
-    "https://github.com/Control-Plane-Apps/control-plane/pull/12",
+    "https://github.com/hometrace-apps/control-plane/pull/12",
     "https://dashboard.stripe.com/products",
     "http://localhost:3000/inspections",
     "https://vercel.com/hometrace/previews",
@@ -66,7 +66,7 @@ describe("recentRows", () => {
     const rows = recentRows([
       { url: "https://github.com/login/oauth/authorize?client_id=x", lastVisitedAt: 3 },
       {
-        url: "https://www.github.com/Control-Plane-Apps/control-plane/pull/12?tab=files",
+        url: "https://www.github.com/hometrace-apps/control-plane/pull/12?tab=files",
         lastVisitedAt: 2,
         title: "Assistant schedules on the Mac mini",
       },
@@ -75,7 +75,7 @@ describe("recentRows", () => {
     ]);
     expect(rows).toEqual([
       {
-        url: "https://www.github.com/Control-Plane-Apps/control-plane/pull/12?tab=files",
+        url: "https://www.github.com/hometrace-apps/control-plane/pull/12?tab=files",
         name: "Assistant schedules on the Mac mini",
         domain: "github.com",
       },

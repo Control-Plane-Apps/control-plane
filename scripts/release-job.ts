@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Put a Scope in scope.json under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION.
+// Put a Scope in scope.json under ~/.control-plane-releases/hometrace-apps/control-plane/VERSION.
 // Run from the approved checkout with node scripts/release-job.ts run DIRECTORY.
 // Capacity and deferred host waits resume automatically. Rerun after a restart.
 // Pause or stop from another process. Remove HOLD to resume a pause. Stop is terminal.
@@ -345,7 +345,7 @@ if (import.meta.main) {
         )
     )
       throw Error(
-        "Use the shared publication directory under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION",
+        "Use the shared publication directory under ~/.control-plane-releases/hometrace-apps/control-plane/VERSION",
       );
     await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForRelease);
   } else

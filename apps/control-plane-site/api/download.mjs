@@ -1,6 +1,6 @@
-const RELEASES_URL = "https://github.com/Control-Plane-Apps/control-plane/releases/latest";
+const RELEASES_URL = "https://github.com/hometrace-apps/control-plane/releases/latest";
 const LATEST_RELEASE_API =
-  "https://api.github.com/repos/Control-Plane-Apps/control-plane/releases/latest";
+  "https://api.github.com/repos/hometrace-apps/control-plane/releases/latest";
 
 function isMacDownload(asset) {
   if (typeof asset?.name !== "string") return false;

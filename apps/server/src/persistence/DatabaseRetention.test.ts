@@ -1648,9 +1648,9 @@ describe("DatabaseRetention", () => {
           VALUES (
             't-pr-1',
             'github.com',
-            'Control-Plane-Apps/control-plane',
+            'hometrace-apps/control-plane',
             1234,
-            'https://github.com/Control-Plane-Apps/control-plane/pull/1234',
+            'https://github.com/hometrace-apps/control-plane/pull/1234',
             'manual',
             ${oldIso},
             ${encodeJson({ title: "Database retention compaction", state: "open" })},
@@ -1679,9 +1679,9 @@ describe("DatabaseRetention", () => {
         expect(parsed).toEqual([
           {
             host: "github.com",
-            repository: "Control-Plane-Apps/control-plane",
+            repository: "hometrace-apps/control-plane",
             number: 1234,
-            url: "https://github.com/Control-Plane-Apps/control-plane/pull/1234",
+            url: "https://github.com/hometrace-apps/control-plane/pull/1234",
             source: "manual",
             linkedAt: oldIso,
             title: "Database retention compaction",
