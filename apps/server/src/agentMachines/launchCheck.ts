@@ -120,21 +120,6 @@ export type LaunchDecision =
 
 const gb = (bytes: number) => (bytes / GiB).toFixed(1).replace(/\.0$/, "") + " GB";
 
-const linuxMargin = makeLinuxMargin();
-export function withLinuxMargin(memory: HostMemory, at: number): HostMemory {
-  return {
-    ...memory,
-    linuxMarginBytes: linuxMargin(
-      at,
-      memory.availableBytes,
-      cushionBytes("linux", memory.totalBytes),
-      memory.linuxSample?.incompleteMemory === true ||
-        memory.pressure !== "normal" ||
-        memory.swapBytesPerSecond >= SWAP_BYTES_PER_SECOND,
-    ),
-  };
-}
-
 export const hostMargin = (memory: HostMemory) =>
   (memory.kind === "linux" ? memory.linuxMarginBytes : undefined) ??
   cushionBytes(memory.kind, memory.totalBytes);
@@ -212,9 +197,9 @@ export function parsePsi(text: string) {
   return { some: avg10("some"), full: avg10("full") };
 }
 
-export function psiPressure(psi: { some: number; full: number }): Pressure {
-  if (psi.full > PSI_FULL_LIMIT) return "critical";
-  if (psi.some > PSI_SOME_LIMIT) return "warn";
+export function psiPressure(psi: { some: number | null; full: number | null }): Pressure {
+  if (psi.full !== null && psi.full > PSI_FULL_LIMIT) return "critical";
+  if (psi.some !== null && psi.some > PSI_SOME_LIMIT) return "warn";
   return "normal";
 }
 
@@ -232,11 +217,11 @@ function groupMemory(groups: LinuxSample["cgroups"]) {
     | { readonly limitBytes: number; readonly headroomBytes: number; readonly spare: number }
     | undefined;
   for (const { path, limitBytes, headroomBytes, someAvg10: some, fullAvg10: full } of groups) {
-    if (some !== null && full !== null) {
+    if (some !== null || full !== null) {
       const level = psiPressure({ some, full });
       if (pressureDetail === undefined || severity[level] > severity[pressure]) {
         pressure = level;
-        pressureDetail = `${path} PSI some ${some}%, full ${full}%`;
+        pressureDetail = `${path} PSI some ${some === null ? "unknown" : some + "%"}, full ${full === null ? "unknown" : full + "%"}`;
       }
     }
     if (limitBytes === null || headroomBytes === null) continue;
@@ -305,17 +290,21 @@ export type SwapSampler = ReturnType<typeof makeSwapSampler>;
 
 const linuxSwap = makeSwapSampler();
 const macSwap = makeSwapSampler();
-
 const sampleLinux = makeLinuxSampler();
 
 export async function readLinux(
   read: (path: string) => Promise<string> = readText,
   swap: SwapSampler = linuxSwap,
 ): Promise<HostMemory> {
-  const collect = read === readText ? sampleLinux : makeLinuxSampler({ read });
+  return collectLinux(read === readText ? sampleLinux : makeLinuxSampler({ read }), swap);
+}
+
+async function collectLinux(collect: ReturnType<typeof makeLinuxSampler>, swap: SwapSampler) {
+  let incomplete = false;
   const { sample, bytesPerSecond } = await swap(
     () => collect(),
     (reading) => {
+      incomplete ||= reading.incompleteMemory || reading.incompleteCounters;
       if (reading.swapPages === null) throw new Error("Linux swap counters unavailable");
       return reading.swapPages * 4096;
     },
@@ -326,8 +315,8 @@ export async function readLinux(
     availableBytes: sample.availableMemoryBytes,
     ...groupMemory(sample.cgroups),
     swapBytesPerSecond: bytesPerSecond,
-    linuxSample: sample,
-  };
+    linuxSample: { ...sample, incompleteInterval: incomplete || sample.incompleteInterval },
+  } satisfies HostMemory;
 }
 
 // ---- macOS readers ----
@@ -406,17 +395,42 @@ export async function readMac(
   };
 }
 
+export function makeLinuxHostReader(collect = makeLinuxSampler(), swap = makeSwapSampler()) {
+  let margin = makeLinuxMargin();
+  let pending: Promise<HostMemory> | undefined;
+  return () => {
+    // Batch only callers queued before sampling starts. A later admission always
+    // gets its own kernel reads, even while a cold swap measurement is waiting.
+    return (pending ??= Promise.resolve().then(async () => {
+      pending = undefined;
+      try {
+        const memory = await collectLinux(collect, swap);
+        const sample = memory.linuxSample;
+        return {
+          ...memory,
+          linuxMarginBytes: margin(
+            sample.sampledAt,
+            memory.availableBytes,
+            cushionBytes("linux", memory.totalBytes),
+            sample.incompleteMemory ||
+              sample.incompleteInterval ||
+              memory.pressure !== "normal" ||
+              memory.swapBytesPerSecond >= SWAP_BYTES_PER_SECOND,
+          ),
+        };
+      } catch (error) {
+        margin = makeLinuxMargin();
+        throw error;
+      }
+    }));
+  };
+}
+const readLinuxHost = makeLinuxHostReader(sampleLinux, linuxSwap);
+
 /** Reads this machine's memory state. Unsupported platforms fail, which launches anyway. */
 export const readHostMemory = (platform: NodeJS.Platform): Promise<HostMemory> =>
   platform === "linux"
-    ? readLinux().then((memory) =>
-        withLinuxMargin(
-          memory,
-          memory.linuxSample
-            ? memory.linuxSample.sampledAt - performance.timeOrigin
-            : performance.now(),
-        ),
-      )
+    ? readLinuxHost()
     : platform === "darwin"
       ? readMac()
       : Promise.reject(new Error(`no launch check for ${platform}`));

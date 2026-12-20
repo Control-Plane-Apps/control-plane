@@ -9,12 +9,18 @@ export function parseMeminfo(text: string) {
   return { totalBytes: total, availableBytes: available };
 }
 
-/** Pages swapped in plus out since boot. */
-export function parseVmstatSwap(text: string) {
+export function swapCounters(text: string) {
   const field = (name: string) => {
     const match = new RegExp(`^${name} (\\d+)$`, "m").exec(text);
     if (!match) throw new Error("vmstat is incomplete");
     return Number(match[1]);
   };
-  return field("pswpin") + field("pswpout");
+  const input = field("pswpin");
+  const output = field("pswpout");
+  return { input, output, pages: input + output };
+}
+
+/** Pages swapped in plus out since boot. */
+export function parseVmstatSwap(text: string) {
+  return swapCounters(text).pages;
 }

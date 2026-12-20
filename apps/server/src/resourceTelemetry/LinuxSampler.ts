@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Direct procfs/cgroup v2 reads outside the Effect runtime.
 import * as NodeFSP from "node:fs/promises";
-import { parseMeminfo, parseVmstatSwap } from "./LinuxCounters.ts";
+import { parseMeminfo, swapCounters } from "./LinuxCounters.ts";
 
 type Read = (path: string) => Promise<string>;
 
@@ -20,7 +20,7 @@ function cpu(text: string) {
   const fields = /^cpu\s+(.+)$/m.exec(text)?.[1]?.trim().split(/\s+/).slice(0, 8).map(Number);
   if (!fields || fields.length !== 8 || !fields.every((n) => Number.isSafeInteger(n) && n >= 0))
     return null;
-  return { total: fields.reduce((a, b) => a + b, 0), idle: fields[3]!, wait: fields[4]! };
+  return { fields, total: fields.reduce((a, b) => a + b, 0), idle: fields[3]!, wait: fields[4]! };
 }
 
 function delta(now: number | null, before: number | null | undefined) {
@@ -128,7 +128,8 @@ async function readLimits(read: Read, own: string | null) {
       return {
         path,
         limitBytes,
-        limitKnown: max.trim() === "max" || (limitBytes !== null && currentBytes !== null),
+        limitKnown: currentBytes !== null && (max.trim() === "max" || limitBytes !== null),
+        highKnown: high.trim() === "max" || counter(high) !== null,
         highBytes: counter(high),
         currentBytes,
         headroomBytes:
@@ -138,7 +139,7 @@ async function readLimits(read: Read, own: string | null) {
         someAvg10: avg("some"),
         fullAvg10: avg("full"),
         usageUsec: counter(/^usage_usec (\d+)$/m.exec(cpuStat)?.[1]),
-        quotaKnown: quota.startsWith("max ") || (budget != null && !!period),
+        quotaKnown: !!period && (quota.trim().startsWith("max ") || budget != null),
         quotaMillicores: budget != null && period ? Math.round((budget * 1000) / period) : null,
       };
     }),
@@ -148,7 +149,7 @@ async function readLimits(read: Read, own: string | null) {
 interface Baseline {
   at: number;
   cpu: ReturnType<typeof cpu>;
-  swap: number | null;
+  swap: ReturnType<typeof swapCounters> | null;
   agents: Map<string, AgentCounter>;
   usage: Map<string, number | null>;
   cpuCount: number;
@@ -165,12 +166,16 @@ export function makeLinuxSampler(
   const read: Read = (path) => source(path).catch(() => "");
   const now = options.now ?? (() => performance.now());
   let baseline: Baseline | undefined;
+  let older: Baseline | undefined;
+  let latest: Baseline | undefined;
   return async (targets: readonly LinuxAgentTarget[] = []) => {
     const at = now();
     const sampledAt = Math.round(performance.timeOrigin + at);
-    const elapsed = baseline ? at - baseline.at : 0;
+    // A rapid follow-up still measures fresh counters against a long enough interval.
+    const anchor = baseline && at - baseline.at < 100 ? older : baseline;
+    const elapsed = anchor ? at - anchor.at : 0;
     // After an idle period the old interval would hide recent activity.
-    const previous = elapsed >= 100 && elapsed <= 3000 ? baseline : undefined;
+    const previous = elapsed >= 100 && elapsed <= 3000 ? anchor : undefined;
     const [meminfo, stat, vmstat, group] = await Promise.all([
       read("/proc/meminfo"),
       read("/proc/stat"),
@@ -201,14 +206,14 @@ export function makeLinuxSampler(
     const ticks = cpu(stat);
     let swap = null;
     try {
-      swap = parseVmstatSwap(vmstat);
+      swap = swapCounters(vmstat);
     } catch {
       /* Counter unavailable. */
     }
     const total = delta(ticks?.total ?? null, previous?.cpu?.total);
     const idle = delta(ticks?.idle ?? null, previous?.cpu?.idle);
     const wait = delta(ticks?.wait ?? null, previous?.cpu?.wait);
-    const pages = delta(swap, previous?.swap);
+    const pages = delta(swap?.pages ?? null, previous?.swap?.pages);
     const cpuCount = stat.match(/^cpu\d+ /gm)?.length ?? 0;
     const usage = new Map(cgroups.map((group) => [group.path, group.usageUsec]));
     // These are overlapping budgets. Never add their usage or deduct a child twice.
@@ -232,17 +237,55 @@ export function makeLinuxSampler(
         Math.max(0, group.quotaMillicores - Math.ceil(used / elapsed)),
       );
     }
-    if (!own) cpuHeadroomMillicores = null;
-    if (!baseline || at - baseline.at >= 100)
-      baseline = { at, cpu: ticks, swap, agents, usage, cpuCount };
+    const last = latest;
+    const swapReset =
+      !!last?.swap &&
+      swap !== null &&
+      (swap.input < last.swap.input || swap.output < last.swap.output);
+    const reset =
+      !!last &&
+      (at < last.at ||
+        cpuCount !== last.cpuCount ||
+        ticks?.fields.some((value, i) => value < (last.cpu?.fields[i] ?? 0)) ||
+        swapReset ||
+        usage.size !== last.usage.size ||
+        cgroups.some(
+          ({ path, usageUsec }) =>
+            !last.usage.has(path) ||
+            (usageUsec !== null && usageUsec < (last.usage.get(path) ?? 0)),
+        ));
+    const incompleteCpu =
+      !ticks || !cpuCount || cgroups.some((group) => !group.quotaKnown || group.usageUsec === null);
+    if (!own || reset || incompleteCpu) cpuHeadroomMillicores = null;
+    const current = { at, cpu: ticks, swap, agents, usage, cpuCount };
+    if (!last || at >= last.at) {
+      latest = current;
+      if (reset || incompleteCpu || swap === null || !baseline || at - baseline.at >= 100) {
+        older = reset || incompleteCpu || swap === null ? undefined : baseline;
+        baseline = current;
+      }
+    }
     const memory = parseMeminfo(meminfo);
     return {
       sampledAt,
-      swapPages: swap,
+      swapPages: swap?.pages ?? null,
+      incompleteCounters: reset || incompleteCpu || swap === null,
+      incompleteInterval:
+        cpuHeadroomMillicores === null ||
+        pages === null ||
+        wait === null ||
+        !total ||
+        idle === null ||
+        idle + wait > total,
       incompleteMemory:
         !own ||
+        !cgroups.length ||
         cgroups.some(
-          (group) => !group.limitKnown || group.someAvg10 === null || group.fullAvg10 === null,
+          (group) =>
+            !group.limitKnown ||
+            !group.highKnown ||
+            group.someAvg10 === null ||
+            group.fullAvg10 === null,
         ),
       availableMemoryBytes: memory.availableBytes,
       totalMemoryBytes: memory.totalBytes,
@@ -253,7 +296,8 @@ export function makeLinuxSampler(
           ? 1 - (idle + wait) / total
           : null,
       ioWaitUtilization: total && wait !== null && wait <= total ? wait / total : null,
-      swapBytesPerSecond: pages === null ? null : Math.round((pages * 4096 * 1000) / elapsed),
+      swapBytesPerSecond:
+        swapReset || pages === null ? null : Math.round((pages * 4096 * 1000) / elapsed),
       cgroups,
       agents: rows.map((row) => row.sample),
     };

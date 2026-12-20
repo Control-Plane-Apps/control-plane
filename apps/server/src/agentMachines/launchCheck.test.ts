@@ -1,4 +1,5 @@
-import { assert, describe, it } from "@effect/vitest";
+import { makeLinuxSampler } from "../resourceTelemetry/LinuxSampler.ts";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
@@ -15,6 +16,7 @@ import {
   isMacMini,
   launchCheck,
   macPressure,
+  makeLinuxHostReader,
   makeSwapSampler,
   parseMeminfo,
   parsePsi,
@@ -332,6 +334,13 @@ describe("readers", () => {
     assert.isTrue(decideLaunch(quiet, "Office-1", GiB).ok);
     assert.strictEqual(quiet.pressureDetail, `${service} PSI some 0%, full 0%`);
 
+    files[leaf] = "some avg10=99";
+    const partial = await sample();
+    assert.isFalse(decideLaunch(partial, "Office-1", GiB).ok);
+    assert.include(partial.pressureDetail, "full unknown");
+    files[leaf] = "full avg10=11";
+    assert.equal((await sample()).pressure, "critical");
+
     files[leaf] = busy;
     assert.strictEqual((await sample()).pressure, "warn");
     files[parent] = "some avg10=22.03\nfull avg10=21.34\n";
@@ -622,4 +631,94 @@ describe("launchCheck", () => {
       assert.deepStrictEqual(yield* Fiber.join(fiber), { ok: true });
     }),
   );
+});
+
+function linuxFixture() {
+  let at = 0;
+  let reads = 0;
+  const files: Record<string, string> = {
+    "/proc/meminfo": "MemTotal: 67108864 kB\nMemAvailable: 6291456 kB",
+    "/proc/vmstat": "pswpin 100\npswpout 0",
+    "/proc/self/cgroup": "0::/test",
+    "/sys/fs/cgroup/test/memory.max": "max",
+    "/sys/fs/cgroup/test/memory.high": "max",
+    "/sys/fs/cgroup/test/memory.current": "123",
+    "/sys/fs/cgroup/test/memory.pressure": "some avg10=0\nfull avg10=0",
+    "/sys/fs/cgroup/test/cpu.max": "max 100000",
+    "/sys/fs/cgroup/test/cpu.stat": "usage_usec 100",
+  };
+  const now = () => at;
+  const read = async (path: string) => {
+    reads++;
+    return files[path] ?? (path === "/proc/stat" ? `cpu ${at} 0 0 ${at} 0 0 0 0\ncpu0 0` : "");
+  };
+  const advance = (ms = 1000) => {
+    at += ms;
+  };
+  const host = makeLinuxHostReader(
+    makeLinuxSampler({ read, now }),
+    makeSwapSampler({ now, sleep: async (ms) => advance(ms) }),
+  );
+  return { host, files, advance, reads: () => reads };
+}
+
+it("batches eight simultaneous Linux checks, then rereads memory with a usable CPU interval", async () => {
+  const { host, files, reads } = linuxFixture();
+  const batch = () => Promise.all(Array.from({ length: 8 }, () => host()));
+  assert.isTrue((await batch()).every((m) => m.linuxSample?.cpuHeadroomMillicores === 500));
+  assert.equal(reads(), 20);
+  files["/proc/meminfo"] = "MemTotal: 67108864 kB\nMemAvailable: 1 kB";
+  assert.isTrue(
+    (await batch()).every(
+      (m) => m.availableBytes === 1024 && m.linuxSample?.cpuHeadroomMillicores === 500,
+    ),
+  );
+  assert.equal(reads(), 30);
+});
+
+for (const [path, value] of [
+  ["/sys/fs/cgroup/test/memory.current", ""],
+  ["/sys/fs/cgroup/test/cpu.stat", ""],
+  ["/sys/fs/cgroup/test/cpu.stat", "usage_usec 1"],
+  ["/proc/stat", ""],
+  ["/proc/vmstat", "pswpin 1\npswpout 0"],
+  ["/proc/vmstat", "pswpin 1\npswpout 100"],
+  ["/proc/vmstat", ""],
+  ["/proc/meminfo", ""],
+] as const) {
+  it(
+    "restores the cold margin after " + path + " becomes " + (value || "unavailable"),
+    async () => {
+      const { host, files, advance } = linuxFixture();
+      await host();
+      for (let i = 0; i < 4; i++) {
+        advance();
+        await host();
+      }
+      assert.equal((await host()).linuxMarginBytes, 4 * GiB);
+      const original = files[path];
+      files[path] = value;
+      advance();
+      if (!value && (path === "/proc/vmstat" || path === "/proc/meminfo"))
+        await expect(host()).rejects.toThrow();
+      else assert.equal((await host()).linuxMarginBytes, 8 * GiB);
+      if (original === undefined) delete files[path];
+      else files[path] = path === "/proc/vmstat" ? "pswpin 0\npswpout 0" : original;
+      advance();
+      const recovered = await host();
+      assert.equal(recovered.linuxMarginBytes, 8 * GiB);
+      assert.isFalse(decideLaunch(recovered, "Linux", 512 * MiB).ok);
+    },
+  );
+}
+
+it("does not join an earlier admission once its kernel reads have started", async () => {
+  const { host, files } = linuxFixture();
+  await host();
+  const before = host();
+  await Promise.resolve();
+  files["/proc/meminfo"] = "MemTotal: 67108864 kB\nMemAvailable: 1 kB";
+  const after = host();
+  assert.equal((await before).availableBytes, 6 * GiB);
+  assert.equal((await after).availableBytes, 1024);
 });
