@@ -1,0 +1,140 @@
+import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
+import { act } from "react";
+import { create, type ReactTestRenderer } from "react-test-renderer";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { requestDecision } from "./decisionRequest";
+import { QuietThread } from "./QuietThread";
+import { useQuietDraft } from "./useQuietDraft";
+import { useDecisionRound } from "../status/useDecisionRound";
+import { quietTimeline } from "./quietThread.logic";
+
+vi.mock("../status/useAllProjectDecisions", () => ({
+  decisionEntryKey: (entry: AssistantNeedsYouEntry) =>
+    JSON.stringify([entry.projectId, entry.status.id, entry.status.decision.openedAt]),
+}));
+const at = "2026-12-19T21:00:00Z";
+function choice(id: string): QuietDecision {
+  return {
+    id,
+    projectId: "p",
+    statusId: id,
+    question: `Choose ${id}?`,
+    answer: "Keep",
+    recommendation: "Keep the original",
+    version: at,
+    openedAt: at,
+  };
+}
+const first = choice("first");
+const second = choice("second");
+const state: QuietThreadState = {
+  revision: 1,
+  readRevision: 0,
+  updatedAt: at,
+  items: [],
+  decisions: [first, second],
+  history: [],
+  activeCount: 1,
+  alertIds: [],
+  activity: [],
+};
+const entry = (d: QuietDecision) =>
+  ({
+    projectId: d.projectId,
+    status: { id: d.id, decision: d },
+  }) as unknown as AssistantNeedsYouEntry;
+let renderer: ReactTestRenderer;
+afterEach(async () => {
+  await act(() => renderer.unmount());
+});
+
+it("selects the second card from the displayed order, stays on that version, closes and reopens safely", async () => {
+  let round!: ReturnType<typeof useDecisionRound>;
+  function Panel({ entries }: { entries: AssistantNeedsYouEntry[] }) {
+    round = useDecisionRound({
+      threadKey: "thread",
+      showSummary: () => {},
+      entries,
+      isPending: () => false,
+    });
+    return null;
+  }
+  const select = () =>
+    requestDecision({ threadKey: "thread", target: second, order: [first, second] });
+  await act(() => {
+    renderer = create(<Panel entries={[entry(second), entry(first)]} />);
+  });
+  await act(select);
+  expect(round.current?.status.id).toBe("second");
+  expect(round.position).toBe(2);
+  await act(() => round.close());
+  expect(round.open).toBe(false);
+  await act(select);
+  await act(() => renderer.update(<Panel entries={[entry(first), entry(second)]} />));
+  expect(round.current?.status.id).toBe("second");
+  await act(() =>
+    renderer.update(<Panel entries={[entry(first), entry({ ...second, answer: "Split" })]} />),
+  );
+  expect(round.current).toBeNull();
+  expect(round.changed).toBe(true);
+});
+it("retains the draft revision across an update, then releases it for the next draft", async () => {
+  let captured: number | undefined;
+  function Draft({ revision, editing }: { revision: number; editing: boolean }) {
+    captured = useQuietDraft("conversation", { ...state, revision }, editing);
+    return null;
+  }
+  await act(() => {
+    renderer = create(<Draft revision={1} editing />);
+  });
+  await act(() => renderer.unmount());
+  await act(() => {
+    renderer = create(<Draft revision={2} editing />);
+  });
+  expect(captured).toBe(1);
+  await act(() => renderer.update(<Draft revision={2} editing={false} />));
+  expect(captured).toBe(2);
+});
+it("keeps decisions reachable and does not collapse an expanded rollup on routine updates", async () => {
+  const decisions = [first, second, choice("three"), choice("four")];
+  const view = (activeCount: number) => (
+    <QuietThread
+      state={{ ...state, decisions, activeCount }}
+      timeline={quietTimeline(state, [], [])}
+      conversation
+      openThread={() => {}}
+      openDecision={() => {}}
+    />
+  );
+  await act(() => {
+    renderer = create(view(3));
+  });
+  expect(renderer.root.findAllByType("li")).toHaveLength(3);
+  await act(() => renderer.root.findAllByType("button").at(-1)?.props.onClick());
+  await act(() => renderer.update(view(4)));
+  expect(renderer.root.findAllByType("li")).toHaveLength(4);
+  expect(renderer.root.findAllByType("article")).toHaveLength(1);
+});
+it("keeps routine progress compact while typing, but shows a hold immediately", async () => {
+  const view = (kind: string) => (
+    <QuietThread
+      state={{
+        ...state,
+        decisions: [],
+        items: [
+          { id: "x", projectId: "p", statusId: "release", updatedAt: at, text: "Release", kind },
+        ],
+      }}
+      timeline={quietTimeline(state, [], [])}
+      conversation
+      openThread={() => {}}
+      openDecision={() => {}}
+    />
+  );
+  await act(() => {
+    renderer = create(view("in-progress"));
+  });
+  expect(renderer.root.findAllByType("article")).toHaveLength(0);
+  await act(() => renderer.update(view("hold")));
+  expect(renderer.root.findAllByType("article")).toHaveLength(1);
+});

@@ -5,6 +5,7 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadShell,
 } from "@t3tools/contracts";
+import { quietPreview } from "./components/quiet/quietThread.logic";
 import { noticeExcerpt } from "@t3tools/shared/noticeExcerpt";
 
 type NoticeEvent = "completion" | "approval" | "input" | "failed";
@@ -18,7 +19,10 @@ const fallback = {
 } as const;
 
 export function resolveThreadNoticeCopy(
-  thread: Pick<OrchestrationThreadShell, "title" | "id" | "latestTurn" | "noticePreview">,
+  thread: Pick<
+    OrchestrationThreadShell,
+    "title" | "id" | "latestTurn" | "noticePreview" | "quietThread"
+  >,
   project: Pick<OrchestrationProjectShell, "title" | "assistant"> | null | undefined,
   event: NoticeEvent,
   getDetail?: () => NoticeDetail | null,
@@ -29,6 +33,9 @@ export function resolveThreadNoticeCopy(
   }
 
   const turn = thread.latestTurn;
+  if (event === "completion" && thread.quietThread && turn?.quiet) {
+    return { ...noticeLines(quietPreview(thread.quietThread) ?? "Coordinating work"), projectName };
+  }
   const preview = thread.noticePreview;
   if (preview && preview.turnId === turn?.turnId && preview.kind === event) {
     return { ...noticeLines(preview.text), projectName };

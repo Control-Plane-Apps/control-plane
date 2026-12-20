@@ -29,6 +29,8 @@ import { useRightPanelStore } from "../../rightPanelStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectMark } from "../ProjectMark";
 import { setComposerReply } from "../chat/composerReplyContext";
+import { useDecisionRound } from "../status/useDecisionRound";
+import { useDecisionRequest } from "../quiet/decisionRequest";
 import { DecisionDeck } from "../status/DecisionDeck";
 import { useMinuteNow } from "../status/ProjectStatusPanel";
 import {
@@ -108,6 +110,12 @@ export function AssistantStatusBoard(props: {
   const todayCount = useAssistantTodayTaskCount();
 
   const pages = useSummaryPages(props.threadKey);
+  const selected = useDecisionRequest((state) =>
+    state?.threadKey === props.threadKey ? state : null,
+  );
+  useEffect(() => {
+    if (selected && pages.page !== null) pages.open(null);
+  }, [selected, pages]);
   const [decisionsStart, setDecisionsStart] = useState(0);
 
   // Older links (the Assistant's home) open this tab on a Project: bring it into view.
@@ -253,6 +261,7 @@ export function AssistantStatusBoard(props: {
               </p>
             ) : null}
             <AllProjectDecisions
+              threadKey={props.threadKey}
               boards={ordered}
               liveEnvironmentIds={liveEnvironmentIds}
               startSignal={decisionsStart}
@@ -366,6 +375,7 @@ export function unreachableMachineLabels(
 
 /** Make decisions for the Assistant: every Project's questions, none of them its own. */
 function AllProjectDecisions(props: {
+  readonly threadKey: string | null;
   readonly boards: ReadonlyArray<StatusBoard>;
   readonly liveEnvironmentIds: ReadonlySet<StatusBoard["environmentId"]>;
   /** Bumped to start a round from elsewhere (the Assistant's home). */
@@ -373,24 +383,24 @@ function AllProjectDecisions(props: {
 }) {
   const actions = useDecisionEntryActions(props.liveEnvironmentIds);
   const [sent, setSent] = useState<ReadonlySet<string>>(() => new Set());
-  const [round, setRound] = useState<{ readonly answered: number } | null>(null);
+  const decisions = useDecisionRound({
+    threadKey: props.threadKey,
+    showSummary: () => {},
+    entries: summaryDecisionQueueAcrossProjects(props.boards),
+    isPending: (entry) => sent.has(decisionEntryKey(entry)),
+  });
   const [startSignal, setStartSignal] = useState(props.startSignal);
   if (startSignal !== props.startSignal) {
     setStartSignal(props.startSignal);
-    setRound({ answered: 0 });
+    if (!decisions.open) decisions.toggle();
   }
-  const queue = summaryDecisionQueueAcrossProjects(props.boards).filter(
-    (entry) => !sent.has(decisionEntryKey(entry)),
-  );
-  const current = round === null ? null : (queue[0] ?? null);
+  const current = decisions.current;
   const answer = async (entry: AssistantNeedsYouEntry, label: string) => {
     const key = decisionEntryKey(entry);
     setSent((existing) => new Set(existing).add(key));
-    // The round ends with its last decision, so a later one does not reopen it.
-    setRound((existing) =>
-      existing === null || queue.length <= 1 ? null : { answered: existing.answered + 1 },
-    );
+    decisions.answered(key);
     if (await actions.answer(entry, label)) return;
+    decisions.deliveryFailed(entry);
     setSent((existing) => {
       const next = new Set(existing);
       next.delete(key);
@@ -400,21 +410,33 @@ function AllProjectDecisions(props: {
   return (
     <>
       <MakeDecisionsButton
-        count={queue.length}
+        count={decisions.count}
         open={current !== null}
-        onToggle={() => setRound((existing) => (existing === null ? { answered: 0 } : null))}
+        onToggle={decisions.toggle}
       />
-      {current !== null && round !== null ? (
+      {decisions.failed && (
+        <p role="alert" className="p-3 text-sm">
+          Could not deliver your answer to “{decisions.failed}” Check the connection and reopen the
+          question.
+        </p>
+      )}
+      {decisions.changed && (
+        <p role="status">
+          That question changed or is no longer available. Check Summary before answering.
+        </p>
+      )}
+      {current !== null ? (
         <DecisionDeck
           status={current.status}
           project={{ id: current.projectId, title: current.projectTitle, mark: current.mark }}
-          position={round.answered + 1}
-          total={round.answered + queue.length}
+          focusRequest={decisions.focusRequest}
+          position={decisions.position}
+          total={decisions.total}
           sending={false}
           disabled={current.stale}
           onAnswer={(status) => void answer(current, recommendationButtonLabel(status.decision!))}
           onOther={() => actions.other(current)}
-          onClose={() => setRound(null)}
+          onClose={decisions.close}
           inPanelClassName="pt-3"
         />
       ) : null}

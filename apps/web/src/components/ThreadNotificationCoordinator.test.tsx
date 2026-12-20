@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   sessionError: false,
   turnError: false,
   replyTo: null as string | null,
+  quietThread: undefined as unknown,
   coordinatorCompletedAt: undefined as string | null | undefined,
   add: vi.fn(
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
@@ -67,6 +68,7 @@ vi.mock("@effect/atom-react", () => ({
           : [
               {
                 id: "thread-coordinator",
+                quietThread: state.quietThread,
                 projectId: "project-1",
                 title: "Personal",
                 archivedAt: null,
@@ -75,6 +77,7 @@ vi.mock("@effect/atom-react", () => ({
                 session: null,
                 latestTurn: {
                   turnId: "turn-coordinator",
+                  quiet: !!state.quietThread,
                   assistantMessageId: "final",
                   state: state.coordinatorCompletedAt ? "completed" : "running",
                   completedAt: state.coordinatorCompletedAt,
@@ -148,6 +151,7 @@ beforeEach(() => {
     turnError: false,
     replyTo: null,
     coordinatorCompletedAt: undefined,
+    quietThread: undefined,
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", new EventTarget());
@@ -273,6 +277,40 @@ describe("thread notifications", () => {
     await render();
     await complete();
     expect(state.notice).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps 200 automated completions quiet and alerts once for a blocking revision", async () => {
+    state.coordinatorCompletedAt = null;
+    const quiet = {
+      revision: 0,
+      history: [],
+      readRevision: 0,
+      activity: [{ turnId: "turn-coordinator" }],
+      decisions: [],
+      items: [],
+      alertIds: [],
+    };
+    state.quietThread = quiet;
+    await render();
+    for (let i = 0; i < 200; i++) {
+      state.coordinatorCompletedAt = new Date(Date.UTC(2026, 11, 19, 0, i)).toISOString();
+      await render();
+    }
+    expect(state.notice).not.toHaveBeenCalled();
+    state.quietThread = {
+      ...quiet,
+      revision: 1,
+      alertIds: ["hold"],
+      items: [{ text: "Release on hold" }],
+    };
+    await render();
+    await render();
+    state.live = false;
+    await render();
+    state.live = true;
+    await render();
+    expect(state.notice).toHaveBeenCalledTimes(1);
+    expect(state.notice).toHaveBeenCalledWith(expect.objectContaining({ body: "Release on hold" }));
   });
 
   it("does not replay completed threads on first load or reconnect", async () => {
