@@ -1,3 +1,4 @@
+import { ServerEnvironment } from "../../../environment/ServerEnvironment.ts";
 import * as Fiber from "effect/Fiber";
 import * as Quiet from "../../../orchestration/QuietThreadReactor.ts";
 import * as FileSystem from "effect/FileSystem";
@@ -28,6 +29,7 @@ import {
   statusAnswerMessageId,
   statusReplyText,
   statusStallMessageId,
+  type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type ProjectAssistant,
@@ -1292,12 +1294,17 @@ describe("StatusDeadlineReactor", () => {
           threadId: COORDINATOR,
           message: {
             messageId: MessageId.make(id),
-            text: statusReplyText(PAYOUTS.title, PAYOUTS.answer, { statusId: PAYOUTS.id, openedAt }),
+            text: statusReplyText(PAYOUTS.title, PAYOUTS.answer, {
+              statusId: PAYOUTS.id,
+              openedAt,
+            }),
             attachments: [],
           },
           createdAt: NOW,
         });
-        const deliveries = makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(PROJECT_ID);
+        const deliveries = makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
+          PROJECT_ID,
+        );
         expect((yield* deliveries).map((d) => d.messageId)).toContain(id);
         yield* userMessage("Correction: don't proceed with the payouts pilot.");
         expect((yield* deliveries).map((d) => d.messageId)).not.toContain(id);
@@ -2570,7 +2577,17 @@ it.effect(
           Stream.runCollect,
           Effect.forkScoped({ startImmediately: true }),
         );
-        const start = yield* Quiet.QuietThreadReactor.pipe(Effect.provide(Quiet.layer));
+        const environmentId = EnvironmentId.make("local");
+        const start = yield* Quiet.QuietThreadReactor.pipe(
+          Effect.provide(Quiet.layer),
+          Effect.provideService(ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(environmentId),
+            getDescriptor: Effect.succeed({
+              environmentId,
+              label: "Local",
+            } as ExecutionEnvironmentDescriptor),
+          }),
+        );
         yield* start;
         const published = yield* Fiber.join(receipts);
         expect(published.map((e) => e.aggregateId)).toEqual([COORDINATOR, ASSISTANT]);
@@ -2579,8 +2596,43 @@ it.effect(
         const owner = shell.threads.find((t) => t.id === COORDINATOR)?.quietThread;
         const assistant = shell.threads.find((t) => t.id === ASSISTANT)?.quietThread;
         expect(owner?.decisions[0]?.question).toBe(PAYOUTS.question);
-        expect(assistant?.decisions).toEqual(owner?.decisions);
+        expect(assistant?.decisions).toEqual([
+          {
+            ...owner!.decisions[0],
+            id: JSON.stringify([environmentId, PROJECT_ID, COORDINATOR, PAYOUTS.id]),
+            environmentId,
+            coordinatorThreadId: COORDINATOR,
+            projectTitle: shell.projects.find((p) => p.id === PROJECT_ID)!.title,
+          },
+        ]);
         expect(assistant?.alertIds).toEqual([]);
+        const revoked = yield* engine.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "thread.meta-updated" &&
+              event.aggregateId === ASSISTANT &&
+              event.payload.quietThread?.decisions.length === 0,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* setAssistantSettings({ projects: [OTHER_PROJECT_ID] });
+        // The test settings service has no change stream. A Project refresh
+        // reads the same access settings as a reconnect.
+        yield* dispatch({
+          type: "project.meta.update",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          title: "Renamed",
+        });
+        yield* Fiber.join(revoked);
+        const afterRevocation = yield* snapshots.getShellSnapshot();
+        expect(afterRevocation.threads.find((t) => t.id === ASSISTANT)?.quietThread).toMatchObject({
+          decisions: [],
+          history: [],
+          alertIds: [],
+        });
         expect(shell.threads.find((t) => t.id === SALES)?.quietThread).toBeUndefined();
         const read = (threadId: ThreadId, revision: number) =>
           dispatch({
@@ -2631,7 +2683,13 @@ it.effect("binds numbered replies to the original order and leaves a negative pe
       const board = yield* readMarker(PROJECT_ID);
       const decisions = ["pilot", "terms", "site"].map((statusId) => {
         const d = statusOf(board, statusId).decision!;
-        return { ...d, id: statusId, statusId, projectId: PROJECT_ID, version: d.openedAt };
+        return {
+          ...d,
+          id: JSON.stringify([PROJECT_ID, statusId]),
+          statusId,
+          projectId: PROJECT_ID,
+          version: d.openedAt,
+        };
       });
       const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
       yield* dispatch({
@@ -2700,7 +2758,9 @@ it.effect("refuses numbered answers without a verified owner or snapshot", () =>
         }).pipe(Effect.flip);
         expect(failure._tag).toBe("OrchestrationCommandInvariantError");
       }
-      expect(statusOf(yield* readMarker(PROJECT_ID), PAYOUTS.id).decision?.answeredAt).toBeUndefined();
+      expect(
+        statusOf(yield* readMarker(PROJECT_ID), PAYOUTS.id).decision?.answeredAt,
+      ).toBeUndefined();
     }),
   ),
 );

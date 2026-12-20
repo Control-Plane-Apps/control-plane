@@ -316,12 +316,12 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       ? AgentAwarenessRelay.layer.pipe(Layer.provide(ServerSecretStore.layer))
       : AgentAwarenessRelay.layerDisabled,
   ),
-  Layer.provideMerge(RuntimeReceiptBusLive),
 );
 
 // Pipe arity tops out at 20 steps; Task Sync rides one more. Commitment
 // rollover sits above it so it can read Task Sync's week start.
 const ReactorLayerLive = BaseReactorLayerLive.pipe(
+  Layer.provideMerge(RuntimeReceiptBusLive),
   Layer.provideMerge(PushNotifier.layer.pipe(Layer.provide(ServerSecretStore.layer))),
   Layer.provideMerge(DatabaseRetentionLive),
   Layer.provideMerge(TaskCommitmentRollover.layer),

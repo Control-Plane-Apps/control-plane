@@ -1,3 +1,6 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
   recommendationReplyText,
   recommendedAnswerLabel,
@@ -41,9 +44,11 @@ export function quietStatus(
     for (const row of (scoped ? project.statuses : project.assistant?.statuses) ?? []) {
       if (row.scheduleId || row.dismissedAt) continue;
       const statusId = row.id;
-      const id = JSON.stringify(scoped
-        ? [project.environmentId, projectId, project.coordinatorThreadId, statusId]
-        : [projectId, statusId]);
+      const id = JSON.stringify(
+        scoped
+          ? [project.environmentId, projectId, project.coordinatorThreadId, statusId]
+          : [projectId, statusId],
+      );
       const kind = statusKindOf(row);
       if (!global && kind === "in-progress") {
         for (const agent of row.remoteAgents ?? []) {
@@ -131,6 +136,23 @@ export function quietStatus(
   return { checkpoints, decisions, items, blockingIds: decisions.map((d) => d.id) };
 }
 
+export function parseNumberedAnswers(text: string) {
+  const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
+  if (!/^(yes|no)(?: to)? #?\d/.test(normalized)) return;
+  const choices = new Map<number, boolean>();
+  let yes = false;
+  for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
+    const match = /^(?:(yes|no)(?: to)? )?#?([1-9]\d*)$/.exec(part);
+    if (!match) return { error: "Please give the answer for each numbered question." };
+    if (match[1]) yes = match[1] === "yes";
+    const n = Number(match[2]);
+    if (!Number.isSafeInteger(n)) return { error: "Review the current question numbers." };
+    if (choices.has(n)) return { error: "Please give one answer for question " + n + "." };
+    choices.set(n, yes);
+  }
+  return { choices };
+}
+
 /** Interpret only an explicit numbered answer attached to the draft's revision.
  * A negative has no implied alternative, so leave it for clarification. */
 export function numberedChoices(
@@ -139,9 +161,16 @@ export function numberedChoices(
   state: QuietThreadState | undefined,
   project: OrchestrationProject | undefined,
 ) {
-  const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
-  if (!/^(yes|no)(?: to)? #?\d/.test(normalized)) return;
-  if (!state || revision === undefined || !project?.assistant || project.assistant.archivedAt || project.assistant.retiredAt) {
+  const parsed = parseNumberedAnswers(text);
+  if (!parsed) return;
+  if (!parsed.choices) return { error: parsed.error };
+  if (
+    !state ||
+    revision === undefined ||
+    !project?.assistant ||
+    project.assistant.archivedAt ||
+    project.assistant.retiredAt
+  ) {
     return { error: "That decision list changed. Review the current questions." };
   }
   if (project.assistant.scope === "global") {
@@ -150,26 +179,20 @@ export function numberedChoices(
   const seen =
     state.revision === revision ? state : state.history.find((h) => h.revision === revision);
   if (!seen) return { error: "That decision list changed. Review the current questions." };
-  const choices = new Map<number, boolean>();
-  let yes = false;
-  for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
-    const match = /^(?:(yes|no)(?: to)? )?#?([1-9]\d*)$/.exec(part);
-    if (!match) return { error: "Please give the answer for each numbered question." };
-    if (match[1]) yes = match[1] === "yes";
-    const n = Number(match[2]);
-    if (choices.has(n)) return { error: "Please give one answer for question " + n + "." };
-    choices.set(n, yes);
-  }
+  const { choices } = parsed;
   const replies: string[] = [];
   const receipt: string[] = [];
   for (const [n, accept] of choices) {
     const d = seen.decisions[n - 1];
-    const row = project.assistant.statuses?.find((s) => s.id === d?.statusId);
+    const rows = project.assistant.statuses?.filter((s) => s.id === d?.statusId);
+    const row = rows?.[0];
     const live = row?.decision;
     if (
       !d ||
       d.version !== d.openedAt ||
       d.projectId !== project.id ||
+      d.id !== JSON.stringify([project.id, d.statusId]) ||
+      rows?.length !== 1 ||
       !row ||
       !live ||
       !isStatusBoardVisible(row) ||
@@ -207,7 +230,8 @@ export function assistantBoards(result: AssistantNeedsYouResult) {
       prior &&
       (prior.coordinatorThreadId !== board.coordinatorThreadId ||
         JSON.stringify(prior.statuses) !== JSON.stringify(board.statuses))
-    ) conflicts.add(key);
+    )
+      conflicts.add(key);
     boards.set(key, board);
   }
   for (const key of conflicts) boards.delete(key);
@@ -215,19 +239,35 @@ export function assistantBoards(result: AssistantNeedsYouResult) {
 }
 
 // Reach has a single-question compare-and-set, not a transaction across servers.
-export function assistantAnswer(
-  text: string,
-  revision: number,
+function assistantAnswer(
+  d: QuietDecision | undefined,
   state: QuietThreadState,
   boards: readonly AssistantStatusBoard[],
 ): AssistantNeedsYouReplyInput | undefined {
-  const match = /^yes(?: to)? #?([1-9]\d*)[.!]?$/i.exec(text.trim());
-  const seen = state.revision === revision ? state : state.history.find((h) => h.revision === revision);
-  if (!match || !seen) return;
-  const d = seen.decisions[Number(match[1]) - 1];
-  if (!d || d.version !== d.openedAt) return;
+  if (
+    !d ||
+    d.version !== d.openedAt ||
+    d.id !== JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId, d.statusId])
+  )
+    return;
   const current = state.decisions.filter((live) => live.id === d.id);
-  if (current.length !== 1 || current[0]?.version !== d.version) return;
+  const now = current[0];
+  if (
+    current.length !== 1 ||
+    !now ||
+    now.version !== d.version ||
+    now.openedAt !== d.openedAt ||
+    now.statusId !== d.statusId ||
+    now.projectId !== d.projectId ||
+    now.environmentId !== d.environmentId ||
+    now.coordinatorThreadId !== d.coordinatorThreadId ||
+    now.question !== d.question ||
+    now.recommendation !== d.recommendation ||
+    now.answer !== d.answer ||
+    now.deadline !== d.deadline ||
+    now.why !== d.why
+  )
+    return;
   const matches = boards.filter(
     (b) =>
       !b.stale &&
@@ -251,7 +291,8 @@ export function assistantAnswer(
     live.answer !== d.answer ||
     live.why !== d.why ||
     live.deadline !== d.deadline
-  ) return;
+  )
+    return;
   return {
     environmentId: board.environmentId,
     projectId: board.projectId,
@@ -262,9 +303,62 @@ export function assistantAnswer(
   };
 }
 
+// Validate the entire syntax before any delivery. Each Project still owns
+// its own compare-and-set, so report partial delivery without retrying it.
+export function assistantAnswers(
+  text: string,
+  revision: number,
+  state: QuietThreadState,
+  boards: readonly AssistantStatusBoard[],
+) {
+  const parsed = parseNumberedAnswers(text);
+  if (!parsed || !parsed.choices) return;
+  const seen =
+    state.revision === revision ? state : state.history.find((h) => h.revision === revision);
+  if (!seen) return;
+  const ids = new Set<string>();
+  const answers = [];
+  for (const [n, accept] of parsed.choices) {
+    const d = seen.decisions[n - 1];
+    if (d && ids.has(d.id)) return;
+    if (d) ids.add(d.id);
+    const input = accept ? assistantAnswer(d, state, boards) : undefined;
+    answers.push({ n, input, accept });
+  }
+  return answers;
+}
+
+export const deliverAssistantAnswers = Effect.fn("deliverAssistantAnswers")(function* (
+  answers: NonNullable<ReturnType<typeof assistantAnswers>>,
+  reply: AssistantNeedsYouShape["reply"],
+) {
+  const receipt: string[] = [];
+  for (const { n, input, accept } of answers) {
+    if (!input) {
+      receipt.push(
+        n +
+          (accept
+            ? ". Review the current question."
+            : ". No alternative authorized. Choose Other to clarify."),
+      );
+      continue;
+    }
+    const result = yield* reply(input).pipe(Effect.option);
+    if (Option.isNone(result)) {
+      receipt.push(n + ". Delivery unconfirmed. Check Status before retrying.");
+      continue;
+    }
+    const delivery = result.value.queued ? "Queued for the coordinator." : "Received by Status.";
+    receipt.push(n + ". " + input.text + ". " + delivery);
+  }
+  return receipt.join("\n") + "\nVerification pending.";
+});
+
 export function isDecisionCorrection(text: string) {
   const body = (parseStatusReply(text)?.body ?? text).trim();
-  return /^(?:correction\b|stop\b|cancel\b|hold off\b|(?:actually|wait|no)[,.! ]+.*(?:don['’]t|do not|keep|cancel|stop|meant|instead|wrong)\b|do not\b|don['’]t\b|i (?:meant|said|changed my mind|didn['’]t (?:mean|say|approve|authorize))\b)/i.test(body);
+  return /^(?:correction\b|stop\b|cancel\b|hold off\b|(?:actually|wait|no)[,.! ]+.*(?:don['’]t|do not|keep|cancel|stop|meant|instead|wrong)\b|do not\b|don['’]t\b|i (?:meant|said|changed my mind|didn['’]t (?:mean|say|approve|authorize))\b)/i.test(
+    body,
+  );
 }
 
 export function correctedAnswers(text: string, statuses: readonly ProjectStatus[]) {
@@ -274,22 +368,29 @@ export function correctedAnswers(text: string, statuses: readonly ProjectStatus[
   const candidates = statuses.filter((s) => isStatusBoardVisible(s) && s.decision?.answerMessageId);
   const named = candidates.filter((s) =>
     reply?.statusId
-      ? s.id === reply.statusId && (reply.revision === undefined ||
-          reply.revision === Date.parse(s.decision!.openedAt))
-      : [s.title, s.id, s.id.replaceAll("-", " ")].some((name) =>
-          name.length >= 4 && body.includes(name.toLowerCase())),
+      ? s.id === reply.statusId &&
+        (reply.revision === undefined || reply.revision === Date.parse(s.decision!.openedAt))
+      : [s.title, s.id, s.id.replaceAll("-", " ")].some(
+          (name) => name.length >= 4 && body.includes(name.toLowerCase()),
+        ),
   );
   // An unqualified withdrawal holds pending answers. It never selects a replacement.
-  const withdrawal = /^(?:correction\b|(?:stop|cancel|wait)[.!]?$|i (?:meant|said|changed my mind)\b)|\b(?:decision|recommendation|answer|approval|split|instead|wrong)\b/i;
+  const withdrawal =
+    /^(?:correction\b|(?:stop|cancel|wait)[.!]?$|i (?:meant|said|changed my mind)\b)|\b(?:decision|recommendation|answer|approval|split|instead|wrong)\b/i;
   const affected = named.length || reply?.statusId || !withdrawal.test(body) ? named : candidates;
   return [...new Set(affected.map((s) => s.decision!.answerMessageId!))];
 }
 
 export function assistantCorrection(text: string, boards: readonly AssistantStatusBoard[]) {
-  const candidates = boards.filter((b) => !b.stale).flatMap((board) =>
-    board.statuses.filter((row) => row.decision?.answerMessageId).map((row) => ({ board, row })),
+  const candidates = boards
+    .filter((b) => !b.stale)
+    .flatMap((board) =>
+      board.statuses.filter((row) => row.decision?.answerMessageId).map((row) => ({ board, row })),
+    );
+  const affected = correctedAnswers(
+    text,
+    candidates.map((entry) => entry.row),
   );
-  const affected = correctedAnswers(text, candidates.map((entry) => entry.row));
   const matches = candidates.filter(({ row }) => affected.includes(row.decision!.answerMessageId!));
   const match = matches[0];
   if (!match || matches.length !== 1) return;

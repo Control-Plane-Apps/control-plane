@@ -180,7 +180,14 @@ import { AgentMachines } from "./agentMachines/AgentMachines.ts";
 import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
-import { assistantAnswer, assistantBoards, assistantCorrection, isDecisionCorrection } from "./orchestration/quietStatus.ts";
+import {
+  assistantAnswers,
+  deliverAssistantAnswers,
+  parseNumberedAnswers,
+  assistantBoards,
+  assistantCorrection,
+  isDecisionCorrection,
+} from "./orchestration/quietStatus.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
 import { onTaskDeferralChange } from "./reach/taskAuthority.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -1869,11 +1876,19 @@ const makeWsRpcLayer = (
         if (command.type !== "thread.turn.start" || command.message.source || command.bootstrap)
           return command;
         const correction = isDecisionCorrection(command.message.text);
-        if (!correction && (command.quietRevision === undefined ||
-            !/^yes(?: to)? #?[1-9]\d*[.!]?$/i.test(command.message.text.trim()))) return command;
-        const shell = Option.getOrUndefined(yield* projectionSnapshotQuery.getThreadShellById(command.threadId));
+        if (
+          !correction &&
+          (command.quietRevision === undefined ||
+            !parseNumberedAnswers(command.message.text)?.choices)
+        )
+          return command;
+        const shell = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
+        );
         if (!shell?.quietThread) return command;
-        const home = Option.getOrUndefined(yield* projectionSnapshotQuery.getProjectShellById(shell.projectId));
+        const home = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),
+        );
         const owner = home?.assistant;
         if (owner?.scope !== "global" || owner.coordinatorThreadId !== shell.id) return command;
         const unavailable = new OrchestrationDispatchCommandError({
@@ -1883,15 +1898,23 @@ const makeWsRpcLayer = (
         if (correction) {
           if (!shell.quietThread.history.length && !shell.quietThread.decisions.length)
             return command;
-          const result = yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read).pipe(Effect.option);
+          const result = yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read).pipe(
+            Effect.option,
+          );
           const hold = Option.isSome(result)
             ? assistantCorrection(command.message.text, assistantBoards(result.value))
             : undefined;
-          if (!hold && !/\b(?:question|decision|approval|answer|correction|recommendation)\b/i.test(command.message.text))
+          if (
+            !hold &&
+            !/\b(?:question|decision|approval|answer|correction|recommendation)\b/i.test(
+              command.message.text,
+            )
+          )
             return command;
-          const recorded = hold && assistantNeedsYou.hold
-            ? yield* assistantNeedsYou.hold(hold).pipe(Effect.orElseSucceed(() => false))
-            : false;
+          const recorded =
+            hold && assistantNeedsYou.hold
+              ? yield* assistantNeedsYou.hold(hold).pipe(Effect.orElseSucceed(() => false))
+              : false;
           const guidance = recorded
             ? "A hold was recorded for the pending answer. Verify whether delivery already occurred."
             : "No decision hold confirmed. Clarify the affected Project and check delivery before acting.";
@@ -1900,14 +1923,25 @@ const makeWsRpcLayer = (
             message: { ...command.message, text: command.message.text + "\n\n" + guidance },
           };
         }
-        if (command.quietRevision === undefined || command.sourceProposedPlan ||
-            command.message.attachments.length || command.message.context ||
-            command.message.messageId.startsWith("cp-")) return yield* unavailable;
-        const boards = assistantBoards(yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read));
-        const input = assistantAnswer(command.message.text, command.quietRevision, shell.quietThread, boards);
-        if (!input) return yield* unavailable;
-        const result = yield* assistantNeedsYou.reply(input);
-        const receipt = result.queued ? "Answer queued for the coordinator." : "Answer received by Status.";
+        if (
+          command.quietRevision === undefined ||
+          command.sourceProposedPlan ||
+          command.message.attachments.length ||
+          command.message.context ||
+          command.message.messageId.startsWith("cp-")
+        )
+          return yield* unavailable;
+        const boards = assistantBoards(
+          yield* assistantNeedsYou.readFresh ?? assistantNeedsYou.read,
+        );
+        const answers = assistantAnswers(
+          command.message.text,
+          command.quietRevision,
+          shell.quietThread,
+          boards,
+        );
+        if (!answers?.some(({ input }) => input)) return yield* unavailable;
+        const receipt = yield* deliverAssistantAnswers(answers, assistantNeedsYou.reply);
         return {
           type: "thread.message.user.append" as const,
           threadId: command.threadId,
@@ -1915,7 +1949,7 @@ const makeWsRpcLayer = (
           createdAt: command.createdAt,
           message: {
             messageId: command.message.messageId,
-            text: command.message.text + "\n\n" + receipt + " Verification pending.",
+            text: command.message.text + "\n\n" + receipt,
             attachments: [],
           },
         };
@@ -2079,9 +2113,13 @@ const makeWsRpcLayer = (
                     ),
                   )
                 : false;
-              const routed = approval ? normalizedCommand : yield* routeAssistantAnswer(normalizedCommand).pipe(
-                Effect.mapError((cause) => toDispatchCommandError(cause, "Could not verify this decision.")),
-              );
+              const routed = approval
+                ? normalizedCommand
+                : yield* routeAssistantAnswer(normalizedCommand).pipe(
+                    Effect.mapError((cause) =>
+                      toDispatchCommandError(cause, "Could not verify this decision."),
+                    ),
+                  );
               const result = yield* dispatchNormalizedCommand(routed, approval).pipe(
                 Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
               );
