@@ -2,12 +2,17 @@ import { useFocusEffect } from "@react-navigation/native";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   CommandId,
+  MessageId,
+  quietRetryCommand,
+  quietUrgencyAt,
+  type QuietDecision,
+  type ScopedThreadRef as QuietRef,
   ORCHESTRATION_WS_METHODS,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useCallback, useRef } from "react";
-import { AppState, AccessibilityInfo, Platform } from "react-native";
+import { useCallback, useRef, useEffect, useState } from "react";
+import { Alert, AppState, AccessibilityInfo, Platform } from "react-native";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { uuidv4 } from "../../lib/uuid";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -52,4 +57,40 @@ export function useQuietRead(
       return () => listener.remove();
     }, [environmentId, threadId, revision, send]),
   );
+}
+
+export function useQuietRetry(ref: QuietRef | null) {
+  const dispatch = useAtomCommand(readCommand);
+  return useCallback(
+    (messageId: string) => {
+      if (ref)
+        void dispatch({
+          environmentId: ref.environmentId,
+          input: quietRetryCommand(
+            ref.threadId,
+            MessageId.make(messageId),
+            new Date().toISOString(),
+          ),
+        }).then((result) => {
+          if (result._tag === "Failure")
+            Alert.alert(
+              "Could not retry this answer",
+              "Check the current question and delivery status before trying again.",
+            );
+        });
+    },
+    [dispatch, ref],
+  );
+}
+
+export function useQuietClock(decisions: readonly QuietDecision[] | undefined, minute: number) {
+  const [tick, setTick] = useState(0);
+  const now = Math.max(tick, minute);
+  const at = quietUrgencyAt(decisions, now);
+  useEffect(() => {
+    if (!Number.isFinite(at) || at > now + 120000) return;
+    const timer = setTimeout(() => setTick(Math.max(at, Date.now())), Math.max(0, at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [at, now]);
+  return now;
 }

@@ -47,7 +47,7 @@ export function askSheetState(thread: ReplyThread | null, messageId: string): As
   }
   const reply = selectAssistantLatestReply({
     ...thread,
-    ...quietConversation(thread, thread.quietThread),
+    ...quietConversation(thread, thread.quietThread, true),
   });
   return {
     delivered: true,

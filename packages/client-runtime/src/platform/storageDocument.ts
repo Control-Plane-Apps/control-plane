@@ -3,11 +3,16 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  BearerConnectionProfile,
   type ConnectionRegistration,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
-import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import {
+  BearerConnectionTarget,
+  type ConnectionTarget,
+  PersistedConnectionTarget,
+} from "../connection/model.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredGitHubRoutingPermission } from "../connection/githubRoutingPermissions.ts";
 
@@ -109,8 +114,30 @@ function removeConnectionMetadata(
 export function registerConnectionInCatalog(
   document: ConnectionCatalogDocument,
   registration: ConnectionRegistration,
+  labelOnly = false,
 ): ConnectionCatalogDocument {
   const target = registration.target;
+  if (labelOnly && registration._tag === "BearerConnectionRegistration") {
+    // Apply just the label to the latest persisted records, preserving their order.
+    const { connectionId, environmentId, label } = registration.target;
+    return {
+      ...document,
+      targets: document.targets.map((current) =>
+        current._tag === "BearerConnectionTarget" &&
+        current.environmentId === environmentId &&
+        current.connectionId === connectionId
+          ? new BearerConnectionTarget({ ...current, label })
+          : current,
+      ),
+      profiles: document.profiles.map((current) =>
+        current._tag === "BearerConnectionProfile" &&
+        current.environmentId === environmentId &&
+        current.connectionId === connectionId
+          ? new BearerConnectionProfile({ ...current, label })
+          : current,
+      ),
+    };
+  }
   const previous = document.targets.find(
     (candidate) => candidate.environmentId === target.environmentId,
   );

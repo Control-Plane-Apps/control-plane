@@ -1,5 +1,6 @@
 import type {
   EnvironmentId,
+  CommandId,
   OrchestrationProjectShell,
   OrchestrationThreadShell,
 } from "@t3tools/contracts";
@@ -10,6 +11,8 @@ import type { AgentsUnavailableError } from "./tools.ts";
 
 export interface ValidatedPlacedManager {
   readonly invocation: null;
+  /** A verified one-way answer may omit replyTo only on this append. */
+  readonly answerCommand?: CommandId;
   readonly machineId: string;
   readonly peerProjectId: string;
   readonly role: "standing";

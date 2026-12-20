@@ -2,7 +2,7 @@ import type { ColorValue } from "react-native";
 import { Path, Svg } from "react-native-svg";
 import { withUniwind } from "uniwind";
 
-import { CHAT_GLYPH_PATHS, PANEL_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
+import { CHAT_GLYPH_PATHS, PANEL_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
 
 /**
  * The ChatGPT look icon set (design Icons.dc.html, 2026-12-18): 24 unit
@@ -14,6 +14,7 @@ import { CHAT_GLYPH_PATHS, PANEL_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs"
  */
 export const APP_GLYPH_PATHS = {
   ...CHAT_GLYPH_PATHS,
+  ...QUIET_GLYPH_PATHS,
   /** Main screen Accounts tile (icons/panel/accounts.svg): an open ring and a small one. */
   accounts: PANEL_GLYPH_PATHS.accounts,
 } as const;

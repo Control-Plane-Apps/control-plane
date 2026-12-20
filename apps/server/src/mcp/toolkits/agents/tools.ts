@@ -1,6 +1,7 @@
 import {
   AgentWorkloadEstimate,
   IsoDateTime,
+  MessageId,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
   PROJECT_STATUS_DETAIL_MAX,
@@ -547,6 +548,12 @@ export const StatusSetInput = Schema.Struct({
       description: "Optional http(s) link for Your move. Empty removes it.",
     }),
   ),
+  signal: Schema.optional(
+    Schema.Literals(["hold", "risk", "clear"]).annotate({
+      description:
+        "Waiting only. Mark an explicit hold or risk, or clear it. Omit for routine waiting.",
+    }),
+  ),
   waitingOn: Schema.optional(
     TrimmedNonEmptyString.annotate({ description: "Waiting: who or what this is waiting on." }),
   ),
@@ -600,6 +607,17 @@ export const StatusSetInput = Schema.Struct({
   recommendation: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description: `The full action you recommend, which is what you receive if the user goes with it. At most ${PROJECT_STATUS_LINE_MAX} characters.`,
+    }),
+  ),
+  confirmAnswer: Schema.optional(
+    Schema.Struct({ messageId: MessageId, openedAt: IsoDateTime }).annotate({
+      description:
+        "Acknowledge receipt of the exact decision answer from Status. Pass its answerMessageId and openedAt. This does not confirm completion of the work.",
+    }),
+  ),
+  secondAnswer: Schema.optional(
+    Schema.String.annotate({
+      description: "Optional second button. Its label is the exact reply. Empty removes it.",
     }),
   ),
   answer: Schema.optional(

@@ -198,6 +198,39 @@ describe("connection onboarding", () => {
     }),
   );
 
+  it.effect("rejects blank renames, replaced targets and unavailable credentials", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("saved");
+      const identity = { environmentId, connectionId: "saved-link", label: "Existing" };
+      const entry = Option.some({
+        target: new BearerConnectionTarget(identity),
+        profile: Option.some(
+          new BearerConnectionProfile({
+            ...identity,
+            httpBaseUrl: "https://example.test/",
+            wsBaseUrl: "wss://example.test/",
+          }),
+        ),
+        enabled: true,
+      });
+      const input = { environmentId, renameConnectionId: identity.connectionId, label: "Studio" };
+      const credential = Option.some(new BearerConnectionCredential({ token: "saved-token" }));
+      for (const invalid of [
+        { ...input, label: "  " },
+        { ...input, renameConnectionId: "old" },
+      ]) {
+        const error = yield* Effect.flip(
+          prepareBearerConnectionUpdate({ entry, credential, input: invalid }),
+        );
+        expect(error.reason).toBe("configuration");
+      }
+      const missing = yield* Effect.flip(
+        prepareBearerConnectionUpdate({ entry, credential: Option.none(), input }),
+      );
+      expect(missing.reason).toBe("authentication");
+    }),
+  );
+
   it.effect("updates bearer metadata while preserving the credential and identity", () =>
     Effect.gen(function* () {
       const environmentId = EnvironmentId.make("environment-paired");

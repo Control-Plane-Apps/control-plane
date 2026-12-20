@@ -1,3 +1,4 @@
+import { quietRetryCommand } from "@t3tools/contracts";
 import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
@@ -1051,6 +1052,102 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return marker ? [unarchived, marker] : unarchived;
     }
 
+    case "thread.quiet.retry": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = readModel.projects.find((p) => p.id === thread.projectId && !p.deletedAt);
+      const owner = project?.assistant;
+      const message = thread.messages.findLast(
+        (m) => m.role === "user" && m.source?.kind !== "agent",
+      );
+      const receipts = thread.quietThread?.answerReceipts?.filter(
+        (r) => r.messageId === command.messageId,
+      );
+      // Retry only the original persisted text. Never split a mixed reply or replay
+      // a superseded answer, an uncertain turn or a correction from another device.
+      if (
+        !project ||
+        !owner ||
+        owner.scope === "global" ||
+        owner.archivedAt ||
+        owner.retiredAt ||
+        owner.coordinatorThreadId !== thread.id ||
+        thread.session?.status === "running" ||
+        !message ||
+        message.id !== command.messageId ||
+        message.turnId !== null ||
+        command.commandId !==
+          quietRetryCommand(thread.id, command.messageId, command.createdAt).commandId ||
+        !receipts?.length ||
+        !receipts.every((r) => {
+          const d = owner.statuses?.find((s) => s.id === r.statusId && !s.dismissedAt)?.decision;
+          return (
+            r.projectId === project.id &&
+            r.coordinatorThreadId === thread.id &&
+            r.stage === "failed" &&
+            r.retryable &&
+            d?.answerMessageId === command.messageId &&
+            d.openedAt === r.version &&
+            !d.confirmedAt
+          );
+        }) ||
+        thread.activities.some(
+          (a) =>
+            [
+              "status.answer-held",
+              "status.answer-retried",
+              "provider.user-steer.accepted",
+            ].includes(a.kind) &&
+            a.payload &&
+            typeof a.payload === "object" &&
+            "requestId" in a.payload &&
+            a.payload.requestId === command.messageId,
+        )
+      )
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Check the latest question and delivery before retrying.",
+        });
+      const base = {
+        aggregateKind: "thread" as const,
+        aggregateId: thread.id,
+        occurredAt: command.createdAt,
+        commandId: command.commandId,
+      };
+      const marker = yield* withEventBase(base);
+      return [
+        {
+          ...marker,
+          type: "thread.activity-appended" as const,
+          payload: {
+            threadId: thread.id,
+            activity: {
+              id: marker.eventId,
+              kind: "status.answer-retried",
+              tone: "info" as const,
+              summary: "Answer queued again",
+              turnId: null,
+              createdAt: command.createdAt,
+              payload: { requestId: message.id },
+            },
+          },
+        },
+        {
+          ...(yield* withEventBase(base)),
+          type: "thread.turn-start-requested" as const,
+          payload: {
+            threadId: thread.id,
+            messageId: message.id,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            createdAt: command.createdAt,
+          },
+        },
+      ];
+    }
     case "thread.quiet.read":
     case "thread.quiet.publish": {
       const thread = yield* requireThreadNotArchived({
@@ -2196,6 +2293,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         for (const text of numbered?.replies ?? [command.message.text]) {
           statusReplies.push(
             ...(yield* statusReplyEvents(readModel, {
+              hold: numbered?.holds.has(text) ?? false,
               messageId: command.message.messageId,
               threadId: command.threadId,
               text,

@@ -1,5 +1,8 @@
 import { collectAskCards } from "@t3tools/client-runtime/state/assistant-home";
 import {
+  quietRevisionText,
+  quietHasStopHistory,
+  quietStopList,
   EnvironmentId,
   EventId,
   MessageId,
@@ -13,7 +16,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import {
   cardForDecision,
-  loadedQuietActivity,
+  quietMobileHistory,
   quietConversation,
   quietStateFor,
   visibleSummary,
@@ -219,7 +222,7 @@ it("keeps the release hold visible while writing and beyond the three-item cutof
   expect(visibleSummary(busy, true, true).items).toEqual(items);
 });
 
-it("reconstructs older loaded receipts and multi-part answers beyond 200 without duplicating recent activity", () => {
+it("caps loaded activity and hidden messages together without exposing direct replies", () => {
   const old = TurnId.make("older");
   const messages = [
     {
@@ -236,10 +239,10 @@ it("reconstructs older loaded receipts and multi-part answers beyond 200 without
     { ...message("recent", "assistant"), quiet: true },
     { ...message("direct", "assistant"), turnId: TurnId.make("direct") },
   ];
-  const expanded = loadedQuietActivity(state, messages);
-  expect(expanded).toHaveLength(202);
-  expect(expanded.slice(0, 2).map((event) => event.id)).toEqual(["report", "turn:older"]);
-  expect(expanded.slice(2)).toEqual(state.activity);
+  const expanded = quietMobileHistory(state, messages, []).tail;
+  expect(expanded).toHaveLength(200);
+  expect(expanded.some((e) => e.id === "direct")).toBe(false);
+  expect(expanded.at(-1)?.id).toBe("recent");
 });
 
 it("matches an Assistant ask against raw detail while its trusted result stays out of the feed", () => {
@@ -273,4 +276,27 @@ it("matches an Assistant ask against raw detail while its trusted result stays o
   expect(collectAskCards(detail.activities, detail.messages)[0]?.targets[0]?.answer?.text).toBe(
     "E-sign shipped.",
   );
+});
+
+it("keeps mobile revision history available after an explicit hold returns to waiting", () => {
+  const item = {
+    id: "i",
+    projectId: "p",
+    statusId: "s",
+    updatedAt: at,
+    text: "Review",
+    kind: "hold",
+  };
+  const prior = { ...state, decisions: [], items: [item] };
+  const waiting = {
+    ...prior,
+    revision: 8,
+    history: [prior],
+    items: [{ ...item, kind: "waiting" }],
+  };
+  const [current] = visibleSummary(prior, false, true).items;
+  expect(quietRevisionText(current!)).toBe("Hold · Review");
+  expect(quietStopList(waiting).line).toBe("");
+  expect(quietHasStopHistory(waiting)).toBe(true);
+  expect(quietRevisionText(waiting.history[0]!.items[0]!)).toBe("Hold · Review");
 });

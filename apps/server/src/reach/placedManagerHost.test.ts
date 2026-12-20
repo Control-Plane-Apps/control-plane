@@ -30,6 +30,7 @@ import { AgentListResult } from "../mcp/toolkits/agents/tools.ts";
 import { unlinkedReach, type ReachShape } from "./Reach.ts";
 import {
   agentDeliveryStartId,
+  agentPushId,
   assignmentAnswer,
   capacityWaitId,
   followUpMessage,
@@ -348,6 +349,79 @@ it.effect("checks the placed manager's assignment before answering a completed w
     yield* send;
     f.change({ waitId: "hold" });
     expect((yield* Effect.result(send))._tag).toBe("Failure");
+    expect(f.sent).toEqual([threadId]);
+  }),
+);
+
+it.effect("only relays the accepted coordinator answer on the exact active report", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    f.finishWorker();
+    const threadId = ThreadId.make("linked-child");
+    const push = agentPushId(threadId, "assignment");
+    const report = "cp-remote-send:manager:result:" + encodeURIComponent(push);
+    const messageId = "cp-remote-send:manager:peer:" + agentPushId(manager.id, report);
+    const path = [manager.id, threadId, manager.id, project.assistant.coordinatorThreadId];
+    const receipt = {
+      messageId,
+      senderThreadId: "coordinator",
+      text: assignmentAnswer("Adjust totals"),
+    };
+    const inFlight = {
+      messageId,
+      replyTo: "coordinator",
+      sentAt: TEST_NOW,
+      baselineTurnId: "review",
+      suppressed: false,
+      replyPath: path,
+    };
+    const proof = {
+      firstMessageId: "root",
+      firstMessageAccepted: true,
+      inFlight,
+      resultReceipts: [push],
+      peerReceipts: [receipt],
+      resultAssignments: { [push]: { assignment: "root", child: threadId } },
+      resultPlacements: {
+        [push]: {
+          threadId,
+          machineId: "linked-worker",
+          peerProjectId: "peer-project",
+          createdAt: TEST_NOW,
+          peerCreatedAt: TEST_NOW,
+        },
+      },
+    };
+    const send = f.call(
+      request({
+        op: "send",
+        input: {
+          threadId,
+          message: assignmentAnswer("Correct totals"),
+          adoptedMessageId: messageId,
+          replyPath: [...path, manager.id],
+        },
+      }),
+    );
+    for (const invalid of [
+      { peerReceipts: [] },
+      { peerReceipts: [{ ...receipt, senderThreadId: "another" }] },
+      { peerReceipts: [{ ...receipt, refusal: "stopped" }] },
+      { firstMessageId: "superseded" },
+      { resultReceipts: [] },
+      { inFlight: { ...inFlight, suppressed: true } },
+      { inFlight: { ...inFlight, replyPath: path.slice(1) } },
+      { inFlight: { ...inFlight, messageId: "cp-remote-send:manager:peer:other" } },
+      { inFlight: { ...inFlight, noResult: true as const } },
+      { inFlight: { ...inFlight, answeredPeerMessageId: "answered" } },
+      { inFlight: null },
+    ]) {
+      f.change({ ...proof, ...invalid });
+      expect((yield* Effect.result(send))._tag).toBe("Failure");
+    }
+    expect(f.sent).toEqual([]);
+    f.change(proof);
+    yield* send;
     expect(f.sent).toEqual([threadId]);
   }),
 );

@@ -69,6 +69,7 @@ import {
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
 import { OpenAtLoginSetting } from "./OpenAtLoginSetting";
 import { searchableSetting } from "./settingsSearch";
+import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import {
   EnvironmentRow,
@@ -149,6 +150,7 @@ import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
 import {
+  renameEnvironment as renameEnvironmentAtom,
   connectPairing as connectPairingAtom,
   connectSshEnvironment as connectSshEnvironmentAtom,
 } from "~/connection/onboarding";
@@ -1478,7 +1480,7 @@ function savedBackendStatus(environment: EnvironmentPresentation): {
 /**
  * One added machine in the Environments list. The switch is the main action;
  * the update icon appears only when that machine can take an update; the
- * row menu holds the icon override, trace ID, and removal.
+ * row menu holds rename, the icon override, trace ID, and removal.
  */
 function SavedBackendListRow({
   environment,
@@ -1487,6 +1489,16 @@ function SavedBackendListRow({
   onRemove,
 }: SavedBackendListRowProps) {
   const environmentId = environment.environmentId;
+  const { target, profile } = environment.entry;
+  const canRename =
+    window.desktopBridge !== undefined &&
+    target._tag === "BearerConnectionTarget" &&
+    Option.isSome(profile) &&
+    profile.value._tag === "BearerConnectionProfile" &&
+    profile.value.connectionId === target.connectionId &&
+    profile.value.environmentId === environmentId;
+  const [renameTarget, setRenameTarget] = useState<typeof target | null>(null);
+  const renameEnvironment = useAtomCommand(renameEnvironmentAtom, { reportFailure: false });
   const unsupported = environment.connection.phase === "unsupported";
   const enabled = environment.entry.enabled && !unsupported;
   const isConnected = environment.connection.phase === "connected";
@@ -1639,6 +1651,7 @@ function SavedBackendListRow({
           <EllipsisIcon className="size-3.5" />
         </MenuTrigger>
         <MenuPopup align="end" className="min-w-52">
+          {canRename ? <MenuItem onClick={() => setRenameTarget(target)}>Rename</MenuItem> : null}
           <EnvironmentIconMenu
             environmentId={environmentId}
             serverConfig={environment.serverConfig}
@@ -1652,6 +1665,23 @@ function SavedBackendListRow({
           </MenuItem>
         </MenuPopup>
       </Menu>
+      {renameTarget?._tag === "BearerConnectionTarget" ? (
+        <RenameEnvironmentDialog
+          label={renameTarget.label}
+          onClose={() => setRenameTarget(null)}
+          onSave={async (label) => {
+            const result = await renameEnvironment({
+              environmentId,
+              renameConnectionId: renameTarget.connectionId,
+              label,
+            });
+            if (result._tag !== "Failure") return null;
+            if (isAtomCommandInterrupted(result)) return "Rename interrupted. Try again.";
+            const error = squashAtomCommandFailure(result);
+            return error instanceof Error ? error.message : "Could not rename the environment.";
+          }}
+        />
+      ) : null}
     </EnvironmentRow>
   );
 }

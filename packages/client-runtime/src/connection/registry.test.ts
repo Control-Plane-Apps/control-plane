@@ -20,6 +20,9 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity";
+
+import { createEnvironmentPresentationAtoms } from "../state/presentation.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import {
@@ -1010,6 +1013,90 @@ describe("EnvironmentRegistry", () => {
         expect((yield* Ref.get(harness.storedDisabled)).has(RELAY_TARGET.environmentId)).toBe(
           false,
         );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("publishes a rename without replacing the session or clearing cached data", () =>
+    Effect.gen(function* () {
+      const { environmentId, connectionId } = BEARER_TARGET;
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[connectionId, BEARER_CREDENTIAL]],
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(
+          registry,
+          environmentId,
+          (state) => state.phase === "connected",
+        );
+        const entries = yield* SubscriptionRef.get(registry.entries);
+        const original = entries.get(environmentId)!;
+        const atoms = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+          Effect.sync(() => registry.dispose()),
+        );
+        const catalogValueAtom = Atom.make({ isReady: true, entries });
+        const state = Atom.make(AsyncResult.success(yield* registry.state(environmentId)));
+        const config = Atom.make(null);
+        const { presentationAtom, presentationsAtom } = createEnvironmentPresentationAtoms({
+          catalogValueAtom,
+          stateAtom: () => state,
+          serverConfigValueAtom: () => config,
+        });
+        expect(atoms.get(presentationsAtom).get(environmentId)?.entry.target.label).toBe(
+          BEARER_TARGET.label,
+        );
+        const update = new BearerConnectionRegistration({
+          target: new BearerConnectionTarget({ ...BEARER_TARGET, label: "Studio" }),
+          profile: new BearerConnectionProfile({ ...BEARER_PROFILE, label: "Studio" }),
+          credential: BEARER_CREDENTIAL,
+        });
+        yield* registry.register(update, original);
+        const next = yield* SubscriptionRef.get(registry.entries);
+        atoms.set(catalogValueAtom, { isReady: true, entries: next });
+        expect(atoms.get(presentationAtom(environmentId))?.entry.target.label).toBe("Studio");
+        expect(atoms.get(presentationsAtom).get(environmentId)?.entry.target.label).toBe("Studio");
+        const renamed = next.get(environmentId);
+        expect(renamed?.target).toEqual(update.target);
+        expect(renamed?.profile).toEqual(Option.some(update.profile));
+        expect((yield* registry.state(environmentId)).phase).toBe("connected");
+        expect(yield* Ref.get(harness.sessions)).toHaveLength(1);
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+        expect(yield* Ref.get(harness.cacheClears)).toEqual([]);
+        expect(yield* Effect.flip(registry.register(update, original))).toMatchObject({
+          operation: "register-connection",
+        });
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("does not publish a new label when persistence fails", () =>
+    Effect.gen(function* () {
+      const failure = new Persistence.ConnectionPersistenceError({
+        operation: "register-connection",
+        message: "Cannot save",
+      });
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        { beforeRegistrationRegister: () => Effect.fail(failure) },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const { environmentId } = BEARER_TARGET;
+        const original = (yield* SubscriptionRef.get(registry.entries)).get(environmentId)!;
+        const update = new BearerConnectionRegistration({
+          target: new BearerConnectionTarget({ ...BEARER_TARGET, label: "Studio" }),
+          profile: new BearerConnectionProfile({ ...BEARER_PROFILE, label: "Studio" }),
+          credential: BEARER_CREDENTIAL,
+        });
+        expect(yield* Effect.flip(registry.register(update, original))).toEqual(failure);
+        expect((yield* SubscriptionRef.get(registry.entries)).get(environmentId)).toBe(original);
+        expect((yield* Ref.get(harness.storedTargets)).get(environmentId)).toEqual(BEARER_TARGET);
       }).pipe(Effect.provide(harness.layer));
     }),
   );

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   buildConnectCliClerkAuthorizeUrl,
@@ -10,6 +10,10 @@ import {
 const TEST_PUBLISHABLE_KEY = `pk_test_${btoa("witty-mole-42.clerk.accounts.dev$")}`;
 
 describe("connectCliAuth", () => {
+  beforeEach(() => {
+    vi.stubEnv("VITE_CLERK_CLI_OAUTH_CLIENT_ID", undefined);
+  });
+
   afterEach(() => {
     vi.unstubAllEnvs();
   });
@@ -37,6 +41,7 @@ describe("connectCliAuth", () => {
 
     const url = new URL(authorizeUrl!);
     expect(url.hostname).toBe("witty-mole-42.clerk.accounts.dev");
+    expect(url.searchParams.get("client_id")).toBe("oauthapp_123");
     expect(url.pathname).toBe("/oauth/authorize");
     expect(url.searchParams.get("redirect_uri")).toBe("http://127.0.0.1:34338/callback");
     expect(url.searchParams.get("state")).toBe("state-1");

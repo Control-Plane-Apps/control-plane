@@ -1,3 +1,14 @@
+import {
+  quietDraftChanged,
+  type QuietDecision,
+  type QuietThreadState,
+  type ProjectStatus,
+} from "@t3tools/contracts";
+import { useIsFocused } from "@react-navigation/native";
+import { AppText as Text } from "../../components/AppText";
+import { switchQuietDraft } from "../../state/use-composer-drafts";
+import { statusReplyTagFor } from "../status/projectStatus.logic";
+import { setStatusReplyTag } from "./replyContextStore";
 import { useQuietRead } from "./useQuietRead";
 import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
 import { useChatLoadingPresentation } from "../connection/useChatLoadingPresentation";
@@ -48,6 +59,7 @@ import {
 import {
   Alert,
   AppState,
+  Pressable,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -161,15 +173,26 @@ export interface ThreadDetailScreenProps {
   /** The Assistant's overview above the conversation. */
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
+  readonly renderBeforeMessage?: ThreadFeedProps["renderBeforeMessage"];
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
   readonly composerPlaceholder?: string;
   /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
   readonly composerAccessory?: ReactNode;
+  readonly replaceComposer?: boolean;
   /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
   readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
-  readonly feedFooter?: ReactElement | null;
+  readonly feedFooter?: (scrollCaretVisible: boolean) => ReactElement;
+  readonly quietDecisionContext?:
+    | {
+        state: QuietThreadState;
+        draftRevision: number | undefined;
+        statuses: readonly ProjectStatus[];
+        auto: { blocked: () => boolean; target: QuietDecision; open: () => void } | undefined;
+      }
+    | undefined;
   readonly quietRevision?: number | undefined;
+  readonly quietUnread?: boolean;
   readonly unreadRevision?: number | undefined;
   readonly environmentId: EnvironmentId;
   readonly projectWorkspaceRoot: string | null;
@@ -870,6 +893,61 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     });
   }, [freeze, scrollMessageToEnd]);
 
+  const quietContext = props.quietDecisionContext;
+  const question = quietContext?.auto;
+  const attempted = useRef<string | null>(null);
+  const focusedThread = useIsFocused();
+  useEffect(() => {
+    if (
+      !question ||
+      !focusedThread ||
+      !showContent ||
+      contentPresentationKind !== "ready" ||
+      props.threadSyncStatus !== "live"
+    )
+      return;
+    const key = JSON.stringify([selectedThreadKey, question.target.id, question.target.version]);
+    if (attempted.current === key) return;
+    attempted.current = key;
+    if (
+      !question.blocked() &&
+      endFollowEnabled &&
+      AppState.currentState === "active" &&
+      !reply &&
+      !props.draftMessage.trim() &&
+      !props.draftAttachments.length &&
+      !props.activePendingApproval &&
+      !props.activePendingUserInput
+    )
+      question.open();
+  }, [
+    question,
+    focusedThread,
+    showContent,
+    contentPresentationKind,
+    props.threadSyncStatus,
+    selectedThreadKey,
+    endFollowEnabled,
+    reply,
+    props.draftMessage,
+    props.draftAttachments,
+    props.activePendingApproval,
+    props.activePendingUserInput,
+  ]);
+  const updatedQuestion =
+    reply?.kind === "status" && reply.tag.openedAt
+      ? quietContext?.statuses.find(
+          (row) =>
+            row.id === reply.tag.statusId &&
+            row.decision &&
+            !row.decision.answeredAt &&
+            row.decision.openedAt !== reply.tag.openedAt,
+        )
+      : undefined;
+  const changedDraft =
+    !reply &&
+    !!props.draftMessage.trim() &&
+    quietDraftChanged(quietContext?.state, quietContext?.draftRevision);
   useQuietRead(
     props.environmentId,
     props.selectedThread.id,
@@ -897,7 +975,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     setSeenRevision(props.quietRevision);
   }
   const newMessagesBelow =
-    (!endFollowEnabled && (props.quietRevision ?? 0) > (seenRevision ?? 0)) ||
+    (!endFollowEnabled &&
+      (props.quietUnread || (props.quietRevision ?? 0) > (seenRevision ?? 0))) ||
     hasNewMessagesBelow({
       followingEnd: endFollowEnabled,
       latestMessageId,
@@ -1013,8 +1092,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 props.connectionStateLabel === "connecting" ||
                 props.connectionStateLabel === "reconnecting")
             }
+            renderBeforeMessage={props.renderBeforeMessage}
             renderEntryAccessory={props.renderFeedEntryAccessory}
-            footer={props.feedFooter}
+            footer={props.feedFooter?.(showScrollToEndButton)}
             loadingLines={chatLoading.lines}
           />
         </View>
@@ -1094,8 +1174,45 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     />
                   </Animated.View>
                 ) : null}
+                {quietContext && (updatedQuestion || changedDraft) ? (
+                  <View className="px-5">
+                    <Text
+                      accessibilityLiveRegion="polite"
+                      className="text-[15px] text-foreground-muted"
+                    >
+                      {updatedQuestion
+                        ? "This question changed."
+                        : "The decision list changed while you were typing."}
+                    </Text>
+                    {updatedQuestion || quietContext.state.decisions.length ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        className="min-h-11 justify-center"
+                        onPress={() => {
+                          if (updatedQuestion)
+                            setStatusReplyTag(
+                              selectedThreadKey,
+                              statusReplyTagFor(updatedQuestion, "answer"),
+                            );
+                          switchQuietDraft(selectedThreadKey, quietContext.state.revision);
+                        }}
+                      >
+                        <Text>
+                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
                 {props.composerAccessory && activeUserInputRequestId === null ? (
-                  <View className="shrink-0 px-5 pb-1">{props.composerAccessory}</View>
+                  <View
+                    className="shrink-0 px-5 pb-1"
+                    style={
+                      props.replaceComposer ? { paddingBottom: composerBottomInset } : undefined
+                    }
+                  >
+                    {props.composerAccessory}
+                  </View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View
@@ -1140,7 +1257,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 owns the slot instead. */}
               <View
                 style={
-                  activeUserInputRequestId !== null || props.creationState?.kind === "failed"
+                  activeUserInputRequestId !== null ||
+                  props.replaceComposer ||
+                  props.creationState?.kind === "failed"
                     ? { display: "none" }
                     : undefined
                 }

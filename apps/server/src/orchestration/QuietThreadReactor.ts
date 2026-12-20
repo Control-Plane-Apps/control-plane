@@ -8,6 +8,7 @@ import {
   isProjectInAssistantReach,
   type OrchestrationEvent,
   type QuietActivity,
+  type ProjectStatus,
   type AssistantStatusBoard,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -28,7 +29,7 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { assistantBoards, quietStatus } from "./quietStatus.ts";
+import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -50,6 +51,7 @@ function relevant(event: OrchestrationEvent) {
       return [
         "provider.turn.start.failed",
         "status.answer-held",
+        "status.answer-retried",
         "agent-send.dropped",
         "provider.user-steer.accepted",
       ].includes(event.payload.activity.kind);
@@ -176,9 +178,15 @@ export const layer = Layer.effect(
           list.push(item);
           activity.set(threadId, list);
         };
+        const answered = new Map<string, ProjectStatus[]>();
         for (const event of events) {
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
+            if (event.payload.status?.decision?.answerMessageId) {
+              const rows = answered.get(event.payload.projectId) ?? [];
+              rows.push(event.payload.status);
+              answered.set(event.payload.projectId, rows);
+            }
             dirty.add(event.payload.projectId);
             changed.add(encodeJson([event.payload.projectId, event.payload.statusId]));
             continue;
@@ -302,10 +310,18 @@ export const layer = Layer.effect(
             // Keep a newly completed item through the coalescing window, even
             // when unrelated events arrive before its publication deadline.
             for (const item of pending) if (item.kind === "done") visible.add(item.id);
-            const answers =
-              p.assistant?.statuses?.flatMap((row) =>
-                row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
-              ) ?? [];
+            const statuses = [...(answered.get(p.id) ?? []), ...(p.assistant?.statuses ?? [])];
+            const prior = previous?.answerReceipts ?? [];
+            const answers = [
+              ...new Set([
+                ...prior
+                  .filter((r) => r.stage === "received" || r.stage === "queued")
+                  .map((r) => r.messageId),
+                ...statuses.flatMap((row) =>
+                  row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+                ),
+              ]),
+            ];
             const delivery = new Map<string, string>();
             if (!global && answers.length) {
               const answerIdsJson = encodeJson(answers);
@@ -317,24 +333,49 @@ export const layer = Layer.effect(
               AND pending_message_id IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY requested_at`;
               for (const row of rows) delivery.set(row.id, row.state);
-              const receipts = yield* sql<{ id: string; kind: string; turn_state: string | null }>`
-              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state
+              const receipts = yield* sql<{
+                id: string;
+                kind: string;
+                turn_state: string | null;
+                delivery_held: number | null;
+              }>`
+              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state,json_extract(payload_json,'$.deliveryHeld') AS delivery_held
               FROM projection_thread_activities a
               LEFT JOIN projection_turns t ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
               WHERE a.thread_id=${threadId}
-              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
+              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','status.answer-retried','provider.user-steer.accepted')
               AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
                 IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY a.rowid`;
+              const retried = new Set<string>();
               for (const row of receipts) {
+                if (row.kind === "status.answer-retried") {
+                  retried.add(row.id);
+                  if (delivery.get(row.id) === "dropped") delivery.set(row.id, "retrying");
+                  continue;
+                }
                 if (row.kind === "provider.user-steer.accepted") {
                   // The request joins an existing turn and is never its pending_message_id.
                   delivery.set(row.id, row.turn_state ?? "pending");
                   continue;
                 }
                 const prior = delivery.get(row.id);
-                if (prior !== "completed" && prior !== "running" && prior !== "corrected")
-                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
+                if (prior === "completed" || prior === "running" || prior === "corrected") continue;
+                // The hold request can race successful delivery. Only the provider
+                // can attest that it actually stopped dispatch.
+                if (row.kind === "provider.turn.start.failed" && row.delivery_held === 1) {
+                  delivery.set(row.id, "corrected");
+                  continue;
+                }
+                if (prior !== "correction-requested")
+                  delivery.set(
+                    row.id,
+                    row.kind === "status.answer-held"
+                      ? "correction-requested"
+                      : retried.has(row.id)
+                        ? "error"
+                        : "dropped",
+                  );
               }
             }
             const shared = global
@@ -344,6 +385,7 @@ export const layer = Layer.effect(
                     machineLabel: self.label,
                     projectId: b.id,
                     projectTitle: b.title,
+                    ...(b.mark ? { mark: b.mark } : {}),
                     coordinatorThreadId: b.assistant!.coordinatorThreadId,
                     stale: false,
                     statuses: b.assistant!.statuses ?? [],
@@ -364,10 +406,18 @@ export const layer = Layer.effect(
               delivery,
               now(),
             );
+            const receipts = global
+              ? []
+              : answerReceipts(
+                  p.id,
+                  threadId,
+                  prior,
+                  statuses,
+                  delivery,
+                  p.assistant?.statuses ?? [],
+                );
             if (!global) {
-              const failed = outcome.items.flatMap((item) =>
-                item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : [],
-              );
+              const failed = receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []));
               if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
                 failedAnswers.set(threadId, failed);
                 dirty.add(p.id);
@@ -375,6 +425,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
+              answerReceipts: receipts,
               resume: true,
               ...(global
                 ? {

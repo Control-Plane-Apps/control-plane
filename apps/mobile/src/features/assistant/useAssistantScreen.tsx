@@ -112,6 +112,7 @@ export function useAssistantScreen<
   },
 >(input: {
   readonly project: EnvironmentProject | null;
+  readonly quiet?: boolean;
   readonly threadId: ThreadId | null;
   readonly detail: Pick<OrchestrationThread, "messages" | "activities"> | null;
   readonly feed: ReadonlyArray<E>;
@@ -203,7 +204,7 @@ export function useAssistantScreen<
   // under the greeting, or above the composer once there's a conversation;
   // the deck answers them one at a time above the composer.
   const decide = useComposerDecisions(
-    active && isIPhone ? overview.decisions : NO_DECISIONS,
+    active && isIPhone && !input.quiet ? overview.decisions : NO_DECISIONS,
     actions,
   );
   const openThread = useOpenThread();

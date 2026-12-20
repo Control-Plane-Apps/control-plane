@@ -142,7 +142,7 @@ function EnvironmentNotifications({
         quiet &&
         quiet.revision > quiet.readRevision &&
         alerts?.some((id) => !prior?.alerts?.includes(id))
-          ? quietPreview(quiet)
+          ? quietPreview(quiet, project?.assistant?.scope === "global")
           : undefined;
       const completedAt = Date.parse(thread.latestTurn?.completedAt ?? "");
       const completion =

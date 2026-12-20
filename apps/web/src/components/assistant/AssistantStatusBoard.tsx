@@ -434,7 +434,14 @@ function AllProjectDecisions(props: {
           total={decisions.total}
           sending={false}
           disabled={current.stale}
-          onAnswer={(status) => void answer(current, recommendationButtonLabel(status.decision!))}
+          onAnswer={(status, second) =>
+            void answer(
+              current,
+              second && status.decision?.secondAnswer
+                ? status.decision.secondAnswer
+                : recommendationButtonLabel(status.decision!),
+            )
+          }
           onOther={() => actions.other(current)}
           onClose={decisions.close}
           inPanelClassName="pt-3"

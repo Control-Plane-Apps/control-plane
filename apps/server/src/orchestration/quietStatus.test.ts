@@ -3,10 +3,10 @@ import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
-  AssistantNeedsYouError,
   EnvironmentId,
   MessageId,
   ProjectId,
+  quietReceiptLabel,
   ThreadId,
   type AssistantStatusBoard,
   type ProjectStatus,
@@ -14,8 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import {
-  deliverAssistantAnswers,
-  assistantAnswers,
+  answerReceipts,
   assistantBoards,
   assistantCorrections,
   holdAssistantAnswers,
@@ -66,16 +65,6 @@ const state: QuietThreadState = {
   alertIds: [],
 };
 
-function assistantAnswer(
-  text: string,
-  revision: number,
-  current: QuietThreadState,
-  boards: AssistantStatusBoard[],
-) {
-  const choices = assistantAnswers(text, revision, current, boards);
-  return choices?.length === 1 ? choices[0]?.input : undefined;
-}
-
 it("keeps machine identities separate and excludes revoked, ambiguous and offline boards", () => {
   const machines = [first, second].map((b) => ({
     environmentId: b.environmentId,
@@ -87,25 +76,6 @@ it("keeps machine identities separate and excludes revoked, ambiguous and offlin
   expect(read(first, first, second, board("offline"))).toEqual([first, second]);
   expect(read({ ...first, stale: true }, second)).toEqual([second]);
   expect(read(first, { ...first, coordinatorThreadId: ThreadId.make("other") })).toEqual([]);
-  expect(assistantAnswer("yes to 2", 1, state, read(second, first))).toMatchObject({
-    environmentId: second.environmentId,
-    statusId: row.id,
-    openedAt: at,
-    text: question.answer,
-  });
-  expect(assistantAnswer("yes to 2", 1, state, [first])).toBeUndefined();
-  expect(assistantAnswer("yes to 2", 1, state, [second, second])).toBeUndefined();
-  expect(
-    assistantAnswer("yes to 2", 1, state, [
-      board("two", {
-        ...row,
-        decision: { ...question, answer: "Split the site" },
-      }),
-    ]),
-  ).toBeUndefined();
-  for (const text of ["no to 2", "yes to 2, actually no", "yes to 0"]) {
-    expect(assistantAnswer(text, 1, state, [first, second])).toBeUndefined();
-  }
 });
 
 it("withdraws only the named handoff and leaves delivery failures unresolved", () => {
@@ -134,81 +104,117 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(assistantCorrections(correction, [target, board("one", answered)])).toHaveLength(2);
   const shared = (id: string) =>
     quietStatus([{ ...target, failedAnswerIds: [id] }], true, new Set(), new Set());
-  expect(shared(answerMessageId).items).toMatchObject([{ kind: "failed", statusId: row.id }]);
-  expect(shared("unrelated").items).toEqual([]);
-  for (const stage of ["error", "interrupted", "corrected"]) {
-    const outcome = quietStatus(
-      [target],
-      false,
-      new Set(),
-      new Set(),
-      new Map([[answerMessageId, stage]]),
-    );
-    expect(outcome.decisions).toEqual([]);
-    expect(outcome.items).toMatchObject([
-      { kind: "failed", text: expect.stringContaining("coordinator") },
-    ]);
-  }
-});
-
-it("routes each affirmative once in frozen order, leaving revoked, changed and negative choices pending", () => {
-  const third = { ...first, projectId: ProjectId.make("other") };
-  const boards = [first, second, third];
-  const current = {
-    ...state,
-    ...snapshot(boards.toReversed(), 2),
-    history: [snapshot(boards, 1)],
-  };
-  const answers = (text: string, live = boards) => assistantAnswers(text, 1, current, live);
-  expect(answers("yes to 1 and 2, no to 3")?.map((a) => a.input?.environmentId)).toEqual([
-    "one",
-    "two",
-    undefined,
+  expect(shared(answerMessageId).items).toMatchObject([
+    { kind: "failed", text: "Answer not delivered" },
   ]);
-  expect(answers("yes to 1, 2 and 3", [first, third])?.map((a) => a.input?.projectId)).toEqual([
+  expect(shared(answerMessageId).items[0]).not.toHaveProperty("answerMessageId");
+  const received = answerReceipts("site", "owner", [], [answered], new Map());
+  expect(received[0]?.stage).toBe("received");
+  const next = (state: string) =>
+    answerReceipts("site", "owner", received, [], new Map([[answerMessageId, state]]));
+  expect(next("correction-requested")[0]?.stage).toBe("received");
+  expect(next("corrected")[0]?.stage).toBe("held");
+  expect(next("dropped")[0]?.retryable).toBeUndefined();
+  const dropped = answerReceipts(
     "site",
-    undefined,
-    "other",
-  ]);
-  const changed = board("one", {
-    ...row,
-    decision: { ...question, openedAt: "2026-12-19T21:00:00.000Z" },
-  });
-  expect(answers("yes to 1 and 2", [changed, second])?.map((a) => a.input?.environmentId)).toEqual([
-    undefined,
-    "two",
-  ]);
-  for (const text of [
-    "yes to 1, no to 1",
-    "yes 1 and 1",
-    "yes to 1 or 2",
-    "yes 1, actually wait",
-  ]) {
-    expect(answers(text)).toBeUndefined();
-  }
-  const wrongId = { ...current, decisions: current.decisions.map((d) => ({ ...d, id: "other" })) };
-  expect(assistantAnswers("yes 1", 2, wrongId, boards)?.[0]?.input).toBeUndefined();
+    "owner",
+    received,
+    [answered],
+    new Map([[answerMessageId, "dropped"]]),
+  );
+  expect(dropped[0]).toMatchObject({ stage: "failed", retryable: true });
+  expect(answerReceipts("site", "owner", dropped, [], new Map())[0]?.retryable).toBeUndefined();
+  expect(next("interrupted")[0]?.retryable).toBeUndefined();
+  expect(next("pending")[0]?.stage).toBe("queued");
+  const delivered = next("completed");
+  expect(delivered[0]?.stage).toBe("delivered");
+  expect(answerReceipts("site", "owner", delivered, [], new Map())).toEqual(delivered);
+  expect(answerReceipts("site", "other", received, [], new Map())).toEqual([]);
+  const replacement = {
+    ...answered,
+    decision: { ...answered.decision, answerMessageId: MessageId.make("new") },
+  };
+  expect(
+    answerReceipts("site", "owner", received, [replacement], new Map()).map((r) => r.stage),
+  ).toEqual(["replaced", "received"]);
 });
 
-it.effect("returns one receipt when another Project becomes unavailable during delivery", () =>
-  Effect.gen(function* () {
-    const answers = assistantAnswers("yes to 1 and 2, no to 3", 1, state, [first, second])!;
-    const sent: string[] = [];
-    const receipt = yield* deliverAssistantAnswers(answers, (input) => {
-      sent.push(input.environmentId);
-      return input.environmentId === first.environmentId
-        ? Effect.succeed({ queued: true })
-        : Effect.fail(new AssistantNeedsYouError({ detail: "Permission revoked" }));
-    });
-    expect(sent).toEqual(["one", "two"]);
-    expect(receipt.split("\n")).toEqual([
-      "1. Keep one project. Queued for the coordinator.",
-      "2. Delivery unconfirmed. Check Status before retrying.",
-      "3. No alternative authorized. Choose Other to clarify.",
-      "Verification pending.",
-    ]);
-  }),
-);
+it("treats a user Hold as a reply without claiming delivery was held", () => {
+  const id = MessageId.make("hold");
+  const hold = { ...row, decision: { ...question, heldAt: at, answerMessageId: id } };
+  const received = answerReceipts("site", "owner", [], [hold], new Map());
+  expect(received[0]?.stage).toBe("received");
+  expect(quietReceiptLabel(received, id)?.text).toBe("Received");
+  const delivered = answerReceipts("site", "owner", received, [hold], new Map([[id, "completed"]]));
+  expect(quietReceiptLabel(delivered, id)?.text).toBe("Delivered");
+});
+
+it("replaces a blocked answer even when the delivery hold is still recorded", () => {
+  const id = MessageId.make("blocked");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const delivery = new Map([[id, "corrected"]]);
+  const blocked = answerReceipts("site", "owner", [], [answered], delivery);
+  expect(quietReceiptLabel(blocked, id)?.text).toBe("Delivery held");
+  const newer = MessageId.make("newer");
+  const replacement = {
+    ...row,
+    decision: { ...question, answeredAt: "2026-12-19T20:01:00.000Z", answerMessageId: newer },
+  };
+  const receipts = answerReceipts("site", "owner", blocked, [replacement], delivery);
+  expect(quietReceiptLabel(receipts, id)).toEqual({
+    text: "Replaced by your newer answer",
+    failed: false,
+    retryable: false,
+  });
+  expect(quietReceiptLabel(receipts, newer)?.text).toBe("Received");
+});
+
+it("keeps a requested correction distinct from a proven hold during delivery races", () => {
+  const id = MessageId.make("reply");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const queued = answerReceipts("site", "owner", [], [answered], new Map([[id, "pending"]]));
+  const requested = answerReceipts(
+    "site",
+    "owner",
+    queued,
+    [],
+    new Map([[id, "correction-requested"]]),
+  );
+  expect(requested).toEqual(queued);
+  const completed = new Map([[id, "completed"]]);
+  expect(answerReceipts("site", "owner", requested, [], completed)[0]?.stage).toBe("delivered");
+  const held = answerReceipts("site", "owner", requested, [], new Map([[id, "corrected"]]));
+  expect(held[0]?.stage).toBe("held");
+  expect(answerReceipts("site", "owner", held, [], completed)).toEqual(held);
+});
+
+it("confirms only the acknowledged version and preserves it on reconnect", () => {
+  const id = MessageId.make("reply");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const delivered = answerReceipts("site", "owner", [], [answered], new Map([[id, "completed"]]));
+  const confirmed = { ...answered, decision: { ...answered.decision, confirmedAt: at } };
+  const newer = {
+    ...confirmed,
+    decision: { ...confirmed.decision, openedAt: "2026-12-19T20:01:00.000Z" },
+  };
+  const other = answerReceipts("site", "owner", delivered, [newer], new Map());
+  expect(other.map((r) => r.stage)).toEqual(["delivered", "confirmed"]);
+  const matched = answerReceipts("site", "owner", delivered, [confirmed], new Map());
+  expect(matched[0]?.stage).toBe("confirmed");
+  expect(answerReceipts("site", "owner", matched, [], new Map([[id, "pending"]]))).toEqual(matched);
+});
+
+it("keeps explicit holds separate from approvals and rejects duplicate choices", () => {
+  expect(parseNumberedAnswers("Yes to 1 and 3, hold off on 2")?.choices).toEqual(
+    new Map([
+      [1, true],
+      [3, true],
+      [2, false],
+    ]),
+  );
+  expect(parseNumberedAnswers("yes to 1, hold off on 1")).toHaveProperty("error");
+  expect(parseNumberedAnswers("yes to 1, maybe 2")).toHaveProperty("error");
+});
 
 it.effect(
   "holds all matching answers on Stop, including partial failure, and flags ambiguous corrections",
@@ -275,5 +281,81 @@ it("uses the production adapter to group routine questions but surface blockers 
     expect(sync("ordinary").revision).toBe(1);
   } finally {
     db.close();
+  }
+});
+
+it("projects waiting verbatim and escalates only explicit signals", () => {
+  for (const signal of [undefined, "hold", "risk"] as const) {
+    const status: ProjectStatus = {
+      id: "watch",
+      title: "Release hold?",
+      summary: "Risk review",
+      kind: "waiting",
+      state: "working",
+      waitingOn: "Approval",
+      updatedAt: at,
+      ...(signal ? { signal } : {}),
+    };
+    expect(
+      quietStatus([{ ...board("m", status), mark: "ring" }], true, new Set(), new Set()).items,
+    ).toMatchObject([
+      {
+        kind: signal ?? "waiting",
+        projectMark: "ring",
+        title: status.title,
+        waitingOn: "Approval",
+      },
+    ]);
+  }
+});
+
+it("keeps raw action, summary and worker details out of Assistant items", () => {
+  const status: ProjectStatus = {
+    id: "approval",
+    title: "Review changes",
+    summary: "Awaiting review",
+    kind: "your-move",
+    state: "needs-you",
+    action: "Read the draft",
+    detail: "Internal notes",
+    updatedAt: at,
+  };
+  const result = quietStatus([board("m", status)], true, new Set(), new Set());
+  expect(result.items[0]).toMatchObject({ title: status.title, since: at });
+  for (const text of [status.summary, status.action, status.detail])
+    expect(JSON.stringify(result.items)).not.toContain(text);
+  const waiting = quietStatus(
+    [board("m", { ...status, kind: "waiting", waitingOn: "Approval", state: "working" })],
+    true,
+    new Set(),
+    new Set(),
+  );
+  expect(JSON.stringify(waiting.items)).not.toContain(status.summary);
+  expect(
+    quietStatus([{ ...board("m"), mark: "leaf" }], true, new Set(), new Set()).decisions[0]
+      ?.projectMark,
+  ).toBe("leaf");
+});
+
+it("distinguishes the same waiting text in legacy coordinator and Assistant revisions", () => {
+  for (const signal of ["risk", "hold"] as const) {
+    const status: ProjectStatus = {
+      id: "gate",
+      title: "Release",
+      summary: "Internal review",
+      updatedAt: at,
+      state: "working",
+      kind: "waiting",
+      waitingOn: "Approval",
+      signal,
+    };
+    const label = signal === "risk" ? "Risk" : "Hold";
+    const project = board("one", status);
+    expect(quietStatus([project], false, new Set(), new Set()).items[0]?.text).toBe(
+      label + " · Internal review Approval",
+    );
+    expect(quietStatus([project], true, new Set(), new Set()).items[0]?.text).toBe(
+      label + " · Site: Release",
+    );
   }
 });

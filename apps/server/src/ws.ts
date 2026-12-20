@@ -181,8 +181,6 @@ import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
 import {
-  assistantAnswers,
-  deliverAssistantAnswers,
   parseNumberedAnswers,
   assistantBoards,
   holdAssistantAnswers,
@@ -1868,20 +1866,14 @@ const makeWsRpcLayer = (
           return yield* runBootstrap;
         });
 
-      // Numbered Assistant replies use the same authenticated, versioned delivery
-      // as a deck click. Never send the instruction to a second provider.
+      // Only Project cards can authorize answers across machines. Preserve correction holds.
       const routeAssistantAnswer = Effect.fn("routeAssistantAnswer")(function* (
         command: OrchestrationCommand,
       ) {
         if (command.type !== "thread.turn.start" || command.message.source || command.bootstrap)
           return command;
         const correction = isDecisionCorrection(command.message.text);
-        if (
-          !correction &&
-          (command.quietRevision === undefined ||
-            !parseNumberedAnswers(command.message.text)?.choices)
-        )
-          return command;
+        if (!correction && !parseNumberedAnswers(command.message.text)) return command;
         const shell = Option.getOrUndefined(
           yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
         );
@@ -1891,7 +1883,8 @@ const makeWsRpcLayer = (
             shell.quietThread.revision === command.quietRevision
               ? shell.quietThread
               : shell.quietThread.history.find((h) => h.revision === command.quietRevision);
-          if (seen && !seen.decisions.length) return command;
+          if (!shell.quietThread.decisions.length && (!seen || !seen.decisions.length))
+            return command;
         }
         const home = Option.getOrUndefined(
           yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),
@@ -1917,36 +1910,7 @@ const makeWsRpcLayer = (
             message: { ...command.message, text: command.message.text + "\n\n" + guidance },
           };
         }
-        if (
-          command.quietRevision === undefined ||
-          command.sourceProposedPlan ||
-          command.message.attachments.length ||
-          command.message.context ||
-          command.message.messageId.startsWith("cp-")
-        )
-          return yield* unavailable;
-        const boards = assistantBoards(
-          yield* assistantNeedsYou.readFresh ?? assistantNeedsYou.read,
-        );
-        const answers = assistantAnswers(
-          command.message.text,
-          command.quietRevision,
-          shell.quietThread,
-          boards,
-        );
-        if (!answers?.some(({ input }) => input)) return yield* unavailable;
-        const receipt = yield* deliverAssistantAnswers(answers, assistantNeedsYou.reply);
-        return {
-          type: "thread.message.user.append" as const,
-          threadId: command.threadId,
-          commandId: command.commandId,
-          createdAt: command.createdAt,
-          message: {
-            messageId: command.message.messageId,
-            text: command.message.text + "\n\n" + receipt,
-            attachments: [],
-          },
-        };
+        return yield* unavailable;
       });
 
       const dispatchNormalizedCommand = (

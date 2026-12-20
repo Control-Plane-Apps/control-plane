@@ -67,6 +67,7 @@ export function DecisionDeck(props: {
 }) {
   const pending = usePendingNeedsYouKeys();
   const sent = useSentNeedsYouKeys();
+
   const [answeredHere, setAnsweredHere] = useState(0);
   const [passed, setPassed] = useState<ReadonlySet<string>>(() => new Set());
   const [composingFor, setComposingFor] = useState<string | null>(null);
@@ -128,6 +129,15 @@ export function DecisionDeck(props: {
           <Text className="min-w-0 flex-1 text-[15px] text-foreground-muted" numberOfLines={1}>
             {item.projectTitle}
           </Text>
+          {status.decision.deadline ? (
+            <Text className="text-[13px] text-destructive">
+              Answer by{" "}
+              {new Date(status.decision.deadline).toLocaleTimeString(undefined, {
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+            </Text>
+          ) : null}
         </View>
       )}
       <View accessibilityRole="summary" className="flex-row gap-2 pr-2">
@@ -135,14 +145,16 @@ export function DecisionDeck(props: {
           {status.decision.question || status.title}
         </Text>
         <Text className="text-[15px] leading-[23px] tabular-nums text-foreground-muted">
-          {props.focused?.position ?? view.position} of {props.focused?.total ?? view.total}
+          {(props.focused?.total ?? view.total) > 1
+            ? `${props.focused?.position ?? view.position} of ${props.focused?.total ?? view.total}`
+            : null}
         </Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close decisions"
           hitSlop={10}
           onPress={props.onClose}
-          className="h-[23px] w-7 items-end justify-center"
+          className="min-h-11 min-w-11 items-end justify-center"
         >
           <AppGlyph name="close" size={18} colorClassName="accent-foreground-muted" />
         </Pressable>
@@ -156,6 +168,14 @@ export function DecisionDeck(props: {
             accessibilityLabel={`${label}, the recommended answer to ${status.title}`}
             onPress={() => void answer(label)}
           />
+          {status.decision.secondAnswer ? (
+            <ChatPill
+              tone="ghost"
+              label={status.decision.secondAnswer}
+              disabled={disabled}
+              onPress={() => void answer(status.decision.secondAnswer!)}
+            />
+          ) : null}
           <ChatPill
             tone="ghost"
             label="Other"
@@ -164,6 +184,11 @@ export function DecisionDeck(props: {
             onPress={() => {
               if (disabled || isDecisionPending(key)) return;
               // In the coordinator chat, reply in place without pushing a second copy of this thread.
+              if (item.direct && props.focused) {
+                props.onClose();
+                props.actions.reply(item);
+                return;
+              }
               if (item.direct && !props.projectChat && !props.focused) {
                 // The coordinator's composer takes it from here; move on.
                 setPassed((current) => new Set(current).add(key));
