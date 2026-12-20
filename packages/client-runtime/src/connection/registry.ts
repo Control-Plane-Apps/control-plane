@@ -74,6 +74,7 @@ export class EnvironmentRegistry extends Context.Service<
     readonly start: Effect.Effect<void>;
     readonly register: (
       registration: ConnectionRegistration,
+      renameFrom?: ConnectionCatalogEntry,
     ) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
     readonly reconcilePlatform: (
@@ -436,17 +437,23 @@ export const make = Effect.gen(function* () {
 
   const register = Effect.fn("EnvironmentRegistry.register")(function* (
     registration: ConnectionRegistration,
+    renameFrom?: ConnectionCatalogEntry,
   ) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
     yield* withLeaseLock(
       environmentId,
       Effect.gen(function* () {
-        if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
-          return;
-        }
-        // Editing a saved environment must preserve its disabled state.
+        const platformManaged = (yield* Ref.get(platformEnvironmentIds)).has(environmentId);
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        if (renameFrom !== undefined && (platformManaged || previous !== renameFrom)) {
+          return yield* new Persistence.ConnectionPersistenceError({
+            operation: "register-connection",
+            message: "The saved environment changed. Reopen Rename and try again.",
+          });
+        }
+        if (platformManaged) return;
+        // Editing a saved environment must preserve its disabled state.
         const entry: ConnectionCatalogEntry =
           previous === undefined
             ? registered
@@ -472,12 +479,25 @@ export const make = Effect.gen(function* () {
             ),
           );
         }
-        yield* registrations.register(registration);
+        yield* registrations.register(registration, renameFrom !== undefined);
         yield* Ref.update(persistedTargetsByEnvironment, (current) => {
           const next = new Map(current);
           next.set(environmentId, registration.target);
           return next;
         });
+        if (renameFrom !== undefined) {
+          // Like setEnabled, keep the current session and its streams alive.
+          const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+          if (lease !== undefined) {
+            yield* SubscriptionRef.update(serviceScopes, (current) =>
+              new Map(current).set(environmentId, { ...lease, entry }),
+            );
+          }
+          yield* SubscriptionRef.update(entries, (current) =>
+            new Map(current).set(environmentId, entry),
+          );
+          return;
+        }
         yield* installEntryLocked(entry);
       }),
     );

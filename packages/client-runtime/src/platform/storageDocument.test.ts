@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import { prepareBearerConnectionUpdate } from "../connection/onboarding.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import {
   BearerConnectionCredential,
@@ -313,6 +314,49 @@ describe("ConnectionCatalogDocument", () => {
       EMPTY_CONNECTION_CATALOG_DOCUMENT,
     );
   });
+
+  it.effect("reloads a rename with only the two saved labels changed", () =>
+    Effect.gen(function* () {
+      const profile = new BearerConnectionProfile({
+        ...BEARER_PROFILE,
+        httpBaseUrl: "https://remote.example.test/path/",
+        wsBaseUrl: "wss://socket.example.test/custom/",
+      });
+      const other = new RelayConnectionTarget({
+        environmentId: EnvironmentId.make("other"),
+        label: "My custom name",
+      });
+      const before = {
+        ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+        targets: [BEARER_TARGET, other],
+        profiles: [profile],
+        credentials: [{ connectionId: profile.connectionId, credential: BEARER_CREDENTIAL }],
+        disabledEnvironmentIds: [ENVIRONMENT_ID],
+      };
+      const update = yield* prepareBearerConnectionUpdate({
+        input: {
+          environmentId: ENVIRONMENT_ID,
+          renameConnectionId: profile.connectionId,
+          label: "  Studio  ",
+        },
+        entry: Option.some({
+          target: BEARER_TARGET,
+          profile: Option.some(profile),
+          enabled: false,
+        }),
+        credential: Option.some(BEARER_CREDENTIAL),
+      });
+      const saved = registerConnectionInCatalog(before, update, true);
+      const codec = Schema.fromJsonString(ConnectionCatalogDocument);
+      const encoded = yield* Schema.encodeEffect(codec)(saved);
+      const reloaded = yield* Schema.decodeUnknownEffect(codec)(encoded);
+      expect(reloaded).toEqual({
+        ...before,
+        targets: [new BearerConnectionTarget({ ...BEARER_TARGET, label: "Studio" }), other],
+        profiles: [new BearerConnectionProfile({ ...profile, label: "Studio" })],
+      });
+    }),
+  );
 
   it("does not store DPoP tokens for a different environment or connection kind", () => {
     const bearer = registerConnectionInCatalog(
