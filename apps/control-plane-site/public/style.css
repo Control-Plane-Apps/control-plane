@@ -218,8 +218,12 @@ picture img {
   line-height: 1.04;
   letter-spacing: -0.042em;
 }
-.feature h2 span {
-  display: inline-block;
+.rule {
+  container-type: inline-size;
+}
+.rule h2 span {
+  display: block;
+  white-space: nowrap;
 }
 .feature figure {
   position: relative;
@@ -456,6 +460,16 @@ footer nav a {
 }
 
 @media (max-width: 640px) {
+  .homepage .brand {
+    min-height: 44px;
+  }
+  .homepage .footer-brand a {
+    padding-block: 14px;
+  }
+  .rule h2 {
+    /* The second sentence measures just under nine em in the site font. */
+    font-size: min(34px, 11.2cqi);
+  }
   .homepage header nav {
     gap: 16px;
     font-size: 14px;

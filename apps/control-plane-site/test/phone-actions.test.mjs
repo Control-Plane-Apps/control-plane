@@ -42,3 +42,16 @@ NodeTest.test("the short Mac label preserves the full accessible download name",
     /@container\s*\(width < \d+px\)\s*\{\s*\.download-full\s*\{\s*display:\s*none;\s*\}\s*\.download-short\s*\{\s*display:\s*inline;/,
   );
 });
+
+NodeTest.test("the rule heading keeps its second sentence on a separate, unbroken line", () => {
+  const html = NodeFS.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const css = NodeFS.readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
+  NodeAssert.match(
+    html,
+    /class="say rule">\s*<h2>Set a rule once\. <span>Every agent follows it\.<\/span><\/h2>/,
+  );
+  const secondLine = css.match(/\.rule h2 span\s*\{([^}]*)\}/)?.[1];
+  NodeAssert.ok(secondLine);
+  NodeAssert.match(secondLine, /display:\s*block;/);
+  NodeAssert.match(secondLine, /white-space:\s*nowrap;/);
+});
