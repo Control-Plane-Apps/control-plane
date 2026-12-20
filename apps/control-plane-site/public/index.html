@@ -40,7 +40,7 @@
     <script defer src="/_vercel/insights/script.js"></script>
     <script defer src="/download.js"></script>
   </head>
-  <body>
+  <body class="homepage">
     <a class="skip" href="#main">Skip to content</a>
     <div class="wrap">
       <header>
@@ -87,6 +87,18 @@
         <div class="wrap">
           <picture class="window">
             <source
+              srcset="/screens/phone/hero-dark.svg"
+              media="(max-width: 640px) and (prefers-color-scheme: dark)"
+              width="417"
+              height="876"
+            />
+            <source
+              srcset="/screens/phone/hero-light.svg"
+              media="(max-width: 640px)"
+              width="417"
+              height="876"
+            />
+            <source
               srcset="/screens/app-narrow-dark.webp"
               media="(max-width: 800px) and (prefers-color-scheme: dark)"
               width="1050"
@@ -123,6 +135,18 @@
             <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
           </svg>
           <picture class="float">
+            <source
+              srcset="/screens/phone/machines-dark.svg"
+              media="(max-width: 640px) and (prefers-color-scheme: dark)"
+              width="340"
+              height="257"
+            />
+            <source
+              srcset="/screens/phone/machines-light.svg"
+              media="(max-width: 640px)"
+              width="340"
+              height="257"
+            />
             <source srcset="/screens/machines-dark.webp" media="(prefers-color-scheme: dark)" />
             <img
               src="/screens/machines-light.webp"
@@ -149,6 +173,18 @@
             <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
           </svg>
           <picture class="phone">
+            <source
+              srcset="/screens/phone/decision-dark.svg"
+              media="(max-width: 640px) and (prefers-color-scheme: dark)"
+              width="369"
+              height="161"
+            />
+            <source
+              srcset="/screens/phone/decision-light.svg"
+              media="(max-width: 640px)"
+              width="369"
+              height="161"
+            />
             <source srcset="/screens/phone-dark.webp" media="(prefers-color-scheme: dark)" />
             <img
               src="/screens/phone-light.webp"
@@ -163,7 +199,7 @@
 
       <section class="feature">
         <div class="say">
-          <h2>Set a rule once. Every agent follows it.</h2>
+          <h2>Set a rule once. <span>Every agent follows it.</span></h2>
         </div>
         <figure>
           <svg
@@ -175,13 +211,25 @@
             <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
           </svg>
           <picture class="float memory">
+            <source
+              srcset="/screens/phone/rule-dark.svg"
+              media="(max-width: 640px) and (prefers-color-scheme: dark)"
+              width="330"
+              height="178"
+            />
+            <source
+              srcset="/screens/phone/rule-light.svg"
+              media="(max-width: 640px)"
+              width="330"
+              height="178"
+            />
             <source srcset="/screens/memory-dark.webp" media="(prefers-color-scheme: dark)" />
             <img
               src="/screens/memory-light.webp"
               width="1500"
               height="489"
               loading="lazy"
-              alt="Two rules proposed by agents, each with Keep and Drop."
+              alt="Agent-proposed rules with Keep and Drop controls."
             />
           </picture>
         </figure>
@@ -231,6 +279,18 @@
             <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
           </svg>
           <picture class="float usage">
+            <source
+              srcset="/screens/phone/usage-dark.svg"
+              media="(max-width: 640px) and (prefers-color-scheme: dark)"
+              width="284"
+              height="278"
+            />
+            <source
+              srcset="/screens/phone/usage-light.svg"
+              media="(max-width: 640px)"
+              width="284"
+              height="278"
+            />
             <source srcset="/screens/usage-dark.webp" media="(prefers-color-scheme: dark)" />
             <img
               src="/screens/usage-light.webp"
@@ -247,12 +307,13 @@
         <figure class="letter">
           <blockquote>
             <p>
-              T3 Code showed me what was possible, but I wanted to take the design in a different direction.
+              T3 Code showed me what was possible, but I wanted to take the design in a different
+              direction.
             </p>
             <p>
-              What I wanted was a system where I set the product priorities and sign off on the designs, and a
-              fleet of agents across every machine and gaming PC I own breaks that into real work, the way a
-              human organization would, and ships it as fast as it can.
+              What I wanted was a system where I set the product priorities and sign off on the
+              designs, and a fleet of agents across every machine and gaming PC I own breaks that
+              into real work, the way a human organization would, and ships it as fast as it can.
             </p>
           </blockquote>
           <figcaption>Nick R., Control Plane</figcaption>
