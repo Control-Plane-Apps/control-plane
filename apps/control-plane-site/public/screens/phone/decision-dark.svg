@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 345.82 150.87" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, system-ui, sans-serif">
+  <rect x="0.5" y="0.5" width="344.82" height="149.87" rx="25.74" fill="rgb(27, 27, 27)" stroke="rgba(255, 255, 255, 0.1)"/>
+  <svg viewBox="0 0 24 24" x="17.8" y="18.74" width="14.98" height="14.98">
+    <path d="M12 2.500 21.500 12 12 21.500 2.500 12z" fill="#C0477A" stroke="#C0477A" stroke-width="1.400" stroke-linejoin="round"></path>
+    <circle cx="12" cy="12" r="4" fill="#F5B27A"></circle>
+  </svg>
+  <text x="38.42" y="30.76" fill="rgb(138, 138, 138)" font-size="14.05" letter-spacing="-0.17px">Storefront</text>
+  <text x="17.8" y="57.2" fill="rgb(242, 242, 242)" font-size="15.93" font-weight="600" letter-spacing="-0.17px">Add a tracking link to the</text>
+  <text x="17.8" y="78.75" fill="rgb(242, 242, 242)" font-size="15.93" font-weight="600" letter-spacing="-0.17px">receipt email?</text>
+  <text x="301.78" y="57.0" text-anchor="end" fill="rgb(138, 138, 138)" font-size="14.05" letter-spacing="-0.17px">1 of 2</text>
+  <svg viewBox="0 0 24 24" fill="none" stroke="#8e8e8e" stroke-width="1.8" stroke-linecap="round" x="309.27" y="41.23" width="16.85" height="21.54">
+    <path d="M5 5 19 19M19 5 5 19"></path>
+  </svg>
+  <rect x="17.8" y="97.46" width="116.59" height="41.23" rx="20.61" fill="rgb(242, 242, 242)"/>
+  <text x="76.095" y="123.4" text-anchor="middle" fill="rgb(13, 13, 13)" font-size="14.99" font-weight="500" letter-spacing="-0.17px">Add the link</text>
+  <text x="147.52" y="122.93" fill="rgb(180, 180, 180)" font-size="14.99" font-weight="500" letter-spacing="-0.17px">Other</text>
+  <text x="320.52" y="122.93" text-anchor="end" fill="rgb(180, 180, 180)" font-size="14.99" font-weight="500" letter-spacing="-0.17px">Why?</text>
+</svg>

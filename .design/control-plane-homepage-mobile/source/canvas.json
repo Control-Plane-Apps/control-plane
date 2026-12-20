@@ -1,0 +1,65 @@
+{
+ "v": 3,
+ "createdOnFiles": {
+  "v": 1,
+  "at": "2026-12-20T00:35:46Z"
+ },
+ "title": "Control Plane homepage, phone and desktop",
+ "launch": {
+  "view": "canvas"
+ },
+ "pages": [],
+ "boards": {
+  "Main.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 393,
+   "h": 3815,
+   "title": "Phone"
+  },
+  "Phone-dark.dc.html": {
+   "x": 473,
+   "y": 0,
+   "w": 393,
+   "h": 3815,
+   "title": "Phone, dark"
+  },
+  "Desktop.dc.html": {
+   "x": 1026,
+   "y": 0,
+   "w": 1440,
+   "h": 4482,
+   "title": "Desktop"
+  },
+  "Desktop-dark.dc.html": {
+   "x": 2546,
+   "y": 0,
+   "w": 1440,
+   "h": 4482,
+   "title": "Desktop, dark"
+  }
+ },
+ "order": [
+  "Main.dc.html",
+  "Phone-dark.dc.html",
+  "Desktop.dc.html",
+  "Desktop-dark.dc.html"
+ ],
+ "notes": {
+  "phone": {
+   "x": 0,
+   "y": -300,
+   "text": "Phone",
+   "kind": "title1",
+   "maxW": 866
+  },
+  "desktop": {
+   "x": 1026,
+   "y": -300,
+   "text": "Desktop",
+   "kind": "title1",
+   "maxW": 2960
+  }
+ },
+ "designSystems": []
+}
