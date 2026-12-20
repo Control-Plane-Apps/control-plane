@@ -1,0 +1,219 @@
+import * as NodeSqlite from "node:sqlite";
+import * as NodeCrypto from "node:crypto";
+import {
+  CommandId,
+  isProjectInAssistantReach,
+  type OrchestrationEvent,
+  type QuietActivity,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { QuietThreadEngine } from "../quietThreads/engine.ts";
+import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { quietStatus } from "./quietStatus.ts";
+
+function relevant(event: OrchestrationEvent) {
+  switch (event.type) {
+    case "project.status-updated":
+    case "project.meta-updated":
+    case "project.created":
+    case "project.deleted":
+    case "thread.session-set":
+    case "thread.archived":
+    case "thread.unarchived":
+      return true;
+    case "thread.message-sent":
+      return event.payload.role === "user";
+    case "thread.meta-updated":
+      return !!event.payload.quietThread;
+    default:
+      return false;
+  }
+}
+
+export const QuietThreadReactor = Context.Reference<Effect.Effect<void, never, Scope.Scope>>(
+  "t3/orchestration/QuietThreadReactor",
+  { defaultValue: () => Effect.void },
+);
+export const layer = Layer.effect(
+  QuietThreadReactor,
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const settings = yield* ServerSettingsService;
+    const commands = yield* OrchestrationEngineService;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const sql = yield* SqlClient.SqlClient;
+    return Effect.gen(function* () {
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(
+          () => new NodeSqlite.DatabaseSync(dbPath === ":memory:" ? dbPath : dbPath + ".quiet"),
+        ),
+        (connection) => Effect.sync(() => connection.close()),
+      );
+      const engine = new QuietThreadEngine(db);
+      const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh">();
+      yield* Effect.forkScoped(
+        commands.streamDomainEvents.pipe(
+          Stream.filter(relevant),
+          Stream.runForEach((event) => Queue.offer(queue, event)),
+        ),
+        { startImmediately: true },
+      );
+      yield* Effect.forkScoped(
+        settings.streamChanges.pipe(Stream.runForEach(() => Queue.offer(queue, "refresh"))),
+      );
+      const refresh = Effect.fn("quiet.refresh")(function* (
+        events: readonly (OrchestrationEvent | "refresh")[],
+      ) {
+        const projects = (yield* snapshots.getProjectShells()).filter(
+          (p) => p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt,
+        );
+        const access = (yield* settings.getSettings).assistant;
+        const changed = new Set<string>();
+        const activity = new Map<ThreadId, QuietActivity[]>();
+        const requested = new Set<string>();
+        const add = (threadId: ThreadId, item: QuietActivity) => {
+          const list = activity.get(threadId) ?? [];
+          list.push(item);
+          activity.set(threadId, list);
+        };
+        for (const event of events) {
+          if (event === "refresh") continue;
+          if (event.type === "project.status-updated") {
+            changed.add(JSON.stringify([event.payload.projectId, event.payload.statusId]));
+            continue;
+          }
+          if (
+            event.aggregateKind !== "thread" ||
+            !projects.some((p) => p.assistant?.coordinatorThreadId === event.aggregateId)
+          )
+            continue;
+          const at = event.occurredAt;
+          if (event.type === "thread.message-sent") {
+            const { threadId, messageId, source, text } = event.payload;
+            if (source?.kind === "agent" && source.threadId && !source.scheduleId) {
+              add(threadId, {
+                id: messageId,
+                at,
+                source: source.threadTitle ?? "Agent",
+                threadId: source.threadId,
+                action: "Reported",
+                messageId,
+                result: text.slice(0, 240),
+              });
+            } else if (
+              source?.kind !== "agent" &&
+              /^(?:status|recap|what changed|what.s the status)\??$/i.test(text.trim())
+            )
+              requested.add(threadId);
+          }
+          if (event.type === "thread.session-set" && event.payload.session.activeTurnId) {
+            const { threadId, session } = event.payload;
+            const turnId = session.activeTurnId;
+            if (!turnId) continue;
+            const [agent] = yield* sql<{
+              source: string;
+            }>`SELECT coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
+          FROM projection_turns t JOIN projection_thread_messages m
+          ON t.thread_id=m.thread_id AND t.pending_message_id=m.message_id
+          WHERE t.thread_id=${threadId} AND t.turn_id=${turnId}
+          AND json_extract(m.source_json,'$.kind')='agent'
+          AND json_extract(m.source_json,'$.threadId') IS NOT NULL
+          AND json_extract(m.source_json,'$.scheduleId') IS NULL`;
+            if (agent)
+              add(threadId, {
+                id: "turn:" + turnId,
+                turnId,
+                at,
+                source: agent.source,
+                action: "Agent turn",
+              });
+          }
+        }
+        const active = yield* sql<{
+          project: string;
+          count: number;
+        }>`SELECT t.project_id AS project,count(*) AS count
+      FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
+      WHERE s.status='running' AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.created_by_thread_id IS NOT NULL
+      GROUP BY t.project_id`;
+        for (const p of projects.toSorted(
+          (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
+        )) {
+          const threadId = p.assistant!.coordinatorThreadId;
+          const global = p.assistant?.scope === "global";
+          const boards = global
+            ? projects.filter((b) => !b.assistant?.scope && isProjectInAssistantReach(access, b.id))
+            : [p];
+          const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
+          if (!current) continue;
+          const previous = current.quietThread;
+          if (previous?.readRevision) engine.markRead(threadId, previous.readRevision);
+          const visible = new Set(previous?.items.map((item) => item.id));
+          const next = engine.sync(threadId, {
+            ...quietStatus(boards, global, visible, changed),
+            activeCount: active
+              .filter((a) => boards.some((b) => b.id === a.project))
+              .reduce((sum, a) => sum + a.count, 0),
+            activity: activity.get(threadId) ?? [],
+            requested: requested.has(threadId),
+          });
+          const state = global
+            ? {
+                ...next,
+                history: next.history.map((h) => ({
+                  ...h,
+                  items: h.items.filter((i) => boards.some((b) => b.id === i.projectId)),
+                  decisions: h.decisions.filter((d) => boards.some((b) => b.id === d.projectId)),
+                })),
+              }
+            : next;
+          if (JSON.stringify(previous) === JSON.stringify(state)) continue;
+          yield* commands.dispatch({
+            type: "thread.quiet.publish",
+            threadId,
+            quietThread: state,
+            commandId: CommandId.make("quiet:" + NodeCrypto.randomUUID()),
+            createdAt: new Date().toISOString(),
+          });
+        }
+      });
+      yield* Queue.offer(queue, "refresh");
+      yield* Effect.forkScoped(
+        Effect.forever(
+          Effect.gen(function* () {
+            const due = engine.nextDeadline();
+            const first =
+              due === null
+                ? yield* Queue.take(queue)
+                : yield* Queue.take(queue).pipe(
+                    Effect.timeoutOption(Math.max(0, due - Date.now())),
+                    Effect.map(Option.getOrElse(() => "refresh" as const)),
+                  );
+            const batch = [first, ...(yield* Queue.clear(queue))];
+            if (batch.every((e) => e !== "refresh" && e.type === "thread.meta-updated")) return;
+            yield* refresh(batch).pipe(
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("Quiet thread synchronization failed", cause);
+                  yield* Effect.sleep("1 second");
+                  yield* Queue.offer(queue, "refresh");
+                }),
+              ),
+            );
+          }),
+        ),
+      );
+    });
+  }),
+);

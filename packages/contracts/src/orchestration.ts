@@ -877,6 +877,7 @@ const OrchestrationLatestTurnState = Schema.Literals([
 export type OrchestrationLatestTurnState = typeof OrchestrationLatestTurnState.Type;
 
 export const OrchestrationLatestTurn = Schema.Struct({
+  quiet: Schema.optionalKey(Schema.Boolean),
   turnId: TurnId,
   state: OrchestrationLatestTurnState,
   requestedAt: IsoDateTime,
@@ -1448,6 +1449,14 @@ const AgentLifecycleGuard = Schema.optionalKey(
   }),
 );
 
+const QuietReadCommand = Schema.Struct({
+  type: Schema.Literal("thread.quiet.read"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  revision: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+
 const ThreadArchiveCommand = Schema.Struct({
   /** Verify an earlier linked archive without issuing a new archive. */
   archiveReceiptOnly: Schema.optionalKey(Schema.Literal(true)),
@@ -1918,6 +1927,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -1961,6 +1971,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -2392,6 +2403,13 @@ const TaskSyncApplyCommand = Schema.Struct({
 
 const InternalOrchestrationCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("thread.quiet.publish"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    quietThread: QuietThreadState,
+    createdAt: IsoDateTime,
+  }),
+  Schema.Struct({
     type: Schema.Literal("project.coordinator.restore"),
     commandId: CommandId,
     projectId: ProjectId,
@@ -2634,6 +2652,7 @@ export const ThreadPinReorderedPayload = Schema.Struct({
 });
 
 export const ThreadMetaUpdatedPayload = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   threadId: ThreadId,
   // Order updates use this existing event so older clients can ignore the
   // new field while continuing to decode the event stream.

@@ -8,6 +8,7 @@
  */
 import {
   CommandId,
+  QuietThreadState,
   IsoDateTime,
   ModelSelection,
   NonNegativeInt,
@@ -42,6 +43,7 @@ export const ProjectionThread = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   archivedAt: Schema.NullOr(IsoDateTime),
+  quietThread: Schema.optional(Schema.NullOr(QuietThreadState)),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(IsoDateTime),
   unsettledAt: Schema.NullOr(IsoDateTime),

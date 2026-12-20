@@ -380,6 +380,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   OrchestrationEvent,
   {
     type:
+      | "thread.meta-updated"
       | "thread.message-sent"
       | "thread.proposed-plan-upserted"
       | "thread.activity-appended"
@@ -389,6 +390,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   }
 > {
   return (
+    (event.type === "thread.meta-updated" && !!event.payload.quietThread) ||
     event.type === "thread.message-sent" ||
     event.type === "thread.proposed-plan-upserted" ||
     event.type === "thread.activity-appended" ||

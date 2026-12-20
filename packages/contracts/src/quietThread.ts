@@ -55,3 +55,42 @@ export const QuietThreadState = Schema.Struct({
   history: Schema.Array(QuietRevision),
 });
 export type QuietThreadState = typeof QuietThreadState.Type;
+
+interface QuietMessage {
+  readonly id: string;
+  readonly role: string;
+  readonly source?:
+    | {
+        readonly kind: string;
+        readonly threadId?: string | undefined;
+        readonly scheduleId?: string | undefined;
+      }
+    | undefined;
+  readonly turnId?: string | null | undefined;
+}
+
+/** Agent receipts have user role. Never infer provenance from their text or a nearby turn. */
+export function quietVisibleMessages<M extends QuietMessage>(thread: {
+  readonly quietThread?: QuietThreadState | undefined;
+  readonly messages: readonly M[];
+}): readonly M[] {
+  if (!thread.quietThread) return thread.messages;
+  const turns = new Set<string>();
+  for (const item of thread.quietThread.activity) {
+    if (item.turnId && item.action === "Agent turn") turns.add(item.turnId);
+  }
+  return thread.messages.filter((message) => {
+    if (message.role === "user") {
+      return !(
+        message.source?.kind === "agent" &&
+        message.source.threadId &&
+        !message.source.scheduleId
+      );
+    }
+    return !(
+      (message.role === "assistant" || message.role === "reasoning") &&
+      message.turnId &&
+      turns.has(message.turnId)
+    );
+  });
+}

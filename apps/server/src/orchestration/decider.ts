@@ -1048,6 +1048,49 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return marker ? [unarchived, marker] : unarchived;
     }
 
+    case "thread.quiet.read":
+    case "thread.quiet.publish": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = readModel.projects.find((entry) => entry.id === thread.projectId);
+      const current = thread.quietThread;
+      if (
+        project?.assistant?.coordinatorThreadId !== thread.id ||
+        (command.type === "thread.quiet.read" &&
+          (!current || command.revision > current.revision)) ||
+        (command.type === "thread.quiet.publish" &&
+          current &&
+          command.quietThread.revision < current.revision)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Quiet thread revision is unavailable.",
+        });
+      }
+      const state = command.type === "thread.quiet.publish" ? command.quietThread : current!;
+      const readRevision = Math.max(
+        current?.readRevision ?? 0,
+        command.type === "thread.quiet.read" ? command.revision : state.readRevision,
+      );
+      return {
+        ...(yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: thread.id,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        })),
+        type: "thread.meta-updated" as const,
+        payload: {
+          threadId: thread.id,
+          updatedAt: thread.updatedAt,
+          quietThread: { ...state, readRevision },
+        },
+      };
+    }
+
     case "thread.settle":
     case "thread.auto-settle": {
       const thread = yield* requireThreadNotArchived({

@@ -80,9 +80,13 @@ export function rollupSidebarThreadStatus(
 }
 
 export function hasUnseenCompletion(
-  thread: Pick<OrchestrationThreadShell, "latestTurn"> & { lastVisitedAt?: string | undefined },
+  thread: Pick<OrchestrationThreadShell, "latestTurn" | "quietThread"> & {
+    lastVisitedAt?: string | undefined;
+  },
 ): boolean {
-  if (!thread.latestTurn?.completedAt) return false;
+  if (thread.quietThread && thread.quietThread.revision > thread.quietThread.readRevision)
+    return true;
+  if (thread.latestTurn?.quiet || !thread.latestTurn?.completedAt) return false;
   const completedAt = Date.parse(thread.latestTurn.completedAt);
   if (Number.isNaN(completedAt)) return false;
   if (!thread.lastVisitedAt) return false;
@@ -97,7 +101,9 @@ export type ThreadIndicatorStatus = SidebarThreadStatus | "unread";
 
 export function resolveThreadIndicatorStatus(
   thread: SidebarThreadStatusInput &
-    Pick<OrchestrationThreadShell, "latestTurn"> & { lastVisitedAt?: string | undefined },
+    Pick<OrchestrationThreadShell, "latestTurn" | "quietThread"> & {
+      lastVisitedAt?: string | undefined;
+    },
 ): ThreadIndicatorStatus {
   const status = resolveSidebarThreadStatus(thread);
   return status === "ready" && hasUnseenCompletion(thread) ? "unread" : status;
@@ -140,7 +146,8 @@ type SidebarTitleThread = Pick<
   readonly remoteAgent?: StatusRemoteAgent;
   readonly hasActionableProposedPlan?: boolean;
   readonly session: Pick<OrchestrationSession, "status" | "lastError" | "updatedAt"> | null;
-  readonly latestTurn: Pick<OrchestrationLatestTurn, "state" | "completedAt"> | null;
+  readonly quietThread?: OrchestrationThreadShell["quietThread"];
+  readonly latestTurn: Pick<OrchestrationLatestTurn, "state" | "completedAt" | "quiet"> | null;
 };
 
 /** Timestamp acknowledged by opening this thread, including failures outside a turn. */
@@ -199,7 +206,14 @@ export function resolveSidebarTitleState(
     linkedQuestion
   )
     return "needs-you";
-  if (latestTurn?.state === "completed" && unseen(latestTurn.completedAt)) return "finished";
+  if (
+    !isOpen &&
+    thread.quietThread &&
+    thread.quietThread.revision > thread.quietThread.readRevision
+  )
+    return "finished";
+  if (!latestTurn?.quiet && latestTurn?.state === "completed" && unseen(latestTurn.completedAt))
+    return "finished";
   if (
     session?.status === "running" ||
     session?.status === "starting" ||

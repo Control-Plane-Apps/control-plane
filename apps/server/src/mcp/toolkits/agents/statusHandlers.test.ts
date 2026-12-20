@@ -1,3 +1,5 @@
+import * as Fiber from "effect/Fiber";
+import * as Quiet from "../../../orchestration/QuietThreadReactor.ts";
 import * as FileSystem from "effect/FileSystem";
 import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
@@ -2509,3 +2511,51 @@ describe("typed board rows", () => {
       ),
   );
 });
+
+it.effect(
+  "publishes one quiet decision to its owner and Assistant and accepts reads only on those threads",
+  () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, PAYOUTS);
+        const engine = yield* OrchestrationEngineService;
+        const receipts = yield* engine.streamDomainEvents.pipe(
+          Stream.filter(
+            (e) =>
+              e.type === "thread.meta-updated" && e.payload.quietThread?.decisions.length === 1,
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const start = yield* Quiet.QuietThreadReactor.pipe(Effect.provide(Quiet.layer));
+        yield* start;
+        const published = yield* Fiber.join(receipts);
+        expect(published.map((e) => e.aggregateId)).toEqual([COORDINATOR, ASSISTANT]);
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const shell = yield* snapshots.getShellSnapshot();
+        const owner = shell.threads.find((t) => t.id === COORDINATOR)?.quietThread;
+        const assistant = shell.threads.find((t) => t.id === ASSISTANT)?.quietThread;
+        expect(owner?.decisions[0]?.question).toBe(PAYOUTS.question);
+        expect(assistant?.decisions).toEqual(owner?.decisions);
+        expect(assistant?.alertIds).toEqual([]);
+        expect(shell.threads.find((t) => t.id === SALES)?.quietThread).toBeUndefined();
+        const read = (threadId: ThreadId, revision: number) =>
+          dispatch({
+            type: "thread.quiet.read",
+            threadId,
+            revision,
+            commandId: nextCommandId(),
+            createdAt: NOW,
+          });
+        yield* read(SALES, 1).pipe(Effect.flip);
+        yield* read(COORDINATOR, 2).pipe(Effect.flip);
+        yield* read(COORDINATOR, 1);
+        expect(
+          (yield* snapshots.getShellSnapshot()).threads.find((t) => t.id === COORDINATOR)
+            ?.quietThread?.readRevision,
+        ).toBe(1);
+      }),
+    ),
+);
