@@ -1,5 +1,10 @@
 import { expect, it } from "vite-plus/test";
-import { quietStopList, quietVisibleMessages, type QuietThreadState } from "./quietThread.ts";
+import {
+  quietOwner,
+  quietStopList,
+  quietVisibleMessages,
+  type QuietThreadState,
+} from "./quietThread.ts";
 
 it("leaves worker history untouched and folds only linked agent requests and their exact turns", () => {
   const at = "2026-12-20T00:00:00Z";
@@ -104,4 +109,46 @@ it("keeps 21 and 100 rows bounded, grouped by route and led by real stops", () =
       }).line,
     ).toBe("Stop release · " + list.line);
   }
+});
+
+it("caps six actions at five and keeps an explicit hold first through a live update", () => {
+  const updatedAt = "2026-12-20T00:00:00Z";
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: String(i),
+    statusId: String(i),
+    projectId: "p",
+    text: "Review",
+    kind: "your-move",
+    updatedAt,
+  }));
+  const state = { items, updatedAt, decisions: [], revision: 1 };
+  expect(quietStopList(state)).toMatchObject({ remaining: 1, line: "6 need you" });
+  expect(quietStopList(state).moves).toHaveLength(5);
+  const hold = { ...items[0]!, id: "hold", kind: "hold", title: "Review", projectTitle: "Site" };
+  const updated = quietStopList({ ...state, items: [...items, hold] }, true);
+  expect(updated.line).toBe("Hold · Site · Review · 6 need you");
+  expect(updated.moves).toEqual(items);
+});
+it("only opens a live owner on the exact route", () => {
+  const item = {
+    id: "1",
+    statusId: "1",
+    projectId: "p",
+    environmentId: "a",
+    coordinatorThreadId: "owner",
+    text: "Review",
+    kind: "waiting",
+    updatedAt: "2026-12-20T00:00:00Z",
+  };
+  const project = { id: "p", environmentId: "a", assistant: { coordinatorThreadId: "owner" } };
+  expect(quietOwner(item, [project])).toBe(project);
+  expect(quietOwner(item, [{ ...project, environmentId: "b" }])).toBeUndefined();
+  expect(
+    quietOwner(item, [{ ...project, assistant: { coordinatorThreadId: "other" } }]),
+  ).toBeUndefined();
+  expect(
+    quietOwner(item, [
+      { ...project, assistant: { ...project.assistant, retiredAt: item.updatedAt } },
+    ]),
+  ).toBeUndefined();
 });

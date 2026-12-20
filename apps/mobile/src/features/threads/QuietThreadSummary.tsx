@@ -1,17 +1,20 @@
 import { ProjectMark } from "../../components/ProjectMark";
 import { SymbolView } from "../../components/AppSymbol";
-import { useThreadShells } from "../../state/entities";
+import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
+import { useMinuteNow } from "../../lib/useMinuteNow";
+import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
-import { quietItemLabel, quietStopList } from "@t3tools/contracts";
+import { quietOwner, quietItemLabel, quietStopList } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietDecision,
   QuietRevision,
+  QuietSummaryItem,
   QuietThreadState,
 } from "@t3tools/contracts";
-import { useMemo, useState, type ReactNode } from "react";
-import { Alert, Linking, Pressable, ScrollView, View } from "react-native";
+import { useRef, useLayoutEffect, type Ref, useMemo, useState, type ReactNode } from "react";
+import { AccessibilityInfo, Alert, Linking, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import {
@@ -225,6 +228,85 @@ export function useQuietDeck(
   };
 }
 
+function ActionRow({
+  item,
+  age,
+  ownerAction,
+  focusRef,
+}: {
+  item: QuietSummaryItem;
+  age: string;
+  ownerAction: (item: QuietSummaryItem) => (() => void) | undefined;
+  focusRef?: Ref<View> | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const owner = open ? ownerAction(item) : undefined;
+  const waiting = item.kind === "waiting";
+  const title = item.projectTitle ?? "Project";
+  const label = item.title ?? item.text;
+  const meta = waiting ? item.waitingOn : age;
+  const url = item.url;
+  return (
+    <View>
+      <Pressable
+        ref={focusRef}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen(!open)}
+        className="min-h-11 flex-row items-center gap-2.5 pr-2"
+      >
+        {!waiting && (
+          <ProjectMark
+            projectId={item.projectId}
+            projectTitle={title}
+            mark={item.projectMark}
+            size={18}
+          />
+        )}
+        <Text className="flex-1 text-[16px]" numberOfLines={open ? undefined : 1}>
+          {!waiting && item.title ? title + " · " : ""}
+          {label}
+        </Text>
+        {meta ? (
+          <Text
+            numberOfLines={open ? undefined : 1}
+            className="max-w-[45%] text-right text-[14px] text-foreground-muted tabular-nums"
+          >
+            {meta}
+          </Text>
+        ) : null}
+      </Pressable>
+      {open ? (
+        <View className={waiting ? "pb-2 pr-2" : "pl-7 pb-2 pr-2"}>
+          <Text selectable className="text-[15px] text-foreground-muted">
+            {item.detail ?? item.text}
+          </Text>
+          {url && /^https?:\/\//i.test(url) ? (
+            <Pressable
+              accessibilityRole="link"
+              className="min-h-11 justify-center"
+              onPress={() =>
+                void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
+              }
+            >
+              <Text className="underline">View details</Text>
+            </Pressable>
+          ) : null}
+          {owner ? (
+            <Pressable
+              accessibilityRole="button"
+              className="min-h-11 justify-center"
+              onPress={owner}
+            >
+              <Text>Open {title}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function WaitingProject({
   items,
   children,
@@ -276,6 +358,43 @@ function AssistantSummary({
 }: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & { children: ReactNode }) {
   const [all, setAll] = useState(false);
   const list = quietStopList(state, all);
+  const projects = useProjects();
+  const threads = useThreadShells();
+  const openThread = useOpenThread();
+  const now = useMinuteNow();
+  const firstNew = useRef<View>(null);
+  useLayoutEffect(() => {
+    const target = firstNew.current;
+    if (all && target) {
+      target.focus();
+      AccessibilityInfo.sendAccessibilityEvent(target, "focus");
+    }
+  }, [all]);
+  const ownerAction = (item: QuietSummaryItem) => {
+    const project = quietOwner(item, projects);
+    const coordinator = project?.assistant?.coordinatorThreadId;
+    return project &&
+      coordinator &&
+      threads.some(
+        (t) =>
+          t.environmentId === project.environmentId &&
+          t.projectId === project.id &&
+          t.id === coordinator,
+      )
+      ? () => openThread(project.environmentId, coordinator)
+      : undefined;
+  };
+  const actionRow = (item: QuietSummaryItem, index?: number) => {
+    return (
+      <ActionRow
+        key={item.id}
+        item={item}
+        age={summaryAgeShort(item.since ?? item.updatedAt, now)}
+        ownerAction={ownerAction}
+        focusRef={index === 5 ? firstNew : undefined}
+      />
+    );
+  };
   const renderItem = (item: QuietRevision["items"][number]) => {
     const url = item.url;
     return (
@@ -312,6 +431,7 @@ function AssistantSummary({
           return (
             <Pressable
               key={decision.id}
+              ref={index === 5 ? firstNew : undefined}
               accessibilityRole="button"
               accessibilityState={{ disabled: pending }}
               disabled={pending}
@@ -322,10 +442,13 @@ function AssistantSummary({
                 {index + 1}. {decision.projectTitle} · {decision.question}
                 {pending ? " (submitted)" : ""}
               </Text>
+              <Text className="text-[14px] text-foreground-muted tabular-nums">
+                {summaryAgeShort(decision.openedAt, now)}
+              </Text>
             </Pressable>
           );
         })}
-        {list.moves.map(renderItem)}
+        {list.moves.map((item, i) => actionRow(item, list.decisions.length + i))}
         {list.remaining ? (
           <Pressable
             accessibilityRole="button"
@@ -343,7 +466,7 @@ function AssistantSummary({
         ) : null}
         {Array.from(list.groups, ([key, items]) => (
           <WaitingProject key={key} items={items}>
-            {items.map(renderItem)}
+            {items.map((item) => actionRow(item))}
           </WaitingProject>
         ))}
         {list.updates.map(renderItem)}

@@ -302,3 +302,19 @@ it("projects waiting verbatim and escalates only explicit signals", () => {
     ]);
   }
 });
+
+it("uses the action for expanded Your move rows without adding worker details", () => {
+  const status: ProjectStatus = {
+    id: "approval",
+    title: "Review changes",
+    summary: "Awaiting review",
+    kind: "your-move",
+    state: "needs-you",
+    action: "Read the draft",
+    detail: "Internal notes",
+    updatedAt: at,
+  };
+  const result = quietStatus([board("m", status)], true, new Set(), new Set());
+  expect(result.items[0]).toMatchObject({ detail: "Read the draft", since: at });
+  expect(JSON.stringify(result.items)).not.toContain("Internal notes");
+});

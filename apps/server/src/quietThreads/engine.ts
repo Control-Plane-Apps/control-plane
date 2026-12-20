@@ -83,13 +83,15 @@ const key = (item: {
   );
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
 const finished = new Set(["done", "resolved", "verified", "completed"]);
-const itemValue = (item: QuietSummaryItem) =>
+const itemValue = (item: QuietSummaryItem, includeDetail = true) =>
   JSON.stringify([
     key(item),
     item.kind,
     item.text,
     item.url,
-    ...(item.kind === "waiting" && item.projectMark ? [item.projectMark] : []),
+    ...(includeDetail && item.detail !== undefined
+      ? [item.detail, item.since, item.projectMark]
+      : []),
     ...(item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
@@ -395,7 +397,7 @@ export class QuietThreadEngine {
                   ? 60000
                   : 300000),
         );
-        if (urgent.has(item.kind) || action) alerts.push(itemValue(item));
+        if (urgent.has(item.kind) || action) alerts.push(itemValue(item, false));
       }
       for (const id of oldItems.keys()) schedule("item:" + id, now + 60000);
       const oldChoices = new Map(previous.decisions.map((d) => [key(d), d]));
@@ -432,7 +434,8 @@ export class QuietThreadEngine {
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
           ) ||
-          JSON.stringify(previous.items.map(itemValue)) !== JSON.stringify(items.map(itemValue)) ||
+          JSON.stringify(previous.items.map((item) => itemValue(item))) !==
+            JSON.stringify(items.map((item) => itemValue(item))) ||
           JSON.stringify(previous.decisions.map(choiceValue)) !==
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {

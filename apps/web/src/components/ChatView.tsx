@@ -233,6 +233,7 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+import { quietOwner } from "@t3tools/contracts";
 import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
 import { useQuietRead } from "./quiet/useQuietRead";
@@ -10751,6 +10752,15 @@ export default function ChatView(props: ChatViewProps) {
                         state={quiet}
                         draftRevision={draftRevision}
                         onRead={markQuietRead}
+                        now={Date.parse(nowMinute + ":00Z")}
+                        ownerAction={(item) => {
+                          const project = quietOwner(item, allProjects);
+                          const coordinator = project?.assistant?.coordinatorThreadId;
+                          if (!project || !coordinator) return;
+                          const ref = scopeThreadRef(project.environmentId, coordinator);
+                          if (readThreadShell(ref)?.projectId !== project.id) return;
+                          return () => openLinkedThread(ref);
+                        }}
                         timeline={quietView}
                         conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={

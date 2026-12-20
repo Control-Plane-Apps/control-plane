@@ -23,6 +23,8 @@ export const QuietSummaryItem = Schema.Struct({
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
+  detail: Schema.optionalKey(Schema.String),
+  since: Schema.optionalKey(IsoDateTime),
   waitingOn: Schema.optionalKey(Schema.String),
   text: Schema.String,
   kind: Schema.String,
@@ -181,4 +183,31 @@ export function quietStopList(state: QuietRevision, expanded = false) {
     moves: moves.slice(0, Math.max(0, limit - state.decisions.length)),
     remaining: Math.max(0, need - 5),
   };
+}
+
+/** Only a currently available coordinator on the exact route owns a row.
+ * Never fall back to a similarly named project or an activity thread. */
+export function quietOwner<
+  T extends {
+    id: string;
+    environmentId: string;
+    assistant?:
+      | {
+          coordinatorThreadId?: string | null | undefined;
+          archivedAt?: string | null | undefined;
+          retiredAt?: string | null | undefined;
+        }
+      | null
+      | undefined;
+  },
+>(item: QuietSummaryItem, projects: readonly T[]) {
+  if (!item.environmentId || !item.coordinatorThreadId) return;
+  return projects.find(
+    (p) =>
+      p.id === item.projectId &&
+      p.environmentId === item.environmentId &&
+      p.assistant?.coordinatorThreadId === item.coordinatorThreadId &&
+      !p.assistant?.archivedAt &&
+      !p.assistant?.retiredAt,
+  );
 }

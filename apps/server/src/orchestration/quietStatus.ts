@@ -15,6 +15,7 @@ import {
   isStatusBoardVisible,
   isStatusNeedingUser,
   statusKindOf,
+  statusKindSince,
   statusRemoteAgentOfflineAt,
   type OrchestrationProjectShell,
   type QuietDecision,
@@ -130,7 +131,13 @@ export function quietStatus(
         statusId,
         kind: kind === "waiting" ? (row.signal ?? kind) : kind,
         title: row.title,
-        ...(kind === "waiting" && scoped && project.mark ? { projectMark: project.mark } : {}),
+        ...(global && (kind === "your-move" || kind === "waiting")
+          ? {
+              detail: kind === "your-move" ? (row.action ?? row.summary) : row.summary,
+              since: statusKindSince(row),
+            }
+          : {}),
+        ...(scoped && project.mark ? { projectMark: project.mark } : {}),
         ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
         text: global
           ? (scoped ? project.projectTitle : project.title) + ": " + row.title

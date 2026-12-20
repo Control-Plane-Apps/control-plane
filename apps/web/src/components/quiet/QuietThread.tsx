@@ -1,7 +1,13 @@
+import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
 import { quietItemLabel, quietStopList } from "@t3tools/contracts";
 import { ChevronDownIcon, ChevronRightIcon, QuestionsIcon, ProblemIcon } from "~/icons";
-import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
+import type {
+  QuietSummaryItem,
+  QuietDecision,
+  QuietRevision,
+  QuietThreadState,
+} from "@t3tools/contracts";
 import { useEffect, useLayoutEffect, type ReactNode, useMemo, useRef, useState } from "react";
 import type { quietTimeline } from "./quietThread.logic";
 
@@ -20,6 +26,8 @@ interface QuietProps {
   conversation: boolean;
   draftRevision?: number | undefined;
   projectName?: ((id: string) => string) | undefined;
+  now?: number;
+  ownerAction?: (item: QuietSummaryItem) => (() => void) | undefined;
   openThread: (id: string) => void;
   openDecision: (target: QuietDecision, order: readonly QuietDecision[]) => void;
   onRead?: (revision: number) => void;
@@ -195,6 +203,78 @@ function Revision({
   );
 }
 
+function ActionRow({
+  item,
+  title,
+  age,
+  ownerAction,
+}: {
+  item: QuietSummaryItem;
+  title: string;
+  age: string;
+  ownerAction: QuietProps["ownerAction"];
+}) {
+  const [open, setOpen] = useState(false);
+  const owner = open ? ownerAction?.(item) : undefined;
+  const waiting = item.kind === "waiting";
+  const label = item.title ?? item.text;
+  const meta = waiting ? item.waitingOn : age;
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        data-quiet-action={waiting ? undefined : ""}
+        className="flex min-h-7 w-full items-center gap-2.5 rounded-md pe-2 text-start text-sm leading-5 hover:bg-(--surface-2) focus-visible:outline-offset-[-2px]"
+      >
+        {!waiting && (
+          <ProjectMark
+            project={{ id: item.projectId, title, mark: item.projectMark }}
+            className="size-[18px]"
+          />
+        )}
+        <span className={open ? "min-w-0 flex-1" : "min-w-0 flex-1 truncate"}>
+          {!waiting && item.title ? title + " · " : ""}
+          {label}
+        </span>
+        {meta && (
+          <span
+            className={
+              open
+                ? "max-w-[45%] text-end text-[13px] text-(--text-3) tabular-nums"
+                : "max-w-[45%] truncate text-end text-[13px] text-(--text-3) tabular-nums"
+            }
+          >
+            {meta}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div
+          className={
+            waiting
+              ? "pb-2 pe-2 text-[13px] leading-5 text-(--text-2)"
+              : "ps-7 pb-2 pe-2 text-[13px] leading-5 text-(--text-2)"
+          }
+        >
+          <p>{item.detail ?? item.text}</p>
+          {item.url && /^https?:\/\//i.test(item.url) && (
+            <a className="me-3 underline" href={item.url} target="_blank" rel="noreferrer">
+              View details
+            </a>
+          )}
+          {owner && (
+            <button type="button" className="text-(--text) hover:underline" onClick={owner}>
+              Open {title}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function WaitingProject({
   title,
   items,
@@ -231,6 +311,8 @@ function WaitingProject({
 function StopList({
   state,
   projectName,
+  ownerAction,
+  now = Date.parse(state.updatedAt),
   openDecision,
   children,
 }: QuietProps & { children: ReactNode }) {
@@ -240,13 +322,27 @@ function StopList({
   const more = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const button = more.current;
-    if (all && button && button === document.activeElement)
-      button.scrollIntoView({ block: "nearest" });
+    if (!all || !button || button !== document.activeElement) return;
+    const region = button.parentElement;
+    const next = region?.querySelectorAll<HTMLButtonElement>("[data-quiet-action]")[5];
+    if (!region || !next) return;
+    next.focus({ preventScroll: true });
+    const delta = next.getBoundingClientRect().bottom - region.getBoundingClientRect().bottom;
+    if (delta > 0) region.scrollTop += delta;
   }, [all]);
   if (!list.line) return null;
   const Glyph = list.stops.length ? ProblemIcon : QuestionsIcon;
   const name = (item: QuietDecision | QuietRevision["items"][number]) =>
     item.projectTitle ?? projectName?.(item.projectId);
+  const actionRow = (item: QuietSummaryItem) => (
+    <ActionRow
+      key={item.id}
+      item={item}
+      title={name(item) ?? "Project"}
+      age={summaryAgeShort(item.since ?? item.updatedAt, now)}
+      ownerAction={ownerAction}
+    />
+  );
   const itemRow = (item: QuietRevision["items"][number]) => (
     <p key={item.id}>
       {quietItemLabel(item, name(item))}
@@ -290,13 +386,19 @@ function StopList({
             <button
               type="button"
               key={decision.id}
-              className="cursor-pointer text-start hover:underline"
+              data-quiet-action=""
+              className="flex min-h-7 shrink-0 items-center gap-2.5 pe-2 text-start text-sm hover:underline"
               onClick={() => openDecision(decision, state.decisions)}
             >
-              {index + 1}. {name(decision)} · {decision.question}
+              <span className="min-w-0 flex-1 truncate">
+                {index + 1}. {name(decision)} · {decision.question}
+              </span>
+              <span className="text-[13px] text-(--text-3) tabular-nums">
+                {summaryAgeShort(decision.openedAt, now)}
+              </span>
             </button>
           ))}
-          {list.moves.map(itemRow)}
+          {list.moves.map(actionRow)}
           {!!list.remaining && (
             <button
               type="button"
@@ -316,7 +418,7 @@ function StopList({
           <div>
             {Array.from(list.groups, ([key, items]) => (
               <WaitingProject key={key} title={name(items[0]!) ?? "Project"} items={items}>
-                {items.map(itemRow)}
+                {items.map(actionRow)}
               </WaitingProject>
             ))}
           </div>
