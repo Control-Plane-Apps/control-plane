@@ -42,6 +42,7 @@ export function LinkedStatusComposer({
               placeholder="Ask anything"
               autoFocus
               multiline
+              editable={!sending}
               value={reply}
               onChangeText={setReply}
               className="max-h-48 min-h-16 px-3 py-2 text-base"

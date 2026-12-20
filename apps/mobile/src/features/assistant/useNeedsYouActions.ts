@@ -9,15 +9,18 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { StackActions } from "@react-navigation/native";
 import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
-import { Atom } from "effect/unstable/reactivity";
+import {
+  enqueueDecision,
+  sentNeedsYouKeysAtom,
+  submitDecision,
+} from "../../state/decision-delivery";
 import { useCallback, useMemo } from "react";
 import { Alert } from "react-native";
 
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { appAtomRegistry } from "../../state/atom-registry";
 import { useThreadShells } from "../../state/entities";
-import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
+import { threadOutboxManager } from "../../state/thread-outbox";
 import { setStatusReplyTag } from "../status/statusReplyStore";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
@@ -30,12 +33,6 @@ import { statusReplyTagFor } from "../status/projectStatus.logic";
 // open the coordinator.
 
 export type { NeedsYouItem } from "./useMobileNeedsYou";
-
-/** Questions answered from this device, until the coordinator clears them. */
-const sentNeedsYouKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("mobile:assistant:sent-needs-you"),
-);
 
 export function useSentNeedsYouKeys(): ReadonlySet<string> {
   return useAtomValue(sentNeedsYouKeysAtom);
@@ -75,8 +72,6 @@ export function useNeedsYouActions(): NeedsYouActions {
       const route = needsYouAnswerRoute(item, label);
       if (route === null) return false;
       const key = sentNeedsYouKey(item);
-      const sent = appAtomRegistry.get(sentNeedsYouKeysAtom);
-      if (sent.has(key)) return false;
       const coordinator =
         threads.find(
           (thread) =>
@@ -84,41 +79,37 @@ export function useNeedsYouActions(): NeedsYouActions {
             thread.id === coordinatorThreadId,
         ) ?? null;
       const metadata = makeQueuedMessageMetadata();
-      appAtomRegistry.set(sentNeedsYouKeysAtom, new Set([...sent, key]));
       try {
-        const delivery =
+        return await submitDecision(key, () =>
           route.kind === "direct"
-            ? enqueueThreadOutboxMessage({
-                environmentId: item.project.environmentId,
-                threadId: coordinatorThreadId,
-                messageId: MessageId.make(metadata.messageId),
-                commandId: CommandId.make(metadata.commandId),
-                text: route.text,
-                attachments: [],
-                ...(coordinator !== null
-                  ? {
-                      modelSelection: coordinator.modelSelection,
-                      runtimeMode: coordinator.runtimeMode,
-                      interactionMode: coordinator.interactionMode,
-                    }
-                  : {}),
-                createdAt: metadata.createdAt,
-              })
+            ? enqueueDecision(
+                {
+                  environmentId: item.project.environmentId,
+                  threadId: coordinatorThreadId,
+                  messageId: MessageId.make(metadata.messageId),
+                  commandId: CommandId.make(metadata.commandId),
+                  text: route.text,
+                  attachments: [],
+                  ...(coordinator !== null
+                    ? {
+                        modelSelection: coordinator.modelSelection,
+                        runtimeMode: coordinator.runtimeMode,
+                        interactionMode: coordinator.interactionMode,
+                      }
+                    : {}),
+                  createdAt: metadata.createdAt,
+                },
+                threadOutboxManager,
+              )
             : sendRemote(route.request).then((result) => {
                 if (result._tag !== "Success") {
                   if (isAtomCommandInterrupted(result))
                     throw new Error("The answer was interrupted.");
                   throw squashAtomCommandFailure(result);
                 }
-              });
-        await delivery;
-        return true;
-      } catch (error) {
-        const current = appAtomRegistry.get(sentNeedsYouKeysAtom);
-        appAtomRegistry.set(
-          sentNeedsYouKeysAtom,
-          new Set([...current].filter((candidate) => candidate !== key)),
+              }),
         );
+      } catch (error) {
         Alert.alert(
           "Could not send the answer",
           statusActionFailureMessage(error, item.machineLabel),

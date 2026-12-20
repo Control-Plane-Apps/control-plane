@@ -1,3 +1,9 @@
+import {
+  enqueueDecision,
+  submitDecision,
+  sentNeedsYouKeysAtom,
+  finishDecisionDelivery,
+} from "./decision-delivery";
 import { acknowledgedThreadMessagesAtom } from "./acknowledged-thread-messages";
 import {
   CommandId,
@@ -762,4 +768,82 @@ describe("thread outbox recovery rollback", () => {
     expect(remainingMessages()).toEqual([]);
     expect(harness.setPendingConnectionError).toHaveBeenCalledWith("too large");
   });
+});
+
+it("keeps a custom decision in the deck through delayed failure and blocks duplicate taps", async () => {
+  const delivery = Promise.withResolvers<void>();
+  const send = vi.fn(() => delivery.promise);
+  const key = "linked-v1";
+  const pending = submitDecision(key, send);
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(false);
+  expect(await submitDecision(key, send)).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  delivery.reject(new Error("offline"));
+  await expect(pending).rejects.toThrow("offline");
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(false);
+  expect(await submitDecision(key, async () => {})).toBe(true);
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(true);
+});
+
+it("releases only a rejected decision version after durable recovery and accepts its retry on ack", async () => {
+  const text = "Re: Launch [status:launch@1735689600000]\n\nOnly in Boise";
+  const first = queuedMessage({ messageId: "decision-1", text });
+  const next = queuedMessage({ messageId: "decision-2", text: text.replace("9600000", "9600001") });
+  const send = (key: string, message: QueuedThreadMessage) =>
+    submitDecision(key, () => enqueueDecision(message, harness.manager));
+  const key = "launch-v1";
+  await harness.manager.load();
+  const pending = send(key, first);
+  const second = send("launch-v2", next);
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  const sent = () => appAtomRegistry.get(sentNeedsYouKeysAtom);
+  expect(sent().has(key)).toBe(false);
+  expect(await send(key, first)).toBe(false);
+  await completeQueuedMessageDelivery(next, harness.manager.revisionOf(next.messageId));
+  expect(await second).toBe(true);
+  const rejected = expect(pending).rejects.toThrow("not delivered");
+  expect(await restoreRejectedQueuedMessage(first, "rejected")).toBe("restored");
+  await rejected;
+  expect(
+    composerDrafts.getComposerDraftSnapshot(`${first.environmentId}:${first.threadId}`).text,
+  ).toBe(text);
+  expect(sent().has(key)).toBe(false);
+  expect(sent().has("launch-v2")).toBe(true);
+  const retry = queuedMessage({ messageId: "decision-3", text });
+  const retried = send(key, retry);
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  finishDecisionDelivery(first, true);
+  expect(sent().has(key)).toBe(false);
+  await completeQueuedMessageDelivery(retry, harness.manager.revisionOf(retry.messageId));
+  expect(await retried).toBe(true);
+  expect(sent().has(key)).toBe(true);
+});
+
+it("blocks a replay of the same queued question after a restart", async () => {
+  const text = "Re: Launch [status:launch@1735689600000]\n\nOnly in Boise";
+  await harness.manager.enqueue(queuedMessage({ messageId: "before-restart", text }));
+  await expect(
+    enqueueDecision(
+      queuedMessage({ messageId: "after-restart", text: text.replace("Boise", "Idaho") }),
+      harness.manager,
+    ),
+  ).rejects.toThrow("already queued");
+  expect(remainingMessages()).toHaveLength(1);
+});
+
+it("never marks an original decision sent when the acknowledged payload changed", async () => {
+  const message = queuedMessage({
+    messageId: "changed-reply",
+    text: "Re: Launch [status:launch@1]\n\nCustom",
+  });
+  await harness.manager.load();
+  const answer = submitDecision("changed-reply", () => enqueueDecision(message, harness.manager));
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  const rejected = expect(answer).rejects.toThrow("not delivered");
+  finishDecisionDelivery({ ...message, text: "Re: Launch [status:launch@2]\n\nCustom" }, true);
+  await rejected;
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has("changed-reply")).toBe(false);
 });

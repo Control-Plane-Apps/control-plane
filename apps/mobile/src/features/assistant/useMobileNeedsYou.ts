@@ -170,6 +170,7 @@ export function sentNeedsYouKey(item: NeedsYouItem): string {
   return JSON.stringify([
     item.environmentId,
     item.projectId,
+    item.coordinatorThreadId,
     item.status.id,
     item.status.decision.openedAt,
   ]);

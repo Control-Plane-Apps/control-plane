@@ -1299,7 +1299,11 @@ export function setComposerDraftText(
     const existing = normalizeDraft(current[draftKey]);
     const context = referencedComposerContext(value, existing.context);
     const edited = withReferencedContextFiles(existing, value, context);
-    const revision = value.trim() ? (existing.quietRevision ?? quietRevision) : undefined;
+    const revision = value.trim()
+      ? existing.text.trim()
+        ? (existing.quietRevision ?? quietRevision)
+        : quietRevision
+      : undefined;
     const draft =
       edited.quietRevision === revision ? edited : { ...edited, quietRevision: revision };
     removed = existing.attachments.filter((attachment) => !draft.attachments.includes(attachment));
@@ -1551,6 +1555,7 @@ export function clearComposerDraftContentState(
   // draft leaves the store rather than lingering as a blank row.
   const {
     importedShareIds: _importedShareIds,
+    quietRevision: _quietRevision,
     context: _context,
     modelSelection,
     modelSelectionBaseline,

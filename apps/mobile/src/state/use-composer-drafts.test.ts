@@ -2119,6 +2119,7 @@ describe("mobile composer drafts", () => {
     const draftKey = "environment-1:thread-1";
     const draft: ComposerDraft = {
       text: "send this",
+      quietRevision: 7,
       attachments: [],
       importedShareIds: ["share-1"],
       modelSelection: {
@@ -2999,4 +3000,15 @@ it("freezes the first quiet revision through edits and persistence until the dra
   setComposerDraftText("thread", "", 5);
   setComposerDraftText("thread", "yes to 1", 6);
   expect(getComposerDraftSnapshot("thread").quietRevision).toBe(6);
+});
+
+it("starts with the current decision order when an older blank draft retained settings", () => {
+  appAtomRegistry.set(composerDraftsAtom, {
+    thread: { text: "", attachments: [], quietRevision: 2, runtimeMode: "full-access" },
+  });
+  setComposerDraftText("thread", "yes to 1", 9);
+  expect(getComposerDraftSnapshot("thread")).toMatchObject({
+    runtimeMode: "full-access",
+    quietRevision: 9,
+  });
 });
