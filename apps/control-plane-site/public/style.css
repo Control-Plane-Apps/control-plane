@@ -215,6 +215,9 @@ picture img {
   line-height: 1.04;
   letter-spacing: -0.042em;
 }
+.feature h2 span {
+  display: inline-block;
+}
 .feature figure {
   position: relative;
   display: grid;
@@ -494,9 +497,6 @@ footer nav a {
     margin-bottom: -76.74%;
     box-shadow: none;
     border-radius: 0;
-  }
-  .feature h2 span {
-    display: inline-block;
   }
   .feature figure {
     padding: 44px 0;
