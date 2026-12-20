@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   MessageId,
   ProjectId,
+  quietReceiptLabel,
   ThreadId,
   type AssistantStatusBoard,
   type ProjectStatus,
@@ -136,6 +137,36 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(
     answerReceipts("site", "owner", received, [replacement], new Map()).map((r) => r.stage),
   ).toEqual(["replaced", "received"]);
+});
+
+it("treats a user Hold as a reply without claiming delivery was held", () => {
+  const id = MessageId.make("hold");
+  const hold = { ...row, decision: { ...question, heldAt: at, answerMessageId: id } };
+  const received = answerReceipts("site", "owner", [], [hold], new Map());
+  expect(received[0]?.stage).toBe("received");
+  expect(quietReceiptLabel(received, id)?.text).toBe("Received");
+  const delivered = answerReceipts("site", "owner", received, [hold], new Map([[id, "completed"]]));
+  expect(quietReceiptLabel(delivered, id)?.text).toBe("Delivered");
+});
+
+it("replaces a blocked answer even when the delivery hold is still recorded", () => {
+  const id = MessageId.make("blocked");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const delivery = new Map([[id, "corrected"]]);
+  const blocked = answerReceipts("site", "owner", [], [answered], delivery);
+  expect(quietReceiptLabel(blocked, id)?.text).toBe("Delivery held");
+  const newer = MessageId.make("newer");
+  const replacement = {
+    ...row,
+    decision: { ...question, answeredAt: "2026-12-19T20:01:00.000Z", answerMessageId: newer },
+  };
+  const receipts = answerReceipts("site", "owner", blocked, [replacement], delivery);
+  expect(quietReceiptLabel(receipts, id)).toEqual({
+    text: "Replaced by your newer answer",
+    failed: false,
+    retryable: false,
+  });
+  expect(quietReceiptLabel(receipts, newer)?.text).toBe("Received");
 });
 
 it("keeps a requested correction distinct from a proven hold during delivery races", () => {
