@@ -20,3 +20,9 @@ test("no page links to Support in its navigation", async () => {
   const pages = (await readdir(publicDir, { recursive: true })).filter((p) => p.endsWith(".html"));
   for (const page of pages) assert.doesNotMatch(await read(page), /href="\/support"/, page);
 });
+
+test("the docs page sends people to GitHub Issues, not an email address", async () => {
+  const docs = await read("docs.html");
+  assert.match(docs, /href="https:\/\/github\.com\/Control-Plane-Apps\/control-plane\/issues"/);
+  assert.doesNotMatch(docs, /mailto:/);
+});
