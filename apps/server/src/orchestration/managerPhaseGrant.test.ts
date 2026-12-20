@@ -355,13 +355,19 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     let stored: RemoteAgentRecord | null = null;
     const starts: string[] = [];
     let reconciled = 0;
+    let staleRegistry = false;
     const pass = () =>
       linkedBacklog(
         sql,
         { placementInputs: () => Effect.succeed(inputs) },
         {
           homeLabel: Effect.succeed("home"),
-          get: () => Effect.succeed(stored ? Option.some(stored) : Option.none()),
+          get: () =>
+            Effect.succeed(
+              stored
+                ? Option.some(staleRegistry ? { ...stored, createAttempted: false } : stored)
+                : Option.none(),
+            ),
           reserve: (input) =>
             Effect.sync(() => {
               const record: RemoteAgentRecord = {
@@ -391,8 +397,7 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
               if (check) yield* check;
               if (beforeFirstTurn) yield* beforeFirstTurn;
               starts.push(input.machineId);
-              // Simulate a stale registry after the durable send marker.
-              stored = { ...record, createAttempted: false };
+              stored = { ...record, createAttempted: true };
               return yield* new RemoteAgentError({ detail: "lost reply", stage: "start" });
             }),
           recoverStart: (record) =>
@@ -429,6 +434,14 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     yield* pass();
     assert.deepStrictEqual(starts, ["b"]);
     inputs = offers(now, 20, now + 1000);
+    staleRegistry = true;
+    yield* Effect.all([pass(), pass()], { concurrency: "unbounded" });
+    assert.strictEqual(reconciled, 0);
+    assert.deepStrictEqual(starts, ["b"]);
+    assert.deepStrictEqual(yield* sql`SELECT linked_sent,blocker FROM manager_phases`, [
+      { linked_sent: 1, blocker: "Linked start needs reconciliation" },
+    ]);
+    staleRegistry = false;
     yield* pass();
     yield* pass();
     assert.strictEqual(reconciled, 2);

@@ -472,10 +472,16 @@ describe("AgentCompletionReactor", () => {
     () =>
       Effect.gen(function* () {
         let available = false;
+        let pauseDuringCheck = Effect.void;
         const reason = "Not enough memory on fixture";
         const admission = Layer.mock(AgentAdmission)({
           environmentId: EnvironmentId.make("local"),
-          launch: () => Effect.sync(() => (available ? null : reason)),
+          launch: (thread) =>
+            Effect.suspend(() =>
+              available && thread === "racing"
+                ? pauseDuringCheck.pipe(Effect.as(null))
+                : Effect.succeed(available ? null : reason),
+            ),
         });
         return yield* Effect.gen(function* () {
           const f = yield* makeFixture;
@@ -516,6 +522,8 @@ describe("AgentCompletionReactor", () => {
           const other = A("other-manager");
           yield* f.createThread(other, "Other", { pinned: true, createdBy: COORDINATOR });
           const sibling = yield* assign("ready-other", "Check files", other);
+          const racing = yield* assign("racing", "Held after discovery");
+          pauseDuringCheck = phases.hold(racing, "Manual pause").pipe(Effect.asVoid, Effect.orDie);
           const paused = yield* assign("paused", "Pause while waiting");
           const uncertain = yield* assign("uncertain", "Missing receipt");
           const cancelled = yield* assign("cancelled", "Cancel while waiting");
@@ -548,6 +556,8 @@ describe("AgentCompletionReactor", () => {
               assert.strictEqual(yield* f.turnStartsOf(sibling), 1);
               assert.strictEqual(yield* f.turnStartsOf(id), 1);
               assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
+              assert.strictEqual(yield* f.turnStartsOf(racing), 0);
+              assert.strictEqual(yield* blocker(racing), "Manual pause");
               assert.strictEqual(yield* f.turnStartsOf(paused), 0);
               assert.strictEqual(yield* f.turnStartsOf(cancelled), 0);
               assert.strictEqual(yield* f.turnStartsOf(uncertain), 0);

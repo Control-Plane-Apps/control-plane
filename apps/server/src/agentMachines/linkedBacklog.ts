@@ -211,7 +211,9 @@ export function linkedBacklog(
       if (prior?.firstMessageAccepted) return yield* confirm;
       // A durable send marker outranks a stale registry snapshot. Only a
       // confirmed refusal or proof of a create-only attempt permits another turn.
-      if (prior && (prior.createAttempted !== false || q.linked_sent === 1)) {
+      if (prior?.createAttempted === false && q.linked_sent === 1)
+        return yield* phases.block(id, "Linked start needs reconciliation");
+      if (prior && prior.createAttempted !== false) {
         const found = yield* remote.recoverStart(
           prior,
           ids.messageId,
