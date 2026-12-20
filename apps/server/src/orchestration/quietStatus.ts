@@ -354,6 +354,7 @@ export function answerReceipts(
   previous: readonly QuietAnswerReceipt[],
   statuses: readonly ProjectStatus[],
   delivery: ReadonlyMap<string, string>,
+  current: readonly ProjectStatus[] = statuses,
 ): QuietAnswerReceipt[] {
   const byAnswer = new Map<string, QuietAnswerReceipt>();
   const key = (r: QuietAnswerReceipt) => JSON.stringify([r.statusId, r.version, r.messageId]);
@@ -372,6 +373,7 @@ export function answerReceipts(
       version: d.openedAt,
       messageId: d.answerMessageId,
       answeredAt,
+      question: d.question,
       stage: d.confirmedAt ? "confirmed" : "received",
     };
     if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
@@ -387,13 +389,26 @@ export function answerReceipts(
     if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
       return { ...r, stage: "replaced" };
     const state = delivery.get(r.messageId);
+    const eligible = current.some(
+      (row) =>
+        row.id === r.statusId &&
+        !row.dismissedAt &&
+        row.decision?.openedAt === r.version &&
+        row.decision.answerMessageId === r.messageId &&
+        !row.decision.confirmedAt,
+    );
+    if (r.stage === "confirmed" || r.stage === "replaced" || state === "correction-requested")
+      return r;
     if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };
-    if (r.stage === "confirmed" || r.stage === "replaced") return r;
     if (state === "running" || state === "completed") return { ...r, stage: "delivered" };
     if (state === "error" || state === "interrupted" || state === "dropped")
-      return { ...r, stage: "failed", ...(state === "dropped" ? { retryable: true } : {}) };
+      return {
+        ...r,
+        stage: "failed",
+        ...(state === "dropped" && eligible ? { retryable: true } : {}),
+      };
     if (state === "retrying") return { ...r, stage: "queued" };
     if (state === "pending" && r.stage === "received") return { ...r, stage: "queued" };
-    return receipt;
+    return eligible ? receipt : r;
   });
 }

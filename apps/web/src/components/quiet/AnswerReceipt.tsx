@@ -18,7 +18,7 @@ export function AnswerReceipt({ messageId }: { messageId: string }) {
       {receipt.retryable && retry ? (
         <button
           type="button"
-          className="ms-2 cursor-pointer underline"
+          className="ms-2 cursor-pointer font-medium text-(--text) focus-visible:outline-2 focus-visible:outline-offset-2"
           onClick={() => retry(messageId)}
         >
           Try again

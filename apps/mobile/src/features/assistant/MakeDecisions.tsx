@@ -67,7 +67,7 @@ export function DecisionDeck(props: {
 }) {
   const pending = usePendingNeedsYouKeys();
   const sent = useSentNeedsYouKeys();
-  const [why, setWhy] = useState(false);
+
   const [answeredHere, setAnsweredHere] = useState(0);
   const [passed, setPassed] = useState<ReadonlySet<string>>(() => new Set());
   const [composingFor, setComposingFor] = useState<string | null>(null);
@@ -198,20 +198,19 @@ export function DecisionDeck(props: {
             }}
           />
         </View>
-        {props.focused ? (
-          <ChatPill tone="ghost" label="Why?" onPress={() => setWhy((current) => !current)} />
-        ) : item.canAsk ? (
+        {props.focused && status.decision.why ? (
+          <ChatPill
+            tone="ghost"
+            label="Why?"
+            onPress={() => Alert.alert(status.decision.recommendation, status.decision.why)}
+          />
+        ) : item.canAsk && !props.focused?.changed ? (
           <OverviewQuestionAction
             {...item}
             renderTrigger={(ask) => <ChatPill tone="ghost" label="Why?" onPress={ask} />}
           />
         ) : null}
       </View>
-      {props.focused && why ? (
-        <Text className="text-[15px] text-foreground-muted">
-          {status.decision.why ?? status.decision.recommendation}
-        </Text>
-      ) : null}
       {props.focused?.changed ? (
         <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
           This question changed or closed. Check the latest update before replying.

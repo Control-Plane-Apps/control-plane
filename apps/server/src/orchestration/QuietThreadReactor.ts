@@ -333,8 +333,13 @@ export const layer = Layer.effect(
               AND pending_message_id IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY requested_at`;
               for (const row of rows) delivery.set(row.id, row.state);
-              const receipts = yield* sql<{ id: string; kind: string; turn_state: string | null }>`
-              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state
+              const receipts = yield* sql<{
+                id: string;
+                kind: string;
+                turn_state: string | null;
+                delivery_held: number | null;
+              }>`
+              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state,json_extract(payload_json,'$.deliveryHeld') AS delivery_held
               FROM projection_thread_activities a
               LEFT JOIN projection_turns t ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
               WHERE a.thread_id=${threadId}
@@ -355,11 +360,18 @@ export const layer = Layer.effect(
                   continue;
                 }
                 const prior = delivery.get(row.id);
-                if (prior !== "completed" && prior !== "running" && prior !== "corrected")
+                if (prior === "completed" || prior === "running" || prior === "corrected") continue;
+                // The hold request can race successful delivery. Only the provider
+                // can attest that it actually stopped dispatch.
+                if (row.kind === "provider.turn.start.failed" && row.delivery_held === 1) {
+                  delivery.set(row.id, "corrected");
+                  continue;
+                }
+                if (prior !== "correction-requested")
                   delivery.set(
                     row.id,
                     row.kind === "status.answer-held"
-                      ? "corrected"
+                      ? "correction-requested"
                       : retried.has(row.id)
                         ? "error"
                         : "dropped",
@@ -396,7 +408,14 @@ export const layer = Layer.effect(
             );
             const receipts = global
               ? []
-              : answerReceipts(p.id, threadId, prior, statuses, delivery);
+              : answerReceipts(
+                  p.id,
+                  threadId,
+                  prior,
+                  statuses,
+                  delivery,
+                  p.assistant?.statuses ?? [],
+                );
             if (!global) {
               const failed = receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []));
               if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {

@@ -73,6 +73,7 @@ export type QuietRevision = typeof QuietRevision.Type;
 
 /** Scoped to one coordinator thread. One message can answer several versions. */
 export const QuietAnswerReceipt = Schema.Struct({
+  question: Schema.optionalKey(Schema.String),
   messageId: Schema.String,
   projectId: Schema.String,
   coordinatorThreadId: Schema.String,
@@ -526,6 +527,16 @@ export function quietDraftChanged(
       (d, i) => d.id !== state.decisions[i]?.id || d.version !== state.decisions[i]?.version,
     )
   );
+}
+
+export function quietUrgencyAt(decisions: readonly QuietDecision[] | undefined, now: number) {
+  let next = Infinity;
+  for (const d of decisions ?? []) {
+    if (!d.deadline || d.blocking) continue;
+    const at = Date.parse(d.deadline) - 30000;
+    if (at > now && at < next) next = at;
+  }
+  return next;
 }
 
 export function quietAutoDecision(

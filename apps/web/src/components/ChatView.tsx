@@ -236,7 +236,7 @@ import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
 import { quietOwner } from "@t3tools/contracts";
 import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
-import { useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
+import { useQuietClock, useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
 import {
   quietAutoDecision,
@@ -6410,6 +6410,7 @@ export default function ChatView(props: ChatViewProps) {
   const markReadingQuiet = useCallback((open: boolean) => {
     readingQuiet.current = open;
   }, []);
+  const quietNow = useQuietClock(quiet?.decisions, Date.parse(nowMinute + ":00Z"));
   const attemptedQuestion = useRef<string | null>(null);
   const latestDirect = quietView.messages.findLast(
     (message) => message.role === "user" && !message.source,
@@ -6417,7 +6418,7 @@ export default function ChatView(props: ChatViewProps) {
   const autoQuestion = quietAutoDecision(
     quiet,
     activeProject?.assistant?.scope === "global" || !!globalAssistantChrome,
-    Date.parse(nowMinute + ":00Z"),
+    quietNow,
     latestDirect?.createdAt,
   );
   useEffect(() => {
@@ -6427,6 +6428,7 @@ export default function ChatView(props: ChatViewProps) {
     if (attemptedQuestion.current === identity) return;
     attemptedQuestion.current = identity;
     if (
+      document.querySelector("[data-decision-deck]") ||
       readingQuiet.current ||
       composerHasUnsentContent ||
       statusReplyTag ||
@@ -10831,7 +10833,7 @@ export default function ChatView(props: ChatViewProps) {
                         scrollCaretVisible={scrollCaretVisible}
                         reading={markReadingQuiet}
                         onRead={markQuietRead}
-                        now={Date.parse(nowMinute + ":00Z")}
+                        now={quietNow}
                         ownerAction={(item) => {
                           const project = quietOwner(item, allProjects);
                           const coordinator = project?.assistant?.coordinatorThreadId;

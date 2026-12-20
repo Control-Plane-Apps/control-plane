@@ -3,6 +3,7 @@ import { ProjectMark } from "../../components/ProjectMark";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { SymbolView } from "../../components/AppSymbol";
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
+import { useQuietClock } from "./useQuietRead";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -513,7 +514,7 @@ function AssistantSummary({
   const projects = useProjects();
   const threads = useThreadShells();
   const openThread = useOpenThread();
-  const now = useMinuteNow();
+  const now = useQuietClock(state.decisions, useMinuteNow());
   const firstNew = useRef<View>(null);
   useLayoutEffect(() => {
     const target = firstNew.current;
@@ -692,7 +693,7 @@ export function QuietThreadSummary({
   const projectId = owner.id;
   const [all, setAll] = useState(false);
   const count = state.decisions.length;
-  const now = useMinuteNow();
+  const now = useQuietClock(state.decisions, useMinuteNow());
   const [open, setOpen] = useState(false);
   useReading(open, reading);
   const [selected, select] = useState<number>();

@@ -1,6 +1,6 @@
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
-import { useQuietRetry } from "./useQuietRead";
+import { useQuietClock, useQuietRetry } from "./useQuietRead";
 import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
@@ -456,7 +456,7 @@ function ThreadRouteContent(
       ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
       : null,
   );
-  const quietNow = useMinuteNow();
+  const quietNow = useQuietClock(quiet?.decisions, useMinuteNow());
   const autoDecision = quietAutoDecision(
     quiet,
     selectedThreadProject?.assistant?.scope === "global",
@@ -1294,6 +1294,7 @@ function ThreadRouteContent(
         }
       >
         <ReplyTitleProvider
+          receipts={quiet?.answerReceipts}
           threadTitle={selectedThread.title}
           environmentId={selectedThread.environmentId}
           statuses={selectedThreadProject?.assistant?.statuses}

@@ -89,6 +89,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
     <section
       ref={card}
       tabIndex={-1}
+      data-decision-deck=""
       aria-label="Needs you"
       className="surface-card flex w-full flex-col gap-3.5 rounded-composer pt-[15px] pe-2.5 pb-2.5 ps-[18px]"
     >

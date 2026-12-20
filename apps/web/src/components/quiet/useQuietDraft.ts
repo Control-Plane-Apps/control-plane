@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useReducer } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { QuietThreadState } from "@t3tools/contracts";
 import { resolveStorage } from "../../lib/storage";
 
@@ -15,27 +15,39 @@ export function useQuietDraft(
   state: QuietThreadState | undefined,
   composing: boolean,
 ) {
-  const [epoch, refresh] = useReducer((n: number) => n + 1, 0);
   const current = state?.revision;
-  const available = state !== undefined;
-  const captured = useMemo(() => {
-    if (!threadKey || !composing) return;
-    const stored = storage.getItem(key(threadKey));
-    const revision = typeof stored === "string" ? Number(stored) : NaN;
-    return Number.isSafeInteger(revision) && revision >= 0 ? revision : (current ?? 0);
-  }, [threadKey, composing, current, epoch]);
+  // A mounted, nonempty composer may contain an older unversioned draft.
+  // Only an observed empty-to-editing transition can bind a fresh draft.
+  const [binding, setBinding] = useState(() => readBinding(threadKey, composing, 0));
+  let active = binding;
+  if (binding.threadKey !== threadKey || binding.composing !== composing) {
+    active = readBinding(
+      threadKey,
+      composing,
+      binding.threadKey === threadKey ? (current ?? 0) : 0,
+    );
+    setBinding(active);
+  }
+  const captured = active.revision;
   useLayoutEffect(() => {
     if (!threadKey) return;
     if (!composing) storage.removeItem(key(threadKey));
     else if (captured !== undefined) restoreQuietDraft(threadKey, captured);
   }, [threadKey, captured, composing]);
   return {
-    revision: available ? (captured ?? current) : undefined,
+    revision: state ? (captured ?? current) : undefined,
     switchRevision: () => {
-      if (threadKey && current !== undefined) {
+      if (threadKey && current !== undefined && composing) {
         restoreQuietDraft(threadKey, current);
-        refresh();
+        setBinding({ threadKey, composing, revision: current });
       }
     },
   };
+}
+
+function readBinding(threadKey: string | null, composing: boolean, fallback: number) {
+  if (!threadKey || !composing) return { threadKey, composing, revision: undefined };
+  const stored = storage.getItem(key(threadKey));
+  const revision = typeof stored === "string" && /^\d+$/.test(stored) ? Number(stored) : NaN;
+  return { threadKey, composing, revision: Number.isSafeInteger(revision) ? revision : fallback };
 }

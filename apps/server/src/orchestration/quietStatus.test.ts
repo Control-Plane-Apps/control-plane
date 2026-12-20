@@ -111,8 +111,18 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(received[0]?.stage).toBe("received");
   const next = (state: string) =>
     answerReceipts("site", "owner", received, [], new Map([[answerMessageId, state]]));
+  expect(next("correction-requested")[0]?.stage).toBe("received");
   expect(next("corrected")[0]?.stage).toBe("held");
-  expect(next("dropped")[0]).toMatchObject({ stage: "failed", retryable: true });
+  expect(next("dropped")[0]?.retryable).toBeUndefined();
+  const dropped = answerReceipts(
+    "site",
+    "owner",
+    received,
+    [answered],
+    new Map([[answerMessageId, "dropped"]]),
+  );
+  expect(dropped[0]).toMatchObject({ stage: "failed", retryable: true });
+  expect(answerReceipts("site", "owner", dropped, [], new Map())[0]?.retryable).toBeUndefined();
   expect(next("interrupted")[0]?.retryable).toBeUndefined();
   expect(next("pending")[0]?.stage).toBe("queued");
   const delivered = next("completed");

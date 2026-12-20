@@ -2116,14 +2116,25 @@ function UserTimelineRow({
     quoteReply &&
     quoteReplyDisplayLabelFromStored(quoteReply.label, inCoordinator ? "Coordinator" : "Assistant");
   const board = ctx.assistantTimeline;
+  const answers = use(AnswerReceipts);
+  const frozenQuestion =
+    statusReply?.statusId && statusReply.revision !== undefined
+      ? answers?.find(
+          (r) =>
+            r.messageId === row.message.id &&
+            r.statusId === statusReply.statusId &&
+            Date.parse(r.version) === statusReply.revision,
+        )?.question
+      : undefined;
   const replyTitle =
-    statusReply && board && !(statusReply.statusId && statusReply.revision === undefined)
+    frozenQuestion ??
+    (statusReply && board && !(statusReply.statusId && statusReply.revision === undefined)
       ? statusReplyDisplayTitle(
           statusReply.title,
           board.statuses?.find((status) => status.id === statusReply.statusId),
           board.projectThreadTitle,
         )
-      : (statusReply?.title ?? (quoteReply ? ctx.threadTitle : null));
+      : (statusReply?.title ?? (quoteReply ? ctx.threadTitle : null)));
   const replyAuthor: QuoteReplyAuthor = attribution
     ? { kind: "agent", name: attribution.displayName }
     : { kind: "self" };
@@ -2318,7 +2329,7 @@ function UserTimelineRow({
       {replyTitle !== null ? (
         <div
           data-sent-reply-title
-          className="flex min-w-0 max-w-[82%] items-center gap-1 text-[0.78125rem] text-(--text-3)"
+          className="flex min-w-0 max-w-[82%] items-center gap-1 text-[13px] text-(--text-3)"
         >
           <ReplyIcon aria-hidden className="size-3 shrink-0" />
           <Tooltip>

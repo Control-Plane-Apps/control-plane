@@ -37,6 +37,7 @@ export function useDecisionRound(input: {
     const openRequested = (request: DecisionRequest | null) => {
       if (!request || request.threadKey !== input.threadKey) return;
       clearDecisionRequest(request);
+      if (request.automatic && round !== null) return;
       input.showSummary();
       const available = queue.map((item) => item.entry);
       const entry = matchDecision(available, request.target);
@@ -56,7 +57,7 @@ export function useDecisionRound(input: {
     const unsubscribe = useDecisionRequest.subscribe(openRequested);
     openRequested(useDecisionRequest.getState());
     return unsubscribe;
-  }, [input, queue]);
+  }, [input, queue, round]);
   const queueIds = new Set(queue.map((item) => item.id));
   const current =
     round === null

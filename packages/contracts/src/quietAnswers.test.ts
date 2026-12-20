@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import {
   latestQuietState,
   quietDraftChanged,
+  quietUrgencyAt,
   quietAutoDecision,
   quietReceiptLabel,
   QuietThreadState,
@@ -54,6 +55,8 @@ it("limits Assistant opening to urgent questions and leaves newer messages alone
       ?.id,
   ).toBe(second.id);
   const due = { ...state, decisions: [{ ...first, deadline: "2026-12-20T10:00:30.000Z" }] };
+  expect(quietUrgencyAt(due.decisions, now - 1)).toBe(now);
+  expect(quietUrgencyAt(due.decisions, now)).toBe(Infinity);
   expect(quietAutoDecision(due, true, now - 1)).toBeUndefined();
   expect(quietAutoDecision(due, true, now)?.id).toBe(first.id);
   expect(

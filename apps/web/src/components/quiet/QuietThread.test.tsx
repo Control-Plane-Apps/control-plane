@@ -71,6 +71,15 @@ it("selects the second card from the displayed order, stays on that version, clo
   await act(select);
   expect(round.current?.status.id).toBe("second");
   expect(round.position).toBe(2);
+  await act(() =>
+    requestDecision({
+      threadKey: "thread",
+      target: first,
+      order: [first, second],
+      automatic: true,
+    }),
+  );
+  expect(round.current?.status.id).toBe("second");
   await act(() => round.close());
   expect(round.open).toBe(false);
   await act(select);
@@ -92,8 +101,9 @@ it("retains the draft revision across an update, then releases it for the next d
     return null;
   }
   await act(() => {
-    renderer = create(<Draft revision={1} editing />);
+    renderer = create(<Draft revision={1} editing={false} />);
   });
+  await act(() => renderer.update(<Draft revision={1} editing />));
   await act(() => renderer.unmount());
   await act(() => {
     renderer = create(<Draft revision={2} editing />);
@@ -381,4 +391,19 @@ it("requires an explicit switch for a draft started before the first question", 
   expect(current.revision).toBe(0);
   await act(() => current.switchRevision());
   expect(current.revision).toBe(state.revision);
+});
+
+it("never binds a restored unversioned draft to the current list", async () => {
+  let revision: number | undefined;
+  function Draft() {
+    const value = useQuietDraft("restored-draft", state, true);
+    useLayoutEffect(() => {
+      revision = value.revision;
+    }, [value]);
+    return null;
+  }
+  await act(() => {
+    renderer = create(<Draft />);
+  });
+  expect(revision).toBe(0);
 });
