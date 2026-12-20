@@ -50,6 +50,10 @@ NodeTest.test("the rule heading keeps its second sentence on a separate, unbroke
     html,
     /class="say rule">\s*<h2>Set a rule once\. <span>Every agent follows it\.<\/span><\/h2>/,
   );
+  // The two-column layout can be as narrow as the phone layout.
+  const cap = css.match(/^@container\s*\(width < \d+px\)\s*\{\s*\.rule h2\s*\{([^}]*)\}/m)?.[1];
+  NodeAssert.ok(cap);
+  NodeAssert.match(cap, /font-size:\s*min\(clamp\([^)]+\), 11\.2cqi\);/);
   const secondLine = css.match(/\.rule h2 span\s*\{([^}]*)\}/)?.[1];
   NodeAssert.ok(secondLine);
   NodeAssert.match(secondLine, /display:\s*block;/);

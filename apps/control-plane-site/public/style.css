@@ -221,6 +221,12 @@ picture img {
 .rule {
   container-type: inline-size;
 }
+/* The second sentence fits at the full 58px size in a 510px column. */
+@container (width < 510px) {
+  .rule h2 {
+    font-size: min(clamp(34px, 4.1vw, 58px), 11.2cqi);
+  }
+}
 .rule h2 span {
   display: block;
   white-space: nowrap;
@@ -465,10 +471,6 @@ footer nav a {
   }
   .homepage .footer-brand a {
     padding-block: 14px;
-  }
-  .rule h2 {
-    /* The second sentence measures just under nine em in the site font. */
-    font-size: min(34px, 11.2cqi);
   }
   .homepage header nav {
     gap: 16px;
