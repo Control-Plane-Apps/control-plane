@@ -1,3 +1,4 @@
+import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   EventId,
@@ -313,6 +314,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   userInputActivity,
   handoffActivities,
+  heldAnswers,
   remoteManager,
   managerSettlement,
   placements,
@@ -324,6 +326,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readonly remoteManager?: RemoteManagerIdentity;
   readonly managerSettlement?: boolean;
   readonly placements?: readonly StatusPlacement[];
+  readonly heldAnswers?: readonly string[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
 }): Effect.fn.Return<
@@ -1046,6 +1049,49 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       return marker ? [unarchived, marker] : unarchived;
+    }
+
+    case "thread.quiet.read":
+    case "thread.quiet.publish": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = readModel.projects.find((entry) => entry.id === thread.projectId);
+      const current = thread.quietThread;
+      if (
+        project?.assistant?.coordinatorThreadId !== thread.id ||
+        (command.type === "thread.quiet.read" &&
+          (!current || command.revision > current.revision)) ||
+        (command.type === "thread.quiet.publish" &&
+          current &&
+          command.quietThread.revision < current.revision)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Quiet thread revision is unavailable.",
+        });
+      }
+      const state = command.type === "thread.quiet.publish" ? command.quietThread : current!;
+      const readRevision = Math.max(
+        current?.readRevision ?? 0,
+        command.type === "thread.quiet.read" ? command.revision : state.readRevision,
+      );
+      return {
+        ...(yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: thread.id,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        })),
+        type: "thread.meta-updated" as const,
+        payload: {
+          threadId: thread.id,
+          updatedAt: thread.updatedAt,
+          quietThread: { ...state, readRevision },
+        },
+      };
     }
 
     case "thread.settle":
@@ -2011,6 +2057,24 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.type,
         verifiedManager,
       );
+      const numbered =
+        !persistedUserMessage &&
+        command.message.source === undefined &&
+        command.quietRevision !== undefined
+          ? numberedChoices(
+              command.message.text,
+              command.quietRevision,
+              targetThread.quietThread,
+              readModel.projects.find(
+                (p) => p.assistant?.coordinatorThreadId === targetThread.id && !p.deletedAt,
+              ),
+            )
+          : undefined;
+      if (numbered && "error" in numbered)
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: numbered.error ?? "Review the current decision list.",
+        });
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> | null = persistedUserMessage
         ? null
         : {
@@ -2025,7 +2089,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               threadId: command.threadId,
               messageId: command.message.messageId,
               role: "user",
-              text: command.message.text,
+              text: numbered?.text ?? command.message.text,
               attachments: command.message.attachments,
               ...(command.message.context !== undefined
                 ? { context: command.message.context }
@@ -2102,15 +2166,46 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      const statusReplies = userMessageEvent
-        ? yield* statusReplyEvents(readModel, {
-            threadId: command.threadId,
-            text: command.message.text,
-            source: command.message.source,
+      const statusReplies: PlannedOrchestrationEvent[] = [];
+      if (userMessageEvent && heldAnswers?.length) {
+        for (const requestId of heldAnswers) {
+          const base = yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
             commandId: command.commandId,
-            createdAt: command.createdAt,
-          })
-        : [];
+          });
+          statusReplies.push({
+            ...base,
+            type: "thread.activity-appended",
+            payload: {
+              threadId: command.threadId,
+              activity: {
+                id: base.eventId,
+                kind: "status.answer-held",
+                summary: "Pending decision delivery held for clarification",
+                tone: "info",
+                turnId: null,
+                createdAt: command.createdAt,
+                payload: { requestId },
+              },
+            },
+          });
+        }
+      } else if (userMessageEvent) {
+        for (const text of numbered?.replies ?? [command.message.text]) {
+          statusReplies.push(
+            ...(yield* statusReplyEvents(readModel, {
+              messageId: command.message.messageId,
+              threadId: command.threadId,
+              text,
+              source: command.message.source,
+              commandId: command.commandId,
+              createdAt: command.createdAt,
+            })),
+          );
+        }
+      }
       return [
         ...lifecycleResetEvents,
         ...(userMessageEvent ? [userMessageEvent] : []),
@@ -2170,6 +2265,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       const statusReplies = yield* statusReplyEvents(readModel, {
+        messageId: command.message.messageId,
         threadId: command.threadId,
         text: command.message.text,
         source: command.message.source,

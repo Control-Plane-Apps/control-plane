@@ -45,7 +45,7 @@ import {
   type ServerProvider,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
-  type ThreadId,
+  ThreadId,
   type ThreadLinkedPullRequest,
   type TurnId,
   type KeybindingCommand,
@@ -233,6 +233,11 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+import { QuietThread } from "./quiet/QuietThread";
+import { quietState, quietTimeline } from "./quiet/quietThread.logic";
+import { useQuietRead } from "./quiet/useQuietRead";
+import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
+import { requestDecision } from "./quiet/decisionRequest";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { AgentSummary } from "./status/AgentSummary";
 import {
@@ -3613,13 +3618,35 @@ export default function ChatView(props: ChatViewProps) {
     rightPanelOpen,
   });
   const assistantHiddenMessageIds = globalAssistantChrome?.hiddenMessageIds ?? null;
-  const visibleTimelineMessages = useMemo(
+  const channelMessages = useMemo(
     () =>
       assistantHiddenMessageIds === null || assistantHiddenMessageIds.size === 0
         ? timelineMessages
         : timelineMessages.filter((message) => !assistantHiddenMessageIds.has(message.id)),
     [assistantHiddenMessageIds, timelineMessages],
   );
+  const quiet = quietState(
+    assistantRole,
+    activeThreadShell?.quietThread,
+    activeServerThread?.quietThread,
+  );
+  const draftRevision = useQuietDraft(activeThreadKey, quiet, composerHasUnsentContent);
+  const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
+  const quietView = useMemo(
+    () => quietTimeline(quiet, channelMessages, workLogEntries),
+    [quiet, channelMessages, workLogEntries],
+  );
+  const visibleTimelineMessages = quietView.messages;
+  const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
+  const hasQuietFooter =
+    quiet &&
+    (quiet.activeCount ||
+      quiet.activity.length ||
+      quiet.items.length ||
+      quiet.history.length ||
+      quiet.decisions.length ||
+      quietView.hidden.length ||
+      quietView.details.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -3629,7 +3656,7 @@ export default function ChatView(props: ChatViewProps) {
     const projection = deriveTimelineEntriesWithState(
       visibleTimelineMessages,
       activeThread?.proposedPlans ?? [],
-      workLogEntries,
+      quietView.work,
       previous?.threadKey === activeThreadKey ? previous.projection : null,
     );
     timelineProjectionRef.current = { threadKey: activeThreadKey, projection };
@@ -3639,10 +3666,10 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     activeThread?.proposedPlans,
     visibleTimelineMessages,
-    workLogEntries,
+    quietView.work,
   ]);
   const displayedTimeline = resolveThreadSwitchTimeline({
-    loading: timelineEntries.length === 0 && threadSyncPhase !== null,
+    loading: !hasQuietFooter && timelineEntries.length === 0 && threadSyncPhase !== null,
     activeThreadKey,
     nextEntries: timelineEntries,
     rememberedForActive: peekRememberedThreadTimeline<typeof timelineEntries>(activeThreadKey),
@@ -5989,6 +6016,8 @@ export default function ChatView(props: ChatViewProps) {
   // The caret's dot marks messages that arrived below while it was showing.
   const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
   const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
+  const unreadQuietUpdate =
+    quiet && quiet.revision > quiet.readRevision && (quiet.items.length || quiet.decisions.length);
   const visibleTimelineMessageCount = visibleTimelineMessages.length;
   useEffect(() => {
     const baseline = scrollCaretBaselineRef.current;
@@ -7680,6 +7709,9 @@ export default function ChatView(props: ChatViewProps) {
       .map((prompt) => prompt.trim())
       .filter((prompt) => prompt.length > 0);
     const nextPrompt = prompts.join("\n\n");
+    if (activeThreadKey && !promptRef.current.trim() && messages[0]?.quietRevision !== undefined) {
+      restoreQuietDraft(activeThreadKey, messages[0].quietRevision);
+    }
     promptRef.current = nextPrompt;
     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
     // The draft store silently drops attachments over the per-turn cap. Split
@@ -8086,6 +8118,12 @@ export default function ChatView(props: ChatViewProps) {
       !queuedMessage && !directAnnotation && statusReplyTagForSend === null
         ? readQuoteReplyDraft(activeThreadKey ?? null)
         : null;
+    const revisionForSend = queuedMessage
+      ? queuedMessage.quietRevision
+      : directAnnotation || statusReplyTagForSend || quoteReplyDraftForSend
+        ? undefined
+        : draftRevision;
+    const quietBinding = revisionForSend === undefined ? {} : { quietRevision: revisionForSend };
     const withReplyHeaders = (text: string) =>
       applyStatusReplyTag(applyQuoteReply(text, quoteReplyDraftForSend), statusReplyTagForSend);
     const clearReplyHeaders = () => {
@@ -8244,6 +8282,7 @@ export default function ChatView(props: ChatViewProps) {
       clearReplyHeaders();
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
         prompt: queuedPrompt,
+        ...quietBinding,
         images: [...composerImages],
         files: [...composerFiles],
         terminalContexts: [...composerTerminalContexts],
@@ -9012,6 +9051,7 @@ export default function ChatView(props: ChatViewProps) {
         environmentId,
         input: {
           threadId: threadIdForSend,
+          ...quietBinding,
           message: {
             messageId: messageIdForSend,
             role: "user",
@@ -9136,6 +9176,7 @@ export default function ChatView(props: ChatViewProps) {
           {
             id: messageIdForSend,
             prompt: withReplyHeaders(messageTextForSend),
+            ...quietBinding,
             images: composerImagesSnapshot,
             files: composerFilesSnapshot,
             terminalContexts: composerTerminalContextsSnapshot,
@@ -9177,6 +9218,8 @@ export default function ChatView(props: ChatViewProps) {
           return next.length === existing.length ? existing : next;
         });
         promptRef.current = messageTextForSend;
+        if (activeThreadKey && revisionForSend !== undefined)
+          restoreQuietDraft(activeThreadKey, revisionForSend);
         restoreReplyHeaders();
         const retryComposerImages = composerImagesSnapshot.map(cloneComposerImageForRetry);
         composerImagesRef.current = retryComposerImages;
@@ -10663,12 +10706,12 @@ export default function ChatView(props: ChatViewProps) {
                 }}
               />
             </div>
-            {globalAssistantChrome?.inbox ?? null}
+            {!hasQuietFooter && (globalAssistantChrome?.inbox ?? null)}
             {/* Messages Wrapper */}
             <div
               className={cn(
                 "relative flex min-h-0 flex-1 flex-col bg-(--surface)",
-                globalAssistantChrome?.inbox ? "hidden" : null,
+                !hasQuietFooter && globalAssistantChrome?.inbox ? "hidden" : null,
               )}
             >
               {/* Messages — LegendList handles virtualization and scrolling internally */}
@@ -10687,7 +10730,7 @@ export default function ChatView(props: ChatViewProps) {
                         onUseArtifactTemplate: useArtifactTemplate,
                       }
                     : {})}
-                  isWorking={!paintOnlyDisplayedTimeline && isWorking}
+                  isWorking={!paintOnlyDisplayedTimeline && !quietWorking && isWorking}
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
                   isCompacting={!paintOnlyDisplayedTimeline && isCompacting}
                   activeTurnStartedAt={paintOnlyDisplayedTimeline ? null : activeWorkStartedAt}
@@ -10697,6 +10740,41 @@ export default function ChatView(props: ChatViewProps) {
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
                   threadTitle={heldTimelineShell?.title ?? activeThread.title}
+                  quietFooter={
+                    !paintOnlyDisplayedTimeline &&
+                    hasQuietFooter &&
+                    quiet &&
+                    activeThreadRef &&
+                    activeThreadKey ? (
+                      <QuietThread
+                        key={activeThreadKey}
+                        state={quiet}
+                        draftRevision={draftRevision}
+                        onRead={markQuietRead}
+                        timeline={quietView}
+                        conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
+                        projectName={
+                          globalAssistantChrome
+                            ? (id) =>
+                                allProjects.find(
+                                  (project) =>
+                                    project.id === id &&
+                                    project.environmentId === activeThreadRef.environmentId,
+                                )?.title ?? "Project"
+                            : undefined
+                        }
+                        openThread={(id) =>
+                          openLinkedThread(
+                            scopeThreadRef(activeThreadRef.environmentId, ThreadId.make(id)),
+                          )
+                        }
+                        openDecision={(target, order) => {
+                          requestDecision({ threadKey: activeThreadKey, target, order });
+                          useRightPanelStore.getState().open(activeThreadRef, "status");
+                        }}
+                      />
+                    ) : null
+                  }
                   timelineEntries={displayedTimeline.entries}
                   latestTurn={paintOnlyDisplayedTimeline ? null : activeLatestTurn}
                   runningTurnId={paintOnlyDisplayedTimeline ? null : activeRunningTurnId}
@@ -10784,6 +10862,7 @@ export default function ChatView(props: ChatViewProps) {
               {/* Loading lines fill the chat until a thread with nothing cached loads. */}
               {threadSyncPhase !== null &&
               !activeEnvironmentUnavailable &&
+              !hasQuietFooter &&
               displayedTimeline.entries.length === 0 ? (
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
                   <ThreadLoadingLines phase={threadSyncPhase} />
@@ -10799,7 +10878,11 @@ export default function ChatView(props: ChatViewProps) {
                     type="button"
                     data-chat-scroll-caret="true"
                     aria-label={
-                      scrollCaretHasNewMessages ? "New messages, scroll to end" : "Scroll to end"
+                      unreadQuietUpdate
+                        ? "Update ready, scroll to summary"
+                        : scrollCaretHasNewMessages
+                          ? "New messages, scroll to end"
+                          : "Scroll to end"
                     }
                     onPointerDown={(event) => event.preventDefault()}
                     onClick={() => {
@@ -10809,7 +10892,7 @@ export default function ChatView(props: ChatViewProps) {
                     className="chat-scroll-caret pointer-events-auto relative flex size-9 items-center justify-center rounded-full text-foreground"
                   >
                     <ChevronDownIcon className="size-[18px]" strokeWidth={1.75} />
-                    {scrollCaretHasNewMessages ? (
+                    {scrollCaretHasNewMessages || unreadQuietUpdate ? (
                       <span aria-hidden="true" className="chat-scroll-caret-dot" />
                     ) : null}
                   </button>

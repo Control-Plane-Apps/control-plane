@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
+import { Alert, Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
@@ -10,7 +10,13 @@ import { LinkedStatusComposer } from "./LinkedStatusComposer";
 import { decisionDeckView } from "./makeDecisions.logic";
 import { OverviewQuestionAction } from "./OverviewQuestionAction";
 import { sentNeedsYouKey } from "./useMobileNeedsYou";
-import { useSentNeedsYouKeys, type NeedsYouActions, type NeedsYouItem } from "./useNeedsYouActions";
+import { isDecisionPending } from "../../state/decision-delivery";
+import {
+  usePendingNeedsYouKeys,
+  useSentNeedsYouKeys,
+  type NeedsYouActions,
+  type NeedsYouItem,
+} from "./useNeedsYouActions";
 
 // Fork-owned. Make decisions (design Phone-Assistant-Decide, Phone-Decide,
 // Phone-Status-Simple): a black pill with the open count opens a card that
@@ -52,8 +58,14 @@ export function DecisionDeck(props: {
   readonly actions: NeedsYouActions;
   readonly onClose: () => void;
   readonly projectChat?: boolean;
+  readonly focused?: {
+    readonly position: number;
+    readonly total: number;
+    readonly changed: boolean;
+  };
   readonly style?: StyleProp<ViewStyle>;
 }) {
+  const pending = usePendingNeedsYouKeys();
   const sent = useSentNeedsYouKeys();
   const [answeredHere, setAnsweredHere] = useState(0);
   const [passed, setPassed] = useState<ReadonlySet<string>>(() => new Set());
@@ -74,13 +86,30 @@ export function DecisionDeck(props: {
   if (item === null) return null;
 
   const key = sentNeedsYouKey(item);
+  const disabled = pending.has(key) || item.stale || props.focused?.changed === true;
+  const closeEditor = () => setComposingFor((current) => (current === key ? null : current));
   const { status } = item;
   const label = needsYouAnswerLabel(status.decision);
   const advance = () => setAnsweredHere((count) => count + 1);
   const answer = async (body: string) => {
+    if (isDecisionPending(key)) return false;
+    if (props.focused && item.stale) {
+      Alert.alert(
+        "Project offline",
+        "Keep your reply here and try again when the Project reconnects.",
+      );
+      return false;
+    }
+    if (props.focused?.changed) {
+      Alert.alert(
+        "Question changed",
+        "Your reply has not been sent. Check the latest question before answering.",
+      );
+      return false;
+    }
     const ok = await props.actions.answer(item, body);
     if (ok) {
-      setComposingFor(null);
+      closeEditor();
       advance();
     }
     return ok;
@@ -106,7 +135,7 @@ export function DecisionDeck(props: {
           {status.decision.question || status.title}
         </Text>
         <Text className="text-[15px] leading-[23px] tabular-nums text-foreground-muted">
-          {view.position} of {view.total}
+          {props.focused?.position ?? view.position} of {props.focused?.total ?? view.total}
         </Text>
         <Pressable
           accessibilityRole="button"
@@ -123,18 +152,19 @@ export function DecisionDeck(props: {
           <ChatPill
             tone="primary"
             label={label}
-            disabled={item.stale}
+            disabled={disabled}
             accessibilityLabel={`${label}, the recommended answer to ${status.title}`}
             onPress={() => void answer(label)}
           />
           <ChatPill
             tone="ghost"
             label="Other"
-            disabled={item.stale}
+            disabled={disabled}
             accessibilityLabel={`Other, reply to ${status.title}`}
             onPress={() => {
+              if (disabled || isDecisionPending(key)) return;
               // In the coordinator chat, reply in place without pushing a second copy of this thread.
-              if (item.direct && !props.projectChat) {
+              if (item.direct && !props.projectChat && !props.focused) {
                 // The coordinator's composer takes it from here; move on.
                 setPassed((current) => new Set(current).add(key));
                 advance();
@@ -143,23 +173,34 @@ export function DecisionDeck(props: {
             }}
           />
         </View>
-        {item.canAsk ? (
+        {props.focused && status.decision.why ? (
+          <ChatPill
+            tone="ghost"
+            label="Why?"
+            onPress={() => Alert.alert(status.decision.recommendation, status.decision.why)}
+          />
+        ) : item.canAsk && !props.focused?.changed ? (
           <OverviewQuestionAction
             {...item}
             renderTrigger={(ask) => <ChatPill tone="ghost" label="Why?" onPress={ask} />}
           />
         ) : null}
       </View>
-      {item.stale ? (
+      {props.focused?.changed ? (
+        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
+          This question changed or closed. Check the latest update before replying.
+        </Text>
+      ) : item.stale ? (
         <Text className="text-[15px] text-foreground-muted">
           {item.machineLabel} isn't reachable.
         </Text>
       ) : null}
-      {composingFor === key && !item.stale ? (
+      {composingFor === key && (!item.stale || props.focused) ? (
         <LinkedStatusComposer
+          key={key}
           title={status.title}
           onSend={answer}
-          onClose={() => setComposingFor(null)}
+          onClose={closeEditor}
         />
       ) : null}
     </RaisedCard>

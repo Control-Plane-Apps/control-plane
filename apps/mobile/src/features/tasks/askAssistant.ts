@@ -1,3 +1,4 @@
+import { quietConversation } from "../threads/quietThread";
 import {
   describeAssistantTaskChanges,
   selectAssistantLatestReply,
@@ -21,7 +22,10 @@ export function askPillPlaceholder(task: AskTask | null): string {
   return task === null ? "Ask anything" : "Ask about this task";
 }
 
-type ReplyThread = Pick<OrchestrationThread, "messages" | "latestTurn" | "session" | "activities">;
+type ReplyThread = Pick<
+  OrchestrationThread,
+  "messages" | "latestTurn" | "session" | "activities" | "quietThread"
+>;
 
 export interface AskSheetState {
   /** The server has your message (it is in the thread, not only in the outbox). */
@@ -41,7 +45,10 @@ export function askSheetState(thread: ReplyThread | null, messageId: string): As
   if (thread === null || !thread.messages.some((message) => message.id === messageId)) {
     return { delivered: false, reply: null, working: true };
   }
-  const reply = selectAssistantLatestReply(thread);
+  const reply = selectAssistantLatestReply({
+    ...thread,
+    ...quietConversation(thread, thread.quietThread),
+  });
   return {
     delivered: true,
     reply,

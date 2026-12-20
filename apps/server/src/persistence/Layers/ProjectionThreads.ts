@@ -1,3 +1,4 @@
+import { QuietThreadState } from "@t3tools/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import * as Effect from "effect/Effect";
@@ -18,6 +19,7 @@ import { ModelSelection, ThreadLinkedPullRequest, ThreadTitleState } from "@t3to
 
 const ProjectionThreadDbRow = ProjectionThread.mapFields(
   Struct.assign({
+    quietThread: Schema.optional(Schema.NullOr(Schema.fromJsonString(QuietThreadState))),
     modelSelection: Schema.fromJsonString(ModelSelection),
     titleState: Schema.NullOr(Schema.fromJsonString(ThreadTitleState)),
     linkedPullRequest: Schema.NullOr(Schema.fromJsonString(ThreadLinkedPullRequest)),
@@ -49,6 +51,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           created_at,
           updated_at,
           archived_at,
+          quiet_thread_json,
           settled_override,
           settled_at,
           unsettled_at,
@@ -82,6 +85,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           ${row.createdAt},
           ${row.updatedAt},
           ${row.archivedAt},
+          ${row.quietThread == null ? null : JSON.stringify(row.quietThread)},
           ${row.settledOverride},
           ${row.settledAt},
           ${row.unsettledAt},
@@ -115,6 +119,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           created_at = excluded.created_at,
           updated_at = excluded.updated_at,
           archived_at = excluded.archived_at,
+          quiet_thread_json = excluded.quiet_thread_json,
           settled_override = excluded.settled_override,
           settled_at = excluded.settled_at,
           unsettled_at = excluded.unsettled_at,
@@ -155,6 +160,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt",
           archived_at AS "archivedAt",
+          quiet_thread_json AS "quietThread",
           settled_override AS "settledOverride",
           settled_at AS "settledAt",
           unsettled_at AS "unsettledAt",
@@ -197,6 +203,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt",
           archived_at AS "archivedAt",
+          quiet_thread_json AS "quietThread",
           settled_override AS "settledOverride",
           settled_at AS "settledAt",
           unsettled_at AS "unsettledAt",

@@ -1,3 +1,4 @@
+import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
 import { useAtomValue } from "@effect/atom-react";
@@ -130,6 +131,7 @@ export function useThreadDraftForThread(input: {
 export function useThreadComposerState() {
   const {
     selectedThread: selectedThreadShell,
+    selectedThreadProject,
     selectedThreadCreation,
     selectedEnvironmentRuntime,
   } = useThreadSelection();
@@ -194,8 +196,17 @@ export function useThreadComposerState() {
     },
     [selectedThreadKey],
   );
-  const selectedThreadMessages = selectedThreadDetail?.messages;
-  const selectedThreadActivities = selectedThreadDetail?.activities;
+  const quietThread = quietStateFor(
+    selectedThreadProject?.assistant?.coordinatorThreadId,
+    selectedThreadDetail,
+    selectedThreadShell,
+  );
+  const conversation = useMemo(
+    () => (selectedThreadDetail ? quietConversation(selectedThreadDetail, quietThread) : null),
+    [selectedThreadDetail, quietThread],
+  );
+  const selectedThreadMessages = conversation?.messages;
+  const selectedThreadActivities = conversation?.activities;
   // A thread whose creation has not delivered its turn yet: the prompt only
   // exists in the outbox, so it is appended to whatever the server has. The
   // detail is usually present but empty during a worktree checkout, so this
@@ -232,7 +243,7 @@ export function useThreadComposerState() {
     acknowledgedMessages,
   ]);
   useEffect(() => {
-    const echoedIds = new Set(selectedThreadMessages?.map((message) => message.id));
+    const echoedIds = new Set(selectedThreadDetail?.messages.map((message) => message.id));
     if (acknowledgedMessages.some((message) => echoedIds.has(message.messageId))) {
       appAtomRegistry.set(
         acknowledgedThreadMessagesAtom,
@@ -241,7 +252,7 @@ export function useThreadComposerState() {
           .filter((message) => !echoedIds.has(message.messageId)),
       );
     }
-  }, [acknowledgedMessages, selectedThreadMessages]);
+  }, [acknowledgedMessages, selectedThreadDetail?.messages]);
 
   const selectedDraft = selectedThreadKey ? composerDrafts[selectedThreadKey] : null;
   const draftMessage = selectedDraft?.text ?? "";
@@ -451,6 +462,9 @@ export function useThreadComposerState() {
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: composeReplyText(text, quote, replyTag),
+      ...(quietThread && !replyTag
+        ? { quietRevision: draft.quietRevision ?? quietThread.revision }
+        : {}),
       attachments,
       context: draft.context,
       modelSelection,
@@ -482,6 +496,7 @@ export function useThreadComposerState() {
         // the user attached new ones while the write was in flight.
         void mergeComposerDraftContent(threadKey, {
           text,
+          quietRevision: draft.quietRevision,
           context: draft.context,
           attachments: [],
         });
@@ -496,6 +511,7 @@ export function useThreadComposerState() {
     selectedEnvironmentRuntime?.connectionState,
     selectedEnvironmentRuntime?.serverConfig,
     selectedThreadCreation,
+    quietThread,
     selectedThreadDetail,
     selectedThreadShell,
     uploadThreadFeedback,
@@ -508,9 +524,9 @@ export function useThreadComposerState() {
       }
 
       const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-      setComposerDraftText(threadKey, value);
+      setComposerDraftText(threadKey, value, quietThread?.revision);
     },
-    [selectedThreadShell],
+    [selectedThreadShell, quietThread?.revision],
   );
 
   const onPickDraftMedia = useCallback(
@@ -780,6 +796,9 @@ export function useThreadComposerState() {
     feedbackSubmissions,
     dismissFeedback,
     selectedThreadFeed,
+    quietThread,
+    draftQuietRevision: selectedDraft?.quietRevision,
+    conversation,
     selectedThreadQueueCount,
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,

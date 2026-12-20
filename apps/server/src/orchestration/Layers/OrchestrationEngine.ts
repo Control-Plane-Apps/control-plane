@@ -1,3 +1,5 @@
+import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
+import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
@@ -30,6 +32,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   agentManagerRole,
+  isStatusMessageId,
   canManageAgent,
   OrchestrationCommand,
   taskIntentKey,
@@ -531,7 +534,26 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 ),
               )
             : undefined;
+        let heldAnswers: readonly string[] = [];
+        if (probe.type === "thread.turn.start" && !probe.message.source && !envelope.localAgentSender) {
+          const target = commandReadModelStore.getThread(probe.threadId);
+          const board = target && commandReadModelStore.getProject(target.projectId)?.assistant;
+          if (board && !board.scope && board.coordinatorThreadId === probe.threadId && !board.archivedAt && !board.retiredAt) {
+            const candidates = correctedAnswers(probe.message.text, board.statuses ?? []);
+            if (candidates.length) {
+              const pending = yield* pendingStatusAnswers(sql, probe.threadId, candidates).pipe(
+                Effect.mapError((cause) => new OrchestrationCommandInvariantError({
+                  commandType: probe.type,
+                  detail: "Could not verify pending decision deliveries.",
+                  cause,
+                })),
+              );
+              heldAnswers = pending.map((row) => row.id);
+            }
+          }
+        }
         const eventBase = yield* decideOrchestrationCommand({
+          heldAnswers,
           ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
           managerSettlement,
           verifiedManager,
@@ -555,6 +577,30 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           ),
         );
         const plannedEvents = Array.isArray(eventBase) ? eventBase : [eventBase];
+        // An agent-shaped client message alone is not trusted provenance.
+        // Only an internal append or a locally authenticated sender can fold a turn.
+        const internalDelivery =
+          envelope.command.type === "thread.message.user.append" || !!envelope.localAgentSender;
+        if (internalDelivery) {
+          for (const event of plannedEvents) {
+            if (event.type !== "thread.message-sent" || event.payload.role !== "user") continue;
+            const source = event.payload.source;
+            if (
+              source?.kind !== "agent" ||
+              source.scheduleId ||
+              (!source.threadId && !isStatusMessageId(event.payload.messageId))
+            )
+              continue;
+            const target = commandReadModelStore.getThread(event.payload.threadId);
+            if (
+              !target ||
+              commandReadModelStore.getProject(target.projectId)?.assistant?.coordinatorThreadId !==
+                target.id
+            )
+              continue;
+            Object.assign(event.payload, { source: { ...source, quietOrigin: true } });
+          }
+        }
         // Stamp the dispatching client's origin onto every event the command
         // produced. The decider stays pure; attribution is an engine concern.
         const eventBases =

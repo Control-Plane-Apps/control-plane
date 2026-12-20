@@ -41,19 +41,21 @@ import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTu
 import { ServerSettingsService } from "../serverSettings.ts";
 import { StatusListResult } from "../mcp/toolkits/agents/tools.ts";
 import { Reach, type ReachMachine } from "./Reach.ts";
-import type { ReachCaller } from "./reachProtocol.ts";
+import { type ReachCaller, type StatusHoldInput, StatusHoldResult } from "./reachProtocol.ts";
 import { statusAgentTitles } from "./statusAgentTitles.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
-import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
+import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionReply.ts";
 
 // Opaque tuple keys keep machine and Project boundaries unambiguous.
 const scopedKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 export interface AssistantNeedsYouShape {
+  readonly hold?: (input: StatusHoldInput) => Effect.Effect<boolean, AssistantNeedsYouError>;
   readonly action: (
     input: AssistantStatusActionInput,
   ) => Effect.Effect<AssistantStatusActionResult, AssistantNeedsYouError>;
   readonly read: Effect.Effect<AssistantNeedsYouResult, AssistantNeedsYouError>;
+  readonly readFresh?: Effect.Effect<AssistantNeedsYouResult, AssistantNeedsYouError>;
   readonly reply: (
     input: AssistantNeedsYouReplyInput,
   ) => Effect.Effect<{ readonly queued: boolean }, AssistantNeedsYouError>;
@@ -79,6 +81,7 @@ function isLiveProject(project: OrchestrationProjectShell) {
   return (
     project.assistant != null &&
     project.assistant.archivedAt == null &&
+    project.assistant.retiredAt == null &&
     project.assistant.scope !== "global"
   );
 }
@@ -113,7 +116,7 @@ const legacyBoardKey = (board: Omit<typeof LegacyBoard.Type, "statuses">) =>
   scopedKey([board.environmentId, board.projectId, board.coordinatorThreadId]);
 interface PeerRead {
   readonly entries: ReadonlyArray<{
-    readonly source: Omit<AssistantNeedsYouEntry, "status">;
+    readonly source: Omit<AssistantStatusBoard, "statuses">;
     readonly statuses: ReadonlyArray<ProjectStatus>;
   }>;
   readonly machine: AssistantNeedsYouMachine;
@@ -130,6 +133,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const actLocally = yield* makeStatusUserAction;
+  const holdLocally = yield* makeStatusAnswerHold;
   const replyLocally = yield* makeStatusQuestionReply;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -195,7 +199,7 @@ export const make = Effect.gen(function* () {
         ),
       );
       const entries: Array<{
-        source: Omit<AssistantNeedsYouEntry, "status">;
+        source: Omit<AssistantStatusBoard, "statuses">;
         statuses: ReadonlyArray<ProjectStatus>;
       }> = [];
       let problem = overview.problem;
@@ -300,6 +304,7 @@ export const make = Effect.gen(function* () {
             ...(project.mark ? { mark: project.mark } : {}),
             coordinatorThreadId: ThreadId.make(project.coordinatorThreadId),
             stale: projectStale,
+            ...(project.failedAnswerIds ? { failedAnswerIds: project.failedAnswerIds } : {}),
           },
           statuses,
         });
@@ -389,7 +394,7 @@ export const make = Effect.gen(function* () {
     ];
     const seen = new Set<string>();
     const add = (
-      source: Omit<AssistantNeedsYouEntry, "status">,
+      source: Omit<AssistantStatusBoard, "statuses">,
       statuses: ReadonlyArray<ProjectStatus>,
     ) => {
       boards.push({ ...source, statuses: statuses.filter(isStatusBoardVisible) });
@@ -583,7 +588,28 @@ export const make = Effect.gen(function* () {
         ),
       );
     });
-  return { read, reply, action } satisfies AssistantNeedsYouShape;
+  const hold = (input: StatusHoldInput) => Effect.gen(function* () {
+    const current = yield* context;
+    if (!isProjectInAssistantReach(current.settings, input.projectId)) return false;
+    if (input.environmentId === (yield* environment.getEnvironmentId))
+      return (yield* holdLocally(input)).recorded;
+    const machine = (yield* reach.machines).find((m) => m.id === input.environmentId);
+    if (!machine) return false;
+    const result = yield* reach.call(machine, "status.hold", input, current.caller, StatusHoldResult, {
+      fresh: true,
+    }).pipe(Effect.option);
+    return Option.isSome(result) && result.value.recorded;
+  });
+  // A numbered answer must not resolve against the five-second overview
+  // cache. Invalidate in-flight generations as well as completed reads.
+  const readFresh = Effect.suspend(() => {
+    for (const peer of peerReads.values()) {
+      peer.generation++;
+      delete peer.value;
+    }
+    return read;
+  });
+  return { read, readFresh, reply, action, hold } satisfies AssistantNeedsYouShape;
 });
 
 export const AssistantNeedsYouLive = Layer.effect(AssistantNeedsYou, make).pipe(

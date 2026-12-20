@@ -17,6 +17,8 @@ import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodePath from "node:path";
 
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -55,6 +57,7 @@ import {
   MemorySyncResult,
   OverviewResult,
   ResultsResult,
+  StatusHoldResult,
   ThreadFindResult,
   ThreadSendResult,
   type ReachOp,
@@ -355,6 +358,7 @@ describe("ReachHost", () => {
           threadId: "mini-assistant",
           threadTitle: "Assistant (on Mac mini)",
           replyTo: "mini-assistant",
+          quietOrigin: true,
         });
       }),
     ),
@@ -566,6 +570,20 @@ describe("ReachHost", () => {
             value: { queued: false },
           });
           expect((yield* call("status.reply", input, AssistantNeedsYouReplyResult)).ok).toBe(false);
+          expect(
+            yield* call("status.hold", { ...input, openedAt: "stale" }, StatusHoldResult),
+          ).toEqual({ ok: true, value: { recorded: false } });
+          const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+          expect(yield* queries.hasHeldDelivery(ACME_COORD)).toBe(true);
+          expect(yield* call("status.hold", input, StatusHoldResult)).toEqual({
+            ok: true,
+            value: { recorded: true },
+          });
+          expect(yield* call("status.hold", input, StatusHoldResult)).toEqual({
+            ok: true,
+            value: { recorded: true },
+          });
+          expect(yield* queries.hasHeldDelivery(ACME_COORD)).toBe(false);
           const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
             threadId: ACME_COORD,
           });

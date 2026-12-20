@@ -60,7 +60,7 @@ export function useAssistantRollup(entry: AssistantRollupEntry): {
   return useMemo(() => {
     const isUnread = (thread: EnvironmentThreadShell) =>
       hasUnseenCompletion({
-        latestTurn: thread.latestTurn,
+        ...thread,
         lastVisitedAt:
           lastVisitedAtById[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
       });

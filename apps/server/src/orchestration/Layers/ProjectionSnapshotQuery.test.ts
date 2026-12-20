@@ -154,6 +154,48 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     });
     const serialized = encodeJson(populated);
     assert.isBelow(Buffer.byteLength(serialized) - Buffer.byteLength(original), 20_000);
+    const quietThread = {
+      revision: 4,
+      readRevision: 3,
+      activeCount: 2,
+      activity: Array.from({ length: 200 }, (_, i) => ({
+        id: String(i),
+        at: now,
+        source: "Worker",
+        action: "Reported",
+      })),
+      history: [],
+      items: [],
+      decisions: [],
+      alertIds: [],
+      updatedAt: now,
+    };
+    yield* sql`UPDATE projection_threads SET quiet_thread_json=${encodeJson(quietThread)} WHERE thread_id='manager-1'`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES ('report','manager-1',NULL,'user','hi',0,${now},${now},json_object('kind','agent','threadId','agent-1','quietOrigin',json('true')))`;
+    yield* sql`UPDATE projection_turns SET pending_message_id='report' WHERE thread_id='manager-1'`;
+    const coordinator = (yield* snapshot).threads.find((t) => t.id === "manager-1");
+    assert.deepStrictEqual(coordinator?.quietThread, quietThread);
+    assert.isUndefined(coordinator?.noticePreview);
+    assert.isTrue(coordinator?.latestTurn?.quiet);
+    const detail = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.deepStrictEqual(Option.getOrUndefined(detail)?.thread.quietThread, quietThread);
+    assert.isTrue(
+      Option.getOrUndefined(detail)?.thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('steer','manager-1',NULL,'user','One more question',0,${now},${now})`;
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('accepted','manager-1','manager-turn-1','info','provider.user-steer.accepted','Received','{"requestId":"steer"}',${now})`;
+    const steered = (yield* snapshot).threads.find((t) => t.id === "manager-1");
+    assert.isFalse(steered?.latestTurn?.quiet);
+    assert.isDefined(steered?.noticePreview);
+    const page = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.isFalse(
+      Option.getOrThrow(page).thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
+    yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id='report'`;
+    assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
   }).pipe(Effect.provide(layer));
 });
 

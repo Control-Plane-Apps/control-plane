@@ -24,6 +24,7 @@ import {
   setNotificationBadge,
   unlockNotificationAudio,
 } from "../threadNotifications";
+import { quietState, quietPreview } from "./quiet/quietThread.logic";
 import { resolveSidebarThreadStatus } from "./Sidebar.logic";
 
 export function ThreadNotificationCoordinator() {
@@ -107,15 +108,25 @@ function EnvironmentNotifications({
     strict: false,
   });
   const previous = useRef(
-    new Map<ThreadId, { attention: string | null; completion: number | null }>(),
+    new Map<
+      ThreadId,
+      { attention: string | null; completion: number | null; alerts: readonly string[] | undefined }
+    >(),
   );
 
   useEffect(() => {
     if (shell.status !== "live" || Option.isNone(shell.snapshot)) {
-      previous.current.clear();
+      // Preserve only rollup receipts across a reconnect. Other threads
+      // still establish a fresh baseline on the first live snapshot.
+      for (const [id, entry] of previous.current)
+        if (entry.alerts === undefined) previous.current.delete(id);
       return;
     }
-    const next = new Map<ThreadId, { attention: string | null; completion: number | null }>();
+    const projects = new Map(shell.snapshot.value.projects.map((project) => [project.id, project]));
+    const next = new Map<
+      ThreadId,
+      { attention: string | null; completion: number | null; alerts: readonly string[] | undefined }
+    >();
     for (const thread of shell.snapshot.value.threads) {
       let status = resolveSidebarThreadStatus(thread);
       if (status === "ready" && thread.latestTurn?.state === "error") status = "failed";
@@ -124,24 +135,37 @@ function EnvironmentNotifications({
         status === "input" || status === "approval" || status === "failed"
           ? `${thread.latestTurn?.turnId ?? ""}:${status}`
           : null;
+      const project = projects.get(thread.projectId);
+      const quiet = quietState(assistantThreadRole(project, thread.id), thread.quietThread);
+      const alerts = quiet?.alertIds;
+      const newAlert =
+        quiet &&
+        quiet.revision > quiet.readRevision &&
+        alerts?.some((id) => !prior?.alerts?.includes(id))
+          ? quietPreview(quiet)
+          : undefined;
       const completedAt = Date.parse(thread.latestTurn?.completedAt ?? "");
       const completion =
         status === "ready" &&
         thread.latestTurn?.state === "completed" &&
+        !(quiet && thread.latestTurn.quiet) &&
         Number.isFinite(completedAt)
           ? completedAt
           : (prior?.completion ?? null);
-      next.set(thread.id, { attention, completion });
+      next.set(thread.id, { attention, completion, alerts });
       if (!prior || thread.archivedAt !== null) continue;
       const kind =
         attention && attention !== prior.attention
           ? "input"
-          : completion !== null && (prior.completion === null || completion > prior.completion)
-            ? "completion"
-            : null;
+          : newAlert
+            ? "input"
+            : completion !== null && (prior.completion === null || completion > prior.completion)
+              ? "completion"
+              : null;
       if (!kind) continue;
       // A manager asked for this turn. Its result goes to the manager, whose reply alerts instead.
-      if (kind === "completion" && thread.latestTurn?.replyTo) continue;
+      if (kind === "completion" && thread.latestTurn?.replyTo && thread.latestTurn.quiet !== false)
+        continue;
       const title =
         kind === "completion"
           ? "Thread completed"
@@ -150,16 +174,19 @@ function EnvironmentNotifications({
             : status === "failed"
               ? "Thread failed"
               : "Input needed";
-      const project = shell.snapshot.value.projects.find(({ id }) => id === thread.projectId);
+
       const event =
         kind === "completion"
           ? "completion"
           : status === "approval" || status === "failed"
             ? status
             : "input";
-      const copy = resolveThreadNoticeCopy(thread, project, event, () =>
-        peekCachedThread(environmentId, thread.id),
-      );
+      const alertText = attention ? undefined : newAlert;
+      const copy = alertText
+        ? { title: alertText, fullText: alertText, projectName: project?.title ?? "" }
+        : resolveThreadNoticeCopy(thread, project, event, () =>
+            peekCachedThread(environmentId, thread.id),
+          );
       const showInApp =
         inAppNotificationsEnabled &&
         document.visibilityState === "visible" &&
@@ -210,7 +237,10 @@ function EnvironmentNotifications({
       try {
         const icon = desktopNotificationIcon();
         const notification = new Notification(copy.title, {
-          body: [kind === "input" && copy.title !== title ? title : "", copy.projectName]
+          body: [
+            kind === "input" && !alertText && copy.title !== title ? title : "",
+            copy.projectName,
+          ]
             .filter(Boolean)
             .join(" · "),
           tag: `${environmentId}:${thread.id}`,

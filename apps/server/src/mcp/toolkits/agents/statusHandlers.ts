@@ -169,6 +169,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     ...(input.question !== undefined ? { question: input.question } : {}),
     ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
     ...(input.answer !== undefined ? { answer: input.answer } : {}),
+    ...(input.blocking !== undefined ? { blocking: input.blocking } : {}),
     ...(input.why !== undefined ? { why: input.why } : {}),
     ...(deadline !== undefined
       ? {

@@ -2663,6 +2663,20 @@ const make = Effect.gen(function* () {
                   : [body(request.input ?? ""), note].filter(Boolean).join("\n\n"),
               }
             : request;
+        // A correction can commit after dequeue, including during session startup.
+        if ((thread.quietThread || isStatusMessageId(message.id)) && message.source?.kind !== "agent") {
+          const held = yield* sql`
+            SELECT 1 FROM projection_thread_activities
+            WHERE thread_id=${thread.id} AND kind='status.answer-held'
+              AND json_extract(payload_json,'$.requestId')=${message.id} LIMIT 1`;
+          if (held.length) {
+            yield* appendTurnStartFailure(
+              "Decision delivery held",
+              "A correction arrived before delivery. Confirm the current instruction with the coordinator.",
+            );
+            return yield* Effect.interrupt;
+          }
+        }
         if (linked) resultDelivery = "uncertain";
         if (phaseAuthorized) {
           return yield* providerService.sendTurn(input, {

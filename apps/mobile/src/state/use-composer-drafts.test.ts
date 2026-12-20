@@ -2119,6 +2119,8 @@ describe("mobile composer drafts", () => {
     const draftKey = "environment-1:thread-1";
     const draft: ComposerDraft = {
       text: "send this",
+      quietRevision: 7,
+      runtimeMode: "full-access",
       attachments: [],
       importedShareIds: ["share-1"],
       modelSelection: {
@@ -2133,13 +2135,25 @@ describe("mobile composer drafts", () => {
       },
     };
 
-    expect(clearComposerDraftContentState({ [draftKey]: draft }, draftKey)).toEqual({
-      [draftKey]: {
-        modelSelection: draft.modelSelection,
-        workspaceSelection: draft.workspaceSelection,
-        text: "",
-        attachments: [],
-      },
+    appAtomRegistry.set(composerDraftsAtom, { [draftKey]: draft });
+    clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
+    const retained = {
+      modelSelection: draft.modelSelection,
+      runtimeMode: draft.runtimeMode,
+      workspaceSelection: draft.workspaceSelection,
+      attachments: [],
+    };
+    expect(appAtomRegistry.get(composerDraftsAtom)[draftKey]).toStrictEqual({
+      ...retained,
+      text: "",
+    });
+
+    setComposerDraftText(draftKey, "yes to 1", 9);
+    setComposerDraftText(draftKey, "yes to 1 and 2", 10);
+    expect(getComposerDraftSnapshot(draftKey)).toMatchObject({
+      ...retained,
+      text: "yes to 1 and 2",
+      quietRevision: 9,
     });
   });
 
@@ -2988,4 +3002,26 @@ it("discards late media after Send even when the next draft repeats the selected
   });
   await paste;
   expect(getComposerDraftSnapshot(key)).toMatchObject({ text, attachments: [] });
+});
+
+it("freezes the first quiet revision through edits and persistence until the draft is cleared", () => {
+  setComposerDraftText("thread", "yes to", 4);
+  setComposerDraftText("thread", "yes to 2", 5);
+  const saved = getComposerDraftSnapshot("thread");
+  const restored = decodePersistedComposerState({ schemaVersion: 1, drafts: { thread: saved } });
+  expect(restored.drafts.thread?.quietRevision).toBe(4);
+  setComposerDraftText("thread", "", 5);
+  setComposerDraftText("thread", "yes to 1", 6);
+  expect(getComposerDraftSnapshot("thread").quietRevision).toBe(6);
+});
+
+it("starts with the current decision order when an older blank draft retained settings", () => {
+  appAtomRegistry.set(composerDraftsAtom, {
+    thread: { text: "", attachments: [], quietRevision: 2, runtimeMode: "full-access" },
+  });
+  setComposerDraftText("thread", "yes to 1", 9);
+  expect(getComposerDraftSnapshot("thread")).toMatchObject({
+    runtimeMode: "full-access",
+    quietRevision: 9,
+  });
 });

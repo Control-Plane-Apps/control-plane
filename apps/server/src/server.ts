@@ -79,6 +79,7 @@ import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import * as QuietThreadReactor from "./orchestration/QuietThreadReactor.ts";
 import { OrchestrationReactorLive } from "./orchestration/Layers/OrchestrationReactor.ts";
 import { RuntimeReceiptBusLive } from "./orchestration/Layers/RuntimeReceiptBus.ts";
 import { ProviderRuntimeIngestionLive } from "./orchestration/Layers/ProviderRuntimeIngestion.ts";
@@ -273,6 +274,7 @@ const PlatformServicesLive = NodeServices.layer;
 
 const BaseReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(OrchestrationReactorLive),
+  Layer.provideMerge(QuietThreadReactor.layer),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),
@@ -314,12 +316,12 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       ? AgentAwarenessRelay.layer.pipe(Layer.provide(ServerSecretStore.layer))
       : AgentAwarenessRelay.layerDisabled,
   ),
-  Layer.provideMerge(RuntimeReceiptBusLive),
 );
 
 // Pipe arity tops out at 20 steps; Task Sync rides one more. Commitment
 // rollover sits above it so it can read Task Sync's week start.
 const ReactorLayerLive = BaseReactorLayerLive.pipe(
+  Layer.provideMerge(RuntimeReceiptBusLive),
   Layer.provideMerge(PushNotifier.layer.pipe(Layer.provide(ServerSecretStore.layer))),
   Layer.provideMerge(DatabaseRetentionLive),
   Layer.provideMerge(TaskCommitmentRollover.layer),

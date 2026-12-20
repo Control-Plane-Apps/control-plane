@@ -1042,6 +1042,7 @@ function reduceOrchestrationEvent(
             ...basePatch,
             thread: {
               ...thread,
+              ...(payload.quietThread ? { quietThread: payload.quietThread } : {}),
               ...(payload.title !== undefined ? { title: payload.title } : {}),
               ...(payload.titleState !== undefined ? { titleState: payload.titleState } : {}),
               ...(payload.titleRegeneration !== undefined

@@ -180,6 +180,14 @@ import { AgentMachines } from "./agentMachines/AgentMachines.ts";
 import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
+import {
+  assistantAnswers,
+  deliverAssistantAnswers,
+  parseNumberedAnswers,
+  assistantBoards,
+  holdAssistantAnswers,
+  isDecisionCorrection,
+} from "./orchestration/quietStatus.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
 import { onTaskDeferralChange } from "./reach/taskAuthority.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -380,6 +388,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   OrchestrationEvent,
   {
     type:
+      | "thread.meta-updated"
       | "thread.message-sent"
       | "thread.proposed-plan-upserted"
       | "thread.activity-appended"
@@ -389,6 +398,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   }
 > {
   return (
+    (event.type === "thread.meta-updated" && !!event.payload.quietThread) ||
     event.type === "thread.message-sent" ||
     event.type === "thread.proposed-plan-upserted" ||
     event.type === "thread.activity-appended" ||
@@ -1858,6 +1868,87 @@ const makeWsRpcLayer = (
           return yield* runBootstrap;
         });
 
+      // Numbered Assistant replies use the same authenticated, versioned delivery
+      // as a deck click. Never send the instruction to a second provider.
+      const routeAssistantAnswer = Effect.fn("routeAssistantAnswer")(function* (
+        command: OrchestrationCommand,
+      ) {
+        if (command.type !== "thread.turn.start" || command.message.source || command.bootstrap)
+          return command;
+        const correction = isDecisionCorrection(command.message.text);
+        if (
+          !correction &&
+          (command.quietRevision === undefined ||
+            !parseNumberedAnswers(command.message.text)?.choices)
+        )
+          return command;
+        const shell = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
+        );
+        if (!shell?.quietThread) return command;
+        if (!correction) {
+          const seen =
+            shell.quietThread.revision === command.quietRevision
+              ? shell.quietThread
+              : shell.quietThread.history.find((h) => h.revision === command.quietRevision);
+          if (seen && !seen.decisions.length) return command;
+        }
+        const home = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),
+        );
+        const owner = home?.assistant;
+        if (owner?.scope !== "global" || owner.coordinatorThreadId !== shell.id) return command;
+        const unavailable = new OrchestrationDispatchCommandError({
+          message: "Review this question on its current Project card before answering.",
+        });
+        if (shell.archivedAt || owner.archivedAt || owner.retiredAt) return yield* unavailable;
+        if (correction) {
+          const result = yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read).pipe(
+            Effect.option,
+          );
+          const guidance = yield* holdAssistantAnswers(
+            command.message.text,
+            Option.isSome(result) ? assistantBoards(result.value) : [],
+            assistantNeedsYou.hold,
+          );
+          if (!guidance) return command;
+          return {
+            ...command,
+            message: { ...command.message, text: command.message.text + "\n\n" + guidance },
+          };
+        }
+        if (
+          command.quietRevision === undefined ||
+          command.sourceProposedPlan ||
+          command.message.attachments.length ||
+          command.message.context ||
+          command.message.messageId.startsWith("cp-")
+        )
+          return yield* unavailable;
+        const boards = assistantBoards(
+          yield* assistantNeedsYou.readFresh ?? assistantNeedsYou.read,
+        );
+        const answers = assistantAnswers(
+          command.message.text,
+          command.quietRevision,
+          shell.quietThread,
+          boards,
+        );
+        if (!answers?.some(({ input }) => input)) return yield* unavailable;
+        const receipt = yield* deliverAssistantAnswers(answers, assistantNeedsYou.reply);
+        return {
+          type: "thread.message.user.append" as const,
+          threadId: command.threadId,
+          commandId: command.commandId,
+          createdAt: command.createdAt,
+          message: {
+            messageId: command.message.messageId,
+            text: command.message.text + "\n\n" + receipt,
+            attachments: [],
+          },
+        };
+      });
+
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
         approval?: ManagerPhaseApproval,
@@ -2016,7 +2107,14 @@ const makeWsRpcLayer = (
                     ),
                   )
                 : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand, approval).pipe(
+              const routed = approval
+                ? normalizedCommand
+                : yield* routeAssistantAnswer(normalizedCommand).pipe(
+                    Effect.mapError((cause) =>
+                      toDispatchCommandError(cause, "Could not verify this decision."),
+                    ),
+                  );
+              const result = yield* dispatchNormalizedCommand(routed, approval).pipe(
                 Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
               );
               yield* recordClientCommandAnalytics(normalizedCommand);

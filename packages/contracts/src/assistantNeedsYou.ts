@@ -56,6 +56,7 @@ export const AssistantStatusBoard = Schema.Struct({
   agentTitles: Schema.optional(StatusAgentTitles),
   stale: Schema.Boolean,
   statuses: Schema.Array(ProjectStatus),
+  failedAnswerIds: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type AssistantStatusBoard = typeof AssistantStatusBoard.Type;
 

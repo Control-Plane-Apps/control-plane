@@ -87,6 +87,7 @@ import Migration0075 from "./Migrations/075_LinkedBacklog.ts";
 import Migration0074 from "./Migrations/074_AgentPhaseDemand.ts";
 import Migration0076 from "./Migrations/076_QueryIndexes.ts";
 import Migration0077 from "./Migrations/077_DatabaseRetention.ts";
+import Migration0079 from "./Migrations/079_QuietThread.ts";
 import Migration0078 from "./Migrations/078_ProjectionThreadsCreatedBy.ts";
 
 /**
@@ -176,6 +177,7 @@ const migrationEntries = [
   [76, "QueryIndexes", Migration0076],
   [77, "DatabaseRetention", Migration0077],
   [78, "ProjectionThreadsCreatedBy", Migration0078],
+  [79, "QuietThread", Migration0079],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

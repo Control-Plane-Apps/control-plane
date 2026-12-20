@@ -1,3 +1,4 @@
+import { QuietThreadState } from "@t3tools/contracts";
 import { makeStatusOwnershipWithOptions, type StatusRecord } from "../statusOwnership.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import {
@@ -96,6 +97,8 @@ import {
 } from "../Services/ProjectionSnapshotQuery.ts";
 import { listTaskIntents, listTasks } from "../../persistence/ProjectionTasks.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
 const decodeShellSnapshot = Schema.decodeUnknownEffect(OrchestrationShellSnapshot);
 const decodeThread = Schema.decodeUnknownEffect(OrchestrationThread);
@@ -160,6 +163,7 @@ const ProjectionThreadPullRequestDbRowSchema = ProjectionThreadPullRequest.mapFi
 );
 const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
   Struct.assign({
+    quietThread: Schema.optional(Schema.NullOr(Schema.fromJsonString(QuietThreadState))),
     modelSelection: Schema.fromJsonString(ModelSelection),
     titleState: Schema.NullOr(Schema.fromJsonString(ThreadTitleState)),
     linkedPullRequest: Schema.NullOr(Schema.fromJsonString(ThreadLinkedPullRequest)),
@@ -198,6 +202,7 @@ const ProjectionLatestTurnDbRowSchema = Schema.Struct({
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlanThreadId: Schema.NullOr(ThreadId),
   sourceProposedPlanId: Schema.NullOr(OrchestrationProposedPlanId),
+  quiet: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   replyTo: Schema.NullOr(ThreadId),
 });
 // SQLite counts Unicode code points for substr. Fetch one extra to detect clipping.
@@ -402,6 +407,7 @@ function mapLatestTurn(
           },
         }
       : {}),
+    ...(row.quiet == null ? {} : { quiet: row.quiet === 1 }),
     ...(row.replyTo ? { replyTo: row.replyTo } : {}),
   };
 }
@@ -712,6 +718,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt",
           archived_at AS "archivedAt",
+          quiet_thread_json AS "quietThread",
           settled_override AS "settledOverride",
           settled_at AS "settledAt",
           unsettled_at AS "unsettledAt",
@@ -790,6 +797,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           created_at AS "createdAt",
           updated_at AS "updatedAt",
           archived_at AS "archivedAt",
+          quiet_thread_json AS "quietThread",
           settled_override AS "settledOverride",
           settled_at AS "settledAt",
           unsettled_at AS "unsettledAt",
@@ -1069,6 +1077,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     lower(json_extract(${payload}, '$.detail')) LIKE '%unknown pending user input request%' OR
     lower(json_extract(${payload}, '$.detail')) LIKE '%unknown pending codex user input request%'
   )`;
+  // NULL for ordinary turns, false for an automated request steered by a user.
+  const agentTurn = sql`CASE WHEN coordinator.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projection_thread_messages request
+        WHERE request.thread_id = turns.thread_id AND request.message_id = turns.pending_message_id
+          AND request.role = 'user' AND json_extract(request.source_json, '$.kind') = 'agent'
+          AND json_extract(request.source_json, '$.quietOrigin')=1
+          AND json_extract(request.source_json, '$.scheduleId') IS NULL)
+      THEN NOT EXISTS (SELECT 1 FROM projection_thread_activities steer
+        WHERE steer.thread_id=turns.thread_id AND steer.turn_id=turns.turn_id
+          AND steer.kind='provider.user-steer.accepted') END`;
   const noticeSourceColumn = () => sql`CASE
       WHEN coordinator.project_id IS NULL THEN NULL
       WHEN threads.pending_approval_count > 0 THEN (
@@ -1101,7 +1118,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           )
         ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1
       )
-      WHEN turns.state = 'completed' THEN (
+      WHEN turns.state = 'completed' AND NOT coalesce(${agentTurn},0) THEN (
         SELECT substr(m.text, 1, ${NOTICE_SOURCE_LIMIT + 1}) FROM projection_thread_messages m
         WHERE m.message_id = turns.assistant_message_id AND m.thread_id = turns.thread_id
           AND m.turn_id = turns.turn_id AND m.role = 'assistant' AND m.is_streaming = 0
@@ -1386,6 +1403,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           threads.created_at AS "createdAt",
           threads.updated_at AS "updatedAt",
           threads.archived_at AS "archivedAt",
+          threads.quiet_thread_json AS "quietThread",
           threads.settled_override AS "settledOverride",
           threads.settled_at AS "settledAt",
           threads.unsettled_at AS "unsettledAt",
@@ -1455,7 +1473,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         (SELECT json_extract(pm.source_json, '$.replyTo')
            FROM projection_thread_messages pm INDEXED BY idx_projection_thread_messages_user_requests
           WHERE pm.thread_id=threads.thread_id AND pm.message_id=turns.pending_message_id AND pm.role='user'
-        ) AS "replyTo", ${noticeSourceColumn()} AS "noticeSource",
+        ) AS "replyTo", ${agentTurn} AS "quiet", ${noticeSourceColumn()} AS "noticeSource",
         sessions.status, sessions.provider_name AS "providerName", sessions.provider_instance_id AS "providerInstanceId",
         sessions.provider_session_id AS "providerSessionId", sessions.provider_thread_id AS "providerThreadId",
         sessions.runtime_mode AS "sessionRuntimeMode", sessions.active_turn_id AS "activeTurnId",
@@ -2069,14 +2087,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${threadId}
           AND sequence <= ${maxSequence}
-          AND event_type IN (
+          AND ((event_type='thread.meta-updated' AND json_type(payload_json, '$.quietThread')='object') OR event_type IN (
             'thread.message-sent',
             'thread.proposed-plan-upserted',
             'thread.activity-appended',
             'thread.turn-diff-completed',
             'thread.reverted',
             'thread.session-set'
-          )
+          ))
       `,
   });
 
@@ -2712,6 +2730,7 @@ pending_approval_requests AS (
                 createdAt: row.createdAt,
                 updatedAt: row.updatedAt,
                 archivedAt: row.archivedAt,
+                ...(row.quietThread ? { quietThread: row.quietThread } : {}),
                 settledOverride: row.settledOverride,
                 settledAt: row.settledAt,
                 unsettledAt: row.unsettledAt,
@@ -2962,6 +2981,7 @@ pending_approval_requests AS (
                   createdAt: row.createdAt,
                   updatedAt: row.updatedAt,
                   archivedAt: row.archivedAt,
+                  ...(row.quietThread ? { quietThread: row.quietThread } : {}),
                   settledOverride: row.settledOverride,
                   settledAt: row.settledAt,
                   unsettledAt: row.unsettledAt,
@@ -3104,6 +3124,7 @@ pending_approval_requests AS (
                       createdAt: row.createdAt,
                       updatedAt: row.updatedAt,
                       archivedAt: row.archivedAt,
+                      ...(row.quietThread ? { quietThread: row.quietThread } : {}),
                       settledOverride: row.settledOverride,
                       settledAt: row.settledAt,
                       unsettledAt: row.unsettledAt,
@@ -3281,6 +3302,7 @@ pending_approval_requests AS (
                   createdAt: row.createdAt,
                   updatedAt: row.updatedAt,
                   archivedAt: row.archivedAt,
+                  ...(row.quietThread ? { quietThread: row.quietThread } : {}),
                   settledOverride: row.settledOverride,
                   settledAt: row.settledAt,
                   unsettledAt: row.unsettledAt,
@@ -3645,6 +3667,7 @@ pending_approval_requests AS (
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
         archivedAt: row.archivedAt,
+        ...(row.quietThread ? { quietThread: row.quietThread } : {}),
         settledOverride: row.settledOverride,
         settledAt: row.settledAt,
         unsettledAt: row.unsettledAt,
@@ -3958,8 +3981,28 @@ pending_approval_requests AS (
               },
             );
 
+      // Resolve the page's original turn requests independently of the bounded
+      // activity disclosure. Older replies must stay quiet after a reconnect.
+      const agentTurnIds = new Map<string, boolean>();
+      if (threadRow.value.quietThread && messageRows.length) {
+        const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
+        const rows = yield* sql<{ turnId: string; direct: number }>`
+          SELECT t.turn_id AS turnId, EXISTS (
+            SELECT 1 FROM projection_thread_activities steer
+            WHERE steer.thread_id=t.thread_id AND steer.turn_id=t.turn_id
+              AND steer.kind='provider.user-steer.accepted'
+          ) AS direct FROM json_each(${encodeJson(ids)}) page
+          JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
+          JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
+          WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
+            AND json_extract(m.source_json,'$.quietOrigin')=1
+            AND json_extract(m.source_json,'$.scheduleId') IS NULL
+        `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
+        for (const row of rows) agentTurnIds.set(row.turnId, !row.direct);
+      }
       return Option.some({
         threadRow: threadRow.value,
+        agentTurnIds,
         projectWorkspaceRoot,
         messageRows,
         proposedPlanRows,
@@ -4004,6 +4047,7 @@ pending_approval_requests AS (
         createdAt: core.threadRow.createdAt,
         updatedAt: core.threadRow.updatedAt,
         archivedAt: core.threadRow.archivedAt,
+        ...(core.threadRow.quietThread ? { quietThread: core.threadRow.quietThread } : {}),
         settledOverride: core.threadRow.settledOverride,
         settledAt: core.threadRow.settledAt,
         unsettledAt: core.threadRow.unsettledAt,
@@ -4017,6 +4061,11 @@ pending_approval_requests AS (
         deletedAt: null,
         messages: core.messageRows.map((row) => {
           const message = {
+            ...(row.turnId &&
+            core.agentTurnIds.has(row.turnId) &&
+            (row.role === "assistant" || row.role === "reasoning")
+              ? { quiet: core.agentTurnIds.get(row.turnId)! }
+              : {}),
             id: row.messageId,
             role: row.role,
             text: row.text,

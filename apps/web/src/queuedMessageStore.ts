@@ -15,6 +15,7 @@ import type { ReviewCommentContext } from "./reviewCommentContext";
 export interface QueuedComposerMessage {
   id: string;
   prompt: string;
+  quietRevision?: number;
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
   terminalContexts: TerminalContextDraft[];

@@ -33,6 +33,7 @@ export * from "./remoteUserSource.ts";
 export * from "./assistants.ts";
 export * from "./schedules.ts";
 export * from "./projectStatus.ts";
+export * from "./quietThread.ts";
 export * from "./quoteReply.ts";
 export * from "./tasks.ts";
 export * from "./taskSync.ts";

@@ -1,3 +1,10 @@
+import {
+  deliverDecision,
+  enqueueDecision,
+  submitDecision,
+  sentNeedsYouKeysAtom,
+  finishDecisionDelivery,
+} from "./decision-delivery";
 import { acknowledgedThreadMessagesAtom } from "./acknowledged-thread-messages";
 import {
   CommandId,
@@ -138,7 +145,13 @@ import {
   clearPendingThreadCreationOutcome,
   pendingThreadCreationOutcomesAtom,
 } from "./pending-thread-creation";
-import type { QueuedThreadMessage } from "./thread-outbox-model";
+import {
+  decodeQueuedThreadMessage,
+  encodeQueuedThreadMessage,
+  type QueuedThreadMessage,
+} from "./thread-outbox-model";
+import { createThreadOutboxManager } from "./thread-outbox-manager";
+import { needsYouAnswerRoute } from "../features/assistant/needsYouAnswerRoute";
 import * as composerDrafts from "./use-composer-drafts";
 import { recoverFailedThreadDraft } from "./recover-failed-thread-draft";
 import { editingQueuedMessageIdsAtom } from "./use-thread-outbox";
@@ -762,4 +775,140 @@ describe("thread outbox recovery rollback", () => {
     expect(remainingMessages()).toEqual([]);
     expect(harness.setPendingConnectionError).toHaveBeenCalledWith("too large");
   });
+});
+
+it("keeps a custom decision in the deck through delayed failure and blocks duplicate taps", async () => {
+  const delivery = Promise.withResolvers<void>();
+  const send = vi.fn(() => delivery.promise);
+  const key = "linked-v1";
+  const pending = submitDecision(key, send);
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(false);
+  expect(await submitDecision(key, send)).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  delivery.reject(new Error("offline"));
+  await expect(pending).rejects.toThrow("offline");
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(false);
+  expect(await submitDecision(key, async () => {})).toBe(true);
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has(key)).toBe(true);
+});
+
+it("releases only a rejected decision version after durable recovery and accepts its retry on ack", async () => {
+  const text = "Re: Launch [status:launch@1735689600000]\n\nOnly in Boise";
+  const first = queuedMessage({ messageId: "decision-1", text });
+  const next = queuedMessage({ messageId: "decision-2", text: text.replace("9600000", "9600001") });
+  const send = (key: string, message: QueuedThreadMessage) =>
+    submitDecision(key, () => enqueueDecision(message, harness.manager));
+  const key = "launch-v1";
+  await harness.manager.load();
+  const pending = send(key, first);
+  const second = send("launch-v2", next);
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  const sent = () => appAtomRegistry.get(sentNeedsYouKeysAtom);
+  expect(sent().has(key)).toBe(false);
+  expect(await send(key, first)).toBe(false);
+  await completeQueuedMessageDelivery(next, harness.manager.revisionOf(next.messageId));
+  expect(await second).toBe(true);
+  const rejected = expect(pending).rejects.toThrow("not delivered");
+  expect(await restoreRejectedQueuedMessage(first, "rejected")).toBe("restored");
+  await rejected;
+  expect(
+    composerDrafts.getComposerDraftSnapshot(`${first.environmentId}:${first.threadId}`).text,
+  ).toBe(text);
+  expect(sent().has(key)).toBe(false);
+  expect(sent().has("launch-v2")).toBe(true);
+  const retry = queuedMessage({ messageId: "decision-3", text });
+  const retried = send(key, retry);
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  finishDecisionDelivery(first, true);
+  expect(sent().has(key)).toBe(false);
+  await completeQueuedMessageDelivery(retry, harness.manager.revisionOf(retry.messageId));
+  expect(await retried).toBe(true);
+  expect(sent().has(key)).toBe(true);
+});
+
+it.each([true, false])(
+  "checks persisted direct answers before sending via either route (direct %s)",
+  async (direct) => {
+    appAtomRegistry.set(sentNeedsYouKeysAtom, new Set<string>());
+    const openedAt = "2025-01-01T00:00:00.000Z";
+    const owner = {
+      environmentId: EnvironmentId.make("environment-1"),
+      projectId: ProjectId.make("launch-project"),
+      coordinatorThreadId: ThreadId.make("thread-1"),
+      homeId: EnvironmentId.make("assistant-home"),
+      projectTitle: "Site",
+      machineLabel: "Owner",
+      stale: false,
+      direct,
+      status: {
+        id: "launch",
+        title: "Launch",
+        summary: "Ready",
+        state: "needs-you" as const,
+        updatedAt: openedAt,
+        decision: { question: "Where?", recommendation: "Anywhere", openedAt },
+      },
+    };
+    const original = needsYouAnswerRoute({ ...owner, direct: true }, "Boise only");
+    if (original?.kind !== "direct") throw new Error("Missing original route");
+    const legacy = queuedMessage({
+      messageId: "legacy",
+      text: original.text.replace("launch@", "legacy@"),
+    });
+    const persisted = encodeQueuedThreadMessage({
+      ...queuedMessage({ messageId: "before-restart", text: original.text }),
+      decisionProjectId: owner.projectId,
+    });
+    const outbox = createThreadOutboxManager({
+      registry: appAtomRegistry,
+      storage: {
+        load: async () => ({
+          messages: [decodeQueuedThreadMessage(persisted), legacy],
+          errors: [],
+        }),
+        write: async () => {},
+        remove: async () => {},
+      },
+    });
+    const send = vi.fn(async (_route: ReturnType<typeof needsYouAnswerRoute>) => {});
+    const attempt = (item: typeof owner) =>
+      deliverDecision(item, outbox, () => send(needsYouAnswerRoute(item, "Idaho")));
+    await expect(attempt(owner)).rejects.toThrow("already queued");
+    await expect(attempt({ ...owner, status: { ...owner.status, id: "legacy" } })).rejects.toThrow(
+      "already queued",
+    );
+    expect(send).not.toHaveBeenCalled();
+    const changed = { ...owner.status.decision, openedAt: "2025-01-01T00:00:00.001Z" };
+    for (const other of [
+      { ...owner, status: { ...owner.status, decision: changed } },
+      { ...owner, status: { ...owner.status, id: "other" } },
+      { ...owner, projectId: ProjectId.make("another-project") },
+      { ...owner, environmentId: EnvironmentId.make("another-environment") },
+      { ...owner, coordinatorThreadId: ThreadId.make("another-owner") },
+    ]) {
+      expect(await attempt(other)).toBe(true);
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: direct ? "direct" : "linked" }),
+      );
+    }
+    await expect(attempt(owner)).rejects.toThrow("already queued");
+    expect(send).toHaveBeenCalledTimes(5);
+  },
+);
+
+it("never marks an original decision sent when the acknowledged payload changed", async () => {
+  const message = queuedMessage({
+    messageId: "changed-reply",
+    text: "Re: Launch [status:launch@1]\n\nCustom",
+  });
+  await harness.manager.load();
+  const answer = submitDecision("changed-reply", () => enqueueDecision(message, harness.manager));
+  await Promise.resolve();
+  await harness.manager.serialize(async () => {});
+  const rejected = expect(answer).rejects.toThrow("not delivered");
+  finishDecisionDelivery({ ...message, text: "Re: Launch [status:launch@2]\n\nCustom" }, true);
+  await rejected;
+  expect(appAtomRegistry.get(sentNeedsYouKeysAtom).has("changed-reply")).toBe(false);
 });

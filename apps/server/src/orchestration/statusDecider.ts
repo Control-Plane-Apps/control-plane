@@ -41,6 +41,7 @@ import {
   parseStatusReply,
   isStatusRecommendationBody,
   type ThreadId,
+  type MessageId,
 } from "@t3tools/contracts";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -76,6 +77,7 @@ function optionalText(value: string | undefined, stored: string | undefined): st
 
 function hasDecisionFields(change: UpsertChange): boolean {
   return (
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
@@ -92,6 +94,7 @@ function nextDecision(
   // An empty "why" only clears; it never opens or reshapes a decision.
   const setsWhy = change.why !== undefined && change.why.trim().length > 0;
   const touchesDecision =
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
@@ -128,6 +131,7 @@ function nextDecision(
   const reworded =
     (change.question !== undefined && change.question !== stored?.question) ||
     (change.recommendation !== undefined && change.recommendation !== stored?.recommendation);
+  const blocking = change.blocking ?? (!reworded && stored?.blocking);
   const answer = change.answer ?? (reworded ? undefined : stored?.answer);
   // The why explains one recommendation; a reworded decision needs its own.
   const why = optionalText(change.why, reworded ? undefined : stored?.why);
@@ -141,8 +145,14 @@ function nextDecision(
     stored.answer === answer &&
     stored.deadline === deadline
   ) {
-    const { why: _why, ...rest } = stored;
-    return { decision: why !== undefined ? { ...rest, why } : rest };
+    const { why: _why, blocking: _blocking, ...rest } = stored;
+    return {
+      decision: {
+        ...rest,
+        ...(blocking ? { blocking } : {}),
+        ...(why !== undefined ? { why } : {}),
+      },
+    };
   }
   // Every new version carries a short answer label for its button; records
   // from before labels existed keep working until the question is re-asked.
@@ -160,6 +170,7 @@ function nextDecision(
       answer,
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
+      ...(blocking ? { blocking } : {}),
       openedAt: nextStatusVersion(stored?.openedAt, now),
     },
   };
@@ -631,6 +642,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   readModel: OrchestrationReadModel,
   input: {
     readonly threadId: ThreadId;
+    readonly messageId: MessageId;
     readonly text: string;
     readonly source?: OrchestrationMessageSource | undefined;
     readonly commandId: OrchestrationCommand["commandId"];
@@ -638,7 +650,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   },
 ): Effect.fn.Return<
   ReadonlyArray<PlannedOrchestrationEvent>,
-  PlatformError.PlatformError,
+  PlatformError.PlatformError | OrchestrationCommandInvariantError,
   Crypto.Crypto
 > {
   if (input.source?.kind === "agent") return [];
@@ -655,6 +667,24 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       : entry.title.toLowerCase() === folded,
   );
   const decision = status?.decision;
+  // A deck reply names an exact question. A stale reply must not become a
+  // normal provider turn after another device has already answered it.
+  if (
+    reply.statusId &&
+    reply.revision !== undefined &&
+    readModel.threads.some((t) => t.id === input.threadId && t.quietThread) &&
+    (!project ||
+      project.assistant?.archivedAt != null ||
+      !status ||
+      !decision ||
+      !isStatusNeedingUser(status) ||
+      reply.revision !== Date.parse(decision.openedAt))
+  ) {
+    return yield* invariant(
+      "thread.turn.start",
+      "This question changed or was answered. Review the current question before sending.",
+    );
+  }
   if (project === undefined || status === undefined || decision === undefined) return [];
   // Only a question the user can see waiting on them is answerable; a record
   // that somehow holds a decision in another state never is.
@@ -680,6 +710,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
           decision: {
             ...decision,
             answeredAt: input.createdAt,
+            answerMessageId: input.messageId,
             ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
             // The one-tap answer (or a notification's) sends exactly this body;
             // anything else is the user's own words.

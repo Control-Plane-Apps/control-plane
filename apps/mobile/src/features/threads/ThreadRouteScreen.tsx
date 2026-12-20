@@ -1,3 +1,4 @@
+import { QuietThreadSummary, useQuietDeck } from "./QuietThreadSummary";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import {
@@ -407,9 +408,23 @@ function ThreadRouteContent(
   const assistantScreen = useAssistantScreen({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
+    // Ask cards match agent results against raw history. Only the feed is folded.
     detail: selectedThreadDetail,
     feed: composer.selectedThreadFeed,
   });
+  const quiet = composer.quietThread;
+  const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
+  const conversing =
+    composer.draftMessage.trim().length > 0 ||
+    (selectedThread?.session?.status === "running" &&
+      composer.conversation?.messages.at(-1)?.role === "user");
+  const hasSummary =
+    quiet &&
+    (quiet.items.length ||
+      quiet.activity.length ||
+      quiet.decisions.length ||
+      quiet.history.length ||
+      quiet.activeCount);
   const assistantTab = assistantScreen?.showTabBar === true;
   const headerHeight = useContext(HeaderHeightContext) ?? 0;
   // A Project coordinator on iPhone: menu button and circular Summary count.
@@ -1289,14 +1304,37 @@ function ThreadRouteContent(
             threadSyncStatus={selectedThreadDetailState.status}
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
-            feedListHeader={assistantScreen?.listHeader}
+            feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
-            composerAccessory={assistantScreen?.composerAccessory ?? projectChrome?.deck}
+            composerAccessory={
+              quietDeck.deck ?? assistantScreen?.composerAccessory ?? projectChrome?.deck
+            }
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
             }
-            feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
+            quietRevision={quiet?.revision}
+            unreadRevision={
+              quiet && !conversing && quiet.readRevision < quiet.revision
+                ? quiet.revision
+                : undefined
+            }
+            feedFooter={
+              <>
+                {quiet && selectedThreadProject ? (
+                  <QuietThreadSummary
+                    key={routeThreadIdentity}
+                    owner={selectedThreadProject}
+                    state={quiet}
+                    messages={selectedThreadDetail?.messages ?? []}
+                    deck={quietDeck}
+                    draftRevision={composer.draftQuietRevision}
+                    conversing={conversing}
+                  />
+                ) : null}
+                <ThreadTasksFooter threadId={selectedThread.id} />
+              </>
+            }
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
             threadCwd={selectedThreadCwd}

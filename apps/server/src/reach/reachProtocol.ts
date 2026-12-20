@@ -7,7 +7,7 @@
  */
 import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, ThreadId } from "@t3tools/contracts";
+import { NonNegativeInt, ProjectId, ThreadId } from "@t3tools/contracts";
 
 export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 
@@ -43,6 +43,7 @@ export const ReachOp = Schema.Literals([
   "results",
   "status.list",
   "status.reply",
+  "status.hold",
   "status.action",
   "status.set",
   "status.setNonDecision",
@@ -190,6 +191,15 @@ export const ResultsResult = Schema.Struct({
 export type ResultsResult = typeof ResultsResult.Type;
 
 export const StatusReplyInput = AssistantNeedsYouReplyInput;
+export const StatusHoldInput = Schema.Struct({
+  environmentId: Schema.String,
+  projectId: ProjectId,
+  coordinatorThreadId: ThreadId,
+  statusId: Schema.String,
+  openedAt: Schema.String,
+});
+export type StatusHoldInput = typeof StatusHoldInput.Type;
+export const StatusHoldResult = Schema.Struct({ recorded: Schema.Boolean });
 
 export const ProjectInput = Schema.Struct({ projectId: Schema.String });
 
@@ -236,6 +246,7 @@ export const OverviewProject = Schema.Struct({
   coordinatorThreadId: Schema.String,
   coordinatorPhase: Schema.String,
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
+  failedAnswerIds: Schema.optionalKey(Schema.Array(Schema.String)),
   agentTitles: Schema.optional(StatusAgentTitles),
   needsYou: Schema.Array(
     Schema.Struct({
@@ -301,6 +312,7 @@ export const REACH_VERIFIED_OPS: ReadonlySet<string> = new Set([
   "status.set",
   "status.setNonDecision",
   "status.reply",
+  "status.hold",
   "status.action",
   "thread.send",
   "assistant.note",

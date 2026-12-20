@@ -1,3 +1,4 @@
+import { QuietThreadState } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -641,7 +642,7 @@ export const ManagerBacklogRequirements = Schema.Struct({
 
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
-export const OrchestrationAgentMessageSource = Schema.Struct({
+const ClientAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
   threadTitle: Schema.optional(TrimmedNonEmptyString),
@@ -695,6 +696,11 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   backlog: Schema.optionalKey(ManagerBacklogRequirements),
 });
+export const OrchestrationAgentMessageSource = Schema.Struct({
+  ...ClientAgentMessageSource.fields,
+  /** Only server deliveries can mark a coordinator request as routine activity. */
+  quietOrigin: Schema.optionalKey(Schema.Literal(true)),
+});
 export type OrchestrationAgentMessageSource = typeof OrchestrationAgentMessageSource.Type;
 
 export const OrchestrationMessageSource = Schema.Union([
@@ -704,6 +710,7 @@ export const OrchestrationMessageSource = Schema.Union([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const OrchestrationMessage = Schema.Struct({
+  quiet: Schema.optionalKey(Schema.Boolean),
   id: MessageId,
   role: OrchestrationMessageRole,
   text: Schema.String,
@@ -876,6 +883,7 @@ const OrchestrationLatestTurnState = Schema.Literals([
 export type OrchestrationLatestTurnState = typeof OrchestrationLatestTurnState.Type;
 
 export const OrchestrationLatestTurn = Schema.Struct({
+  quiet: Schema.optionalKey(Schema.Boolean),
   turnId: TurnId,
   state: OrchestrationLatestTurnState,
   requestedAt: IsoDateTime,
@@ -990,6 +998,7 @@ export const ThreadPullRequestLink = Schema.Struct({
 export type ThreadPullRequestLink = typeof ThreadPullRequestLink.Type;
 
 export const OrchestrationThread = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
@@ -1093,6 +1102,7 @@ const ThreadNoticePreview = Schema.Struct({
 });
 
 export const OrchestrationThreadShell = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   noticePreview: Schema.optional(ThreadNoticePreview),
   id: ThreadId,
   projectId: ProjectId,
@@ -1445,6 +1455,14 @@ const AgentLifecycleGuard = Schema.optionalKey(
   }),
 );
 
+const QuietReadCommand = Schema.Struct({
+  type: Schema.Literal("thread.quiet.read"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  revision: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+
 const ThreadArchiveCommand = Schema.Struct({
   /** Verify an earlier linked archive without issuing a new archive. */
   archiveReceiptOnly: Schema.optionalKey(Schema.Literal(true)),
@@ -1634,6 +1652,7 @@ export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1681,6 +1700,7 @@ export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
 export const ClientThreadTurnStartCommand = Schema.Struct({
   managerPhaseApproval: Schema.optionalKey(ManagerPhaseApproval),
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1691,7 +1711,7 @@ export const ClientThreadTurnStartCommand = Schema.Struct({
     attachments: Schema.Array(Schema.Union([UploadChatAttachment, ChatAttachment])),
     context: Schema.optional(OrchestrationMessageContext),
     // Remote user provenance is minted only by the server after verifying the Assistant machine.
-    source: Schema.optional(OrchestrationAgentMessageSource),
+    source: Schema.optional(ClientAgentMessageSource),
   }),
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
@@ -1915,6 +1935,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -1958,6 +1979,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -2389,6 +2411,13 @@ const TaskSyncApplyCommand = Schema.Struct({
 
 const InternalOrchestrationCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("thread.quiet.publish"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    quietThread: QuietThreadState,
+    createdAt: IsoDateTime,
+  }),
+  Schema.Struct({
     type: Schema.Literal("project.coordinator.restore"),
     commandId: CommandId,
     projectId: ProjectId,
@@ -2631,6 +2660,7 @@ export const ThreadPinReorderedPayload = Schema.Struct({
 });
 
 export const ThreadMetaUpdatedPayload = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   threadId: ThreadId,
   // Order updates use this existing event so older clients can ignore the
   // new field while continuing to decode the event stream.

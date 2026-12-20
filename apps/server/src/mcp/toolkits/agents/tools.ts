@@ -612,6 +612,12 @@ export const StatusSetInput = Schema.Struct({
       description: `One or two sentences on why you recommend it, shown when the row is expanded. At most ${PROJECT_STATUS_WHY_MAX} characters. Empty removes it.`,
     }),
   ),
+  blocking: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Decisions only. Set true when work cannot proceed safely without an immediate answer. Other questions are grouped for up to 30 seconds.",
+    }),
+  ),
   deadline: Schema.optional(
     Schema.String.annotate({
       description:

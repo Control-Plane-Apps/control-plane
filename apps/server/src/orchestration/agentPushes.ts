@@ -481,7 +481,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       m.message_id GLOB ${pushPattern}
       OR m.message_id GLOB ${sendPattern}
       OR m.message_id GLOB ${schedulePattern}
-      OR m.message_id GLOB ${statusPattern}
+      OR (m.message_id GLOB ${statusPattern} AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities held
+        WHERE held.thread_id=m.thread_id AND held.kind='status.answer-held'
+          AND json_extract(held.payload_json,'$.requestId')=m.message_id
+      ))
     )
     AND (EXISTS (
       SELECT 1 FROM orchestration_command_receipts own

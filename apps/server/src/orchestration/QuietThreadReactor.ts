@@ -1,0 +1,457 @@
+import * as Schema from "effect/Schema";
+import * as DateTime from "effect/DateTime";
+import * as NodeUtil from "node:util";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeCrypto from "node:crypto";
+import {
+  CommandId,
+  isProjectInAssistantReach,
+  type OrchestrationEvent,
+  type QuietActivity,
+  type AssistantStatusBoard,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { QuietThreadEngine } from "../quietThreads/engine.ts";
+import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
+import { Reach } from "../reach/Reach.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { assistantBoards, quietStatus } from "./quietStatus.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+function relevant(event: OrchestrationEvent) {
+  switch (event.type) {
+    case "project.status-updated":
+    case "project.meta-updated":
+    case "project.created":
+    case "project.deleted":
+    case "thread.turn-interrupt-requested":
+    case "thread.turn-diff-completed":
+    case "thread.session-set":
+    case "thread.archived":
+    case "thread.unarchived":
+      return true;
+    case "thread.message-sent":
+      return event.payload.role === "user";
+    case "thread.activity-appended":
+      return [
+        "provider.turn.start.failed",
+        "status.answer-held",
+        "agent-send.dropped",
+        "provider.user-steer.accepted",
+      ].includes(event.payload.activity.kind);
+    case "thread.meta-updated":
+      return !!event.payload.quietThread;
+    default:
+      return false;
+  }
+}
+
+export const QuietThreadReactor = Context.Reference<Effect.Effect<void, never, Scope.Scope>>(
+  "t3/orchestration/QuietThreadReactor",
+  { defaultValue: () => Effect.void },
+);
+export const layer = Layer.effect(
+  QuietThreadReactor,
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const settings = yield* ServerSettingsService;
+    const commands = yield* OrchestrationEngineService;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const sql = yield* SqlClient.SqlClient;
+    const needsYou = yield* AssistantNeedsYou;
+    const reach = yield* Reach;
+    const environment = yield* ServerEnvironment;
+    return Effect.gen(function* () {
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(
+          () => new NodeSqlite.DatabaseSync(dbPath === ":memory:" ? dbPath : dbPath + ".quiet"),
+        ),
+        (connection) => Effect.sync(() => connection.close()),
+      );
+      const clock = yield* Clock.Clock;
+      const now = () => clock.currentTimeMillisUnsafe();
+      const engine = new QuietThreadEngine(db, now);
+      const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
+      yield* Effect.forkScoped(
+        commands.streamDomainEvents.pipe(
+          Stream.filter(relevant),
+          Stream.runForEach((event) => Queue.offer(queue, event)),
+        ),
+        { startImmediately: true },
+      );
+      yield* Effect.forkScoped(
+        settings.streamChanges.pipe(Stream.runForEach(() => Queue.offer(queue, "refresh"))),
+      );
+      const self = yield* environment.getDescriptor;
+      let linked: AssistantStatusBoard[] = [];
+      let validated = new Set<string>();
+      let assistantActive = false;
+      let linkedGeneration = 0;
+      // Network reads must never stall a local hold or a settings revocation.
+      const refreshLinked = Effect.gen(function* () {
+        if (!assistantActive) return;
+        const generation = ++linkedGeneration;
+        const machines = yield* reach.machines;
+        const result = machines.length ? yield* needsYou.read.pipe(Effect.option) : Option.none();
+        const next = Option.isSome(result)
+          ? assistantBoards(result.value).filter((b) => b.environmentId !== self.environmentId)
+          : [];
+        if (generation !== linkedGeneration || !assistantActive) return;
+        const online = new Set<string>();
+        if (Option.isSome(result) && result.value.boards) {
+          for (const machine of result.value.machines)
+            if (machine.state === "online" && machine.environmentId !== self.environmentId)
+              online.add(machine.environmentId);
+          for (const board of result.value.boards)
+            if (board.stale) online.delete(board.environmentId);
+        }
+        if (
+          !NodeUtil.isDeepStrictEqual(next, linked) ||
+          !NodeUtil.isDeepStrictEqual(online, validated)
+        ) {
+          validated = online;
+          linked = next;
+          yield* Queue.offer(queue, "refresh");
+        }
+      });
+      const activeCounts = new Map<ThreadId, number>();
+      const failedAnswers = new Map<ThreadId, string[]>();
+      const retry = new Map<
+        ThreadId,
+        { activity: QuietActivity[]; changed: Set<string>; requested: boolean; at: number }
+      >();
+      const refresh = Effect.fn("quiet.refresh")(function* (
+        events: readonly (OrchestrationEvent | "refresh" | "deadline")[],
+      ) {
+        const projects = (yield* snapshots.getProjectShells()).filter(
+          (p) => p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt,
+        );
+        const wasActive = assistantActive;
+        assistantActive = projects.some((p) => p.assistant?.scope === "global");
+        if (!assistantActive) {
+          linked = [];
+          validated.clear();
+          linkedGeneration++;
+        }
+        if (!wasActive && assistantActive) yield* Effect.forkScoped(refreshLinked);
+        const { assistant: access, agentPlacement } = yield* settings.getSettings;
+        const configured = new Set(Object.keys(agentPlacement.machines));
+
+        const changed = new Set<string>();
+        const dirty = new Set<string>();
+        const reconnect = events.some(
+          (e) =>
+            e === "refresh" ||
+            (typeof e !== "string" &&
+              (e.type === "project.meta-updated" ||
+                e.type === "project.created" ||
+                e.type === "project.deleted" ||
+                e.type === "thread.unarchived")),
+        );
+
+        const due = new Set(engine.due());
+        for (const [id, entry] of retry) {
+          if (!projects.some((p) => p.assistant?.coordinatorThreadId === id)) retry.delete(id);
+          else if (entry.at <= now()) due.add(id);
+        }
+        const activity = new Map<ThreadId, QuietActivity[]>();
+        const requested = new Set<string>();
+        const sessions = new Set<string>();
+        const add = (threadId: ThreadId, item: QuietActivity) => {
+          const list = activity.get(threadId) ?? [];
+          list.push(item);
+          activity.set(threadId, list);
+        };
+        for (const event of events) {
+          if (typeof event === "string") continue;
+          if (event.type === "project.status-updated") {
+            dirty.add(event.payload.projectId);
+            changed.add(encodeJson([event.payload.projectId, event.payload.statusId]));
+            continue;
+          }
+          if (
+            event.aggregateKind !== "thread" ||
+            !projects.some((p) => p.assistant?.coordinatorThreadId === event.aggregateId)
+          )
+            continue;
+          const at = event.occurredAt;
+          if (
+            event.type === "thread.session-set" ||
+            event.type === "thread.turn-interrupt-requested" ||
+            event.type === "thread.turn-diff-completed" ||
+            event.type === "thread.activity-appended"
+          )
+            sessions.add(event.payload.threadId);
+          if (event.type === "thread.activity-appended") {
+            const receipt = event.payload.activity;
+            if (receipt.kind === "provider.user-steer.accepted" && receipt.turnId) {
+              add(event.payload.threadId, {
+                id: receipt.id,
+                at,
+                source: "User",
+                action: "Direct steer",
+                turnId: receipt.turnId,
+              });
+            }
+          }
+          if (event.type === "thread.message-sent") {
+            const { threadId, messageId, source, text } = event.payload;
+            if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
+              add(threadId, {
+                id: messageId,
+                at,
+                source: source.threadTitle ?? "Agent",
+                ...(source.threadId ? { threadId: source.threadId } : {}),
+                action: "Reported",
+                messageId,
+                result: text.slice(0, 240),
+              });
+            } else if (
+              source?.kind !== "agent" &&
+              /^(?:status|recap|what changed|what.s the status)\??$/i.test(text.trim())
+            )
+              requested.add(threadId);
+          }
+          if (event.type === "thread.session-set" && event.payload.session.activeTurnId) {
+            const { threadId, session } = event.payload;
+            const turnId = session.activeTurnId;
+            if (!turnId) continue;
+            const [agent] = yield* sql<{
+              source: string;
+            }>`SELECT coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
+          FROM projection_turns t JOIN projection_thread_messages m
+          ON t.thread_id=m.thread_id AND t.pending_message_id=m.message_id
+          WHERE t.thread_id=${threadId} AND t.turn_id=${turnId}
+          AND json_extract(m.source_json,'$.kind')='agent'
+          AND json_extract(m.source_json,'$.quietOrigin')=1
+          AND json_extract(m.source_json,'$.scheduleId') IS NULL`;
+            if (agent)
+              add(threadId, {
+                id: "turn:" + turnId,
+                turnId,
+                at,
+                source: agent.source,
+                action: "Agent turn",
+              });
+          }
+        }
+        const active = yield* sql<{
+          project: string;
+          count: number;
+        }>`SELECT t.project_id AS project,count(*) AS count
+      FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
+      WHERE s.status='running' AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.created_by_thread_id IS NOT NULL
+      GROUP BY t.project_id`;
+        for (const p of projects.toSorted(
+          (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
+        )) {
+          const threadId = p.assistant!.coordinatorThreadId;
+          const global = p.assistant?.scope === "global";
+          const boards = global
+            ? projects.filter((b) => !b.assistant?.scope && isProjectInAssistantReach(access, b.id))
+            : [p];
+          const activeCount = active
+            .filter((a) => boards.some((b) => b.id === a.project))
+            .reduce((sum, a) => sum + a.count, 0);
+          // A session change elsewhere should never fetch and rewrite every
+          // coordinator's message history, thread shell and durable rollup.
+          if (
+            !reconnect &&
+            activeCounts.get(threadId) === activeCount &&
+            !due.has(threadId) &&
+            !activity.has(threadId) &&
+            !(
+              sessions.has(threadId) &&
+              p.assistant?.statuses?.some((s) => s.decision?.answerMessageId)
+            ) &&
+            !requested.has(threadId) &&
+            !boards.some((board) => dirty.has(board.id))
+          )
+            continue;
+          due.delete(threadId);
+          const prior = retry.get(threadId);
+          const updates = {
+            activity: [...(prior?.activity ?? []), ...(activity.get(threadId) ?? [])],
+            changed: new Set([...(prior?.changed ?? []), ...changed]),
+            requested: requested.has(threadId) || !!prior?.requested,
+          };
+          yield* Effect.gen(function* () {
+            const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
+            if (!current) {
+              retry.delete(threadId);
+              engine.sync(threadId, { offline: true });
+              return;
+            }
+            const previous = current.quietThread;
+            const pending = engine.reconcile(threadId, previous, global);
+            const visible = new Set(previous?.items.map((item) => item.id));
+            // Keep a newly completed item through the coalescing window, even
+            // when unrelated events arrive before its publication deadline.
+            for (const item of pending) if (item.kind === "done") visible.add(item.id);
+            const answers =
+              p.assistant?.statuses?.flatMap((row) =>
+                row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+              ) ?? [];
+            const delivery = new Map<string, string>();
+            if (!global && answers.length) {
+              const answerIdsJson = encodeJson(answers);
+              const rows = yield* sql<{
+                id: string;
+                state: string;
+              }>`SELECT pending_message_id AS id,state
+              FROM projection_turns WHERE thread_id=${threadId}
+              AND pending_message_id IN (SELECT value FROM json_each(${answerIdsJson}))
+              ORDER BY requested_at`;
+              for (const row of rows) delivery.set(row.id, row.state);
+              const receipts = yield* sql<{ id: string; kind: string; turn_state: string | null }>`
+              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state
+              FROM projection_thread_activities a
+              LEFT JOIN projection_turns t ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
+              WHERE a.thread_id=${threadId}
+              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
+              AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
+                IN (SELECT value FROM json_each(${answerIdsJson}))
+              ORDER BY a.rowid`;
+              for (const row of receipts) {
+                if (row.kind === "provider.user-steer.accepted") {
+                  // The request joins an existing turn and is never its pending_message_id.
+                  delivery.set(row.id, row.turn_state ?? "pending");
+                  continue;
+                }
+                const prior = delivery.get(row.id);
+                if (prior !== "completed" && prior !== "running" && prior !== "corrected")
+                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
+              }
+            }
+            const shared = global
+              ? [
+                  ...boards.map((b) => ({
+                    environmentId: self.environmentId,
+                    machineLabel: self.label,
+                    projectId: b.id,
+                    projectTitle: b.title,
+                    coordinatorThreadId: b.assistant!.coordinatorThreadId,
+                    stale: false,
+                    statuses: b.assistant!.statuses ?? [],
+                    failedAnswerIds: failedAnswers.get(b.assistant!.coordinatorThreadId) ?? [],
+                  })),
+                  ...linked.filter(
+                    (b) =>
+                      configured.has(b.environmentId) &&
+                      isProjectInAssistantReach(access, b.projectId),
+                  ),
+                ]
+              : [];
+            const outcome = quietStatus(
+              global ? shared : boards,
+              global,
+              visible,
+              updates.changed,
+              delivery,
+              now(),
+            );
+            if (!global) {
+              const failed = outcome.items.flatMap((item) =>
+                item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : [],
+              );
+              if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
+                failedAnswers.set(threadId, failed);
+                dirty.add(p.id);
+              }
+            }
+            const state = engine.sync(threadId, {
+              ...outcome,
+              resume: true,
+              ...(global
+                ? {
+                    // A missing response is inconclusive. Only a successful overview,
+                    // an unlink or a settings change can withdraw a frozen route.
+                    unavailableRoute: (environmentId: string, projectId: string) =>
+                      environmentId !== self.environmentId &&
+                      configured.has(environmentId) &&
+                      !validated.has(environmentId) &&
+                      isProjectInAssistantReach(access, projectId),
+                    assistantRoutes: new Set(
+                      shared.map((b) =>
+                        encodeJson([b.environmentId, b.projectId, b.coordinatorThreadId]),
+                      ),
+                    ),
+                  }
+                : {}),
+              activeCount,
+              activity: updates.activity,
+              requested: updates.requested,
+            });
+            activeCounts.set(threadId, activeCount);
+            if (NodeUtil.isDeepStrictEqual(previous, state)) return;
+            yield* commands.dispatch({
+              type: "thread.quiet.publish",
+              threadId,
+              quietThread: state,
+              commandId: CommandId.make("quiet:" + NodeCrypto.randomUUID()),
+              createdAt: DateTime.formatIso(DateTime.makeUnsafe(now())),
+            });
+          }).pipe(
+            Effect.tap(() => Effect.sync(() => retry.delete(threadId))),
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("Quiet thread synchronization failed", threadId, cause);
+                engine.defer(threadId);
+                retry.set(threadId, { ...updates, at: now() + 1000 });
+              }),
+            ),
+          );
+        }
+        // Deleted and archived coordinators must not leave an overdue timer
+        // spinning after their board disappears.
+        for (const id of due) engine.sync(id, { offline: true });
+      });
+      yield* Queue.offer(queue, "refresh");
+      yield* Effect.forkScoped(
+        Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(refreshLinked))),
+      );
+      yield* Effect.forkScoped(
+        Effect.forever(
+          Effect.gen(function* () {
+            let due = engine.nextDeadline();
+            for (const entry of retry.values()) due = Math.min(due ?? Infinity, entry.at);
+            const first =
+              due === null
+                ? yield* Queue.take(queue)
+                : yield* Queue.take(queue).pipe(
+                    Effect.timeoutOption(Math.max(0, due - now())),
+                    Effect.map(Option.getOrElse(() => "deadline" as const)),
+                  );
+            const batch = [first, ...(yield* Queue.clear(queue))];
+            if (batch.every((e) => typeof e !== "string" && e.type === "thread.meta-updated"))
+              return;
+            yield* refresh(batch).pipe(
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("Quiet thread synchronization failed", cause);
+                  yield* Effect.sleep("1 second");
+                  // Retain original event IDs through transient projection failures.
+                  yield* Queue.offerAll(queue, [...batch, "refresh" as const]);
+                }),
+              ),
+            );
+          }),
+        ),
+      );
+    });
+  }),
+);
