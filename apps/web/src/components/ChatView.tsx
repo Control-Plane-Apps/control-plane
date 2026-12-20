@@ -253,6 +253,7 @@ import {
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
+  statusDecisionButtonReplyText,
   sentRecommendationKeys,
 } from "./status/projectStatus.logic";
 import {
@@ -4888,7 +4889,7 @@ export default function ChatView(props: ChatViewProps) {
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
   const sendStatusAnswer = useCallback(
-    (status: ProjectStatus) => {
+    (status: ProjectStatus, second = false) => {
       const decision = status.decision;
       if (!activeThreadKey || decision === undefined || decision.answeredAt !== undefined) return;
       const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
@@ -4899,7 +4900,10 @@ export default function ChatView(props: ChatViewProps) {
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt: recommendationReplyText(status, decision),
+        prompt:
+          second && decision.secondAnswer
+            ? statusDecisionButtonReplyText(status, decision, decision.secondAnswer)
+            : recommendationReplyText(status, decision),
         images: [],
         files: [],
         terminalContexts: [],

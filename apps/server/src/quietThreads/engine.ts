@@ -105,9 +105,10 @@ const choiceValue = (d: QuietDecision) =>
     d.question,
     d.recommendation,
     d.answer,
+    d.secondAnswer,
+    d.blocking,
     d.why,
     d.deadline,
-    d.blocking,
     d.openedAt,
   ]);
 

@@ -3,7 +3,6 @@ import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
-  AssistantNeedsYouError,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -14,8 +13,6 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import {
-  deliverAssistantAnswers,
-  assistantAnswers,
   assistantBoards,
   assistantCorrections,
   holdAssistantAnswers,
@@ -66,16 +63,6 @@ const state: QuietThreadState = {
   alertIds: [],
 };
 
-function assistantAnswer(
-  text: string,
-  revision: number,
-  current: QuietThreadState,
-  boards: AssistantStatusBoard[],
-) {
-  const choices = assistantAnswers(text, revision, current, boards);
-  return choices?.length === 1 ? choices[0]?.input : undefined;
-}
-
 it("keeps machine identities separate and excludes revoked, ambiguous and offline boards", () => {
   const machines = [first, second].map((b) => ({
     environmentId: b.environmentId,
@@ -87,25 +74,6 @@ it("keeps machine identities separate and excludes revoked, ambiguous and offlin
   expect(read(first, first, second, board("offline"))).toEqual([first, second]);
   expect(read({ ...first, stale: true }, second)).toEqual([second]);
   expect(read(first, { ...first, coordinatorThreadId: ThreadId.make("other") })).toEqual([]);
-  expect(assistantAnswer("yes to 2", 1, state, read(second, first))).toMatchObject({
-    environmentId: second.environmentId,
-    statusId: row.id,
-    openedAt: at,
-    text: question.answer,
-  });
-  expect(assistantAnswer("yes to 2", 1, state, [first])).toBeUndefined();
-  expect(assistantAnswer("yes to 2", 1, state, [second, second])).toBeUndefined();
-  expect(
-    assistantAnswer("yes to 2", 1, state, [
-      board("two", {
-        ...row,
-        decision: { ...question, answer: "Split the site" },
-      }),
-    ]),
-  ).toBeUndefined();
-  for (const text of ["no to 2", "yes to 2, actually no", "yes to 0"]) {
-    expect(assistantAnswer(text, 1, state, [first, second])).toBeUndefined();
-  }
 });
 
 it("withdraws only the named handoff and leaves delivery failures unresolved", () => {
@@ -151,64 +119,17 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   }
 });
 
-it("routes each affirmative once in frozen order, leaving revoked, changed and negative choices pending", () => {
-  const third = { ...first, projectId: ProjectId.make("other") };
-  const boards = [first, second, third];
-  const current = {
-    ...state,
-    ...snapshot(boards.toReversed(), 2),
-    history: [snapshot(boards, 1)],
-  };
-  const answers = (text: string, live = boards) => assistantAnswers(text, 1, current, live);
-  expect(answers("yes to 1 and 2, no to 3")?.map((a) => a.input?.environmentId)).toEqual([
-    "one",
-    "two",
-    undefined,
-  ]);
-  expect(answers("yes to 1, 2 and 3", [first, third])?.map((a) => a.input?.projectId)).toEqual([
-    "site",
-    undefined,
-    "other",
-  ]);
-  const changed = board("one", {
-    ...row,
-    decision: { ...question, openedAt: "2026-12-19T21:00:00.000Z" },
-  });
-  expect(answers("yes to 1 and 2", [changed, second])?.map((a) => a.input?.environmentId)).toEqual([
-    undefined,
-    "two",
-  ]);
-  for (const text of [
-    "yes to 1, no to 1",
-    "yes 1 and 1",
-    "yes to 1 or 2",
-    "yes 1, actually wait",
-  ]) {
-    expect(answers(text)).toBeUndefined();
-  }
-  const wrongId = { ...current, decisions: current.decisions.map((d) => ({ ...d, id: "other" })) };
-  expect(assistantAnswers("yes 1", 2, wrongId, boards)?.[0]?.input).toBeUndefined();
+it("keeps explicit holds separate from approvals and rejects duplicate choices", () => {
+  expect(parseNumberedAnswers("Yes to 1 and 3, hold off on 2")?.choices).toEqual(
+    new Map([
+      [1, true],
+      [3, true],
+      [2, false],
+    ]),
+  );
+  expect(parseNumberedAnswers("yes to 1, hold off on 1")).toHaveProperty("error");
+  expect(parseNumberedAnswers("yes to 1, maybe 2")).toHaveProperty("error");
 });
-
-it.effect("returns one receipt when another Project becomes unavailable during delivery", () =>
-  Effect.gen(function* () {
-    const answers = assistantAnswers("yes to 1 and 2, no to 3", 1, state, [first, second])!;
-    const sent: string[] = [];
-    const receipt = yield* deliverAssistantAnswers(answers, (input) => {
-      sent.push(input.environmentId);
-      return input.environmentId === first.environmentId
-        ? Effect.succeed({ queued: true })
-        : Effect.fail(new AssistantNeedsYouError({ detail: "Permission revoked" }));
-    });
-    expect(sent).toEqual(["one", "two"]);
-    expect(receipt.split("\n")).toEqual([
-      "1. Keep one project. Queued for the coordinator.",
-      "2. Delivery unconfirmed. Check Status before retrying.",
-      "3. No alternative authorized. Choose Other to clarify.",
-      "Verification pending.",
-    ]);
-  }),
-);
 
 it.effect(
   "holds all matching answers on Stop, including partial failure, and flags ambiguous corrections",

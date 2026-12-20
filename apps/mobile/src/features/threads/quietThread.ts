@@ -69,6 +69,7 @@ export function cardForDecision(decision: QuietDecision, cards: readonly NeedsYo
         current.question === decision.question &&
         current.recommendation === decision.recommendation &&
         current.answer === decision.answer &&
+        current.secondAnswer === decision.secondAnswer &&
         current.why === decision.why &&
         current.deadline === decision.deadline
       );

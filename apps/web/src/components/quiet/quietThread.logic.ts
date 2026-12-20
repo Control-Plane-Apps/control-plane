@@ -161,6 +161,7 @@ export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target
         decision.question === target.question &&
         decision.recommendation === target.recommendation &&
         decision.answer === target.answer &&
+        decision.secondAnswer === target.secondAnswer &&
         decision.deadline === target.deadline &&
         decision.why === target.why
       );

@@ -608,6 +608,11 @@ export const StatusSetInput = Schema.Struct({
       description: `The full action you recommend, which is what you receive if the user goes with it. At most ${PROJECT_STATUS_LINE_MAX} characters.`,
     }),
   ),
+  secondAnswer: Schema.optional(
+    Schema.String.annotate({
+      description: "Optional second button. Its label is the exact reply. Empty removes it.",
+    }),
+  ),
   answer: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description: `Your recommended answer written as its button label, such as "Amend first". At most ${PROJECT_STATUS_ANSWER_MAX} characters. Required whenever you ask or change a question.`,

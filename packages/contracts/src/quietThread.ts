@@ -55,9 +55,10 @@ export const QuietDecision = Schema.Struct({
   question: Schema.String,
   recommendation: Schema.String,
   answer: Schema.optionalKey(Schema.String),
+  secondAnswer: Schema.optionalKey(Schema.String),
+  blocking: Schema.optionalKey(Schema.Boolean),
   openedAt: IsoDateTime,
   why: Schema.optionalKey(Schema.String),
-  blocking: Schema.optionalKey(Schema.Boolean),
   deadline: Schema.optionalKey(IsoDateTime),
 });
 export type QuietDecision = typeof QuietDecision.Type;

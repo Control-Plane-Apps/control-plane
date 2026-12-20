@@ -5,10 +5,9 @@ import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
   quietRevisionText,
   recommendationReplyText,
-  recommendedAnswerLabel,
+  statusDecisionButtonReplyText,
   type AssistantStatusBoard,
   type AssistantNeedsYouResult,
-  type AssistantNeedsYouReplyInput,
   type ProjectStatus,
   parseStatusReply,
   type OrchestrationProject,
@@ -85,6 +84,7 @@ export function quietStatus(
           openedAt: d.openedAt,
           question: d.question,
           recommendation: d.recommendation,
+          ...(d.secondAnswer ? { secondAnswer: d.secondAnswer } : {}),
           ...(d.answer ? { answer: d.answer } : {}),
           ...(d.why ? { why: d.why } : {}),
           ...(d.deadline ? { deadline: d.deadline } : {}),
@@ -153,11 +153,12 @@ export function quietStatus(
 
 export function parseNumberedAnswers(text: string) {
   const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
-  if (!/^(?:yes|no)(?: to)? #?\d+(?:\s*(?:,|\band\b)|$)/.test(normalized)) return;
+  if (!/^(?:yes(?: to)?|no(?: to)?|hold off on) #?\d+(?:\s*(?:,|\band\b)|$)/.test(normalized))
+    return;
   const choices = new Map<number, boolean>();
   let yes = false;
   for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
-    const match = /^(?:(yes|no)(?: to)? )?#?([1-9]\d*)$/.exec(part);
+    const match = /^(?:(yes|no|hold off on)(?: to)? )?#?([1-9]\d*)$/.exec(part);
     if (!match) return { error: "Please give the answer for each numbered question." };
     if (match[1]) yes = match[1] === "yes";
     const n = Number(match[2]);
@@ -217,6 +218,7 @@ export function numberedChoices(
       live.openedAt !== d.openedAt ||
       live.question !== d.question ||
       live.answer !== d.answer ||
+      live.secondAnswer !== d.secondAnswer ||
       live.recommendation !== d.recommendation ||
       live.deadline !== d.deadline ||
       live.why !== d.why
@@ -224,7 +226,9 @@ export function numberedChoices(
       return { error: "Review question " + n + " on its current Project card before answering." };
     }
     if (!accept) {
-      receipt.push(n + ". " + d.question + " No alternative authorized. Ask for clarification.");
+      const hold = "Hold. No alternative authorized. Ask for clarification.";
+      replies.push(statusDecisionButtonReplyText(row, live, hold));
+      receipt.push(n + ". " + d.question + " " + hold);
       continue;
     }
     replies.push(recommendationReplyText(row, live));
@@ -254,122 +258,6 @@ export function assistantBoards(result: AssistantNeedsYouResult) {
   for (const key of conflicts) boards.delete(key);
   return [...boards.values()];
 }
-
-// Reach has a single-question compare-and-set, not a transaction across servers.
-function assistantAnswer(
-  d: QuietDecision | undefined,
-  state: QuietThreadState,
-  boards: readonly AssistantStatusBoard[],
-): AssistantNeedsYouReplyInput | undefined {
-  if (
-    !d ||
-    d.version !== d.openedAt ||
-    d.id !== JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId, d.statusId])
-  )
-    return;
-  const current = state.decisions.filter((live) => live.id === d.id);
-  const now = current[0];
-  if (
-    current.length !== 1 ||
-    !now ||
-    now.version !== d.version ||
-    now.openedAt !== d.openedAt ||
-    now.statusId !== d.statusId ||
-    now.projectId !== d.projectId ||
-    now.environmentId !== d.environmentId ||
-    now.coordinatorThreadId !== d.coordinatorThreadId ||
-    now.question !== d.question ||
-    now.recommendation !== d.recommendation ||
-    now.answer !== d.answer ||
-    now.deadline !== d.deadline ||
-    now.why !== d.why
-  )
-    return;
-  const matches = boards.filter(
-    (b) =>
-      !b.stale &&
-      b.projectId === d.projectId &&
-      b.environmentId === d.environmentId &&
-      b.coordinatorThreadId === d.coordinatorThreadId,
-  );
-  const board = matches[0];
-  if (!board || matches.length !== 1) return;
-  const rows = board.statuses.filter((row) => row.id === d.statusId);
-  const row = rows[0];
-  const live = row?.decision;
-  if (
-    !row ||
-    rows.length !== 1 ||
-    !live ||
-    !isStatusNeedingUser(row) ||
-    live.openedAt !== d.openedAt ||
-    live.question !== d.question ||
-    live.recommendation !== d.recommendation ||
-    live.answer !== d.answer ||
-    live.why !== d.why ||
-    live.deadline !== d.deadline
-  )
-    return;
-  return {
-    environmentId: board.environmentId,
-    projectId: board.projectId,
-    coordinatorThreadId: board.coordinatorThreadId,
-    statusId: row.id,
-    openedAt: live.openedAt,
-    text: recommendedAnswerLabel(live),
-  };
-}
-
-// Validate the entire syntax before any delivery. Each Project still owns
-// its own compare-and-set, so report partial delivery without retrying it.
-export function assistantAnswers(
-  text: string,
-  revision: number,
-  state: QuietThreadState,
-  boards: readonly AssistantStatusBoard[],
-) {
-  const parsed = parseNumberedAnswers(text);
-  if (!parsed || !parsed.choices) return;
-  const seen =
-    state.revision === revision ? state : state.history.find((h) => h.revision === revision);
-  if (!seen) return;
-  const ids = new Set<string>();
-  const answers = [];
-  for (const [n, accept] of parsed.choices) {
-    const d = seen.decisions[n - 1];
-    if (d && ids.has(d.id)) return;
-    if (d) ids.add(d.id);
-    const input = accept ? assistantAnswer(d, state, boards) : undefined;
-    answers.push({ n, input, accept });
-  }
-  return answers;
-}
-
-export const deliverAssistantAnswers = Effect.fn("deliverAssistantAnswers")(function* (
-  answers: NonNullable<ReturnType<typeof assistantAnswers>>,
-  reply: AssistantNeedsYouShape["reply"],
-) {
-  const receipt: string[] = [];
-  for (const { n, input, accept } of answers) {
-    if (!input) {
-      receipt.push(
-        n +
-          (accept
-            ? ". Review the current question."
-            : ". No alternative authorized. Choose Other to clarify."),
-      );
-      continue;
-    }
-    const result = yield* reply(input).pipe(Effect.option);
-    if (Option.isNone(result)) {
-      receipt.push(n + ". Delivery unconfirmed. Check Status before retrying.");
-      continue;
-    }
-    const delivery = result.value.queued ? "Queued for the coordinator." : "Received by Status.";
-    receipt.push(n + ". " + input.text + ". " + delivery);
-  }
-  return receipt.join("\n") + "\nVerification pending.";
-});
 
 export function isDecisionCorrection(text: string) {
   const body = (parseStatusReply(text)?.body ?? text).trim();

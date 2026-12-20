@@ -104,6 +104,7 @@ export const ProjectStatusDecision = Schema.Struct({
    * label and the full recommendation in the expanded detail.
    */
   answer: Schema.optional(TrimmedNonEmptyString),
+  secondAnswer: Schema.optional(TrimmedNonEmptyString),
   /** One or two sentences on why, shown when the row is expanded. */
   why: Schema.optional(TrimmedNonEmptyString),
   blocking: Schema.optional(Schema.Boolean),
@@ -262,6 +263,7 @@ export const ProjectStatusChange = Schema.Union([
     question: Schema.optional(TrimmedNonEmptyString),
     recommendation: Schema.optional(TrimmedNonEmptyString),
     answer: Schema.optional(TrimmedNonEmptyString),
+    secondAnswer: Schema.optional(Schema.String),
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
     blocking: Schema.optional(Schema.Boolean),

@@ -81,6 +81,7 @@ function hasDecisionFields(change: UpsertChange): boolean {
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.secondAnswer !== undefined ||
     change.deadline !== undefined ||
     change.why !== undefined
   );
@@ -98,6 +99,7 @@ function nextDecision(
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.secondAnswer !== undefined ||
     setsWhy ||
     change.deadline !== undefined;
   if (change.clearDecision === true) {
@@ -132,6 +134,10 @@ function nextDecision(
     (change.question !== undefined && change.question !== stored?.question) ||
     (change.recommendation !== undefined && change.recommendation !== stored?.recommendation);
   const blocking = change.blocking ?? (!reworded && stored?.blocking);
+  const secondAnswer = optionalText(
+    change.secondAnswer,
+    reworded ? undefined : stored?.secondAnswer,
+  );
   const answer = change.answer ?? (reworded ? undefined : stored?.answer);
   // The why explains one recommendation; a reworded decision needs its own.
   const why = optionalText(change.why, reworded ? undefined : stored?.why);
@@ -143,6 +149,7 @@ function nextDecision(
     stored.question === question &&
     stored.recommendation === recommendation &&
     stored.answer === answer &&
+    stored.secondAnswer === secondAnswer &&
     stored.deadline === deadline
   ) {
     const { why: _why, blocking: _blocking, ...rest } = stored;
@@ -168,6 +175,7 @@ function nextDecision(
       question,
       recommendation,
       answer,
+      ...(secondAnswer ? { secondAnswer } : {}),
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
       ...(blocking ? { blocking } : {}),
@@ -221,6 +229,7 @@ export function applyStatusUpsert(input: {
     tooLong("The summary", change.summary, PROJECT_STATUS_SUMMARY_MAX) ??
     tooLong("The detail", change.detail?.trim(), PROJECT_STATUS_DETAIL_MAX) ??
     tooLong("The question", change.question, PROJECT_STATUS_QUESTION_MAX) ??
+    tooLong("The second answer label", change.secondAnswer, PROJECT_STATUS_ANSWER_MAX) ??
     tooLong("The answer label", change.answer, PROJECT_STATUS_ANSWER_MAX) ??
     tooLong("The recommendation", change.recommendation, PROJECT_STATUS_LINE_MAX) ??
     tooLong("The why", change.why?.trim(), PROJECT_STATUS_WHY_MAX);

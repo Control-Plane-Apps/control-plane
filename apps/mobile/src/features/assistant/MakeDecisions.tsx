@@ -135,7 +135,9 @@ export function DecisionDeck(props: {
           {status.decision.question || status.title}
         </Text>
         <Text className="text-[15px] leading-[23px] tabular-nums text-foreground-muted">
-          {props.focused?.position ?? view.position} of {props.focused?.total ?? view.total}
+          {(props.focused?.total ?? view.total) > 1
+            ? `${props.focused?.position ?? view.position} of ${props.focused?.total ?? view.total}`
+            : null}
         </Text>
         <Pressable
           accessibilityRole="button"
@@ -156,6 +158,14 @@ export function DecisionDeck(props: {
             accessibilityLabel={`${label}, the recommended answer to ${status.title}`}
             onPress={() => void answer(label)}
           />
+          {status.decision.secondAnswer ? (
+            <ChatPill
+              tone="ghost"
+              label={status.decision.secondAnswer}
+              disabled={disabled}
+              onPress={() => void answer(status.decision.secondAnswer!)}
+            />
+          ) : null}
           <ChatPill
             tone="ghost"
             label="Other"

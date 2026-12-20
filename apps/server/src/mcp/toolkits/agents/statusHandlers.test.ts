@@ -2681,71 +2681,75 @@ it.effect(
     ),
 );
 
-it.effect("binds numbered replies to the original order and leaves a negative pending", () =>
-  withSeededEngine(
-    Effect.gen(function* () {
-      const tools = yield* statusTools;
-      for (const id of ["terms", "pilot", "site"])
-        yield* tools.set(COORDINATOR, { ...PAYOUTS, id, title: id, question: "Use " + id + "?" });
-      const board = yield* readMarker(PROJECT_ID);
-      const decisions = ["pilot", "terms", "site"].map((statusId) => {
-        const d = statusOf(board, statusId).decision!;
-        expect(d.answer).toBe(PAYOUTS.answer);
-        return {
-          question: d.question,
-          recommendation: d.recommendation,
-          openedAt: d.openedAt,
-          ...(d.why !== undefined ? { why: d.why } : {}),
-          ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
-          answer: PAYOUTS.answer,
-          id: encodeJson([PROJECT_ID, statusId]),
-          statusId,
-          projectId: PROJECT_ID,
-          version: d.openedAt,
-        };
-      });
-      const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
-      yield* dispatch({
-        type: "thread.quiet.publish",
-        commandId: nextCommandId(),
-        threadId: COORDINATOR,
-        quietThread: {
-          ...seen,
-          revision: 2,
-          decisions: decisions.toReversed(),
-          readRevision: 1,
-          activeCount: 0,
-          alertIds: [],
-          activity: [],
-          history: [seen],
-        },
-        createdAt: NOW,
-      });
-      const reply = (text: string) =>
-        dispatch({
-          type: "thread.turn.start",
-          threadId: COORDINATOR,
-          quietRevision: 1,
+it.effect(
+  "binds numbered replies to the original order and records a hold without authorizing an alternative",
+  () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const id of ["terms", "pilot", "site"])
+          yield* tools.set(COORDINATOR, { ...PAYOUTS, id, title: id, question: "Use " + id + "?" });
+        const board = yield* readMarker(PROJECT_ID);
+        const decisions = ["pilot", "terms", "site"].map((statusId) => {
+          const d = statusOf(board, statusId).decision!;
+          expect(d.answer).toBe(PAYOUTS.answer);
+          return {
+            question: d.question,
+            recommendation: d.recommendation,
+            openedAt: d.openedAt,
+            ...(d.why !== undefined ? { why: d.why } : {}),
+            ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
+            answer: PAYOUTS.answer,
+            id: encodeJson([PROJECT_ID, statusId]),
+            statusId,
+            projectId: PROJECT_ID,
+            version: d.openedAt,
+          };
+        });
+        const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
+        yield* dispatch({
+          type: "thread.quiet.publish",
           commandId: nextCommandId(),
-          message: {
-            messageId: MessageId.make("numbered-" + commandCounter),
-            role: "user",
-            text,
-            attachments: [],
+          threadId: COORDINATOR,
+          quietThread: {
+            ...seen,
+            revision: 2,
+            decisions: decisions.toReversed(),
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
           },
-          runtimeMode: "full-access",
-          interactionMode: "default",
           createdAt: NOW,
         });
-      yield* reply("yes to 1 and 2, no to 3");
-      const after = yield* readMarker(PROJECT_ID);
-      expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
-      expect(statusOf(after, "terms").decision?.answeredWith).toBe("recommendation");
-      expect(statusOf(after, "site").decision?.answeredAt).toBeUndefined();
-      yield* reply("yes to 1").pipe(Effect.flip);
-      expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredAt).toBeUndefined();
-    }),
-  ),
+        const reply = (text: string) =>
+          dispatch({
+            type: "thread.turn.start",
+            threadId: COORDINATOR,
+            quietRevision: 1,
+            commandId: nextCommandId(),
+            message: {
+              messageId: MessageId.make("numbered-" + commandCounter),
+              role: "user",
+              text,
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          });
+        yield* reply("Yes to 1 and 3, hold off on 2");
+        const after = yield* readMarker(PROJECT_ID);
+        expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
+        expect(statusOf(after, "terms").decision?.answeredWith).toBe("reply");
+        expect(statusOf(after, "site").decision?.answeredWith).toBe("recommendation");
+        yield* reply("yes to 1").pipe(Effect.flip);
+        expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredWith).toBe(
+          "recommendation",
+        );
+      }),
+    ),
 );
 
 it.effect("refuses numbered answers without a verified owner or snapshot", () =>
