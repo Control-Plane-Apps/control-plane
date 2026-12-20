@@ -1,5 +1,7 @@
+import { quietItemLabel, quietStopList } from "@t3tools/contracts";
+import { ChevronDownIcon, ChevronRightIcon, QuestionsIcon, ProblemIcon } from "~/icons";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, type ReactNode, useMemo, useRef, useState } from "react";
 import type { quietTimeline } from "./quietThread.logic";
 
 function timestamp(value: string) {
@@ -125,7 +127,9 @@ function Revision({
   const items = snapshot.items.filter((item, index) => index < limit - count || urgent(item));
   const hidden = total - Math.min(3, count) - items.length;
   const label = (projectId: string, projectTitle?: string) =>
-    projectName ? <span className="text-(--text-3)">{projectTitle ?? projectName(projectId)} · </span> : null;
+    projectName ? (
+      <span className="text-(--text-3)">{projectTitle ?? projectName(projectId)} · </span>
+    ) : null;
   return (
     <>
       {count > 0 && (
@@ -190,6 +194,107 @@ function Revision({
   );
 }
 
+function StopList({
+  state,
+  projectName,
+  openDecision,
+  children,
+}: QuietProps & { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [all, setAll] = useState(false);
+  const list = quietStopList(state, all);
+  const more = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = more.current;
+    if (all && button && button === document.activeElement)
+      button.scrollIntoView({ block: "nearest" });
+  }, [all]);
+  if (!list.line) return null;
+  const Glyph = list.stops.length ? ProblemIcon : QuestionsIcon;
+  const name = (item: QuietDecision | QuietRevision["items"][number]) =>
+    item.projectTitle ?? projectName?.(item.projectId);
+  const itemRow = (item: QuietRevision["items"][number]) => (
+    <p key={item.id}>
+      {quietItemLabel(item, name(item))}
+      {item.url && /^https?:\/\//i.test(item.url) && (
+        <>
+          {" "}
+          <a className="underline" href={item.url} target="_blank" rel="noreferrer">
+            View details
+          </a>
+        </>
+      )}
+    </p>
+  );
+  const Icon = open ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
+      >
+        <Glyph aria-hidden className="size-4 shrink-0" />
+        <span className="truncate text-(--text)">{list.line}</span>
+        <Icon aria-hidden className="size-4 shrink-0" />
+      </button>
+      {open && (
+        <div
+          className="mt-1 flex max-h-[min(340px,45dvh)] flex-col gap-2 overflow-auto overscroll-contain px-0.5 py-1 select-text"
+          tabIndex={0}
+          role="region"
+          aria-label="Outstanding work"
+        >
+          {list.stops.map(itemRow)}
+          {!!list.need && (
+            <h3 className="text-[13px] text-(--text-2)">
+              Need you <span className="text-(--text-3)">{list.need}</span>
+            </h3>
+          )}
+          {list.decisions.map((decision, index) => (
+            <button
+              type="button"
+              key={decision.id}
+              className="cursor-pointer text-start hover:underline"
+              onClick={() => openDecision(decision, state.decisions)}
+            >
+              {index + 1}. {name(decision)} · {decision.question}
+            </button>
+          ))}
+          {list.moves.map(itemRow)}
+          {!!list.remaining && (
+            <button
+              type="button"
+              ref={more}
+              aria-expanded={all}
+              className="cursor-pointer text-start text-sm text-(--text-2)"
+              onClick={() => setAll(!all)}
+            >
+              {all ? "Show less" : `Show ${list.remaining} more`}
+            </button>
+          )}
+          {!!list.waiting && (
+            <h3 className="text-[13px] text-(--text-2)">
+              Waiting <span className="text-(--text-3)">{list.waiting}</span>
+            </h3>
+          )}
+          {Array.from(list.groups, ([key, items]) => (
+            <details key={key}>
+              <summary className="cursor-pointer text-(--text-2)">
+                {name(items[0]!)} · {items.length}
+              </summary>
+              <div className="ms-7">{items.map(itemRow)}</div>
+            </details>
+          ))}
+          {list.updates.map(itemRow)}
+          {children}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function QuietThread(props: QuietProps) {
   const { state, conversation, onRead } = props;
   const [revealed, setRevealed] = useState<number | null>(null);
@@ -197,7 +302,9 @@ export function QuietThread(props: QuietProps) {
   const content = useRef<HTMLElement>(null);
   const hasUpdate = state.decisions.length + state.items.length + state.history.length > 0;
   const unread = state.revision > state.readRevision;
+  const assistant = !!props.projectName;
   const compact =
+    !assistant &&
     conversation &&
     unread &&
     revealed !== state.revision &&
@@ -236,11 +343,44 @@ export function QuietThread(props: QuietProps) {
     () => (history ? state.history.filter((r) => r.revision !== state.revision).toReversed() : []),
     [history, state.history, state.revision],
   );
+  const historyControls = (
+    <>
+      <div className="mt-2 flex gap-3 text-xs text-(--text-3)">
+        {!assistant && <span>Updated {timestamp(state.updatedAt)}</span>}
+        {state.history.length > 0 && (
+          <button
+            type="button"
+            aria-expanded={history}
+            className="cursor-pointer hover:underline"
+            onClick={() => setHistory(!history)}
+          >
+            Revision history
+          </button>
+        )}
+      </div>
+      {revisions.map((snapshot) => (
+        <details className="mt-2 text-sm" key={snapshot.revision}>
+          <summary className="cursor-pointer">
+            Revision {snapshot.revision} · {timestamp(snapshot.updatedAt)}
+          </summary>
+          <Revision snapshot={snapshot} projectName={props.projectName} />
+        </details>
+      ))}
+    </>
+  );
+  const assistantLine = assistant ? quietStopList(state).line : undefined;
+  if (
+    assistantLine === "" &&
+    (props.draftRevision === undefined || props.draftRevision === state.revision)
+  )
+    return null;
   return (
     <div className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)">
-      <Activity {...props} />
+      {!assistant && <Activity {...props} />}
       <span className="sr-only" role="status">
-        {unread && hasUpdate ? `Update ${state.revision}, ${state.decisions.length} decisions` : ""}
+        {unread && hasUpdate
+          ? (assistantLine ?? `Update ${state.revision}, ${state.decisions.length} decisions`)
+          : ""}
       </span>
       {props.draftRevision !== undefined && props.draftRevision !== state.revision && (
         <p role="status" className="mb-2 text-sm text-(--text-2)">
@@ -258,35 +398,21 @@ export function QuietThread(props: QuietProps) {
           </button>
         ) : (
           <article aria-label="Work summary" ref={content}>
-            {state.decisions.length === 0 && state.items.length === 0 && (
-              <p className="text-sm text-(--text-2)">Previous update</p>
+            {assistant ? (
+              <StopList {...props}>{historyControls}</StopList>
+            ) : (
+              <>
+                {state.decisions.length === 0 && state.items.length === 0 && (
+                  <p className="text-sm text-(--text-2)">Previous update</p>
+                )}
+                <Revision
+                  snapshot={state}
+                  projectName={props.projectName}
+                  openDecision={props.openDecision}
+                />
+              </>
             )}
-            <Revision
-              snapshot={state}
-              projectName={props.projectName}
-              openDecision={props.openDecision}
-            />
-            <div className="mt-2 flex gap-3 text-xs text-(--text-3)">
-              <span>Updated {timestamp(state.updatedAt)}</span>
-              {state.history.length > 0 && (
-                <button
-                  type="button"
-                  aria-expanded={history}
-                  className="cursor-pointer hover:underline"
-                  onClick={() => setHistory(!history)}
-                >
-                  Revision history
-                </button>
-              )}
-            </div>
-            {revisions.map((snapshot) => (
-              <details className="mt-2 text-sm" key={snapshot.revision}>
-                <summary className="cursor-pointer">
-                  Revision {snapshot.revision} · {timestamp(snapshot.updatedAt)}
-                </summary>
-                <Revision snapshot={snapshot} projectName={props.projectName} />
-              </details>
-            ))}
+            {!assistantLine && historyControls}
           </article>
         ))}
     </div>

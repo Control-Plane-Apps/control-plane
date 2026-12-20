@@ -128,7 +128,9 @@ export function quietStatus(
         id,
         projectId,
         statusId,
-        kind: kind === "waiting" ? "hold" : kind,
+        kind: kind === "waiting" ? (row.signal ?? kind) : kind,
+        title: row.title,
+        ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
         text: global
           ? (scoped ? project.projectTitle : project.title) + ": " + row.title
           : [row.summary, row.action ?? row.waitingOn].filter(Boolean).join(" "),

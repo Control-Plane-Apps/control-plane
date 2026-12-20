@@ -547,6 +547,12 @@ export const StatusSetInput = Schema.Struct({
       description: "Optional http(s) link for Your move. Empty removes it.",
     }),
   ),
+  signal: Schema.optional(
+    Schema.Literals(["hold", "risk", "clear"]).annotate({
+      description:
+        "Waiting only. Mark an explicit hold or risk, or clear it. Omit for routine waiting.",
+    }),
+  ),
   waitingOn: Schema.optional(
     TrimmedNonEmptyString.annotate({ description: "Waiting: who or what this is waiting on." }),
   ),

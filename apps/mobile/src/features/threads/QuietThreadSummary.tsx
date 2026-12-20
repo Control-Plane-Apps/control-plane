@@ -1,6 +1,7 @@
 import { useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
+import { quietItemLabel, quietStopList } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietDecision,
@@ -8,7 +9,7 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import { useMemo, useState, type ReactNode } from "react";
-import { Alert, Linking, Pressable, View } from "react-native";
+import { Alert, Linking, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import {
@@ -222,6 +223,90 @@ export function useQuietDeck(
   };
 }
 
+function AssistantSummary({
+  state,
+  deck,
+  children,
+}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & { children: ReactNode }) {
+  const [all, setAll] = useState(false);
+  const list = quietStopList(state, all);
+  const renderItem = (item: QuietRevision["items"][number]) => {
+    const url = item.url;
+    return (
+      <View key={item.id} className="py-1">
+        <Text selectable className="text-[17px] leading-[23px]">
+          {quietItemLabel(item)}
+        </Text>
+        {url && /^https?:\/\//i.test(url) ? (
+          <Pressable
+            accessibilityRole="link"
+            className="min-h-11 justify-center"
+            onPress={() =>
+              void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
+            }
+          >
+            <Text className="underline">View details</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+  return (
+    <Disclosure title={list.line}>
+      <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
+        {list.stops.map(renderItem)}
+        {list.need ? (
+          <Text accessibilityRole="header" className="font-t3-semibold text-[17px]">
+            Need you {list.need}
+          </Text>
+        ) : null}
+        {list.decisions.map((decision, index) => {
+          const card = cardForDecision(decision, deck.decisions);
+          const pending = Boolean(card && deck.sent.has(sentNeedsYouKey(card)));
+          return (
+            <Pressable
+              key={decision.id}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: pending }}
+              disabled={pending}
+              className="min-h-11 justify-center py-1"
+              onPress={() => deck.open(decision, index + 1, state.decisions.length)}
+            >
+              <Text className="text-[17px] leading-[23px]">
+                {index + 1}. {decision.projectTitle} · {decision.question}
+                {pending ? " (submitted)" : ""}
+              </Text>
+            </Pressable>
+          );
+        })}
+        {list.moves.map(renderItem)}
+        {list.remaining ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: all }}
+            className="min-h-11 justify-center"
+            onPress={() => setAll(!all)}
+          >
+            <Text>{all ? "Show less" : `Show ${list.remaining} more`}</Text>
+          </Pressable>
+        ) : null}
+        {list.waiting ? (
+          <Text accessibilityRole="header" className="font-t3-semibold text-[17px]">
+            Waiting {list.waiting}
+          </Text>
+        ) : null}
+        {Array.from(list.groups, ([key, items]) => (
+          <Disclosure key={key} title={`${items[0]?.projectTitle ?? "Project"} · ${items.length}`}>
+            <View className="pl-7">{items.map(renderItem)}</View>
+          </Disclosure>
+        ))}
+        {list.updates.map(renderItem)}
+        {children}
+      </ScrollView>
+    </Disclosure>
+  );
+}
+
 export function QuietThreadSummary({
   state,
   deck,
@@ -237,6 +322,7 @@ export function QuietThreadSummary({
   readonly conversing: boolean;
   readonly draftRevision: number | undefined;
 }) {
+  const assistant = owner.assistant?.scope === "global";
   const projectId = owner.id;
   const [all, setAll] = useState(false);
   const count = state.decisions.length;
@@ -253,9 +339,22 @@ export function QuietThreadSummary({
           !message.source.scheduleId),
     );
   if (!hasActivity && !total && !state.history.length) return null;
+  const historyControls = (
+    <>
+      {state.history.length ? (
+        <Disclosure title="Revision history">
+          {state.history.map((revision) => (
+            <Revision key={revision.revision} revision={revision} />
+          ))}
+        </Disclosure>
+      ) : null}
+    </>
+  );
+  const silent = assistant && !quietStopList(state).line;
+  if (silent && (draftRevision === undefined || draftRevision === state.revision)) return null;
   return (
     <View className="px-4 pb-3">
-      {hasActivity ? (
+      {!assistant && hasActivity ? (
         <Disclosure
           title={state.activeCount ? `Coordinating work · ${state.activeCount} active` : "Activity"}
         >
@@ -268,85 +367,90 @@ export function QuietThreadSummary({
           order.
         </Text>
       ) : null}
-      {count ? (
-        <Text className="font-t3-semibold text-[17px]">
-          {count} {count === 1 ? "decision" : "decisions"} for you
-        </Text>
-      ) : null}
-      {state.decisions.slice(0, decisionLimit).map((decision, index) => {
-        const card = cardForDecision(decision, deck.decisions);
-        const pending = card && deck.sent.has(sentNeedsYouKey(card));
-        const project =
-          decision.projectId === projectId
-            ? null
-            : (decision.projectTitle ??
-              card?.projectTitle ??
-              deck.boards.find((board) => board.projectId === decision.projectId)?.projectTitle);
-        return (
-          <Pressable
-            key={decision.id}
-            accessibilityRole="button"
-            disabled={Boolean(pending)}
-            onPress={() => deck.open(decision, index + 1, count)}
-            className="min-h-11 justify-center py-1"
-          >
-            <Text className="text-[17px] leading-[23px]">
-              {index + 1}. {project ? project + " · " : ""}
-              {decision.question}
-              {pending ? " (submitted)" : ""}
+      {silent ? (
+        historyControls
+      ) : assistant ? (
+        <AssistantSummary state={state} deck={deck}>
+          {historyControls}
+        </AssistantSummary>
+      ) : (
+        <>
+          {count ? (
+            <Text className="font-t3-semibold text-[17px]">
+              {count} {count === 1 ? "decision" : "decisions"} for you
             </Text>
-          </Pressable>
-        );
-      })}
-      {items.map((item) => {
-        const project =
-          item.projectId === projectId
-            ? null
-            : (item.projectTitle ??
-              deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle);
-        const url = item.url;
-        return (
-          <View key={item.id} className="py-1">
-            <Text selectable className="text-[17px] leading-[23px]">
-              {project && !item.text.startsWith(project + ": ") ? project + " · " : ""}
-              {item.text}
-            </Text>
-            {url && /^https?:\/\//i.test(url) ? (
+          ) : null}
+          {state.decisions.slice(0, decisionLimit).map((decision, index) => {
+            const card = cardForDecision(decision, deck.decisions);
+            const pending = card && deck.sent.has(sentNeedsYouKey(card));
+            const project =
+              decision.projectId === projectId
+                ? null
+                : (decision.projectTitle ??
+                  card?.projectTitle ??
+                  deck.boards.find((board) => board.projectId === decision.projectId)
+                    ?.projectTitle);
+            return (
               <Pressable
-                accessibilityRole="link"
-                className="min-h-11 justify-center"
-                onPress={() =>
-                  void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
-                }
+                key={decision.id}
+                accessibilityRole="button"
+                disabled={Boolean(pending)}
+                onPress={() => deck.open(decision, index + 1, count)}
+                className="min-h-11 justify-center py-1"
               >
-                <Text className="underline">{url}</Text>
+                <Text className="text-[17px] leading-[23px]">
+                  {index + 1}. {project ? project + " · " : ""}
+                  {decision.question}
+                  {pending ? " (submitted)" : ""}
+                </Text>
               </Pressable>
-            ) : null}
-          </View>
-        );
-      })}
-      {hidden || all ? (
-        <Pressable
-          className="min-h-11 justify-center"
-          accessibilityRole="button"
-          accessibilityState={{ expanded: all }}
-          onPress={() => setAll(!all)}
-        >
-          <Text>{all ? "Show less" : conversing ? "Update ready" : `Show ${hidden} more`}</Text>
-        </Pressable>
-      ) : null}
-      {total || state.history.length ? (
-        <Text accessibilityLiveRegion="polite" className="text-[14px] text-foreground-muted">
-          Updated {timestamp(state.updatedAt)} · Revision {state.revision}
-        </Text>
-      ) : null}
-      {state.history.length ? (
-        <Disclosure title="Revision history">
-          {state.history.map((revision) => (
-            <Revision key={revision.revision} revision={revision} />
-          ))}
-        </Disclosure>
-      ) : null}
+            );
+          })}
+          {items.map((item) => {
+            const project =
+              item.projectId === projectId
+                ? null
+                : (item.projectTitle ??
+                  deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle);
+            const url = item.url;
+            return (
+              <View key={item.id} className="py-1">
+                <Text selectable className="text-[17px] leading-[23px]">
+                  {project && !item.text.startsWith(project + ": ") ? project + " · " : ""}
+                  {item.text}
+                </Text>
+                {url && /^https?:\/\//i.test(url) ? (
+                  <Pressable
+                    accessibilityRole="link"
+                    className="min-h-11 justify-center"
+                    onPress={() =>
+                      void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
+                    }
+                  >
+                    <Text className="underline">{url}</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            );
+          })}
+          {hidden || all ? (
+            <Pressable
+              className="min-h-11 justify-center"
+              accessibilityRole="button"
+              accessibilityState={{ expanded: all }}
+              onPress={() => setAll(!all)}
+            >
+              <Text>{all ? "Show less" : conversing ? "Update ready" : `Show ${hidden} more`}</Text>
+            </Pressable>
+          ) : null}
+          {total || state.history.length ? (
+            <Text accessibilityLiveRegion="polite" className="text-[14px] text-foreground-muted">
+              Updated {timestamp(state.updatedAt)} · Revision {state.revision}
+            </Text>
+          ) : null}
+        </>
+      )}
+      {!assistant && historyControls}
     </View>
   );
 }

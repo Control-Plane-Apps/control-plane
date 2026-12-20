@@ -75,6 +75,7 @@ const kindFields = {
   kind: Schema.optional(ProjectStatusKind),
   action: Schema.optional(TrimmedNonEmptyString),
   url: Schema.optional(TrimmedNonEmptyString),
+  signal: Schema.optional(Schema.Literals(["hold", "risk"])),
   waitingOn: Schema.optional(TrimmedNonEmptyString),
 };
 
@@ -249,6 +250,7 @@ export const ProjectStatusChange = Schema.Union([
     scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     action: Schema.optional(TrimmedNonEmptyString),
     url: Schema.optional(Schema.String),
+    signal: Schema.optional(Schema.Literals(["hold", "risk", "clear"])),
     waitingOn: Schema.optional(TrimmedNonEmptyString),
     id: ProjectStatusId,
     title: Schema.optional(TrimmedNonEmptyString),

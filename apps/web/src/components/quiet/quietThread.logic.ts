@@ -1,4 +1,4 @@
-import { quietMessageGroups } from "@t3tools/contracts";
+import { quietMessageGroups, quietStopList, quietItemLabel } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
@@ -73,6 +73,8 @@ export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target
 }
 
 export function quietPreview(state: QuietThreadState) {
+  const stop = quietStopList(state).stops[0];
+  if (stop) return quietItemLabel(stop);
   const previous = state.history.at(-1);
   const question = state.decisions.find(
     (d) => !previous?.decisions.some((old) => old.id === d.id && old.version === d.version),

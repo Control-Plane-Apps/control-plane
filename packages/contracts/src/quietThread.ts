@@ -21,6 +21,8 @@ export const QuietSummaryItem = Schema.Struct({
   projectTitle: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  waitingOn: Schema.optionalKey(Schema.String),
   text: Schema.String,
   kind: Schema.String,
   updatedAt: IsoDateTime,
@@ -120,4 +122,62 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
   readonly messages: readonly M[];
 }) {
   return quietMessageGroups(thread).visible;
+}
+
+export function quietItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
+  if (!item.title) return item.text;
+  const signal = item.kind === "risk" ? "Risk" : item.kind === "hold" ? "Hold" : undefined;
+  return [signal, item.kind === "waiting" ? undefined : projectTitle, item.title, item.waitingOn]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+const stopKinds = new Set([
+  "blocked",
+  "risk",
+  "hold",
+  "failed",
+  "blocking",
+  "safety",
+  "release-hold",
+  "delayed",
+]);
+
+/** Keep the decision order intact for versioned numbered replies. Legacy holds
+ * remain stops because the old wire format cannot distinguish their cause. */
+export function quietStopList(state: QuietRevision, expanded = false) {
+  const stops: QuietSummaryItem[] = [];
+  const moves: QuietSummaryItem[] = [];
+  const groups = new Map<string, QuietSummaryItem[]>();
+  const updates: QuietSummaryItem[] = [];
+  let waiting = 0;
+  for (const item of state.items) {
+    if (stopKinds.has(item.kind)) stops.push(item);
+    else if (item.kind === "your-move") moves.push(item);
+    else if (item.kind === "waiting") {
+      const key = JSON.stringify([item.environmentId, item.projectId]);
+      const group = groups.get(key) ?? [];
+      group.push(item);
+      groups.set(key, group);
+      waiting++;
+    } else updates.push(item);
+  }
+  const need = state.decisions.length + moves.length;
+  const limit = expanded ? need : 5;
+  const first = stops[0];
+  const counts = need
+    ? `${need} need${need === 1 ? "s" : ""} you${waiting ? " · " + waiting + " waiting" : ""}`
+    : "";
+  const line = first ? [quietItemLabel(first), counts].filter(Boolean).join(" · ") : counts;
+  return {
+    line,
+    stops,
+    updates,
+    groups,
+    waiting,
+    need,
+    decisions: state.decisions.slice(0, limit),
+    moves: moves.slice(0, Math.max(0, limit - state.decisions.length)),
+    remaining: Math.max(0, need - 5),
+  };
 }

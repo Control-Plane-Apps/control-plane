@@ -162,6 +162,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     state: statusStateForKind(input.kind),
     ...(input.action !== undefined ? { action: input.action } : {}),
     ...(input.url !== undefined ? { url: input.url } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(input.detail !== undefined ? { detail: input.detail } : {}),

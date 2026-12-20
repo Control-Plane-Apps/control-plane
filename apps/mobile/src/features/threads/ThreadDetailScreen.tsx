@@ -165,6 +165,7 @@ export interface ThreadDetailScreenProps {
   readonly composerPlaceholder?: string;
   /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
   readonly composerAccessory?: ReactNode;
+  readonly replaceComposer?: boolean;
   /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
   readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
@@ -1095,7 +1096,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   </Animated.View>
                 ) : null}
                 {props.composerAccessory && activeUserInputRequestId === null ? (
-                  <View className="shrink-0 px-5 pb-1">{props.composerAccessory}</View>
+                  <View
+                    className="shrink-0 px-5 pb-1"
+                    style={
+                      props.replaceComposer ? { paddingBottom: composerBottomInset } : undefined
+                    }
+                  >
+                    {props.composerAccessory}
+                  </View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View
@@ -1140,7 +1148,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 owns the slot instead. */}
               <View
                 style={
-                  activeUserInputRequestId !== null || props.creationState?.kind === "failed"
+                  activeUserInputRequestId !== null ||
+                  props.replaceComposer ||
+                  props.creationState?.kind === "failed"
                     ? { display: "none" }
                     : undefined
                 }

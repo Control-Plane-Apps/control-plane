@@ -144,3 +144,32 @@ it("keeps routine progress compact while typing, but shows a hold immediately", 
   await act(() => renderer.update(view("hold")));
   expect(renderer.root.findAllByType("article")).toHaveLength(1);
 });
+
+it("keeps waiting-only Assistant threads silent and never renders raw Assistant activity", async () => {
+  const view = (kind: string) => (
+    <QuietThread
+      state={{
+        ...state,
+        decisions: [],
+        activity: [
+          { id: "1", at, source: "Private worker", action: "Agent turn", result: "Private result" },
+        ],
+        items: [{ id: "i", projectId: "p", statusId: "s", updatedAt: at, text: "Review", kind }],
+      }}
+      timeline={quietTimeline(state, [], [])}
+      conversation
+      projectName={() => "Project"}
+      openThread={() => {}}
+      openDecision={() => {}}
+    />
+  );
+  await act(() => {
+    renderer = create(view("waiting"));
+  });
+  expect(renderer.toJSON()).toBeNull();
+  await act(() => renderer.update(view("risk")));
+  const trigger = renderer.root.findByType("button");
+  await act(() => trigger.props.onClick());
+  expect(JSON.stringify(renderer.toJSON())).not.toContain("Private");
+  expect(renderer.root.findByProps({ role: "region" })).toBeDefined();
+});

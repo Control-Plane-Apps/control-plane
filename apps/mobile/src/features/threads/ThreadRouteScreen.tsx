@@ -406,6 +406,7 @@ function ThreadRouteContent(
   );
   // The cross-Project Assistant's coordinator reads as the Assistant screen.
   const assistantScreen = useAssistantScreen({
+    quiet: !!composer.quietThread,
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
     // Ask cards match agent results against raw history. Only the feed is folded.
@@ -1307,6 +1308,7 @@ function ThreadRouteContent(
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
             renderFeedEntryAccessory={renderFeedEntryAccessory}
             composerPlaceholder={assistantScreen?.composerPlaceholder}
+            replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
             composerAccessory={
               quietDeck.deck ?? assistantScreen?.composerAccessory ?? projectChrome?.deck
             }

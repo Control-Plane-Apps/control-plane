@@ -89,6 +89,7 @@ const itemValue = (item: QuietSummaryItem) =>
     item.kind,
     item.text,
     item.url,
+    ...(item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
 const choiceValue = (d: QuietDecision) =>

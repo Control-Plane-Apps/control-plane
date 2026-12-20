@@ -277,3 +277,21 @@ it("uses the production adapter to group routine questions but surface blockers 
     db.close();
   }
 });
+
+it("projects waiting verbatim and escalates only explicit signals", () => {
+  for (const signal of [undefined, "hold", "risk"] as const) {
+    const status: ProjectStatus = {
+      id: "watch",
+      title: "Release hold?",
+      summary: "Risk review",
+      kind: "waiting",
+      state: "working",
+      waitingOn: "Approval",
+      updatedAt: at,
+      ...(signal ? { signal } : {}),
+    };
+    expect(quietStatus([board("m", status)], true, new Set(), new Set()).items).toMatchObject([
+      { kind: signal ?? "waiting", title: status.title, waitingOn: "Approval" },
+    ]);
+  }
+});

@@ -348,3 +348,14 @@ it("keeps mixed frozen revisions private across restart until every route is val
   expect(engine.read("assistant", 4)).toBeUndefined();
   expect(engine.read("assistant", 3)).toBeUndefined();
 });
+
+it("publishes routine waiting after five minutes silently and interrupts on explicit risk", () => {
+  const engine = start();
+  engine.sync("c", { items: [item("waiting")] });
+  expect(engine.nextDeadline()).toBe(300000);
+  now = 300000;
+  expect(engine.sync("c")).toMatchObject({ items: [{ kind: "waiting" }], alertIds: [] });
+  expect(
+    engine.sync("c", { items: [item("risk", "Approval withdrawn", now)] }).alertIds,
+  ).toHaveLength(1);
+});

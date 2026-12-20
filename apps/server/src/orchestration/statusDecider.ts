@@ -301,6 +301,11 @@ export function applyStatusUpsert(input: {
       : undefined;
   if (url && (!URL.canParse(url) || !["https:", "http:"].includes(new URL(url).protocol)))
     return "Your move links must use an absolute http or https URL.";
+  if (kind !== "waiting" && change.signal !== undefined) return "signal belongs on a waiting row.";
+  const signal =
+    kind === "waiting" && change.signal !== "clear"
+      ? (change.signal ?? (priorKind === kind ? stored?.signal : undefined))
+      : undefined;
   const waitingOn =
     kind === "waiting"
       ? (change.waitingOn ?? (priorKind === kind ? stored?.waitingOn : undefined))
@@ -338,6 +343,7 @@ export function applyStatusUpsert(input: {
       : {}),
     ...(action !== undefined ? { action } : {}),
     ...(url !== undefined ? { url } : {}),
+    ...(signal ? { signal } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(doneAt !== undefined ? { doneAt } : {}),
     ...(pinned !== undefined ? { pinned } : {}),

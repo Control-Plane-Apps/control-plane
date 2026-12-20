@@ -166,3 +166,23 @@ describe("linked-machine Status agents", () => {
     expect(write("invented")).toContain("is not a thread in this Project");
   });
 });
+
+it("preserves explicit waiting signals until cleared or the work changes kind", () => {
+  const row = upsert(
+    {
+      statusKind: "waiting",
+      title: "Release",
+      summary: "Review",
+      waitingOn: "Review",
+      signal: "hold",
+    },
+    [],
+  ) as ProjectStatus;
+  expect(row.signal).toBe("hold");
+  expect(upsert({ statusKind: "waiting", summary: "Later" }, [row])).toMatchObject({
+    signal: "hold",
+  });
+  expect(upsert({ statusKind: "waiting", signal: "clear" }, [row])).not.toHaveProperty("signal");
+  expect(upsert({ statusKind: "done" }, [row])).not.toHaveProperty("signal");
+  expect(typeof upsert({ statusKind: "done", signal: "risk" }, [row])).toBe("string");
+});
