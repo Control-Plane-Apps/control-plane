@@ -1,7 +1,13 @@
 import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
 import { ProjectMark } from "../ProjectMark";
-import { quietItemLabel, quietStopList } from "@t3tools/contracts";
-import { ChevronDownIcon, ChevronRightIcon, QuestionsIcon, ProblemIcon } from "~/icons";
+import { quietVisibleItemLabel, quietStopList } from "@t3tools/contracts";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  QuestionsIcon,
+  ProblemIcon,
+  TriangleAlertIcon,
+} from "~/icons";
 import type {
   QuietSummaryItem,
   QuietDecision,
@@ -258,7 +264,9 @@ function ActionRow({
               : "ps-7 pb-2 pe-2 text-[13px] leading-5 text-(--text-2)"
           }
         >
-          <p>{item.detail ?? item.text}</p>
+          <p>
+            {title} · {timestamp(item.updatedAt)}
+          </p>
           {item.url && /^https?:\/\//i.test(item.url) && (
             <a className="me-3 underline" href={item.url} target="_blank" rel="noreferrer">
               View details
@@ -331,7 +339,9 @@ function StopList({
     if (delta > 0) region.scrollTop += delta;
   }, [all]);
   if (!list.line) return null;
-  const Glyph = list.stops.length ? ProblemIcon : QuestionsIcon;
+  const lead = list.stops[0];
+  const Glyph = lead?.kind === "risk" ? TriangleAlertIcon : lead ? ProblemIcon : QuestionsIcon;
+  const openLead = open && lead ? ownerAction?.(lead) : undefined;
   const name = (item: QuietDecision | QuietRevision["items"][number]) =>
     item.projectTitle ?? projectName?.(item.projectId);
   const actionRow = (item: QuietSummaryItem) => (
@@ -345,7 +355,13 @@ function StopList({
   );
   const itemRow = (item: QuietRevision["items"][number]) => (
     <p key={item.id}>
-      {quietItemLabel(item, name(item))}
+      {item.kind === "risk" && (
+        <>
+          <TriangleAlertIcon className="me-1 inline size-4" aria-hidden />
+          <span className="sr-only">Risk · </span>
+        </>
+      )}
+      {quietVisibleItemLabel(item, name(item))}
       {item.url && /^https?:\/\//i.test(item.url) && (
         <>
           {" "}
@@ -362,11 +378,14 @@ function StopList({
       <button
         type="button"
         aria-expanded={open}
+        aria-label={list.accessibleLine}
         onClick={() => setOpen(!open)}
         className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
       >
         <Glyph aria-hidden className="size-4 shrink-0" />
-        <span className="truncate text-(--text)">{list.line}</span>
+        <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
+          {list.line}
+        </span>
         <Icon aria-hidden className="size-4 shrink-0" />
       </button>
       {open && (
@@ -376,7 +395,25 @@ function StopList({
           role="region"
           aria-label="Outstanding work"
         >
-          {list.stops.map(itemRow)}
+          {lead && (
+            <div className="flex items-center gap-3 text-[13px] text-(--text-3)">
+              <span>
+                {lead.kind === "risk" && "Risk · "}
+                {timestamp(lead.updatedAt)}
+              </span>
+              {openLead && (
+                <button type="button" className="text-(--text) hover:underline" onClick={openLead}>
+                  Open {name(lead)}
+                </button>
+              )}
+              {lead.url && /^https?:\/\//i.test(lead.url) && (
+                <a className="underline" href={lead.url} target="_blank" rel="noreferrer">
+                  View details
+                </a>
+              )}
+            </div>
+          )}
+          {list.stops.slice(1).map(itemRow)}
           {!!list.need && (
             <h3 className="text-[13px] text-(--text-2)">
               Need you <span className="text-(--text-3)">{list.need}</span>
@@ -390,6 +427,14 @@ function StopList({
               className="flex min-h-7 shrink-0 items-center gap-2.5 pe-2 text-start text-sm hover:underline"
               onClick={() => openDecision(decision, state.decisions)}
             >
+              <ProjectMark
+                project={{
+                  id: decision.projectId,
+                  title: name(decision) ?? "Project",
+                  mark: decision.projectMark,
+                }}
+                className="size-[18px]"
+              />
               <span className="min-w-0 flex-1 truncate">
                 {index + 1}. {name(decision)} · {decision.question}
               </span>
@@ -503,7 +548,7 @@ export function QuietThread(props: QuietProps) {
       ))}
     </>
   );
-  const assistantLine = assistant ? quietStopList(state).line : undefined;
+  const assistantLine = assistant ? quietStopList(state).accessibleLine : undefined;
   if (
     assistantLine === "" &&
     (props.draftRevision === undefined || props.draftRevision === state.revision)

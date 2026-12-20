@@ -43,6 +43,7 @@ export function quietStatus(
           environmentId: project.environmentId,
           coordinatorThreadId: project.coordinatorThreadId,
           projectTitle: project.projectTitle,
+          ...(project.mark ? { projectMark: project.mark } : {}),
         }
       : {};
     for (const row of (scoped ? project.statuses : project.assistant?.statuses) ?? []) {
@@ -131,13 +132,7 @@ export function quietStatus(
         statusId,
         kind: kind === "waiting" ? (row.signal ?? kind) : kind,
         title: row.title,
-        ...(global && (kind === "your-move" || kind === "waiting")
-          ? {
-              detail: kind === "your-move" ? (row.action ?? row.summary) : row.summary,
-              since: statusKindSince(row),
-            }
-          : {}),
-        ...(scoped && project.mark ? { projectMark: project.mark } : {}),
+        ...(global ? { since: statusKindSince(row) } : {}),
         ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
         text: global
           ? (scoped ? project.projectTitle : project.title) + ": " + row.title

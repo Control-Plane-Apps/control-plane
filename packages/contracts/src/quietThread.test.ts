@@ -152,3 +152,46 @@ it("only opens a live owner on the exact route", () => {
     ]),
   ).toBeUndefined();
 });
+
+it("sorts waiting groups by size then name and keeps each distinct stop", () => {
+  const updatedAt = "2026-12-20T00:00:00Z";
+  const row = (projectTitle: string, id: string, kind = "waiting") => ({
+    id,
+    projectId: projectTitle,
+    projectTitle,
+    statusId: id,
+    kind,
+    text: "Legacy",
+    title: "Review",
+    updatedAt,
+  });
+  const state = {
+    updatedAt,
+    revision: 1,
+    decisions: [],
+    items: [
+      row("Zulu", "1"),
+      row("Beta", "2"),
+      row("Alpha", "3"),
+      row("Zulu", "4"),
+      row("Site", "5", "risk"),
+      row("Docs", "6", "hold"),
+      row("App", "7", "risk"),
+    ],
+  };
+  const list = quietStopList(state);
+  expect([...list.groups.values()].map((group) => group[0]?.projectTitle)).toEqual([
+    "Zulu",
+    "Alpha",
+    "Beta",
+  ]);
+  expect(list.stops.map((item) => item.id)).toEqual(["5", "6", "7"]);
+  expect(list.line).toBe("Site · Review");
+  expect(list.accessibleLine).toBe("Risk · Site · Review");
+  const updated = quietStopList({ ...state, items: [...state.items, row("Beta", "8")] });
+  expect([...updated.groups.values()].map((group) => group[0]?.projectTitle)).toEqual([
+    "Beta",
+    "Zulu",
+    "Alpha",
+  ]);
+});

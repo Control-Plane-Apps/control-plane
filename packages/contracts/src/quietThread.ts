@@ -23,7 +23,6 @@ export const QuietSummaryItem = Schema.Struct({
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
-  detail: Schema.optionalKey(Schema.String),
   since: Schema.optionalKey(IsoDateTime),
   waitingOn: Schema.optionalKey(Schema.String),
   text: Schema.String,
@@ -39,6 +38,7 @@ export const QuietDecision = Schema.Struct({
   environmentId: Schema.optionalKey(Schema.String),
   coordinatorThreadId: Schema.optionalKey(Schema.String),
   projectTitle: Schema.optionalKey(Schema.String),
+  projectMark: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   version: Schema.String,
   question: Schema.String,
@@ -127,12 +127,20 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
   return quietMessageGroups(thread).visible;
 }
 
+// Risk rows carry a warning glyph. Keep the explicit signal in spoken
+// labels and notifications without trying to interpret the author's wording.
+export function quietVisibleItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
+  const label = item.title
+    ? [item.kind === "waiting" ? undefined : projectTitle, item.title, item.waitingOn]
+        .filter(Boolean)
+        .join(" · ")
+    : item.text;
+  return item.kind === "hold" || item.kind === "release-hold" ? "Hold · " + label : label;
+}
+
 export function quietItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
-  if (!item.title) return item.text;
-  const signal = item.kind === "risk" ? "Risk" : item.kind === "hold" ? "Hold" : undefined;
-  return [signal, item.kind === "waiting" ? undefined : projectTitle, item.title, item.waitingOn]
-    .filter(Boolean)
-    .join(" · ");
+  const label = quietVisibleItemLabel(item, projectTitle);
+  return item.kind === "risk" ? "Risk · " + label : label;
 }
 
 const stopKinds = new Set([
@@ -171,12 +179,22 @@ export function quietStopList(state: QuietRevision, expanded = false) {
   const counts = need
     ? `${need} need${need === 1 ? "s" : ""} you${waiting ? " · " + waiting + " waiting" : ""}`
     : "";
-  const line = first ? [quietItemLabel(first), counts].filter(Boolean).join(" · ") : counts;
+  const line = first ? [quietVisibleItemLabel(first), counts].filter(Boolean).join(" · ") : counts;
+  const ordered = [...groups].sort(
+    ([keyA, a], [keyB, b]) =>
+      b.length - a.length ||
+      (a[0]?.projectTitle ?? "").localeCompare(b[0]?.projectTitle ?? "", "en", {
+        sensitivity: "base",
+      }) ||
+      keyA.localeCompare(keyB, "en"),
+  );
+
   return {
     line,
     stops,
     updates,
-    groups,
+    groups: new Map(ordered),
+    accessibleLine: first?.kind === "risk" ? "Risk · " + line : line,
     waiting,
     need,
     decisions: state.decisions.slice(0, limit),

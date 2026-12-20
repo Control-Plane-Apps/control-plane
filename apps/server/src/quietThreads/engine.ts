@@ -83,15 +83,13 @@ const key = (item: {
   );
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
 const finished = new Set(["done", "resolved", "verified", "completed"]);
-const itemValue = (item: QuietSummaryItem, includeDetail = true) =>
+const itemValue = (item: QuietSummaryItem, includePresentation = true) =>
   JSON.stringify([
     key(item),
     item.kind,
     item.text,
     item.url,
-    ...(includeDetail && item.detail !== undefined
-      ? [item.detail, item.since, item.projectMark]
-      : []),
+    ...(includePresentation && item.since !== undefined ? [item.since, item.projectMark] : []),
     ...(item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
@@ -100,6 +98,7 @@ const choiceValue = (d: QuietDecision) =>
     key(d),
     d.id,
     d.projectTitle,
+    d.projectMark,
     d.version,
     d.question,
     d.recommendation,

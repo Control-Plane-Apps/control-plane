@@ -303,7 +303,7 @@ it("projects waiting verbatim and escalates only explicit signals", () => {
   }
 });
 
-it("uses the action for expanded Your move rows without adding worker details", () => {
+it("keeps raw action, summary and worker details out of Assistant items", () => {
   const status: ProjectStatus = {
     id: "approval",
     title: "Review changes",
@@ -315,6 +315,18 @@ it("uses the action for expanded Your move rows without adding worker details", 
     updatedAt: at,
   };
   const result = quietStatus([board("m", status)], true, new Set(), new Set());
-  expect(result.items[0]).toMatchObject({ detail: "Read the draft", since: at });
-  expect(JSON.stringify(result.items)).not.toContain("Internal notes");
+  expect(result.items[0]).toMatchObject({ title: status.title, since: at });
+  for (const text of [status.summary, status.action, status.detail])
+    expect(JSON.stringify(result.items)).not.toContain(text);
+  const waiting = quietStatus(
+    [board("m", { ...status, kind: "waiting", waitingOn: "Approval", state: "working" })],
+    true,
+    new Set(),
+    new Set(),
+  );
+  expect(JSON.stringify(waiting.items)).not.toContain(status.summary);
+  expect(
+    quietStatus([{ ...board("m"), mark: "leaf" }], true, new Set(), new Set()).decisions[0]
+      ?.projectMark,
+  ).toBe("leaf");
 });

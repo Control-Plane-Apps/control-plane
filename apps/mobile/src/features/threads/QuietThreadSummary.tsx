@@ -5,7 +5,12 @@ import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
-import { quietOwner, quietItemLabel, quietStopList } from "@t3tools/contracts";
+import {
+  quietOwner,
+  quietItemLabel,
+  quietVisibleItemLabel,
+  quietStopList,
+} from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietDecision,
@@ -38,17 +43,33 @@ function timestamp(at: string) {
   });
 }
 
-function Disclosure({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+function Disclosure({
+  title,
+  children,
+  risk = false,
+}: {
+  readonly title: string;
+  readonly children: ReactNode;
+  readonly risk?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        className="min-h-11 justify-center"
+        className="min-h-11 flex-row items-center gap-2"
+        accessibilityLabel={risk ? "Risk · " + title : title}
         onPress={() => setOpen(!open)}
       >
-        <Text className="text-[15px] text-foreground-muted">
+        {risk ? (
+          <SymbolView
+            name="exclamationmark.triangle"
+            size={16}
+            tintColorClassName="accent-foreground-muted"
+          />
+        ) : null}
+        <Text className="shrink text-[15px] text-foreground-muted">
           {title} {open ? "⌃" : "⌄"}
         </Text>
       </Pressable>
@@ -279,7 +300,7 @@ function ActionRow({
       {open ? (
         <View className={waiting ? "pb-2 pr-2" : "pl-7 pb-2 pr-2"}>
           <Text selectable className="text-[15px] text-foreground-muted">
-            {item.detail ?? item.text}
+            {title} · {timestamp(item.updatedAt)}
           </Text>
           {url && /^https?:\/\//i.test(url) ? (
             <Pressable
@@ -395,13 +416,40 @@ function AssistantSummary({
       />
     );
   };
+  const lead = list.stops[0];
   const renderItem = (item: QuietRevision["items"][number]) => {
+    const owner = item === lead ? ownerAction(item) : undefined;
     const url = item.url;
     return (
       <View key={item.id} className="py-1">
-        <Text selectable className="text-[17px] leading-[23px]">
-          {quietItemLabel(item)}
-        </Text>
+        {item === lead ? (
+          <Text className="text-[13px] text-foreground-tertiary">
+            {item.kind === "risk" ? "Risk · " : ""}
+            {timestamp(item.updatedAt)}
+          </Text>
+        ) : (
+          <View className="flex-row items-center gap-2">
+            {item.kind === "risk" ? (
+              <SymbolView
+                name="exclamationmark.triangle"
+                size={16}
+                tintColorClassName="accent-foreground-muted"
+              />
+            ) : null}
+            <Text
+              selectable
+              accessibilityLabel={quietItemLabel(item)}
+              className="shrink text-[16px]"
+            >
+              {quietVisibleItemLabel(item)}
+            </Text>
+          </View>
+        )}
+        {owner ? (
+          <Pressable accessibilityRole="button" className="min-h-11 justify-center" onPress={owner}>
+            <Text>Open {item.projectTitle ?? "Project"}</Text>
+          </Pressable>
+        ) : null}
         {url && /^https?:\/\//i.test(url) ? (
           <Pressable
             accessibilityRole="link"
@@ -417,12 +465,13 @@ function AssistantSummary({
     );
   };
   return (
-    <Disclosure title={list.line}>
+    <Disclosure title={list.line} risk={lead?.kind === "risk"}>
       <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
         {list.stops.map(renderItem)}
         {list.need ? (
-          <Text accessibilityRole="header" className="font-t3-semibold text-[17px]">
-            Need you {list.need}
+          <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+            Need you{" "}
+            <Text className="text-[14px] text-foreground-tertiary tabular-nums">{list.need}</Text>
           </Text>
         ) : null}
         {list.decisions.map((decision, index) => {
@@ -435,10 +484,16 @@ function AssistantSummary({
               accessibilityRole="button"
               accessibilityState={{ disabled: pending }}
               disabled={pending}
-              className="min-h-11 justify-center py-1"
+              className="min-h-11 flex-row items-center gap-2.5 pr-2 py-1"
               onPress={() => deck.open(decision, index + 1, state.decisions.length)}
             >
-              <Text className="text-[17px] leading-[23px]">
+              <ProjectMark
+                projectId={decision.projectId}
+                projectTitle={decision.projectTitle ?? "Project"}
+                mark={decision.projectMark}
+                size={18}
+              />
+              <Text className="flex-1 text-[16px] leading-[22px]">
                 {index + 1}. {decision.projectTitle} · {decision.question}
                 {pending ? " (submitted)" : ""}
               </Text>
@@ -460,8 +515,11 @@ function AssistantSummary({
           </Pressable>
         ) : null}
         {list.waiting ? (
-          <Text accessibilityRole="header" className="font-t3-semibold text-[17px]">
-            Waiting {list.waiting}
+          <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+            Waiting{" "}
+            <Text className="text-[14px] text-foreground-tertiary tabular-nums">
+              {list.waiting}
+            </Text>
           </Text>
         ) : null}
         {Array.from(list.groups, ([key, items]) => (
