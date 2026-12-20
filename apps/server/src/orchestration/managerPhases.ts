@@ -279,7 +279,8 @@ export function managerPhases(sql: SqlClient.SqlClient) {
   // Acceptance changes the idle and pending predicates, never this authority.
   const authority = sql`
    WHEN p.project_id IS NULL OR p.deleted_at IS NOT NULL OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT q.coordinator_id
-     OR json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Project ownership changed or archived'
+     OR json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL
+     OR json_extract(p.assistant_json,'$.retiredAt') IS NOT NULL OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Project ownership changed or archived'
    WHEN t.thread_id IS NULL OR t.project_id!=q.project_id OR t.pinned_at IS NULL OR t.archived_at IS NOT NULL OR t.deleted_at IS NOT NULL
      OR t.settled_at IS NOT NULL OR t.settled_override='settled' THEN 'Manager unavailable or settled'
    WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
@@ -318,7 +319,12 @@ export function managerPhases(sql: SqlClient.SqlClient) {
    WHEN q.stopped IS NOT NULL THEN q.stopped
    ${stoppedAfterApproval}
    WHEN q.accepted=1 THEN 'Start already accepted'
-   WHEN EXISTS(SELECT 1 FROM projection_thread_messages m WHERE m.message_id=q.request_id)
+   WHEN q.attempt IS NOT NULL OR q.attempt_sequence IS NOT NULL OR q.adopted_sequence IS NOT NULL
+     OR q.adopted_at IS NOT NULL OR q.adopted_turn_id IS NOT NULL
+     OR EXISTS(SELECT 1 FROM manager_phase_claims c WHERE c.request_id=q.request_id AND c.not_delivered IS NULL)
+     OR EXISTS(SELECT 1 FROM orchestration_events e WHERE e.command_id=q.request_id)
+     OR EXISTS(SELECT 1 FROM projection_turns v WHERE v.pending_message_id=q.request_id)
+     OR EXISTS(SELECT 1 FROM projection_thread_messages m WHERE m.message_id=q.request_id)
      OR EXISTS(SELECT 1 FROM orchestration_command_receipts c WHERE c.command_id=q.request_id)
      THEN 'Phase identity already in use. Reconcile before continuing.'
    WHEN q.hold IS NOT NULL THEN q.hold

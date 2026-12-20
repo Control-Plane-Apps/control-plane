@@ -209,7 +209,9 @@ export function linkedBacklog(
       if (!prior && q.linked_sent)
         return yield* phases.block(id, "Missing linked receipt. Reconcile before retry");
       if (prior?.firstMessageAccepted) return yield* confirm;
-      if (prior && prior.createAttempted !== false) {
+      // A durable send marker outranks a stale registry snapshot. Only a
+      // confirmed refusal or proof of a create-only attempt permits another turn.
+      if (prior && (prior.createAttempted !== false || q.linked_sent === 1)) {
         const found = yield* remote.recoverStart(
           prior,
           ids.messageId,

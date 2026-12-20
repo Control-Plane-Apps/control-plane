@@ -516,6 +516,9 @@ describe("AgentCompletionReactor", () => {
           const other = A("other-manager");
           yield* f.createThread(other, "Other", { pinned: true, createdBy: COORDINATOR });
           const sibling = yield* assign("ready-other", "Check files", other);
+          const paused = yield* assign("paused", "Pause while waiting");
+          const uncertain = yield* assign("uncertain", "Missing receipt");
+          const cancelled = yield* assign("cancelled", "Cancel while waiting");
           const stopped = yield* assign("stopped", "Do not run", other);
           yield* phases.stop(stopped, "Stopped");
           const blocker = (requestId: MessageId) =>
@@ -535,12 +538,20 @@ describe("AgentCompletionReactor", () => {
               yield* TestClock.adjust("5 seconds");
               yield* drain;
               assert.strictEqual(yield* f.turnStartsOf(sibling), 0);
+              const sql = yield* SqlClient.SqlClient;
+              yield* phases.hold(paused, "Manual pause");
+              yield* phases.stop(cancelled, "Cancelled");
+              yield* sql`UPDATE manager_phases SET attempt=1 WHERE request_id=${uncertain}`;
               available = true;
               yield* TestClock.adjust("5 seconds");
               yield* drain;
               assert.strictEqual(yield* f.turnStartsOf(sibling), 1);
               assert.strictEqual(yield* f.turnStartsOf(id), 1);
               assert.strictEqual(yield* f.turnStartsOf(stopped), 0);
+              assert.strictEqual(yield* f.turnStartsOf(paused), 0);
+              assert.strictEqual(yield* f.turnStartsOf(cancelled), 0);
+              assert.strictEqual(yield* f.turnStartsOf(uncertain), 0);
+              assert.include(yield* blocker(uncertain) ?? "", "Reconcile");
             }),
           );
           yield* f.withReactor((drain) => drain);

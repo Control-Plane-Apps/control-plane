@@ -391,7 +391,8 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
               if (check) yield* check;
               if (beforeFirstTurn) yield* beforeFirstTurn;
               starts.push(input.machineId);
-              stored = { ...record, createAttempted: true };
+              // Simulate a stale registry after the durable send marker.
+              stored = { ...record, createAttempted: false };
               return yield* new RemoteAgentError({ detail: "lost reply", stage: "start" });
             }),
           recoverStart: (record) =>
