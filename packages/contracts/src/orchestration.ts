@@ -1,3 +1,4 @@
+import { QuietThreadState } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -990,6 +991,7 @@ export const ThreadPullRequestLink = Schema.Struct({
 export type ThreadPullRequestLink = typeof ThreadPullRequestLink.Type;
 
 export const OrchestrationThread = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
@@ -1093,6 +1095,7 @@ const ThreadNoticePreview = Schema.Struct({
 });
 
 export const OrchestrationThreadShell = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   noticePreview: Schema.optional(ThreadNoticePreview),
   id: ThreadId,
   projectId: ProjectId,

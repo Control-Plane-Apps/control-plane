@@ -1,0 +1,57 @@
+import * as Schema from "effect/Schema";
+import { IsoDateTime, NonNegativeInt } from "./baseSchemas.ts";
+
+export const QuietActivity = Schema.Struct({
+  id: Schema.String,
+  at: IsoDateTime,
+  source: Schema.String,
+  action: Schema.String,
+  result: Schema.optionalKey(Schema.String),
+  messageId: Schema.optionalKey(Schema.String),
+  turnId: Schema.optionalKey(Schema.String),
+  threadId: Schema.optionalKey(Schema.String),
+});
+export type QuietActivity = typeof QuietActivity.Type;
+
+export const QuietSummaryItem = Schema.Struct({
+  id: Schema.String,
+  projectId: Schema.String,
+  statusId: Schema.String,
+  text: Schema.String,
+  kind: Schema.String,
+  updatedAt: IsoDateTime,
+  url: Schema.optionalKey(Schema.String),
+});
+export type QuietSummaryItem = typeof QuietSummaryItem.Type;
+
+export const QuietDecision = Schema.Struct({
+  id: Schema.String,
+  projectId: Schema.String,
+  statusId: Schema.String,
+  version: Schema.String,
+  question: Schema.String,
+  recommendation: Schema.String,
+  answer: Schema.optionalKey(Schema.String),
+  openedAt: IsoDateTime,
+  why: Schema.optionalKey(Schema.String),
+  deadline: Schema.optionalKey(IsoDateTime),
+});
+export type QuietDecision = typeof QuietDecision.Type;
+
+export const QuietRevision = Schema.Struct({
+  revision: NonNegativeInt,
+  updatedAt: IsoDateTime,
+  items: Schema.Array(QuietSummaryItem),
+  decisions: Schema.Array(QuietDecision),
+});
+export type QuietRevision = typeof QuietRevision.Type;
+
+export const QuietThreadState = Schema.Struct({
+  ...QuietRevision.fields,
+  activity: Schema.Array(QuietActivity),
+  activeCount: NonNegativeInt,
+  readRevision: NonNegativeInt,
+  alertIds: Schema.Array(Schema.String),
+  history: Schema.Array(QuietRevision),
+});
+export type QuietThreadState = typeof QuietThreadState.Type;
