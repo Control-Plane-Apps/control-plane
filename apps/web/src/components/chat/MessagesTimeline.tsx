@@ -525,6 +525,7 @@ interface MessagesTimelineProps {
   onManualNavigation: () => void;
   hideEmptyPlaceholder?: boolean;
   emptyPlaceholder?: ReactNode;
+  quietFooter?: ReactNode;
   topFadeEnabled?: boolean;
   /** A 32px gap above the first row (the Assistant), instead of 12 to 16px. */
   roomyTop?: boolean;
@@ -596,6 +597,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onManualNavigation,
   hideEmptyPlaceholder = false,
   emptyPlaceholder,
+  quietFooter,
   topFadeEnabled = false,
   roomyTop = false,
   loadEarlier = null,
@@ -931,8 +933,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return config ? { ...config, onReady: handleAnchorReady } : undefined;
   }, [anchorMessageId, handleAnchorReady, rows]);
   const timelineListFooter = useMemo(
-    () => <TimelineListFooter composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment} />,
-    [anchoredEndSpace, contentInsetEndAdjustment],
+    () => (
+      <>
+        {quietFooter && <div className="px-3 sm:px-5">{quietFooter}</div>}
+        <TimelineListFooter composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment} />
+      </>
+    ),
+    [anchoredEndSpace, contentInsetEndAdjustment, quietFooter],
   );
 
   // A reused list can start many viewports away from its new end. Legend's
@@ -1302,7 +1309,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [],
   );
 
-  if (rows.length === 0 && !isWorking) {
+  if (rows.length === 0 && !isWorking && !quietFooter) {
     if (hideEmptyPlaceholder) {
       // Occupy the pane with the theme surface so a thread switch cannot
       // punch a hole through to the window chrome (white in light mode).

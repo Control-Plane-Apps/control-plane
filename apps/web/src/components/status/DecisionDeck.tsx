@@ -1,6 +1,6 @@
 import type { ProjectStatus } from "@t3tools/contracts";
 import { CloseIcon } from "~/icons";
-import { useCallback, useState } from "react";
+import { useCallback, useState, useRef, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 
@@ -36,6 +36,7 @@ export function DecisionDeckSlot({ className }: { readonly className?: string })
 
 export function DecisionDeck(props: {
   readonly status: ProjectStatus;
+  readonly focusRequest?: object | null;
   /** The decision's own Project: Make decisions steps through every Project. */
   readonly project?: {
     readonly id: string;
@@ -56,26 +57,37 @@ export function DecisionDeck(props: {
 }) {
   const slot = useDecisionDeckSlotStore((state) => state.slot);
   const inSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  const card = (
+    <DecisionCard
+      key={JSON.stringify([props.project?.id, props.status.id, props.status.decision?.openedAt])}
+      {...props}
+    />
+  );
   if (inSheet) {
     return (
       <div data-decision-deck-in-panel className={cn("shrink-0", props.inPanelClassName)}>
-        <DecisionCard key={props.status.id} {...props} />
+        {card}
       </div>
     );
   }
-  if (slot === null) return null;
-  return createPortal(<DecisionCard key={props.status.id} {...props} />, slot);
+  return slot === null ? null : createPortal(card, slot);
 }
 
 function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   const { status } = props;
   const decision = status.decision;
+  const card = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (props.focusRequest) card.current?.focus({ preventScroll: true });
+  }, [props.focusRequest]);
   const [why, setWhy] = useState(false);
   if (decision === undefined) return null;
   const label = recommendationButtonLabel(decision);
   const reason = decision.why ?? decision.recommendation;
   return (
     <section
+      ref={card}
+      tabIndex={-1}
       aria-label="Needs you"
       className="surface-card flex w-full flex-col gap-3.5 rounded-composer pt-[15px] pe-2.5 pb-2.5 ps-[18px]"
     >

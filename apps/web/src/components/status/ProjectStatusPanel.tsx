@@ -11,7 +11,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { nextSummaryDecision } from "@t3tools/client-runtime/state/projectSummary";
+import { useDecisionRound } from "./useDecisionRound";
 import { useEffect, useMemo, useState } from "react";
 
 import { useMediaQuery } from "../../hooks/useMediaQuery";
@@ -119,6 +119,8 @@ export function ProjectStatusPanelContent(
         })
       : elsewhereSent.has(decisionEntryKey(entry));
   const decisions = useDecisionRound({
+    threadKey,
+    showSummary: () => pages.open(null),
     entries: allDecisions.queue,
     isPending: isEntryPending,
   });
@@ -126,6 +128,7 @@ export function ProjectStatusPanelContent(
     const key = decisionEntryKey(entry);
     setElsewhereSent((current) => new Set(current).add(key));
     if (await entryActions.answer(entry, label)) return;
+    decisions.deliveryFailed(entry);
     setElsewhereSent((current) => {
       const next = new Set(current);
       next.delete(key);
@@ -139,6 +142,7 @@ export function ProjectStatusPanelContent(
       <DecisionDeck
         status={current.status}
         project={{ id: current.projectId, title: current.projectTitle, mark: current.mark }}
+        focusRequest={decisions.focusRequest}
         position={decisions.position}
         total={decisions.total}
         sending={isEntryPending(current)}
@@ -209,65 +213,18 @@ export function ProjectStatusPanelContent(
           />
         )}
       </ScrollArea>
+      {decisions.failed && (
+        <p role="alert" className="p-3 text-sm">
+          Could not deliver your answer to “{decisions.failed}” Check the connection and reopen the
+          question.
+        </p>
+      )}
+      {decisions.changed && (
+        <p role="status" className="p-3 text-sm">
+          That question changed or is no longer available. Check Summary before answering.
+        </p>
+      )}
       {deck}
     </section>
   );
-}
-
-/**
- * One round of "Make decisions" across every Project: the questions open when
- * it started plus any that arrive, answered one at a time. Answering (here, in
- * a thread, or on another device) moves on to the next; the round ends when
- * none are left.
- */
-function useDecisionRound(input: {
-  readonly entries: ReadonlyArray<AssistantNeedsYouEntry>;
-  readonly isPending: (entry: AssistantNeedsYouEntry) => boolean;
-}) {
-  const [round, setRound] = useState<{
-    readonly order: ReadonlyArray<string>;
-    readonly currentId: string;
-    readonly answeredIds: ReadonlySet<string>;
-  } | null>(null);
-  const answeredIds = round?.answeredIds;
-  const queue = input.entries
-    .map((entry) => ({ id: decisionEntryKey(entry), entry }))
-    .filter(({ id, entry }) => !input.isPending(entry) && !(answeredIds?.has(id) ?? false));
-  const queueIds = new Set(queue.map((item) => item.id));
-  const current =
-    round === null
-      ? null
-      : (queue.find((item) => item.id === round.currentId) ??
-        nextSummaryDecision(queue, round.currentId, round.order));
-  const done = round === null ? 0 : round.order.filter((id) => !queueIds.has(id)).length;
-  const start = () => {
-    const first = queue[0];
-    if (first === undefined) return;
-    setRound({ order: queue.map((item) => item.id), currentId: first.id, answeredIds: new Set() });
-  };
-  const close = () => setRound(null);
-  // A round with nothing left to answer is over.
-  const open = round !== null && current !== null;
-  return {
-    open,
-    count: queue.length,
-    current: current?.entry ?? null,
-    position: done + 1,
-    total: done + queue.length,
-    toggle: () => (open ? close() : start()),
-    close,
-    answered: (id: string) =>
-      setRound((existing) => {
-        if (existing === null) return existing;
-        const answered = new Set(existing.answeredIds).add(id);
-        const remaining = queue.filter((item) => !answered.has(item.id));
-        const next = nextSummaryDecision(remaining, id, existing.order);
-        if (next === null) return null;
-        return {
-          order: existing.order.includes(next.id) ? existing.order : [...existing.order, next.id],
-          currentId: next.id,
-          answeredIds: answered,
-        };
-      }),
-  };
 }
