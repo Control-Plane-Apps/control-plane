@@ -3975,8 +3975,24 @@ pending_approval_requests AS (
               },
             );
 
+      // Resolve the page's original turn requests independently of the bounded
+      // activity disclosure. Older replies must stay quiet after a reconnect.
+      const agentTurnIds = new Set<string>();
+      if (threadRow.value.quietThread && messageRows.length) {
+        const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
+        const rows = yield* sql<{ turnId: string }>`
+          SELECT t.turn_id AS turnId FROM json_each(${JSON.stringify(ids)}) page
+          JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
+          JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
+          WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
+            AND json_extract(m.source_json,'$.threadId') IS NOT NULL
+            AND json_extract(m.source_json,'$.scheduleId') IS NULL
+        `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
+        for (const row of rows) agentTurnIds.add(row.turnId);
+      }
       return Option.some({
         threadRow: threadRow.value,
+        agentTurnIds,
         projectWorkspaceRoot,
         messageRows,
         proposedPlanRows,
@@ -4035,6 +4051,11 @@ pending_approval_requests AS (
         deletedAt: null,
         messages: core.messageRows.map((row) => {
           const message = {
+            ...(row.turnId &&
+            core.agentTurnIds.has(row.turnId) &&
+            (row.role === "assistant" || row.role === "reasoning")
+              ? { quiet: true }
+              : {}),
             id: row.messageId,
             role: row.role,
             text: row.text,

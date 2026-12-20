@@ -1,4 +1,7 @@
 import {
+  recommendationReplyText,
+  type OrchestrationProject,
+  type QuietThreadState,
   isStatusBoardVisible,
   isStatusNeedingUser,
   statusKindOf,
@@ -56,4 +59,60 @@ export function quietStatus(
     }
   }
   return { decisions, items, blockingIds: decisions.map((d) => d.id) };
+}
+
+/** Interpret only an explicit numbered answer attached to the draft's revision.
+ * A negative has no implied alternative, so leave it for clarification. */
+export function numberedChoices(
+  text: string,
+  revision: number | undefined,
+  state: QuietThreadState | undefined,
+  project: OrchestrationProject | undefined,
+) {
+  if (!state || revision === undefined || !project?.assistant || project.assistant.archivedAt)
+    return;
+  const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
+  if (!/^(yes|no)(?: to)? #?\d/.test(normalized)) return;
+  const seen =
+    state.revision === revision ? state : state.history.find((h) => h.revision === revision);
+  if (!seen) return { error: "That decision list changed. Review the current questions." };
+  const choices = new Map<number, boolean>();
+  let yes = false;
+  for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
+    const match = /^(?:(yes|no)(?: to)? )?#?([1-9]\d*)$/.exec(part);
+    if (!match) return { error: "Please give the answer for each numbered question." };
+    if (match[1]) yes = match[1] === "yes";
+    const n = Number(match[2]);
+    if (choices.has(n)) return { error: "Please give one answer for question " + n + "." };
+    choices.set(n, yes);
+  }
+  const replies: string[] = [];
+  const receipt: string[] = [];
+  for (const [n, accept] of choices) {
+    const d = seen.decisions[n - 1];
+    const row = project.assistant.statuses?.find((s) => s.id === d?.statusId);
+    const live = row?.decision;
+    if (
+      !d ||
+      d.projectId !== project.id ||
+      !row ||
+      !live ||
+      !isStatusNeedingUser(row) ||
+      live.openedAt !== d.openedAt ||
+      live.question !== d.question ||
+      live.answer !== d.answer ||
+      live.recommendation !== d.recommendation ||
+      live.deadline !== d.deadline ||
+      live.why !== d.why
+    ) {
+      return { error: "Review question " + n + " on its current Project card before answering." };
+    }
+    if (!accept) {
+      receipt.push(n + ". " + d.question + " No alternative authorized. Ask for clarification.");
+      continue;
+    }
+    replies.push(recommendationReplyText(row, live));
+    receipt.push(n + ". " + d.question + " Use the recommendation: " + d.recommendation);
+  }
+  return { replies, text: text + "\n\n" + receipt.join("\n") };
 }

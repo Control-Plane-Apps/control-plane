@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import {
@@ -61,7 +62,7 @@ export const layer = Layer.effect(
         (connection) => Effect.sync(() => connection.close()),
       );
       const engine = new QuietThreadEngine(db);
-      const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh">();
+      const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
         commands.streamDomainEvents.pipe(
           Stream.filter(relevant),
@@ -72,14 +73,16 @@ export const layer = Layer.effect(
       yield* Effect.forkScoped(
         settings.streamChanges.pipe(Stream.runForEach(() => Queue.offer(queue, "refresh"))),
       );
+      const pendingFinishes = new Map<ThreadId, string[]>();
       const refresh = Effect.fn("quiet.refresh")(function* (
-        events: readonly (OrchestrationEvent | "refresh")[],
+        events: readonly (OrchestrationEvent | "refresh" | "deadline")[],
       ) {
         const projects = (yield* snapshots.getProjectShells()).filter(
           (p) => p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt,
         );
         const access = (yield* settings.getSettings).assistant;
         const changed = new Set<string>();
+        const due = new Set(engine.due());
         const activity = new Map<ThreadId, QuietActivity[]>();
         const requested = new Set<string>();
         const add = (threadId: ThreadId, item: QuietActivity) => {
@@ -88,7 +91,7 @@ export const layer = Layer.effect(
           activity.set(threadId, list);
         };
         for (const event of events) {
-          if (event === "refresh") continue;
+          if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
             changed.add(JSON.stringify([event.payload.projectId, event.payload.statusId]));
             continue;
@@ -157,11 +160,26 @@ export const layer = Layer.effect(
             : [p];
           const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(threadId));
           if (!current) continue;
+          due.delete(threadId);
           const previous = current.quietThread;
           if (previous?.readRevision) engine.markRead(threadId, previous.readRevision);
           const visible = new Set(previous?.items.map((item) => item.id));
+          // Keep a newly completed item through the coalescing window, even
+          // when unrelated events arrive before its publication deadline.
+          for (const id of pendingFinishes.get(threadId) ?? []) visible.add(id);
+          const outcome = quietStatus(boards, global, visible, changed);
+          pendingFinishes.set(
+            threadId,
+            outcome.items.filter((i) => i.kind === "done").map((i) => i.id),
+          );
           const next = engine.sync(threadId, {
-            ...quietStatus(boards, global, visible, changed),
+            ...outcome,
+            reconnect: events.some(
+              (e) =>
+                e === "refresh" ||
+                (e !== "deadline" &&
+                  (e.type === "thread.unarchived" || e.type === "project.meta-updated")),
+            ),
             activeCount: active
               .filter((a) => boards.some((b) => b.id === a.project))
               .reduce((sum, a) => sum + a.count, 0),
@@ -178,7 +196,7 @@ export const layer = Layer.effect(
                 })),
               }
             : next;
-          if (JSON.stringify(previous) === JSON.stringify(state)) continue;
+          if (NodeUtil.isDeepStrictEqual(previous, state)) continue;
           yield* commands.dispatch({
             type: "thread.quiet.publish",
             threadId,
@@ -187,6 +205,9 @@ export const layer = Layer.effect(
             createdAt: new Date().toISOString(),
           });
         }
+        // Deleted and archived coordinators must not leave an overdue timer
+        // spinning after their board disappears.
+        for (const id of due) engine.sync(id, { offline: true });
       });
       yield* Queue.offer(queue, "refresh");
       yield* Effect.forkScoped(
@@ -198,10 +219,11 @@ export const layer = Layer.effect(
                 ? yield* Queue.take(queue)
                 : yield* Queue.take(queue).pipe(
                     Effect.timeoutOption(Math.max(0, due - Date.now())),
-                    Effect.map(Option.getOrElse(() => "refresh" as const)),
+                    Effect.map(Option.getOrElse(() => "deadline" as const)),
                   );
             const batch = [first, ...(yield* Queue.clear(queue))];
-            if (batch.every((e) => e !== "refresh" && e.type === "thread.meta-updated")) return;
+            if (batch.every((e) => typeof e !== "string" && e.type === "thread.meta-updated"))
+              return;
             yield* refresh(batch).pipe(
               Effect.catchCause((cause) =>
                 Effect.gen(function* () {

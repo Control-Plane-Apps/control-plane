@@ -175,6 +175,9 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     assert.isTrue(coordinator?.latestTurn?.quiet);
     const detail = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
     assert.deepStrictEqual(Option.getOrUndefined(detail)?.thread.quietThread, quietThread);
+    assert.isTrue(
+      Option.getOrUndefined(detail)?.thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
     yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id='report'`;
     assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
   }).pipe(Effect.provide(layer));

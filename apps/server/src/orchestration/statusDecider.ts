@@ -638,7 +638,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   },
 ): Effect.fn.Return<
   ReadonlyArray<PlannedOrchestrationEvent>,
-  PlatformError.PlatformError,
+  PlatformError.PlatformError | OrchestrationCommandInvariantError,
   Crypto.Crypto
 > {
   if (input.source?.kind === "agent") return [];
@@ -655,6 +655,24 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       : entry.title.toLowerCase() === folded,
   );
   const decision = status?.decision;
+  // A deck reply names an exact question. A stale reply must not become a
+  // normal provider turn after another device has already answered it.
+  if (
+    reply.statusId &&
+    reply.revision !== undefined &&
+    readModel.threads.some((t) => t.id === input.threadId && t.quietThread) &&
+    (!project ||
+      project.assistant?.archivedAt != null ||
+      !status ||
+      !decision ||
+      !isStatusNeedingUser(status) ||
+      reply.revision !== Date.parse(decision.openedAt))
+  ) {
+    return yield* invariant(
+      "thread.turn.start",
+      "This question changed or was answered. Review the current question before sending.",
+    );
+  }
   if (project === undefined || status === undefined || decision === undefined) return [];
   // Only a question the user can see waiting on them is answerable; a record
   // that somehow holds a decision in another state never is.

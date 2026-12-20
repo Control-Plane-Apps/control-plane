@@ -57,6 +57,7 @@ export const QuietThreadState = Schema.Struct({
 export type QuietThreadState = typeof QuietThreadState.Type;
 
 interface QuietMessage {
+  readonly quiet?: boolean | undefined;
   readonly id: string;
   readonly role: string;
   readonly source?:
@@ -89,8 +90,7 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
     }
     return !(
       (message.role === "assistant" || message.role === "reasoning") &&
-      message.turnId &&
-      turns.has(message.turnId)
+      (message.quiet || (message.turnId && turns.has(message.turnId)))
     );
   });
 }

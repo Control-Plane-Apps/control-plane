@@ -705,6 +705,7 @@ export const OrchestrationMessageSource = Schema.Union([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const OrchestrationMessage = Schema.Struct({
+  quiet: Schema.optionalKey(Schema.Boolean),
   id: MessageId,
   role: OrchestrationMessageRole,
   text: Schema.String,
@@ -1646,6 +1647,7 @@ export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1693,6 +1695,7 @@ export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
 export const ClientThreadTurnStartCommand = Schema.Struct({
   managerPhaseApproval: Schema.optionalKey(ManagerPhaseApproval),
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,

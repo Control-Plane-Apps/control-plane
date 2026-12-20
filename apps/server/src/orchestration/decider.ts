@@ -1,3 +1,4 @@
+import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   EventId,
@@ -2054,6 +2055,24 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.type,
         verifiedManager,
       );
+      const numbered =
+        !persistedUserMessage &&
+        command.message.source === undefined &&
+        command.quietRevision !== undefined
+          ? numberedChoices(
+              command.message.text,
+              command.quietRevision,
+              targetThread.quietThread,
+              readModel.projects.find(
+                (p) => p.assistant?.coordinatorThreadId === targetThread.id && !p.deletedAt,
+              ),
+            )
+          : undefined;
+      if (numbered && "error" in numbered)
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: numbered.error ?? "Review the current decision list.",
+        });
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> | null = persistedUserMessage
         ? null
         : {
@@ -2068,7 +2087,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               threadId: command.threadId,
               messageId: command.message.messageId,
               role: "user",
-              text: command.message.text,
+              text: numbered?.text ?? command.message.text,
               attachments: command.message.attachments,
               ...(command.message.context !== undefined
                 ? { context: command.message.context }
@@ -2145,15 +2164,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      const statusReplies = userMessageEvent
-        ? yield* statusReplyEvents(readModel, {
-            threadId: command.threadId,
-            text: command.message.text,
-            source: command.message.source,
-            commandId: command.commandId,
-            createdAt: command.createdAt,
-          })
-        : [];
+      const statusReplies: PlannedOrchestrationEvent[] = [];
+      if (userMessageEvent) {
+        for (const text of numbered?.replies ?? [command.message.text]) {
+          statusReplies.push(
+            ...(yield* statusReplyEvents(readModel, {
+              threadId: command.threadId,
+              text,
+              source: command.message.source,
+              commandId: command.commandId,
+              createdAt: command.createdAt,
+            })),
+          );
+        }
+      }
       return [
         ...lifecycleResetEvents,
         ...(userMessageEvent ? [userMessageEvent] : []),
