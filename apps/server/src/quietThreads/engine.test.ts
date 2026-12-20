@@ -378,3 +378,26 @@ it("publishes signal changes and removal immediately without a clearing alert", 
   expect(cleared.history.at(-1)?.items[0]?.kind).toBe("risk");
   expect(engine.nextDeadline()).toBeNull();
 });
+
+it("persists receipt transitions without creating unread work or replaying duplicates", () => {
+  const engine = start();
+  const receipt = {
+    projectId: "p",
+    coordinatorThreadId: "t",
+    statusId: "s",
+    messageId: "m",
+    version: iso(0),
+    answeredAt: iso(0),
+    stage: "queued" as const,
+  };
+  const queued = engine.sync("t", { answerReceipts: [receipt] });
+  expect(queued.receiptRevision).toBe(1);
+  const delivered = { ...receipt, stage: "delivered" as const };
+  const resumed = new QuietThreadEngine(db, () => now);
+  for (let i = 0; i < 2; i++) {
+    const state = resumed.sync("t", { answerReceipts: [delivered] });
+    expect(state.receiptRevision).toBe(2);
+    expect(state.revision).toBe(queued.revision);
+    expect(state.answerReceipts).toEqual([delivered]);
+  }
+});

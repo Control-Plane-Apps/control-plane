@@ -44,6 +44,7 @@ function timestamp(value: string) {
 interface QuietProps {
   state: QuietThreadState;
   conversation: boolean;
+  reading?: ((open: boolean) => void) | undefined;
   scrollCaretVisible?: boolean;
   projectName?: ((id: string) => string) | undefined;
   now?: number;
@@ -321,7 +322,18 @@ function LineGlyph({ line }: { line: ReturnType<typeof quietLine> }) {
   }
 }
 
+function useReading(open: boolean, reading?: ((open: boolean) => void) | undefined) {
+  useLayoutEffect(() => {
+    if (!reading || !open) return;
+    reading(true);
+    return () => {
+      reading(false);
+    };
+  }, [reading, open]);
+}
+
 function StopList({
+  reading,
   state,
   projectName,
   ownerAction,
@@ -332,6 +344,7 @@ function StopList({
   historical,
 }: QuietProps & { children: ReactNode; historical: boolean }) {
   const [open, setOpen] = useState(false);
+  useReading(open, reading);
   const [all, setAll] = useState(false);
   const list = quietStopList(state, all);
   const more = useRef<HTMLButtonElement>(null);
@@ -512,6 +525,7 @@ export function QuietThread(props: QuietProps) {
     [assistant, props.state],
   );
   const [open, setOpen] = useState(false);
+  useReading(open, props.reading);
   const [selected, setSelected] = useState<number>();
   const versions = useMemo(() => quietVersions(state), [state]);
   const snapshot = versions.find((v) => v.revision === selected) ?? state;

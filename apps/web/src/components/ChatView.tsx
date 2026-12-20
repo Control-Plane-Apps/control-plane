@@ -6406,6 +6406,10 @@ export default function ChatView(props: ChatViewProps) {
   const supportsPinning = serverConfig?.environment.capabilities.threadPinning === true;
   const activeThreadPinned = supportsPinning && activeThreadShell?.pinnedAt != null;
   const nowMinute = useNowMinute();
+  const readingQuiet = useRef(false);
+  const markReadingQuiet = useCallback((open: boolean) => {
+    readingQuiet.current = open;
+  }, []);
   const attemptedQuestion = useRef<string | null>(null);
   const latestDirect = quietView.messages.findLast(
     (message) => message.role === "user" && !message.source,
@@ -6423,6 +6427,7 @@ export default function ChatView(props: ChatViewProps) {
     if (attemptedQuestion.current === identity) return;
     attemptedQuestion.current = identity;
     if (
+      readingQuiet.current ||
       composerHasUnsentContent ||
       statusReplyTag ||
       quoteReplyDraft ||
@@ -10824,6 +10829,7 @@ export default function ChatView(props: ChatViewProps) {
                         key={activeThreadKey}
                         state={quiet}
                         scrollCaretVisible={scrollCaretVisible}
+                        reading={markReadingQuiet}
                         onRead={markQuietRead}
                         now={Date.parse(nowMinute + ":00Z")}
                         ownerAction={(item) => {

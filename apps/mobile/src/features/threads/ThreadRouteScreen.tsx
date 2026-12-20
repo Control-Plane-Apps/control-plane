@@ -1,4 +1,4 @@
-import { quietMobileHistory } from "./quietThread";
+import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietRetry } from "./useQuietRead";
 import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
@@ -442,6 +442,10 @@ function ThreadRouteContent(
         : undefined,
     [quietHistory, selectedThreadProject, selectedThreadDetail],
   );
+  const readingQuiet = useRef(false);
+  const markReadingQuiet = useCallback((open: boolean) => {
+    readingQuiet.current = open;
+  }, []);
   const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
   const conversing =
     composer.draftMessage.trim().length > 0 ||
@@ -1397,16 +1401,10 @@ function ThreadRouteContent(
                     draftRevision: composer.draftQuietRevision,
                     statuses: selectedThreadProject?.assistant?.statuses ?? [],
                     auto:
-                      autoDecision &&
-                      !conversing &&
-                      !quietDeck.deck &&
-                      quietDeck.decisions.some(
-                        (item) =>
-                          item.status.id === autoDecision.statusId &&
-                          item.status.decision.openedAt === autoDecision.version,
-                      )
+                      autoDecision && cardForDecision(autoDecision, quietDeck.decisions)
                         ? {
                             target: autoDecision,
+                            blocked: () => conversing || !!quietDeck.deck || readingQuiet.current,
                             open: () =>
                               quietDeck.open(
                                 autoDecision,
@@ -1436,6 +1434,7 @@ function ThreadRouteContent(
                     messages={selectedThreadDetail?.messages ?? []}
                     deck={quietDeck}
                     scrollCaretVisible={scrollCaretVisible}
+                    reading={markReadingQuiet}
                     conversing={conversing}
                   />
                 ) : null}

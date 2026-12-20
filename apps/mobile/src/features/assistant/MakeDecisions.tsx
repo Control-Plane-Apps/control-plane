@@ -200,7 +200,7 @@ export function DecisionDeck(props: {
         </View>
         {props.focused ? (
           <ChatPill tone="ghost" label="Why?" onPress={() => setWhy((current) => !current)} />
-        ) : item.canAsk && !props.focused?.changed ? (
+        ) : item.canAsk ? (
           <OverviewQuestionAction
             {...item}
             renderTrigger={(ask) => <ChatPill tone="ghost" label="Why?" onPress={ask} />}

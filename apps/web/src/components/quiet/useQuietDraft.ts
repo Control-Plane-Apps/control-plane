@@ -28,7 +28,7 @@ export function useQuietDraft(
     if (!threadKey) return;
     if (!composing) storage.removeItem(key(threadKey));
     else if (captured !== undefined) restoreQuietDraft(threadKey, captured);
-  }, [threadKey, captured, available, composing]);
+  }, [threadKey, captured, composing]);
   return {
     revision: available ? (captured ?? current) : undefined,
     switchRevision: () => {

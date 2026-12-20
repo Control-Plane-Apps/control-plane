@@ -1,4 +1,5 @@
 import {
+  latestQuietState,
   quietActivityLabel,
   quietMessageGroups,
   TurnId,
@@ -17,11 +18,7 @@ export function quietState(
   detail?: QuietThreadState,
 ) {
   if (role !== "coordinator") return;
-  if (!detail || !shell) return shell ?? detail;
-  return shell.revision > detail.revision ||
-    (shell.revision === detail.revision && shell.readRevision > detail.readRevision)
-    ? shell
-    : detail;
+  return latestQuietState(shell, detail);
 }
 
 // Never infer authorship from prose. A remote user and a user steering an

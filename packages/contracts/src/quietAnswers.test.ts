@@ -1,12 +1,14 @@
 import { expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import {
+  latestQuietState,
   quietDraftChanged,
   quietAutoDecision,
   quietReceiptLabel,
   QuietThreadState,
   type QuietAnswerReceipt,
 } from "./quietThread.ts";
+const decodeState = Schema.decodeUnknownSync(QuietThreadState);
 const at = "2026-12-20T10:00:00.000Z";
 const now = Date.parse(at);
 const first = {
@@ -68,7 +70,7 @@ it("limits Assistant opening to urgent questions and leaves newer messages alone
   ).toBeUndefined();
 });
 it("decodes old snapshots and separates partial deliveries without offering mixed replay", () => {
-  const old = Schema.decodeUnknownSync(QuietThreadState)(state);
+  const old = decodeState(state);
   expect(quietReceiptLabel(old.answerReceipts, "m")).toBeUndefined();
   const answer: QuietAnswerReceipt = {
     coordinatorThreadId: "t",
@@ -79,6 +81,12 @@ it("decodes old snapshots and separates partial deliveries without offering mixe
     answeredAt: at,
     stage: "delivered",
   };
+  const read = { ...state, readRevision: 3 };
+  const updated = { ...state, receiptRevision: 1, answerReceipts: [answer] };
+  for (const merged of [latestQuietState(read, updated), latestQuietState(updated, read)]) {
+    expect(merged?.answerReceipts).toEqual([answer]);
+    expect(merged?.readRevision).toBe(3);
+  }
   const failed = { ...answer, statusId: "2", stage: "failed" as const, retryable: true };
   expect(quietReceiptLabel([answer, failed], "m")).toEqual({
     text: "1 answer delivered · 1 not delivered",

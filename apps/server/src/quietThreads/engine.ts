@@ -329,13 +329,15 @@ export class QuietThreadEngine {
         round.blocking = input.blockingIds ?? round.blocking;
         round.checkpoints = input.checkpoints ?? round.checkpoints;
       }
+      const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
+      const deliveryChanged =
+        receipts && JSON.stringify(receipts) !== JSON.stringify(previous.answerReceipts ?? []);
       round.state = {
         ...previous,
-        ...(routes
-          ? { alertIds: [], answerReceipts: [] }
-          : fresh && input.answerReceipts
-            ? { answerReceipts: input.answerReceipts }
-            : {}),
+        ...(routes ? { alertIds: [] } : {}),
+        ...(deliveryChanged
+          ? { answerReceipts: receipts, receiptRevision: (previous.receiptRevision ?? 0) + 1 }
+          : {}),
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };

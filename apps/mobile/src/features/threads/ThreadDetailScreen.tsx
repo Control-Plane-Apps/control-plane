@@ -188,7 +188,7 @@ export interface ThreadDetailScreenProps {
         state: QuietThreadState;
         draftRevision: number | undefined;
         statuses: readonly ProjectStatus[];
-        auto: { target: QuietDecision; open: () => void } | undefined;
+        auto: { blocked: () => boolean; target: QuietDecision; open: () => void } | undefined;
       }
     | undefined;
   readonly quietRevision?: number | undefined;
@@ -910,6 +910,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (attempted.current === key) return;
     attempted.current = key;
     if (
+      !question.blocked() &&
       endFollowEnabled &&
       AppState.currentState === "active" &&
       !reply &&

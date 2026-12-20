@@ -139,7 +139,18 @@ function Toggle({
     </Pressable>
   );
 }
+function useReading(open: boolean, reading?: ((open: boolean) => void) | undefined) {
+  useLayoutEffect(() => {
+    if (!reading || !open) return;
+    reading(true);
+    return () => {
+      reading(false);
+    };
+  }, [reading, open]);
+}
+
 function Disclosure({
+  reading,
   answer,
   title,
   activityIcon,
@@ -151,10 +162,12 @@ function Disclosure({
   children: ReactNode;
   activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
   scrollCaretVisible?: boolean | undefined;
+  reading?: ((open: boolean) => void) | undefined;
   answer?: ReactNode;
   line?: ReturnType<typeof quietLine>;
 }) {
   const [open, setOpen] = useState(false);
+  useReading(open, reading);
   return (
     <>
       <View className="flex-row items-center gap-3">
@@ -484,12 +497,13 @@ function WaitingProject({
 }
 
 function AssistantSummary({
+  reading,
   state,
   deck,
   children,
   historical,
   scrollCaretVisible,
-}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & {
+}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck" | "reading"> & {
   children: ReactNode;
   historical: boolean;
   scrollCaretVisible: boolean;
@@ -567,6 +581,7 @@ function AssistantSummary({
   };
   return (
     <Disclosure
+      reading={reading}
       scrollCaretVisible={scrollCaretVisible}
       title={line.visibleText}
       line={line}
@@ -651,6 +666,7 @@ function AssistantSummary({
 }
 
 export function QuietThreadSummary({
+  reading,
   state: rawState,
   deck,
   messages,
@@ -663,6 +679,7 @@ export function QuietThreadSummary({
   readonly deck: ReturnType<typeof useQuietDeck>;
   readonly messages: OrchestrationThread["messages"];
   readonly owner: EnvironmentProject;
+  reading?: ((open: boolean) => void) | undefined;
   readonly conversing: boolean;
   history?: ReturnType<typeof quietMobileHistory> | undefined;
   readonly scrollCaretVisible?: boolean;
@@ -677,6 +694,7 @@ export function QuietThreadSummary({
   const count = state.decisions.length;
   const now = useMinuteNow();
   const [open, setOpen] = useState(false);
+  useReading(open, reading);
   const [selected, select] = useState<number>();
   const versions = quietVersions(state);
   const snapshot = versions.find((v) => v.revision === selected) ?? state;
@@ -729,6 +747,7 @@ export function QuietThreadSummary({
     <View className="px-4 pb-3">
       {assistant ? (
         <AssistantSummary
+          reading={reading}
           scrollCaretVisible={scrollCaretVisible}
           state={state}
           deck={deck}
@@ -743,7 +762,8 @@ export function QuietThreadSummary({
             <View className="shrink">
               <Toggle
                 scrollCaretVisible={scrollCaretVisible}
-                activityIcon={line ? undefined : "agent-messages"} title={line?.visibleText ?? "Coordinated work"}
+                activityIcon={line ? undefined : "agent-messages"}
+                title={line?.visibleText ?? "Coordinated work"}
                 line={line}
                 open={open}
                 toggle={() => {

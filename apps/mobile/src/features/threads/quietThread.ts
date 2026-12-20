@@ -3,7 +3,7 @@ import {
   workEntryRowLabel,
   buildWorkEntryExpandedBody,
 } from "../../lib/threadActivity";
-import { quietIntervals, quietMessageGroups } from "@t3tools/contracts";
+import { latestQuietState, quietIntervals, quietMessageGroups } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietActivity,
@@ -19,13 +19,7 @@ export function quietStateFor(
 ) {
   if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
   const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
-  return shell.quietThread &&
-    (!state ||
-      shell.quietThread.revision > state.revision ||
-      (shell.quietThread.revision === state.revision &&
-        shell.quietThread.readRevision > state.readRevision))
-    ? shell.quietThread
-    : (state ?? shell.quietThread);
+  return latestQuietState(shell.quietThread, state);
 }
 
 // Only server-attributed work goes in the disclosure. A turn can include

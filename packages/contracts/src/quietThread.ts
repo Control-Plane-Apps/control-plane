@@ -93,6 +93,7 @@ export const QuietAnswerReceipt = Schema.Struct({
 export type QuietAnswerReceipt = typeof QuietAnswerReceipt.Type;
 
 export const QuietThreadState = Schema.Struct({
+  receiptRevision: Schema.optionalKey(NonNegativeInt),
   answerReceipts: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
   ...QuietRevision.fields,
   activity: Schema.Array(QuietActivity),
@@ -102,6 +103,21 @@ export const QuietThreadState = Schema.Struct({
   history: Schema.Array(QuietRevision),
 });
 export type QuietThreadState = typeof QuietThreadState.Type;
+
+// Read marks and delivery progress can arrive on separate streams without
+// advancing the work revision. Never carry receipts across a route change.
+export function latestQuietState(shell?: QuietThreadState, detail?: QuietThreadState) {
+  if (!detail || !shell) return shell ?? detail;
+  if (shell.revision !== detail.revision) return shell.revision > detail.revision ? shell : detail;
+  const current = shell.readRevision > detail.readRevision ? shell : detail;
+  const other = current === shell ? detail : shell;
+  if ((other.receiptRevision ?? 0) <= (current.receiptRevision ?? 0)) return current;
+  return {
+    ...current,
+    receiptRevision: other.receiptRevision!,
+    answerReceipts: other.answerReceipts ?? [],
+  };
+}
 
 interface QuietMessage {
   readonly quiet?: boolean | undefined;
