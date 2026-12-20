@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
 import type {
   QuietActivity,
@@ -68,7 +69,7 @@ interface Round {
   publishedBlocking: readonly string[];
 }
 
-const iso = (now: number) => new Date(now).toISOString();
+const iso = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
 const key = (item: {
   projectId: string;
   statusId: string;

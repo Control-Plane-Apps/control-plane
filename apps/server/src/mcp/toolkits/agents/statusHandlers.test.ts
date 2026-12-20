@@ -88,6 +88,8 @@ import {
   StatusSetResult,
 } from "./tools.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const PROJECT_ID = ProjectId.make("project-acme");
 const OTHER_PROJECT_ID = ProjectId.make("project-other");
 const COORDINATOR = ThreadId.make("thread-coordinator");
@@ -2604,7 +2606,7 @@ it.effect(
         expect(assistant?.decisions).toEqual([
           {
             ...owner!.decisions[0],
-            id: JSON.stringify([environmentId, PROJECT_ID, COORDINATOR, PAYOUTS.id]),
+            id: encodeJson([environmentId, PROJECT_ID, COORDINATOR, PAYOUTS.id]),
             environmentId,
             coordinatorThreadId: COORDINATOR,
             projectTitle: shell.projects.find((p) => p.id === PROJECT_ID)!.title,
@@ -2688,9 +2690,15 @@ it.effect("binds numbered replies to the original order and leaves a negative pe
       const board = yield* readMarker(PROJECT_ID);
       const decisions = ["pilot", "terms", "site"].map((statusId) => {
         const d = statusOf(board, statusId).decision!;
+        expect(d.answer).toBe(PAYOUTS.answer);
         return {
-          ...d,
-          id: JSON.stringify([PROJECT_ID, statusId]),
+          question: d.question,
+          recommendation: d.recommendation,
+          openedAt: d.openedAt,
+          ...(d.why !== undefined ? { why: d.why } : {}),
+          ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
+          answer: PAYOUTS.answer,
+          id: encodeJson([PROJECT_ID, statusId]),
           statusId,
           projectId: PROJECT_ID,
           version: d.openedAt,
@@ -2883,7 +2891,7 @@ it.effect("reports the terminal state of steered answers locally and in linked o
         yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
         VALUES (${COORDINATOR},${state},${state},${NOW},'[]')`;
         yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
-        VALUES (${id},${COORDINATOR},${state},'info','provider.user-steer.accepted','Accepted',${JSON.stringify({ requestId: id })},${NOW})`;
+        VALUES (${id},${COORDINATOR},${state},'info','provider.user-steer.accepted','Accepted',${encodeJson({ requestId: id })},${NOW})`;
       }
       const engine = yield* OrchestrationEngineService;
       const publication = () =>

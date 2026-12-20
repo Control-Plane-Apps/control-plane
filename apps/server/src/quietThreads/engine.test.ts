@@ -1,11 +1,14 @@
+import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-import { afterEach, expect, it } from "vite-plus/test";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { it } from "@effect/vitest";
+import { afterEach, expect } from "vite-plus/test";
 import { QuietThreadEngine } from "./engine.ts";
 
-const iso = (ms: number) => new Date(ms).toISOString();
+const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decision = (id: string, at = 0, projectId = "p") => ({
   id,
   projectId,
@@ -31,16 +34,21 @@ function start(path = ":memory:") {
   return new QuietThreadEngine(db, () => now);
 }
 afterEach(() => {
-  db.close();
+  if (db?.isOpen) db.close();
   now = 0;
 });
 
-it("retains 200 routine events once across restart without a timer, revision or alert", () => {
-  const file = NodePath.join(
-    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "quiet-restart-")),
-    "test.sqlite",
-  );
-  try {
+it.effect("retains 200 routine events once across restart without a timer, revision or alert", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "quiet-restart-" });
+    const file = path.join(dir, "test.sqlite");
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (db?.isOpen) db.close();
+      }),
+    );
     let engine = start(file);
     for (let i = 0; i < 200; i++) {
       const event = { id: String(i), at: iso(i), source: "team", action: "test" };
@@ -53,10 +61,8 @@ it("retains 200 routine events once across restart without a timer, revision or 
     expect(engine.activity("c")).toHaveLength(200);
     expect(engine.read("c")).toMatchObject({ revision: 0, alertIds: [], items: [] });
     expect(engine.nextDeadline()).toBeNull();
-  } finally {
-    NodeFS.rmSync(NodePath.join(file, ".."), { recursive: true, force: true });
-  }
-});
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it("persists the first deadline despite eleven repetitions and deduplicates Assistant alerts", () => {
   const engine = start();

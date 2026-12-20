@@ -97,6 +97,8 @@ import {
 } from "../Services/ProjectionSnapshotQuery.ts";
 import { listTaskIntents, listTasks } from "../../persistence/ProjectionTasks.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
 const decodeShellSnapshot = Schema.decodeUnknownEffect(OrchestrationShellSnapshot);
 const decodeThread = Schema.decodeUnknownEffect(OrchestrationThread);
@@ -3989,7 +3991,7 @@ pending_approval_requests AS (
             SELECT 1 FROM projection_thread_activities steer
             WHERE steer.thread_id=t.thread_id AND steer.turn_id=t.turn_id
               AND steer.kind='provider.user-steer.accepted'
-          ) AS direct FROM json_each(${JSON.stringify(ids)}) page
+          ) AS direct FROM json_each(${encodeJson(ids)}) page
           JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
           JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
           WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'

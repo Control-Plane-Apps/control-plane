@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+import * as DateTime from "effect/DateTime";
 import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
@@ -27,6 +29,8 @@ import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { assistantBoards, quietStatus } from "./quietStatus.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -176,7 +180,7 @@ export const layer = Layer.effect(
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
             dirty.add(event.payload.projectId);
-            changed.add(JSON.stringify([event.payload.projectId, event.payload.statusId]));
+            changed.add(encodeJson([event.payload.projectId, event.payload.statusId]));
             continue;
           }
           if (
@@ -304,12 +308,13 @@ export const layer = Layer.effect(
               ) ?? [];
             const delivery = new Map<string, string>();
             if (!global && answers.length) {
+              const answerIdsJson = encodeJson(answers);
               const rows = yield* sql<{
                 id: string;
                 state: string;
               }>`SELECT pending_message_id AS id,state
               FROM projection_turns WHERE thread_id=${threadId}
-              AND pending_message_id IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
+              AND pending_message_id IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY requested_at`;
               for (const row of rows) delivery.set(row.id, row.state);
               const receipts = yield* sql<{ id: string; kind: string; turn_state: string | null }>`
@@ -319,7 +324,7 @@ export const layer = Layer.effect(
               WHERE a.thread_id=${threadId}
               AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
               AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
-                IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
+                IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY a.rowid`;
               for (const row of receipts) {
                 if (row.kind === "provider.user-steer.accepted") {
@@ -382,7 +387,7 @@ export const layer = Layer.effect(
                       isProjectInAssistantReach(access, projectId),
                     assistantRoutes: new Set(
                       shared.map((b) =>
-                        JSON.stringify([b.environmentId, b.projectId, b.coordinatorThreadId]),
+                        encodeJson([b.environmentId, b.projectId, b.coordinatorThreadId]),
                       ),
                     ),
                   }
@@ -398,7 +403,7 @@ export const layer = Layer.effect(
               threadId,
               quietThread: state,
               commandId: CommandId.make("quiet:" + NodeCrypto.randomUUID()),
-              createdAt: new Date(now()).toISOString(),
+              createdAt: DateTime.formatIso(DateTime.makeUnsafe(now())),
             });
           }).pipe(
             Effect.tap(() => Effect.sync(() => retry.delete(threadId))),

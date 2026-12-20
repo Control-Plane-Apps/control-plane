@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as NodeCrypto from "node:crypto";
 import {
   AssistantNeedsYouError,
@@ -23,6 +24,8 @@ import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 /** Enqueue an answer or a clarifying question in the owning coordinator’s thread. */
 export const makeStatusQuestionReply = Effect.gen(function* () {
@@ -134,15 +137,21 @@ export const makeStatusAnswerHold = Effect.gen(function* () {
       const project = Option.getOrUndefined(yield* snapshots.getProjectShellById(input.projectId));
       const board = project?.assistant;
       const decision = board?.statuses?.find((row) => row.id === input.statusId)?.decision;
-      if (!board || board.archivedAt || board.retiredAt || board.scope ||
-          board.coordinatorThreadId !== input.coordinatorThreadId ||
-          !decision?.answerMessageId || decision.openedAt !== input.openedAt)
+      if (
+        !board ||
+        board.archivedAt ||
+        board.retiredAt ||
+        board.scope ||
+        board.coordinatorThreadId !== input.coordinatorThreadId ||
+        !decision?.answerMessageId ||
+        decision.openedAt !== input.openedAt
+      )
         return { recorded: false };
       const requestId = decision.answerMessageId;
       const pending = yield* pendingStatusAnswers(sql, input.coordinatorThreadId, [requestId]);
       if (pending.length !== 1) return { recorded: false };
       const createdAt = DateTime.formatIso(yield* DateTime.now);
-      const id = "status-hold:" + JSON.stringify([input.coordinatorThreadId, requestId]);
+      const id = "status-hold:" + encodeJson([input.coordinatorThreadId, requestId]);
       yield* engine.dispatch({
         type: "thread.activity.append",
         commandId: CommandId.make(id),
@@ -159,7 +168,12 @@ export const makeStatusAnswerHold = Effect.gen(function* () {
         },
       });
       return { recorded: true };
-    }).pipe(Effect.mapError(() => new AssistantNeedsYouError({
-      detail: "Could not confirm the hold. Check with the owning coordinator.",
-    })));
+    }).pipe(
+      Effect.mapError(
+        () =>
+          new AssistantNeedsYouError({
+            detail: "Could not confirm the hold. Check with the owning coordinator.",
+          }),
+      ),
+    );
 });

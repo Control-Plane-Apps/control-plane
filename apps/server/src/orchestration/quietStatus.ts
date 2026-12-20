@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
@@ -27,7 +28,7 @@ export function quietStatus(
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
   delivery: ReadonlyMap<string, string> = new Map(),
-  now = Date.now(),
+  now = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ) {
   const decisions: QuietDecision[] = [];
   const blockingIds: string[] = [];

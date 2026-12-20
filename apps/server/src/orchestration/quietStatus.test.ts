@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
@@ -263,7 +264,10 @@ it("uses the production adapter to group routine questions but surface blockers 
     expect(sync("ordinary").revision).toBe(0);
     expect(sync("blocked", { ...question, blocking: true }).revision).toBe(1);
     expect(
-      sync("deadline", { ...question, deadline: new Date(now + 20000).toISOString() }).revision,
+      sync("deadline", {
+        ...question,
+        deadline: DateTime.formatIso(DateTime.makeUnsafe(now + 20000)),
+      }).revision,
     ).toBe(1);
     now += 29000;
     expect(sync("ordinary").revision).toBe(0);
