@@ -46,6 +46,7 @@ const projectRef = scopeProjectRef(environmentId, ProjectId.make("snap-shot-proj
 
 beforeEach(() => {
   storage.clear();
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 208, height: 112, close: vi.fn() }));
   vi.stubGlobal("localStorage", storage);
   useComposerDraftStore.setState({
     draftsByThreadKey: {},
