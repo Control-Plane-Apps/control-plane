@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Control Plane homepage redesign</title>
+    <meta name="claude:search" content="Marketing homepage redesign for Control Plane, a Mac and iPhone app for running a team of AI coding agents. Large headline, app screenshots on the brand's orange, coral and indigo half discs, and short sections on computers, phone, memory and AI plans." />
+    <meta
+      name="description"
+      content="Coding agents, managed for you, on every computer you own. Free and open source for Mac and iPhone."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="#main" aria-label="Control Plane home"
+          ><img src="mark.svg" width="32" height="32" alt="" />Control Plane</a
+        >
+        <nav aria-label="Main navigation">
+          <a href="https://controlplane.work/support">Support</a
+          ><a href="https://github.com/Control-Plane-Apps/control-plane">GitHub</a>
+        </nav>
+      </header>
+    </div>
+    <main id="main" class="home">
+      <section class="hero wrap">
+        <h1>Run your own AI engineering team.</h1>
+        <div class="actions">
+          <a class="button primary" data-download-location="hero" href="https://controlplane.work/api/download"
+            >Download for Mac</a
+          >
+          <a class="badge" href="https://apps.apple.com/us/app/control-plane-agent-os/id6814526611"
+            ><img
+              src="app-store-badge.svg"
+              width="144"
+              height="48"
+              alt="Download Control Plane - Agent OS on the App Store"
+          /></a>
+          <span class="free">Free and open source</span>
+        </div>
+      </section>
+      <div class="stage">
+        <svg class="discs" viewBox="0 0 1440 860" preserveAspectRatio="none" aria-hidden="true">
+          <path class="amber" d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
+          <path
+            class="coral"
+            d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z"
+            transform="translate(370)"
+          />
+          <path
+            class="indigo"
+            d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z"
+            transform="translate(740)"
+          />
+        </svg>
+        <div class="wrap">
+          <picture class="window">
+            <source
+              srcset="screens/app-narrow-dark.webp"
+              media="(max-width: 800px) and (prefers-color-scheme: dark)"
+              width="1050"
+              height="1447"
+            />
+            <source
+              srcset="screens/app-narrow-light.webp"
+              media="(max-width: 800px)"
+              width="1050"
+              height="1447"
+            />
+            <source srcset="screens/app-dark.webp" media="(prefers-color-scheme: dark)" />
+            <img
+              src="screens/app-light.webp"
+              width="2400"
+              height="1480"
+              alt="A coordinator in Control Plane reports on two managers and four agents, then asks for one decision."
+            />
+          </picture>
+        </div>
+      </div>
+
+      <section class="feature">
+        <div class="say">
+          <h2>Agents run on whichever of your computers has room.</h2>
+        </div>
+        <figure>
+          <svg
+            class="disc amber"
+            viewBox="0 0 700 860"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
+          </svg>
+          <picture class="float">
+            <source srcset="screens/machines-dark.webp" media="(prefers-color-scheme: dark)" />
+            <img
+              src="screens/machines-light.webp"
+              width="1374"
+              height="771"
+              loading="lazy"
+              alt="Four computers with their running agents, CPU, memory and disk."
+            />
+          </picture>
+        </figure>
+      </section>
+
+      <section class="feature flip">
+        <div class="say">
+          <h2>Answer their questions from your phone.</h2>
+        </div>
+        <figure>
+          <svg
+            class="disc indigo"
+            viewBox="0 0 700 860"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
+          </svg>
+          <picture class="phone">
+            <source srcset="screens/phone-dark.webp" media="(prefers-color-scheme: dark)" />
+            <img
+              src="screens/phone-light.webp"
+              width="834"
+              height="1752"
+              loading="lazy"
+              alt="The iPhone app asks whether to add a tracking link to the receipt email."
+            />
+          </picture>
+        </figure>
+      </section>
+
+      <section class="feature">
+        <div class="say">
+          <h2>Set a rule once. Every agent follows it.</h2>
+        </div>
+        <figure>
+          <svg
+            class="disc coral"
+            viewBox="0 0 700 860"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
+          </svg>
+          <picture class="float memory">
+            <source srcset="screens/memory-dark.webp" media="(prefers-color-scheme: dark)" />
+            <img
+              src="screens/memory-light.webp"
+              width="1500"
+              height="489"
+              loading="lazy"
+              alt="Two rules proposed by agents, each with Keep and Drop."
+            />
+          </picture>
+        </figure>
+      </section>
+
+      <section class="feature flip">
+        <div class="say">
+          <h2>Use every AI plan you already pay for.</h2>
+          <ul class="providers">
+            <li><img src="providers/claude-ai-icon.svg" width="32" height="32" alt="Claude" /></li>
+            <li>
+              <img
+                class="mono"
+                src="providers/openai_dark.svg"
+                width="32"
+                height="32"
+                alt="Codex"
+              />
+            </li>
+            <li>
+              <img class="mono" src="providers/cursor.svg" width="32" height="32" alt="Cursor" />
+            </li>
+            <li>
+              <img class="mono" src="providers/grok.svg" width="32" height="32" alt="Grok" />
+            </li>
+            <li>
+              <img
+                class="tile"
+                src="providers/opencode.svg"
+                width="32"
+                height="32"
+                alt="OpenCode"
+              />
+            </li>
+            <li>
+              <img src="providers/antigravity.png" width="32" height="32" alt="Antigravity" />
+            </li>
+          </ul>
+        </div>
+        <figure>
+          <svg
+            class="disc plum"
+            viewBox="0 0 700 860"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path d="M0 0H206C480 0 700 190 700 430S480 860 206 860H0Z" />
+          </svg>
+          <picture class="float usage">
+            <source srcset="screens/usage-dark.webp" media="(prefers-color-scheme: dark)" />
+            <img
+              src="screens/usage-light.webp"
+              width="852"
+              height="834"
+              loading="lazy"
+              alt="What is left on two Claude plans and one Codex plan."
+            />
+          </picture>
+        </figure>
+      </section>
+      <section class="why wrap">
+        <h2>Why this fork.</h2>
+        <figure class="letter">
+          <blockquote>
+            <p>
+              T3 Code showed me what was possible, but I wanted to take the design in a different direction.
+            </p>
+            <p>
+              What I wanted was a system where I set the product priorities and sign off on the designs, and a
+              fleet of agents across every machine and gaming PC I own breaks that into real work, the way a
+              human organization would, and ships it as fast as it can.
+            </p>
+          </blockquote>
+          <figcaption>Nick R., Control Plane</figcaption>
+        </figure>
+      </section>
+    </main>
+    <div class="wrap">
+      <footer>
+        <span class="footer-brand"
+          ><img src="mark.svg" width="16" height="16" alt="" /><span
+            >Control Plane by Lucive. Built on
+            <a href="https://github.com/pingdotgg/t3code">T3 Code</a>.</span
+          ></span
+        >
+        <nav aria-label="Footer navigation">
+          <a href="https://controlplane.work/support">Support</a><a href="https://controlplane.work/privacy-policy">Privacy</a
+          ><a href="https://controlplane.work/terms-of-service">Terms</a><a href="https://controlplane.work/security-policy">Security</a>
+        </nav>
+      </footer>
+    </div>
+  </body>
+</html>
