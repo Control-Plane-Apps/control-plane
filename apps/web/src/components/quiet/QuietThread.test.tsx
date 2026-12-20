@@ -253,3 +253,30 @@ it("keeps an older page selected on an incoming update and excludes later activi
   expect(output).not.toContain("Result4");
   expect(output).not.toContain("Result5");
 });
+
+it.each([true, false])(
+  "moves the unread dot off the line while scrolled up (Assistant %s)",
+  async (assistant) => {
+    const view = (scrollCaretVisible: boolean) => (
+      <QuietThread
+        state={state}
+        conversation
+        scrollCaretVisible={scrollCaretVisible}
+        {...(assistant ? { projectName: () => "Site" } : {})}
+        openDecision={() => {}}
+      />
+    );
+    await act(() => {
+      renderer = create(view(false));
+    });
+    const dots = () =>
+      renderer.root.findAll(
+        (node) => node.type === "span" && node.props.className?.includes("dot-done"),
+      );
+    expect(dots()).toHaveLength(1);
+    await act(() => renderer.update(view(true)));
+    expect(dots()).toHaveLength(0);
+    await act(() => renderer.update(view(false)));
+    expect(dots()).toHaveLength(1);
+  },
+);

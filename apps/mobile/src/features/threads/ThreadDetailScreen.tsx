@@ -170,8 +170,9 @@ export interface ThreadDetailScreenProps {
   /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
   readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
-  readonly feedFooter?: ReactElement | null;
+  readonly feedFooter?: (scrollCaretVisible: boolean) => ReactElement;
   readonly quietRevision?: number | undefined;
+  readonly quietUnread?: boolean;
   readonly unreadRevision?: number | undefined;
   readonly environmentId: EnvironmentId;
   readonly projectWorkspaceRoot: string | null;
@@ -899,7 +900,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     setSeenRevision(props.quietRevision);
   }
   const newMessagesBelow =
-    (!endFollowEnabled && (props.quietRevision ?? 0) > (seenRevision ?? 0)) ||
+    (!endFollowEnabled &&
+      (props.quietUnread || (props.quietRevision ?? 0) > (seenRevision ?? 0))) ||
     hasNewMessagesBelow({
       followingEnd: endFollowEnabled,
       latestMessageId,
@@ -1017,7 +1019,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             }
             renderBeforeMessage={props.renderBeforeMessage}
             renderEntryAccessory={props.renderFeedEntryAccessory}
-            footer={props.feedFooter}
+            footer={props.feedFooter?.(showScrollToEndButton)}
             loadingLines={chatLoading.lines}
           />
         </View>

@@ -20,7 +20,6 @@ import {
   TriangleAlertIcon,
   WifiOffIcon,
   MonitorIcon,
-  ShieldIcon,
 } from "~/icons";
 import type {
   QuietSummaryItem,
@@ -43,7 +42,7 @@ function timestamp(value: string) {
 interface QuietProps {
   state: QuietThreadState;
   conversation: boolean;
-  draftRevision?: number | undefined;
+  scrollCaretVisible?: boolean;
   projectName?: ((id: string) => string) | undefined;
   now?: number;
   ownerAction?: (item: QuietSummaryItem) => (() => void) | undefined;
@@ -266,13 +265,22 @@ function WaitingProject({
   );
 }
 
+function LineChevron({ open }: { open: boolean }) {
+  return (
+    <ChevronRightIcon
+      aria-hidden
+      className={`size-[13px] shrink-0 motion-safe:transition-transform motion-safe:duration-150 ${open ? "rotate-90" : ""}`}
+    />
+  );
+}
+
 function LineGlyph({ line }: { line: ReturnType<typeof quietLine> }) {
   const className = line?.alarm ? "size-4 shrink-0 text-(--bad)" : "size-4 shrink-0";
   if (line?.item?.kind === "disconnected") return <WifiOffIcon aria-hidden className={className} />;
   if (line?.item?.kind === "your-move") return <MonitorIcon aria-hidden className={className} />;
   switch (line?.icon) {
     case "risk":
-      return <ShieldIcon aria-hidden className={className} />;
+      return <TriangleAlertIcon aria-hidden className={className} />;
     case "question":
       return <QuestionsIcon aria-hidden className={className} />;
     case "running":
@@ -292,6 +300,7 @@ function StopList({
   state,
   projectName,
   ownerAction,
+  scrollCaretVisible,
   now = Date.parse(state.updatedAt),
   openDecision,
   children,
@@ -333,7 +342,7 @@ function StopList({
       <p key={item.id}>
         {item.kind === "risk" && (
           <>
-            <TriangleAlertIcon className="me-1 inline size-4" aria-hidden />
+            <TriangleAlertIcon className="me-1 inline size-4 text-(--bad)" aria-hidden />
             <span className="sr-only">Risk · </span>
           </>
         )}
@@ -354,7 +363,7 @@ function StopList({
       </p>
     );
   };
-  const Icon = open ? ChevronDownIcon : ChevronRightIcon;
+
   return (
     <>
       <button
@@ -362,16 +371,16 @@ function StopList({
         aria-expanded={open}
         aria-label={line.unread ? line.text + ", unread" : line.text}
         onClick={() => setOpen(!open)}
-        className="flex w-full cursor-pointer items-center gap-2 text-sm text-(--text-2) hover:text-(--text)"
+        className="flex min-h-7 w-full cursor-pointer items-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) text-sm text-(--text-2) hover:text-(--text)"
       >
         <LineGlyph line={line} />
         <span className={open ? "min-w-0 text-start text-(--text)" : "truncate text-(--text)"}>
-          {line.text}
+          {line.visibleText}
         </span>
-        {line.unread && (
+        {!scrollCaretVisible && line.unread && (
           <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--dot-done)" />
         )}
-        <Icon aria-hidden className="size-4 shrink-0" />
+        <LineChevron open={open} />
       </button>
       {open && (
         <div
@@ -384,10 +393,7 @@ function StopList({
             <>
               {lead && (
                 <div className="flex items-center gap-3 text-[13px] text-(--text-3)">
-                  <span>
-                    {lead.kind === "risk" && "Risk · "}
-                    {timestamp(lead.updatedAt)}
-                  </span>
+                  <span>{timestamp(lead.updatedAt)}</span>
                   {openLead && (
                     <button
                       type="button"
@@ -490,6 +496,7 @@ export function QuietThread(props: QuietProps) {
   useEffect(() => {
     const element = content.current;
     if (
+      props.scrollCaretVisible ||
       !onRead ||
       !element ||
       !unread ||
@@ -515,15 +522,14 @@ export function QuietThread(props: QuietProps) {
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [onRead, unread, compact, hasUpdate, state.revision]);
-  if (!hasUpdate && (props.draftRevision === undefined || props.draftRevision === state.revision))
-    return null;
+  }, [onRead, unread, compact, hasUpdate, state.revision, props.scrollCaretVisible]);
+  if (!hasUpdate) return null;
   const rows = timeline?.tail.filter((e) => latest || e.createdAt <= snapshot.updatedAt) ?? [];
   const pager = versions.length > 1 && (
     <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
       <button
         type="button"
-        className="grid size-7 place-items-center aria-disabled:opacity-40"
+        className="grid size-7 place-items-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) aria-disabled:opacity-40"
         aria-label="Earlier version"
         aria-disabled={!index}
         onClick={() => {
@@ -537,7 +543,7 @@ export function QuietThread(props: QuietProps) {
       </span>
       <button
         type="button"
-        className="grid size-7 place-items-center aria-disabled:opacity-40"
+        className="grid size-7 place-items-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) aria-disabled:opacity-40"
         aria-label="Later version"
         aria-disabled={latest}
         onClick={() => {
@@ -555,12 +561,7 @@ export function QuietThread(props: QuietProps) {
       ref={content}
       className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)"
     >
-      {props.draftRevision !== undefined && props.draftRevision !== state.revision && (
-        <p role="status" className="mb-2 text-sm text-(--text-2)">
-          Numbered replies refer to revision {props.draftRevision}.
-        </p>
-      )}
-      {!hasUpdate ? null : assistant ? (
+      {assistant ? (
         <StopList {...props} historical={!latest}>
           {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
           {pager}
@@ -570,29 +571,27 @@ export function QuietThread(props: QuietProps) {
           <button
             type="button"
             aria-expanded={open}
+            aria-label={line ? line.text + (line.unread ? ", unread" : "") : undefined}
             onClick={() => {
               setOpen(!open);
               setSelected(undefined);
             }}
-            className={`flex min-h-7 max-w-full items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
+            className={`flex min-h-7 max-w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
           >
             <LineGlyph line={line} />
             <span
               aria-live="polite"
               className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
             >
-              {line?.text ?? "Coordinated work"}
+              {line?.visibleText ?? "Coordinated work"}
             </span>
-            {line?.unread && (
+            {!props.scrollCaretVisible && line?.unread && (
               <span
                 aria-label="Unread"
                 className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"
               />
             )}
-            <ChevronRightIcon
-              aria-hidden
-              className={open ? "size-[13px] shrink-0 rotate-90" : "size-[13px] shrink-0"}
-            />
+            <LineChevron open={open} />
           </button>
           {!compact && (summary.items.length > 0 || summary.decisions.length > 0 || open) && (
             <article aria-label="Work summary" className={latest ? "mt-2" : "mt-2 text-(--text-2)"}>

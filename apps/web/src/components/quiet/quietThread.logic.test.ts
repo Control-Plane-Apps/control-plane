@@ -140,6 +140,10 @@ describe("quiet coordinator timeline", () => {
     expect(view.tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe(
       "worker",
     );
+    expect(view.tail.find((e) => e.id === "quiet:event:unrelated")?.label).toContain(
+      "Other · Independent · ",
+    );
+    expect(quietTimeline(snapshot, messages, commands, true).tail).toEqual([]);
     expect(view.tail.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
     expect(
       quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(commands))

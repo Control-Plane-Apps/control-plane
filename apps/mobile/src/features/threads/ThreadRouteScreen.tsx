@@ -1347,7 +1347,8 @@ function ThreadRouteContent(
                 ? quiet.revision
                 : undefined
             }
-            feedFooter={
+            quietUnread={!!quiet && quiet.readRevision < quiet.revision}
+            feedFooter={(scrollCaretVisible) => (
               <>
                 {quiet && selectedThreadProject ? (
                   <QuietThreadSummary
@@ -1357,13 +1358,13 @@ function ThreadRouteContent(
                     history={quietHistory}
                     messages={selectedThreadDetail?.messages ?? []}
                     deck={quietDeck}
-                    draftRevision={composer.draftQuietRevision}
+                    scrollCaretVisible={scrollCaretVisible}
                     conversing={conversing}
                   />
                 ) : null}
                 <ThreadTasksFooter threadId={selectedThread.id} />
               </>
-            }
+            )}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
             threadCwd={selectedThreadCwd}

@@ -6016,8 +6016,7 @@ export default function ChatView(props: ChatViewProps) {
   // The caret's dot marks messages that arrived below while it was showing.
   const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
   const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
-  const unreadQuietUpdate =
-    quiet && quiet.revision > quiet.readRevision && (quiet.items.length || quiet.decisions.length);
+  const unreadQuietUpdate = quiet && quiet.revision > quiet.readRevision;
   const visibleTimelineMessageCount = visibleTimelineMessages.length;
   useEffect(() => {
     const baseline = scrollCaretBaselineRef.current;
@@ -10749,7 +10748,7 @@ export default function ChatView(props: ChatViewProps) {
                       <QuietThread
                         key={activeThreadKey}
                         state={quiet}
-                        draftRevision={draftRevision}
+                        scrollCaretVisible={scrollCaretVisible}
                         onRead={markQuietRead}
                         now={Date.parse(nowMinute + ":00Z")}
                         ownerAction={(item) => {

@@ -1,4 +1,5 @@
 import {
+  quietActivityLabel,
   quietMessageGroups,
   TurnId,
   quietLine,
@@ -68,8 +69,8 @@ export function quietTimeline(
       createdAt: message?.createdAt ?? event.at,
       turnId: message?.turnId ?? (event.turnId ? TurnId.make(event.turnId) : null),
       tone: "tool",
-      label: event.source + " · " + event.action,
-      detail: result ? event.at + "\n" + result : event.at,
+      label: quietActivityLabel(event, result),
+      ...(result ? { detail: result } : {}),
       quietReceipt: threadId ? { threadId } : {},
     });
   }
@@ -80,12 +81,19 @@ export function quietTimeline(
       createdAt: message.createdAt,
       turnId: message.turnId ?? null,
       tone: "tool",
-      label: source
-        ? (source.threadTitle ?? "Agent") + " · Reported"
-        : message.role === "reasoning"
-          ? "Thought"
-          : "Assistant update",
-      detail: message.createdAt + "\n" + message.text,
+      label: quietActivityLabel(
+        {
+          source: source ? (source.threadTitle ?? "Agent") : "",
+          action: source
+            ? "Reported"
+            : message.role === "reasoning"
+              ? "Thought"
+              : "Assistant update",
+          at: message.createdAt,
+        },
+        message.text,
+      ),
+      detail: message.text,
       quietReceipt: source?.threadId ? { threadId: source.threadId } : {},
     });
   }

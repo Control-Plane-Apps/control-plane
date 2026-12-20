@@ -13,6 +13,17 @@ export const QuietActivity = Schema.Struct({
 });
 export type QuietActivity = typeof QuietActivity.Type;
 
+/** Only coordinator rows may include report output. Keep the complete result in the disclosure. */
+export function quietActivityLabel(
+  event: Pick<QuietActivity, "source" | "action" | "at">,
+  result?: string,
+) {
+  const detail = event.action === "Reported" ? result?.trim().split("\n", 1)[0]?.trim() : undefined;
+  const time = new Date(event.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const description = detail && detail.length > 100 ? detail.slice(0, 99) + "…" : detail;
+  return [event.source, description || event.action, time].filter(Boolean).join(" · ");
+}
+
 export const QuietSummaryItem = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
@@ -276,7 +287,15 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
     needs = false,
     alarm = false,
     item?: QuietSummaryItem,
-  ) => ({ text, icon, alarm, unread, ink: needs || unread, item });
+  ) => ({
+    text,
+    visibleText: icon === "risk" ? text.replace(/^Risk · /, "") : text,
+    icon,
+    alarm,
+    unread,
+    ink: needs || unread,
+    item,
+  });
   const itemText = (i: QuietSummaryItem) =>
     quietRevisionText(
       { ...i, text: i.title || i.text },
@@ -285,7 +304,13 @@ export function quietLine(state: QuietThreadState, assistant = false, now = Date
   const stop = items.find((i) => ["risk", "safety", "hold", "release-hold"].includes(i.kind));
   if (stop) {
     const risk = stop.kind === "risk" || stop.kind === "safety";
-    return result(itemText(stop), risk ? "risk" : "hold", risk, risk, stop);
+    return result(
+      itemText(risk ? { ...stop, kind: "risk" } : stop),
+      risk ? "risk" : "hold",
+      risk,
+      risk,
+      stop,
+    );
   }
   const urgent = state.decisions.find(
     (d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000),

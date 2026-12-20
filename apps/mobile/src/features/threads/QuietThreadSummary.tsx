@@ -7,6 +7,7 @@ import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
+  quietActivityLabel,
   quietRevisionText,
   quietLine,
   quietSummary,
@@ -52,11 +53,15 @@ function timestamp(at: string) {
 
 function Toggle({
   title,
+  activityIcon,
+  scrollCaretVisible,
   line,
   open,
   toggle,
 }: {
   title: string;
+  activityIcon?: "text.bubble" | "terminal" | undefined;
+  scrollCaretVisible?: boolean | undefined;
   line?: ReturnType<typeof quietLine>;
   open: boolean;
   toggle: () => void;
@@ -65,11 +70,14 @@ function Toggle({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={line?.unread ? title + ", unread" : title}
+      accessibilityLabel={line?.unread ? line.text + ", unread" : (line?.text ?? title)}
       accessibilityState={{ expanded: open }}
       className="min-h-11 flex-row items-center gap-2"
       onPress={toggle}
     >
+      {activityIcon && (
+        <SymbolView name={activityIcon} size={16} tintColorClassName="accent-foreground-muted" />
+      )}
       {line && (
         <SymbolView
           size={16}
@@ -112,7 +120,9 @@ function Toggle({
           {title}
         </Text>
       )}
-      {line?.unread && <View className="size-1.5 rounded-full bg-dot-done" />}
+      {!scrollCaretVisible && line?.unread && (
+        <View className="size-1.5 rounded-full bg-dot-done" />
+      )}
       <SymbolView
         name={open ? "chevron.down" : "chevron.right"}
         size={13}
@@ -123,17 +133,28 @@ function Toggle({
 }
 function Disclosure({
   title,
+  activityIcon,
+  scrollCaretVisible,
   children,
   line,
 }: {
   title: string;
   children: ReactNode;
+  activityIcon?: "text.bubble" | "terminal" | undefined;
+  scrollCaretVisible?: boolean | undefined;
   line?: ReturnType<typeof quietLine>;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Toggle title={title} line={line} open={open} toggle={() => setOpen(!open)} />
+      <Toggle
+        activityIcon={activityIcon}
+        scrollCaretVisible={scrollCaretVisible}
+        title={title}
+        line={line}
+        open={open}
+        toggle={() => setOpen(!open)}
+      />
       {open && children}
     </>
   );
@@ -175,10 +196,12 @@ function Activity({ project, events, messages }: ActivityProps) {
     <ScrollView nestedScrollEnabled style={{ maxHeight: 340 }}>
       {events.map((event) => {
         const source = event.threadId ? sources.get(event.threadId) : undefined;
-        const result = (event.messageId ? byId.get(event.messageId) : undefined) ?? event.result;
-        const label = [event.source, event.action, timestamp(event.at)].filter(Boolean).join(" · ");
+        const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);
+        const result = (messageId && byId.get(messageId)) || event.result;
+        const label = quietActivityLabel(event, result);
+        const activityIcon = event.id.startsWith("command:") ? "terminal" : "text.bubble";
         return result || source ? (
-          <Disclosure key={event.id} title={label}>
+          <Disclosure activityIcon={activityIcon} key={event.id} title={label}>
             {result && (
               <Text selectable className="pl-6 font-mono text-[13px] text-foreground-muted">
                 {result}
@@ -195,9 +218,14 @@ function Activity({ project, events, messages }: ActivityProps) {
             )}
           </Disclosure>
         ) : (
-          <Text key={event.id} className="py-2 text-[14px] text-foreground-muted">
-            {label}
-          </Text>
+          <View key={event.id} className="min-h-11 flex-row items-center gap-2">
+            <SymbolView
+              name={activityIcon}
+              size={16}
+              tintColorClassName="accent-foreground-muted"
+            />
+            <Text className="shrink text-[14px] text-foreground-muted">{label}</Text>
+          </View>
         );
       })}
     </ScrollView>
@@ -432,9 +460,11 @@ function AssistantSummary({
   deck,
   children,
   historical,
+  scrollCaretVisible,
 }: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck"> & {
   children: ReactNode;
   historical: boolean;
+  scrollCaretVisible: boolean;
 }) {
   const [all, setAll] = useState(false);
   const list = quietStopList(state, all);
@@ -484,17 +514,14 @@ function AssistantSummary({
     return (
       <View key={item.id} className="py-1">
         {item === lead ? (
-          <Text className="text-[13px] text-foreground-tertiary">
-            {item.kind === "risk" ? "Risk · " : ""}
-            {timestamp(item.updatedAt)}
-          </Text>
+          <Text className="text-[13px] text-foreground-tertiary">{timestamp(item.updatedAt)}</Text>
         ) : (
           <View className="flex-row items-center gap-2">
             {item.kind === "risk" ? (
               <SymbolView
                 name="exclamationmark.triangle"
                 size={16}
-                tintColorClassName="accent-foreground-muted"
+                tintColorClassName="accent-danger-foreground"
               />
             ) : null}
             <Text
@@ -526,7 +553,7 @@ function AssistantSummary({
     );
   };
   return (
-    <Disclosure title={line.text} line={line}>
+    <Disclosure scrollCaretVisible={scrollCaretVisible} title={line.visibleText} line={line}>
       <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
         {!historical && (
           <>
@@ -606,7 +633,7 @@ export function QuietThreadSummary({
   deck,
   messages,
   owner,
-  draftRevision,
+  scrollCaretVisible = false,
   conversing,
   history,
 }: {
@@ -616,7 +643,7 @@ export function QuietThreadSummary({
   readonly owner: EnvironmentProject;
   readonly conversing: boolean;
   history?: ReturnType<typeof quietMobileHistory> | undefined;
-  readonly draftRevision: number | undefined;
+  readonly scrollCaretVisible?: boolean;
 }) {
   const assistant = owner.assistant?.scope === "global";
   const projectId = owner.id;
@@ -670,23 +697,24 @@ export function QuietThreadSummary({
     </View>
   );
   const hasUpdate = !!line || (!assistant && !!history?.tail.length);
-  if (!hasUpdate && (draftRevision === undefined || draftRevision === state.revision)) return null;
+  if (!hasUpdate) return null;
   return (
     <View className="px-4 pb-3">
-      {draftRevision !== undefined && draftRevision !== state.revision && (
-        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
-          Numbered replies refer to revision {draftRevision}.
-        </Text>
-      )}
-      {!hasUpdate ? null : assistant ? (
-        <AssistantSummary state={state} deck={deck} historical={!latest}>
+      {assistant ? (
+        <AssistantSummary
+          scrollCaretVisible={scrollCaretVisible}
+          state={state}
+          deck={deck}
+          historical={!latest}
+        >
           {!latest && <Revision assistant revision={snapshot} />}
           {pager}
         </AssistantSummary>
       ) : (
         <>
           <Toggle
-            title={line?.text ?? "Coordinated work"}
+            scrollCaretVisible={scrollCaretVisible}
+            title={line?.visibleText ?? "Coordinated work"}
             line={line}
             open={open}
             toggle={() => {
