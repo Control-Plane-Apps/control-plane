@@ -49,7 +49,9 @@ describe("Machines popover", () => {
     expect(view(host).rows.map((r) => r.name)).toEqual(["Workstation"]);
     expect(
       machinesView({ sampledAt: 1, machines: [host] }, "", {}, "This PC").rows[0]?.ariaLabel,
-    ).toBe("This PC (Workstation), CPU 100%, memory 99%, disk -, 25 GB free, 1 agent");
+    ).toBe(
+      "This PC (Workstation), CPU 100%, memory 99%, disk -, 25 GB free, 1 agent, Headroom, limit and agent usage unknown",
+    );
     expect(view(host).attention).toBe(false);
   });
   it("warns independently for refusal, disk shortage and waiting", () => {
@@ -93,5 +95,56 @@ describe("Machines popover", () => {
     });
     expect(result.rows[0]).toMatchObject({ memory: 99, memoryTight: false, stale: true });
     expect(result.attention).toBe(false);
+  });
+});
+
+describe("Linux capacity", () => {
+  const resources = {
+    ...sample,
+    sampledAt: 10000,
+    limitingFactor: "Service memory",
+    memoryHeadroomBytes: 2 * gib,
+    cpuHeadroomMillicores: 1500,
+    agentUsage: [
+      {
+        threadId: "verify",
+        title: "Check",
+        cpuMillicores: 0,
+        peakCpuMillicores: 1250,
+        memoryBytes: gib / 2,
+        peakMemoryBytes: gib,
+      },
+      {
+        threadId: "shared",
+        cpuMillicores: null,
+        peakCpuMillicores: null,
+        memoryBytes: null,
+        peakMemoryBytes: null,
+      },
+    ],
+  };
+  const row = (now: number, failed = false) =>
+    machinesView(
+      { sampledAt: now, machines: [{ ...host, resources }] },
+      "Local",
+      {},
+      null,
+      failed,
+      now,
+    ).rows[0];
+  it("shows measured headroom and per-agent peaks without treating unknown as zero", () => {
+    expect(row(11000)?.capacity).toEqual([
+      "Headroom · 1.5 cores · 2.0 GiB",
+      "Limit · Service memory · Updated 1s ago",
+      "Check · CPU 0 cores (peak 1.25 cores) · Memory 512 MiB (peak 1.0 GiB)",
+      "shared · CPU, memory and peaks unknown",
+    ]);
+  });
+  it("withholds stale, future and failed samples even with a fresh fleet timestamp", () => {
+    for (const result of [row(15001), row(9999), row(10000, true)]) {
+      expect(result?.capacity).toEqual(["Stale sample · Headroom and agent usage unknown"]);
+      expect(result?.ariaLabel).not.toContain("Service memory");
+    }
+    expect(view({ ...host, resources: null }).rows[0]?.capacity).toEqual(["Capacity unknown"]);
   });
 });

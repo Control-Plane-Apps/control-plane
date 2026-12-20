@@ -75,3 +75,29 @@ describe("iPhone fleet rows", () => {
     ).toMatchObject({ cpu: null, memory: 94, disk: "-", detail: "-" });
   });
 });
+
+it("announces measured Linux capacity and missing per-agent counters", () => {
+  const row = machineRow({
+    ...local,
+    resources: {
+      ...resources,
+      platform: "linux",
+      sampledAt: Date.now(),
+      limitingFactor: "CPU",
+      cpuHeadroomMillicores: 0,
+    },
+  });
+  expect(row.accessibilityLabel).toContain("Headroom · 0 cores · unknown");
+  expect(row.accessibilityLabel).toContain("Agent usage and peaks unknown");
+});
+
+it("does not announce cached capacity as current after a failed poll", () => {
+  const row = machineRow(
+    { ...local, resources: { ...resources, sampledAt: Date.now(), limitingFactor: "CPU" } },
+    false,
+    true,
+  );
+  expect(row.cpu).toBeNull();
+  expect(row.accessibilityLabel).toContain("Stale sample");
+  expect(row.accessibilityLabel).not.toContain("Limit · CPU");
+});

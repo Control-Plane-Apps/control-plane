@@ -376,3 +376,52 @@ export function sortFleetMachines<T extends MachineName>(
     );
   });
 }
+
+function cores(value: number | null | undefined) {
+  return value == null ? "unknown" : `${value / 1000} ${value === 1000 ? "core" : "cores"}`;
+}
+
+function memory(value: number | null | undefined) {
+  if (value == null) return "unknown";
+  if (value === 0) return "0 MiB";
+  if (value < 2 ** 20) return "<1 MiB";
+  return value < 2 ** 30
+    ? `${Math.round(value / 2 ** 20)} MiB`
+    : `${(value / 2 ** 30).toFixed(1)} GiB`;
+}
+
+/** Presentation only. Stale readings never describe current launch capacity. */
+export function machineCapacityLines(machine: FleetMachineResources, now: number, failed = false) {
+  if (machine.status !== "connected") return [];
+  const sample = machine.resources;
+  if (!sample) return ["Capacity unknown"];
+  const age = now - sample.sampledAt;
+  const native =
+    sample.agentUsage !== undefined ||
+    sample.limitingFactor !== undefined ||
+    sample.memoryHeadroomBytes !== undefined ||
+    sample.cpuHeadroomMillicores !== undefined;
+  if (failed || machine.resourcesStale || (native && (age < 0 || age > 5000))) {
+    return ["Stale sample · Headroom and agent usage unknown"];
+  }
+  if (!native && sample.platform !== "linux") return [];
+  if (!native) return ["Headroom, limit and agent usage unknown"];
+  const lines = [
+    `Headroom · ${cores(sample.cpuHeadroomMillicores)} · ${memory(sample.memoryHeadroomBytes)}`,
+    `Limit · ${sample.limitingFactor ?? "unknown"} · Updated ${Math.floor(age / 1000)}s ago`,
+  ];
+  for (const agent of sample.agentUsage ?? []) {
+    const label = agent.title ?? agent.threadId;
+    const usage =
+      agent.cpuMillicores === null &&
+      agent.memoryBytes === null &&
+      agent.peakCpuMillicores === null &&
+      agent.peakMemoryBytes === null
+        ? "CPU, memory and peaks unknown"
+        : `CPU ${cores(agent.cpuMillicores)} (peak ${cores(agent.peakCpuMillicores)}) · Memory ${memory(agent.memoryBytes)} (peak ${memory(agent.peakMemoryBytes)})`;
+    lines.push(`${label} · ${usage}`);
+  }
+  if (!sample.agentUsage?.length && machine.runningAgents !== 0)
+    lines.push("Agent usage and peaks unknown");
+  return lines;
+}
