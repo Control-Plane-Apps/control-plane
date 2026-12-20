@@ -1,5 +1,6 @@
 import {
   formatDiskFree,
+  machineCapacityLines,
   formatMachineStatusLabel,
   formatResourcePercent,
   getCpuUsedPercent,
@@ -9,7 +10,11 @@ import {
   type fleetMachineRows,
 } from "@t3tools/shared/fleetResources";
 
-export function machineRow(machine: ReturnType<typeof fleetMachineRows>[number], offline = false) {
+export function machineRow(
+  machine: ReturnType<typeof fleetMachineRows>[number],
+  offline = false,
+  failed = false,
+) {
   const { id, label } = machine;
   const live = "status" in machine ? machine : null;
   const unavailable = offline
@@ -17,7 +22,7 @@ export function machineRow(machine: ReturnType<typeof fleetMachineRows>[number],
     : live && live.status !== "connected"
       ? formatMachineStatusLabel(live.status)
       : null;
-  const resources = unavailable || live?.resourcesStale ? null : live?.resources;
+  const resources = unavailable || failed || live?.resourcesStale ? null : live?.resources;
   const waiting = !unavailable && !!live?.waitingAgents;
   const count = live?.runningAgents;
   const detail =
@@ -35,6 +40,7 @@ export function machineRow(machine: ReturnType<typeof fleetMachineRows>[number],
     : detail === "-"
       ? "Agent count unavailable"
       : detail;
+  const capacity = live && !unavailable ? machineCapacityLines(live, Date.now(), failed) : [];
   const accessibilityLabel = [
     label,
     ...(unavailable
@@ -46,12 +52,14 @@ export function machineRow(machine: ReturnType<typeof fleetMachineRows>[number],
             `memory ${memory === null ? "unavailable" : formatResourcePercent(memory)}`,
             disk === "-" ? "Disk free unavailable" : `${disk} free`,
             agentLabel,
+            ...capacity,
           ]),
   ].join(", ");
   return {
     id,
     label,
     detail,
+    capacity,
     unavailable,
     waiting,
     cpu,

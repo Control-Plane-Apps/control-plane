@@ -55,36 +55,38 @@ export function MachinesTable({
         </Text>
       </View>
       {rows.map((row) => (
-        <View
-          key={row.id}
-          accessible
-          accessibilityLabel={row.accessibilityLabel}
-          className="flex-row gap-[4%]"
-        >
-          <View className="w-[32%] gap-0.5">
-            <Text
-              className={`text-base leading-5 font-t3-medium ${row.unavailable ? "text-foreground-muted" : "text-foreground"}`}
-            >
-              {row.label}
-            </Text>
-            <Text
-              className={`text-[13px] leading-4 ${row.waiting ? "text-warning-foreground" : "text-foreground-muted"}`}
-            >
-              {row.detail}
-            </Text>
-          </View>
-          {!row.unavailable && (
-            <>
-              <Meter value={row.cpu} />
-              <Meter value={row.memory} warning={row.memoryWarning} />
+        <View key={row.id} accessible accessibilityLabel={row.accessibilityLabel} className="gap-1">
+          <View className="flex-row gap-[4%]">
+            <View className="w-[32%] gap-0.5">
               <Text
-                adjustsFontSizeToFit
-                numberOfLines={1}
-                className={`w-[62px] text-right text-sm leading-[18px] tabular-nums ${row.diskWarning ? "text-warning-foreground" : "text-foreground"}`}
+                className={`text-base leading-5 font-t3-medium ${row.unavailable ? "text-foreground-muted" : "text-foreground"}`}
               >
-                {row.disk}
+                {row.label}
               </Text>
-            </>
+              <Text
+                className={`text-[13px] leading-4 ${row.waiting ? "text-warning-foreground" : "text-foreground-muted"}`}
+              >
+                {row.detail}
+              </Text>
+            </View>
+            {!row.unavailable && (
+              <>
+                <Meter value={row.cpu} />
+                <Meter value={row.memory} warning={row.memoryWarning} />
+                <Text
+                  adjustsFontSizeToFit
+                  numberOfLines={1}
+                  className={`w-[62px] text-right text-sm leading-[18px] tabular-nums ${row.diskWarning ? "text-warning-foreground" : "text-foreground"}`}
+                >
+                  {row.disk}
+                </Text>
+              </>
+            )}
+          </View>
+          {row.capacity.length > 0 && (
+            <Text className="text-xs leading-[18px] text-foreground-muted tabular-nums">
+              {row.capacity.join("\n")}
+            </Text>
           )}
         </View>
       ))}

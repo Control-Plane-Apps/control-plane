@@ -33,7 +33,7 @@ export function useMobileFleet(open: boolean) {
   const enabled = active && host?.connection.phase === "connected";
   const result = useAtomValue(
     enabled && environmentId
-      ? serverEnvironment.fleetResources({ environmentId, input: {} })
+      ? serverEnvironment.fleetResources({ environmentId, input: open ? { fresh: true } : {} })
       : paused,
   );
   const poller = useRef<FleetResourcesPoller | null>(null);
@@ -67,8 +67,9 @@ export function useMobileFleet(open: boolean) {
         machineRow(
           machine,
           !snapshot && (host.connection.phase !== "connected" || !!state?.errorMessage),
+          !!state?.errorMessage,
         ),
       )
     : [];
-  return { rows, attention: hasFleetAttention(snapshot) };
+  return { rows, attention: !state?.errorMessage && hasFleetAttention(snapshot) };
 }

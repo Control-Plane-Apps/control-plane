@@ -1,6 +1,7 @@
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
 import {
   fleetMachineRows,
+  machineCapacityLines,
   formatDiskFree,
   formatDiskIoRate,
   formatMachineStatusLabel,
@@ -18,6 +19,7 @@ export function machinesView(
   linked: Readonly<Record<string, { readonly label: string }>>,
   desktopLabel: string | null,
   failed = false,
+  now = Date.now(),
 ) {
   const rows = fleetMachineRows(snapshot, label, linked).map((machine) => {
     const name = machine.isLocal && desktopLabel ? desktopLabel : machine.label;
@@ -34,6 +36,7 @@ export function machinesView(
     const memory = getMemoryUsedPercent(sample);
     const io = formatDiskIoRate(sample?.diskIoBytesPerSecond);
     const free = formatDiskFree(sample?.diskAvailableBytes);
+    const capacity = data ? machineCapacityLines(data, now, failed) : [];
     const identity = name === machine.label ? name : name + " (" + machine.label + ")";
     const description =
       unavailable ??
@@ -62,7 +65,8 @@ export function machinesView(
       free,
       memoryTight: !stale && isMemoryTight(sample),
       diskLow: !stale && isDiskFreeLow(sample),
-      ariaLabel: identity + ", " + description,
+      capacity,
+      ariaLabel: [identity, description, ...capacity].join(", "),
     };
   });
   return { rows, attention: !failed && hasFleetAttention(snapshot) };

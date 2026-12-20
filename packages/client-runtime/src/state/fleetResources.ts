@@ -4,10 +4,10 @@ import * as Option from "effect/Option";
 import { AsyncResult, type AtomRegistry } from "effect/unstable/reactivity";
 
 import type { createEnvironmentPresentationAtoms } from "./presentation.ts";
-import { executeAtomQuery, runAtomCommand } from "./runtime.ts";
+import { executeAtomQuery } from "./runtime.ts";
 import type { createServerEnvironmentAtoms } from "./server.ts";
 
-export const FLEET_RESOURCES_POLL_INTERVAL_MS = 5_000;
+export const FLEET_RESOURCES_POLL_INTERVAL_MS = 1_000;
 export const FLEET_RESOURCES_CLOSED_POLL_INTERVAL_MS = 60_000;
 
 export interface FleetResourcesViewState {
@@ -19,7 +19,7 @@ export interface FleetResourcesViewState {
 
 export type FleetResourcesServerAtoms = Pick<
   ReturnType<typeof createServerEnvironmentAtoms>,
-  "fleetResources" | "refreshFleetResources"
+  "fleetResources"
 >;
 
 export type FleetResourcesPresentationAtoms = Pick<
@@ -78,7 +78,6 @@ export async function refreshFleetResources({
   readonly fresh?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<void> {
-  const query = server.fleetResources({ environmentId, input: {} });
   const presentation = presentations.presentationAtom(environmentId);
   const controller = new AbortController();
 
@@ -99,18 +98,7 @@ export async function refreshFleetResources({
 
   try {
     if (controller.signal.aborted) return;
-    if (fresh) {
-      await runAtomCommand(
-        registry,
-        server.refreshFleetResources,
-        { environmentId, input: { fresh: true } },
-        {
-          label: "refresh fleet resources",
-          reportFailure: false,
-        },
-      );
-      if (controller.signal.aborted) return;
-    }
+    const query = server.fleetResources({ environmentId, input: fresh ? { fresh: true } : {} });
     await executeAtomQuery(registry, query, {
       label: "fleet resources",
       refresh: true,
@@ -174,7 +162,7 @@ export function startFleetResourcesPolling({
     timer = setTimeout(
       () => {
         timer = null;
-        void runPoll(false);
+        void runPoll(open);
       },
       open ? FLEET_RESOURCES_POLL_INTERVAL_MS : FLEET_RESOURCES_CLOSED_POLL_INTERVAL_MS,
     );
@@ -207,7 +195,7 @@ export function startFleetResourcesPolling({
   const unsubscribe = registry.subscribe(presentation, () => {
     const connected = isConnected();
     if (connected && !wasConnected && foreground && !stopped) {
-      void runPoll(false);
+      void runPoll(open);
     } else if (!connected) {
       clearTimer();
       activeController?.abort();
@@ -216,7 +204,7 @@ export function startFleetResourcesPolling({
   });
 
   if (foreground && wasConnected) {
-    if (open) void runPoll(false);
+    if (open) void runPoll(open);
     else scheduleNext();
   }
 
@@ -225,7 +213,7 @@ export function startFleetResourcesPolling({
     setOpen: (nextOpen) => {
       if (stopped || open === nextOpen) return;
       open = nextOpen;
-      if (open) void runPoll(false);
+      if (open) void runPoll(open);
       else scheduleNext();
     },
     setForeground: (nextForeground) => {
@@ -233,7 +221,7 @@ export function startFleetResourcesPolling({
       foreground = nextForeground;
       if (foreground) {
         if (isConnected()) {
-          void runPoll(false);
+          void runPoll(open);
         }
       } else {
         clearTimer();

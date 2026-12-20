@@ -9,13 +9,42 @@ import {
   HostResourcesSnapshot,
 } from "./resourceTelemetry.ts";
 
-const decodeHostResources = Schema.decodeSync(HostResourcesSnapshot);
+const decodeHostResources = Schema.decodeUnknownSync(HostResourcesSnapshot);
 const decodeHostResourcesExit = Schema.decodeExit(HostResourcesSnapshot);
 const decodeFleetInput = Schema.decodeSync(FleetResourcesInput);
 const decodeFleetSnapshot = Schema.decodeSync(FleetResourcesSnapshot);
 const isFleetMachine = Schema.is(FleetMachineResources);
 
 describe("HostResourcesSnapshot", () => {
+  it("preserves zeroes and unknown agent counters without exposing cgroup paths", () => {
+    const agent = {
+      threadId: "work",
+      cpuMillicores: null,
+      peakCpuMillicores: null,
+      memoryBytes: 0,
+      peakMemoryBytes: 42,
+    };
+    const snapshot = {
+      sampledAt: 1,
+      cpuUtilization: null,
+      cpuCount: 8,
+      availableMemoryBytes: 1,
+      totalMemoryBytes: 2,
+      limitingFactor: "CPU",
+      memoryHeadroomBytes: 0,
+      cpuHeadroomMillicores: null,
+      agentUsage: [agent],
+    };
+    expect(
+      decodeHostResources({
+        ...snapshot,
+        agentUsage: [{ ...agent, path: "private" }],
+      }),
+    ).toEqual(snapshot);
+    expect(() =>
+      decodeHostResources({ ...snapshot, agentUsage: [{ ...agent, memoryBytes: -1 }] }),
+    ).toThrow();
+  });
   it("decodes legacy payloads that omit disk, disk I/O, memoryTight, and platform fields", () => {
     const decoded = decodeHostResources({
       sampledAt: 1_700_000_000_000,

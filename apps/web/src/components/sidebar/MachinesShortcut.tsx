@@ -2,10 +2,9 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   selectFleetResourcesState,
   startFleetResourcesPolling,
-  type FleetResourcesPoller,
 } from "@t3tools/client-runtime/state/fleet-resources";
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { isElectron } from "~/env";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isMacPlatform } from "~/lib/utils";
@@ -27,9 +26,12 @@ export function MachinesShortcut({
   const [open, setOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<FleetResourcesSnapshot | null>(null);
   const [failed, setFailed] = useState(false);
-  const poller = useRef<FleetResourcesPoller | null>(null);
+
   useEffect(() => {
-    const query = serverEnvironment.fleetResources({ environmentId, input: {} });
+    const query = serverEnvironment.fleetResources({
+      environmentId,
+      input: open ? { fresh: true } : {},
+    });
     let unsubscribe: (() => void) | undefined;
     const update = () => {
       const state = selectFleetResourcesState(registry.get(query));
@@ -45,24 +47,24 @@ export function MachinesShortcut({
       }
       if (visible && !unsubscribe)
         unsubscribe = registry.subscribe(query, update, { immediate: true });
-      poller.current?.setForeground(visible);
+      poller.setForeground(visible);
     };
-    poller.current = startFleetResourcesPolling({
+    const poller = startFleetResourcesPolling({
       registry,
       server: serverEnvironment,
       presentations: environmentPresentations,
       environmentId,
-      initialOpen: false,
+      initialOpen: open,
       initialForeground: document.visibilityState === "visible",
     });
     visibility();
     document.addEventListener("visibilitychange", visibility);
     return () => {
       document.removeEventListener("visibilitychange", visibility);
-      poller.current?.stop();
+      poller.stop();
       unsubscribe?.();
     };
-  }, [registry, environmentId]);
+  }, [registry, environmentId, open]);
   const desktopLabel =
     isElectron &&
     (environment.entry.target._tag === "PrimaryConnectionTarget" ||
@@ -78,17 +80,13 @@ export function MachinesShortcut({
     desktopLabel,
     failed || environment.connection.phase !== "connected",
   );
-  const changeOpen = (value: boolean) => {
-    setOpen(value);
-    poller.current?.setOpen(value);
-  };
   return (
     <MachinesPopover
       {...view}
       open={open}
-      onOpenChange={changeOpen}
+      onOpenChange={setOpen}
       onSelect={(id) => {
-        changeOpen(false);
+        setOpen(false);
         onSelect(id);
       }}
     />

@@ -90,7 +90,7 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
     registries.push(registry);
     const environmentId = EnvironmentId.make("env-local");
     let queryCalls = 0;
-    let freshCommandCalls = 0;
+    let freshQueries = 0;
     const presentation = Atom.make({
       connection: { phase: "connected" },
     } as EnvironmentPresentation | null);
@@ -101,13 +101,9 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       }),
     );
     const server = {
-      fleetResources: () => query,
-      refreshFleetResources: {
-        label: "test:refresh-fleet",
-        run: async () => {
-          freshCommandCalls += 1;
-          return AsyncResult.success(SNAPSHOT);
-        },
+      fleetResources: ({ input }: { input: { fresh?: boolean } }) => {
+        if (input.fresh) freshQueries += 1;
+        return query;
       },
     };
     const presentations = {
@@ -121,11 +117,11 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       server,
       presentations,
       getQueryCalls: () => queryCalls,
-      getFreshCommandCalls: () => freshCommandCalls,
+      getFreshQueries: () => freshQueries,
     };
   }
 
-  it("bypasses server cache with fresh command when fresh=true, and skips it when fresh=false", async () => {
+  it("selects the fresh query only on demand", async () => {
     const h = makeHarness();
 
     await refreshFleetResources({
@@ -135,7 +131,7 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       environmentId: h.environmentId,
       fresh: false,
     });
-    expect(h.getFreshCommandCalls()).toBe(0);
+    expect(h.getFreshQueries()).toBe(0);
     expect(h.getQueryCalls()).toBe(1);
 
     await refreshFleetResources({
@@ -145,7 +141,7 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       environmentId: h.environmentId,
       fresh: true,
     });
-    expect(h.getFreshCommandCalls()).toBe(1);
+    expect(h.getFreshQueries()).toBe(1);
     expect(h.getQueryCalls()).toBe(2);
   });
 
@@ -162,7 +158,7 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
       environmentId: h.environmentId,
       fresh: true,
     });
-    expect(h.getFreshCommandCalls()).toBe(0);
+    expect(h.getFreshQueries()).toBe(0);
     expect(h.getQueryCalls()).toBe(0);
   });
 
@@ -181,7 +177,8 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
 
     await vi.advanceTimersByTimeAsync(0);
     expect(h.getQueryCalls()).toBe(1);
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.getFreshQueries()).toBe(2);
     expect(h.getQueryCalls()).toBe(2);
 
     poller.setOpen(false);
@@ -189,6 +186,7 @@ describe("refreshFleetResources & startFleetResourcesPolling", () => {
     expect(h.getQueryCalls()).toBe(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.getQueryCalls()).toBe(3);
+    expect(h.getFreshQueries()).toBe(2);
     poller.setOpen(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(h.getQueryCalls()).toBe(4);
