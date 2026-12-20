@@ -201,12 +201,22 @@ it("sorts waiting groups by size then name and keeps each distinct stop", () => 
   ]);
 });
 
+const decodeLegacyItem = Schema.decodeUnknownSync(
+  Schema.Struct({
+    id: Schema.String,
+    projectId: Schema.String,
+    statusId: Schema.String,
+    text: Schema.String,
+    kind: Schema.String,
+    updatedAt: QuietSummaryItem.fields.updatedAt,
+  }),
+);
+const decodeItem = Schema.decodeUnknownSync(QuietSummaryItem);
+
 it("round trips explicit stops through a pre-title reader without double prefixes", () => {
-  const { id, projectId, statusId, text, kind, updatedAt } = QuietSummaryItem.fields;
-  const legacy = Schema.Struct({ id, projectId, statusId, text, kind, updatedAt });
   for (const signal of ["risk", "hold"]) {
     const label = signal === "risk" ? "Risk · Review" : "Hold · Review";
-    const old = Schema.decodeUnknownSync(legacy)({
+    const old = decodeLegacyItem({
       id: "i",
       projectId: "p",
       statusId: "s",
@@ -216,7 +226,7 @@ it("round trips explicit stops through a pre-title reader without double prefixe
       updatedAt: "2026-12-20T00:00:00Z",
     });
     expect(old).not.toHaveProperty("title");
-    const decoded = Schema.decodeUnknownSync(QuietSummaryItem)(old);
+    const decoded = decodeItem(old);
     expect(quietRevisionText(decoded)).toBe(label);
     expect(quietItemLabel(decoded)).toBe(label);
     expect(quietRevisionText({ ...decoded, text: "Review" })).toBe(label);
