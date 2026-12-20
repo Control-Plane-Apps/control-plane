@@ -23,6 +23,7 @@ export const PlacedManagerOperation = Schema.Union([
       threadId: ThreadId,
       message: TrimmedNonEmptyString,
       replyPath: Schema.Array(ThreadId),
+      adoptedMessageId: Schema.optional(TrimmedNonEmptyString),
     }),
   }),
 ]);

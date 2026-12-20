@@ -34,6 +34,9 @@ import { completedAssignment, recoveredDelivery } from "../orchestration/managed
 import {
   agentPushId,
   answerPrefix,
+  assignmentAnswer,
+  resumeAssignment,
+  relayedReportId,
   agentSendId,
   isContinuation,
   isFollowUp,
@@ -206,17 +209,37 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       if (observed && !repeated) return yield* denied;
       const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
       const prefix = agentPushId(target.threadId, "");
+      const flight = manager?.inFlight;
+      // A later report can have the same path. Do not adopt it for a delayed RPC.
+      if (target.adoptedMessageId && target.adoptedMessageId !== flight?.messageId)
+        return yield* denied;
+      const relay = flight && relayedReportId(caller.id, target.threadId, flight.messageId);
+      const report = relay ?? flight?.messageId;
       const result = manager?.resultReceipts?.find(
         (id) =>
           id.startsWith(prefix) &&
-          manager.inFlight?.messageId ===
-            `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
+          report === `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
       );
       const assignment = result?.slice(prefix.length);
-      const answer =
-        !!manager?.inFlight &&
-        target.message.startsWith(answerPrefix) &&
-        managerReport(manager, manager.inFlight.messageId) === target.threadId;
+      const bound = !!manager && !!report && managerReport(manager, report) === target.threadId;
+      const answer = bound && target.message.startsWith(answerPrefix);
+      if (
+        relay &&
+        (!answer ||
+          !flight ||
+          !target.adoptedMessageId ||
+          !flight.baselineTurnId ||
+          target.replyPath.at(-2) !== input.creatorThreadId ||
+          target.replyPath.at(-3) !== caller.id ||
+          !manager?.peerReceipts?.some(
+            (r) =>
+              r.messageId === flight.messageId &&
+              r.senderThreadId === input.creatorThreadId &&
+              r.refusal === undefined &&
+              r.text.startsWith(answerPrefix),
+          ))
+      )
+        return yield* denied;
       const managerRecovered =
         manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
       const adopted = manager?.inFlight?.replyPath;
@@ -234,11 +257,19 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           !manager ||
           !isActivePlacement(manager) ||
           manager.queuedSends.length ||
+          flight?.noResult ||
+          flight?.answeredPeerMessageId ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
-          target.replyPath.at(-2) !== target.threadId ||
-          target.replyPath.at(-3) !== caller.id)
+          target.replyPath.at(relay ? -4 : -2) !== target.threadId ||
+          target.replyPath.at(relay ? -5 : -3) !== caller.id)
       )
         return yield* denied;
+      // Without a recovered delivery, a bounded observation on a verified report
+      // is information only. Never turn it into a new assignment or a resume.
+      const observation =
+        observed && bound && !!target.adoptedMessageId && !relay && !managerRecovered;
+      const observationText = () =>
+        assignmentAnswer(target.message.slice(resumeAssignment.length).trim());
       const record = Option.getOrNull(yield* remote.get(target.threadId));
       const thread = Option.getOrNull(yield* snapshots.getThreadShellById(target.threadId));
       if (record) {
@@ -264,10 +295,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
         )
           return yield* denied;
+        const inform = observation && record.recoveredRequestId !== assignment;
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
           if (
-            (!answer && !managerRecovered && record.recoveredRequestId !== assignment) ||
+            (!answer && !inform && !managerRecovered && record.recoveredRequestId !== assignment) ||
             !prior ||
             prior.threadId !== record.threadId ||
             prior.machineId !== record.machineId ||
@@ -291,14 +323,14 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             return yield* denied;
         }
         const delivery = {
-          text: target.message,
+          text: inform ? observationText() : target.message,
           sender: { id: caller.id, title: caller.title },
           replyTo: caller.id,
           replyPath: target.replyPath,
           runtimeMode: record.runtimeMode,
           receiptId: result ?? request.requestId,
           ...(result && worker.latestTurn ? { revisionOf: worker.latestTurn.turnId } : {}),
-          ...(answer ? { peer: true } : {}),
+          ...(answer || inform ? { peer: true } : {}),
           managedOneOff: true,
         };
         const { queued } = yield* remote.send(record, delivery);
@@ -317,14 +349,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
       );
       const idle = isDeliveryIdle(thread.session, pending, createdAt);
+      const recovered =
+        managerRecovered ||
+        (assignment && !answer && (yield* recoveredDelivery(sql, thread.id, assignment)));
+      const inform = observation && !recovered;
       if (
         assignment &&
         (pending ||
           !idle ||
           (result && manager?.resultPlacements?.[result]) ||
-          (!answer &&
-            !managerRecovered &&
-            !(yield* recoveredDelivery(sql, thread.id, assignment))) ||
+          (!answer && !inform && !recovered) ||
           !(yield* completedAssignment(sql, caller.id, thread, assignment)))
       )
         return yield* denied;
@@ -335,14 +369,14 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         : `agent-message:${thread.id}:${request.requestId}`;
       const message = {
         messageId: MessageId.make(id),
-        text: target.message,
+        text: inform ? observationText() : target.message,
         attachments: [],
         source: {
           kind: "agent" as const,
           threadId: caller.id,
           threadTitle: caller.title,
           replyPath: target.replyPath,
-          ...(!answer ? { replyTo: caller.id } : {}),
+          ...(!answer && !inform ? { replyTo: caller.id } : {}),
         },
       };
       const base = {
@@ -350,7 +384,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         threadId: thread.id,
         createdAt,
       };
-      yield* engine.dispatch(
+      const dispatch = engine.dispatch(
         queued
           ? { ...base, type: "thread.message.user.append", message }
           : {
@@ -361,6 +395,15 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
               interactionMode: thread.interactionMode,
             },
       );
+      if (answer || inform) {
+        yield* dispatch.pipe(
+          Effect.provideService(PlacedManagerAuthority, {
+            validate: authority.validate.pipe(
+              Effect.map((validated) => ({ ...validated, answerCommand: base.commandId })),
+            ),
+          }),
+        );
+      } else yield* dispatch;
       return { threadId: thread.id, threadTitle: thread.title, queued };
     });
     return runManagerOperation(handlers, input.operation, send).pipe(
