@@ -21,7 +21,7 @@ import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import * as Option from "effect/Option";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
-import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import {
   MemoryRemoteAgentStore,
   makeFakePeer,
@@ -726,6 +726,9 @@ for (const { manager, answered } of [
 for (const variant of [
   "direct",
   "bridge finishing",
+  "follow-up",
+  "follow-up stale",
+  "follow-up implicit",
   "child",
   "ABA",
   "recreated",
@@ -746,6 +749,8 @@ for (const variant of [
     const delayed =
       variant !== "bridge finishing" &&
       variant !== "direct" &&
+      variant !== "follow-up" &&
+      variant !== "follow-up implicit" &&
       !child &&
       variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
@@ -771,7 +776,7 @@ for (const variant of [
       yield* f.createThread(reviewer, "Reviewer", { createdBy: COORDINATOR });
       const reporter = A("child");
       const receipt = agentPushId(reporter, "work");
-      const request = M(
+      let request = M(
         child
           ? `cp-remote-send:${manager}:result:${encodeURIComponent(receipt)}`
           : "cp-agent-message:coordinator:r1",
@@ -876,6 +881,23 @@ for (const variant of [
       if (variant === "no metadata") yield* store.put({ ...initial, firstMessageAccepted: false });
       yield* write("initial");
       if (variant === "no metadata") yield* store.put(initial);
+      if (variant.startsWith("follow-up")) {
+        const idle = { ...initial, inFlight: null, lastPhase: "completed" as const };
+        yield* store.put(idle);
+        peer.threads.set(manager, makePeerThread(manager, { createdAt: NOW, pinnedAt: NOW }));
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          yield* remote.send(idle, {
+            sender: { id: COORDINATOR, title: "Coordinator" },
+            replyTo: COORDINATOR,
+            ...(variant === "follow-up implicit" ? {} : { replyPath }),
+            text: "Review",
+            runtimeMode: idle.runtimeMode,
+          });
+        }).pipe(Effect.provide(RemoteAgentsLive));
+        request = M(Option.getOrThrow(yield* store.get(manager)).inFlight!.messageId);
+        if (variant === "follow-up stale") yield* write("edit", true);
+      }
       if (variant === "ambiguous linked")
         yield* core.set(
           { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
@@ -918,7 +940,11 @@ for (const variant of [
           {
             ...common,
             id: request,
-            source: { kind: "agent", threadId: child ? reporter : COORDINATOR, replyPath },
+            source: {
+              kind: "agent",
+              threadId: child ? reporter : COORDINATOR,
+              ...(variant === "follow-up implicit" ? {} : { replyPath }),
+            },
             role: "user",
             text: "Review",
           },
@@ -979,7 +1005,11 @@ for (const variant of [
       const before = yield* core.list(PROJECT);
       assert.deepStrictEqual(before.statuses.find((r) => r.id === "work")?.agents, [
         manager,
-        variant === "before append" || variant === "after append edit" ? reviewer : writer,
+        variant === "before append" ||
+        variant === "after append edit" ||
+        variant === "follow-up stale"
+          ? reviewer
+          : writer,
       ]);
       if (delayed) {
         assert.include(
@@ -1014,6 +1044,15 @@ for (const variant of [
         { lastPhase: "waiting_for_approval" as const },
         { firstMessageAccepted: false },
         { firstMessageId: "another" },
+        ...(variant.startsWith("follow-up")
+          ? [
+              { statusFollowUp: null },
+              { statusFollowUp: { ...original.statusFollowUp!, requestId: "unrelated" } },
+              { statusFollowUp: { ...original.statusFollowUp!, assignment: "changed" } },
+              { statusFollowUp: { ...original.statusFollowUp!, coordinator: reviewer } },
+              { statusFollowUp: { ...original.statusFollowUp!, replyPath: [writer, COORDINATOR] } },
+            ]
+          : []),
         ...(child
           ? [
               { resultReceipts: [] },
