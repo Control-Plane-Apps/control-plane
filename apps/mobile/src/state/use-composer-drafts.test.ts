@@ -2120,6 +2120,7 @@ describe("mobile composer drafts", () => {
     const draft: ComposerDraft = {
       text: "send this",
       quietRevision: 7,
+      runtimeMode: "full-access",
       attachments: [],
       importedShareIds: ["share-1"],
       modelSelection: {
@@ -2134,13 +2135,25 @@ describe("mobile composer drafts", () => {
       },
     };
 
-    expect(clearComposerDraftContentState({ [draftKey]: draft }, draftKey)).toEqual({
-      [draftKey]: {
-        modelSelection: draft.modelSelection,
-        workspaceSelection: draft.workspaceSelection,
-        text: "",
-        attachments: [],
-      },
+    appAtomRegistry.set(composerDraftsAtom, { [draftKey]: draft });
+    clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
+    const retained = {
+      modelSelection: draft.modelSelection,
+      runtimeMode: draft.runtimeMode,
+      workspaceSelection: draft.workspaceSelection,
+      attachments: [],
+    };
+    expect(appAtomRegistry.get(composerDraftsAtom)[draftKey]).toStrictEqual({
+      ...retained,
+      text: "",
+    });
+
+    setComposerDraftText(draftKey, "yes to 1", 9);
+    setComposerDraftText(draftKey, "yes to 1 and 2", 10);
+    expect(getComposerDraftSnapshot(draftKey)).toMatchObject({
+      ...retained,
+      text: "yes to 1 and 2",
+      quietRevision: 9,
     });
   });
 
