@@ -31,6 +31,7 @@ export interface QuietSync {
   reconnect?: boolean;
   resume?: boolean;
   assistantRoutes?: ReadonlySet<string>;
+  unavailableRoute?: (environmentId: string, projectId: string) => boolean;
   requested?: boolean;
   offline?: boolean;
   milestone?: boolean;
@@ -52,6 +53,7 @@ export interface QuietHandoff {
 
 interface Round {
   assistant?: boolean;
+  suspended?: readonly QuietRevision[];
   handoffs: Record<string, QuietHandoff>;
   answered: Record<string, string>;
   state: QuietThreadState;
@@ -255,7 +257,26 @@ export class QuietThreadEngine {
         [...h.items, ...h.decisions].every((row) =>
           routes.has(JSON.stringify([row.environmentId, row.projectId, row.coordinatorThreadId])),
         );
-      if (routes) round.assistant = true;
+      // Hide whole revisions while a peer cannot be checked. Re-numbering the
+      // surviving questions would silently change what a numbered reply means.
+      const recoverable = (h: QuietRevision) =>
+        routes &&
+        [...h.items, ...h.decisions].every(
+          (row) =>
+            routes.has(
+              JSON.stringify([row.environmentId, row.projectId, row.coordinatorThreadId]),
+            ) ||
+            (row.environmentId && input.unavailableRoute?.(row.environmentId, row.projectId)),
+        );
+      const suspended = round.suspended ?? [];
+      const restored = routes ? suspended.filter(permitted) : [];
+      if (routes) {
+        round.assistant = true;
+        round.suspended = [...suspended, ...previous.history, revisionOf(previous)]
+          .filter((h) => !permitted(h) && recoverable(h))
+          .sort((a, b) => a.revision - b.revision)
+          .slice(-10);
+      }
       // Generic agent activity carries no trustworthy Project identity. Keep
       // timing and turn classification, never mirror an unscoped result.
       const scopedActivity = (event: QuietActivity): QuietActivity =>
@@ -393,7 +414,8 @@ export class QuietThreadEngine {
       const due = Object.values(pending).some((at) => at <= now);
       if (
         round.offlineSince === null &&
-        (!permitted(previous) ||
+        (restored.length > 0 ||
+          !permitted(previous) ||
           !previous.history.every(permitted) ||
           resumed ||
           due ||
@@ -402,6 +424,7 @@ export class QuietThreadEngine {
           input.milestone)
       ) {
         const changed =
+          restored.length > 0 ||
           (routes && !previous.history.every(permitted)) ||
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
@@ -424,7 +447,10 @@ export class QuietThreadEngine {
             alertIds,
             // Never renumber a frozen reply by filtering individual questions.
             history: previous.revision
-              ? [...previous.history.slice(-9), revisionOf(previous)].filter(permitted)
+              ? [...restored, ...previous.history, revisionOf(previous)]
+                  .filter(permitted)
+                  .sort((a, b) => a.revision - b.revision)
+                  .slice(-10)
               : [],
           };
           this.store.snapshot(threadId, revision, { ...round.state, history: [], activity: [] });

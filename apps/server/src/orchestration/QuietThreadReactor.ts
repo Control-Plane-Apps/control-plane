@@ -34,6 +34,8 @@ function relevant(event: OrchestrationEvent) {
     case "project.meta-updated":
     case "project.created":
     case "project.deleted":
+    case "thread.turn-interrupt-requested":
+    case "thread.turn-diff-completed":
     case "thread.session-set":
     case "thread.archived":
     case "thread.unarchived":
@@ -92,6 +94,7 @@ export const layer = Layer.effect(
       );
       const self = yield* environment.getDescriptor;
       let linked: AssistantStatusBoard[] = [];
+      let validated = new Set<string>();
       let assistantActive = false;
       let linkedGeneration = 0;
       // Network reads must never stall a local hold or a settings revocation.
@@ -104,7 +107,19 @@ export const layer = Layer.effect(
           ? assistantBoards(result.value).filter((b) => b.environmentId !== self.environmentId)
           : [];
         if (generation !== linkedGeneration || !assistantActive) return;
-        if (!NodeUtil.isDeepStrictEqual(next, linked)) {
+        const online = new Set<string>();
+        if (Option.isSome(result) && result.value.boards) {
+          for (const machine of result.value.machines)
+            if (machine.state === "online" && machine.environmentId !== self.environmentId)
+              online.add(machine.environmentId);
+          for (const board of result.value.boards)
+            if (board.stale) online.delete(board.environmentId);
+        }
+        if (
+          !NodeUtil.isDeepStrictEqual(next, linked) ||
+          !NodeUtil.isDeepStrictEqual(online, validated)
+        ) {
+          validated = online;
           linked = next;
           yield* Queue.offer(queue, "refresh");
         }
@@ -123,9 +138,15 @@ export const layer = Layer.effect(
         );
         const wasActive = assistantActive;
         assistantActive = projects.some((p) => p.assistant?.scope === "global");
-        if (!assistantActive) linked = [];
+        if (!assistantActive) {
+          linked = [];
+          validated.clear();
+          linkedGeneration++;
+        }
         if (!wasActive && assistantActive) yield* Effect.forkScoped(refreshLinked);
-        const access = (yield* settings.getSettings).assistant;
+        const { assistant: access, agentPlacement } = yield* settings.getSettings;
+        const configured = new Set(Object.keys(agentPlacement.machines));
+
         const changed = new Set<string>();
         const dirty = new Set<string>();
         const reconnect = events.some(
@@ -164,7 +185,12 @@ export const layer = Layer.effect(
           )
             continue;
           const at = event.occurredAt;
-          if (event.type === "thread.session-set" || event.type === "thread.activity-appended")
+          if (
+            event.type === "thread.session-set" ||
+            event.type === "thread.turn-interrupt-requested" ||
+            event.type === "thread.turn-diff-completed" ||
+            event.type === "thread.activity-appended"
+          )
             sessions.add(event.payload.threadId);
           if (event.type === "thread.activity-appended") {
             const receipt = event.payload.activity;
@@ -286,16 +312,19 @@ export const layer = Layer.effect(
               AND pending_message_id IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
               ORDER BY requested_at`;
               for (const row of rows) delivery.set(row.id, row.state);
-              const receipts = yield* sql<{ id: string; kind: string }>`
-              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,kind
-              FROM projection_thread_activities WHERE thread_id=${threadId}
+              const receipts = yield* sql<{ id: string; kind: string; turn_state: string | null }>`
+              SELECT coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId')) AS id,a.kind,t.state AS turn_state
+              FROM projection_thread_activities a
+              LEFT JOIN projection_turns t ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
+              WHERE a.thread_id=${threadId}
               AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
               AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
                 IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
-              ORDER BY rowid`;
+              ORDER BY a.rowid`;
               for (const row of receipts) {
                 if (row.kind === "provider.user-steer.accepted") {
-                  delivery.set(row.id, "running");
+                  // The request joins an existing turn and is never its pending_message_id.
+                  delivery.set(row.id, row.turn_state ?? "pending");
                   continue;
                 }
                 const prior = delivery.get(row.id);
@@ -315,7 +344,11 @@ export const layer = Layer.effect(
                     statuses: b.assistant!.statuses ?? [],
                     failedAnswerIds: failedAnswers.get(b.assistant!.coordinatorThreadId) ?? [],
                   })),
-                  ...linked.filter((b) => isProjectInAssistantReach(access, b.projectId)),
+                  ...linked.filter(
+                    (b) =>
+                      configured.has(b.environmentId) &&
+                      isProjectInAssistantReach(access, b.projectId),
+                  ),
                 ]
               : [];
             const outcome = quietStatus(
@@ -340,6 +373,13 @@ export const layer = Layer.effect(
               resume: true,
               ...(global
                 ? {
+                    // A missing response is inconclusive. Only a successful overview,
+                    // an unlink or a settings change can withdraw a frozen route.
+                    unavailableRoute: (environmentId: string, projectId: string) =>
+                      environmentId !== self.environmentId &&
+                      configured.has(environmentId) &&
+                      !validated.has(environmentId) &&
+                      isProjectInAssistantReach(access, projectId),
                     assistantRoutes: new Set(
                       shared.map((b) =>
                         JSON.stringify([b.environmentId, b.projectId, b.coordinatorThreadId]),

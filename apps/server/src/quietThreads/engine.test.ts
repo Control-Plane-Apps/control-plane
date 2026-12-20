@@ -296,3 +296,49 @@ it("defers one failing thread without blocking a different due thread", () => {
   now = 31000;
   expect(engine.sync("first").revision).toBe(1);
 });
+
+it("keeps mixed frozen revisions private across restart until every route is validated", () => {
+  let engine = start();
+  const a = { ...decision("a"), environmentId: "remote", coordinatorThreadId: "owner" };
+  const b = { ...decision("b"), environmentId: "local", coordinatorThreadId: "owner" };
+  const sync = (available: boolean, revoked = false) => {
+    const decisions = available ? [b, a] : [b];
+    return engine.sync("assistant", {
+      decisions,
+      assistantRoutes: new Set(
+        decisions.map((d) => JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId])),
+      ),
+      unavailableRoute: (id) => id === "remote" && !revoked,
+    });
+  };
+  engine.reconcile(
+    "assistant",
+    {
+      revision: 4,
+      readRevision: 2,
+      updatedAt: iso(0),
+      activeCount: 0,
+      activity: [],
+      items: [],
+      decisions: [a, b],
+      alertIds: [],
+      history: [{ revision: 3, updatedAt: iso(0), items: [], decisions: [b, a] }],
+    },
+    true,
+  );
+  const hidden = sync(false);
+  expect(hidden.decisions).toEqual([b]);
+  expect(hidden.history).toEqual([]);
+  expect(engine.decisionAt("assistant", 4, 1)).toBeUndefined();
+  engine = new QuietThreadEngine(db, () => now);
+  expect(sync(false)).toEqual(hidden);
+  const back = sync(true);
+  expect(back.history.find((h) => h.revision === 4)?.decisions).toEqual([a, b]);
+  expect(engine.decisionAt("assistant", 4, 1)).toEqual(a);
+  expect(engine.decisionAt("assistant", 3, 1)).toEqual(b);
+  sync(false);
+  sync(false, true);
+  sync(true);
+  expect(engine.read("assistant", 4)).toBeUndefined();
+  expect(engine.read("assistant", 3)).toBeUndefined();
+});
