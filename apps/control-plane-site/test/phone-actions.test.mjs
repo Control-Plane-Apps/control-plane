@@ -14,16 +14,14 @@ NodeTest.test("phone download controls share one row and height on narrow screen
     ]),
   );
   const actions = rules.get(".actions");
-  const pill = rules.get(".actions .primary");
+  const pills = rules.get(".actions .primary,\n  .actions .iphone");
   NodeAssert.match(actions, /display:\s*grid;/);
-  NodeAssert.match(actions, /grid-template-columns:\s*auto minmax\(0, 1fr\);/);
+  NodeAssert.match(actions, /grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/);
   NodeAssert.match(rules.get(".free"), /grid-column:\s*1 \/ -1;/);
-  NodeAssert.match(pill, /min-width:\s*0;/);
-  NodeAssert.match(pill, /white-space:\s*nowrap;/);
+  NodeAssert.match(pills, /min-width:\s*0;/);
+  NodeAssert.match(pills, /white-space:\s*nowrap;/);
   NodeAssert.match(actions, /--action-height:\s*48px;/);
-  for (const rule of [pill, rules.get(".badge img")]) {
-    NodeAssert.match(rule, /height:\s*var\(--action-height\);/);
-  }
+  NodeAssert.match(pills, /height:\s*var\(--action-height\);/);
 });
 
 NodeTest.test("the short Mac label preserves the full accessible download name", () => {
@@ -41,6 +39,15 @@ NodeTest.test("the short Mac label preserves the full accessible download name",
     css,
     /@container\s*\(width < \d+px\)\s*\{\s*\.download-full\s*\{\s*display:\s*none;\s*\}\s*\.download-short\s*\{\s*display:\s*inline;/,
   );
+});
+
+NodeTest.test("the iPhone button names the app in full and opens the App Store", () => {
+  const html = NodeFS.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const link = html.match(/<a\b[^>]*class="button iphone"[^>]*>[\s\S]*?<\/a>/)?.[0];
+  NodeAssert.ok(link);
+  NodeAssert.match(link, /href="https:\/\/apps\.apple\.com\/us\/app\/[^"]+\/id6814526611"/);
+  NodeAssert.match(link, /aria-label="Get the iPhone app"/);
+  NodeAssert.match(link, /<span class="download-full">Get the iPhone app<\/span>/);
 });
 
 NodeTest.test("the rule heading keeps its second sentence on a separate, unbroken line", () => {

@@ -138,10 +138,12 @@ h2 {
   background: var(--ink);
   color: var(--on-primary);
 }
-.button.secondary {
+.button.secondary,
+.button.iphone {
   box-shadow: inset 0 0 0 1px var(--line);
 }
-.button.secondary:hover {
+.button.secondary:hover,
+.button.iphone:hover {
   background: var(--surface);
 }
 .download-short {
@@ -152,12 +154,6 @@ h2 {
 }
 .button.primary:hover {
   opacity: 0.88;
-}
-/* Apple's badge stays unaltered; the .actions gap keeps its clear space. */
-.badge img {
-  display: block;
-  width: 144px;
-  height: 48px;
 }
 .free {
   margin-left: 6px;
@@ -671,28 +667,32 @@ footer nav a {
     --action-height: 48px;
     container-type: inline-size;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
-  .badge {
-    order: -1;
-  }
-  .badge img {
-    height: var(--action-height);
-  }
-  .actions .primary {
+  .actions .primary,
+  .actions .iphone {
     min-width: 0;
     height: var(--action-height);
     justify-content: center;
-    padding: 0 12px;
+    padding: 0 8px;
     font-size: 15px;
     white-space: nowrap;
-    background: var(--surface);
-    color: var(--ink);
-    box-shadow: inset 0 0 0 1px var(--line);
   }
-  /* Badge, gap, pill padding and the full 15px label need 310px together. */
-  @container (width < 310px) {
+  /* A phone can open the App Store but not a Mac download, so that leads. */
+  .actions .iphone {
+    order: -1;
+    background: var(--ink);
+    box-shadow: none;
+    color: var(--on-primary);
+  }
+  .actions .primary {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--ink);
+  }
+  /* Two full 15px labels with their padding and the gap need 318px. */
+  @container (width < 318px) {
     .download-full {
       display: none;
     }
