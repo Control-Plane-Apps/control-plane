@@ -97,6 +97,7 @@ export const layer = Layer.effect(
         const due = new Set(engine.due());
         const activity = new Map<ThreadId, QuietActivity[]>();
         const requested = new Set<string>();
+        const sessions = new Set<string>();
         const add = (threadId: ThreadId, item: QuietActivity) => {
           const list = activity.get(threadId) ?? [];
           list.push(item);
@@ -115,6 +116,7 @@ export const layer = Layer.effect(
           )
             continue;
           const at = event.occurredAt;
+          if (event.type === "thread.session-set") sessions.add(event.payload.threadId);
           if (event.type === "thread.message-sent") {
             const { threadId, messageId, source, text } = event.payload;
             if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
@@ -181,6 +183,10 @@ export const layer = Layer.effect(
             activeCounts.get(threadId) === activeCount &&
             !due.has(threadId) &&
             !activity.has(threadId) &&
+            !(
+              sessions.has(threadId) &&
+              p.assistant?.statuses?.some((s) => s.decision?.answerMessageId)
+            ) &&
             !requested.has(threadId) &&
             !boards.some((board) => dirty.has(board.id))
           )
@@ -194,7 +200,22 @@ export const layer = Layer.effect(
           // Keep a newly completed item through the coalescing window, even
           // when unrelated events arrive before its publication deadline.
           for (const id of pendingFinishes.get(threadId) ?? []) visible.add(id);
-          const outcome = quietStatus(boards, global, visible, changed);
+          const answers =
+            p.assistant?.statuses?.flatMap((row) =>
+              row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+            ) ?? [];
+          const delivery = new Map<string, string>();
+          if (!global && answers.length) {
+            const rows = yield* sql<{
+              id: string;
+              state: string;
+            }>`SELECT pending_message_id AS id,state
+              FROM projection_turns WHERE thread_id=${threadId}
+              AND pending_message_id IN (SELECT value FROM json_each(${JSON.stringify(answers)}))
+              ORDER BY requested_at`;
+            for (const row of rows) delivery.set(row.id, row.state);
+          }
+          const outcome = quietStatus(boards, global, visible, changed, delivery);
           pendingFinishes.set(
             threadId,
             outcome.items.filter((i) => i.kind === "done").map((i) => i.id),

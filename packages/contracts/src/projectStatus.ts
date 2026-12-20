@@ -4,7 +4,13 @@ import { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
 import { TaskId } from "./taskId.ts";
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
 
-import { EnvironmentId, IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  MessageId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 
 // Fork-owned. A Project's Status board: one record per workstream, written by
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
@@ -109,6 +115,8 @@ export const ProjectStatusDecision = Schema.Struct({
   autoAccept: Schema.optional(Schema.Struct({ openedAt: IsoDateTime, enabledAt: IsoDateTime })),
   /** The user replied to this workstream; its deadline no longer fires. */
   answeredAt: Schema.optional(IsoDateTime),
+  /** Bind delivery evidence to the exact answer, never an unrelated later turn. */
+  answerMessageId: Schema.optionalKey(MessageId),
   /** The verified Assistant machine that forwarded this user answer. */
   answerSource: Schema.optional(OrchestrationRemoteUserMessageSource),
   /**

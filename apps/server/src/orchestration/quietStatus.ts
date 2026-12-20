@@ -5,6 +5,7 @@ import {
   isStatusBoardVisible,
   isStatusNeedingUser,
   statusKindOf,
+  statusRemoteAgentOfflineAt,
   type OrchestrationProjectShell,
   type QuietDecision,
   type QuietSummaryItem,
@@ -16,8 +17,10 @@ export function quietStatus(
   global: boolean,
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
+  delivery: ReadonlyMap<string, string> = new Map(),
 ) {
   const decisions: QuietDecision[] = [];
+  const checkpoints = [];
   const items: QuietSummaryItem[] = [];
   for (const project of boards) {
     const projectId = project.id;
@@ -26,6 +29,22 @@ export function quietStatus(
       const statusId = row.id;
       const id = JSON.stringify([projectId, statusId]);
       const kind = statusKindOf(row);
+      if (!global && kind === "in-progress") {
+        for (const agent of row.remoteAgents ?? []) {
+          const due = statusRemoteAgentOfflineAt(agent);
+          if (due === null || !agent.lastActivityAt) continue;
+          checkpoints.push({
+            projectId,
+            statusId,
+            owner: agent.title || row.title,
+            due,
+            nextCheck: "when the linked machine reconnects",
+            lastConfirmed: agent.lastActivityAt,
+            disconnected: due <= Date.now(),
+          });
+          break;
+        }
+      }
       const d = row.decision;
       if (d && isStatusBoardVisible(row) && isStatusNeedingUser(row)) {
         decisions.push({
@@ -39,6 +58,33 @@ export function quietStatus(
           ...(d.answer ? { answer: d.answer } : {}),
           ...(d.why ? { why: d.why } : {}),
           ...(d.deadline ? { deadline: d.deadline } : {}),
+        });
+        continue;
+      }
+      if (kind === "decide" && d?.answeredAt && d.answerMessageId && !global) {
+        const state = delivery.get(d.answerMessageId);
+        const failed = state === "error" || state === "interrupted";
+        const delivered = state === "running" || state === "completed";
+        const label = failed
+          ? "Delivery interrupted. Check the coordinator before retrying."
+          : delivered
+            ? "Delivered to the coordinator. Verification pending."
+            : state === "pending"
+              ? "Queued for the coordinator."
+              : "Answer received.";
+        items.push({
+          id: "handoff:" + id,
+          projectId,
+          statusId,
+          kind: failed
+            ? "failed"
+            : delivered
+              ? "delivered"
+              : state === "pending"
+                ? "queued"
+                : "received",
+          text: row.title + ": " + label,
+          updatedAt: d.answeredAt,
         });
         continue;
       }
@@ -58,7 +104,7 @@ export function quietStatus(
       });
     }
   }
-  return { decisions, items, blockingIds: decisions.map((d) => d.id) };
+  return { checkpoints, decisions, items, blockingIds: decisions.map((d) => d.id) };
 }
 
 /** Interpret only an explicit numbered answer attached to the draft's revision.

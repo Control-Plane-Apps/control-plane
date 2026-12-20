@@ -2169,6 +2169,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         for (const text of numbered?.replies ?? [command.message.text]) {
           statusReplies.push(
             ...(yield* statusReplyEvents(readModel, {
+              messageId: command.message.messageId,
               threadId: command.threadId,
               text,
               source: command.message.source,
@@ -2237,6 +2238,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       const statusReplies = yield* statusReplyEvents(readModel, {
+        messageId: command.message.messageId,
         threadId: command.threadId,
         text: command.message.text,
         source: command.message.source,

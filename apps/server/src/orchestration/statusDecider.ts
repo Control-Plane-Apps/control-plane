@@ -41,6 +41,7 @@ import {
   parseStatusReply,
   isStatusRecommendationBody,
   type ThreadId,
+  type MessageId,
 } from "@t3tools/contracts";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -631,6 +632,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   readModel: OrchestrationReadModel,
   input: {
     readonly threadId: ThreadId;
+    readonly messageId: MessageId;
     readonly text: string;
     readonly source?: OrchestrationMessageSource | undefined;
     readonly commandId: OrchestrationCommand["commandId"];
@@ -698,6 +700,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
           decision: {
             ...decision,
             answeredAt: input.createdAt,
+            answerMessageId: input.messageId,
             ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
             // The one-tap answer (or a notification's) sends exactly this body;
             // anything else is the user's own words.

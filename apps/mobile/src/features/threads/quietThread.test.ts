@@ -113,7 +113,11 @@ describe("quiet thread projection", () => {
     expect(quietConversation({ ...raw, messages }, state).messages).toEqual(messages);
   });
   it("keeps scheduled prompts, intervention requests and errors when an old agent turn rolls out of the activity window", () => {
-    const source = { kind: "agent" as const, threadId: ThreadId.make("worker") };
+    const source = {
+      kind: "agent" as const,
+      quietOrigin: true as const,
+      threadId: ThreadId.make("worker"),
+    };
     const scheduled = {
       ...message("scheduled", "user"),
       source: { ...source, scheduleId: "daily" },
