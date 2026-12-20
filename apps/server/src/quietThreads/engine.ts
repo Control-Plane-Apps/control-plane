@@ -22,6 +22,7 @@ export interface QuietCheckpoint {
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
+  answerReceipts?: QuietThreadState["answerReceipts"];
   activity?: readonly QuietActivity[];
   activeCount?: number;
   items?: readonly QuietSummaryItem[];
@@ -330,7 +331,11 @@ export class QuietThreadEngine {
       }
       round.state = {
         ...previous,
-        ...(routes ? { alertIds: [] } : {}),
+        ...(routes
+          ? { alertIds: [], answerReceipts: [] }
+          : fresh && input.answerReceipts
+            ? { answerReceipts: input.answerReceipts }
+            : {}),
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };

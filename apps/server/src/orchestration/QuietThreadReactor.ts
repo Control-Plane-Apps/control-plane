@@ -8,6 +8,7 @@ import {
   isProjectInAssistantReach,
   type OrchestrationEvent,
   type QuietActivity,
+  type ProjectStatus,
   type AssistantStatusBoard,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -28,7 +29,7 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { assistantBoards, quietStatus } from "./quietStatus.ts";
+import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -176,9 +177,15 @@ export const layer = Layer.effect(
           list.push(item);
           activity.set(threadId, list);
         };
+        const answered = new Map<string, ProjectStatus[]>();
         for (const event of events) {
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
+            if (event.payload.status?.decision?.answerMessageId) {
+              const rows = answered.get(event.payload.projectId) ?? [];
+              rows.push(event.payload.status);
+              answered.set(event.payload.projectId, rows);
+            }
             dirty.add(event.payload.projectId);
             changed.add(encodeJson([event.payload.projectId, event.payload.statusId]));
             continue;
@@ -302,10 +309,18 @@ export const layer = Layer.effect(
             // Keep a newly completed item through the coalescing window, even
             // when unrelated events arrive before its publication deadline.
             for (const item of pending) if (item.kind === "done") visible.add(item.id);
-            const answers =
-              p.assistant?.statuses?.flatMap((row) =>
-                row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
-              ) ?? [];
+            const statuses = [...(answered.get(p.id) ?? []), ...(p.assistant?.statuses ?? [])];
+            const prior = previous?.answerReceipts ?? [];
+            const answers = [
+              ...new Set([
+                ...prior
+                  .filter((r) => r.stage === "received" || r.stage === "queued")
+                  .map((r) => r.messageId),
+                ...statuses.flatMap((row) =>
+                  row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+                ),
+              ]),
+            ];
             const delivery = new Map<string, string>();
             if (!global && answers.length) {
               const answerIdsJson = encodeJson(answers);
@@ -334,7 +349,7 @@ export const layer = Layer.effect(
                 }
                 const prior = delivery.get(row.id);
                 if (prior !== "completed" && prior !== "running" && prior !== "corrected")
-                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "error");
+                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "dropped");
               }
             }
             const shared = global
@@ -365,10 +380,11 @@ export const layer = Layer.effect(
               delivery,
               now(),
             );
+            const receipts = global
+              ? []
+              : answerReceipts(p.id, threadId, prior, statuses, delivery);
             if (!global) {
-              const failed = outcome.items.flatMap((item) =>
-                item.kind === "failed" && item.answerMessageId ? [item.answerMessageId] : [],
-              );
+              const failed = receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []));
               if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
                 failedAnswers.set(threadId, failed);
                 dirty.add(p.id);
@@ -376,6 +392,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
+              answerReceipts: receipts,
               resume: true,
               ...(global
                 ? {

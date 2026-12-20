@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import {
+  answerReceipts,
   assistantBoards,
   assistantCorrections,
   holdAssistantAnswers,
@@ -102,21 +103,26 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(assistantCorrections(correction, [target, board("one", answered)])).toHaveLength(2);
   const shared = (id: string) =>
     quietStatus([{ ...target, failedAnswerIds: [id] }], true, new Set(), new Set());
-  expect(shared(answerMessageId).items).toMatchObject([{ kind: "failed", statusId: row.id }]);
-  expect(shared("unrelated").items).toEqual([]);
-  for (const stage of ["error", "interrupted", "corrected"]) {
-    const outcome = quietStatus(
-      [target],
-      false,
-      new Set(),
-      new Set(),
-      new Map([[answerMessageId, stage]]),
-    );
-    expect(outcome.decisions).toEqual([]);
-    expect(outcome.items).toMatchObject([
-      { kind: "failed", text: expect.stringContaining("coordinator") },
-    ]);
-  }
+  expect(shared(answerMessageId).items).toEqual([]);
+  const received = answerReceipts("site", "owner", [], [answered], new Map());
+  expect(received[0]?.stage).toBe("received");
+  const next = (state: string) =>
+    answerReceipts("site", "owner", received, [], new Map([[answerMessageId, state]]));
+  expect(next("corrected")[0]?.stage).toBe("held");
+  expect(next("dropped")[0]).toMatchObject({ stage: "failed", retryable: true });
+  expect(next("interrupted")[0]?.retryable).toBeUndefined();
+  expect(next("pending")[0]?.stage).toBe("queued");
+  const delivered = next("completed");
+  expect(delivered[0]?.stage).toBe("delivered");
+  expect(answerReceipts("site", "owner", delivered, [], new Map())).toEqual(delivered);
+  expect(answerReceipts("site", "other", received, [], new Map())).toEqual([]);
+  const replacement = {
+    ...answered,
+    decision: { ...answered.decision, answerMessageId: MessageId.make("new") },
+  };
+  expect(
+    answerReceipts("site", "owner", received, [replacement], new Map()).map((r) => r.stage),
+  ).toEqual(["replaced", "received"]);
 });
 
 it("keeps explicit holds separate from approvals and rejects duplicate choices", () => {

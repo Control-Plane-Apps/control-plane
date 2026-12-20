@@ -71,7 +71,29 @@ export const QuietRevision = Schema.Struct({
 });
 export type QuietRevision = typeof QuietRevision.Type;
 
+/** Scoped to one coordinator thread. One message can answer several versions. */
+export const QuietAnswerReceipt = Schema.Struct({
+  messageId: Schema.String,
+  projectId: Schema.String,
+  coordinatorThreadId: Schema.String,
+  statusId: Schema.String,
+  version: IsoDateTime,
+  answeredAt: IsoDateTime,
+  stage: Schema.Literals([
+    "received",
+    "queued",
+    "delivered",
+    "confirmed",
+    "failed",
+    "held",
+    "replaced",
+  ]),
+  retryable: Schema.optionalKey(Schema.Boolean),
+});
+export type QuietAnswerReceipt = typeof QuietAnswerReceipt.Type;
+
 export const QuietThreadState = Schema.Struct({
+  answerReceipts: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
   ...QuietRevision.fields,
   activity: Schema.Array(QuietActivity),
   activeCount: NonNegativeInt,

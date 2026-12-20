@@ -12,6 +12,7 @@ import {
   parseStatusReply,
   type OrchestrationProject,
   type QuietThreadState,
+  type QuietAnswerReceipt,
   isStatusBoardVisible,
   isStatusNeedingUser,
   statusKindOf,
@@ -28,7 +29,7 @@ export function quietStatus(
   global: boolean,
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
-  delivery: ReadonlyMap<string, string> = new Map(),
+  _delivery: ReadonlyMap<string, string> = new Map(),
   now = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ) {
   const decisions: QuietDecision[] = [];
@@ -88,39 +89,6 @@ export function quietStatus(
           ...(d.answer ? { answer: d.answer } : {}),
           ...(d.why ? { why: d.why } : {}),
           ...(d.deadline ? { deadline: d.deadline } : {}),
-        });
-        continue;
-      }
-      if (kind === "decide" && d?.answeredAt && d.answerMessageId) {
-        if (global && (!scoped || !project.failedAnswerIds?.includes(d.answerMessageId))) continue;
-        const state = global ? "error" : delivery.get(d.answerMessageId);
-        const failed = state === "corrected" || state === "error" || state === "interrupted";
-        const delivered = state === "running" || state === "completed";
-        const label =
-          state === "corrected"
-            ? "Correction received. Confirm the current instruction with the coordinator before retrying."
-            : failed
-              ? "Delivery interrupted. Check the coordinator before retrying."
-              : delivered
-                ? "Delivered to the coordinator. Verification pending."
-                : state === "pending"
-                  ? "Queued for the coordinator."
-                  : "Answer received.";
-        items.push({
-          ...route,
-          id: "handoff:" + id,
-          answerMessageId: d.answerMessageId,
-          projectId,
-          statusId,
-          kind: failed
-            ? "failed"
-            : delivered
-              ? "delivered"
-              : state === "pending"
-                ? "queued"
-                : "received",
-          text: row.title + ": " + label,
-          updatedAt: d.answeredAt,
         });
         continue;
       }
@@ -348,3 +316,54 @@ export const holdAssistantAnswers = Effect.fn("holdAssistantAnswers")(function* 
   guidance.push("Verify whether work already started. No replacement authorized.");
   return guidance.join(" ");
 });
+
+/** Preserve completed receipts when Status moves on. A completed provider turn proves
+ * adoption only. A correction or an uncertain interruption must never offer replay. */
+export function answerReceipts(
+  projectId: string,
+  coordinatorThreadId: string,
+  previous: readonly QuietAnswerReceipt[],
+  statuses: readonly ProjectStatus[],
+  delivery: ReadonlyMap<string, string>,
+): QuietAnswerReceipt[] {
+  const byAnswer = new Map<string, QuietAnswerReceipt>();
+  const key = (r: QuietAnswerReceipt) => JSON.stringify([r.statusId, r.version, r.messageId]);
+  for (const r of previous) {
+    if (r.projectId === projectId && r.coordinatorThreadId === coordinatorThreadId)
+      byAnswer.set(key(r), r);
+  }
+  for (const row of statuses) {
+    const d = row.decision;
+    if (!d?.answerMessageId || !d.answeredAt) continue;
+    const receipt: QuietAnswerReceipt = {
+      projectId,
+      coordinatorThreadId,
+      statusId: row.id,
+      version: d.openedAt,
+      messageId: d.answerMessageId,
+      answeredAt: d.answeredAt,
+      stage: "received",
+    };
+    if (!byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+  }
+  const ordered = [...byAnswer.values()].sort(
+    (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),
+  );
+  const latest = new Map(
+    ordered.map((r) => [JSON.stringify([r.statusId, r.version]), r.messageId]),
+  );
+  return ordered.slice(-200).map((receipt): QuietAnswerReceipt => {
+    const { retryable: _retryable, ...r } = receipt;
+    if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
+      return { ...r, stage: "replaced" };
+    const state = delivery.get(r.messageId);
+    if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };
+    if (r.stage === "confirmed" || r.stage === "replaced") return r;
+    if (state === "running" || state === "completed" || r.stage === "delivered")
+      return { ...r, stage: "delivered" };
+    if (state === "error" || state === "interrupted" || state === "dropped")
+      return { ...r, stage: "failed", ...(state === "dropped" ? { retryable: true } : {}) };
+    if (state === "pending" && r.stage === "received") return { ...r, stage: "queued" };
+    return receipt;
+  });
+}
