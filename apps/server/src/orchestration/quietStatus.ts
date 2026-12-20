@@ -115,10 +115,14 @@ export function numberedChoices(
   state: QuietThreadState | undefined,
   project: OrchestrationProject | undefined,
 ) {
-  if (!state || revision === undefined || !project?.assistant || project.assistant.archivedAt)
-    return;
   const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
   if (!/^(yes|no)(?: to)? #?\d/.test(normalized)) return;
+  if (!state || revision === undefined || !project?.assistant || project.assistant.archivedAt) {
+    return { error: "That decision list changed. Review the current questions." };
+  }
+  if (project.assistant.scope === "global") {
+    return { error: "Answer each question on its current Project card." };
+  }
   const seen =
     state.revision === revision ? state : state.history.find((h) => h.revision === revision);
   if (!seen) return { error: "That decision list changed. Review the current questions." };
@@ -143,6 +147,7 @@ export function numberedChoices(
       d.projectId !== project.id ||
       !row ||
       !live ||
+      !isStatusBoardVisible(row) ||
       !isStatusNeedingUser(row) ||
       live.openedAt !== d.openedAt ||
       live.question !== d.question ||

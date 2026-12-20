@@ -135,18 +135,19 @@ function Revision({
           </strong>
           <ol className="mt-2 list-decimal space-y-2 ps-5">
             {snapshot.decisions.slice(0, limit).map((decision) => (
-              <li key={decision.id}>
-                {label(decision.projectId)}
+              <li key={decision.id} className="[overflow-wrap:anywhere]">
                 {openDecision ? (
                   <button
-                    className="cursor-pointer text-start hover:underline focus-visible:underline"
+                    className="max-w-full cursor-pointer align-top text-start hover:underline focus-visible:underline"
                     type="button"
                     onClick={() => openDecision(decision, snapshot.decisions)}
                   >
+                    {label(decision.projectId)}
                     {decision.question}
                   </button>
                 ) : (
                   <>
+                    {label(decision.projectId)}
                     {decision.question}{" "}
                     <span className="text-(--text-2)">
                       {decision.recommendation}

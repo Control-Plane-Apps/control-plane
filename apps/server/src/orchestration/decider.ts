@@ -2058,7 +2058,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const numbered =
         !persistedUserMessage &&
         command.message.source === undefined &&
-        command.quietRevision !== undefined
+        (command.quietRevision !== undefined || targetThread.quietThread?.decisions.length)
           ? numberedChoices(
               command.message.text,
               command.quietRevision,

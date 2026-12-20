@@ -2643,3 +2643,31 @@ it.effect("binds numbered replies to the original order and leaves a negative pe
     }),
   ),
 );
+
+it.effect("refuses numbered answers without a verified owner or snapshot", () =>
+  assistantTest(
+    Effect.gen(function* () {
+      const tools = yield* statusTools;
+      yield* tools.set(COORDINATOR, PAYOUTS);
+      for (const threadId of [ASSISTANT, SALES, COORDINATOR]) {
+        const failure = yield* dispatch({
+          type: "thread.turn.start",
+          threadId,
+          commandId: nextCommandId(),
+          quietRevision: 1,
+          message: {
+            messageId: MessageId.make("unbound-" + commandCounter),
+            role: "user",
+            text: "yes to 1",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }).pipe(Effect.flip);
+        expect(failure._tag).toBe("OrchestrationCommandInvariantError");
+      }
+      expect(statusOf(yield* readMarker(PROJECT_ID), PAYOUTS.id).decision?.answeredAt).toBeUndefined();
+    }),
+  ),
+);
