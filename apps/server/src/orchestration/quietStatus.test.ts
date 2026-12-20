@@ -11,7 +11,7 @@ import {
   type ProjectStatus,
   type QuietThreadState,
 } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
+import { expect, it } from "@effect/vitest";
 import {
   deliverAssistantAnswers,
   assistantAnswers,
@@ -189,53 +189,53 @@ it("routes each affirmative once in frozen order, leaving revoked, changed and n
   expect(assistantAnswers("yes 1", 2, wrongId, boards)?.[0]?.input).toBeUndefined();
 });
 
-it("returns one receipt when another Project becomes unavailable during delivery", async () => {
-  const answers = assistantAnswers("yes to 1 and 2, no to 3", 1, state, [first, second])!;
-  const sent: string[] = [];
-  const receipt = await Effect.runPromise(
-    deliverAssistantAnswers(answers, (input) => {
+it.effect("returns one receipt when another Project becomes unavailable during delivery", () =>
+  Effect.gen(function* () {
+    const answers = assistantAnswers("yes to 1 and 2, no to 3", 1, state, [first, second])!;
+    const sent: string[] = [];
+    const receipt = yield* deliverAssistantAnswers(answers, (input) => {
       sent.push(input.environmentId);
       return input.environmentId === first.environmentId
         ? Effect.succeed({ queued: true })
         : Effect.fail(new AssistantNeedsYouError({ detail: "Permission revoked" }));
-    }),
-  );
-  expect(sent).toEqual(["one", "two"]);
-  expect(receipt.split("\n")).toEqual([
-    "1. Keep one project. Queued for the coordinator.",
-    "2. Delivery unconfirmed. Check Status before retrying.",
-    "3. No alternative authorized. Choose Other to clarify.",
-    "Verification pending.",
-  ]);
-});
+    });
+    expect(sent).toEqual(["one", "two"]);
+    expect(receipt.split("\n")).toEqual([
+      "1. Keep one project. Queued for the coordinator.",
+      "2. Delivery unconfirmed. Check Status before retrying.",
+      "3. No alternative authorized. Choose Other to clarify.",
+      "Verification pending.",
+    ]);
+  }),
+);
 
-it("holds all matching answers on Stop, including partial failure, and flags ambiguous corrections", async () => {
-  const answered = {
-    ...row,
-    decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("shared") },
-  };
-  const targets = [board("one", { ...answered, title: "Stop" }), board("two", answered)];
-  const calls: string[] = [];
-  const receipt = await Effect.runPromise(
-    holdAssistantAnswers("Stop", targets, (input) => {
-      calls.push(input.environmentId);
-      return Effect.succeed(input.environmentId === first.environmentId);
+it.effect(
+  "holds all matching answers on Stop, including partial failure, and flags ambiguous corrections",
+  () =>
+    Effect.gen(function* () {
+      const answered = {
+        ...row,
+        decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("shared") },
+      };
+      const targets = [board("one", { ...answered, title: "Stop" }), board("two", answered)];
+      const calls: string[] = [];
+      const receipt = yield* holdAssistantAnswers("Stop", targets, (input) => {
+        calls.push(input.environmentId);
+        return Effect.succeed(input.environmentId === first.environmentId);
+      });
+      expect(calls.sort()).toEqual(["one", "two"]);
+      expect(receipt).toContain("1 of 2");
+      expect(receipt).toContain("unconfirmed");
+      expect(
+        yield* holdAssistantAnswers("Correction: keep the marketing site", targets, () =>
+          Effect.succeed(true),
+        ),
+      ).toContain("Clarify");
+      expect(
+        assistantCorrections("Stop", [board("one", row), { ...targets[1]!, stale: true }]),
+      ).toEqual([]);
     }),
-  );
-  expect(calls.sort()).toEqual(["one", "two"]);
-  expect(receipt).toContain("1 of 2");
-  expect(receipt).toContain("unconfirmed");
-  expect(
-    await Effect.runPromise(
-      holdAssistantAnswers("Correction: keep the marketing site", targets, () =>
-        Effect.succeed(true),
-      ),
-    ),
-  ).toContain("Clarify");
-  expect(
-    assistantCorrections("Stop", [board("one", row), { ...targets[1]!, stale: true }]),
-  ).toEqual([]);
-});
+);
 
 it("preserves conversational replies, older clients and explicitly empty snapshots", () => {
   expect(parseNumberedAnswers("Yes 2 days works")).toBeUndefined();
