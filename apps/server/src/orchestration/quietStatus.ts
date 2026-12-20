@@ -1,6 +1,5 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
   quietRevisionText,
@@ -29,7 +28,7 @@ export function quietStatus(
   global: boolean,
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
-  _delivery: ReadonlyMap<string, string> = new Map(),
+  delivery: ReadonlyMap<string, string> = new Map(),
   now = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ) {
   const decisions: QuietDecision[] = [];
@@ -91,6 +90,27 @@ export function quietStatus(
           ...(d.deadline ? { deadline: d.deadline } : {}),
         });
         continue;
+      }
+      if (
+        kind === "decide" &&
+        d?.answerMessageId &&
+        d.answeredAt &&
+        !d.confirmedAt &&
+        (global
+          ? scoped && project.failedAnswerIds?.includes(d.answerMessageId)
+          : ["error", "interrupted", "dropped"].includes(delivery.get(d.answerMessageId) ?? ""))
+      ) {
+        // A failure can lead the quiet line. Only the owner's receipt carries the message id.
+        items.push({
+          ...route,
+          id: "handoff:" + id,
+          projectId,
+          statusId,
+          kind: "failed",
+          text: "Answer not delivered",
+          updatedAt: d.answeredAt,
+          ...(!global ? { answerMessageId: d.answerMessageId } : {}),
+        });
       }
       if (kind === "decide" || (global && kind === "queued")) continue;
       if (kind === "done" && !previouslyVisible.has(id) && !changed.has(id)) continue;
@@ -363,8 +383,7 @@ export function answerReceipts(
     const state = delivery.get(r.messageId);
     if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };
     if (r.stage === "confirmed" || r.stage === "replaced") return r;
-    if (state === "running" || state === "completed" || r.stage === "delivered")
-      return { ...r, stage: "delivered" };
+    if (state === "running" || state === "completed") return { ...r, stage: "delivered" };
     if (state === "error" || state === "interrupted" || state === "dropped")
       return { ...r, stage: "failed", ...(state === "dropped" ? { retryable: true } : {}) };
     if (state === "retrying") return { ...r, stage: "queued" };

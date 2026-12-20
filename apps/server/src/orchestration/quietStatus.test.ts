@@ -103,7 +103,10 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   expect(assistantCorrections(correction, [target, board("one", answered)])).toHaveLength(2);
   const shared = (id: string) =>
     quietStatus([{ ...target, failedAnswerIds: [id] }], true, new Set(), new Set());
-  expect(shared(answerMessageId).items).toEqual([]);
+  expect(shared(answerMessageId).items).toMatchObject([
+    { kind: "failed", text: "Answer not delivered" },
+  ]);
+  expect(shared(answerMessageId).items[0]).not.toHaveProperty("answerMessageId");
   const received = answerReceipts("site", "owner", [], [answered], new Map());
   expect(received[0]?.stage).toBe("received");
   const next = (state: string) =>

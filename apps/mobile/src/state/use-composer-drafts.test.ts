@@ -195,6 +195,7 @@ import {
   restoreCloudComposerDrafts,
   retargetNewTaskDraft,
   setComposerDraftText,
+  switchQuietDraft,
   insertComposerDraftContext,
   insertComposerDraftText,
   rememberComposerDraftSelection,
@@ -3024,4 +3025,12 @@ it("starts with the current decision order when an older blank draft retained se
     runtimeMode: "full-access",
     quietRevision: 9,
   });
+});
+
+it("never promotes a draft started before the first decision until explicitly switched", () => {
+  setComposerDraftText("before", "yes to", 0);
+  setComposerDraftText("before", "yes to 1", 8);
+  expect(getComposerDraftSnapshot("before").quietRevision).toBe(0);
+  switchQuietDraft("before", 8);
+  expect(getComposerDraftSnapshot("before")).toMatchObject({ text: "yes to 1", quietRevision: 8 });
 });

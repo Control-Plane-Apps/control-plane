@@ -2983,7 +2983,14 @@ it.effect("reports the terminal state of steered answers locally and in linked o
             .find((t) => t.id === id)!
             .quietThread!.items.map((i) => [i.statusId, i.kind]),
         );
-      expect(kinds(COORDINATOR)).toEqual({
+      expect(kinds(COORDINATOR)).toEqual({ interrupted: "failed", error: "failed" });
+      expect(
+        Object.fromEntries(
+          shell.threads
+            .find((t) => t.id === COORDINATOR)!
+            .quietThread!.answerReceipts!.map((r) => [r.statusId, r.stage]),
+        ),
+      ).toEqual({
         interrupted: "failed",
         error: "failed",
         completed: "delivered",
