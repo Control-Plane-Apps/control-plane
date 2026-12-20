@@ -20,8 +20,25 @@ NodeTest.test("phone download controls share one row and height on narrow screen
   NodeAssert.match(rules.get(".free"), /grid-column:\s*1 \/ -1;/);
   NodeAssert.match(pill, /min-width:\s*0;/);
   NodeAssert.match(pill, /white-space:\s*nowrap;/);
-  NodeAssert.match(actions, /--action-height:\s*clamp\(40px, [^;]+, 48px\);/);
+  NodeAssert.match(actions, /--action-height:\s*48px;/);
   for (const rule of [pill, rules.get(".badge img")]) {
     NodeAssert.match(rule, /height:\s*var\(--action-height\);/);
   }
+});
+
+NodeTest.test("the short Mac label preserves the full accessible download name", () => {
+  const html = NodeFS.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const css = NodeFS.readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
+  const link = html.match(/<a\b[^>]*data-download-location="hero"[^>]*>[\s\S]*?<\/a>/)?.[0];
+  NodeAssert.ok(link);
+  NodeAssert.match(link, /href="\/api\/download"/);
+  NodeAssert.match(link, /aria-label="Download for Mac"/);
+  NodeAssert.match(link, /<span class="download-full">Download for Mac<\/span>/);
+  NodeAssert.match(link, /<span class="download-short" aria-hidden="true">For Mac<\/span>/);
+  NodeAssert.match(css, /\.actions\s*\{[^}]*container-type:\s*inline-size;/);
+  NodeAssert.match(css, /\.download-short\s*\{\s*display:\s*none;/);
+  NodeAssert.match(
+    css,
+    /@container\s*\(width < \d+px\)\s*\{\s*\.download-full\s*\{\s*display:\s*none;\s*\}\s*\.download-short\s*\{\s*display:\s*inline;/,
+  );
 });
