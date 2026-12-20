@@ -1,3 +1,4 @@
+import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "../quiet/AnswerReceipt";
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import "./timeline.css";
 import { ArrowUpIcon, ClockIcon, ReplyIcon } from "~/icons";
@@ -24,6 +25,7 @@ import {
   parseStatusReply,
   statusReplyDisplayTitle,
   type AssistantCitation,
+  type QuietThreadState,
   type EnvironmentId,
   MessageId,
   type ScopedThreadRef,
@@ -458,34 +460,6 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
 // Props (public API)
 // ---------------------------------------------------------------------------
 
-import { quietReceiptLabel, type QuietThreadState } from "@t3tools/contracts";
-const RetryAnswer = createContext<((id: string) => void) | undefined>(undefined);
-const AnswerReceipts = createContext<QuietThreadState["answerReceipts"]>(undefined);
-function AnswerReceipt({ messageId }: { messageId: string }) {
-  const retry = use(RetryAnswer);
-  const receipt = quietReceiptLabel(use(AnswerReceipts), messageId);
-  return receipt ? (
-    <div
-      role="status"
-      className={
-        receipt.failed
-          ? "text-right text-xs text-(--bad-text)"
-          : "text-right text-xs text-(--text-3)"
-      }
-    >
-      {receipt.text}
-      {receipt.retryable && retry ? (
-        <button
-          type="button"
-          className="ms-2 cursor-pointer underline"
-          onClick={() => retry(messageId)}
-        >
-          Try again
-        </button>
-      ) : null}
-    </div>
-  ) : null;
-}
 interface MessagesTimelineProps {
   retryQuietAnswer?: (id: string) => void;
   answerReceipts?: QuietThreadState["answerReceipts"];

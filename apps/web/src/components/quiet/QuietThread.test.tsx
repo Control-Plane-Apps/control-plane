@@ -1,3 +1,4 @@
+import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "./AnswerReceipt";
 import { quietTimeline } from "./quietThread.logic";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import { act, useLayoutEffect } from "react";
@@ -332,4 +333,52 @@ it("shows only project stops and decisions through the Assistant pager", async (
   expect(JSON.stringify(renderer.toJSON())).toContain("Choose prior?");
   expect(JSON.stringify(renderer.toJSON())).toContain("On hold");
   expect(trigger.props["aria-label"]).toContain("Review rollout");
+});
+it("retries only failed answers from the matching user bubble", async () => {
+  const retry = vi.fn();
+  const answer = {
+    projectId: "p",
+    coordinatorThreadId: "c",
+    statusId: "s",
+    version: at,
+    messageId: "m",
+    answeredAt: at,
+  };
+  const view = (stage: "failed" | "delivered") => (
+    <RetryAnswer value={retry}>
+      <AnswerReceipts value={[{ ...answer, stage, retryable: stage === "failed" }]}>
+        <AnswerReceipt messageId="m" />
+        <AnswerReceipt messageId="other" />
+      </AnswerReceipts>
+    </RetryAnswer>
+  );
+  await act(() => {
+    renderer = create(view("failed"));
+  });
+  expect(renderer.root.findAllByProps({ role: "status" })).toHaveLength(1);
+  await act(() => {
+    renderer.root.findByType("button").props.onClick();
+  });
+  expect(retry).toHaveBeenCalledWith("m");
+  await act(() => renderer.update(view("delivered")));
+  expect(renderer.root.findAllByType("button")).toHaveLength(0);
+  expect(JSON.stringify(renderer.toJSON())).toContain("Delivered");
+});
+
+it("requires an explicit switch for a draft started before the first question", async () => {
+  let current!: ReturnType<typeof useQuietDraft>;
+  function Draft({ ready }: { ready: boolean }) {
+    const value = useQuietDraft("new-conversation", ready ? state : undefined, true);
+    useLayoutEffect(() => {
+      current = value;
+    }, [value]);
+    return null;
+  }
+  await act(() => {
+    renderer = create(<Draft ready={false} />);
+  });
+  await act(() => renderer.update(<Draft ready />));
+  expect(current.revision).toBe(0);
+  await act(() => current.switchRevision());
+  expect(current.revision).toBe(state.revision);
 });
