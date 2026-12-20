@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Docs · Control Plane</title>
+    <meta
+      name="description"
+      content="Install Control Plane, start your first Project, and add your iPhone and other computers."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://controlplane.work/docs" />
+    <meta property="og:title" content="Docs · Control Plane" />
+    <meta
+      property="og:description"
+      content="Install Control Plane, start your first Project, and add your iPhone and other computers."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://controlplane.work/docs" />
+    <meta property="og:image" content="https://controlplane.work/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://controlplane.work/og.png" />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/_vercel/insights/script.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="/" aria-label="Control Plane home"
+          ><img src="/mark.svg" width="38" height="38" alt="" />Control Plane</a
+        >
+        <nav aria-label="Main navigation">
+          <a href="/docs">Docs</a
+          ><a href="https://github.com/Control-Plane-Apps/control-plane">GitHub ↗</a>
+        </nav>
+      </header>
+      <main id="main" class="docs">
+        <h1>Docs.</h1>
+        <nav class="toc" aria-label="On this page">
+          <div>
+            <p>Get started</p>
+            <ul>
+              <li><a href="#start">Quick start</a></li>
+              <li><a href="#why">Philosophy</a></li>
+              <li><a href="#how">How it works</a></li>
+              <li><a href="#plans">Your AI plans</a></li>
+              <li><a href="#projects">Projects</a></li>
+            </ul>
+          </div>
+          <div>
+            <p>Run your org</p>
+            <ul>
+              <li><a href="#status">Status</a></li>
+              <li><a href="#rules">Rules and memory</a></li>
+              <li><a href="#schedules">Schedules</a></li>
+              <li><a href="#permissions">Permissions</a></li>
+            </ul>
+          </div>
+          <div>
+            <p>Add devices</p>
+            <ul>
+              <li><a href="#iphone">iPhone</a></li>
+              <li><a href="#computers">More computers</a></li>
+              <li><a href="#linux">Linux and Windows</a></li>
+            </ul>
+          </div>
+          <div>
+            <p>Reference</p>
+            <ul>
+              <li><a href="#accounts">Several accounts</a></li>
+              <li><a href="#updates">Updates and privacy</a></li>
+              <li><a href="#trouble">Can’t connect?</a></li>
+              <li><a href="#help">Get help</a></li>
+            </ul>
+          </div>
+        </nav>
+        <div class="document">
+          <section id="start">
+            <h2>Quick start</h2>
+            <p>
+              The ready-made app is Mac-only for now, just because I work on a Mac. There’s an
+              iPhone app to go with it. It’s all open source, so you can build your own desktop app
+              for Linux or Windows, or run it headless on a server. See
+              <a href="#linux">Linux and Windows</a>.
+            </p>
+            <ol>
+              <li>
+                <a href="https://github.com/Control-Plane-Apps/control-plane/releases/latest"
+                  >Download Control Plane</a
+                >
+                for a Mac with Apple silicon, and open it.
+              </li>
+              <li>
+                Sign in to at least one <a href="#plans">AI plan</a>. Setup finds Claude Code and
+                Codex, and can install them for you.
+              </li>
+              <li>
+                Choose <strong>New Project…</strong> in the sidebar, name it, and pick a folder and
+                a coordinator model.
+              </li>
+              <li>Tell the coordinator what you want built.</li>
+            </ol>
+          </section>
+
+          <section id="why">
+            <h2>Philosophy</h2>
+            <p>
+              Your AI engineering org should run like a remote, distributed team of people. You’re
+              the conductor at the top.
+            </p>
+            <dl>
+              <div>
+                <dt>Built like a team</dt>
+                <dd>
+                  Directors, managers and individual contributors, spread across your computers. The
+                  coordinator directs each Project, managers own an area, and agents do the work.
+                </dd>
+              </div>
+              <div>
+                <dt>Any AI plan</dt>
+                <dd>
+                  This space moves fast. Like T3 Code, Control Plane lets you switch between the
+                  <a href="#plans">AI plans</a> you already pay for, so when a lab drops a new
+                  model, your agents on every computer can move to it quickly.
+                </dd>
+              </div>
+              <div>
+                <dt>Your own hardware</dt>
+                <dd>
+                  Cloud compute for agents gets expensive. Most of us have a gaming PC or two at
+                  home. <a href="#computers">Link yours</a> and put it to work.
+                </dd>
+              </div>
+            </dl>
+          </section>
+          <section id="how">
+            <h2>How it works</h2>
+            <p>
+              You set priorities and make the calls. Each Project has a coordinator that turns them
+              into work and hands it to agents.
+            </p>
+            <picture class="shot"
+              ><source
+                srcset="/screens/app-narrow-dark.webp"
+                media="(max-width: 640px) and (prefers-color-scheme: dark)"
+                width="1050"
+                height="1447" />
+              <source
+                srcset="/screens/app-narrow-light.webp"
+                media="(max-width: 640px)"
+                width="1050"
+                height="1447" />
+              <source srcset="/screens/app-dark.webp" media="(prefers-color-scheme: dark)" />
+              <img
+                src="/screens/app-light.webp"
+                width="2400"
+                height="1480"
+                loading="lazy"
+                alt="A Project with its coordinator, two managers and their agents in the sidebar."
+            /></picture>
+            <dl>
+              <div>
+                <dt>Project</dt>
+                <dd>One folder, one coordinator, and every agent working there.</dd>
+              </div>
+              <div>
+                <dt>Coordinator</dt>
+                <dd>
+                  The thread you talk to. It splits up the work, starts agents and reports back.
+                </dd>
+              </div>
+              <div>
+                <dt>Manager</dt>
+                <dd>An agent you pin. It owns one area and can run agents of its own.</dd>
+              </div>
+              <div>
+                <dt>Agent</dt>
+                <dd>Does one job, then reports to whoever asked for it.</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section id="plans">
+            <h2>Your AI plans</h2>
+            <p>
+              Control Plane uses the coding tools you already pay for. Install one, sign in from a
+              terminal, then turn it on in <strong>Settings → Providers</strong>.
+            </p>
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Plan</th>
+                  <th scope="col">Sign in</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">
+                    <a href="https://code.claude.com/docs/en/setup">Claude Code</a>
+                  </th>
+                  <td><code>claude auth login</code></td>
+                </tr>
+                <tr>
+                  <th scope="row"><a href="https://developers.openai.com/codex/cli">Codex</a></th>
+                  <td><code>codex login</code></td>
+                </tr>
+                <tr>
+                  <th scope="row"><a href="https://cursor.com/docs/cli/installation">Cursor</a></th>
+                  <td><code>agent login</code></td>
+                </tr>
+                <tr>
+                  <th scope="row"><a href="https://docs.grok.com/build/overview">Grok Build</a></th>
+                  <td><code>grok login</code></td>
+                </tr>
+                <tr>
+                  <th scope="row"><a href="https://opencode.ai/docs">OpenCode</a></th>
+                  <td><code>opencode auth login</code></td>
+                </tr>
+                <tr>
+                  <th scope="row">Antigravity</th>
+                  <td>Sign in with Google in Settings → Providers</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section id="projects">
+            <h2>Projects</h2>
+            <p>
+              Make one Project for each product or area of work. Start it in a new folder, or choose
+              <strong>Existing folder</strong> to use a repo you already have. Files already there
+              are kept.
+            </p>
+            <p>Ask the coordinator to delegate in plain words:</p>
+            <pre
+              class="say-this"
+            ><code>Start two agents. One fixes the failing checkout test, the other writes the release notes.</code></pre>
+            <p>
+              Results come back to the coordinator on their own. To give an area a permanent owner,
+              pin an agent and it becomes a manager. You can still open and message any agent
+              directly.
+            </p>
+            <p>
+              Up to 10 agents run at once. Change that in
+              <strong>Project settings → Max concurrent agents</strong>.
+            </p>
+          </section>
+
+          <section id="status">
+            <h2>Status</h2>
+            <p>
+              Open <strong>Status</strong> from the coordinator’s header to see every piece of work
+              in one place.
+            </p>
+            <dl>
+              <div>
+                <dt>Decide</dt>
+                <dd>A question only you can answer.</dd>
+              </div>
+              <div>
+                <dt>Your move</dt>
+                <dd>Something you need to do.</dd>
+              </div>
+              <div>
+                <dt>In progress</dt>
+                <dd>Agents are on it.</dd>
+              </div>
+              <div>
+                <dt>Waiting</dt>
+                <dd>Held up by someone or something else.</dd>
+              </div>
+              <div>
+                <dt>Queued</dt>
+                <dd>Not started yet.</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section id="rules">
+            <h2>Rules and memory</h2>
+            <p>
+              Both are plain files in the Project’s folder, so you can read and edit them anywhere.
+            </p>
+            <dl>
+              <div>
+                <dt><code>AGENTS.md</code></dt>
+                <dd>Instructions the coordinator and every agent follow.</dd>
+              </div>
+              <div>
+                <dt><code>MEMORY.md</code></dt>
+                <dd>
+                  What the coordinator remembers: your preferences and how work gets routed. Open it
+                  with <strong>Memory</strong> in the coordinator’s header.
+                </dd>
+              </div>
+            </dl>
+            <p>
+              Agents also suggest rules as they work. Keep or drop them in
+              <strong>Settings → Memory</strong>.
+            </p>
+          </section>
+
+          <section id="schedules">
+            <h2>Schedules</h2>
+            <p>
+              Have a Project do something on repeat, like a weekday morning brief. Open
+              <strong>Schedules</strong> from the coordinator’s header, or ask the coordinator to
+              set one up.
+            </p>
+            <p>
+              Schedules run only while that computer is on and Control Plane is open. Turn on
+              <strong>Open at login</strong> so they survive a restart.
+            </p>
+          </section>
+
+          <section id="permissions">
+            <h2>Permissions</h2>
+            <p>
+              Choose how much agents can do without asking, per thread in the composer or for all
+              new threads in <strong>Settings → General</strong>.
+            </p>
+            <dl>
+              <div>
+                <dt>Supervised</dt>
+                <dd>Asks before commands and file changes.</dd>
+              </div>
+              <div>
+                <dt>Auto-accept edits</dt>
+                <dd>Edits files freely. Other actions can still ask.</dd>
+              </div>
+              <div>
+                <dt>Auto</dt>
+                <dd>Approves routine actions and asks about the rest.</dd>
+              </div>
+              <div>
+                <dt>Full access</dt>
+                <dd>Never asks. This is the default.</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section id="iphone">
+            <h2>iPhone</h2>
+            <p>
+              Your phone connects to your own computer over
+              <a href="https://tailscale.com/download">Tailscale</a>. You need iOS 18 or later.
+            </p>
+            <ol>
+              <li>Install Tailscale on your Mac and iPhone and sign in to the same account.</li>
+              <li>
+                In Tailscale’s admin console, open <strong>DNS</strong> and turn on MagicDNS and
+                HTTPS certificates.
+              </li>
+              <li>
+                On your Mac, open <strong>Settings → Connections</strong> and turn on
+                <strong>Tailscale HTTPS</strong>.
+              </li>
+              <li>Create a pairing link on the same page.</li>
+              <li>
+                Get the
+                <a href="https://apps.apple.com/us/app/control-plane-agent-os/id6814526611"
+                  >iPhone app</a
+                >
+                and scan the QR code.
+              </li>
+            </ol>
+            <p>
+              Keep the Mac awake while you’re away. Push notifications aren’t available yet, so open
+              the app to check in.
+            </p>
+          </section>
+
+          <section id="computers">
+            <h2>More computers</h2>
+            <p>Link another computer and your coordinator can run agents on it too.</p>
+            <picture class="shot plain"
+              ><source
+                srcset="/screens/phone/machines-dark.svg"
+                media="(max-width: 640px) and (prefers-color-scheme: dark)"
+                width="340"
+                height="257" />
+              <source
+                srcset="/screens/phone/machines-light.svg"
+                media="(max-width: 640px)"
+                width="340"
+                height="257" />
+              <source srcset="/screens/machines-dark.svg" media="(prefers-color-scheme: dark)" />
+              <img
+                src="/screens/machines-light.svg"
+                width="1374"
+                height="771"
+                loading="lazy"
+                alt="Four linked computers with their running agents, CPU, memory and disk."
+            /></picture>
+            <ol>
+              <li>
+                Install Control Plane on the other computer and put both on the same Tailscale
+                account.
+              </li>
+              <li>
+                There, open <strong>Settings → Connections → Agent machines</strong> and choose
+                <strong>Create link</strong>.
+              </li>
+              <li>
+                On your main computer, open the same page, choose <strong>Add machine</strong> and
+                paste the link.
+              </li>
+              <li>
+                Set <strong>Where new agents run</strong> to
+                <strong>Balance across machines</strong>.
+              </li>
+            </ol>
+            <p>
+              The Project has to exist on both computers, with the same repo or the same name and
+              folder. Managers stay on your main computer.
+            </p>
+            <div class="callout">
+              <p>A linked computer runs agents with full access. Only link computers you trust.</p>
+            </div>
+          </section>
+
+          <section id="linux">
+            <h2>Linux and Windows</h2>
+            <p>
+              There’s no installer yet, so you run it from source. You need Git,
+              <a href="https://nodejs.org/en/download">Node.js 24</a>, Tailscale and at least one
+              <a href="#plans">AI plan</a>. On Windows, do all of this inside
+              <a href="https://learn.microsoft.com/windows/wsl/install">WSL</a>.
+            </p>
+            <ol>
+              <li>
+                <p>Install the build tool.</p>
+                <pre><code>curl -fsSL https://vite.plus | bash</code></pre>
+              </li>
+              <li>
+                <p>Open a new terminal, then download and build Control Plane.</p>
+                <pre><code>git clone https://github.com/Control-Plane-Apps/control-plane
+cd control-plane
+vp i
+vp run --filter t3 build</code></pre>
+              </li>
+              <li>
+                <p>Start it and leave it running.</p>
+                <pre><code>node apps/server/dist/bin.mjs serve --tailscale-serve</code></pre>
+              </li>
+              <li>
+                <p>In a second terminal, create a link for your main computer.</p>
+                <pre><code>node apps/server/dist/bin.mjs pair --machine-link --tailscale</code></pre>
+              </li>
+              <li>
+                <p>
+                  On your main computer, paste it under
+                  <strong>Settings → Connections → Agent machines → Add machine</strong>.
+                </p>
+              </li>
+            </ol>
+            <p>
+              No Mac? Run <code>pair --tailscale</code> instead and open the link in a browser, or
+              scan it with the iPhone app.
+            </p>
+            <p>
+              To update, stop it, then run <code>git pull</code>, <code>vp i</code> and the build
+              again.
+            </p>
+            <h3>Build your own desktop app</h3>
+            <p>
+              Install the
+              <a
+                href="https://github.com/Control-Plane-Apps/control-plane/blob/main/docs/operations/development.md#desktop-artifacts"
+                >build tools for your system</a
+              >, then run the command for it. On Ubuntu, add <code>libusb-1.0-0-dev</code> and
+              <code>libudev-dev</code> too. Your app lands in the <code>release</code> folder.
+            </p>
+            <pre><code># Linux
+vp run dist:desktop:linux
+
+# Windows, in PowerShell instead of WSL
+vp run dist:desktop:win</code></pre>
+          </section>
+
+          <section id="accounts">
+            <h2>Several accounts</h2>
+            <p>Two Claude plans? Sign in to the second one in its own folder:</p>
+            <pre><code>mkdir -p ~/.claude_personal
+CLAUDE_CONFIG_DIR=~/.claude_personal claude auth login</code></pre>
+            <p>
+              Then add another Claude entry in <strong>Settings → Providers</strong> and point it at
+              that folder. For Codex, sign in with
+              <code>CODEX_HOME=~/.codex_personal codex login</code> and enter that folder as the
+              <strong>Shadow home path</strong>. <strong>Usage → Limits</strong> shows what’s left
+              on all of them.
+            </p>
+          </section>
+
+          <section id="updates">
+            <h2>Updates and privacy</h2>
+            <p>Update the Mac app from <strong>Settings → General</strong>.</p>
+            <p>
+              Your threads stay on your computers, and prompts go straight to the AI plans you use.
+              Control Plane collects usage events, never your prompts or files, unless you start it
+              with <code>T3CODE_TELEMETRY_ENABLED=false</code>. The
+              <a href="/privacy-policy">privacy policy</a> has the details.
+            </p>
+            <p>
+              Control Plane is free. <a href="/task-sync">Task Sync</a>, which keeps tasks matched
+              between your Mac and iPhone, is an optional paid extra.
+            </p>
+          </section>
+
+          <section id="trouble">
+            <h2>Can’t connect?</h2>
+            <ul>
+              <li>Check that the other computer is awake and Control Plane is open on it.</li>
+              <li>Check that Tailscale is connected on both devices.</li>
+              <li>Pairing links expire after a few minutes. Create a new one.</li>
+              <li>
+                If a machine says <strong>Needs relink</strong>, choose <strong>Relink</strong>.
+              </li>
+              <li>
+                For sign-in or usage limit errors, check the AI plan on the computer running the
+                agent.
+              </li>
+            </ul>
+          </section>
+
+          <section id="help">
+            <h2>Get help</h2>
+            <p>
+              Read more or report a bug on
+              <a href="https://github.com/Control-Plane-Apps/control-plane">GitHub</a>, or email
+              <a href="mailto:support@lucive.app">support@lucive.app</a>. Never share a pairing
+              link. It gives access to your computer.
+            </p>
+          </section>
+        </div>
+      </main>
+      <footer>
+        <span
+          >Open source from <a href="https://www.hometrace.co">Hometrace</a>. Built on
+          <a href="https://github.com/pingdotgg/t3code">T3 Code</a>.</span
+        >
+        <nav aria-label="Footer navigation">
+          <a href="/docs">Docs</a><a href="/privacy-policy">Privacy</a
+          ><a href="/terms-of-service">Terms</a><a href="/security-policy">Security</a>
+        </nav>
+      </footer>
+    </div>
+  </body>
+</html>
