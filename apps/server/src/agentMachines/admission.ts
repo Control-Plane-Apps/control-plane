@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { Fragment } from "effect/unstable/sql/Statement";
+import { workloadHistory } from "./linuxGrowth.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import {
   executionFor,
@@ -100,9 +101,19 @@ export const makeAdmission = Effect.gen(function* () {
         label,
         env,
         read: () => read(platform),
-        ...(estimate ? { estimateBytes: estimate.bytes } : {}),
+        ...(platform === "linux"
+          ? { estimateBytes: workloadHistory.estimate(estimate) }
+          : estimate
+            ? { estimateBytes: estimate.bytes }
+            : {}),
       });
-    }).pipe(Effect.orElseSucceed((): LaunchDecision => ({ ok: true })));
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Agent launch check unavailable, launching anyway", { cause }).pipe(
+          Effect.as<LaunchDecision>({ ok: true }),
+        ),
+      ),
+    );
 
   /** Placement and readiness: can this machine take an agent right now? */
   const inspect = (_projectId: string, estimate?: AgentWorkloadEstimate): Effect.Effect<Decision> =>

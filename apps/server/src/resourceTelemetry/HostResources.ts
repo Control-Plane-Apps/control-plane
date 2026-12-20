@@ -16,7 +16,10 @@ import * as Option from "effect/Option";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import {
+  SWAP_BYTES_PER_SECOND,
+  cgroupMarginBytes,
   decideLaunch,
+  hostMargin,
   readHostMemory as defaultReadHostMemory,
   type HostMemory,
 } from "../agentMachines/launchCheck.ts";
@@ -304,6 +307,31 @@ function defaultDiskTargetPath(
   });
 }
 
+export function linuxCapacitySummary(memory: HostMemory) {
+  const decision = decideLaunch(memory, "this machine");
+  const host = memory.availableBytes - hostMargin(memory);
+  const service = memory.cgroup
+    ? memory.cgroup.headroomBytes - cgroupMarginBytes(memory.cgroup.limitBytes)
+    : Infinity;
+  const sample = memory.linuxSample;
+  let limitingFactor = service < host ? "Service memory" : "Host memory";
+  if (memory.pressure !== "normal") limitingFactor = "Memory pressure";
+  else if (memory.swapBytesPerSecond >= SWAP_BYTES_PER_SECOND) limitingFactor = "Active swapping";
+  else if (decision.ok && sample?.incompleteMemory) limitingFactor = "Cgroup data incomplete";
+  else if (decision.ok && sample?.cpuHeadroomMillicores === 0) limitingFactor = "CPU";
+  else if (decision.ok && (sample?.ioWaitUtilization ?? 0) >= 0.2) limitingFactor = "I/O wait";
+  return {
+    limitingFactor,
+    cpuHeadroomMillicores: sample?.cpuHeadroomMillicores ?? null,
+    memoryHeadroomBytes: decision.ok
+      ? sample?.incompleteMemory
+        ? null
+        : (decision.spareBytes ?? null)
+      : 0,
+    ...(sample?.agents.length ? { agentUsage: sample.agents } : {}),
+  };
+}
+
 export const make = Effect.fn("makeHostResources")(function* (options?: MakeHostResourcesOptions) {
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcessPlatform;
@@ -370,14 +398,15 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
   const readDiskIoBytes = options?.readDiskIoBytes ?? readDiskIoBytesDefault;
   const readHostMemory = options?.readHostMemory ?? defaultReadHostMemory;
 
-  const readMemoryTight = (): Effect.Effect<boolean> =>
+  const readMemory = () =>
     Effect.tryPromise(() => readHostMemory(platform)).pipe(
       Effect.timeout("1500 millis"),
-      Effect.map((memory) => !decideLaunch(memory, "this machine").ok),
-      Effect.orElseSucceed(() => false),
+      Effect.catch((cause) =>
+        Effect.logWarning("Host memory sample unavailable", { cause }).pipe(Effect.as(undefined)),
+      ),
     );
 
-  // Disk space changes slowly relative to CPU; cache longer than the 3s host cache.
+  // Disk space changes more slowly than CPU and memory.
   const diskCache = yield* Cache.make({
     capacity: 1,
     lookup: (_key: "disk") =>
@@ -395,8 +424,8 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
 
     // CPU and disk I/O share the same 200ms window; run launchCheck memory tightness in parallel
     // so warm calls stay ~200ms and cold swap reads add minimal wall time.
-    const [memoryTight] = yield* Effect.all(
-      [readMemoryTight(), Effect.sleep(options?.cpuSampleDelay ?? "200 millis")],
+    const [memory] = yield* Effect.all(
+      [readMemory(), Effect.sleep(options?.cpuSampleDelay ?? "200 millis")],
       { concurrency: "unbounded" },
     );
 
@@ -412,15 +441,12 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
       previousCpu.count === cpu.count && totalDelta > 0 && idleDelta >= 0
         ? Math.min(1, Math.max(0, 1 - idleDelta / totalDelta))
         : null;
-    const totalMemoryBytes = NodeOS.totalmem();
+    const linux = memory?.kind === "linux" ? memory.linuxSample : undefined;
+    const totalMemoryBytes = linux?.totalMemoryBytes ?? NodeOS.totalmem();
     // On Windows libuv returns GlobalMemoryStatusEx.ullAvailPhys, including standby memory.
     let availableMemoryBytes = NodeOS.freemem();
     if (platform === "linux") {
-      const meminfo = yield* fs
-        .readFileString("/proc/meminfo")
-        .pipe(Effect.orElseSucceed(() => ""));
-      const available = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
-      if (available) availableMemoryBytes = Number(available) * 1024;
+      availableMemoryBytes = memory?.availableBytes ?? availableMemoryBytes;
     } else if (platform === "darwin") {
       const output = yield* spawner
         .string(ChildProcess.make("/usr/bin/vm_stat", [], { stdin: "ignore", stderr: "ignore" }))
@@ -432,9 +458,10 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
     }
     const disk = yield* Cache.get(diskCache, "disk");
     return {
-      sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
-      cpuUtilization,
-      cpuCount: cpu.count,
+      sampledAt: linux?.sampledAt ?? DateTime.toEpochMillis(yield* DateTime.now),
+      cpuUtilization: linux?.cpuUtilization ?? cpuUtilization,
+      cpuCount: linux?.cpuCount || cpu.count,
+      ...(memory?.kind === "linux" ? linuxCapacitySummary(memory) : {}),
       availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, availableMemoryBytes)),
       totalMemoryBytes,
       platform,
@@ -444,7 +471,7 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
       diskUsedPercent: disk.diskUsedPercent,
       diskMount: disk.diskMount,
       diskIoBytesPerSecond,
-      memoryTight,
+      memoryTight: memory ? !decideLaunch(memory, "this machine").ok : false,
     };
   });
 
@@ -452,7 +479,7 @@ export const make = Effect.fn("makeHostResources")(function* (options?: MakeHost
   const cache = yield* Cache.make({
     capacity: 1,
     lookup: (_key: "host") => sample(),
-    timeToLive: HOST_RESOURCES_CACHE_TTL,
+    timeToLive: platform === "linux" ? "500 millis" : HOST_RESOURCES_CACHE_TTL,
   });
   return HostResources.of({ read: Cache.get(cache, "host") });
 });

@@ -27,7 +27,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as HostResources from "./HostResources.ts";
 import { readLinkedCapacityWaitCountsByMachine, readLocalCapacityWaits } from "./capacityWaits.ts";
 
-export const FLEET_RESOURCES_CACHE_TTL = "3 seconds" as const;
+export const FLEET_RESOURCES_CACHE_TTL = "500 millis" as const;
 
 export interface FleetResourcesShape {
   readonly read: (input?: FleetResourcesInput) => Effect.Effect<FleetResourcesSnapshot>;
@@ -43,6 +43,28 @@ export class FleetResources extends Context.Service<FleetResources, FleetResourc
  */
 export function countNativeRunningAgents(snapshot: OrchestrationShellSnapshot): number {
   return Array.from(nativeRunningThreads(snapshot)).length;
+}
+
+// A shared service cgroup cannot identify an individual agent. Never
+// apportion host usage or attach an old counter to a different thread.
+export function withAgentUsage(
+  resources: HostResourcesSnapshot,
+  shell: OrchestrationShellSnapshot,
+) {
+  if (resources.platform !== "linux" || resources.memoryHeadroomBytes === undefined)
+    return resources;
+  const measured = new Map(resources.agentUsage?.map((row) => [row.threadId, row]));
+  const agentUsage = Array.from(nativeRunningThreads(shell), (thread) => ({
+    ...(measured.get(thread.id) ?? {
+      threadId: thread.id,
+      cpuMillicores: null,
+      peakCpuMillicores: null,
+      memoryBytes: null,
+      peakMemoryBytes: null,
+    }),
+    ...(thread.title.trim() ? { title: thread.title.trim() } : {}),
+  }));
+  return { ...resources, agentUsage };
 }
 
 function readPeer<A>(request: Effect.Effect<A, PeerError>) {
@@ -116,7 +138,7 @@ export const make = Effect.fn("makeFleetResources")(function* () {
         enabled: true,
         status: "connected" as const,
         statusDetail: null,
-        resources,
+        resources: localShell ? withAgentUsage(resources, localShell) : resources,
         resourcesStale: false,
         lastSeenAt,
         runningAgents: localShell ? countNativeRunningAgents(localShell) : null,
@@ -212,7 +234,10 @@ export const make = Effect.fn("makeFleetResources")(function* () {
         enabled: config.enabled,
         status,
         statusDetail,
-        resources,
+        resources:
+          resources && shellOk && !resourcesStale
+            ? withAgentUsage(resources, shellExit.value)
+            : resources,
         resourcesStale,
         lastSeenAt,
         runningAgents,

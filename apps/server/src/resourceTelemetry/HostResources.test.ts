@@ -33,6 +33,26 @@ const TIGHT_LINUX_MEMORY: HostMemory = {
 };
 
 describe("HostResources disk, disk I/O & platform helpers", () => {
+  it("reports the binding memory budget once and distinguishes pressure from swap", () => {
+    const GiB = 1024 ** 3;
+    expect(
+      HostResources.linuxCapacitySummary({ ...HEALTHY_LINUX_MEMORY, linuxMarginBytes: 4 * GiB }),
+    ).toMatchObject({ limitingFactor: "Host memory", memoryHeadroomBytes: 36 * GiB });
+    expect(
+      HostResources.linuxCapacitySummary({
+        ...HEALTHY_LINUX_MEMORY,
+        cgroup: { limitBytes: 10 * GiB, headroomBytes: 2 * GiB },
+      }),
+    ).toMatchObject({ limitingFactor: "Service memory", memoryHeadroomBytes: 1.5 * GiB });
+    expect(HostResources.linuxCapacitySummary(TIGHT_LINUX_MEMORY)).toMatchObject({
+      limitingFactor: "Memory pressure",
+      memoryHeadroomBytes: 0,
+    });
+    expect(
+      HostResources.linuxCapacitySummary({ ...TIGHT_LINUX_MEMORY, pressure: "normal" }),
+    ).toMatchObject({ limitingFactor: "Active swapping", memoryHeadroomBytes: 0 });
+  });
+
   it("computes disk bytes and rounded used percent from statfs", () => {
     const sample = HostResources.computeDiskUsageFromStatfs(
       { blocks: 1_000, bsize: 4096, bavail: 375 },

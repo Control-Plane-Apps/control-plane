@@ -3,12 +3,11 @@
 /**
  * The one capacity check for starting an agent. It runs on the machine that
  * will run the agent, right before launch (outside any write transaction),
- * and reads live kernel state only: no reservations and no ledgers. The only
- * thing kept between calls is the last swap counter reading, so a warm check
- * never sleeps.
+ * and reads live kernel state without reservations. Linux keeps recent
+ * available-memory changes and swap counters so a warm check never sleeps.
  *
  * Refuse only when the machine is under memory pressure, is swapping right
- * now, or would drop below a fixed free-memory cushion (or a small margin
+ * now, or would drop below the free-memory cushion (or a small margin
  * inside a Linux cgroup limit). Anything unexpected (a read fails, the check
  * is slow) launches anyway and logs why.
  *
@@ -20,15 +19,19 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
+import {
+  makeLinuxSampler,
+  readLinuxGroups,
+  type LinuxSample,
+} from "../resourceTelemetry/LinuxSampler.ts";
+import { makeLinuxMargin } from "./linuxCapacity.ts";
 
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
 
 export type MachineKind = "mac-mini" | "mac" | "linux";
 
-// Free memory every launch must leave behind. A Mac mini also hosts the
-// coordinators and services, so it keeps more. Office PCs run large suites
-// and WSL beside Windows, so they keep the most.
+// Cold Linux cushion and fixed macOS cushions.
 const CUSHION_BYTES: Record<MachineKind, number> = {
   mac: 4 * GiB,
   "mac-mini": 6 * GiB,
@@ -71,7 +74,7 @@ const PSI_FULL_LIMIT = 10;
 const PSI_SOME_LIMIT = 40;
 // Swap traffic per second that counts as swapping now. Idle machines still
 // page a little; 4 MiB/s sustained is real swapping.
-const SWAP_BYTES_PER_SECOND = 4 * 1024 * 1024;
+export const SWAP_BYTES_PER_SECOND = 4 * 1024 * 1024;
 const SWAP_INTERVAL_MS = 500;
 // A swap counter reading this recent is the baseline for the next check, so
 // the hot path reads the counters once and never sleeps. Older baselines are
@@ -93,6 +96,8 @@ export interface CgroupMemory {
 
 export interface HostMemory {
   readonly kind: MachineKind;
+  readonly linuxMarginBytes?: number;
+  readonly linuxSample?: LinuxSample;
   readonly totalBytes: number;
   /** Host memory a new process can get without swapping (Linux MemAvailable, macOS vm_stat). */
   readonly availableBytes: number;
@@ -115,6 +120,25 @@ export type LaunchDecision =
 
 const gb = (bytes: number) => (bytes / GiB).toFixed(1).replace(/\.0$/, "") + " GB";
 
+const linuxMargin = makeLinuxMargin();
+export function withLinuxMargin(memory: HostMemory, at: number): HostMemory {
+  return {
+    ...memory,
+    linuxMarginBytes: linuxMargin(
+      at,
+      memory.availableBytes,
+      cushionBytes("linux", memory.totalBytes),
+      memory.linuxSample?.incompleteMemory === true ||
+        memory.pressure !== "normal" ||
+        memory.swapBytesPerSecond >= SWAP_BYTES_PER_SECOND,
+    ),
+  };
+}
+
+export const hostMargin = (memory: HostMemory) =>
+  (memory.kind === "linux" ? memory.linuxMarginBytes : undefined) ??
+  cushionBytes(memory.kind, memory.totalBytes);
+
 /** Pure decision over one reading. `estimateBytes` is an optional extra need for this agent. */
 export function decideLaunch(memory: HostMemory, label: string, estimateBytes = 0): LaunchDecision {
   const { kind } = memory;
@@ -130,7 +154,7 @@ export function decideLaunch(memory: HostMemory, label: string, estimateBytes = 
       kind,
       reason: `${label} is swapping (${(memory.swapBytesPerSecond / 1024 ** 2).toFixed(1)} MB/s)`,
     };
-  const hostCushion = cushionBytes(kind, memory.totalBytes);
+  const hostCushion = hostMargin(memory);
   const hostSpare = memory.availableBytes - hostCushion;
   const cgroup = memory.cgroup;
   const cgroupMargin = cgroup ? cgroupMarginBytes(cgroup.limitBytes) : undefined;
@@ -177,16 +201,7 @@ export const capacityWake = (reason: string | null | undefined): true | undefine
 
 // ---- Linux readers ----
 
-export function parseMeminfo(text: string) {
-  const field = (name: string) => {
-    const match = new RegExp(`^${name}:\\s+(\\d+) kB`, "m").exec(text);
-    return match ? Number(match[1]) * 1024 : undefined;
-  };
-  const total = field("MemTotal");
-  const available = field("MemAvailable");
-  if (total === undefined || available === undefined) throw new Error("meminfo is incomplete");
-  return { totalBytes: total, availableBytes: available };
-}
+export { parseMeminfo, parseVmstatSwap } from "../resourceTelemetry/LinuxCounters.ts";
 
 export function parsePsi(text: string) {
   const avg10 = (line: string) => {
@@ -203,52 +218,28 @@ export function psiPressure(psi: { some: number; full: number }): Pressure {
   return "normal";
 }
 
-/** Pages swapped in plus out since boot. */
-export function parseVmstatSwap(text: string) {
-  const field = (name: string) => {
-    const match = new RegExp(`^${name} (\\d+)$`, "m").exec(text);
-    if (!match) throw new Error("vmstat is incomplete");
-    return Number(match[1]);
-  };
-  return field("pswpin") + field("pswpout");
-}
-
 /** Tightest headroom and worst pressure along this process's cgroup v2 path. */
 export async function readCgroupMemory(
   read: (path: string) => Promise<string> = (path) => NodeFSP.readFile(path, "utf8"),
 ): Promise<Pick<HostMemory, "cgroup" | "pressure" | "pressureDetail">> {
-  const self = await read("/proc/self/cgroup").catch(() => "");
-  const path = /^0::(\/.*)$/m.exec(self)?.[1];
-  if (!path) return { pressure: "normal" };
+  return groupMemory(await readLinuxGroups((path) => read(path).catch(() => "")));
+}
+
+function groupMemory(groups: LinuxSample["cgroups"]) {
   let pressure: Pressure = "normal";
   let pressureDetail: string | undefined;
   let tightest:
     | { readonly limitBytes: number; readonly headroomBytes: number; readonly spare: number }
     | undefined;
-  for (let dir = path; dir !== "/" && dir !== ""; dir = dir.slice(0, dir.lastIndexOf("/")) || "/") {
-    const base = "/sys/fs/cgroup" + dir;
-    // Root PSI includes unrelated jobs stalled inside their own memory limits.
-    const [rawMax, psi] = await Promise.all([
-      read(base + "/memory.max").catch(() => "max"),
-      read(base + "/memory.pressure")
-        .then(parsePsi)
-        .catch(() => undefined),
-    ]);
-    if (psi) {
-      const level = psiPressure(psi);
+  for (const { path, limitBytes, headroomBytes, someAvg10: some, fullAvg10: full } of groups) {
+    if (some !== null && full !== null) {
+      const level = psiPressure({ some, full });
       if (pressureDetail === undefined || severity[level] > severity[pressure]) {
         pressure = level;
-        pressureDetail = `${dir} PSI some ${psi.some}%, full ${psi.full}%`;
+        pressureDetail = `${path} PSI some ${some}%, full ${full}%`;
       }
     }
-    const max = rawMax.trim();
-    if (max === "" || max === "max") continue;
-    const limitBytes = Number(max);
-    const currentRaw = (await read(base + "/memory.current").catch(() => "")).trim();
-    if (currentRaw === "") continue;
-    const current = Number(currentRaw);
-    if (!Number.isFinite(limitBytes) || limitBytes < 0 || !Number.isFinite(current)) continue;
-    const headroomBytes = Math.max(0, limitBytes - current);
+    if (limitBytes === null || headroomBytes === null) continue;
     const spare = headroomBytes - cgroupMarginBytes(limitBytes);
     if (
       tightest === undefined ||
@@ -315,28 +306,27 @@ export type SwapSampler = ReturnType<typeof makeSwapSampler>;
 const linuxSwap = makeSwapSampler();
 const macSwap = makeSwapSampler();
 
-/**
- * Linux reads only meminfo, memory PSI, vmstat and the cgroup files on this
- * process's path. Nothing from Windows or any published sample is consulted.
- */
+const sampleLinux = makeLinuxSampler();
+
 export async function readLinux(
   read: (path: string) => Promise<string> = readText,
   swap: SwapSampler = linuxSwap,
 ): Promise<HostMemory> {
-  const [meminfo, swapRate, cgroup] = await Promise.all([
-    read("/proc/meminfo").then(parseMeminfo),
-    swap(
-      () => read("/proc/vmstat").then(parseVmstatSwap),
-      (pages) => pages * 4096,
-    ),
-    readCgroupMemory(read),
-  ]);
+  const collect = read === readText ? sampleLinux : makeLinuxSampler({ read });
+  const { sample, bytesPerSecond } = await swap(
+    () => collect(),
+    (reading) => {
+      if (reading.swapPages === null) throw new Error("Linux swap counters unavailable");
+      return reading.swapPages * 4096;
+    },
+  );
   return {
     kind: "linux",
-    totalBytes: meminfo.totalBytes,
-    availableBytes: meminfo.availableBytes,
-    ...cgroup,
-    swapBytesPerSecond: swapRate.bytesPerSecond,
+    totalBytes: sample.totalMemoryBytes,
+    availableBytes: sample.availableMemoryBytes,
+    ...groupMemory(sample.cgroups),
+    swapBytesPerSecond: bytesPerSecond,
+    linuxSample: sample,
   };
 }
 
@@ -419,7 +409,14 @@ export async function readMac(
 /** Reads this machine's memory state. Unsupported platforms fail, which launches anyway. */
 export const readHostMemory = (platform: NodeJS.Platform): Promise<HostMemory> =>
   platform === "linux"
-    ? readLinux()
+    ? readLinux().then((memory) =>
+        withLinuxMargin(
+          memory,
+          memory.linuxSample
+            ? memory.linuxSample.sampledAt - performance.timeOrigin
+            : performance.now(),
+        ),
+      )
     : platform === "darwin"
       ? readMac()
       : Promise.reject(new Error(`no launch check for ${platform}`));
@@ -448,6 +445,13 @@ export const launchCheck = (input: LaunchCheckInput): Effect.Effect<LaunchDecisi
     return Effect.succeed({ ok: true });
   return Effect.tryPromise(input.read).pipe(
     Effect.timeout("2 seconds"),
+    Effect.tap((memory) =>
+      memory.linuxSample?.incompleteMemory
+        ? Effect.logWarning(
+            "Linux cgroup telemetry incomplete, checking available memory signals only",
+          )
+        : Effect.void,
+    ),
     Effect.map((memory) => decideLaunch(memory, input.label, input.estimateBytes)),
     Effect.catch((cause) =>
       Effect.logWarning("agent launch check skipped, launching anyway", { cause }).pipe(

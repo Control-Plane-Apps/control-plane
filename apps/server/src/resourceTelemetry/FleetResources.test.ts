@@ -106,6 +106,29 @@ describe("FleetResources", () => {
     });
 
     expect(FleetResources.countNativeRunningAgents(shell)).toBe(1);
+    const linux = { ...LOCAL_RESOURCES, platform: "linux", memoryHeadroomBytes: 1024 };
+    const [agent] = FleetResources.withAgentUsage(linux, shell).agentUsage ?? [];
+    expect(agent).toEqual({
+      threadId: "native-1",
+      title: "Thread native-1",
+      cpuMillicores: null,
+      peakCpuMillicores: null,
+      memoryBytes: null,
+      peakMemoryBytes: null,
+    });
+    expect(
+      FleetResources.withAgentUsage(
+        {
+          ...linux,
+          agentUsage: [
+            { ...agent!, memoryBytes: 100 },
+            { ...agent!, threadId: "mirror-1" },
+          ],
+        },
+        shell,
+      ).agentUsage,
+    ).toEqual([{ ...agent!, memoryBytes: 100 }]);
+    expect(FleetResources.withAgentUsage(LOCAL_RESOURCES, shell)).toBe(LOCAL_RESOURCES);
   });
 
   it.effect("reads local-only fleet with honest runningAgents and local capacityWaits", () =>

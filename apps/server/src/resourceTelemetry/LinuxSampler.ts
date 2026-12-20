@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Direct procfs/cgroup v2 reads outside the Effect runtime.
 import * as NodeFSP from "node:fs/promises";
-import { parseMeminfo, parseVmstatSwap } from "../agentMachines/launchCheck.ts";
+import { parseMeminfo, parseVmstatSwap } from "./LinuxCounters.ts";
 
 type Read = (path: string) => Promise<string>;
 
@@ -99,6 +99,10 @@ async function readAgent(
   };
 }
 
+export async function readLinuxGroups(read: Read) {
+  return readLimits(read, cgroup(await read("/proc/self/cgroup")));
+}
+
 async function readLimits(read: Read, own: string | null) {
   const groups: string[] = [];
   for (let path = own; path && path !== "/"; path = path.slice(0, path.lastIndexOf("/")))
@@ -124,6 +128,7 @@ async function readLimits(read: Read, own: string | null) {
       return {
         path,
         limitBytes,
+        limitKnown: max.trim() === "max" || (limitBytes !== null && currentBytes !== null),
         highBytes: counter(high),
         currentBytes,
         headroomBytes:
@@ -233,6 +238,12 @@ export function makeLinuxSampler(
     const memory = parseMeminfo(meminfo);
     return {
       sampledAt,
+      swapPages: swap,
+      incompleteMemory:
+        !own ||
+        cgroups.some(
+          (group) => !group.limitKnown || group.someAvg10 === null || group.fullAvg10 === null,
+        ),
       availableMemoryBytes: memory.availableBytes,
       totalMemoryBytes: memory.totalBytes,
       cpuCount,

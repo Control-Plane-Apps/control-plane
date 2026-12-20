@@ -10,6 +10,9 @@ import {
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { AgentAdmission } from "../../agentMachines/admission.ts";
+import { TurnWorkload } from "../../agentMachines/linuxGrowth.ts";
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
   linkedResultInput,
@@ -281,6 +284,8 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const readResults = resultBatch(sql);
   const rotation = sessionRotation(sql);
+  const linux = (yield* HostProcessPlatform) === "linux";
+  const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const machines = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const placements = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
   const orchestrationEngine = yield* OrchestrationEngineService;
@@ -2664,7 +2669,10 @@ const make = Effect.gen(function* () {
               }
             : request;
         // A correction can commit after dequeue, including during session startup.
-        if ((thread.quietThread || isStatusMessageId(message.id)) && message.source?.kind !== "agent") {
+        if (
+          (thread.quietThread || isStatusMessageId(message.id)) &&
+          message.source?.kind !== "agent"
+        ) {
           const held = yield* sql`
             SELECT 1 FROM projection_thread_activities
             WHERE thread_id=${thread.id} AND kind='status.answer-held'
@@ -2678,15 +2686,26 @@ const make = Effect.gen(function* () {
           }
         }
         if (linked) resultDelivery = "uncertain";
-        if (phaseAuthorized) {
-          return yield* providerService.sendTurn(input, {
-            phaseAuthorized,
-            ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
-          });
-        }
-        return yield* answerTurnId
-          ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
-          : providerService.sendTurn(input);
+        const send = phaseAuthorized
+          ? providerService.sendTurn(input, {
+              phaseAuthorized,
+              ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+            })
+          : answerTurnId
+            ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
+            : providerService.sendTurn(input);
+        if (!linux || message.source?.kind !== "agent" || answerTurnId) return yield* send;
+        const phase = message.source.backlog?.nextPhase;
+        const workload =
+          phase || !admission
+            ? Effect.succeed(phase?.workload)
+            : Effect.suspend(() => admission.creationEstimate(thread.id)).pipe(
+                Effect.map((estimate) => estimate?.workload),
+                Effect.catch((cause) =>
+                  Effect.logWarning("Missing agent workload", { cause }).pipe(Effect.as(undefined)),
+                ),
+              );
+        return yield* send.pipe(Effect.provideService(TurnWorkload, workload));
       }),
       "provider",
     ).pipe(

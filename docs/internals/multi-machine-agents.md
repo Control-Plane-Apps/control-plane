@@ -158,24 +158,29 @@ selection through an authenticated endpoint. External service access needs separ
 
 **Launch check.** One check in `apps/server/src/agentMachines/launchCheck.ts` decides
 whether a machine can start an agent. It runs on the destination when the turn that starts
-agent work commits, and again for readiness and placement offers. It reads live kernel state
-and keeps nothing between calls: no reservations, ledgers, samples or publications. It refuses
-only when:
+agent work commits, and again for readiness and placement offers. Each check reads the kernel directly. Placement offers and Machines
+snapshots cannot authorize a launch. A destination defers work under any of these conditions.
 
-- memory pressure is warn or critical (macOS `kern.memorystatus_vm_pressure_level`; Linux PSI
-  `full avg10` above 10 or `some avg10` above 40),
-- the machine is swapping right now (4 MiB/s or more over a 500 ms sample), or
-- spare memory would run out. Host spare is host `MemAvailable` (or macOS `vm_stat` available
-  memory) minus the host cushion: 4 GB on a MacBook, 6 GB on a Mac mini and 8 GB on Linux,
-  never more than a quarter of RAM. On Linux, if a cgroup `memory.max` applies on the
-  server's path, cgroup spare is `memory.max - memory.current` minus a small margin (512 MiB
-  or 5% of `memory.max`, whichever is larger), and spare memory is the smaller of host spare
-  and cgroup spare. An optional manager `estimate` must also fit inside spare memory.
+- Memory pressure reaches warning or critical on macOS. Linux checks only the server's cgroup
+  and its non-root ancestors (PSI `full avg10` above 10 or `some avg10` above 40). System PSI
+  can reflect unrelated jobs confined to their own scopes.
+- Swap traffic reaches 4 MiB/s. A cold check samples twice, 500 ms apart.
+- The estimated incremental demand would exhaust memory beyond the cushion. The host cushion
+  is 4 GiB on a MacBook, 6 GiB on a Mac mini and initially 8 GiB on Linux, capped at a quarter
+  of RAM. After several recent observations Linux varies the cushion between half and all
+  of its cold value according to drops in MemAvailable. Pressure or a gap restores the cold value.
+  Each bounded cgroup keeps the greater of 512 MiB and 5% of its limit. The smallest spare
+  budget across host and service limits binds because these budgets overlap.
 
-Each refusal names the machine, which limit bound (host or service limit) and the numbers.
-Refusals are temporary, so callers retry later with the same request ID. Any error, or a check
-that takes longer than 2 seconds, logs a
-warning and launches anyway. Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server to skip it.
+Linux uses 512 MiB when the caller supplies no estimate. For named workloads the recent
+growth of a Codex session's private pages can raise the declared estimate. It excludes child
+processes. Machines reports individual CPU and memory only for verified dedicated scopes.
+A shared service's usage cannot be attributed to an agent.
+
+A confirmed refusal allows the guarded queue to reconsider the same request after checking
+ownership, holds, Stop and existing receipts. Uncertain sends need reconciliation. A failed
+or timed-out launch check logs a warning and allows the launch after at most two seconds.
+Set `T3CODE_AGENT_LAUNCH_CHECK=off` on the server to skip it.
 
 Concurrent starts are not booked against each other. The destination's own check at commit is
 the guard. The check is not a scheduler for build or test jobs inside an agent. To bound one, run it

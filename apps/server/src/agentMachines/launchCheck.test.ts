@@ -435,7 +435,7 @@ describe("readers", () => {
         }
         assert.notInclude(reads, windowsSample);
         for (const path of reads)
-          assert.match(path, /^\/proc\/(meminfo|vmstat|self\/cgroup)$|^\/sys\/fs\/cgroup\//);
+          assert.match(path, /^\/proc\/(meminfo|vmstat|stat|self\/cgroup)$|^\/sys\/fs\/cgroup\//);
       }),
   );
 
