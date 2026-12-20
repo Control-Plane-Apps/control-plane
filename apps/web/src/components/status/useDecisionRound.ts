@@ -21,9 +21,6 @@ export function useDecisionRound(input: {
   readonly entries: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly isPending: (entry: AssistantNeedsYouEntry) => boolean;
 }) {
-  const request = useDecisionRequest((state) =>
-    state?.threadKey === input.threadKey ? state : null,
-  );
   const [changed, setChanged] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<DecisionRequest | null>(null);
@@ -37,24 +34,29 @@ export function useDecisionRound(input: {
     .map((entry) => ({ id: decisionEntryKey(entry), entry }))
     .filter(({ id, entry }) => !input.isPending(entry) && !(answeredIds?.has(id) ?? false));
   useEffect(() => {
-    if (!request) return;
-    clearDecisionRequest(request);
-    input.showSummary();
-    const available = queue.map((item) => item.entry);
-    const entry = matchDecision(available, request.target);
-    setChanged(!entry);
-    setFailed(null);
-    if (!entry) {
-      setRound(null);
-      return;
-    }
-    const order = request.order.flatMap((target) => {
-      const match = matchDecision(available, target);
-      return match ? [decisionEntryKey(match)] : [];
-    });
-    setFocusRequest(request);
-    setRound({ order, currentId: decisionEntryKey(entry), answeredIds: new Set() });
-  }, [request, input, queue]);
+    const openRequested = (request: DecisionRequest | null) => {
+      if (!request || request.threadKey !== input.threadKey) return;
+      clearDecisionRequest(request);
+      input.showSummary();
+      const available = queue.map((item) => item.entry);
+      const entry = matchDecision(available, request.target);
+      setChanged(!entry);
+      setFailed(null);
+      if (!entry) {
+        setRound(null);
+        return;
+      }
+      const order = request.order.flatMap((target) => {
+        const match = matchDecision(available, target);
+        return match ? [decisionEntryKey(match)] : [];
+      });
+      setFocusRequest(request);
+      setRound({ order, currentId: decisionEntryKey(entry), answeredIds: new Set() });
+    };
+    const unsubscribe = useDecisionRequest.subscribe(openRequested);
+    openRequested(useDecisionRequest.getState());
+    return unsubscribe;
+  }, [input, queue]);
   const queueIds = new Set(queue.map((item) => item.id));
   const current =
     round === null

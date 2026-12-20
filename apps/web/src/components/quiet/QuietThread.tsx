@@ -5,7 +5,7 @@ import type { quietTimeline } from "./quietThread.logic";
 function timestamp(value: string) {
   const date = new Date(value);
   return (
-    <time dateTime={value} title={date.toLocaleString()}>
+    <time dateTime={value} aria-label={date.toLocaleString()}>
       {date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
     </time>
   );

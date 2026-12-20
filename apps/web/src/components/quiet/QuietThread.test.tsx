@@ -1,5 +1,5 @@
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { requestDecision } from "./decisionRequest";
@@ -51,12 +51,15 @@ afterEach(async () => {
 it("selects the second card from the displayed order, stays on that version, closes and reopens safely", async () => {
   let round!: ReturnType<typeof useDecisionRound>;
   function Panel({ entries }: { entries: AssistantNeedsYouEntry[] }) {
-    round = useDecisionRound({
+    const value = useDecisionRound({
       threadKey: "thread",
       showSummary: () => {},
       entries,
       isPending: () => false,
     });
+    useLayoutEffect(() => {
+      round = value;
+    }, [value]);
     return null;
   }
   const select = () =>
@@ -81,7 +84,10 @@ it("selects the second card from the displayed order, stays on that version, clo
 it("retains the draft revision across an update, then releases it for the next draft", async () => {
   let captured: number | undefined;
   function Draft({ revision, editing }: { revision: number; editing: boolean }) {
-    captured = useQuietDraft("conversation", { ...state, revision }, editing);
+    const value = useQuietDraft("conversation", { ...state, revision }, editing);
+    useLayoutEffect(() => {
+      captured = value;
+    }, [value]);
     return null;
   }
   await act(() => {
