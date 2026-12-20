@@ -1,6 +1,7 @@
 import {
   AgentWorkloadEstimate,
   IsoDateTime,
+  MessageId,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
   PROJECT_STATUS_DETAIL_MAX,
@@ -606,6 +607,12 @@ export const StatusSetInput = Schema.Struct({
   recommendation: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description: `The full action you recommend, which is what you receive if the user goes with it. At most ${PROJECT_STATUS_LINE_MAX} characters.`,
+    }),
+  ),
+  confirmAnswer: Schema.optional(
+    Schema.Struct({ messageId: MessageId, openedAt: IsoDateTime }).annotate({
+      description:
+        "Acknowledge receipt of the exact decision answer from Status. Pass its answerMessageId and openedAt. This does not confirm completion of the work.",
     }),
   ),
   secondAnswer: Schema.optional(

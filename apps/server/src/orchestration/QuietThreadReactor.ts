@@ -51,6 +51,7 @@ function relevant(event: OrchestrationEvent) {
       return [
         "provider.turn.start.failed",
         "status.answer-held",
+        "status.answer-retried",
         "agent-send.dropped",
         "provider.user-steer.accepted",
       ].includes(event.payload.activity.kind);
@@ -337,11 +338,17 @@ export const layer = Layer.effect(
               FROM projection_thread_activities a
               LEFT JOIN projection_turns t ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
               WHERE a.thread_id=${threadId}
-              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','provider.user-steer.accepted')
+              AND kind IN ('provider.turn.start.failed','agent-send.dropped','status.answer-held','status.answer-retried','provider.user-steer.accepted')
               AND coalesce(json_extract(payload_json,'$.requestId'),json_extract(payload_json,'$.messageId'))
                 IN (SELECT value FROM json_each(${answerIdsJson}))
               ORDER BY a.rowid`;
+              const retried = new Set<string>();
               for (const row of receipts) {
+                if (row.kind === "status.answer-retried") {
+                  retried.add(row.id);
+                  if (delivery.get(row.id) === "dropped") delivery.set(row.id, "retrying");
+                  continue;
+                }
                 if (row.kind === "provider.user-steer.accepted") {
                   // The request joins an existing turn and is never its pending_message_id.
                   delivery.set(row.id, row.turn_state ?? "pending");
@@ -349,7 +356,14 @@ export const layer = Layer.effect(
                 }
                 const prior = delivery.get(row.id);
                 if (prior !== "completed" && prior !== "running" && prior !== "corrected")
-                  delivery.set(row.id, row.kind === "status.answer-held" ? "corrected" : "dropped");
+                  delivery.set(
+                    row.id,
+                    row.kind === "status.answer-held"
+                      ? "corrected"
+                      : retried.has(row.id)
+                        ? "error"
+                        : "dropped",
+                  );
               }
             }
             const shared = global

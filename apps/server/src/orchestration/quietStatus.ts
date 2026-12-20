@@ -167,6 +167,7 @@ export function numberedChoices(
   }
   const { choices } = parsed;
   const replies: string[] = [];
+  const holds = new Set<string>();
   const receipt: string[] = [];
   for (const [n, accept] of choices) {
     const d = seen.decisions[n - 1];
@@ -195,14 +196,16 @@ export function numberedChoices(
     }
     if (!accept) {
       const hold = "Hold. No alternative authorized. Ask for clarification.";
-      replies.push(statusDecisionButtonReplyText(row, live, hold));
+      const reply = statusDecisionButtonReplyText(row, live, hold);
+      holds.add(reply);
+      replies.push(reply);
       receipt.push(n + ". " + d.question + " " + hold);
       continue;
     }
     replies.push(recommendationReplyText(row, live));
     receipt.push(n + ". " + d.question + " Use the recommendation: " + d.recommendation);
   }
-  return { replies, text: text + "\n\n" + receipt.join("\n") };
+  return { replies, holds, text: text + "\n\n" + receipt.join("\n") };
 }
 
 export function assistantBoards(result: AssistantNeedsYouResult) {
@@ -334,17 +337,18 @@ export function answerReceipts(
   }
   for (const row of statuses) {
     const d = row.decision;
-    if (!d?.answerMessageId || !d.answeredAt) continue;
+    const answeredAt = d?.answeredAt ?? d?.heldAt;
+    if (!d?.answerMessageId || !answeredAt) continue;
     const receipt: QuietAnswerReceipt = {
       projectId,
       coordinatorThreadId,
       statusId: row.id,
       version: d.openedAt,
       messageId: d.answerMessageId,
-      answeredAt: d.answeredAt,
-      stage: "received",
+      answeredAt,
+      stage: d.confirmedAt ? "confirmed" : "received",
     };
-    if (!byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
   }
   const ordered = [...byAnswer.values()].sort(
     (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),
@@ -363,6 +367,7 @@ export function answerReceipts(
       return { ...r, stage: "delivered" };
     if (state === "error" || state === "interrupted" || state === "dropped")
       return { ...r, stage: "failed", ...(state === "dropped" ? { retryable: true } : {}) };
+    if (state === "retrying") return { ...r, stage: "queued" };
     if (state === "pending" && r.stage === "received") return { ...r, stage: "queued" };
     return receipt;
   });

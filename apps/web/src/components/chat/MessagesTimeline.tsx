@@ -459,8 +459,10 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
 // ---------------------------------------------------------------------------
 
 import { quietReceiptLabel, type QuietThreadState } from "@t3tools/contracts";
+const RetryAnswer = createContext<((id: string) => void) | undefined>(undefined);
 const AnswerReceipts = createContext<QuietThreadState["answerReceipts"]>(undefined);
 function AnswerReceipt({ messageId }: { messageId: string }) {
+  const retry = use(RetryAnswer);
   const receipt = quietReceiptLabel(use(AnswerReceipts), messageId);
   return receipt ? (
     <div
@@ -472,10 +474,20 @@ function AnswerReceipt({ messageId }: { messageId: string }) {
       }
     >
       {receipt.text}
+      {receipt.retryable && retry ? (
+        <button
+          type="button"
+          className="ms-2 cursor-pointer underline"
+          onClick={() => retry(messageId)}
+        >
+          Try again
+        </button>
+      ) : null}
     </div>
   ) : null;
 }
 interface MessagesTimelineProps {
+  retryQuietAnswer?: (id: string) => void;
   answerReceipts?: QuietThreadState["answerReceipts"];
   citationRequest?: AssistantCitationRequest | null;
   citationHistoryLoading?: boolean;
@@ -616,6 +628,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onManualNavigation,
   hideEmptyPlaceholder = false,
   emptyPlaceholder,
+  retryQuietAnswer,
   answerReceipts,
   quietFooter,
   topFadeEnabled = false,
@@ -1346,91 +1359,93 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }
 
   return (
-    <AnswerReceipts value={answerReceipts}>
-      <TimelineRowCtx value={sharedState}>
-        <TimelineRowActivityCtx value={activityState}>
-          <div
-            ref={setTimelineViewportElement}
-            className="relative h-full min-h-0"
-            data-assistant-citation-viewport="true"
-          >
-            {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
-              <AssistantSelectionToolbar
-                viewport={timelineViewportElement}
-                threadRef={citationThreadRef}
-                onCite={onCiteAssistantText}
-                {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
+    <RetryAnswer value={retryQuietAnswer}>
+      <AnswerReceipts value={answerReceipts}>
+        <TimelineRowCtx value={sharedState}>
+          <TimelineRowActivityCtx value={activityState}>
+            <div
+              ref={setTimelineViewportElement}
+              className="relative h-full min-h-0"
+              data-assistant-citation-viewport="true"
+            >
+              {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
+                <AssistantSelectionToolbar
+                  viewport={timelineViewportElement}
+                  threadRef={citationThreadRef}
+                  onCite={onCiteAssistantText}
+                  {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
+                />
+              ) : null}
+              <LegendList<MessagesTimelineRow>
+                ref={listRef}
+                data={rows}
+                extraData={`${listIdentityKey}:${rows.length}`}
+                keyExtractor={keyExtractor}
+                getItemType={getItemType}
+                renderItem={renderItem}
+                estimatedItemSize={90}
+                initialScrollAtEnd={citationRequest === null}
+                // Legend needs a data refresh to mount new pins without a scroll event.
+                dataVersion={readyCitationRequest?.key ?? listIdentityKey}
+                {...(alwaysRender ? { alwaysRender } : {})}
+                onLoad={onCitationListLoad}
+                {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
+                maintainScrollAtEnd={
+                  citationPositioning ||
+                  anchoredEndSpace ||
+                  !liveFollowEnabled ||
+                  disclosureToggleSettling
+                    ? false
+                    : isWorking && !prefersReducedMotion && settlingListIdentity === null
+                      ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
+                      : TIMELINE_MAINTAIN_SCROLL_AT_END
+                }
+                maintainVisibleContentPosition={
+                  citationPositioning ? false : maintainVisibleContentPosition
+                }
+                maintainScrollAtEndThreshold={1}
+                onScroll={handleScroll}
+                onItemSizeChanged={reportContentOverflow}
+                className={cn(
+                  "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                  topFadeEnabled && "topbar-scroll-fade",
+                )}
+                ListHeaderComponent={
+                  loadEarlier !== null ? (
+                    <TimelineLoadEarlierHeader
+                      loading={loadEarlier.loading}
+                      onLoadEarlier={loadEarlier.onLoadEarlier}
+                      fade={topFadeEnabled}
+                    />
+                  ) : roomyTop ? (
+                    TIMELINE_LIST_ROOMY_HEADER
+                  ) : topFadeEnabled ? (
+                    TIMELINE_LIST_FADE_HEADER
+                  ) : (
+                    TIMELINE_LIST_HEADER
+                  )
+                }
+                ListFooterComponent={timelineListFooter}
               />
-            ) : null}
-            <LegendList<MessagesTimelineRow>
-              ref={listRef}
-              data={rows}
-              extraData={`${listIdentityKey}:${rows.length}`}
-              keyExtractor={keyExtractor}
-              getItemType={getItemType}
-              renderItem={renderItem}
-              estimatedItemSize={90}
-              initialScrollAtEnd={citationRequest === null}
-              // Legend needs a data refresh to mount new pins without a scroll event.
-              dataVersion={readyCitationRequest?.key ?? listIdentityKey}
-              {...(alwaysRender ? { alwaysRender } : {})}
-              onLoad={onCitationListLoad}
-              {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-              contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
-              maintainScrollAtEnd={
-                citationPositioning ||
-                anchoredEndSpace ||
-                !liveFollowEnabled ||
-                disclosureToggleSettling
-                  ? false
-                  : isWorking && !prefersReducedMotion && settlingListIdentity === null
-                    ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-                    : TIMELINE_MAINTAIN_SCROLL_AT_END
-              }
-              maintainVisibleContentPosition={
-                citationPositioning ? false : maintainVisibleContentPosition
-              }
-              maintainScrollAtEndThreshold={1}
-              onScroll={handleScroll}
-              onItemSizeChanged={reportContentOverflow}
-              className={cn(
-                "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
-                topFadeEnabled && "topbar-scroll-fade",
-              )}
-              ListHeaderComponent={
-                loadEarlier !== null ? (
-                  <TimelineLoadEarlierHeader
-                    loading={loadEarlier.loading}
-                    onLoadEarlier={loadEarlier.onLoadEarlier}
-                    fade={topFadeEnabled}
-                  />
-                ) : roomyTop ? (
-                  TIMELINE_LIST_ROOMY_HEADER
-                ) : topFadeEnabled ? (
-                  TIMELINE_LIST_FADE_HEADER
-                ) : (
-                  TIMELINE_LIST_HEADER
-                )
-              }
-              ListFooterComponent={timelineListFooter}
-            />
-            <TimelineMinimap
-              items={minimapItems}
-              currentIndex={minimapCurrentIndex}
-              stripMap={minimapStripMap}
-              onSelect={(item) => {
-                onManualNavigation();
-                void listRef.current?.scrollToIndex({
-                  index: item.rowIndex,
-                  animated: true,
-                  viewOffset: 24,
-                });
-              }}
-            />
-          </div>
-        </TimelineRowActivityCtx>
-      </TimelineRowCtx>
-    </AnswerReceipts>
+              <TimelineMinimap
+                items={minimapItems}
+                currentIndex={minimapCurrentIndex}
+                stripMap={minimapStripMap}
+                onSelect={(item) => {
+                  onManualNavigation();
+                  void listRef.current?.scrollToIndex({
+                    index: item.rowIndex,
+                    animated: true,
+                    viewOffset: 24,
+                  });
+                }}
+              />
+            </div>
+          </TimelineRowActivityCtx>
+        </TimelineRowCtx>
+      </AnswerReceipts>
+    </RetryAnswer>
   );
 });
 

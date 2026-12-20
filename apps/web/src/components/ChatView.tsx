@@ -236,7 +236,7 @@ import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
 import { quietOwner } from "@t3tools/contracts";
 import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
-import { useQuietRead } from "./quiet/useQuietRead";
+import { useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
 import {
   quietAutoDecision,
@@ -3641,6 +3641,7 @@ export default function ChatView(props: ChatViewProps) {
     quiet,
     composerHasUnsentContent,
   );
+  const retryQuietAnswer = useQuietRetry(activeThreadRef);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
   const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
@@ -10811,6 +10812,7 @@ export default function ChatView(props: ChatViewProps) {
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
                   threadTitle={heldTimelineShell?.title ?? activeThread.title}
+                  retryQuietAnswer={retryQuietAnswer}
                   answerReceipts={paintOnlyDisplayedTimeline ? undefined : quiet?.answerReceipts}
                   quietFooter={
                     !paintOnlyDisplayedTimeline &&

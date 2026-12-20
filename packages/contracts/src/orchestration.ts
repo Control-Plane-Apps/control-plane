@@ -1455,6 +1455,24 @@ const AgentLifecycleGuard = Schema.optionalKey(
   }),
 );
 
+export function quietRetryCommand(threadId: ThreadId, messageId: MessageId, createdAt: string) {
+  return {
+    type: "thread.quiet.retry" as const,
+    threadId,
+    messageId,
+    createdAt,
+    commandId: CommandId.make("quiet-retry:" + JSON.stringify([threadId, messageId])),
+  };
+}
+
+const QuietRetryCommand = Schema.Struct({
+  type: Schema.Literal("thread.quiet.retry"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  createdAt: IsoDateTime,
+});
+
 const QuietReadCommand = Schema.Struct({
   type: Schema.Literal("thread.quiet.read"),
   commandId: CommandId,
@@ -1935,6 +1953,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietRetryCommand,
   QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
@@ -1979,6 +1998,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietRetryCommand,
   QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,

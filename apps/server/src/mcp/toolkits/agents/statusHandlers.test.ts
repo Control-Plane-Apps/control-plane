@@ -19,6 +19,7 @@ import {
   RemoteAgentsLocalOnly,
 } from "../../../agentMachines/testFixtures.ts";
 import {
+  quietRetryCommand,
   CheckpointRef,
   CommandId,
   PROJECT_STATUS_LIMIT,
@@ -2739,10 +2740,68 @@ it.effect(
             interactionMode: "default",
             createdAt: NOW,
           });
+        yield* dispatch({
+          type: "project.status.automate",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          statusId: "terms",
+          openedAt: decisions[1]!.openedAt,
+          enabled: true,
+          createdAt: NOW,
+        });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.autoAccept).toBeDefined();
         yield* reply("Yes to 1 and 3, hold off on 2");
         const after = yield* readMarker(PROJECT_ID);
         expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
-        expect(statusOf(after, "terms").decision?.answeredWith).toBe("reply");
+        expect(statusOf(after, "terms").decision?.answeredAt).toBeUndefined();
+        expect(statusOf(after, "terms").decision?.heldAt).toBe(NOW);
+        expect(statusOf(after, "terms").decision?.autoAccept).toBeUndefined();
+        yield* reply("yes to 2");
+        const accepted = statusOf(yield* readMarker(PROJECT_ID), "terms").decision!;
+        expect(accepted.answeredWith).toBe("recommendation");
+        expect(accepted.heldAt).toBeUndefined();
+        const messageId = accepted.answerMessageId!;
+        const retry = quietRetryCommand(COORDINATOR, messageId, NOW);
+        yield* dispatch(quietRetryCommand(COORDINATOR, MessageId.make("missing"), NOW)).pipe(
+          Effect.flip,
+        );
+        const failed = {
+          projectId: PROJECT_ID,
+          coordinatorThreadId: COORDINATOR,
+          messageId,
+          statusId: "terms",
+          version: accepted.openedAt,
+          answeredAt: NOW,
+          stage: "failed" as const,
+          retryable: true,
+        };
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          commandId: nextCommandId(),
+          threadId: COORDINATOR,
+          createdAt: NOW,
+          quietThread: {
+            ...seen,
+            revision: 3,
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
+            answerReceipts: [failed],
+          },
+        });
+        yield* dispatch({ ...retry, commandId: nextCommandId() }).pipe(Effect.flip);
+        const result = yield* dispatch(retry);
+        expect(yield* dispatch(retry)).toEqual(result);
+        yield* tools.set(COORDINATOR, {
+          kind: "decide",
+          id: "terms",
+          confirmAnswer: { messageId, openedAt: accepted.openedAt },
+        });
+        expect(
+          statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.confirmedAt,
+        ).toBeDefined();
         expect(statusOf(after, "site").decision?.answeredWith).toBe("recommendation");
         yield* reply("yes to 1").pipe(Effect.flip);
         expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredWith).toBe(

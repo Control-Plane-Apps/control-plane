@@ -2,6 +2,9 @@ import { useCallback, useRef } from "react";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   CommandId,
+  MessageId,
+  quietRetryCommand,
+  type ScopedThreadRef as QuietRef,
   ORCHESTRATION_WS_METHODS,
   type QuietThreadState,
   type ScopedThreadRef,
@@ -43,5 +46,23 @@ export function useQuietRead(
       });
     },
     [ref, connected, current, dispatch],
+  );
+}
+
+export function useQuietRetry(ref: QuietRef | null) {
+  const dispatch = useAtomCommand(read);
+  return useCallback(
+    (messageId: string) => {
+      if (ref)
+        void dispatch({
+          environmentId: ref.environmentId,
+          input: quietRetryCommand(
+            ref.threadId,
+            MessageId.make(messageId),
+            new Date().toISOString(),
+          ),
+        });
+    },
+    [dispatch, ref],
   );
 }

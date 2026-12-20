@@ -2,6 +2,9 @@ import { useFocusEffect } from "@react-navigation/native";
 import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   CommandId,
+  MessageId,
+  quietRetryCommand,
+  type ScopedThreadRef as QuietRef,
   ORCHESTRATION_WS_METHODS,
   type EnvironmentId,
   type ThreadId,
@@ -51,5 +54,23 @@ export function useQuietRead(
       const listener = AppState.addEventListener("change", acknowledge);
       return () => listener.remove();
     }, [environmentId, threadId, revision, send]),
+  );
+}
+
+export function useQuietRetry(ref: QuietRef | null) {
+  const dispatch = useAtomCommand(readCommand);
+  return useCallback(
+    (messageId: string) => {
+      if (ref)
+        void dispatch({
+          environmentId: ref.environmentId,
+          input: quietRetryCommand(
+            ref.threadId,
+            MessageId.make(messageId),
+            new Date().toISOString(),
+          ),
+        });
+    },
+    [dispatch, ref],
   );
 }

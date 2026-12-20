@@ -81,6 +81,7 @@ function hasDecisionFields(change: UpsertChange): boolean {
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.confirmAnswer !== undefined ||
     change.secondAnswer !== undefined ||
     change.deadline !== undefined ||
     change.why !== undefined
@@ -99,6 +100,7 @@ function nextDecision(
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.confirmAnswer !== undefined ||
     change.secondAnswer !== undefined ||
     setsWhy ||
     change.deadline !== undefined;
@@ -284,7 +286,16 @@ export function applyStatusUpsert(input: {
       ? { decision: undefined }
       : nextDecision(change, stored?.decision, now);
   if (typeof decided === "string") return decided;
-  const { decision } = decided;
+  let { decision } = decided;
+  if (change.confirmAnswer) {
+    if (
+      !decision?.answerMessageId ||
+      decision.answerMessageId !== change.confirmAnswer.messageId ||
+      decision.openedAt !== change.confirmAnswer.openedAt
+    )
+      return "Review the current answer before confirming receipt.";
+    decision = { ...decision, confirmedAt: decision.confirmedAt ?? now };
+  }
   const requested = change.state ?? stored?.state ?? "working";
   // A question always waits on the user; clearing one moves the row on unless told otherwise.
   const legacyState =
@@ -594,7 +605,8 @@ export const decideStatusAutomate = Effect.fn("decideStatusAutomate")(function* 
   const { status, decision } = found;
   if (
     command.enabled &&
-    (decision.deadline === undefined ||
+    (decision.heldAt !== undefined ||
+      decision.deadline === undefined ||
       Date.parse(decision.deadline) <= Date.parse(command.createdAt))
   ) {
     return yield* invariant(command.type, "This decision has no deadline still ahead to act at.");
@@ -656,6 +668,7 @@ export function requireOpenStatusQuestion(
 export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   readModel: OrchestrationReadModel,
   input: {
+    readonly hold?: boolean;
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly text: string;
@@ -707,6 +720,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   // An id-tagged reply answers only the question version the user saw: a reply
   // started before the question existed, or to an earlier wording, does not.
   if (reply.statusId !== undefined && reply.revision !== Date.parse(decision.openedAt)) return [];
+  const { heldAt: _held, confirmedAt: _confirmed, autoAccept: _optIn, ...unheld } = decision;
   const base = yield* withEventBase({
     aggregateKind: "project",
     aggregateId: project.id,
@@ -722,18 +736,20 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
         statusId: status.id,
         status: {
           ...status,
-          decision: {
-            ...decision,
-            answeredAt: input.createdAt,
-            answerMessageId: input.messageId,
-            ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
-            // The one-tap answer (or a notification's) sends exactly this body;
-            // anything else is the user's own words.
-            answeredWith:
-              reply.statusId !== undefined && isStatusRecommendationBody(reply.body, decision)
-                ? ("recommendation" as const)
-                : ("reply" as const),
-          },
+          decision: input.hold
+            ? { ...unheld, heldAt: input.createdAt, answerMessageId: input.messageId }
+            : {
+                ...unheld,
+                answeredAt: input.createdAt,
+                answerMessageId: input.messageId,
+                ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
+                // The one-tap answer (or a notification's) sends exactly this body;
+                // anything else is the user's own words.
+                answeredWith:
+                  reply.statusId !== undefined && isStatusRecommendationBody(reply.body, decision)
+                    ? ("recommendation" as const)
+                    : ("reply" as const),
+              },
         },
       },
     },

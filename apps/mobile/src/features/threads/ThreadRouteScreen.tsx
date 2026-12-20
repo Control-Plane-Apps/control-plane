@@ -1,6 +1,6 @@
 import { quietMobileHistory } from "./quietThread";
 import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
-import { AppText as Text } from "../../components/AppText";
+import { useQuietRetry } from "./useQuietRead";
 import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
@@ -48,7 +48,7 @@ import {
   projectScriptRuntimeEnv,
   resolveProjectScripts,
 } from "@t3tools/shared/projectScripts";
-import { Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
+import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
 import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
@@ -447,6 +447,11 @@ function ThreadRouteContent(
     composer.draftMessage.trim().length > 0 ||
     (selectedThread?.session?.status === "running" &&
       composer.conversation?.messages.at(-1)?.role === "user");
+  const retryQuietAnswer = useQuietRetry(
+    selectedThread
+      ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
+      : null,
+  );
   const quietNow = useMinuteNow();
   const autoDecision = quietAutoDecision(
     quiet,
@@ -1351,7 +1356,7 @@ function ThreadRouteContent(
                     return (
                       <>
                         {receipt ? (
-                          <Text
+                          <AppText
                             accessibilityLiveRegion="polite"
                             className={
                               receipt.failed
@@ -1360,7 +1365,16 @@ function ThreadRouteContent(
                             }
                           >
                             {receipt.text}
-                          </Text>
+                          </AppText>
+                        ) : null}
+                        {receipt?.retryable ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            className="min-h-11 justify-center self-end"
+                            onPress={() => retryQuietAnswer(entry.id)}
+                          >
+                            <AppText>Try again</AppText>
+                          </Pressable>
                         ) : null}
                         {renderFeedEntryAccessory?.(entry, markdown)}
                       </>
