@@ -138,6 +138,41 @@ it("withdraws only the named handoff and leaves delivery failures unresolved", (
   ).toEqual(["replaced", "received"]);
 });
 
+it("keeps a requested correction distinct from a proven hold during delivery races", () => {
+  const id = MessageId.make("reply");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const queued = answerReceipts("site", "owner", [], [answered], new Map([[id, "pending"]]));
+  const requested = answerReceipts(
+    "site",
+    "owner",
+    queued,
+    [],
+    new Map([[id, "correction-requested"]]),
+  );
+  expect(requested).toEqual(queued);
+  const completed = new Map([[id, "completed"]]);
+  expect(answerReceipts("site", "owner", requested, [], completed)[0]?.stage).toBe("delivered");
+  const held = answerReceipts("site", "owner", requested, [], new Map([[id, "corrected"]]));
+  expect(held[0]?.stage).toBe("held");
+  expect(answerReceipts("site", "owner", held, [], completed)).toEqual(held);
+});
+
+it("confirms only the acknowledged version and preserves it on reconnect", () => {
+  const id = MessageId.make("reply");
+  const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId: id } };
+  const delivered = answerReceipts("site", "owner", [], [answered], new Map([[id, "completed"]]));
+  const confirmed = { ...answered, decision: { ...answered.decision, confirmedAt: at } };
+  const newer = {
+    ...confirmed,
+    decision: { ...confirmed.decision, openedAt: "2026-12-19T20:01:00.000Z" },
+  };
+  const other = answerReceipts("site", "owner", delivered, [newer], new Map());
+  expect(other.map((r) => r.stage)).toEqual(["delivered", "confirmed"]);
+  const matched = answerReceipts("site", "owner", delivered, [confirmed], new Map());
+  expect(matched[0]?.stage).toBe("confirmed");
+  expect(answerReceipts("site", "owner", matched, [], new Map([[id, "pending"]]))).toEqual(matched);
+});
+
 it("keeps explicit holds separate from approvals and rejects duplicate choices", () => {
   expect(parseNumberedAnswers("Yes to 1 and 3, hold off on 2")?.choices).toEqual(
     new Map([
