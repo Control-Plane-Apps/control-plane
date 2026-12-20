@@ -225,6 +225,12 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         queuedSends: [queued],
         resultReceipts: ["result-1", "result-2"],
         recoveredRequestId: "cp-remote:req-1",
+        statusFollowUp: {
+          assignment: "root",
+          coordinator: "coordinator",
+          requestId: "cp-remote-send:a:followup",
+          replyPath: [ThreadId.make("coordinator")],
+        },
         resultAssignments: { "result-1": { assignment: "root", child: ThreadId.make("reviewer") } },
         lastPhase: "running",
         peerReceipts: [

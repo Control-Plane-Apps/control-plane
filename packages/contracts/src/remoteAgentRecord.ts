@@ -110,6 +110,17 @@ export const RemoteAgentRecord = Schema.Struct({
   firstMessageAccepted: Schema.optionalKey(Schema.Boolean),
   /** Last queued request accepted after a confirmed capacity refusal. */
   recoveredRequestId: Schema.optionalKey(Schema.String),
+  /** Latest accepted coordinator follow-up, retained when the bridge clears inFlight. */
+  statusFollowUp: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        assignment: Schema.String,
+        requestId: Schema.String,
+        coordinator: Schema.String,
+        replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+      }),
+    ),
+  ),
   resultReceipts: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Completed child receipts belong to the manager assignment that accepted them. */
   resultAssignments: Schema.optionalKey(
