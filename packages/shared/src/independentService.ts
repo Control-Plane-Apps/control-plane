@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - The native control socket uses cross-process timestamps and deadlines outside the Effect runtime.
 // Private Mac desktop control plane. The existing HTTP and WebSocket listeners
 // remain the only data plane, including for paired devices.
 import * as NodeCrypto from "node:crypto";

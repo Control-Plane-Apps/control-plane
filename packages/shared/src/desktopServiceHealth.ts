@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off globalTimers:off - The synchronous desktop attachment expires on both wall and monotonic time, even across sleep.
 import {
   ServiceLeaseLost,
   contact,

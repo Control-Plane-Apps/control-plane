@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { createModelSelection } from "@t3tools/shared/model";
 import { expect } from "vite-plus/test";
 
@@ -15,6 +16,7 @@ import * as ServerConfig from "../config.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
 import { writeFakeCli } from "../testUtils/fakeCli.ts";
+const encodeScenario = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DEFAULT_TEST_MODEL_SELECTION = createModelSelection(
@@ -163,7 +165,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
   for (const scenario of ["success", "missing-isolation", "wrong-model", "hooks", "rerouted"]) {
     it.effect(`isolated Codex coordinator answer: ${scenario}`, () =>
       Effect.gen(function* () {
-        if (process.platform === "win32") return;
+        if ((yield* HostProcessPlatform) === "win32") return;
         const fs = yield* FileSystem.FileSystem;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-answer-fixture-" });
         const binaryPath = writeFakeCli({
@@ -174,7 +176,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
             import { dirname } from "node:path";
             import { writeFileSync } from "node:fs";
             import assert from "node:assert/strict";
-            const scenario = ${JSON.stringify(scenario)};
+            const scenario = ${encodeScenario(scenario)};
             const features = {};
             const args = process.argv.slice(2);
             for (const [i,arg] of args.entries()) if (arg === "--disable") features[args[i+1]] = false;

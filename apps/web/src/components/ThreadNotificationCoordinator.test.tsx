@@ -329,6 +329,7 @@ describe("thread notifications", () => {
     state.coordinatorCompletedAt = null;
     state.quietThread = {
       revision: 0,
+      history: [],
       readRevision: 0,
       activity: [],
       decisions: [],

@@ -31,6 +31,7 @@ const disabled = [
   "memories",
 ];
 
+const isTextGenerationError = Schema.is(TextGenerationError);
 const isInitialized = Schema.is(Schema.Struct({ codexHome: Schema.String }));
 
 const isConfig = Schema.is(
@@ -215,7 +216,7 @@ export const makeCodexCoordinatorAnswer = Effect.fnUntraced(function* (
     Effect.scoped,
     Effect.timeout("90 seconds"),
     Effect.mapError((error) =>
-      error instanceof TextGenerationError
+      isTextGenerationError(error)
         ? error
         : answerError("Codex isolated generation is unsupported, failed or timed out."),
     ),
