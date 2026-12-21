@@ -100,6 +100,7 @@ import {
   LINK_UP,
   LocalStallMeter,
   observeLink,
+  startLocalStallMeter,
   type LinkLiveness,
 } from "./linkLiveness.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
@@ -286,7 +287,7 @@ const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const store = yield* RemoteAgentStore;
   const sql = yield* SqlClient.SqlClient;
-  const stallMeter = yield* LocalStallMeter;
+  const stallMeter = (yield* LocalStallMeter) ?? (yield* startLocalStallMeter);
   const withAgentWriter = <A>(threadId: string, operation: Effect.Effect<A, AgentMachinesError>) =>
     Effect.gen(function* () {
       const record = Option.getOrNull(
