@@ -92,6 +92,7 @@ it.skipIf(process.platform === "win32")(
     });
     try {
       control.markReady();
+      await expect(contact(root, "reattach", "wrong-generation")).rejects.toThrow();
       const first = await contact(root, "attach");
       if (!first.lease) throw Error("Missing fixture lease");
       const health = desktopServiceHealth(root, { ...first, lease: first.lease });
@@ -101,6 +102,8 @@ it.skipIf(process.platform === "win32")(
         const watching = health.check(true);
         const next = await contact(root, "attach");
         expect(next.lease).not.toBe(first.lease);
+        await expect(contact(root, "reattach", next.generation)).rejects.toThrow();
+        expect((await contact(root, "status", next.lease)).ready).toBe(true);
         expect(await watching).toBe(false);
         expect(health.version()).toBeNull();
         expect(await health.check()).toBe(false);
@@ -113,3 +116,44 @@ it.skipIf(process.platform === "win32")(
     }
   },
 );
+
+it("ignores a late discovery after intentional detach", async () => {
+  vi.useFakeTimers();
+  const reply = Promise.withResolvers<ServiceStatus>();
+  const request = vi
+    .fn<typeof contact>()
+    .mockRejectedValueOnce(Error("gone"))
+    .mockReturnValue(reply.promise);
+  const replace = vi.fn(async () => {});
+  const health = desktopServiceHealth("fixture", owner, request, replace);
+  try {
+    expect(await health.check()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(request).toHaveBeenCalledTimes(2);
+    health.stop();
+    reply.resolve({ ...owner, generation: "new" });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(replace).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(health.version()).toBeNull();
+  } finally {
+    health.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("bounds rediscovery while the writer is absent", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn<typeof contact>().mockRejectedValue(Error("gone"));
+  const health = desktopServiceHealth("fixture", owner, request, async () => {});
+  try {
+    await health.check();
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(request.mock.calls.filter((call) => call[2] === "")).toHaveLength(60);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(health.version()).toBeNull();
+  } finally {
+    health.stop();
+    vi.useRealTimers();
+  }
+});

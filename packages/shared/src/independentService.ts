@@ -53,7 +53,7 @@ export interface ServiceStatus extends BackendIdentity {
   lease?: string;
   result?: "blocked" | "stopping";
 }
-type Operation = "watch" | "status" | "attach" | "quit" | "retire";
+type Operation = "watch" | "status" | "reattach" | "attach" | "quit" | "retire";
 const random = () => NodeCrypto.randomBytes(32).toString("hex");
 const mac = (key: Buffer, value: string) =>
   NodeCrypto.createHmac("sha256", key).update(value).digest("hex");
@@ -216,7 +216,13 @@ export async function serveControl(
       });
       return;
     }
-    if (op === "attach") {
+    // Automatic recovery can claim only the observed, still-unclaimed generation.
+    // A competing desktop's explicit attachment always takes precedence.
+    if (op === "reattach" && (owner !== generation || lease)) {
+      reply(409);
+      return;
+    }
+    if (op === "attach" || op === "reattach") {
       try {
         const credential = hooks.credential();
         revokeWatch?.();

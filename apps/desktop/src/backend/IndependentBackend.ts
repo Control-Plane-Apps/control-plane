@@ -267,6 +267,62 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   const healthy = () => current?.health.version() != null;
   launch.serverVersion = () => current?.health.version() ?? null;
   const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
+  type Session = Awaited<ReturnType<typeof connectIndependent>>;
+  let detach = 0;
+  function track(config: DesktopBackendStartConfig, session: Session): Effect.Effect<void> {
+    return Effect.gen(function* () {
+      const epoch = detach;
+      const health = desktopServiceHealth(launch.root, session, contact, (candidate, signal) =>
+        Effect.runPromise(
+          mutex.withPermits(1)(
+            Effect.gen(function* () {
+              const valid = () =>
+                !signal.aborted && epoch === detach && !updating && current?.session === session;
+              if (!valid() || !(yield* localEnabled) || !valid()) return;
+              const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
+              checkIdentity(expected, candidate);
+              const next = yield* Effect.promise(() =>
+                contact(launch.root, "reattach", candidate.generation, undefined, signal),
+              );
+              checkIdentity(expected, next);
+              if (
+                !valid() ||
+                !next.ready ||
+                !next.lease ||
+                !next.credential ||
+                next.generation !== candidate.generation ||
+                next.pid !== candidate.pid ||
+                next.version !== candidate.version
+              )
+                return;
+              yield* track(config, { ...next, credential: next.credential, lease: next.lease });
+            }),
+          ),
+        ),
+      );
+      yield* Effect.promise(() => health.check()).pipe(
+        Effect.onInterrupt(() => Effect.sync(health.stop)),
+        Effect.flatMap((valid) => {
+          if (!valid || epoch !== detach) {
+            health.stop();
+            return Effect.die(Error("Service changed during startup"));
+          }
+          current?.health.stop();
+          recovering = false;
+          current = {
+            config: {
+              ...config,
+              bootstrap: { ...config.bootstrap, desktopBootstrapToken: session.credential },
+            },
+            session,
+            health,
+          };
+          return Effect.void;
+        }),
+      );
+      yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
+    });
+  }
   const start = mutex.withPermits(1)(
     Effect.gen(function* () {
       startAttempted = true;
@@ -282,28 +338,11 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
       if (recovering && !(yield* localEnabled)) return;
       const config = yield* spec.configResolve.pipe(Effect.orDie);
       const session = yield* Effect.promise(() => connectIndependent(config, launch, recovering));
-      const attached = {
-        ...config,
-        bootstrap: { ...config.bootstrap, desktopBootstrapToken: session.credential },
-      };
       yield* waitForHttpReady({ ...config, timeout: Duration.minutes(1) }).pipe(
         Effect.provide(ready),
         Effect.orDie,
       );
-      const health = desktopServiceHealth(launch.root, session);
-      yield* Effect.promise(() => health.check()).pipe(
-        Effect.onInterrupt(() => Effect.sync(health.stop)),
-        Effect.flatMap((valid) => {
-          if (!valid) {
-            health.stop();
-            return Effect.die(Error("Service changed during startup"));
-          }
-          recovering = false;
-          current = { config: attached, session, health };
-          return Effect.void;
-        }),
-      );
-      yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
+      yield* track(config, session);
     }),
   );
   const prepareForUpdate = mutex.withPermits(1)(
@@ -322,22 +361,26 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
     readonly preserveOwner?: boolean;
     readonly timeout?: Duration.Duration;
   }) =>
-    mutex.withPermits(1)(
-      Effect.gen(function* () {
-        const active = current;
-        if (!active) return;
-        active.health.stop();
-        current = undefined;
-        if (!updating && !options?.preserveOwner) {
-          // Never signal a PID from disk. Only the most recent attachment's
-          // private lease may request intentional shutdown.
-          yield* Effect.tryPromise(() => contact(launch.root, "quit", active.session.lease)).pipe(
-            Effect.catch(() => Effect.logWarning("Independent service did not confirm quit")),
-          );
-        }
-        yield* spec.onShutdown?.() ?? Effect.void;
-      }),
-    );
+    Effect.suspend(() => {
+      detach++;
+      return mutex.withPermits(1)(
+        Effect.gen(function* () {
+          recovering = false;
+          const active = current;
+          if (!active) return;
+          active.health.stop();
+          current = undefined;
+          if (!updating && !options?.preserveOwner) {
+            // Never signal a PID from disk. Only the most recent attachment's
+            // private lease may request intentional shutdown.
+            yield* Effect.tryPromise(() => contact(launch.root, "quit", active.session.lease)).pipe(
+              Effect.catch(() => Effect.logWarning("Independent service did not confirm quit")),
+            );
+          }
+          yield* spec.onShutdown?.() ?? Effect.void;
+        }),
+      );
+    });
   // Only an explicit stop owns quit. A startup failure or unexpected scope
   // exit in the replacement desktop must leave a healthy owner available.
   yield* Effect.addFinalizer(() => stop({ preserveOwner: true }));
