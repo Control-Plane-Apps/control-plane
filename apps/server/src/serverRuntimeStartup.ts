@@ -707,13 +707,28 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               });
             }
             const capabilities = yield* providerService.getCapabilities(providerInstanceId);
-            yield* providerService.sendTurn({
+            const resumed = yield* providerService.sendTurn({
               threadId: thread.id,
               ...(capabilities.promptlessTurnContinuation === true
                 ? { continuation: true }
                 : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
               interactionMode: thread.interactionMode,
             });
+            const previous = session.activeTurnId ?? continuationTurnId;
+            if (previous && resumed.threadId === thread.id && resumed.turnId !== previous) {
+              // A failed receipt must never cause another provider send.
+              const database = yield* Effect.serviceOption(SqlClient.SqlClient);
+              if (Option.isSome(database)) {
+                const sql = database.value;
+                yield* sql`INSERT INTO provider_restart_lineage
+                  (thread_id, thread_created_at, previous_turn, resumed_turn)
+                  VALUES (${thread.id}, ${thread.createdAt}, ${previous}, ${resumed.turnId})`.pipe(
+                  Effect.catch(() =>
+                    Effect.logWarning("Could not record restart lineage", { threadId: thread.id }),
+                  ),
+                );
+              }
+            }
           });
           const continuationExit = yield* Effect.exit(continuation);
           if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
@@ -936,7 +951,8 @@ export const make = (options?: StartupOptions) =>
       yield* installDrain(
         Effect.gen(function* () {
           yield* commandGate.awaitCommandReady;
-          if (Option.isNone(registry) || !linkedQueueIdle(yield* registry.value.listForMove)) return false;
+          if (Option.isNone(registry) || !linkedQueueIdle(yield* registry.value.listForMove))
+            return false;
           if (!providers.idleForDrain || !orchestrationReactor.drain) return false;
           if (!(yield* providers.idleForDrain)) return false;
           if (

@@ -63,6 +63,7 @@ import {
   judgeRequest,
   remotePhase,
   remoteResultText,
+  resumedResult,
   remoteStartFailureDetail,
 } from "./remoteAgentState.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
@@ -547,6 +548,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   ) {
     const request = record.inFlight;
     if (request === null) return;
+    let unverified = false;
     const complete = update(record, (current) =>
       current.stoppingAt || current.inFlight?.messageId !== request.messageId
         ? current
@@ -556,7 +558,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             ...(verdict.startFailure && !request.suppressed && !request.noResult
               ? { failedStartRequestId: request.messageId }
               : {}),
-            ...(current.assignment?.requestId === request.messageId
+            ...(!unverified && current.assignment?.requestId === request.messageId
               ? {
                   assignment: {
                     ...current.assignment,
@@ -627,7 +629,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       let text: string | null | undefined;
       let resultTurnId: TurnId | undefined;
       let nextCursor: string | undefined;
-      if (verdict.startFailure && verified) {
+      let split = request.quarantined === true;
+      if (split) {
+        text = undefined;
+      } else if (verdict.startFailure && verified) {
         const failure = remoteStartFailureDetail({
           activities: thread?.activities ?? [],
           requestMessageId: request.messageId,
@@ -653,15 +658,49 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         // Checkpoints can arrive after this poll. Persist the attribution,
         // release the queue, and check progress only if a revision is requested.
         if (own?.state === "completed") resultTurnId = own.turnId;
-        // Older peers supply no map. Only an unambiguous latest request
-        // can use their shell outcome. An empty map explicitly proves less.
-        if (verified && ((!cursor && evidence === undefined) || (own && own.state !== "running"))) {
+        const end = thread.latestTurn;
+        const tail = original && thread.messages.slice(thread.messages.indexOf(original) + 1);
+        // Prefixes can identify an ambiguous split, never authorize the join.
+        split = !!(
+          end?.state === "completed" &&
+          !cursor &&
+          tail &&
+          tail.some((m) => m.role === "assistant" && m.turnId === end.turnId && !m.streaming) &&
+          (own?.resumedTurnId ||
+            (tail.some((m) => m.role === "assistant" && m.turnId && m.turnId !== end.turnId) &&
+              tail.every(
+                (m) =>
+                  m.role !== "user" ||
+                  m.id.startsWith("cp-remote-send:" + record.threadId + ":peer:reply:") ||
+                  m.id.startsWith("cp-remote-send:" + record.threadId + ":reply:"),
+              )))
+        );
+        if (split) {
+          if (
+            verified &&
+            own?.resumedTurnId &&
+            (own.state === "completed" || own.state === "interrupted") &&
+            evidence?.filter((t) => t.requestId === request.messageId).length === 1 &&
+            !evidence.some((t) => t.turnId === own.resumedTurnId)
+          ) {
+            text = resumedResult({
+              thread,
+              request,
+              previous: own.turnId,
+              resumed: own.resumedTurnId,
+            });
+            resultTurnId = own.resumedTurnId;
+          }
+        } else if (
+          verified &&
+          ((!cursor && evidence === undefined) || (own && own.state !== "running"))
+        ) {
           text = remoteResultText({
             messages: thread.messages,
             requestMessageId: request.messageId,
             latestTurn: view.latestTurn,
             requestTurnId: own?.turnId,
-            ...(request.answeredPeerMessageId ? { continuationThreadId: record.threadId } : {}),
+            answers: request.answers,
           });
           if (own && own.turnId !== view.latestTurn?.turnId) {
             switch (own.state) {
@@ -680,7 +719,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           }
         }
       }
-      if (text === undefined) {
+      if (text === undefined && !split) {
         // Warn without consuming the result receipt or starting queued work.
         const now = yield* nowMs;
         const pending = wait ?? { since: now, notified: false };
@@ -690,11 +729,23 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (!wait) return;
         if (now - wait.since < REMOTE_AGENT_OUTAGE_GRACE_MS) return;
       }
-      if (text === undefined && wait?.notified) {
+      if (text === undefined && (split || wait?.notified)) {
         // The peer keeps answering but never proves this reply. Report it once
         // as unverified, under its own push ID, so queued sends can go on. It is
         // not a task failure: keep what the peer's shell reported about the turn.
-        if (!thread || (yield* nowMs) - wait.since < UNVERIFIED_RELEASE_MS) return;
+        if (!split && (!thread || !wait || (yield* nowMs) - wait.since < UNVERIFIED_RELEASE_MS))
+          return;
+        if (!request.quarantined) {
+          yield* update(record, (current) =>
+            current.inFlight?.messageId === request.messageId &&
+            !current.stoppingAt &&
+            current.inFlight.answeredPeerMessageId === request.answeredPeerMessageId
+              ? { ...current, inFlight: { ...current.inFlight, quarantined: true } }
+              : current,
+          );
+        }
+        unverified = true;
+        resultTurnId = undefined;
         outcome = {
           kind: "unverified",
           reported: reportedKind(verdict.outcome),
@@ -738,10 +789,12 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         latest.stoppingAt ||
         latest.handoff ||
         latest.inFlight?.messageId !== request.messageId ||
+        (unverified && !latest.inFlight.quarantined) ||
         latest.inFlight.suppressed ||
         latest.inFlight.replyTo !== request.replyTo ||
         latest.inFlight.noResult ||
-        latest.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId
+        latest.inFlight.answeredPeerMessageId !== request.answeredPeerMessageId ||
+        latest.inFlight.answers?.length !== request.answers?.length
       )
         return;
       const delivery = deliver(
@@ -1166,9 +1219,28 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           }),
         );
         if (deferredDelivery) yield* deferredDelivery;
-        continue;
+        if (
+          !record.queuedSends.length ||
+          !request?.answeredPeerMessageId ||
+          request.suppressed ||
+          request.noResult
+        )
+          continue;
+        const released = Option.getOrNull(yield* store.get(record.threadId));
+        if (
+          !released ||
+          !samePlacement(released, record) ||
+          released.inFlight ||
+          released.state !== "open" ||
+          released.waitId ||
+          released.handoff ||
+          released.stoppingAt ||
+          !released.queuedSends.length
+        )
+          continue;
+        record = released;
       }
-      if (!record.waitId && request === null && record.queuedSends.length > 0) {
+      if (!record.waitId && record.inFlight === null && record.queuedSends.length > 0) {
         const next = record.queuedSends[0]!;
         if (!next.noResult && !isRemotePeerRequestId(next.messageId)) {
           const route = yield* resolveRecipient(record, next.replyTo);

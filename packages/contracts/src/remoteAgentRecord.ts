@@ -21,6 +21,17 @@ export const RemoteAgentRequest = Schema.Struct({
   sentAt: Schema.String,
   /** Latest message from this worker that its manager answered during this request. */
   answeredPeerMessageId: Schema.optionalKey(Schema.String),
+  quarantined: Schema.optionalKey(Schema.Literal(true)),
+  answers: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        question: Schema.String,
+        messageId: Schema.String,
+        turnId: TurnId,
+        sender: Schema.String,
+      }),
+    ),
+  ),
   /** The peer thread's latest turn before the send, so its own turn can be told apart. */
   baselineTurnId: Schema.NullOr(Schema.String),
   /** A stop cut the request off: its result is not pushed. */
@@ -29,6 +40,19 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  decision: Schema.optionalKey(
+    Schema.Struct({
+      machine: Schema.String,
+      project: Schema.String,
+      created: Schema.String,
+      peerCreated: Schema.String,
+      answer: Schema.String,
+      opened: Schema.String,
+      status: Schema.String,
+      assignment: Schema.String,
+      version: Schema.Int,
+    }),
+  ),
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
   /** Recheck the original one-off placement before delivering a held manager request. */
   managedOneOff: Schema.optionalKey(Schema.Boolean),
@@ -63,6 +87,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
 export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 
 export const RemoteAgentRecord = Schema.Struct({
+  deliveredDecision: Schema.optionalKey(Schema.String),
   assignment: Schema.optionalKey(
     Schema.Struct({
       version: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),

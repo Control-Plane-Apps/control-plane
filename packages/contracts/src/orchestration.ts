@@ -1343,6 +1343,7 @@ export const OrchestrationThreadDetailPage = Schema.Struct({
         requestId: MessageId,
         turnId: TurnId,
         state: OrchestrationLatestTurnState,
+        resumedTurnId: Schema.optionalKey(TurnId),
         verifiedEdit: Schema.optionalKey(Schema.Literal(true)),
         /** Older peers strip unknown command fields, so require explicit support. */
         guardedAnswer: Schema.optionalKey(Schema.Literal(true)),

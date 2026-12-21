@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestrationCommand,
@@ -39,6 +41,7 @@ const makeThread = (
   deletedAt: string | null = null,
 ) => ({
   id: ThreadId.make(id),
+  createdAt: updatedAt,
   archivedAt,
   deletedAt,
   interactionMode: "default" as const,
@@ -274,7 +277,7 @@ it.effect.each(
                   payload.continueAfterServerUpdate === null
                 );
               }).length;
-              return clearedCount === 1;
+              return clearedCount === 2;
             }).pipe(
               Effect.flatMap((firstMarkerCleared) =>
                 firstMarkerCleared ? Deferred.succeed(continuationCleared, undefined) : Effect.void,
@@ -298,6 +301,17 @@ it.effect.each(
       );
       yield* Deferred.await(continuationSent);
       yield* Deferred.await(continuationCleared);
+      const sql = yield* SqlClient.SqlClient;
+      const receipts =
+        yield* sql`SELECT thread_id, previous_turn, resumed_turn FROM provider_restart_lineage
+        WHERE thread_created_at=${updatedAt} ORDER BY thread_id`;
+      assert.deepStrictEqual(
+        receipts.map((row) => [row.thread_id, row.previous_turn, row.resumed_turn]),
+        [
+          [codex.id, codex.session.activeTurnId, "continued-" + codex.id],
+          [fallback.id, fallbackContinuationTurnId, "continued-" + fallback.id],
+        ],
+      );
 
       assert.deepStrictEqual(
         sends.toSorted((left, right) =>
@@ -363,7 +377,7 @@ it.effect.each(
         }),
         true,
       );
-    }),
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
 it.effect("does not continue archived or deleted marked sessions", () => {

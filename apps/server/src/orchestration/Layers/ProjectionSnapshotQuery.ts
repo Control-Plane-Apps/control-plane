@@ -4339,7 +4339,29 @@ pending_approval_requests AS (
                   edit?.turnId === turnId &&
                   hasCheckpointedEdit(edit.files, edit.payloads, edit.root);
               }
+              const [resume] =
+                (state === "interrupted" || state === "completed") &&
+                windowRows.at(-2) === row &&
+                windowRows.at(-1)?.requestId === null
+                  ? yield* sql<{ resumed: string }>`
+                SELECT proof.resumed_turn AS resumed FROM provider_restart_lineage proof
+                JOIN projection_turns first ON first.thread_id=proof.thread_id
+                  AND first.turn_id=proof.previous_turn AND first.pending_message_id=${requestId}
+                JOIN projection_turns last ON last.thread_id=proof.thread_id
+                  AND last.turn_id=proof.resumed_turn AND last.pending_message_id IS NULL
+                  AND last.state='completed' AND last.row_id>first.row_id
+                WHERE proof.thread_id=${threadId} AND proof.thread_created_at=${core.value.threadRow.createdAt}
+                  AND proof.previous_turn=${turnId}
+                  AND NOT EXISTS (SELECT 1 FROM projection_turns other
+                    WHERE other.thread_id=proof.thread_id AND other.row_id>first.row_id AND other.row_id<last.row_id)
+              `.pipe(
+                      Effect.mapError(
+                        toPersistenceSqlError("ProjectionSnapshotQuery.restartLineage"),
+                      ),
+                    )
+                  : [];
               agentTurns.push({
+                ...(resume ? { resumedTurnId: TurnId.make(resume.resumed) } : {}),
                 requestId,
                 turnId,
                 state,

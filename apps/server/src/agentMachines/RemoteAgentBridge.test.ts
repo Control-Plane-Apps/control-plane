@@ -1411,7 +1411,9 @@ describe("RemoteAgentBridge delivery", () => {
           // A temporary failure is not absence: nothing is sent and the request stays.
           yield* sql`ALTER TABLE orchestration_command_receipts RENAME TO receipts_offline`;
           yield* waitOutUnverified(bridge);
-          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(request());
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(
+            request({ quarantined: true }),
+          );
           expect(h.pushes().map((push) => push.commandId)).toEqual([legacyId]);
         }),
       );
@@ -3640,5 +3642,113 @@ it.layer(NodeServices.layer)("consumed manager receipts", (it) => {
         });
       }),
     );
+  }
+});
+
+const restoreRemoteRecord = Schema.decodeUnknownEffect(RemoteAgentRecord);
+
+describe("restart-split linked results", () => {
+  for (const scenario of [
+    "exact",
+    "missing",
+    "wrong turn",
+    "forged reply",
+    "wrong sender",
+    "wrong assignment",
+    "hold",
+    "stop",
+  ] as const) {
+    it.effect(scenario, () => {
+      const h = harness();
+      return h.run(
+        Effect.gen(function* () {
+          const first = TurnId.make("T1");
+          const second = TurnId.make("T2");
+          const answers = ["peer:reply:q", "reply:q"].map((suffix, i) => ({
+            messageId: "cp-remote-send:remote-1:" + suffix,
+            turnId: first,
+            sender: "coordinator",
+            question: "question" + i,
+          }));
+          const flight = request({ answeredPeerMessageId: "question1", answers });
+          const latestTurn = {
+            ...completedTurn(second),
+            assistantMessageId: MessageId.make("final"),
+          };
+          const queuedSends = ["first", "second"].map((text) => ({
+            messageId: "cp-remote-send:remote-1:peer:" + text,
+            text,
+            queuedAt: TEST_NOW,
+            replyTo: "coordinator",
+          }));
+          const rows = [
+            {
+              id: flight.messageId,
+              role: "user",
+              text: "assignment",
+              source: {
+                kind: "agent",
+                threadId: scenario === "wrong sender" ? "other" : "coordinator",
+              },
+            },
+            { id: "partial", role: "assistant", text: "working", turnId: first },
+            ...answers.map((a) => ({
+              id: scenario === "forged reply" ? a.messageId + "fake" : a.messageId,
+              role: "user",
+              text: "answer",
+              source: { kind: "agent", threadId: a.sender, answerTurnId: first },
+            })),
+            { id: "final", role: "assistant", text: "terminal answer", turnId: second },
+          ];
+          h.detail.agentTurns = [
+            {
+              requestId: MessageId.make(
+                scenario === "wrong assignment" ? "other" : flight.messageId,
+              ),
+              turnId: first,
+              state: "interrupted",
+              ...(scenario === "missing"
+                ? {}
+                : { resumedTurnId: scenario === "wrong turn" ? TurnId.make("other") : second }),
+            },
+          ];
+          yield* seed(
+            h,
+            {
+              inFlight: flight,
+              queuedSends,
+              assignment: { requestId: flight.messageId, action: "work", since: TEST_NOW },
+              ...(scenario === "hold" ? { waitId: "manual" } : {}),
+              ...(scenario === "stop" ? { stoppingAt: TEST_NOW } : {}),
+            },
+            { latestTurn },
+            rows,
+          );
+          const store = yield* RemoteAgentStore;
+          const get = store.get("remote-1").pipe(Effect.map(Option.getOrThrow));
+          yield* store.put(yield* restoreRemoteRecord(yield* get));
+          const poll = (yield* RemoteAgentBridge).pollOnce;
+          yield* poll;
+          if (scenario === "stop") {
+            expect(h.pushes()).toHaveLength(0);
+            expect(h.peer.commands).toHaveLength(0);
+            return;
+          }
+          expect(h.pushes()).toHaveLength(1);
+          expect(h.peer.commands).toHaveLength(scenario === "hold" ? 0 : 1);
+          const exact = scenario === "exact" || scenario === "hold";
+          expect(h.pushes()[0]?.message.text).toContain(
+            exact ? "terminal answer" : "result unverified",
+          );
+          expect((yield* get).assignment?.outcome).toBe(exact ? "completed" : undefined);
+          yield* poll;
+          yield* poll;
+          expect(h.peer.commands).toHaveLength(scenario === "hold" ? 0 : 1);
+          if (scenario !== "hold")
+            expect((yield* get).inFlight?.messageId).toBe(queuedSends[0]!.messageId);
+          expect(h.pushes()).toHaveLength(1);
+        }),
+      );
+    });
   }
 });

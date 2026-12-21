@@ -276,12 +276,22 @@ describe("remoteResultText", () => {
 
   it("keeps a manager's mid-turn answer inside the original request", () => {
     for (const prefix of ["reply:", "peer:reply:"]) {
-      const answer = { id: "cp-remote-send:worker:" + prefix + "digest", ...user("Continue.") };
+      const turnId = TurnId.make("original");
+      const answer = {
+        id: "cp-remote-send:worker:" + prefix + "digest",
+        ...user("Continue."),
+        source: {
+          kind: "agent" as const,
+          threadId: ThreadId.make("manager"),
+          answerTurnId: turnId,
+        },
+      };
       expect(
         remoteResultText({
           messages: [...messages.slice(0, 3), answer, ...messages.slice(3)],
           requestMessageId: "req",
-          continuationThreadId: "worker",
+          requestTurnId: turnId,
+          answers: [{ turnId, messageId: answer.id, sender: "manager", question: "question" }],
         }),
       ).toBe("final");
     }
