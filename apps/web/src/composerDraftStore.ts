@@ -56,6 +56,7 @@ import {
   type ComposerContextReference,
   ensureInlineContextReferences,
   formatInlineContextReference,
+  removeGeneratedImageReferences,
   removeInlineContextReference,
   toComposerContextId,
   toKindScopedComposerContextId,
@@ -2513,22 +2514,17 @@ function toHydratedThreadDraft(
         : {}),
     })) ?? [];
 
-  // Drafts saved before images became thumbnail-only still carry the generated chip for each
-  // attached image. Drop only those chips; typed text and other references stay.
-  const promptWithoutImageChips = persistedDraft.attachments.reduce(
-    (prompt, attachment) =>
-      removeInlineContextReference(prompt, toKindScopedComposerContextId("image", attachment.id))
-        .prompt,
-    persistedDraft.prompt,
-  );
-
   return {
-    // Files predating inline references get a chip appended; images stay shelf-only.
-    prompt: ensureInlineContextReferences(promptWithoutImageChips, [
-      ...(persistedDraft.reviewComments ?? []).map(reviewCommentContextReference),
-      ...(persistedDraft.previewAnnotations ?? []).map(previewAnnotationContextReference),
-      ...files.map(fileContextReference),
-    ]),
+    // Files predating inline references get a chip appended; images stay shelf-only, and
+    // chips older drafts generated for their own images are dropped.
+    prompt: ensureInlineContextReferences(
+      removeGeneratedImageReferences(persistedDraft.prompt, persistedDraft.attachments),
+      [
+        ...(persistedDraft.reviewComments ?? []).map(reviewCommentContextReference),
+        ...(persistedDraft.previewAnnotations ?? []).map(previewAnnotationContextReference),
+        ...files.map(fileContextReference),
+      ],
+    ),
     images: hydrateImagesFromPersisted(persistedDraft.attachments),
     files,
     nonPersistedImageIds: [],

@@ -1,4 +1,5 @@
 import { ComposerContextRecord, ForwardCompatibleArray } from "@t3tools/contracts";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
 
@@ -6,6 +7,10 @@ import {
   PersistedComposerFileAttachment,
   PersistedComposerImageAttachment,
 } from "./composerDraftStore";
+import {
+  formatInlineContextReference,
+  removeGeneratedImageReferences,
+} from "./lib/composerContextReferences";
 import { createMemoryStorage, type StateStorage } from "./lib/storage";
 
 export const PROMPT_STASH_STORAGE_KEY = "t3code:prompt-stash:v2";
@@ -64,6 +69,30 @@ const StashEntrySchema = Schema.Struct({
   records: Schema.optionalKey(ForwardCompatibleArray(ComposerContextRecord)),
 });
 export type PromptStashEntry = typeof StashEntrySchema.Type;
+
+/**
+ * The prompt text a stash entry restores into the composer. Chips for imported records follow
+ * their new context ids; chips older composers generated for the entry's own images are dropped,
+ * because those images come back as thumbnails.
+ */
+export function stashedPromptForRestore(
+  entry: Pick<PromptStashEntry, "prompt" | "attachments">,
+  rewrittenContextIds: ReadonlyMap<string, string>,
+): string {
+  return replaceComposerContextReferences(
+    removeGeneratedImageReferences(entry.prompt, entry.attachments),
+    (reference) => {
+      const contextId = rewrittenContextIds.get(reference.contextId);
+      return contextId
+        ? formatInlineContextReference({
+            ...reference,
+            contextId,
+            kind: reference.kind === "element" ? "preview-annotation" : reference.kind,
+          })
+        : reference.source;
+    },
+  );
+}
 
 const PersistedPromptStashState = Schema.Struct({
   entries: Schema.Array(StashEntrySchema),
