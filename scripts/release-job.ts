@@ -22,6 +22,7 @@ import {
   type Journal,
   type Publication,
 } from "./lib/fork-publication.ts";
+import { checkInputs } from "./lib/release-command-transport.ts";
 import { verifyProof } from "./lib/release-proof.ts";
 import { withJournal } from "./lib/release-journal.ts";
 import { FORK_GITHUB_REPOSITORY } from "./lib/fork-identity.ts";
@@ -49,6 +50,7 @@ export interface Scope {
   notes: string;
   adapter: string;
   transport?: string;
+  supervisor?: { command: string; inputs: string[] };
   hosts?: import("./release-adapter.ts").Host[];
   linux: boolean;
   peaks: Record<Phase, { bytes: number; millicores: number }>;
@@ -130,6 +132,7 @@ export function verifySource(scope: Scope) {
     throw Error("Expected clean approved commit");
   git("merge-base", "--is-ancestor", scope.base, scope.commit);
   if (git("cat-file", "-t", scope.testedTree) !== "tree") throw Error("Expected tested tree");
+  checkInputs(scope);
   const paths = git("diff", "--name-only", scope.testedTree, scope.commit)
     .split("\n")
     .filter(Boolean);
@@ -161,9 +164,11 @@ export async function runJob(
   remote = github(FORK_GITHUB_REPOSITORY),
   checkSource = verifySource,
   wait?: (reason: string) => Promise<void>,
+  expectedScope?: string,
 ) {
   const file = NodePath.join(directory, "scope.json");
   const raw = NodeFS.readFileSync(file, "utf8");
+  if (expectedScope !== undefined && raw !== expectedScope) throw Error("Approval scope changed");
   const scope: Scope = JSON.parse(raw);
   if (
     (scope.independent !== undefined &&
@@ -388,15 +393,17 @@ export async function runJob(
   );
 }
 
-if (import.meta.main) {
-  const [, , command, path] = process.argv;
+export async function releaseCli(
+  command: string | undefined,
+  path: string | undefined,
+  standard = false,
+) {
   if (!path || !["run", "pause", "stop"].includes(command ?? ""))
     throw Error("Usage: node scripts/release-job.ts run|pause|stop JOB_DIRECTORY");
   const directory = NodePath.resolve(path);
   if (command === "run") {
-    const scope: Scope = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(directory, "scope.json"), "utf8"),
-    );
+    const raw = NodeFS.readFileSync(NodePath.join(directory, "scope.json"), "utf8");
+    const scope: Scope = JSON.parse(raw);
     if (
       !/^\d+\.\d+\.\d+$/.test(scope.version) ||
       directory !==
@@ -410,9 +417,26 @@ if (import.meta.main) {
       throw Error(
         "Use the shared publication directory under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION",
       );
-    await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForRelease);
+    if (
+      standard &&
+      (!scope.independent ||
+        !scope.supervisor ||
+        scope.adapter !== NodePath.join(import.meta.dirname, "release-adapter.ts") ||
+        scope.transport)
+    )
+      throw Error("Expected approved desktop supervisor");
+    await runJob(
+      directory,
+      execute,
+      github(FORK_GITHUB_REPOSITORY),
+      verifySource,
+      waitForRelease,
+      raw,
+    );
   } else
     NodeFS.writeFileSync(NodePath.join(directory, command === "stop" ? "STOP" : "HOLD"), command!, {
       flush: true,
     });
 }
+
+if (import.meta.main) await releaseCli(process.argv[2], process.argv[3]);

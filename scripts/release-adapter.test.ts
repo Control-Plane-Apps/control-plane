@@ -165,10 +165,13 @@ it("rechecks approval before dependent hosts switch", async () => {
   using f = fixture();
   await expect(f.run()).rejects.toThrow("lost response");
   f.mark("host0.revokeAfterLaunch");
-  await expect(f.run()).rejects.toThrow("Approval scope changed");
+  await expect(f.run()).rejects.toThrow("Switch outcome unknown");
+  expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(true);
+  expect(NodeFS.existsSync(f.at("host0/released"))).toBe(false);
+  expect(NodeFS.readFileSync(f.at("launches"), "utf8").trim()).toBe("host0 " + version);
   expect(f.switches()).toEqual(["host0 " + version]);
   const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
-  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "healthy" }));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "uncertain" }));
   for (const host of ["host1", "host2", "host3"]) {
     expect(rows).toContainEqual(expect.objectContaining({ host, state: "staged" }));
   }
@@ -177,10 +180,13 @@ it("recovers the stopped host when approval changes during backup", async () => 
   using f = fixture();
   await expect(f.run()).rejects.toThrow("lost response");
   f.mark("host0.revokeBeforeReplace");
-  await expect(f.run()).rejects.toThrow("Activation interrupted");
+  await expect(f.run()).rejects.toThrow("Switch outcome unknown");
+  expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(true);
+  expect(NodeFS.existsSync(f.at("host0/released"))).toBe(false);
+  expect(NodeFS.readFileSync(f.at("launches"), "utf8").trim()).toBe("host0 0.0.125");
   expect(NodeFS.existsSync(f.at("switches"))).toBe(false);
   const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
-  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "rolled-back" }));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "uncertain" }));
 }, 30000);
 it("halts dependent activation after rollback", async () => {
   using f = fixture();

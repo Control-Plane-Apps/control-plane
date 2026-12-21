@@ -180,7 +180,10 @@ export async function adapt(request: Request, transport: Transport): Promise<Rep
 if (import.meta.main) {
   const request: Request = JSON.parse(NodeFS.readFileSync(0, "utf8"));
   const file = request.scope.transport;
-  if (!file || !NodePath.isAbsolute(file)) throw Error("Expected absolute transport module");
-  const transport: Transport = (await import(NodeURL.pathToFileURL(file).href)).default(request);
+  if (file && (!NodePath.isAbsolute(file) || request.scope.supervisor))
+    throw Error("Ambiguous transport");
+  const transport: Transport = file
+    ? (await import(NodeURL.pathToFileURL(file).href)).default(request)
+    : (await import("./lib/release-command-transport.ts")).commandTransport(request);
   process.stdout.write(JSON.stringify(await adapt(request, transport)));
 }

@@ -274,10 +274,10 @@ export function releaseInstaller(host: InstallerHost) {
   async function confirm(t: Target, saved: Intent) {
     if (saved.state !== "releasing" && saved.state !== "complete") return undefined;
     const { result, evidence, queue } = saved;
-    if ((await host.released(evidence)) !== true) return undefined;
+    if (host.held() || (await host.released(evidence)) !== true) return undefined;
     const version = result.state === "healthy" ? t.target : t.installed;
     await healthy(host, t, version, queue, evidence);
-    if ((await host.released(evidence)) !== true) return undefined;
+    if (host.held() || (await host.released(evidence)) !== true) return undefined;
     await save(receipt(t), { ...saved, state: "complete" });
     return { ...result, host: t.host, commit: host.commit, sha512: t.sha512 };
   }
@@ -389,6 +389,7 @@ export function releaseInstaller(host: InstallerHost) {
       if (!intent) throw Error("Missing switch checkpoint");
       intent = { ...intent, state: "releasing", result };
       await save(file, intent);
+      if (host.held()) throw Error("Delivery paused after health check");
       pause = false;
     } finally {
       await release(pause ? "pause" : "resume");
