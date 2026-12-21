@@ -62,7 +62,17 @@ export type AgentResultOutcome =
   | { readonly kind: "finished" }
   | { readonly kind: "failed"; readonly lastError: string | null }
   | { readonly kind: "stopped" }
-  | { readonly kind: "failed-to-start"; readonly detail: string | null };
+  | { readonly kind: "failed-to-start"; readonly detail: string | null }
+  /**
+   * The request's result could not be confirmed: its reply never showed up in
+   * the peer's detail, or the peer thread is gone. Not a task failure. `reported`
+   * is what the peer's own shell said about the turn, when it said anything.
+   */
+  | {
+      readonly kind: "unverified";
+      readonly reported: "finished" | "failed" | "stopped" | null;
+      readonly detail: string;
+    };
 
 export interface AgentResult {
   readonly outcome: AgentResultOutcome;
@@ -811,6 +821,8 @@ function outcomeLabel(outcome: AgentResultOutcome): string {
       return "stopped before finishing";
     case "failed-to-start":
       return `failed to start${cutError(outcome.detail)}`;
+    case "unverified":
+      return `result unverified${outcome.reported ? ` (its turn reported ${outcome.reported})` : ""}${cutError(outcome.detail)}`;
   }
 }
 
