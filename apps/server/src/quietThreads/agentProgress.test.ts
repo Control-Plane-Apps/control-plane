@@ -8,6 +8,7 @@ import {
   linkedAgentRows,
   type AgentProgressRow,
 } from "./agentProgress.ts";
+import { projectAgents } from "./coordinatorPulse.ts";
 import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -51,7 +52,11 @@ it("says nothing for a running agent without a plan, and nothing for stale finis
   expect(agentProgress([old], new Set(), now)).toEqual([]);
   // A stale finish or failure leaves even after it was shown.
   expect(agentProgress([old], new Set(["agent:b"]), now)).toEqual([]);
-  const failed = row("d", { session: "error", turnAt: iso(now - HOUR), updatedAt: iso(now - HOUR) });
+  const failed = row("d", {
+    session: "error",
+    turnAt: iso(now - HOUR),
+    updatedAt: iso(now - HOUR),
+  });
   expect(agentProgress([failed], new Set(["agent:d"]), now)).toEqual([]);
   // A shown live row stays so its later changes are visible.
   const slow = row("e", { plan: plan(1, 3), planAt: iso(now - HOUR) });
@@ -78,7 +83,7 @@ it("lists live rows ahead of finishes and failures", () => {
   ]);
 });
 
-it("publishes plan progress only at the five-minute check and never an empty update", () => {
+it("publishes plan progress only at the two-minute check and never an empty update", () => {
   const engine = start();
   const rows = (done: number) => [row("a", { plan: plan(done, 4), planAt: iso(now) })];
   expect(engine.sync("c", { agents: derive(engine, rows(1)) }).revision).toBe(0);
@@ -256,4 +261,98 @@ it("stays silent for stale, unreachable or unknown linked agents", () => {
     new Set(),
   );
   expect(agentProgress(old, new Set(["agent:h", "agent:i"]), now)).toEqual([]);
+});
+
+it("coalesces changing objectives in one chronological pulse without replaying on reload", () => {
+  let engine = start();
+  const batch = (n: number) => {
+    const agents = ["build", "review"].map((id) => row(id, { plan: plan(n, 5), planAt: iso(now) }));
+    return { agents: derive(engine, agents), work: [] };
+  };
+  engine.sync("c", batch(1));
+  for (let i = 1; i <= 11; i++) {
+    now += 10_000;
+    expect(engine.sync("c", batch(2)).revision).toBe(0);
+  }
+  now += 10_000;
+  const snapshot = engine.sync("c", batch(2));
+  expect(snapshot.activity).toHaveLength(1);
+  expect(snapshot.activity[0]).toMatchObject({
+    at: iso(now),
+    id: "pulse:c:1",
+    result: expect.stringContaining("review"),
+  });
+  expect(snapshot.items[0]).toMatchObject({
+    id: "agent:pulse",
+    text: expect.stringContaining("2 of 5"),
+  });
+  db.close();
+  engine = start();
+  engine.reconcile("c", snapshot, false);
+  expect(engine.sync("c", { ...batch(2), reconnect: true }).revision).toBe(1);
+  expect(engine.activity("c")).toHaveLength(1);
+  now += HOUR;
+  expect(engine.sync("c", { agents: [], work: [] }).revision).toBe(1);
+  expect(engine.nextDeadline()).toBeNull();
+});
+
+it("checks quiet work once despite heartbeats, then resets on a verified change", () => {
+  const engine = start();
+  const sync = (evidence: string) =>
+    engine.sync("c", {
+      work: [{ id: "w", title: "Build", projectId: "p", evidence, at: iso(now) }],
+    });
+  sync("started");
+  now += 299_999;
+  expect(sync("started").activity).toEqual([]);
+  now++;
+  expect(engine.due()).toEqual(["c"]);
+  expect(sync("started").items[0]?.text).toContain("reason is unknown");
+  expect(engine.nextDeadline()).toBeNull();
+  now += 300_000;
+  expect(sync("started").activity).toHaveLength(1);
+  sync("packaging");
+  expect(engine.nextDeadline()).toBe(now + 300_000);
+  now += 300_000;
+  expect(sync("packaging").activity).toHaveLength(2);
+});
+
+it("finds linked children of idle managers and respects holds, project scope and local evidence", () => {
+  const manager = linked("m", { lastPhase: "idle" });
+  const child = linked("w", { creatorThreadId: "m" });
+  const held = linked("held", { creatorThreadId: "m", waitId: "wait" });
+  const other = linked("other", { creatorThreadId: "m", homeProjectId: "elsewhere" });
+  const local = { ...row("local"), coordinator: "m" };
+  const records = [manager, child, held, other, linked("local", { lastPhase: "failed" })];
+  const { agents, work } = projectAgents("c", "p", [local], records, activeWorkers([], records));
+  expect(agents.map((r) => r.threadId)).toEqual(["local", "w"]);
+  expect(work.map((r) => r.id).sort()).toEqual(["held", "local", "w"]);
+  const engine = start();
+  expect(engine.sync("c", { work }).activity[0]?.result).toContain("is on hold");
+  now += 300_000;
+  expect(engine.sync("c", { work }).activity[1]?.result).toContain("reason is unknown");
+  expect(engine.sync("c", { work }).alertIds).toEqual([]);
+});
+
+it("publishes finishes, failures and decisions immediately and ignores stale evidence", () => {
+  const engine = start();
+  const finished = row("a", { session: "ready", turnState: "completed" });
+  const changes = { agents: derive(engine, [finished, row("b", { session: "error" })]), work: [] };
+  const first = engine.sync("c", changes);
+  expect(first.revision).toBe(1);
+  expect(first.activity[0]?.result).toContain("Worker a finished");
+  expect(first.items.some((i) => i.kind === "failed")).toBe(true);
+  const stale = row("a", { plan: plan(1, 3), planAt: iso(now - 1) });
+  engine.sync("c", { agents: derive(engine, [stale, row("b", { session: "error" })]), work: [] });
+  expect(engine.nextDeadline()).toBeNull();
+  const choice = {
+    id: "d",
+    projectId: "p",
+    statusId: "d",
+    version: iso(now),
+    openedAt: iso(now),
+    question: "Ship?",
+    recommendation: "Wait",
+  };
+  expect(engine.sync("c", { work: [], decisions: [choice] }).decisions).toEqual([choice]);
 });
