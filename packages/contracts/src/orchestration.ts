@@ -713,6 +713,11 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   ...ClientAgentMessageSource.fields,
   /** Only server deliveries can mark a coordinator request as routine activity. */
   quietOrigin: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * Control Plane's own prompt, set only by the server. The provider receives
+   * it, but no client shows it, counts it or restores it. Only the reply shows.
+   */
+  hidden: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationAgentMessageSource = typeof OrchestrationAgentMessageSource.Type;
 
@@ -761,6 +766,13 @@ export function agentMessageToolLabel(
   // Icons board: "Messaged Site". An unnamed peer reads "an agent", never its id.
   const name = title && !isOpaqueThreadId(title) ? title : "an agent";
   return status === "inProgress" ? `Messaging ${name}` : `Messaged ${name}`;
+}
+
+/** A server prompt no client shows anywhere: chat, queue, history or counts. */
+export function isHiddenMessage(message: {
+  readonly source?: { readonly kind?: string; readonly hidden?: boolean } | undefined;
+}): boolean {
+  return message.source?.kind === "agent" && message.source.hidden === true;
 }
 
 export function isAgentOriginatedUserMessage(message: {

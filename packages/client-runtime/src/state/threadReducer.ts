@@ -14,7 +14,7 @@ import type {
   TurnId,
 } from "@t3tools/contracts";
 import { threadPullRequestKeysEqual } from "@t3tools/shared/threadPullRequests";
-import { isImportedAgentSessionMessageId } from "@t3tools/contracts";
+import { isHiddenMessage, isImportedAgentSessionMessageId } from "@t3tools/contracts";
 import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
 
 export type ThreadDetailReducerResult =
@@ -379,6 +379,8 @@ export function applyThreadDetailEvent(
     // ── Messages ────────────────────────────────────────────────────
     case "thread.message-sent": {
       const payload = event.payload;
+      // Control Plane's progress check reaches the provider, never the UI.
+      if (isHiddenMessage(payload)) return { kind: "unchanged" };
       // Search backwards so streaming deltas find the active tail message in O(1)
       // without scanning the full history or allocating a throwaway message object.
       let existingIndex = -1;
