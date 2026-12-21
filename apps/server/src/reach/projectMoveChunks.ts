@@ -1,6 +1,10 @@
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 
 // Leave space for the Reach envelope and base64 expansion even on a relay.
 export const moveChunkBytes = 512 * 1024;
@@ -10,124 +14,154 @@ export type MoveChunk = {
   readonly bytes: string;
   readonly sha256: string;
 };
-const hash = (bytes: Buffer | string) =>
+
+export class MoveArchiveError extends Data.TaggedError("MoveArchiveError")<{
+  readonly message: string;
+}> {}
+
+export const moveArchiveFailure = (message: string) =>
+  Effect.fail(new MoveArchiveError({ message }));
+
+// Callers see one error type; platform failures keep their own message.
+export const asMoveArchiveError = <A, E extends MoveArchiveError | PlatformError, R>(
+  effect: Effect.Effect<A, E, R>,
+) =>
+  Effect.mapError(effect, (error) =>
+    error._tag === "MoveArchiveError" ? error : new MoveArchiveError({ message: error.message }),
+  );
+
+const hash = (bytes: Uint8Array | string) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
-function validate(archive: MoveArchive) {
-  if (
-    !/^[0-9a-f]{64}$/.test(archive.sha256) ||
-    !Number.isSafeInteger(archive.bytes) ||
-    archive.bytes <= 0
-  )
-    throw new Error("Invalid move archive.");
-}
+const validate = (archive: MoveArchive) =>
+  !/^[0-9a-f]{64}$/.test(archive.sha256) ||
+  !Number.isSafeInteger(archive.bytes) ||
+  archive.bytes <= 0
+    ? moveArchiveFailure("Invalid move archive.")
+    : Effect.void;
 
-async function readAt(file: NodeFSP.FileHandle, offset: number, size: number) {
-  const buffer = Buffer.allocUnsafe(size);
+// Seeks to `offset` and fills `buffer` across short reads. Returns how many
+// bytes were read before end of file, so callers choose their own message.
+export const readFullyAt = Effect.fnUntraced(function* (
+  file: FileSystem.File,
+  offset: number,
+  buffer: Uint8Array,
+) {
+  yield* file.seek(BigInt(offset), "start");
   let read = 0;
-  while (read < size) {
-    const { bytesRead } = await file.read(buffer, read, size - read, offset + read);
-    if (!bytesRead) throw new Error("Move archive was truncated.");
+  while (read < buffer.length) {
+    const bytesRead = yield* file.read(buffer.subarray(read));
+    if (!bytesRead) break;
     read += bytesRead;
   }
+  return read;
+});
+
+const readAt = Effect.fnUntraced(function* (file: FileSystem.File, offset: number, size: number) {
+  const buffer = Buffer.allocUnsafe(size);
+  if ((yield* readFullyAt(file, offset, buffer)) !== size)
+    return yield* moveArchiveFailure("Move archive was truncated.");
   return buffer;
-}
+});
 
-export async function readMoveChunk(
-  path: string,
-  archive: MoveArchive,
-  offset: number,
-): Promise<MoveChunk> {
-  validate(archive);
-  if (
-    !Number.isSafeInteger(offset) ||
-    offset < 0 ||
-    offset >= archive.bytes ||
-    offset % moveChunkBytes !== 0
-  )
-    throw new Error("Invalid move offset.");
-  const file = await NodeFSP.open(path, "r");
-  try {
-    if ((await file.stat()).size !== archive.bytes) throw new Error("Move archive size changed.");
-    const bytes = await readAt(file, offset, Math.min(moveChunkBytes, archive.bytes - offset));
-    return { offset, bytes: bytes.toString("base64"), sha256: hash(bytes) };
-  } finally {
-    await file.close();
+// Hashes an open file from its start in bounded blocks.
+export const digestFile = Effect.fnUntraced(function* (file: FileSystem.File) {
+  const digest = NodeCrypto.createHash("sha256");
+  yield* file.seek(0n, "start");
+  while (true) {
+    const block = yield* file.readAlloc(moveChunkBytes);
+    if (Option.isNone(block)) break;
+    digest.update(block.value);
   }
-}
+  return digest.digest("hex");
+});
 
-// The coordinator move lock serializes writers. A partial write after a crash
-// is discarded at the last complete chunk boundary on the next request.
-export function incomingMove(root: string, binding: readonly string[], archive: MoveArchive) {
-  validate(archive);
-  const key = hash(JSON.stringify([...binding, archive.sha256, archive.bytes]));
-  const path = NodePath.join(root, key + ".part");
-  const resume = async () => {
-    await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
-    const file = await NodeFSP.open(path, "a+", 0o600);
-    try {
-      const { size } = await file.stat();
-      if (size > archive.bytes) throw new Error("Unexpected move archive length.");
-      const offset = size === archive.bytes ? size : size - (size % moveChunkBytes);
-      if (offset !== size) await file.truncate(offset);
-      return offset;
-    } finally {
-      await file.close();
-    }
-  };
-  const append = async (chunk: MoveChunk) => {
-    const { offset } = chunk;
+export const readMoveChunk = (path: string, archive: MoveArchive, offset: number) =>
+  Effect.gen(function* () {
+    yield* validate(archive);
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
       offset >= archive.bytes ||
-      offset % moveChunkBytes !== 0 ||
-      chunk.bytes.length > Math.ceil(moveChunkBytes / 3) * 4
+      offset % moveChunkBytes !== 0
     )
-      throw new Error("Invalid move chunk.");
-    const buffer = Buffer.from(chunk.bytes, "base64");
-    if (
-      buffer.length !== Math.min(moveChunkBytes, archive.bytes - offset) ||
-      buffer.toString("base64") !== chunk.bytes ||
-      hash(buffer) !== chunk.sha256
-    )
-      throw new Error("Move chunk checksum differs.");
-    const cursor = await resume();
-    if (offset > cursor) throw new Error("Missing move chunk.");
-    const file = await NodeFSP.open(path, "r+");
-    try {
+      return yield* moveArchiveFailure("Invalid move offset.");
+    const fs = yield* FileSystem.FileSystem;
+    const file = yield* fs.open(path, { flag: "r" });
+    if (Number((yield* file.stat).size) !== archive.bytes)
+      return yield* moveArchiveFailure("Move archive size changed.");
+    const bytes = yield* readAt(file, offset, Math.min(moveChunkBytes, archive.bytes - offset));
+    return { offset, bytes: bytes.toString("base64"), sha256: hash(bytes) } satisfies MoveChunk;
+  }).pipe(Effect.scoped, asMoveArchiveError);
+
+// The coordinator move lock serializes writers. A partial write after a crash
+// is discarded at the last complete chunk boundary on the next request.
+export const incomingMove = Effect.fnUntraced(function* (
+  root: string,
+  binding: readonly string[],
+  archive: MoveArchive,
+) {
+  yield* asMoveArchiveError(validate(archive));
+  const fs = yield* FileSystem.FileSystem;
+  const key = hash(JSON.stringify([...binding, archive.sha256, archive.bytes]));
+  const path = (yield* Path.Path).join(root, key + ".part");
+  const resume = Effect.gen(function* () {
+    yield* fs.makeDirectory(root, { recursive: true, mode: 0o700 });
+    const file = yield* fs.open(path, { flag: "a+", mode: 0o600 });
+    const size = Number((yield* file.stat).size);
+    if (size > archive.bytes) return yield* moveArchiveFailure("Unexpected move archive length.");
+    const offset = size === archive.bytes ? size : size - (size % moveChunkBytes);
+    if (offset !== size) yield* file.truncate(offset);
+    return offset;
+  }).pipe(Effect.scoped, asMoveArchiveError);
+  const append = (chunk: MoveChunk) =>
+    Effect.gen(function* () {
+      const { offset } = chunk;
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        offset >= archive.bytes ||
+        offset % moveChunkBytes !== 0 ||
+        chunk.bytes.length > Math.ceil(moveChunkBytes / 3) * 4
+      )
+        return yield* moveArchiveFailure("Invalid move chunk.");
+      const buffer = Buffer.from(chunk.bytes, "base64");
+      if (
+        buffer.length !== Math.min(moveChunkBytes, archive.bytes - offset) ||
+        buffer.toString("base64") !== chunk.bytes ||
+        hash(buffer) !== chunk.sha256
+      )
+        return yield* moveArchiveFailure("Move chunk checksum differs.");
+      const cursor = yield* resume;
+      if (offset > cursor) return yield* moveArchiveFailure("Missing move chunk.");
+      const file = yield* fs.open(path, { flag: "r+" });
       if (offset < cursor) {
-        if (!(await readAt(file, offset, buffer.length)).equals(buffer))
-          throw new Error("Conflicting move chunk.");
+        if (!(yield* readAt(file, offset, buffer.length)).equals(buffer))
+          return yield* moveArchiveFailure("Conflicting move chunk.");
         return cursor;
       }
+      yield* file.seek(BigInt(cursor), "start");
       let written = 0;
       while (written < buffer.length) {
-        const { bytesWritten } = await file.write(
-          buffer,
-          written,
-          buffer.length - written,
-          cursor + written,
-        );
-        if (!bytesWritten) throw new Error("Move chunk write failed.");
+        const bytesWritten = yield* file.write(buffer.subarray(written));
+        if (!bytesWritten) return yield* moveArchiveFailure("Move chunk write failed.");
         written += bytesWritten;
       }
-      await file.sync();
+      yield* file.sync;
       return cursor + buffer.length;
-    } finally {
-      await file.close();
-    }
-  };
-  const verify = async () => {
-    if ((await resume()) !== archive.bytes) throw new Error("Incomplete move archive.");
-    const digest = NodeCrypto.createHash("sha256");
-    for await (const bytes of (await NodeFSP.open(path, "r")).createReadStream())
-      digest.update(bytes);
-    if (digest.digest("hex") !== archive.sha256) {
-      await NodeFSP.unlink(path);
-      throw new Error("Move archive checksum differs. Restart the transfer.");
+    }).pipe(Effect.scoped, asMoveArchiveError);
+  const verify = Effect.gen(function* () {
+    if ((yield* resume) !== archive.bytes)
+      return yield* moveArchiveFailure("Incomplete move archive.");
+    const digest = yield* fs
+      .open(path, { flag: "r" })
+      .pipe(Effect.flatMap(digestFile), Effect.scoped);
+    if (digest !== archive.sha256) {
+      yield* fs.remove(path);
+      return yield* moveArchiveFailure("Move archive checksum differs. Restart the transfer.");
     }
     return path;
-  };
-  return { resume, append, verify, discard: () => NodeFSP.rm(path, { force: true }) };
-}
+  }).pipe(asMoveArchiveError);
+  const discard = asMoveArchiveError(fs.remove(path, { force: true }));
+  return { resume, append, verify, discard };
+});

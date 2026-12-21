@@ -1,79 +1,87 @@
-import { it } from "@effect/vitest";
-import * as NodeAssert from "node:assert/strict";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { incomingMove, moveChunkBytes, readMoveChunk } from "./projectMoveChunks.ts";
 
-it("resumes at a complete chunk and isolates transfers by move and peer", async () => {
-  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "move-test-"));
-  try {
-    const source = NodePath.join(root, "source");
-    const content = Buffer.alloc(moveChunkBytes + 17, 7);
-    content[moveChunkBytes] = 42;
-    await NodeFSP.writeFile(source, content);
-    const archive = {
-      sha256: NodeCrypto.createHash("sha256").update(content).digest("hex"),
-      bytes: content.length,
-    };
-    const first = await readMoveChunk(source, archive, 0);
-    const last = await readMoveChunk(source, archive, moveChunkBytes);
-    const binding = ["peer", "project", "move"];
-    const receiver = incomingMove(root, binding, archive);
-    await NodeAssert.rejects(receiver.append(last), /Missing/);
-    await NodeAssert.rejects(receiver.append({ ...first, sha256: "wrong" }), /checksum/);
-    NodeAssert.equal(await receiver.append(first), moveChunkBytes);
-    await NodeAssert.rejects(receiver.verify(), /Incomplete/);
-    const part = (await NodeFSP.readdir(root)).find((name) => name.endsWith(".part"));
-    NodeAssert.ok(part);
-    await NodeFSP.appendFile(NodePath.join(root, part), "partial");
-    const restarted = incomingMove(root, binding, archive);
-    NodeAssert.equal(await restarted.resume(), moveChunkBytes);
-    NodeAssert.equal(await restarted.append(first), moveChunkBytes);
-    NodeAssert.equal(await incomingMove(root, ["other", "project", "move"], archive).resume(), 0);
-    NodeAssert.equal(await restarted.append(last), content.length);
-    NodeAssert.equal(await restarted.append(last), content.length);
-    const path = await restarted.verify();
-    NodeAssert.deepEqual(await NodeFSP.readFile(path), content);
-    await NodeFSP.writeFile(path, Buffer.alloc(content.length));
-    await NodeAssert.rejects(restarted.append(first), /Conflicting/);
-    await NodeAssert.rejects(restarted.verify(), /checksum/);
-    NodeAssert.equal(await restarted.resume(), 0);
-    await restarted.discard();
-    await NodeAssert.rejects(NodeFSP.stat(path), { code: "ENOENT" });
-  } finally {
-    await NodeFSP.rm(root, { recursive: true, force: true });
-  }
-});
+const failure = <A, E extends { readonly message: string }, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.map(Effect.flip(effect), (error) => error.message);
 
-it("resumes above the previous 60 MiB limit with bounded wire messages", async () => {
-  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "move-large-"));
-  try {
-    const path = NodePath.join(root, "source");
-    const hash = NodeCrypto.createHash("sha256");
-    const block = Buffer.alloc(moveChunkBytes);
-    const blocks = 123;
-    for (let i = 0; i < blocks; i++) {
-      block.writeUInt32BE(i);
-      hash.update(block);
-      await NodeFSP.appendFile(path, block);
-    }
-    const archive = { sha256: hash.digest("hex"), bytes: blocks * block.length };
-    const binding = ["peer", "project", "large"];
-    let transfer = incomingMove(root, binding, archive);
-    let offset = await transfer.resume();
-    while (offset < archive.bytes) {
-      const chunk = await readMoveChunk(path, archive, offset);
-      NodeAssert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 1024 * 1024);
-      offset = await transfer.append(chunk);
-      if (offset === moveChunkBytes * 121) {
-        transfer = incomingMove(root, binding, archive);
-        NodeAssert.equal(await transfer.resume(), offset);
-      }
-    }
-    NodeAssert.equal((await NodeFSP.stat(await transfer.verify())).size, archive.bytes);
-  } finally {
-    await NodeFSP.rm(root, { recursive: true, force: true });
-  }
-}, 30_000);
+it.layer(NodeServices.layer)("move archive chunks", (it) => {
+  it.effect("resumes at a complete chunk and isolates transfers by move and peer", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "move-test-" });
+      const source = paths.join(root, "source");
+      const content = Buffer.alloc(moveChunkBytes + 17, 7);
+      content[moveChunkBytes] = 42;
+      yield* fs.writeFile(source, content);
+      const archive = {
+        sha256: NodeCrypto.createHash("sha256").update(content).digest("hex"),
+        bytes: content.length,
+      };
+      const first = yield* readMoveChunk(source, archive, 0);
+      const last = yield* readMoveChunk(source, archive, moveChunkBytes);
+      const binding = ["peer", "project", "move"];
+      const receiver = yield* incomingMove(root, binding, archive);
+      assert.match(yield* failure(receiver.append(last)), /Missing/);
+      assert.match(yield* failure(receiver.append({ ...first, sha256: "wrong" })), /checksum/);
+      assert.strictEqual(yield* receiver.append(first), moveChunkBytes);
+      assert.match(yield* failure(receiver.verify), /Incomplete/);
+      const part = (yield* fs.readDirectory(root)).find((name) => name.endsWith(".part"));
+      assert.ok(part);
+      yield* fs.writeFileString(paths.join(root, part), "partial", { flag: "a" });
+      const restarted = yield* incomingMove(root, binding, archive);
+      assert.strictEqual(yield* restarted.resume, moveChunkBytes);
+      assert.strictEqual(yield* restarted.append(first), moveChunkBytes);
+      const other = yield* incomingMove(root, ["other", "project", "move"], archive);
+      assert.strictEqual(yield* other.resume, 0);
+      assert.strictEqual(yield* restarted.append(last), content.length);
+      assert.strictEqual(yield* restarted.append(last), content.length);
+      const path = yield* restarted.verify;
+      assert.deepStrictEqual(Buffer.from(yield* fs.readFile(path)), content);
+      yield* fs.writeFile(path, Buffer.alloc(content.length));
+      assert.match(yield* failure(restarted.append(first)), /Conflicting/);
+      assert.match(yield* failure(restarted.verify), /checksum/);
+      assert.strictEqual(yield* restarted.resume, 0);
+      yield* restarted.discard;
+      assert.isFalse(yield* fs.exists(path));
+    }),
+  );
+
+  it.effect(
+    "resumes above the previous 60 MiB limit with bounded wire messages",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "move-large-" });
+        const path = (yield* Path.Path).join(root, "source");
+        const hash = NodeCrypto.createHash("sha256");
+        const block = Buffer.alloc(moveChunkBytes);
+        const blocks = 123;
+        for (let i = 0; i < blocks; i++) {
+          block.writeUInt32BE(i);
+          hash.update(block);
+          yield* fs.writeFile(path, block, { flag: "a" });
+        }
+        const archive = { sha256: hash.digest("hex"), bytes: blocks * block.length };
+        const binding = ["peer", "project", "large"];
+        let transfer = yield* incomingMove(root, binding, archive);
+        let offset = yield* transfer.resume;
+        while (offset < archive.bytes) {
+          const chunk = yield* readMoveChunk(path, archive, offset);
+          assert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 1024 * 1024);
+          offset = yield* transfer.append(chunk);
+          if (offset === moveChunkBytes * 121) {
+            transfer = yield* incomingMove(root, binding, archive);
+            assert.strictEqual(yield* transfer.resume, offset);
+          }
+        }
+        assert.strictEqual(Number((yield* fs.stat(yield* transfer.verify)).size), archive.bytes);
+      }),
+    30_000,
+  );
+});
