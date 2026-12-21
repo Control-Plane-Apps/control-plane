@@ -338,6 +338,13 @@ type OpenCodeTextPartState = Pick<OpenCodeTextPart, "id" | "messageID" | "type" 
 type OpenCodeStepUsage = Pick<Extract<Part, { readonly type: "step-finish" }>, "id" | "tokens">;
 
 interface OpenCodeSessionContext {
+  compaction?: {
+    turnId: TurnId | undefined;
+    partId?: string;
+    nextId?: string;
+    completed?: string;
+    completionId?: string;
+  };
   session: ProviderSession;
   readonly client: OpencodeClient;
   readonly server: OpenCodeServerConnection;
@@ -2378,7 +2385,8 @@ export function makeOpenCodeAdapter(
         ((context.activeTurnId === undefined &&
           (context.interruptedTurnId !== undefined || context.reconcileIdleStatus)) ||
           context.awaitingBusyAfterInterruption) &&
-        (event.type === "message.part.delta" ||
+        (event.type === "session.next.compaction.started" ||
+          event.type === "message.part.delta" ||
           event.type === "message.part.updated" ||
           event.type === "todo.updated" ||
           (event.type === "message.updated" && event.properties.info.role === "assistant"));
@@ -2386,6 +2394,28 @@ export function makeOpenCodeAdapter(
         return;
       }
 
+      const startCompaction = (source: "partId" | "nextId", id: string) =>
+        Effect.gen(function* () {
+          const last = context.compaction;
+          if (last && last.turnId === turnId) {
+            if (last[source] === id) return;
+            if (!last.completed && !last[source] && !last.completionId) {
+              last[source] = id;
+              return;
+            }
+          }
+          context.compaction = { turnId, [source]: id };
+          yield* emit({
+            ...(yield* buildEventBase({
+              threadId: context.session.threadId,
+              turnId,
+              itemId: id,
+              raw: event,
+            })),
+            type: "item.started",
+            payload: { itemType: "context_compaction", status: "inProgress" },
+          });
+        });
       switch (event.type) {
         case "session.updated": {
           const title = openCodeEventSessionTitle(event);
@@ -2406,7 +2436,21 @@ export function makeOpenCodeAdapter(
           }
           break;
         }
+        case "session.next.compaction.started":
+          yield* startCompaction("nextId", event.id);
+          break;
+        case "session.next.compaction.ended":
         case "session.compacted": {
+          // Servers may mirror a next event on the legacy feed.
+          const last = context.compaction;
+          if (last && last.turnId === turnId && last.completed) {
+            if (event.id && last.completionId === event.id) break;
+            if (last.completed !== event.type) {
+              delete last.completed;
+              break;
+            }
+          }
+          context.compaction = { ...last, turnId, completed: event.type, completionId: event.id };
           yield* emit({
             ...(yield* buildEventBase({
               threadId: context.session.threadId,
@@ -2416,7 +2460,7 @@ export function makeOpenCodeAdapter(
             type: "thread.state.changed",
             payload: {
               state: "compacted",
-              detail: event,
+              ...(event.type === "session.compacted" ? { detail: event } : {}),
             },
           });
           break;
@@ -2551,6 +2595,10 @@ export function makeOpenCodeAdapter(
 
         case "message.part.updated": {
           const part = event.properties.part;
+          if (part.type === "compaction") {
+            yield* startCompaction("partId", part.id);
+            break;
+          }
           const messageRole = messageRoleForPart(context, part);
 
           if (turnId && part.type === "step-finish" && context.turnTokenUsage) {

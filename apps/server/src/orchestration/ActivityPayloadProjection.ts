@@ -1,9 +1,10 @@
 import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
-import type {
-  OrchestrationCheckpointFile,
-  OrchestrationEvent,
-  OrchestrationThreadActivity,
-  OrchestrationThreadDetailSnapshot,
+import {
+  isHiddenMessage,
+  type OrchestrationCheckpointFile,
+  type OrchestrationEvent,
+  type OrchestrationThreadActivity,
+  type OrchestrationThreadDetailSnapshot,
 } from "@t3tools/contracts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import { extractJsonObject } from "@t3tools/shared/schemaJson";
@@ -789,13 +790,17 @@ export function projectThreadDetailSnapshot(
   const filteredActivities = dropSupersededToolUpdatedActivities(
     dropStaleContextWindowActivities(snapshot.thread.activities),
   );
+  // Clients never receive Control Plane's hidden progress checks.
+  const messages = snapshot.thread.messages.some(isHiddenMessage)
+    ? snapshot.thread.messages.filter((message) => !isHiddenMessage(message))
+    : snapshot.thread.messages;
   return {
     ...snapshot,
     thread: {
       ...snapshot.thread,
       messages: reasoningMessages
-        ? snapshot.thread.messages
-        : snapshot.thread.messages.map((message) =>
+        ? messages
+        : messages.map((message) =>
             message.role === "reasoning" ? { ...message, role: "system" as const } : message,
           ),
       activities: projectedActivityLists.has(snapshot.thread.activities)

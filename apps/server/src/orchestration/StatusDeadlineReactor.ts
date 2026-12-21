@@ -1,3 +1,4 @@
+import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
 import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
@@ -61,7 +62,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
+import {
+  makeStatusPlacements,
+  projectRemoteAgent,
+  withStatusPlacements,
+} from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { localManagerChildren, remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -293,6 +298,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 
 export const make = Effect.gen(function* () {
   const placements = yield* makeStatusOwnership;
+  const linkedOwners = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
@@ -305,6 +311,9 @@ export const make = Effect.gen(function* () {
   // projects table only once it has passed or a status write invalidated it.
   let nextAtMs: number | null = null;
   let dirty = true;
+  let nextRecovery = 0;
+  const tracked = new Map<ProjectId, Set<string>>();
+  const changedOwners = new Set<ThreadId>();
   let lastPaused = new Set<string>();
 
   const logRejected =
@@ -394,7 +403,10 @@ export const make = Effect.gen(function* () {
   });
 
   /** One decision's failure never holds up another's. */
-  const isolated = <E, R>(entry: DueDeadline, effect: Effect.Effect<void, E, R>) =>
+  const isolated = <E, R>(
+    entry: { projectId: ProjectId; status: { id: string } },
+    effect: Effect.Effect<void, E, R>,
+  ) =>
     effect.pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
@@ -417,7 +429,12 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const sendNudge = (entry: DueDeadline, messageId: string, text: string, createdAt: string) => {
+  const sendNudge = (
+    entry: Pick<DueDeadline, "projectId" | "coordinatorThreadId"> & { status: { id: string } },
+    messageId: string,
+    text: string,
+    createdAt: string,
+  ) => {
     if (nudged.has(messageId)) return Effect.void;
     return engine
       .dispatch({
@@ -488,6 +505,55 @@ export const make = Effect.gen(function* () {
     const ownersChanged =
       paused.size !== lastPaused.size || fences.some((row) => !lastPaused.has(row.project_id));
     lastPaused = paused;
+    // Receipt writes and linked settlement need not emit a local domain event.
+    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
+    // Status edits and routine progress receipts must not scan every assignment.
+    const all = force || ownersChanged || nowMs >= nextRecovery;
+    const changed = [...changedOwners];
+    changedOwners.clear();
+    const affected =
+      !all && changed.length
+        ? yield* sql<{
+            project: ProjectId;
+          }>`SELECT DISTINCT project_id AS project FROM projection_threads WHERE thread_id IN ${sql.in(changed)}`
+        : [];
+    const linked =
+      all || affected.length ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null)) : null;
+    const handoffs = all
+      ? yield* currentHandoffs(sql, linked)
+      : (yield* Effect.forEach(affected, ({ project }) =>
+          currentHandoffs(sql, linked, project),
+        )).flat();
+    if (all) {
+      nextRecovery = nowMs + 60_000;
+      tracked.clear();
+    }
+    for (const { project } of affected) tracked.delete(project);
+    for (const row of handoffs) {
+      const ids = tracked.get(row.project) ?? new Set<string>();
+      ids.add(row.target);
+      if (row.manager !== row.coordinator) ids.add(row.manager);
+      tracked.set(row.project, ids);
+    }
+
+    for (const row of handoffs) {
+      const wake = recoveryWake(row, nowMs, stallMinutes);
+      if (!wake || nudged.has(wake.id)) continue;
+      const entry = {
+        projectId: row.project,
+        coordinatorThreadId: row.coordinator,
+        status: { id: row.assignment },
+      };
+      yield* isolated(
+        entry,
+        withProjectWriter(
+          sql,
+          row.project,
+          sendNudge(entry, wake.id, wake.text, DateTime.formatIso(yield* DateTime.now)),
+          "status",
+        ),
+      );
+    }
     if (!force && !dirty && !ownersChanged && (nextAtMs === null || nextAtMs > nowMs)) return;
     dirty = false;
     const rows = (yield* projects.listAll()).filter((row) => !paused.has(row.projectId));
@@ -507,7 +573,7 @@ export const make = Effect.gen(function* () {
         discard: true,
       },
     );
-    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
+
     const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
       ? yield* placements(rows)
       : [];
@@ -536,7 +602,11 @@ export const make = Effect.gen(function* () {
     const stalls = stalledStatuses(stallRows, loaded.shells, nowMs, stallMinutes, loaded.children);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
-      stalls.stalled,
+      // A phase with its own receipt clock already has a versioned reminder.
+      stalls.stalled.filter(
+        (entry) => !entry.status.agents?.some((id) => tracked.get(entry.projectId)?.has(id)),
+      ),
+
       (entry) =>
         isolated(
           entry,
@@ -606,8 +676,29 @@ export const make = Effect.gen(function* () {
         return worker.enqueue(false);
       // An agent starting or stopping moves a stall clock; the minute tick
       // picks it up, so frequent turn events never sweep on their own.
-      case "thread.session-set":
+      case "thread.activity-appended":
+        if (
+          event.payload.activity.kind !== "provider.turn.start.failed" &&
+          event.payload.activity.kind !== "agent.assignment.receipt"
+        )
+          return Effect.void;
+        if (
+          event.payload.activity.kind === "agent.assignment.receipt" &&
+          !(
+            typeof event.payload.activity.payload === "object" &&
+            event.payload.activity.payload &&
+            "state" in event.payload.activity.payload &&
+            event.payload.activity.payload.state === "blocked"
+          )
+        )
+          return Effect.void;
+        changedOwners.add(event.payload.threadId);
+        return worker.enqueue(false);
       case "thread.settled":
+        changedOwners.add(event.payload.threadId);
+        dirty = true;
+        return worker.enqueue(false);
+      case "thread.session-set":
       case "thread.archived":
       case "thread.deleted":
         dirty = true;

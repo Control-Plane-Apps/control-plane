@@ -190,6 +190,8 @@ export interface CodexSessionRuntimeOptions {
 }
 
 export interface CodexSessionRuntimeSendTurnInput {
+  readonly requiredModel?: string;
+  readonly beforeDispatch?: Effect.Effect<boolean>;
   readonly input?: string;
   readonly attachments?: ReadonlyArray<{
     readonly type: "localImage";
@@ -214,6 +216,7 @@ export interface CodexThreadSnapshot {
 export interface CodexSessionRuntimeShape {
   readonly start: () => Effect.Effect<ProviderSession, CodexSessionRuntimeError>;
   readonly getSession: Effect.Effect<ProviderSession>;
+  readonly confirmedModel?: Effect.Effect<string | undefined>;
   readonly sendTurn: (
     input: CodexSessionRuntimeSendTurnInput,
   ) => Effect.Effect<ProviderTurnStartResult, CodexSessionRuntimeError>;
@@ -243,7 +246,17 @@ export type CodexSessionRuntimeError =
   | CodexSessionRuntimePendingApprovalNotFoundError
   | CodexSessionRuntimePendingUserInputNotFoundError
   | CodexSessionRuntimeInvalidUserInputAnswersError
-  | CodexSessionRuntimeThreadIdMissingError;
+  | CodexSessionRuntimeThreadIdMissingError
+  | CodexAssignmentBlocked;
+
+class CodexAssignmentBlocked extends Schema.TaggedError<CodexAssignmentBlocked>()(
+  "CodexAssignmentBlocked",
+  { detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
 
 export class CodexSessionRuntimePendingApprovalNotFoundError extends Schema.TaggedError<CodexSessionRuntimePendingApprovalNotFoundError>()(
   "CodexSessionRuntimePendingApprovalNotFoundError",
@@ -1397,6 +1410,8 @@ export const makeCodexSessionRuntime = (
       updatedAt: sessionCreatedAt,
     } satisfies ProviderSession;
     const sessionRef = yield* Ref.make<ProviderSession>(initialSession);
+    // session.model can be optimistic after an in-session model switch.
+    const confirmedModel = yield* Ref.make<string | undefined>(undefined);
     const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
 
     const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
@@ -1706,6 +1721,19 @@ export const makeCodexSessionRuntime = (
         // intercepted, whatever the registry says.
         const interceptRootId = currentProviderThreadId(yield* Ref.get(sessionRef));
         if (providerConversationId === interceptRootId) {
+          if (
+            notification.method === "model/rerouted" ||
+            notification.method === "thread/settings/updated"
+          ) {
+            yield* Ref.set(
+              confirmedModel,
+              nonEmptyMetadataValue(
+                notification.method === "model/rerouted"
+                  ? notification.params.toModel
+                  : notification.params.threadSettings.model,
+              ),
+            );
+          }
           return false;
         }
 
@@ -2439,6 +2467,7 @@ export const makeCodexSessionRuntime = (
       });
 
       const providerThreadId = opened.thread.id;
+      yield* Ref.set(confirmedModel, opened.model);
       const session = {
         ...(yield* Ref.get(sessionRef)),
         status: "ready",
@@ -2486,6 +2515,7 @@ export const makeCodexSessionRuntime = (
     return {
       start,
       getSession: Ref.get(sessionRef),
+      confirmedModel: Ref.get(confirmedModel),
       compactThread: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;
         yield* client.request("thread/compact/start", { threadId: providerThreadId });
@@ -2526,7 +2556,22 @@ export const makeCodexSessionRuntime = (
               options.mcpCapabilities,
             ),
           });
+          if (input.beforeDispatch && !(yield* input.beforeDispatch))
+            return yield* new CodexAssignmentBlocked({
+              detail: "Assignment stopped or ownership changed before dispatch.",
+            });
+          if (
+            input.requiredModel !== undefined &&
+            (normalizedModel !== input.requiredModel ||
+              (yield* Ref.get(confirmedModel)) !== input.requiredModel)
+          )
+            return yield* new CodexAssignmentBlocked({
+              detail: `Cannot confirm required Codex model ${input.requiredModel} at dispatch.`,
+            });
           yield* Ref.set(lastAdditionalContextRef, params.additionalContext);
+          if (normalizedModel !== (yield* Ref.get(confirmedModel))) {
+            yield* Ref.set(confirmedModel, undefined);
+          }
           const rawResponse = yield* client.raw.request("turn/start", params);
           const response = yield* decodeV2TurnStartResponse(rawResponse).pipe(
             Effect.mapError((error) =>

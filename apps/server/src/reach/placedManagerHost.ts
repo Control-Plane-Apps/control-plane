@@ -323,6 +323,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             return yield* denied;
         }
         const delivery = {
+          ...(target.assignmentContext && !answer && !inform
+            ? { assignmentContext: target.assignmentContext }
+            : {}),
           text: inform ? observationText() : target.message,
           sender: { id: caller.id, title: caller.title },
           replyTo: caller.id,
@@ -376,7 +379,15 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           threadId: caller.id,
           threadTitle: caller.title,
           replyPath: target.replyPath,
-          ...(!answer && !inform ? { replyTo: caller.id } : {}),
+          ...(!answer && !inform
+            ? {
+                replyTo: caller.id,
+                assignmentFollowUp: true as const,
+                ...(target.assignmentContext
+                  ? { assignmentContext: target.assignmentContext }
+                  : {}),
+              }
+            : {}),
         },
       };
       const base = {

@@ -53,6 +53,7 @@ import {
 } from "@t3tools/shared/git";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
 import * as Crypto from "effect/Crypto";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -114,6 +115,7 @@ import {
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
 import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
+  AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
   MANAGER_PHASE_PREFIX,
   agentPushId,
@@ -797,6 +799,57 @@ const make = Effect.gen(function* () {
     return { text, tasksEnabled: settings.assistant.tasks !== "off" };
   });
 
+  // Rotation runs before a turn exists. Both edges use the same durable
+  // request sequence so replay cannot create a second start or terminal.
+  const rotationActivity = (threadId: ThreadId, sequence: number) => {
+    const rotationId = `session-rotation:${threadId}:${sequence}`;
+    const labels = {
+      started: "Rotating coordinator session…",
+      completed: "Coordinator session rotated",
+      cancelled: "Coordinator session rotation cancelled",
+      failed: "Coordinator session rotation failed",
+    };
+    let started = false;
+    let outcome: "cancelled" | "failed" | undefined;
+    const append = (state: keyof typeof labels) =>
+      Effect.gen(function* () {
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        const id = rotationId + (state === "started" ? ":start" : ":end");
+        yield* orchestrationEngine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make("server:" + id),
+          threadId,
+          createdAt,
+          activity: {
+            id: EventId.make(id),
+            kind: "session-rotation." + state,
+            tone: state === "failed" ? "error" : "info",
+            summary: labels[state],
+            payload: { rotationId, state },
+            turnId: null,
+            createdAt,
+          },
+        });
+      }).pipe(Effect.ignoreCause({ log: true, message: "Failed to record session rotation" }));
+    return {
+      start: Effect.suspend(() => {
+        started = true;
+        return append("started");
+      }),
+      cancel: () => {
+        outcome = "cancelled";
+      },
+      rollback: () => {
+        outcome = "failed";
+      },
+      finish: (exit: Exit.Exit<unknown, unknown>) => {
+        if (!started) return Effect.void;
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return append("cancelled");
+        return append(outcome ?? (Exit.isSuccess(exit) ? "completed" : "failed"));
+      },
+    };
+  };
+
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
     createdAt: string,
@@ -806,6 +859,7 @@ const make = Effect.gen(function* () {
       /** Only a user turn can carry the earlier conversation to a new provider. */
       readonly allowProviderHandoff?: boolean;
       readonly rotationInput?: string;
+      readonly rotationActivity?: ReturnType<typeof rotationActivity>;
     },
   ) {
     const thread = yield* resolveThreadShell(threadId);
@@ -1274,6 +1328,11 @@ const make = Effect.gen(function* () {
         ),
       );
       if (prepared) {
+        const activity =
+          project?.assistant?.coordinatorThreadId === threadId
+            ? options?.rotationActivity
+            : undefined;
+        if (activity) yield* activity.start;
         // The reactor has reserved this turn as starting. Recheck both the
         // projection and the adapter after the asynchronous snapshot/readback.
         const latest = yield* resolveThreadShell(threadId);
@@ -1358,6 +1417,7 @@ const make = Effect.gen(function* () {
                   yield* verify(restored, true);
                   yield* bindSessionToThread(restored);
                 }
+                activity?.rollback();
                 yield* rotation.cancel(threadId, sourceKey);
                 yield* Effect.logWarning("Session rotation rolled back", { threadId });
               }).pipe(
@@ -1368,6 +1428,7 @@ const make = Effect.gen(function* () {
           );
           return { manager, rotated: true };
         }
+        activity?.cancel();
         yield* rotation.cancel(threadId, sourceKey);
       }
     }
@@ -1560,6 +1621,7 @@ const make = Effect.gen(function* () {
   });
 
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
+    readonly rotationActivity: ReturnType<typeof rotationActivity>;
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly turnSequence: number;
@@ -1583,7 +1645,7 @@ const make = Effect.gen(function* () {
       pendingTurnStart: true,
       allowProviderHandoff: true,
       ...(!input.moved && !input.messageText.trimStart().startsWith("/")
-        ? { rotationInput: input.messageText }
+        ? { rotationInput: input.messageText, rotationActivity: input.rotationActivity }
         : {}),
     });
     if (input.modelSelection !== undefined) {
@@ -1692,6 +1754,7 @@ const make = Effect.gen(function* () {
               (snapshot?.tasksEnabled &&
                 (yield* serverSettingsService.getSettings).assistant.tasks === "off")
             ) {
+              input.rotationActivity.cancel();
               return yield* new ProviderAdapterRequestError({
                 provider: providerErrorLabel(activeSession?.provider),
                 method: "thread.turn.start",
@@ -2203,6 +2266,34 @@ const make = Effect.gen(function* () {
 
     // Reuse the lazy check at each delivery boundary, including commands
     // handled without a normal provider turn.
+    let requiredModel = message.source?.kind === "agent" ? message.source.requiredModel : undefined;
+    // A local continuation may carry only the sender. Recover an explicit
+    // creation requirement from the original message even after compaction.
+    if (message.source?.kind === "agent" && hasOtherUserMessages && !requiredModel) {
+      const [first] = yield* sql<{
+        model: string | null;
+      }>`SELECT json_extract(source_json,'$.requiredModel') AS model
+        FROM projection_thread_messages WHERE thread_id=${thread.id} AND role='user'
+          AND message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"} AND json_extract(source_json,'$.kind')='agent'
+        ORDER BY created_at, message_id LIMIT 1`;
+      requiredModel = first?.model ?? undefined;
+    }
+    if (event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)) {
+      const [mismatch] = yield* sql`SELECT 1 FROM manager_phases
+        WHERE request_id=${event.payload.messageId}
+        AND json_extract(scope_json,'$.requestedModel') IS NOT NULL
+        AND json_extract(scope_json,'$.requestedModel') IS NOT ${requiredModel ?? null}`;
+      if (mismatch)
+        return yield* appendTurnStartFailure(
+          "Assignment blocked",
+          "The delivered model requirement differs from the approved scope.",
+        );
+    }
+    if (requiredModel !== undefined && message.text.trimStart().startsWith("/"))
+      return yield* appendTurnStartFailure(
+        "Assignment blocked",
+        "Cannot verify a required model for a native command.",
+      );
     const phaseAuthorized = event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)
       ? managerPhases(sql).canDeliver(event.payload.messageId, thread.projectId, thread.id)
       : undefined;
@@ -2468,7 +2559,9 @@ const make = Effect.gen(function* () {
           projectId: thread.projectId,
           messageId: event.payload.messageId,
         });
+    const activity = rotationActivity(event.payload.threadId, event.sequence);
     const sendTurnRequest = yield* buildSendTurnRequestForThread({
+      rotationActivity: activity,
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
@@ -2490,6 +2583,7 @@ const make = Effect.gen(function* () {
       interactionMode: event.payload.interactionMode,
       createdAt: event.payload.createdAt,
     }).pipe(
+      Effect.onExit((exit) => activity.finish(exit)),
       Effect.map(Option.some),
       Effect.catchCause((cause) => {
         if (
@@ -2672,9 +2766,10 @@ const make = Effect.gen(function* () {
           }
         }
         if (linked) resultDelivery = "uncertain";
-        return yield* phaseAuthorized
+        return yield* phaseAuthorized || requiredModel !== undefined
           ? providerService.sendTurn(input, {
-              phaseAuthorized,
+              ...(requiredModel !== undefined ? { requiredModel } : {}),
+              ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
             })
           : answerTurnId

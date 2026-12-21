@@ -5,7 +5,9 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
+  ThreadPullRequestSnapshot,
   isProjectInAssistantReach,
+  MessageId,
   type OrchestrationEvent,
   type QuietActivity,
   type ProjectStatus,
@@ -23,13 +25,21 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
+import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
+import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
 import {
-  activeWorkers,
-  agentProgress,
-  linkedAgentRows,
-  type AgentProgressRow,
-} from "../quietThreads/agentProgress.ts";
+  hasVerifiedWork,
+  NUDGE_INTERVAL_MS,
+  NUDGE_MESSAGE_PREFIX,
+  NUDGE_SOURCE_TITLE,
+  NUDGE_TEXT,
+  nudgeDue,
+  nudgeMessageId,
+} from "../quietThreads/coordinatorNudge.ts";
+import { makeAgentPushQueries } from "./agentPushes.ts";
+import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -39,6 +49,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadPullRequestSnapshot));
 const decodePlan = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -46,6 +57,47 @@ const decodePlan = Schema.decodeUnknownOption(
     }),
   ),
 );
+
+// Threads and linked pull requests in one coordinator's reach, settled ones
+// included so merged work still counts toward its deploy.
+function loadProgress(
+  sql: SqlClient.SqlClient,
+  coordinator: string,
+  linkedManagers: readonly RemoteAgentRecord[],
+) {
+  return Effect.gen(function* () {
+    const managers = encodeJson(linkedManagers.map((r) => r.threadId));
+    const threads = (yield* sql<{
+      threadId: string;
+      creator: string | null;
+      title: string;
+      settled: number;
+    }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
+      (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
+    FROM projection_threads t
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+    AND (t.thread_id=${coordinator} OR t.created_by_thread_id=${coordinator}
+      OR t.created_by_thread_id IN (SELECT value FROM json_each(${managers}))
+      OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
+        WHERE created_by_thread_id=${coordinator} AND archived_at IS NULL AND deleted_at IS NULL))`).map(
+      (t) => ({ ...t, settled: !!t.settled }),
+    );
+    const ids = encodeJson(threads.map((t) => t.threadId));
+    const pullRequests = (yield* sql<{
+      threadId: string;
+      url: string;
+      number: number;
+      snapshot: string | null;
+    }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
+    FROM projection_thread_pull_requests
+    WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${ids}))
+    ORDER BY linked_at`).map((pr) => ({
+      ...pr,
+      snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
+    }));
+    return { threads, pullRequests };
+  });
+}
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -58,6 +110,9 @@ function relevant(event: OrchestrationEvent) {
     case "thread.session-set":
     case "thread.archived":
     case "thread.unarchived":
+    case "thread.pull-request-linked":
+    case "thread.pull-request-unlinked":
+    case "thread.pull-request-synced":
       return true;
     case "thread.message-sent":
       return event.payload.role === "user";
@@ -155,9 +210,76 @@ export const layer = Layer.effect(
       // Last derived agent rows per coordinator, to skip coordinators whose
       // agents did not change. In memory only: the engine owns what was shown.
       const agentValues = new Map<ThreadId, string>();
-      // Linked agents live only in the home's remote agent store. A failed read
-      // keeps the last records so shown rows never flap on a slow disk.
+      // Keep the last known ownership only for reconciling unverified work.
+      let verified = true;
       let linkedRecords: readonly RemoteAgentRecord[] = [];
+      let hasCoordinators = false;
+      // The bridge updates placements even when this host receives no thread events.
+      // Read only its local registry. The serialized refresh owns the authoritative read.
+      const checkPlacements = Effect.gen(function* () {
+        if (!remoteAgents || !hasCoordinators) return;
+        const read = yield* readPlacements(Effect.suspend(() => remoteAgents.listForStatus));
+        if (
+          read === undefined
+            ? verified
+            : !verified || !NodeUtil.isDeepStrictEqual(read, linkedRecords)
+        )
+          yield* Queue.offer(queue, "deadline");
+      });
+      // Managers and workers under each coordinator, from the local projection.
+      const loadAgents = Effect.fn("quiet.loadAgents")(function* (
+        coordinatorIds: readonly ThreadId[],
+        linkedRecords: readonly RemoteAgentRecord[],
+      ) {
+        if (!coordinatorIds.length) return [];
+        const roots = encodeJson(coordinatorIds);
+        const linkedManagers = encodeJson(
+          linkedRecords
+            .filter(
+              (r) => r.state === "open" && coordinatorIds.some((id) => id === r.creatorThreadId),
+            )
+            .map((r) => r.threadId),
+        );
+        const agentRows = yield* sql<{
+          threadId: string;
+          projectId: string;
+          coordinator: ThreadId;
+          title: string;
+          session: string | null;
+          lastError: string | null;
+          pendingInput: number;
+          turnState: string | null;
+          turnAt: string | null;
+          plan: string | null;
+          planAt: string | null;
+          updatedAt: string;
+        }>`SELECT t.thread_id AS "threadId",t.project_id AS "projectId",
+          coalesce(t.created_by_thread_id,t.thread_id) AS coordinator,t.title,s.status AS session,
+          s.last_error AS "lastError",
+          t.pending_approval_count+t.pending_user_input_count AS "pendingInput",
+          lt.state AS "turnState",coalesce(lt.completed_at,lt.started_at,lt.requested_at) AS "turnAt",
+          pa.payload_json AS plan,pa.created_at AS "planAt",t.updated_at AS "updatedAt"
+        FROM projection_threads t
+        LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+        LEFT JOIN projection_turns lt ON lt.thread_id=t.thread_id AND lt.turn_id=t.latest_turn_id
+        LEFT JOIN projection_thread_activities pa ON pa.rowid=(
+          SELECT a.rowid FROM projection_thread_activities a
+          WHERE a.thread_id=t.thread_id AND a.kind='turn.plan.updated' AND a.turn_id=t.latest_turn_id
+          ORDER BY a.rowid DESC LIMIT 1)
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND (t.created_by_thread_id IN (
+          SELECT value FROM json_each(${roots})
+          UNION SELECT value FROM json_each(${linkedManagers})
+          UNION SELECT thread_id FROM projection_threads
+            WHERE created_by_thread_id IN (SELECT value FROM json_each(${roots}))
+              AND archived_at IS NULL AND deleted_at IS NULL)
+          OR (t.thread_id IN (SELECT value FROM json_each(${roots})) AND s.status IN ('running','starting')))
+        ORDER BY t.created_at,t.thread_id`;
+        return agentRows.map(({ plan, ...row }) => ({
+          ...row,
+          plan: plan ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan)) : null,
+        }));
+      });
       const failedAnswers = new Map<ThreadId, string[]>();
       const retry = new Map<
         ThreadId,
@@ -291,17 +413,15 @@ export const layer = Layer.effect(
       FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
       WHERE s.status='running' AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.created_by_thread_id IS NOT NULL
       GROUP BY t.project_id`;
-        // Agents each Project coordinator started itself. Managers report for
-        // their own workers, so deeper levels stay out of the coordinator.
+        // Include a manager's workers even between the manager's turns.
         const coordinatorIds = projects.flatMap((p) =>
           p.assistant?.scope ? [] : [p.assistant!.coordinatorThreadId],
         );
-        if (coordinatorIds.length && remoteAgents) {
-          const read = yield* Effect.suspend(() => remoteAgents.listForStatus).pipe(
-            Effect.timeout("2 seconds"),
-            Effect.option,
-          );
-          if (Option.isSome(read)) linkedRecords = read.value;
+        hasCoordinators = coordinatorIds.length > 0;
+        if (hasCoordinators && remoteAgents) {
+          const read = yield* readPlacements(Effect.suspend(() => remoteAgents.listForStatus));
+          verified = read !== undefined;
+          if (read) linkedRecords = read;
         }
         // Running local workers, so a manager whose turn ended is not called finished.
         const localWorkers = coordinatorIds.length
@@ -313,56 +433,15 @@ export const layer = Layer.effect(
         WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
         AND t.created_by_thread_id IS NOT NULL`
           : [];
-        const workers = activeWorkers(localWorkers, linkedRecords);
-        const agentRows = coordinatorIds.length
-          ? yield* sql<{
-              threadId: string;
-              projectId: string;
-              coordinator: ThreadId;
-              title: string;
-              session: string | null;
-              lastError: string | null;
-              pendingInput: number;
-              turnState: string | null;
-              turnAt: string | null;
-              plan: string | null;
-              planAt: string | null;
-              updatedAt: string;
-            }>`SELECT t.thread_id AS "threadId",t.project_id AS "projectId",
-          t.created_by_thread_id AS coordinator,t.title,s.status AS session,
-          s.last_error AS "lastError",
-          t.pending_approval_count+t.pending_user_input_count AS "pendingInput",
-          lt.state AS "turnState",coalesce(lt.completed_at,lt.started_at,lt.requested_at) AS "turnAt",
-          pa.payload_json AS plan,pa.created_at AS "planAt",t.updated_at AS "updatedAt"
-        FROM projection_threads t
-        LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
-        LEFT JOIN projection_turns lt ON lt.thread_id=t.thread_id AND lt.turn_id=t.latest_turn_id
-        LEFT JOIN projection_thread_activities pa ON pa.rowid=(
-          SELECT a.rowid FROM projection_thread_activities a
-          WHERE a.thread_id=t.thread_id AND a.kind='turn.plan.updated' AND a.turn_id=t.latest_turn_id
-          ORDER BY a.rowid DESC LIMIT 1)
-        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND t.created_by_thread_id IN (SELECT value FROM json_each(${encodeJson(coordinatorIds)}))
-        ORDER BY t.created_at,t.thread_id`
-          : [];
-        // One row per agent: a thread the local projection lists keeps its local row.
-        const localIds = new Set(agentRows.map((row) => row.threadId));
-        const agentsOf = (threadId: ThreadId): AgentProgressRow[] =>
-          [
-            ...agentRows.flatMap(({ coordinator, plan, ...row }) =>
-              coordinator === threadId
-                ? [
-                    {
-                      ...row,
-                      plan: plan
-                        ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan))
-                        : null,
-                    },
-                  ]
-                : [],
-            ),
-            ...linkedAgentRows(linkedRecords, threadId, localIds),
-          ].map((row) => ({ ...row, workers: workers.get(row.threadId) ?? 0 }));
+        const workers = activeWorkers(
+          localWorkers,
+          verified
+            ? linkedRecords.filter(
+                (r) => !r.stoppingAt && !r.unreachableSince && !r.waitId && !r.preservedMoveWaitId,
+              )
+            : [],
+        );
+        const local = yield* loadAgents(coordinatorIds, linkedRecords);
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -374,8 +453,25 @@ export const layer = Layer.effect(
           const activeCount = active
             .filter((a) => boards.some((b) => b.id === a.project))
             .reduce((sum, a) => sum + a.count, 0);
-          const agents = global ? [] : agentsOf(threadId);
-          const agentValue = encodeJson(agents);
+          const { agents, work }: ReturnType<typeof projectAgents> = global
+            ? { agents: [], work: [] }
+            : projectAgents(threadId, p.id, local, linkedRecords, workers, verified);
+          const progress = global
+            ? undefined
+            : (deployProgress({
+                coordinator: threadId,
+                projectId: p.id,
+                ...(yield* loadProgress(
+                  sql,
+                  threadId,
+                  linkedRecords.filter((r) => r.creatorThreadId === threadId && r.state === "open"),
+                )),
+                phases: new Map(local.map((row) => [row.threadId, row])),
+                records: linkedRecords,
+                verified,
+                self: { version: self.serverVersion, label: self.label },
+              }) ?? null);
+          const agentValue = encodeJson([agents, work, progress]);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
           if (
@@ -513,6 +609,36 @@ export const layer = Layer.effect(
               delivery,
               now(),
             );
+            for (const item of outcome.items) {
+              if (global) continue;
+              const status = p.assistant?.statuses?.find((row) => row.id === item.statusId);
+              const owners = status?.agents ?? [];
+              const checkpoint = outcome.checkpoints.some((c) => c.statusId === item.statusId);
+              if (item.kind !== "in-progress" || checkpoint) {
+                if (["hold", "risk", "waiting", "your-move"].includes(item.kind) || checkpoint) {
+                  for (let index = work.length - 1; index >= 0; index--)
+                    if (owners.some((id) => id === work[index]?.id)) work.splice(index, 1);
+                }
+                continue;
+              }
+              const assigned = work.filter((w) => owners.some((id) => id === w.id));
+              if (assigned.length) {
+                // A confirmed objective update also advances its workers' check.
+                for (const w of assigned) {
+                  w.evidence += encodeJson([item.statusId, item.text]);
+                  if (Date.parse(item.updatedAt) > Date.parse(w.at)) w.at = item.updatedAt;
+                }
+                continue;
+              }
+              if (owners.length) continue;
+              work.push({
+                id: "status:" + item.statusId,
+                projectId: p.id,
+                title: item.title ?? item.text,
+                evidence: item.text,
+                at: item.updatedAt,
+              });
+            }
             const receipts = global
               ? []
               : answerReceipts(
@@ -551,7 +677,13 @@ export const layer = Layer.effect(
                   }
                 : {}),
               activeCount,
-              ...(global ? {} : { agents: agentProgress(agents, shown, now()) }),
+              ...(global
+                ? {}
+                : {
+                    agents: agentProgress(agents, shown, now()),
+                    work,
+                    progress: progress ?? null,
+                  }),
               activity: updates.activity,
               requested: updates.requested,
             });
@@ -580,7 +712,146 @@ export const layer = Layer.effect(
         // spinning after their board disappears.
         for (const id of due) engine.sync(id, { offline: true });
       });
+      // Each Project coordinator gets a real turn every two minutes while
+      // verified work runs under it. Only when work was first seen is kept in
+      // memory; the last check is read back from the coordinator's own
+      // messages, so a restart neither repeats nor replays one.
+      const activeSince = new Map<ThreadId, number>();
+      const pushes = makeAgentPushQueries(sql);
+      const nudge = Effect.fn("quiet.nudge")(function* () {
+        const projects = (yield* snapshots.getProjectShells()).filter(
+          (p) =>
+            p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt && !p.assistant.scope,
+        );
+        if (!projects.length) {
+          activeSince.clear();
+          return;
+        }
+        let records = linkedRecords;
+        let ok = true;
+        if (remoteAgents) {
+          const read = yield* readPlacements(Effect.suspend(() => remoteAgents.listForStatus));
+          ok = read !== undefined;
+          if (read) records = read;
+        }
+        const ids = projects.map((p) => p.assistant!.coordinatorThreadId);
+        const local = yield* loadAgents(ids, records);
+        const at = now();
+        const windowStart = DateTime.formatIso(DateTime.makeUnsafe(at - NUDGE_INTERVAL_MS));
+        for (const p of projects) {
+          const threadId = p.assistant!.coordinatorThreadId;
+          // A failed linked read leaves only local projection rows as evidence.
+          const { agents, work } = projectAgents(threadId, p.id, local, records, new Map(), ok);
+          if (!hasVerifiedWork(threadId, agents, work)) {
+            activeSince.delete(threadId);
+            continue;
+          }
+          const since = activeSince.get(threadId) ?? at;
+          activeSince.set(threadId, since);
+          if (at - since < NUDGE_INTERVAL_MS) continue;
+          const [row] = yield* sql<{
+            session: string | null;
+            activeTurn: string | null;
+            pendingInput: number;
+            latestTurn: string | null;
+            queued: number;
+            snoozed: number;
+            lastControl: string | null;
+            lastNudge: string | null;
+            lastReply: string | null;
+          }>`SELECT s.status AS session,s.active_turn_id AS "activeTurn",
+            t.pending_approval_count+t.pending_user_input_count AS "pendingInput",
+            (SELECT lt.state FROM projection_turns lt
+              WHERE lt.thread_id=t.thread_id AND lt.turn_id=t.latest_turn_id) AS "latestTurn",
+            EXISTS(SELECT 1 FROM projection_turns q WHERE q.thread_id=t.thread_id
+              AND q.state='pending' AND q.turn_id IS NULL AND q.requested_at>=${windowStart}) AS queued,
+            (SELECT e.event_type FROM orchestration_events e
+              WHERE e.aggregate_kind='thread' AND e.stream_id=t.thread_id
+              AND e.event_type IN ('thread.turn-start-requested','thread.session-stop-requested',
+                'thread.turn-interrupt-requested')
+              ORDER BY e.sequence DESC LIMIT 1) AS "lastControl",
+            coalesce(t.snoozed_until>${DateTime.formatIso(DateTime.makeUnsafe(at))},0) AS snoozed,
+            (SELECT max(n.created_at) FROM projection_thread_messages n
+              WHERE n.thread_id=t.thread_id AND n.role='user'
+              AND n.message_id GLOB ${NUDGE_MESSAGE_PREFIX + "*"}
+              AND n.created_at>=${windowStart}) AS "lastNudge",
+            (SELECT max(m.created_at) FROM projection_thread_messages m
+              JOIN projection_turns r ON r.thread_id=m.thread_id AND r.turn_id=m.turn_id
+              LEFT JOIN projection_thread_messages pm
+                ON pm.thread_id=r.thread_id AND pm.message_id=r.pending_message_id
+              WHERE m.thread_id=t.thread_id AND m.role='assistant' AND m.is_streaming=0
+              AND m.created_at>=${windowStart} AND length(trim(m.text))>0
+              AND (pm.message_id GLOB ${NUDGE_MESSAGE_PREFIX + "*"}
+                OR coalesce(json_extract(pm.source_json,'$.kind'),'')<>'agent')) AS "lastReply"
+          FROM projection_threads t
+          LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+          WHERE t.thread_id=${threadId} AND t.deleted_at IS NULL AND t.archived_at IS NULL`;
+          if (!row) continue;
+          const parse = (value: string | null | undefined) => {
+            const ms = value ? Date.parse(value) : Number.NaN;
+            return Number.isFinite(ms) ? ms : null;
+          };
+          // A Status row change is the coordinator's quiet update.
+          const statusAt = Math.max(
+            -Infinity,
+            ...(p.assistant!.statuses ?? []).map((s) => parse(s.updatedAt) ?? -Infinity),
+          );
+          const lastReply = parse(row.lastReply);
+          const state = {
+            session: row.session,
+            activeTurn: !!row.activeTurn,
+            pendingInput: row.pendingInput,
+            latestTurn: row.latestTurn,
+            queued: !!row.queued,
+            snoozed: !!row.snoozed,
+            // A Stop stays in force until a new turn is requested.
+            stopped:
+              row.lastControl === "thread.session-stop-requested" ||
+              row.lastControl === "thread.turn-interrupt-requested",
+            lastNudgeAt: parse(row.lastNudge),
+            lastUpdateAt: Math.max(lastReply ?? -Infinity, statusAt),
+          };
+          if (!nudgeDue(state, since, at)) continue;
+          // A held delivery, including the previous check, means the
+          // coordinator already has a backlog. Never stack another behind it.
+          if (yield* pushes.hasHeldDelivery(threadId)) continue;
+          const id = nudgeMessageId(threadId, at);
+          yield* commands
+            .dispatch({
+              type: "thread.message.user.append",
+              commandId: CommandId.make(id),
+              threadId,
+              message: {
+                messageId: MessageId.make(id),
+                text: NUDGE_TEXT,
+                attachments: [],
+                // Hidden: the provider gets it, no client shows or counts it.
+                source: { kind: "agent", threadTitle: NUDGE_SOURCE_TITLE, hidden: true },
+              },
+              createdAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
+            })
+            .pipe(
+              Effect.asVoid,
+              Effect.catchIf(isOrchestrationCommandRejection, (error) =>
+                Effect.logDebug("coordinator progress check skipped", threadId, error.message),
+              ),
+            );
+        }
+      });
       yield* Queue.offer(queue, "refresh");
+      yield* Effect.forkScoped(
+        Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(checkPlacements))),
+      );
+      yield* Effect.forkScoped(
+        Effect.forever(
+          Effect.sleep("20 seconds").pipe(
+            Effect.andThen(nudge()),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Coordinator progress check failed", cause),
+            ),
+          ),
+        ),
+      );
       yield* Effect.forkScoped(
         Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(refreshLinked))),
       );

@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Option from "effect/Option";
 import {
   CommandId,
   isAssistantSettlementExempt,
@@ -80,6 +82,7 @@ export function autoSettlementSettingsKey(settings: ServerSettingsValue): string
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -126,6 +129,13 @@ export const make = Effect.gen(function* () {
         });
         if (settledAt === null) {
           return thread;
+        }
+        if (Option.isSome(sql)) {
+          const active =
+            yield* sql.value`SELECT 1 FROM manager_phases WHERE project_id=${thread.projectId}
+            AND (manager_id=${thread.id} OR next_worker_id=${thread.id})
+            AND stopped IS NULL AND receipt_state IS NOT NULL AND receipt_state!='verified' LIMIT 1`;
+          if (active.length) return null;
         }
         const uuid = yield* crypto.randomUUIDv4;
         yield* engine.dispatch({

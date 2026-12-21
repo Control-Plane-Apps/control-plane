@@ -1,10 +1,16 @@
 import {
+  isCoordinatorPulse,
+  pulseDetail,
+  visibleCoordinatorItem,
+} from "@t3tools/client-runtime/state/coordinatorPulse";
+import {
   deriveWorkLogEntries,
   workEntryRowLabel,
   buildWorkEntryExpandedBody,
 } from "../../lib/threadActivity";
 import {
   latestQuietState,
+  quietAssignmentState,
   quietIntervals,
   quietLine,
   quietMessageGroups,
@@ -18,12 +24,16 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
-import { isControlPlaneCoordinationCall } from "@t3tools/client-runtime/work-log/presentation";
+import {
+  isControlPlaneCoordinationCall,
+  isCoordinationReceipt,
+} from "@t3tools/client-runtime/work-log/presentation";
 
 type Activity = OrchestrationThread["activities"][number];
 const toolActivity = (e: Activity) =>
   e.tone !== "approval" &&
   e.tone !== "error" &&
+  (e.payload as { status?: unknown } | null)?.status !== "failed" &&
   /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind);
 
 // Messages, sends, agent starts, status and memory calls are routine coordination
@@ -48,7 +58,8 @@ export function quietStateFor(
 ) {
   if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
   const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
-  return latestQuietState(shell.quietThread, state);
+  const latest = latestQuietState(shell.quietThread, state);
+  return latest && quietAssignmentState(latest);
 }
 
 // Only server-attributed work goes in the disclosure. A turn can include
@@ -65,11 +76,11 @@ export function quietConversation(
   });
   return {
     messages: visible,
-    activities: detail.activities.filter((event) =>
-      !event.turnId || !turns.has(event.turnId)
-        ? assistant || !routine(event)
-        : !assistant && !toolActivity(event),
-    ),
+    activities: detail.activities.filter((event) => {
+      if (event.turnId && turns.has(event.turnId) && event.kind !== "context-compaction")
+        return !assistant && !toolActivity(event) && !isCoordinationReceipt(event.kind, event.tone);
+      return assistant || (!routine(event) && !isCoordinationReceipt(event.kind, event.tone));
+    }),
   };
 }
 
@@ -136,8 +147,26 @@ export function quietMobileHistory(
       (e) => routine(e) || (e.turnId && automated.has(e.turnId) && toolActivity(e)),
     ),
   );
-  const events: QuietActivity[] = state.activity.filter((e) => e.action !== "Direct steer");
-  const known = new Set(events.map((e) => e.messageId ?? e.id));
+  const events: QuietActivity[] = [
+    ...new Map(
+      state.activity
+        .filter((e) => e.action !== "Direct steer" && !e.id.startsWith("pulse:"))
+        .map((e) => [e.id, e]),
+    ).values(),
+  ];
+  const known = new Set(events.flatMap((e) => [e.id, e.messageId ?? e.id]));
+  for (const event of activities) {
+    if (!isCoordinationReceipt(event.kind, event.tone) || known.has(event.id)) continue;
+    known.add(event.id);
+    const detail = (event.payload as { detail?: unknown } | null)?.detail;
+    events.push({
+      id: "coordination:" + event.id,
+      source: "",
+      action: event.summary,
+      at: event.createdAt,
+      ...(typeof detail === "string" ? { result: detail } : {}),
+    });
+  }
   for (const m of hidden) {
     if (known.has(m.id)) continue;
     const source = m.source?.kind === "agent" ? m.source : undefined;
@@ -166,7 +195,10 @@ export function quietMobileHistory(
     visible,
     events
       .sort((a, b) => a.at.localeCompare(b.at))
-      .slice(-200)
+      // Loaded receipts must still be reachable after paging older history.
+      .filter(
+        (event, index, all) => index >= all.length - 200 || event.id.startsWith("coordination:"),
+      )
       .map((e) => ({ ...e, createdAt: e.at })),
     (e) => running.has(e.id),
   );
@@ -207,12 +239,20 @@ export function beforeNextMessage<T extends { createdAt: string }>(
 /**
  * Each coordinator update becomes one row at the time it was published, so
  * reading history never needs a footer. Unchanged repeats are skipped. The
- * last row carries the open decisions so they keep their Answer action, even
- * when the newest update repeats it: the server also publishes for changes
- * the text ignores (decision version, deadline, blocking flag, handoffs).
+ * last non-pulse row carries the current Answer action, even when only
+ * decision metadata changed.
  */
 export function quietMobileUpdates(state: QuietThreadState) {
-  const versions = quietVersions(state);
+  // Keep progress separate so an unchanged open decision cannot mask a new update.
+  const snapshots = quietVersions({
+    ...state,
+    history: [...new Map(state.history.map((r) => [r.revision, r])).values()],
+  });
+  const visible = visibleCoordinatorItem(snapshots);
+  const versions = snapshots.map((version) => ({
+    ...version,
+    items: version.items.filter((item) => visible(item) && !isCoordinatorPulse(item)),
+  }));
   const rows: {
     id: string;
     createdAt: string;
@@ -256,5 +296,24 @@ export function quietMobileUpdates(state: QuietThreadState) {
   const last = rows.at(-1);
   // The newest line points at the current decision version, so Answer matches its card.
   if (last && newest) rows[rows.length - 1] = { ...last, line: newest, decisions: state.decisions };
-  return rows;
+  const seen = new Set<string>();
+  for (const version of snapshots) {
+    for (const item of version.items) {
+      if (!isCoordinatorPulse(item)) continue;
+      const id = "quiet:" + item.id + ":" + item.updatedAt;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const line = quietLine({
+        ...state,
+        items: [item],
+        decisions: [],
+        readRevision: state.revision - 1,
+      });
+      if (!line) continue;
+      line.unread = false;
+      const detail = pulseDetail(state.activity, version.revision, item);
+      rows.push({ id, createdAt: item.updatedAt, line, detail: detail ?? "", decisions: [] });
+    }
+  }
+  return rows.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }

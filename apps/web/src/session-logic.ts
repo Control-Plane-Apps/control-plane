@@ -518,6 +518,12 @@ export function deriveWorkLogEntries(
     }
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
+    if (
+      activity.kind === "session-rotation.started" ||
+      activity.kind === "context-compaction.started" ||
+      activity.kind === "context-compaction.ended"
+    )
+      continue;
     if (activity.kind === "turn.plan.updated") continue;
     if (activity.summary === "Checkpoint captured") continue;
     if (isNoContentRuntimeWarning(activity)) continue;

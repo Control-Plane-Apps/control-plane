@@ -454,6 +454,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             Effect.map((snapshot) => ({
               ...snapshot,
               projectPeerMessageLimits: true,
+              projectRequiredModel: true,
               projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
             })),
             Effect.catch((cause) =>

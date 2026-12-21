@@ -1356,7 +1356,7 @@ function ThreadRouteContent(
             checkpoints={selectedThreadDetail?.checkpoints ?? []}
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
             activeWorkStartedAt={composer.activeWorkStartedAt}
-            isCompacting={composer.isCompacting}
+            sessionActivity={composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={
               composer.activeWorkStartedAt !== null &&

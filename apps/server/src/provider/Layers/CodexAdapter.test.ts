@@ -443,6 +443,73 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
     }),
   );
 
+  it.effect("keeps one automatic compaction when Codex mirrors the legacy boundary", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const threadId = asThreadId("auto-compact");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime!;
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((e) => e.type === "thread.state.changed" && e.payload.state === "closed"),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      const base = {
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      } as const;
+      const turnId = asTurnId("compact-turn");
+      const item = { type: "contextCompaction", id: "boundary" };
+      const native = { threadId: "provider-thread", turnId };
+      const identity = { turnId, itemId: ProviderItemId.make(item.id) };
+      yield* runtime.emit({
+        ...base,
+        ...identity,
+        id: asEventId("start"),
+        method: "item/started",
+        payload: { ...native, item, startedAtMs: 1 },
+      });
+      yield* runtime.emit({
+        ...base,
+        ...identity,
+        id: asEventId("done"),
+        method: "item/completed",
+        payload: { ...native, item, completedAtMs: 2 },
+      });
+      yield* runtime.emit({
+        ...base,
+        id: asEventId("mirror"),
+        method: "thread/compacted",
+        payload: native,
+      });
+      yield* runtime.emit({
+        ...base,
+        id: asEventId("end"),
+        method: "thread/closed",
+        payload: { threadId: native.threadId },
+      });
+      const observed = Array.from(yield* Fiber.join(events));
+      NodeAssert.equal(
+        observed.filter(
+          (e) => e.type === "item.started" && e.payload.itemType === "context_compaction",
+        ).length,
+        1,
+      );
+      NodeAssert.equal(
+        observed.filter((e) => e.type === "thread.state.changed" && e.payload.state === "compacted")
+          .length,
+        1,
+      );
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+
   it.effect("uploads feedback for the active Codex thread", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;

@@ -1,12 +1,21 @@
 import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
+import { quietAssignmentState } from "@t3tools/contracts";
 import type {
+  QuietProgress,
   QuietActivity,
   QuietDecision,
   QuietRevision,
   QuietSummaryItem,
   QuietThreadState,
 } from "@t3tools/contracts";
+import {
+  coordinatorPulse,
+  PULSE_ID,
+  reconcileWork,
+  type PulseWork,
+  type Watch,
+} from "./coordinatorPulse.ts";
 import { QuietStore } from "./store.ts";
 import { AGENT_ITEM_PREFIX } from "./agentProgress.ts";
 
@@ -23,6 +32,7 @@ export interface QuietCheckpoint {
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
+  work?: readonly PulseWork[];
   answerReceipts?: QuietThreadState["answerReceipts"];
   activity?: readonly QuietActivity[];
   activeCount?: number;
@@ -45,6 +55,8 @@ export interface QuietSync {
   // Complete progress rows for the coordinator's own agents. Replaced
   // wholesale: these come from live projection state, not versioned Status.
   agents?: readonly QuietSummaryItem[];
+  // Replaced in place, never a new revision. Null removes it.
+  progress?: Omit<QuietProgress, "updatedAt"> | null;
 }
 
 export interface QuietHandoff {
@@ -58,6 +70,7 @@ export interface QuietHandoff {
 }
 
 interface Round {
+  watches?: readonly Watch[];
   assistant?: boolean;
   suspended?: readonly QuietRevision[];
   handoffs: Record<string, QuietHandoff>;
@@ -75,7 +88,7 @@ interface Round {
   agents?: readonly QuietSummaryItem[];
 }
 
-export const AGENT_PROGRESS_INTERVAL_MS = 5 * 60_000;
+export const AGENT_PROGRESS_INTERVAL_MS = 2 * 60_000;
 export const AGENT_FINISH_WINDOW_MS = 20_000;
 
 const iso = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
@@ -214,12 +227,17 @@ export class QuietThreadEngine {
     if (projected && (!stored || stored.state.revision < projected.revision)) {
       this.store.transaction(() => {
         const round = initial(this.now());
-        round.state = projected;
+        round.state = quietAssignmentState(projected);
         round.assistant = assistant;
         // Agent rows are re-derived wholesale. Keep them apart from Status
         // rows so a restore never lists the same agent twice.
         round.items = projected.items.filter((item) => !item.id.startsWith(AGENT_ITEM_PREFIX));
-        round.agents = projected.items.filter((item) => item.id.startsWith(AGENT_ITEM_PREFIX));
+        round.agents = round.state.items.filter(
+          (item) =>
+            item.id.startsWith(AGENT_ITEM_PREFIX) &&
+            item.id !== PULSE_ID &&
+            item.kind !== "quiet-delay",
+        );
         round.decisions = projected.decisions;
         round.publishedBlocking = projected.decisions.map((d) => d.id);
         for (const revision of [...projected.history, projected]) {
@@ -275,7 +293,7 @@ export class QuietThreadEngine {
     return this.store.transaction(() => {
       const now = this.now();
       const round = this.store.load<Round>(threadId) ?? initial(now);
-      const previous = round.state;
+      const previous = quietAssignmentState(round.state);
       const routes = input.assistantRoutes;
       const permitted = (h: QuietRevision) =>
         !routes ||
@@ -344,7 +362,13 @@ export class QuietThreadEngine {
         }
         round.blocking = input.blockingIds ?? round.blocking;
         round.checkpoints = input.checkpoints ?? round.checkpoints;
-        round.agents = input.agents ?? round.agents;
+        if (input.agents) {
+          const prior = new Map(round.agents?.map((item) => [item.id, item]));
+          round.agents = input.agents.map((item) => {
+            const old = prior.get(item.id);
+            return old && Date.parse(old.updatedAt) > Date.parse(item.updatedAt) ? old : item;
+          });
+        }
       }
       const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
       const deliveryChanged =
@@ -358,6 +382,21 @@ export class QuietThreadEngine {
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };
+      if (fresh && input.progress !== undefined) {
+        const { progress: _old, ...rest } = round.state;
+        const prior = previous.progress;
+        const value = (p?: Omit<QuietProgress, "updatedAt">) =>
+          p && JSON.stringify([p.kind, p.target, p.items, p.release]);
+        round.state = !input.progress
+          ? rest
+          : {
+              ...round.state,
+              progress:
+                prior && value(prior) === value(input.progress)
+                  ? prior
+                  : { ...input.progress, updatedAt: iso(now) },
+            };
+      }
       if (input.offline) round.offlineSince ??= now;
       const resumed = (input.resume || input.reconnect) && round.offlineSince !== null;
       if (resumed && round.offlineSince !== null) {
@@ -369,7 +408,19 @@ export class QuietThreadEngine {
         pending[id] = Math.min(round.pending[id] ?? Infinity, at);
       };
       const alerts: string[] = [];
-      const items = [...round.items, ...(round.agents ?? [])];
+      const pulse = !routes && input.work !== undefined;
+      const items = [
+        ...round.items,
+        ...(round.agents ?? []).filter((item) => item.kind !== "done"),
+      ];
+      if (pulse && fresh) {
+        const { watches, delays } = reconcileWork(round.watches ?? [], input.work ?? [], now);
+        round.watches = watches;
+        for (const watch of watches) if (watch.due > now) pending["watch:" + watch.id] = watch.due;
+        items.push(...delays);
+      }
+      const originals = previous.items.filter((item) => item.id !== PULSE_ID);
+      const changes: QuietSummaryItem[] = [];
       for (const [id, handoff] of Object.entries(round.handoffs)) {
         const { projectId, statusId, stage, text, updatedAt } = handoff;
         const labels = {
@@ -405,28 +456,47 @@ export class QuietThreadEngine {
         });
       }
       const itemKey = (item: QuietSummaryItem) => JSON.stringify([key(item), item.id]);
-      const oldItems = new Map(previous.items.map((item) => [itemKey(item), item]));
+      const oldItems = new Map(originals.map((item) => [itemKey(item), item]));
       for (const item of items) {
         const old = oldItems.get(itemKey(item));
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
+        // A missing linked read can coincide with another publication. Once
+        // the registry recovers, a row already shown after its evidence time
+        // is history, not another milestone.
+        if (
+          pulse &&
+          !old &&
+          item.id.startsWith(AGENT_ITEM_PREFIX) &&
+          previous.history.some((revision) =>
+            revision.items.some(
+              (prior) =>
+                prior.id === item.id &&
+                prior.projectId === item.projectId &&
+                Date.parse(prior.updatedAt) >= Date.parse(item.updatedAt) &&
+                itemValue(prior) === itemValue(item),
+            ),
+          )
+        )
+          continue;
+        changes.push(item);
         if (item.id.startsWith(AGENT_ITEM_PREFIX)) {
-          // Input and failures publish now, finishes and manager reports
-          // coalesce briefly, and plan progress waits for the five-minute
-          // check. A later change never pushes an earlier deadline back.
-          // Agent rows never raise alerts.
+          // The reactor drains a burst in one batch. Its coordinator publishes
+          // milestones immediately, while plan edits share the first deadline.
           schedule(
             "item:" + itemKey(item),
             now +
               (item.kind === "progress"
                 ? AGENT_PROGRESS_INTERVAL_MS
-                : item.kind === "done" || item.kind === "reported"
+                : !pulse && (item.kind === "done" || item.kind === "reported")
                   ? AGENT_FINISH_WINDOW_MS
                   : 0),
           );
           continue;
         }
         const immediate =
+          (pulse &&
+            (finished.has(item.kind) || item.kind === "your-move" || item.kind === "review")) ||
           (old && explicitStop(old.kind)) ||
           urgent.has(item.kind) ||
           item.kind === "delayed" ||
@@ -441,7 +511,9 @@ export class QuietThreadEngine {
                 ? 30000
                 : finished.has(item.kind) || (old && urgent.has(old.kind))
                   ? 60000
-                  : 300000),
+                  : pulse
+                    ? AGENT_PROGRESS_INTERVAL_MS
+                    : 300000),
         );
         if (urgent.has(item.kind) || action) alerts.push(itemValue(item, false));
       }
@@ -460,7 +532,7 @@ export class QuietThreadEngine {
         const changed = !old || choiceValue(old) !== choiceValue(d);
         const escalated = blocking && !round.publishedBlocking.includes(d.id);
         if (changed || escalated) {
-          schedule("decision:" + key(d), now + (blocking || imminent ? 0 : 30000));
+          schedule("decision:" + key(d), now + (pulse || blocking || imminent ? 0 : 30000));
           alerts.push(JSON.stringify([key(d), d.version, d.deadline, blocking]));
         }
       }
@@ -484,8 +556,13 @@ export class QuietThreadEngine {
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
           ) ||
-          JSON.stringify(previous.items.map((item) => itemValue(item))) !==
-            JSON.stringify(items.map((item) => itemValue(item))) ||
+          JSON.stringify(
+            originals
+              .filter(
+                (item) => !item.id.startsWith(AGENT_ITEM_PREFIX) || !oldItems.has(itemKey(item)),
+              )
+              .map((item) => itemValue(item)),
+          ) !== JSON.stringify(items.map((item) => itemValue(item))) ||
           JSON.stringify(previous.decisions.map(choiceValue)) !==
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {
@@ -497,13 +574,31 @@ export class QuietThreadEngine {
           // Agent rows take the publication time, so one coalesced burst lands
           // as one update at its true place. Unchanged rows keep their time.
           const published = items.map((item) => {
-            if (!item.id.startsWith(AGENT_ITEM_PREFIX)) return item;
+            if (
+              !item.id.startsWith(AGENT_ITEM_PREFIX) &&
+              !(
+                pulse &&
+                ["in-progress", "done", "verified", "completed", "resolved"].includes(item.kind)
+              )
+            )
+              return item;
             const old = previous.items.find((p) => itemKey(p) === itemKey(item));
             return {
               ...item,
               updatedAt: old && itemValue(old) === itemValue(item) ? old.updatedAt : iso(now),
             };
           });
+          const update = pulse
+            ? coordinatorPulse(threadId, revision, iso(now), changes, input.work ?? [])
+            : undefined;
+          if (update) {
+            published.unshift(update.item);
+            if (this.store.record(threadId, update.activity.id, update.activity))
+              round.state = {
+                ...round.state,
+                activity: [...round.state.activity, update.activity].slice(-200),
+              };
+          }
           round.state = {
             ...round.state,
             revision,
@@ -522,7 +617,9 @@ export class QuietThreadEngine {
           this.store.snapshot(threadId, revision, { ...round.state, history: [], activity: [] });
         }
         round.pending = Object.fromEntries(
-          Object.entries(pending).filter(([id]) => id.startsWith("checkpoint:")),
+          Object.entries(pending).filter(
+            ([id]) => id.startsWith("checkpoint:") || id.startsWith("watch:"),
+          ),
         );
       }
       this.save(threadId, round);

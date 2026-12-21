@@ -5256,6 +5256,7 @@ describe("ProviderCommandReactor", () => {
         JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
         WHERE t.thread_id=${threadId} AND t.pending_message_id=${pendingId}`;
     });
+    const rotationAtStop: string[] = [];
     const duringStop: unknown[] = [];
     let preparedTask = false;
     let stopAttempts = 0;
@@ -5508,6 +5509,11 @@ describe("ProviderCommandReactor", () => {
                 ...(reason === "rotation" ? { forRotation: true as const } : {}),
               },
             };
+            const edges = yield* db<{ kind: string }>`
+              SELECT kind FROM projection_thread_activities
+              WHERE thread_id=${threadId} AND kind LIKE 'session-rotation.%'
+            `.pipe(Effect.orDie);
+            rotationAtStop.push(...edges.map((edge) => edge.kind));
             exits.push(event);
             if (scenario !== "binding-failed") {
               yield* harness.emitAndDrain(event);
@@ -5532,6 +5538,55 @@ describe("ProviderCommandReactor", () => {
             : {}),
       });
       await harness.drain();
+      const readRotation = async () =>
+        (await readThread(harness))?.activities.filter((item) =>
+          item.kind.startsWith("session-rotation."),
+        ) ?? [];
+      const edges = await readRotation();
+      const expected =
+        scenario === "rotate" || scenario === "global"
+          ? "completed"
+          : scenario === "spawn-stop" || scenario === "spawn-hold"
+            ? "cancelled"
+            : scenario.startsWith("rollback") ||
+                scenario === "binding-failed" ||
+                scenario === "stop-failed"
+              ? "failed"
+              : undefined;
+      if (expected) {
+        expect(edges.map((edge) => edge.kind)).toEqual([
+          "session-rotation.started",
+          "session-rotation." + expected,
+        ]);
+        expect(edges[0]?.payload).toMatchObject({
+          rotationId: expect.any(String),
+          state: "started",
+        });
+        expect(edges[1]?.payload).toMatchObject({
+          rotationId: (edges[0]!.payload as { rotationId: string }).rotationId,
+          state: expected,
+        });
+        expect(edges.every((edge) => edge.turnId === null)).toBe(true);
+        expect(
+          (await readThread(harness))?.activities.filter(
+            (edge) =>
+              edge.kind.startsWith("context-compaction") && edge.summary !== "backlog sentinel",
+          ),
+        ).toEqual([]);
+      }
+      if (
+        ["one-off", "unverified", "busy", "pending", "approval", "standing", "recovery"].includes(
+          scenario,
+        )
+      )
+        expect(edges).toEqual([]);
+      if (ingest) expect(rotationAtStop).toEqual(exits.map(() => "session-rotation.started"));
+      if (scenario === "rotate") {
+        // The same persisted user command can arrive again after reconnect.
+        await dispatchUserTurn(harness, { id: "rotation", text: userInput, messageId: pendingId });
+        await harness.drain();
+        expect(await readRotation()).toEqual(edges);
+      }
       if (scenario === "spawn-stop" || scenario === "spawn-hold") {
         expect(harness.startSession).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn).not.toHaveBeenCalled();

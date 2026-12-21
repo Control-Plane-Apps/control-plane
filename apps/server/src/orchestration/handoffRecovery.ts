@@ -1,0 +1,305 @@
+import {
+  STATUS_MESSAGE_PREFIX,
+  isStatusBoardVisible,
+  statusKindOf,
+  statusStateForKind,
+  type ProjectId,
+  type ProjectStatus,
+  type ThreadId,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { assignmentEvidence } from "./assignmentReceipts.ts";
+import { agentCreateIds } from "./agentProtocol.ts";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
+
+export type Handoff = {
+  project: ProjectId;
+  coordinator: ThreadId;
+  manager: ThreadId;
+  target: ThreadId;
+  request: string;
+  assignment: string;
+  phase: string;
+  version: number;
+  revision: number;
+  state: "queued" | "delivered" | "accepted" | "working" | "blocked" | "verified";
+  since: string;
+  reason: string | null;
+  held: number;
+  completed: number;
+  machine: string | null;
+  peerProject: string | null;
+  created: string | null;
+  evidence: string | null;
+  queueBlocker: string | null;
+};
+
+// Legacy command acceptance and ordinary turn completion never prove consent.
+// A phase can exist without a board row, especially after restart.
+export const readHandoffs = (
+  sql: SqlClient.SqlClient,
+  project?: ProjectId,
+  includeVerified = false,
+) =>
+  sql<Handoff>`SELECT q.project_id AS project,q.coordinator_id AS coordinator,q.manager_id AS manager,
+    COALESCE(q.next_worker_id,q.manager_id) AS target,q.request_id AS request,
+    q.assignment_id AS assignment,q.phase_id AS phase,q.scope_version AS version,
+    q.receipt_revision AS revision,q.receipt_state AS state,q.receipt_evidence AS evidence,
+    r.recorded_at AS since,
+    CASE WHEN q.receipt_state='queued' THEN q.blocker END AS queueBlocker,
+    json_extract(q.linked_route,'$.machineId') AS machine,
+    json_extract(q.linked_route,'$.peerProjectId') AS peerProject,
+    json_extract(q.linked_route,'$.createdAt') AS created,
+    (q.linked_completed IS NOT NULL OR v.state='completed') IS TRUE AS completed,
+    (q.stopped IS NOT NULL OR q.hold IS NOT NULL OR c.pending_approval_count>0
+      OR c.pending_user_input_count>0 OR m.pending_approval_count>0 OR m.pending_user_input_count>0
+      OR w.pending_approval_count>0 OR w.pending_user_input_count>0
+      OR EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread'
+        AND e.stream_id IN (q.manager_id,q.coordinator_id,q.next_worker_id)
+        AND e.sequence>q.approved_sequence AND e.event_type IN
+        ('thread.session-stop-requested','thread.turn-interrupt-requested'))) IS TRUE AS held,
+    CASE
+      WHEN m.thread_id IS NULL OR m.pinned_at IS NULL OR m.archived_at IS NOT NULL
+        OR m.deleted_at IS NOT NULL THEN 'Manager unavailable'
+      WHEN m.settled_at IS NOT NULL OR m.settled_override='settled' THEN 'Manager settled before verification'
+      WHEN q.linked_grant IS NULL AND (w.thread_id IS NULL OR w.archived_at IS NOT NULL
+        OR w.deleted_at IS NOT NULL) THEN 'Owner unavailable'
+      WHEN q.linked_grant IS NULL AND (w.settled_at IS NOT NULL OR w.settled_override='settled')
+        THEN 'Owner settled before verification'
+      WHEN q.receipt_state='blocked' THEN 'Owner reported a blocker'
+      WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread'
+        AND e.stream_id IN (q.manager_id,q.next_worker_id) AND e.sequence>q.approved_sequence
+        AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
+          AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Owner identity changed'
+      WHEN q.linked_sent=2 OR EXISTS(SELECT 1 FROM orchestration_command_receipts failed
+        WHERE failed.command_id=q.request_id AND failed.status='rejected') THEN 'Delivery rejected'
+      WHEN q.receipt_state='queued' AND (q.blocker LIKE '%reconcil%' OR q.blocker IN
+        ('Linked identity changed or held','Manager or route unavailable','Approved destination unavailable'))
+        THEN 'Delivery requires reconciliation'
+      WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.thread_id AND a.kind='provider.turn.start.failed'
+        AND json_extract(a.payload_json,'$.requestId')=q.request_id) THEN 'Provider failed to start'
+      WHEN v.state IN ('error','interrupted','failed') THEN 'Owner turn ended without verification'
+    END AS reason
+    FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
+    JOIN projection_threads c ON c.thread_id=q.coordinator_id AND c.project_id=q.project_id
+    LEFT JOIN projection_threads m ON m.thread_id=q.manager_id AND m.project_id=q.project_id
+    LEFT JOIN projection_threads w ON w.thread_id=COALESCE(q.next_worker_id,q.manager_id)
+      AND w.project_id=q.project_id AND q.linked_grant IS NULL
+    LEFT JOIN projection_turns v ON v.thread_id=w.thread_id AND v.pending_message_id=q.request_id
+      AND v.turn_id=q.adopted_turn_id
+    JOIN manager_phase_receipts r ON r.request_id=q.request_id AND r.scope_version=q.scope_version
+      AND r.revision=q.receipt_revision AND r.state=q.receipt_state
+    WHERE q.receipt_state IS NOT NULL AND (${project ?? null} IS NULL OR q.project_id=${project ?? null})
+      AND (${includeVerified ? 1 : 0}=1 OR q.receipt_state!='verified')
+      AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
+        AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
+      AND p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.coordinatorThreadId')=q.coordinator_id
+      AND json_extract(p.assistant_json,'$.scope') IS NOT 'global'
+      AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+      AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
+      AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.settled_at IS NULL
+      AND c.settled_override IS NOT 'settled'
+      AND NOT EXISTS(SELECT 1 FROM project_move_fences f WHERE f.project_id=q.project_id)
+    ORDER BY q.approved_sequence DESC`;
+
+export function withLinkedOwner(row: Handoff, records: readonly RemoteAgentRecord[]): Handoff {
+  if (!row.machine || row.state === "verified") return row;
+  const [owner, duplicate] = records.filter((record) => record.threadId === row.target);
+  if (
+    !owner ||
+    duplicate ||
+    owner.homeProjectId !== row.project ||
+    owner.creatorThreadId !== row.manager ||
+    owner.machineId !== row.machine ||
+    owner.peerProjectId !== row.peerProject ||
+    owner.createdAt !== row.created
+  )
+    return { ...row, reason: "Linked owner unavailable or changed" };
+  if (owner.stoppingAt || owner.waitId || owner.preservedMoveWaitId || owner.handoff)
+    return { ...row, held: 1 };
+  if (owner.state === "lost" || owner.state === "settled")
+    return { ...row, reason: "Linked owner " + owner.state + " before verification" };
+  if (
+    owner.failedStartRequestId === row.request ||
+    owner.failedStartRequestId === agentCreateIds(row.manager, row.request).messageId
+  )
+    return { ...row, reason: "Provider failed to start" };
+  return row;
+}
+
+// All three consumers use the same evidence, including when rechecking a
+// notification after the coordinator was busy. This path never dispatches work.
+export const currentHandoffs = (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[] | null,
+  project?: ProjectId,
+  includeVerified = false,
+) =>
+  Effect.gen(function* () {
+    const phases = yield* readHandoffs(sql, project, includeVerified);
+    const rows = phases
+      .filter((row) => !row.machine || records)
+      .map((row) => withLinkedOwner(row, records ?? []));
+    const homes = yield* sql<{ project: ProjectId; coordinator: ThreadId; held: number }>`
+    SELECT p.project_id AS project,c.thread_id AS coordinator,
+      (c.pending_approval_count>0 OR c.pending_user_input_count>0) AS held
+    FROM projection_projects p JOIN projection_threads c ON c.project_id=p.project_id
+      AND c.thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
+    WHERE (${project ?? null} IS NULL OR p.project_id=${project ?? null}) AND p.deleted_at IS NULL
+      AND json_extract(p.assistant_json,'$.scope') IS NOT 'global'
+      AND json_extract(p.assistant_json,'$.archivedAt') IS NULL AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
+      AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.settled_at IS NULL AND c.settled_override IS NOT 'settled'
+      AND NOT EXISTS(SELECT 1 FROM project_move_fences f WHERE f.project_id=p.project_id)`;
+    for (const home of homes) {
+      const ordinary = yield* assignmentEvidence(
+        sql,
+        home.project,
+        home.coordinator,
+        records ?? [],
+        true,
+      );
+      for (const q of ordinary) {
+        if (q.receiptState === "verified" && !includeVerified) continue;
+        // An approved phase bound to the same worker owns its recovery clock.
+        if (
+          phases.some(
+            (phase) =>
+              phase.project === home.project &&
+              phase.target === q.targetId &&
+              phase.state !== "verified",
+          )
+        )
+          continue;
+        const owner = records?.find(
+          (r) => r.homeProjectId === home.project && r.threadId === q.targetId,
+        );
+        const row: Handoff = {
+          project: home.project,
+          coordinator: home.coordinator,
+          manager: q.managerId,
+          target: q.targetId,
+          request: q.requestId,
+          assignment: q.assignmentId,
+          phase: "Assignment",
+          version: q.scopeVersion,
+          revision: q.revision,
+          state: q.receiptState as Handoff["state"],
+          since: q.since,
+          reason: q.reason ?? (q.receiptState === "blocked" ? "Owner reported a blocker" : null),
+          held: home.held || q.hold || q.stopped ? 1 : 0,
+          completed: q.completed,
+          machine: owner?.machineId ?? null,
+          peerProject: owner?.peerProjectId ?? null,
+          created: owner?.createdAt ?? null,
+          evidence: q.evidence,
+          queueBlocker: null,
+        };
+        rows.push(withLinkedOwner(row, records ?? []));
+      }
+    }
+    return rows;
+  });
+
+export const recoveryPrefix = STATUS_MESSAGE_PREFIX + "handoff:";
+
+export function recoveryWake(row: Handoff, now: number, minutes: number) {
+  if (row.held || row.state === "verified") return;
+  const stalled = minutes > 0 && now >= Date.parse(row.since) + minutes * 60_000;
+  const reason = row.reason ?? (stalled ? "No new progress receipt" : null);
+  if (!reason) return;
+  const id =
+    recoveryPrefix +
+    encodeURIComponent(
+      JSON.stringify([
+        row.project,
+        row.coordinator,
+        row.request,
+        row.version,
+        row.revision,
+        row.state,
+        reason,
+      ]),
+    );
+  const text = [
+    "Handoff review requested. " + reason + ".",
+    "Request " +
+      row.request +
+      ", scope v" +
+      row.version +
+      ", revision " +
+      row.revision +
+      ", " +
+      row.state +
+      ".",
+    "Reconcile current receipts and outstanding effects by ID and version first. This notice grants no authority.",
+    "Only the recorded manager " +
+      row.manager +
+      " or queue owner may resume within the existing scope.",
+    "Respect Stop, holds, approvals and scope changes. Never replay uncertain work or duplicate effects.",
+  ].join(" ");
+  return { id, text };
+}
+
+export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): ProjectStatus {
+  if (
+    !isStatusBoardVisible(status) ||
+    status.decision ||
+    statusKindOf(status) === "your-move" ||
+    statusKindOf(status) === "decide"
+  )
+    return status;
+  const linked = rows.filter(
+    (row) =>
+      status.agents?.includes(row.target) ||
+      (row.manager !== row.coordinator && status.agents?.includes(row.manager)),
+  );
+  const exact = linked.filter((row) => row.assignment === status.id);
+  const direct = linked.filter((row) => status.agents?.includes(row.target));
+  const current = direct.length ? direct : linked;
+  const active = current.filter((row) => row.state !== "verified");
+  const matches = exact.length ? exact : active.length ? active : direct;
+  if (new Set(matches.map((row) => row.assignment)).size !== 1) return status;
+  const phase = matches.find((row) => row.state !== "verified") ?? matches[0];
+  if (!phase) return status;
+  const verified = phase.state === "verified";
+  const blocker = verified ? null : phase.held ? "Stopped or held" : phase.reason;
+  const queueDetail = phase.queueBlocker && !phase.held ? phase.queueBlocker : null;
+  const label = blocker
+    ? "Blocked, " + blocker
+    : verified
+      ? "Verified"
+      : phase.completed
+        ? "Result awaiting verification"
+        : {
+            queued: "Queued",
+            delivered: "Delivered, awaiting explicit acceptance",
+            accepted: "Explicitly accepted",
+            working: "Working",
+            blocked: "Blocked",
+            verified: "Verified",
+          }[phase.state];
+  const detail = [
+    phase.phase + " (scope v" + phase.version + ")",
+    label,
+    queueDetail,
+    phase.evidence,
+  ]
+    .filter(Boolean)
+    .join(". ")
+    .slice(0, 600);
+  // A verified phase does not close the coordinator's workstream.
+  if (statusKindOf(status) === "waiting") return { ...status, detail };
+  const kind = blocker
+    ? "waiting"
+    : phase.state === "working" && !phase.completed
+      ? "in-progress"
+      : "queued";
+  return {
+    ...status,
+    detail,
+    kind,
+    state: statusStateForKind(kind),
+    ...(blocker ? { waitingOn: blocker } : {}),
+  };
+}

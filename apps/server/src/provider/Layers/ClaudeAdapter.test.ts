@@ -1732,6 +1732,13 @@ describe("ClaudeAdapterLive", () => {
       } as unknown as SDKMessage);
       harness.query.emit({
         type: "system",
+        subtype: "status",
+        status: "compacting",
+        session_id: "sdk-session-1",
+        uuid: "compact-start",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
         subtype: "compact_boundary",
         compact_metadata: { trigger: "manual", pre_tokens: 959489, post_tokens: 10107 },
         session_id: "sdk-session-1",
@@ -1754,6 +1761,13 @@ describe("ClaudeAdapterLive", () => {
       const compactedIndex = runtimeEvents.findIndex(
         (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
       );
+      const startIndex = runtimeEvents.findIndex(
+        (event) =>
+          event.type === "session.state.changed" && event.payload.reason === "status:compacting",
+      );
+      assert.isAtLeast(startIndex, 0);
+      assert.isAbove(compactedIndex, startIndex);
+      assert.equal(runtimeEvents[startIndex]?.turnId, turn.turnId);
       const completedIndex = runtimeEvents.findIndex((event) => event.type === "turn.completed");
       assert.equal(runtimeEvents.filter((event) => event.type === "turn.completed").length, 1);
       assert.equal(String(runtimeEvents[completedIndex]?.turnId), String(turn.turnId));

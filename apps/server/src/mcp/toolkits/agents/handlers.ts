@@ -1,4 +1,5 @@
 import {
+  type AssignmentContext,
   type AgentWorkloadEstimate,
   agentManagerRole,
   canManageAgent,
@@ -434,6 +435,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const pinAndStart = (input: {
     readonly manager: Manager;
     readonly ids: ReturnType<typeof agentCreateIds>;
+    readonly assignmentContext: AssignmentContext | undefined;
+    readonly requiredModel: string | undefined;
     readonly threadId: ThreadId;
     readonly pin: boolean;
     readonly estimate: AgentWorkloadEstimate | undefined;
@@ -462,6 +465,9 @@ export const makeAgentHandlers = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              assignmentVersion: 1,
+              ...(input.assignmentContext ? { assignmentContext: input.assignmentContext } : {}),
+              ...(input.requiredModel ? { requiredModel: input.requiredModel } : {}),
               threadId: caller.id,
               threadTitle: caller.title,
               replyTo: caller.id,
@@ -606,6 +612,21 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       // or a crash): finish it, or the agent never gets its message.
                       if (existing.value.latestUserMessageAt === null) {
                         const shell = existing.value;
+                        if (input.model) {
+                          const selected = resolveAgentModel({
+                            requested: input.model,
+                            base: shell.modelSelection,
+                            providers: yield* registry.getProviders,
+                          });
+                          if (
+                            selected.kind === "unknown" ||
+                            selected.modelSelection.model !== shell.modelSelection.model
+                          )
+                            return yield* new ClientRequestIdConflictError({
+                              clientRequestId: requestId,
+                              threadId,
+                            });
+                        }
                         if (
                           shell.projectId !== project.id ||
                           shell.archivedAt != null ||
@@ -632,6 +653,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
                         yield* requireCurrentManager(manager);
                         yield* Effect.uninterruptible(
                           pinAndStart({
+                            assignmentContext: input.assignmentContext,
+                            requiredModel: input.model ? shell.modelSelection.model : undefined,
                             manager,
                             ids,
                             threadId,
@@ -708,6 +731,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       );
                       createdHere = true;
                       yield* pinAndStart({
+                        assignmentContext: input.assignmentContext,
+                        requiredModel: input.model ? model.modelSelection.model : undefined,
                         manager,
                         ids,
                         threadId,
@@ -890,6 +915,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 threadId,
                 title: input.title,
                 message: input.message,
+                assignmentContext: input.assignmentContext,
                 ...(projectContext ? { projectContext } : {}),
                 runtimeMode,
                 baseModel: project.defaultModelSelection ?? coordinator.modelSelection,

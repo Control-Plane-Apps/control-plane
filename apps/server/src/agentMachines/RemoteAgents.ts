@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
+  type AssignmentContext,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   CommandId,
@@ -153,6 +154,7 @@ const samePlacement = (current: RemoteAgentRecord, expected: RemoteAgentRecord) 
   current.peerProjectId === expected.peerProjectId &&
   current.createdAt === expected.createdAt &&
   current.peerCreatedAt === expected.peerCreatedAt &&
+  current.requiredModel === expected.requiredModel &&
   current.runtimeMode === expected.runtimeMode &&
   current.placementOrigin?.machineId === expected.placementOrigin?.machineId &&
   current.placementOrigin?.projectId === expected.placementOrigin?.projectId;
@@ -278,6 +280,7 @@ export interface CreateRemoteInput {
   /** The Project's default, else the coordinator's; the peer Project's default wins over it. */
   readonly baseModel: ModelSelection;
   /** An explicit `model`: the slug on the base instance. */
+  readonly assignmentContext?: AssignmentContext | undefined;
   readonly requestedModel: string | undefined;
   readonly createdAt: string;
   /**
@@ -426,6 +429,7 @@ export interface RemoteAgentsShape {
       readonly managedOneOff?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly assignmentContext?: AssignmentContext | undefined;
       readonly revisionOf?: TurnId | undefined;
       /** A causal exception for one question must never fall back to queued work. */
       readonly requiredAnswer?: { readonly assignment: string; readonly question: string };
@@ -635,6 +639,7 @@ const make = Effect.gen(function* () {
       readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly assignmentContext?: AssignmentContext | undefined;
       readonly revisionOf?: TurnId | undefined;
       readonly messageId: string;
       readonly text: string;
@@ -679,6 +684,15 @@ const make = Effect.gen(function* () {
       if (current.stoppingAt)
         return yield* new RemoteAgentError({ detail: "Stop is pending on this machine." });
       if (current.waitId) return yield* onHold(current);
+      if (current.requiredModel && input.origin !== "create") {
+        const shell = yield* machines
+          .shell(current.machineId, { fresh: true })
+          .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
+        if (shell.projectRequiredModel !== true)
+          return yield* new RemoteAgentError({
+            detail: `Update Control Plane on ${current.machineLabel} to verify required model ${current.requiredModel} before dispatch.`,
+          });
+      }
       const queued = current.queuedSends.find((item) => item.messageId === input.messageId);
       if (
         input.revisionOf &&
@@ -899,6 +913,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...(current.requiredModel ? { requiredModel: current.requiredModel } : {}),
               ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
               ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
@@ -1014,7 +1029,9 @@ const make = Effect.gen(function* () {
       // deliveries share the prefix but carry additional route segments.
       const prefix = REMOTE_SEND_PREFIX + record.threadId + ":";
       const direct =
-        input.messageId.startsWith(prefix) && /^[^:]+$/.test(input.messageId.slice(prefix.length));
+        input.messageId.startsWith(prefix) &&
+        !isRemotePeerRequestId(input.messageId) &&
+        (input.revisionOf || /^[^:]+$/.test(input.messageId.slice(prefix.length)));
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -1042,6 +1059,28 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(direct &&
+            !input.noResult &&
+            input.replyTo === current.creatorThreadId &&
+            input.sender.id === current.creatorThreadId
+              ? {
+                  assignment: {
+                    version: (current.assignment?.version ?? 1) + 1,
+                    originalAction:
+                      current.assignment?.originalAction ??
+                      current.assignment?.action ??
+                      current.title,
+                    ...(input.assignmentContext
+                      ? { context: input.assignmentContext }
+                      : current.assignment?.context
+                        ? { context: { ...current.assignment.context, nextAction: input.text } }
+                        : {}),
+                    requestId: input.messageId,
+                    action: input.text,
+                    since: input.createdAt,
+                  },
+                }
+              : {}),
             ...(current.manager && {
               statusFollowUp:
                 (input.origin === "follow-up" || input.origin === "queue") &&
@@ -1190,6 +1229,14 @@ const make = Effect.gen(function* () {
         state: "pending",
         createAttempted: false,
         firstMessageId: input.ids.messageId,
+        assignment: {
+          version: 1,
+          ...(input.assignmentContext ? { context: input.assignmentContext } : {}),
+          requestId: input.ids.messageId,
+          action: input.message,
+          since: input.createdAt,
+        },
+        ...(input.requestedModel ? { requiredModel: input.requestedModel } : {}),
         ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
         inFlight: null,
@@ -1221,6 +1268,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const pending = (current: RemoteAgentRecord) =>
             samePlacement(current, record) &&
+            current.firstMessageId === record.firstMessageId &&
             current.state === "pending" &&
             current.createAttempted !== false &&
             !current.firstMessageAccepted &&
@@ -1230,7 +1278,10 @@ const make = Effect.gen(function* () {
             !current.handoff &&
             !current.preservedMoveWaitId &&
             (current.firstMessageId === undefined || current.firstMessageId === messageId);
-          if (!pending(record)) return null;
+          const current = Option.getOrNull(
+            yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+          );
+          if (!pending(record) || !current || !pending(current)) return null;
           const shell =
             snapshot ??
             (yield* machines
@@ -1266,10 +1317,13 @@ const make = Effect.gen(function* () {
             thread.checkpoints.length === 0
           )
             return record;
-          const message = thread.messages.find((item) => item.id === messageId);
+          const matching = thread.messages.filter((item) => item.id === messageId);
+          if (matching.length !== 1) return null;
+          const [message] = matching;
           if (
             message?.role !== "user" ||
             message.source?.kind !== "agent" ||
+            message.source.requiredModel !== record.requiredModel ||
             message.source.threadId !== record.creatorThreadId
           )
             return null;
@@ -1326,6 +1380,7 @@ const make = Effect.gen(function* () {
         (record.firstMessageId !== undefined && input.ids.messageId !== record.firstMessageId) ||
         input.machineId !== record.machineId ||
         input.peerProjectId !== record.peerProjectId ||
+        input.requestedModel !== record.requiredModel ||
         input.runtimeMode !== record.runtimeMode
       )
         return yield* new RemoteAgentError({ detail: "Retry with the original agent identity." });
@@ -1400,6 +1455,13 @@ const make = Effect.gen(function* () {
           (!possiblyDispatched || !livePlacement(peerShell, record)))
       )
         return yield* placementChanged();
+      if (record.requiredModel && peerShell.projectRequiredModel !== true) {
+        yield* discardUnsent;
+        return yield* new RemoteAgentError({
+          stage: possiblyDispatched ? "start" : "create",
+          detail: `Update Control Plane on ${record.machineLabel} to verify required model ${record.requiredModel} before dispatch.`,
+        });
+      }
       const modelSelection = yield* machines
         .resolveModel(
           record.machineId,
@@ -2074,6 +2136,15 @@ const make = Effect.gen(function* () {
           return {
             ...rest,
             creatorThreadId: managerId,
+            ...(latest.assignment && latest.creatorThreadId !== managerId
+              ? {
+                  assignment: {
+                    ...latest.assignment,
+                    version: (latest.assignment.version ?? 1) + 1,
+                    transferred: true,
+                  },
+                }
+              : {}),
             ...(creatorPlacement ? { creatorPlacement } : {}),
           };
         })
@@ -2382,6 +2453,9 @@ const make = Effect.gen(function* () {
                 ...current.queuedSends,
                 {
                   ...managed,
+                  ...(input.assignmentContext
+                    ? { assignmentContext: input.assignmentContext }
+                    : {}),
                   messageId,
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
@@ -2430,6 +2504,7 @@ const make = Effect.gen(function* () {
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits ? limits : undefined,
         replyPath: input.replyPath,
+        assignmentContext: input.assignmentContext,
         revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
         ...(answerTurnId ? { answerTurnId } : {}),
@@ -2502,6 +2577,7 @@ const make = Effect.gen(function* () {
           ? linkedPeerLimits(next.peerMessageLimits, shell)
           : undefined,
         replyPath: next.replyPath,
+        assignmentContext: next.assignmentContext,
         revisionOf: next.revisionOf,
         messageId: next.messageId,
         text: next.text,

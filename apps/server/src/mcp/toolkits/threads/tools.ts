@@ -1,6 +1,8 @@
 import { followUpPattern, resumeAssignment } from "../../../orchestration/agentProtocol.ts";
 import {
+  AssignmentContext,
   ManagerBacklogRequirements,
+  ManagerPhaseReceipt,
   McpCapabilityUnavailableError,
   ThreadId,
   TrimmedNonEmptyString,
@@ -73,6 +75,12 @@ export class ThreadSendFailedError extends Schema.TaggedError<ThreadSendFailedEr
 }
 
 export const ThreadSendInput = Schema.Struct({
+  assignmentContext: Schema.optional(
+    AssignmentContext.annotate({
+      description:
+        "Optional scope for a new assignment or explicit follow-up. References are informational and grant no permission. Reuse unchanged on retry.",
+    }),
+  ),
   followUp: Schema.optional(
     Schema.String.check(Schema.isPattern(followUpPattern)).annotate({
       description:
@@ -274,19 +282,29 @@ export const AgentPeer = Schema.Struct({
 });
 export type AgentPeer = typeof AgentPeer.Type;
 
+export const PhaseEvidence = Schema.Array(
+  Schema.Struct({
+    requestId: Schema.String,
+    managerId: ThreadId,
+    targetId: ThreadId,
+    action: Schema.String,
+    blocker: Schema.String,
+    bound: Schema.Int,
+    assignmentId: Schema.String,
+    phaseId: Schema.String,
+    scopeVersion: Schema.Int,
+    scopeJson: Schema.NullOr(Schema.String),
+    dependenciesJson: Schema.String,
+    decisionId: Schema.NullOr(Schema.String),
+    receiptState: Schema.NullOr(Schema.String),
+    revision: Schema.Int,
+    evidence: Schema.NullOr(Schema.String),
+    hold: Schema.NullOr(Schema.String),
+    stopped: Schema.NullOr(Schema.String),
+  }),
+);
 export const AgentPeersResult = Schema.Struct({
-  managerPhases: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        requestId: Schema.String,
-        managerId: ThreadId,
-        targetId: ThreadId,
-        action: Schema.String,
-        blocker: Schema.String,
-        bound: Schema.Int,
-      }),
-    ),
-  ),
+  managerPhases: Schema.optionalKey(PhaseEvidence),
   self: Schema.Struct({ threadId: ThreadId, title: Schema.String, role: AgentPeerRole }),
   peers: Schema.Array(AgentPeer),
 });
@@ -294,7 +312,7 @@ export type AgentPeersResult = typeof AgentPeersResult.Type;
 
 const AgentPeersTool = Tool.make("cp_agent_peers", {
   description:
-    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows pending manager phases to their owners. Managers submit approved batches with cp_agent_submit_backlog or bind individual worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
+    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows approved phases and receipt revisions to their owners. Use cp_agent_receipt for explicit acceptance and progress. Managers submit approved batches with cp_agent_submit_backlog or bind individual worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
   // No parameters: an empty struct serializes as `anyOf [object, array]`, which MCP rejects.
   success: AgentPeersResult,
   failure: Schema.Union([
@@ -322,7 +340,20 @@ const PeerReadTool = Tool.make("cp_agent_peer_read", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, false);
 
+const AgentReceiptTool = Tool.make("cp_agent_receipt", {
+  description:
+    "Record an assignment or approved phase receipt without messaging peers or granting permission. Read cp_agent_peers first and use the exact requestId, scopeVersion and current revision. The assigned target explicitly accepts before working or reports a blocker. Only the assigning thread verifies completed work with evidence. Reconcile uncertain responses before continuing.",
+  parameters: ManagerPhaseReceipt,
+  success: Schema.Struct({ recorded: Schema.Boolean }),
+  failure: AgentMessageToolError,
+  dependencies,
+})
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false);
+
 export const ThreadsToolkit = Toolkit.make(
+  AgentReceiptTool,
   SubmitBacklogTool,
   SendThreadMessageTool,
   AgentMessageTool,

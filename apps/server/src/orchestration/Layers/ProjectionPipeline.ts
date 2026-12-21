@@ -5,6 +5,7 @@ import {
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
   isAgentPushMessageId,
+  isHiddenMessage,
   UserInputAttachmentAnswerPayload,
   type ChatAttachment,
   type OrchestrationEvent,
@@ -1073,6 +1074,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             latestUserMessageAt:
               event.payload.role === "user" &&
               !isImportedAgentSessionMessageId(event.payload.messageId) &&
+              !isHiddenMessage(event.payload) &&
               (previousLatest === null || event.payload.createdAt > previousLatest)
                 ? event.payload.createdAt
                 : previousLatest,
