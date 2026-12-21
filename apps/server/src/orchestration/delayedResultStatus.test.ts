@@ -42,9 +42,11 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
+  type RemoteAgentRecord,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -65,6 +67,25 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSna
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+
+// The peer's creation proof travels over the link's HTTP API. Tests that link a
+// manager's own workers register them here; every local binding check still runs.
+const provenWorkers = new Set<string>();
+vi.mock("../agentMachines/verifiedManagerCreator.ts", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("../agentMachines/verifiedManagerCreator.ts")>();
+  const effect = await import("effect/Effect");
+  return {
+    ...original,
+    makeVerifiedManagerCreator: effect.map(
+      original.makeVerifiedManagerCreator,
+      (verify) => (child: RemoteAgentRecord, manager: RemoteAgentRecord) =>
+        provenWorkers.has(child.threadId)
+          ? effect.succeed(original.boundManagerPlacement(child, manager))
+          : verify(child, manager),
+    ),
+  };
+});
 
 // A fresh in-memory database per test.
 const BaseEngineLayer = OrchestrationEngineLive.pipe(
@@ -729,6 +750,7 @@ for (const variant of [
   "follow-up",
   "follow-up stale",
   "follow-up implicit",
+  "follow-up relinked",
   "child",
   "ABA",
   "recreated",
@@ -751,6 +773,7 @@ for (const variant of [
       variant !== "direct" &&
       variant !== "follow-up" &&
       variant !== "follow-up implicit" &&
+      variant !== "follow-up relinked" &&
       !child &&
       variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
@@ -1017,6 +1040,155 @@ for (const variant of [
           mixed ? "multiple results" : "Cannot verify this result",
         );
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
+        return;
+      }
+      if (variant === "follow-up relinked") {
+        // The report answers the accepted follow-up, not a later or unrelated request.
+        const reported = Option.getOrThrow(yield* store.get(manager));
+        assert.deepStrictEqual(reported.statusFollowUp, {
+          assignment,
+          requestId: request,
+          coordinator: COORDINATOR,
+          replyPath,
+        });
+        const sql = yield* SqlClient.SqlClient;
+        const [report] = yield* resultBatch(sql)({ messageId: pushIdOf(manager, request) });
+        assert.strictEqual(
+          report?.source?.kind === "agent" ? report.source.linkedResult?.requestId : undefined,
+          request,
+        );
+
+        // The manager started two workers on its own machine. The coordinator
+        // keeps the manager linked and adds them while handling its report.
+        const workers = [A("worker-a"), A("worker-b")];
+        for (const worker of workers) provenWorkers.add(worker);
+        for (const worker of workers)
+          yield* store.put(
+            makeRecord({
+              threadId: worker,
+              homeProjectId: PROJECT,
+              creatorThreadId: manager,
+              creatorPlacement: {
+                createdAt: NOW,
+                peerCreatedAt: NOW,
+                machineId: reported.machineId,
+                peerProjectId: reported.peerProjectId,
+              },
+              lastPhase: "running",
+              inFlight: {
+                messageId: `task:${worker}`,
+                replyTo: manager,
+                sentAt: NOW,
+                baselineTurnId: null,
+                suppressed: false,
+              },
+            }),
+          );
+        const link = (id: string, summary: string) =>
+          core.set(
+            { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+            {
+              id: "work",
+              title: "Review",
+              summary,
+              kind: "in-progress" as const,
+              agents: [manager, ...workers],
+            },
+            id,
+          );
+        yield* link("relinked", "Workers verify the review.");
+        assert.deepStrictEqual((yield* core.list(PROJECT)).statuses[0]?.agents, [
+          manager,
+          ...workers,
+        ]);
+        // One report authorizes one revision.
+        yield* Effect.flip(link("relinked-again", "Again"));
+        yield* f.endTurn(COORDINATOR, T("report"), "");
+
+        // The workers finish and the manager receives a second accepted follow-up.
+        for (const worker of workers) {
+          const placed = Option.getOrThrow(yield* store.get(worker));
+          yield* store.put({ ...placed, inFlight: null, lastPhase: "completed" });
+        }
+        const idle = Option.getOrThrow(yield* store.get(manager));
+        assert.isNull(idle.inFlight);
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          yield* remote.send(idle, {
+            sender: { id: COORDINATOR, title: "Coordinator" },
+            replyTo: COORDINATOR,
+            replyPath,
+            text: "Confirm the workers finished",
+            runtimeMode: idle.runtimeMode,
+          });
+        }).pipe(Effect.provide(RemoteAgentsLive));
+        const second = M(Option.getOrThrow(yield* store.get(manager)).inFlight!.messageId);
+        assert.notStrictEqual(second, request);
+        assert.strictEqual(
+          Option.getOrThrow(yield* store.get(manager)).statusFollowUp?.requestId,
+          second,
+        );
+        const secondTurn = T("remote-turn-2");
+        peer.threads.set(
+          manager,
+          makePeerThread(manager, {
+            createdAt: NOW,
+            pinnedAt: NOW,
+            latestTurn: {
+              turnId: secondTurn,
+              state: "completed",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              assistantMessageId: M("reply-2"),
+            },
+          }),
+        );
+        const later = { turnId: secondTurn, createdAt: NOW, updatedAt: NOW, streaming: false };
+        peer.details.set(manager, {
+          messages: [
+            {
+              ...later,
+              id: second,
+              source: { kind: "agent", threadId: COORDINATOR, replyPath },
+              role: "user",
+              text: "Confirm the workers finished",
+            },
+            { ...later, id: M("reply-2"), role: "assistant", text: "Workers finished" },
+          ],
+          activities: [],
+        });
+        yield* Effect.gen(function* () {
+          const completion = yield* AgentCompletionReactor.AgentCompletionReactor;
+          yield* completion.start();
+          const bridge = yield* makeRemoteAgentBridge;
+          yield* bridge.pollOnce;
+          yield* completion.drain;
+        }).pipe(Effect.provide(Layer.mergeAll(RemoteAgentsLive, f.reactorLayer)));
+        assert.strictEqual(yield* f.turnStartsOf(pushIdOf(manager, second)), 1);
+        yield* f.beginTurn(COORDINATOR, T("report-2"));
+
+        // Stop, holds and approvals still block the completion.
+        const finished = Option.getOrThrow(yield* store.get(manager));
+        for (const block of [{ stoppingAt: NOW }, { waitId: "hold" }]) {
+          yield* store.put({ ...finished, ...block });
+          yield* Effect.flip(link(f.nextId("blocked"), "Blocked"));
+        }
+        yield* store.put(finished);
+        const shell = peer.threads.get(manager)!;
+        peer.threads.set(manager, { ...shell, hasPendingApprovals: true });
+        yield* Effect.flip(link(f.nextId("approval"), "Blocked"));
+        peer.threads.set(manager, shell);
+
+        yield* core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          { id: "work", kind: "done" },
+          "finished",
+        );
+        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        // The closed row cannot be reopened from the same report.
+        yield* Effect.flip(link("reopen", "Reopened"));
+        assert.isEmpty((yield* core.list(PROJECT)).statuses);
         return;
       }
       if (variant === "bridge finishing") {

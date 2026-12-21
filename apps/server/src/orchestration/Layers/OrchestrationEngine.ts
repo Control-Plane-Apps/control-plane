@@ -3,7 +3,11 @@ import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
-import { permitsResultStatusWrite, statusAssignmentAtWrite } from "../statusResultGuard.ts";
+import {
+  carriedStatusAssignment,
+  permitsResultStatusWrite,
+  statusAssignmentAtWrite,
+} from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@t3tools/contracts";
 import {
   recordPhaseEvent,
@@ -535,18 +539,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               )
             : undefined;
         let heldAnswers: readonly string[] = [];
-        if (probe.type === "thread.turn.start" && !probe.message.source && !envelope.localAgentSender) {
+        if (
+          probe.type === "thread.turn.start" &&
+          !probe.message.source &&
+          !envelope.localAgentSender
+        ) {
           const target = commandReadModelStore.getThread(probe.threadId);
           const board = target && commandReadModelStore.getProject(target.projectId)?.assistant;
-          if (board && !board.scope && board.coordinatorThreadId === probe.threadId && !board.archivedAt && !board.retiredAt) {
+          if (
+            board &&
+            !board.scope &&
+            board.coordinatorThreadId === probe.threadId &&
+            !board.archivedAt &&
+            !board.retiredAt
+          ) {
             const candidates = correctedAnswers(probe.message.text, board.statuses ?? []);
             if (candidates.length) {
               const pending = yield* pendingStatusAnswers(sql, probe.threadId, candidates).pipe(
-                Effect.mapError((cause) => new OrchestrationCommandInvariantError({
-                  commandType: probe.type,
-                  detail: "Could not verify pending decision deliveries.",
-                  cause,
-                })),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationCommandInvariantError({
+                      commandType: probe.type,
+                      detail: "Could not verify pending decision deliveries.",
+                      cause,
+                    }),
+                ),
               );
               heldAnswers = pending.map((row) => row.id);
             }
@@ -1112,11 +1129,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 if (refusal) return yield* new AgentCapacityDeferred({ detail: refusal });
                 checked = true;
               }
-              if (
-                statusGuard !== true &&
-                !(yield* statusGuard.pipe(Effect.orElseSucceed(() => false)))
-              )
-                return yield* staleStatus(true);
+              const verifiedAssignment =
+                statusGuard === true
+                  ? undefined
+                  : yield* statusGuard.pipe(Effect.orElseSucceed(() => false as const));
+              if (verifiedAssignment === false) return yield* staleStatus(true);
               if (verifiedPlacements && statusCommand) {
                 const linked = verifiedPlacements.filter(
                   (row) => row.statusOwnerId && row.creatorPlacement,
@@ -1164,19 +1181,23 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               const stagedReadModel = commandReadModelStore.beginStage();
 
               for (const nextEvent of eventBases) {
+                // A write verified against the manager's result carries its
+                // assignment forward; otherwise only the first explicit link records one.
                 const assignment =
-                  statusCommand &&
-                  statusGuard === true &&
-                  verifiedPlacements?.some((r) => r.manager) &&
-                  nextEvent.type === "project.status-updated"
-                    ? yield* statusAssignmentAtWrite(
-                        sql,
-                        commandReadModelStore.getReadModel(),
-                        statusCommand,
-                        nextEvent.payload.status,
-                        yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
-                      ).pipe(Effect.mapError(() => staleStatus()))
-                    : undefined;
+                  statusCommand && verifiedAssignment && nextEvent.type === "project.status-updated"
+                    ? carriedStatusAssignment(verifiedAssignment, nextEvent.payload.status)
+                    : statusCommand &&
+                        statusGuard === true &&
+                        verifiedPlacements?.some((r) => r.manager) &&
+                        nextEvent.type === "project.status-updated"
+                      ? yield* statusAssignmentAtWrite(
+                          sql,
+                          commandReadModelStore.getReadModel(),
+                          statusCommand,
+                          nextEvent.payload.status,
+                          yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
+                        ).pipe(Effect.mapError(() => staleStatus()))
+                      : undefined;
                 const savedEvent = yield* eventStore.append(
                   assignment
                     ? {

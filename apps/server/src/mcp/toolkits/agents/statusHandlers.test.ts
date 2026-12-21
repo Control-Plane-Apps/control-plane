@@ -2141,7 +2141,8 @@ describe("Stalled rows", () => {
           for (const worker of workers) yield* createThread(worker, PROJECT_ID, worker, manager);
           yield* tools.set(COORDINATOR, { ...PDF_ROW, agents: [manager] });
 
-          // The manager's accepted follow-up starts both workers, then the manager goes idle.
+          // Session updates stand in for the workers starting and the manager going idle.
+          // They are not an accepted follow-up; delayedResultStatus.test.ts covers that path.
           yield* at(1);
           yield* session(manager, 1, true);
           for (const worker of workers) yield* session(worker, 1, true);
