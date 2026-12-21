@@ -1,3 +1,8 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import { assert, describe, it } from "vite-plus/test";
 
 import { verifyPreloadBundle } from "./verify-preload-bundle.mjs";
@@ -15,6 +20,26 @@ const validPreload = `
 `;
 
 describe("desktop preload bundle verifier", () => {
+  it("checks the staged preload supplied by packaging and fails on Effect imports", () => {
+    const stage = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "desktop preload "));
+    try {
+      const preload = NodePath.join(stage, "preload.cjs");
+      const verifier = NodeURL.fileURLToPath(
+        new URL("./verify-preload-bundle.mjs", import.meta.url),
+      );
+      const verify = () =>
+        NodeChildProcess.spawnSync(process.execPath, [verifier, preload], { encoding: "utf8" });
+      NodeFS.writeFileSync(preload, validPreload);
+      assert.equal(verify().status, 0);
+      NodeFS.writeFileSync(preload, `require("effect/DateTime");\n${validPreload}`);
+      const result = verify();
+      assert.equal(result.status, 1);
+      assert.include(result.stderr, "unsupported sandbox imports: effect/DateTime");
+    } finally {
+      NodeFS.rmSync(stage, { recursive: true, force: true });
+    }
+  });
+
   it("rejects required API names that only appear in strings", () => {
     assert.throws(
       () =>
