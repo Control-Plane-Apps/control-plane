@@ -3,7 +3,7 @@ import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app
 import { MCP_SERVER_NAME } from "../mcp/McpProviderSession.ts";
 import { buildProjectInstructions, buildRuntimeInstructions } from "./RuntimeInstructions.ts";
 
-const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `## Control Plane collaborative browser
+const CP_BROWSER_TOOL_INSTRUCTIONS = `## Control Plane collaborative browser
 
 You are running inside Control Plane. The \`${MCP_SERVER_NAME}\` MCP server is the product-native collaborative browser shared with the user. When it exposes \`preview_*\` tools, prefer those tools for browser navigation, inspection, interaction, screenshots, and recordings.
 
@@ -11,18 +11,18 @@ For browser work, first call \`preview_status\`. If no automation-capable previe
 
 Do not switch to global browser skills, Chrome, Node REPL browser automation, standalone Playwright, or agent-browser merely because the preview is initially closed or a first call fails. Never open or drive the user's desktop browsers (never run \`open <url>\`, never AppleScript a browser), including for logged-in sites. Exception: if the user explicitly tells you to use their own browser or computer (for example 'use my Helium' or 'use my computer'), you may do so for that request. A coordinator relaying the user's explicit instruction counts. Never decide on your own that you need the user's browser. Logins persist in the Control Plane browser profile; if a site needs a login you do not have, stop and ask the user to sign in once in the Control Plane browser panel (or import from their browser), then continue. Use an alternative browser system only when the Control Plane preview tools are absent or \`preview_open\` returns an explicit unsupported/unavailable error. A failed Control Plane preview tool call should be inspected and retried with corrected arguments when the error is actionable.`;
 
-const T3_CODE_DEVICE_TOOL_INSTRUCTIONS = `## Control Plane devices
+const CP_DEVICE_TOOL_INSTRUCTIONS = `## Control Plane devices
 
 The \`${MCP_SERVER_NAME}\` MCP server also exposes \`device_*\` tools for iOS Simulators and Android Emulators on this environment. For mobile verification, call \`device_list\`, then \`device_open\` so the user can watch the device in their Device panel; its result explains how to drive the device. Driving happens through the \`agent-device\` CLI, which is on PATH. Keep the host config and session flags returned by \`device_open\` on every command so concurrent devices stay independent: prefer \`agent-device snapshot -i\` refs over coordinates, and use \`device_screenshot\` when you need to see the screen. Do not call simctl, adb, xcrun, or serve-sim directly while these tools are present. If \`device_list\` reports a platform as unavailable, say so instead of trying another route.`;
 
-export interface T3CodeToolAvailability {
+export interface ControlPlaneToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;
 }
 
 const normalizeAvailability = (
-  availability: boolean | T3CodeToolAvailability,
-): T3CodeToolAvailability =>
+  availability: boolean | ControlPlaneToolAvailability,
+): ControlPlaneToolAvailability =>
   typeof availability === "boolean" ? { browser: availability, device: false } : availability;
 
 /**
@@ -32,11 +32,11 @@ const normalizeAvailability = (
  * from Playwright, agent-browser, and raw simctl/adb, so leaving them in would
  * talk it out of the only automation it still has.
  */
-const toolInstructions = (availability: boolean | T3CodeToolAvailability): string => {
+const toolInstructions = (availability: boolean | ControlPlaneToolAvailability): string => {
   const tools = normalizeAvailability(availability);
   return [
-    tools.browser ? T3_CODE_BROWSER_TOOL_INSTRUCTIONS : "",
-    tools.device ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS : "",
+    tools.browser ? CP_BROWSER_TOOL_INSTRUCTIONS : "",
+    tools.device ? CP_DEVICE_TOOL_INSTRUCTIONS : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -211,7 +211,7 @@ export function buildCodexDeveloperInstructions(interactionMode: ProviderInterac
 export const CODEX_CONTEXT_ENTRY_MAX_BYTES = 3_600;
 
 /**
- * T3 Code context for `turn/start.additionalContext`. Codex renders each entry
+ * Control Plane context for `turn/start.additionalContext`. Codex renders each entry
  * as a `<key>value</key>` developer message and resends it only when the value
  * changes.
  *
@@ -226,8 +226,8 @@ export function buildCodexAdditionalContext(
    * it from the session's actual MCP configuration rather than re-reading the
    * setting, so the prompt cannot claim tools the turn doesn't have.
    */
-  toolsAvailable: boolean | T3CodeToolAvailability = true,
-  /** The T3 thread (not the Codex thread), for its stored Project role block. */
+  toolsAvailable: boolean | ControlPlaneToolAvailability = true,
+  /** The Control Plane thread (not the Codex thread), for its stored Project role block. */
   threadId?: ThreadId,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const tools = toolInstructions(toolsAvailable);

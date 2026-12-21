@@ -67,7 +67,7 @@ const unavailable = Effect.fail(
   }),
 );
 export const AssistantNeedsYou = Context.Reference<AssistantNeedsYouShape>(
-  "t3/reach/AssistantNeedsYou",
+  "cp/reach/AssistantNeedsYou",
   {
     defaultValue: () => ({
       action: () => unavailable,

@@ -311,7 +311,7 @@ const unavailable = Effect.fail(
 );
 
 /** A reference, so tests and builds without the live layer need not provide it. */
-export const AssistantHome = Context.Reference<AssistantHomeShape>("t3/reach/AssistantHome", {
+export const AssistantHome = Context.Reference<AssistantHomeShape>("cp/reach/AssistantHome", {
   defaultValue: () => ({
     status: unavailable,
     manage: () => unavailable,

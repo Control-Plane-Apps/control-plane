@@ -192,7 +192,7 @@ const conversationIndexForUuid = (
 // Native forks rewrite every UUID. getSessionMessages then rebuilds the
 // parentUuid chain, so system notices and compact metadata can change the
 // raw length without dropping retained user/assistant turns. Align those
-// conversation messages from the truncated end, then remap T3 turn starts.
+// conversation messages from the truncated end, then remap Control Plane turn starts.
 const remapClaudeForkTurnBoundaries = (
   messages: ReadonlyArray<ClaudeHistoryMessage>,
   forkMessages: ReadonlyArray<ClaudeHistoryMessage>,
@@ -4048,7 +4048,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // by a different model.
         yield* emitRuntimeWarning(context, message.content, message);
         return;
-      // Inner protocol/UX details with no T3 surface today — consumed
+      // These protocol details have no Control Plane UI. Consume them
       // deliberately so they don't masquerade as unknown-subtype warnings.
       // `background_tasks_changed` is a roster snapshot ({tasks: [...]}); the
       // task_* lifecycle events carry the authoritative per-agent data and
@@ -4257,7 +4257,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* logNativeSdkMessage(context, message);
     yield* ensureThreadId(context, message);
 
-    // Wire-only command bookkeeping has no user-facing T3 lifecycle.
+    // Wire-only command bookkeeping has no user-facing Control Plane lifecycle.
     if (sdkMessageType(message) === "command_lifecycle") {
       return;
     }
@@ -4284,9 +4284,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       case "rate_limit_event":
         yield* handleSdkTelemetryMessage(context, message);
         return;
-      // Composer prompt suggestions have no T3 surface; consumed deliberately.
+      // Composer prompt suggestions have no Control Plane surface; consumed deliberately.
       // `conversation_reset` announces a CLI-side conversation id swap
-      // (e.g. /clear); T3 keeps its own thread identity and resume cursor.
+      // (e.g. /clear); Control Plane keeps its own thread identity and resume cursor.
       case "prompt_suggestion":
       case "conversation_reset":
         return;
@@ -5031,7 +5031,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         auto: "auto",
         "full-access": "bypassPermissions",
       };
-      // A permission launch arg is folded into the mode T3 sends rather than
+      // A permission launch arg is folded into the mode Control Plane sends rather than
       // passed through: the CLI resolves both inputs together, so argv order
       // never let the user's flag win.
       const permissionMode =
@@ -5621,7 +5621,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       const boundaries = [...context.turnStartMessageIds];
       // Older cursors did not record native boundaries. Infer them only when
-      // their T3 turn count agrees; steers must never be treated as extra turns.
+      // their Control Plane turn count agrees; steers must never be treated as extra turns.
       if (
         boundaries.every((id): boolean => id === null) &&
         boundaries.length === turnStarts.length
