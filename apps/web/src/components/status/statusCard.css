@@ -171,8 +171,14 @@
   line-height: 22px;
   min-height: 22px;
 }
+.sc-card p.sc-action,
 .sc-card ol {
   margin: 6px 0 0 29px;
+}
+.sc-action a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sc-updates {
   display: flex;

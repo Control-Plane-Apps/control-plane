@@ -249,6 +249,7 @@ function Detail({
   drafts: Map<string, Choices>;
 }) {
   const { row, questions } = line;
+  const actionUrl = line.yourMove && row.url && /^https?:\/\//i.test(row.url) ? row.url : undefined;
   const [choices, renderChoices] = useState<Choices>(() => drafts.get(row.id) ?? {});
   function setChoices(next: Choices) {
     if (Object.keys(next).length) drafts.set(row.id, next);
@@ -284,6 +285,17 @@ function Detail({
           <Mark line={line} />
           <span className={updating ? "sc-live" : ""}>{row.title}</span>
         </h2>
+        {line.yourMove && (row.action || actionUrl) && (
+          <p className="sc-action">
+            {actionUrl ? (
+              <a href={actionUrl} target="_blank" rel="noopener noreferrer">
+                {row.action ?? actionUrl}
+              </a>
+            ) : (
+              row.action
+            )}
+          </p>
+        )}
         {!questions.length ? (
           <History key={row.updatedAt} row={row} history={actions.history} updating={updating} />
         ) : (

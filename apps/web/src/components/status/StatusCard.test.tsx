@@ -2,7 +2,7 @@ import type { ProjectStatus } from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
-import { useStatusCard } from "./StatusCard";
+import { useStatusCard, type CardActions } from "./StatusCard";
 
 const first = {
   question: "Post the notes?",
@@ -25,8 +25,20 @@ const row: ProjectStatus = {
   updatedAt: first.openedAt,
 };
 const answer = vi.fn(async () => {});
-function Fixture({ status = row, scope = "a" }: { status?: ProjectStatus; scope?: string }) {
-  const { button, card } = useStatusCard([status], { updating: [], answer }, scope);
+function Fixture({
+  status = row,
+  scope = "a",
+  history,
+}: {
+  status?: ProjectStatus;
+  scope?: string;
+  history?: CardActions["history"];
+}) {
+  const { button, card } = useStatusCard(
+    [status],
+    { updating: [], answer, ...(history ? { history } : {}) },
+    scope,
+  );
   return (
     <>
       {button}
@@ -78,6 +90,43 @@ it("preserves partial answers across hide and back, drops stale choices and isol
     await click("Status");
     await click("Notes");
     expect(view.root.findAllByType("input")).toHaveLength(0);
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows the user's linked action alongside history without answer controls", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  const status: ProjectStatus = {
+    ...row,
+    kind: "your-move",
+    action: "Review the notes",
+    url: "https://example.org/notes",
+  };
+  const history = async () => ({
+    updates: [{ text: "The draft is ready.", at: first.openedAt, actor: "coordinator" as const }],
+  });
+  try {
+    await act(async () => {
+      view = create(<Fixture status={status} history={history} />);
+    });
+    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+    const link = view.root.findByType("a");
+    expect(link.children).toEqual([status.action]);
+    expect(link.props.href).toBe(status.url);
+    expect(view.root.findByProps({ "aria-label": "Updates" }).findByType("p").children).toEqual([
+      "The draft is ready.",
+    ]);
+    expect(view.root.findAllByProps({ "aria-label": "Decisions" })).toHaveLength(0);
+    expect(view.root.findAllByType("footer")).toHaveLength(0);
+    await act(async () =>
+      view.update(<Fixture status={{ ...status, url: undefined }} history={history} />),
+    );
+    expect(view.root.findAllByType("a")).toHaveLength(0);
+    expect(view.root.findByProps({ className: "sc-action" }).children).toEqual([status.action]);
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();

@@ -74,3 +74,22 @@ it("does not offer a held answer for a second submission", () => {
 it("recognizes an older user action without an explicit kind as stuck", () => {
   expect(cardLines([row("handoff", { state: "needs-you" })])[0]?.state).toBe("stuck");
 });
+
+it("places user actions after questions and before other blocked lines", () => {
+  const lines = cardLines([
+    row("waiting", { kind: "waiting", signal: "hold" }),
+    row("review", {
+      kind: "your-move",
+      state: "needs-you",
+      action: "Read the notes",
+      questions: [first],
+    }),
+    row("decide", { kind: "decide", decision: second }),
+  ]);
+  expect(lines.map((l) => [l.row.id, l.state])).toEqual([
+    ["decide", "question"],
+    ["review", "stuck"],
+    ["waiting", "stuck"],
+  ]);
+  expect(lines[1]?.questions).toEqual([]);
+});
