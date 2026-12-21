@@ -80,3 +80,10 @@ export function selectedAnswers(questions: readonly ProjectStatusDecision[], pic
     return response ? [{ openedAt: q.openedAt, response }] : [];
   });
 }
+
+// Older owners only understand a single, versioned coordinator reply.
+export function legacyQuestion(line: PhoneLine | undefined) {
+  return line?.status.questions === undefined && line?.questions.length === 1
+    ? line.status.decision
+    : undefined;
+}
