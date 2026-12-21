@@ -12,7 +12,10 @@ import {
   REACH_RESULT_ACTIVITY_KIND,
   ThreadId,
   type ExecutionEnvironmentDescriptor,
-  type OrchestrationCommand,
+  OrchestrationCommand,
+  ClientOrchestrationCommand,
+  WsRpcGroup,
+  ORCHESTRATION_WS_METHODS,
 } from "@cp/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
@@ -407,6 +410,110 @@ describe("ReachHost", () => {
             lost: [{ threadId: "gone-coord", messageId: "cp-send:gone-coord:x" }],
           },
         });
+      }),
+    ),
+  );
+
+  it.effect(
+    "rejects encoded client and invalid internal Status identities before any projection changes",
+    () =>
+      run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(AT));
+          const rpc = WsRpcGroup.requests.get(ORCHESTRATION_WS_METHODS.dispatchCommand);
+          expect(rpc?.payloadSchema).toBe(ClientOrchestrationCommand);
+          const encode = Schema.encodeSync(Schema.fromJsonString(OrchestrationCommand));
+          const decode = Schema.decodeUnknownSync(Schema.fromJsonString(OrchestrationCommand));
+          const client = Schema.decodeUnknownEffect(
+            Schema.fromJsonString(ClientOrchestrationCommand),
+          );
+          const repository = yield* ProjectionProjectRepository;
+          const sql = yield* SqlClient.SqlClient;
+          const read = Effect.gen(function* () {
+            const row = Option.getOrThrow(yield* repository.getById({ projectId: ACME }));
+            return {
+              board: row.assistant?.statuses,
+              history: yield* readStatusUpdates(sql, { projectId: ACME, statusId: "identity" }),
+            };
+          });
+          const initial = yield* read;
+          const write = {
+            type: "project.status.set",
+            projectId: ACME,
+            createdAt: AT,
+            change: { kind: "upsert", id: "identity", title: "Identity", summary: "Ready" },
+          } as const;
+          const trusted = {
+            ...write,
+            commandId: cid(),
+            actor: "status-model",
+            expectedRevision: null,
+          } as const;
+          for (const command of [
+            { ...write, commandId: cid() },
+            { ...trusted, commandId: cid(), actorThreadId: ACME_COORD },
+            {
+              ...trusted,
+              commandId: cid(),
+              remoteActor: { ...MINI, threadId: ThreadId.make("mini-assistant") },
+            },
+          ]) {
+            const payload = encode(command);
+            yield* Effect.flip(client(payload));
+            yield* Effect.flip(dispatch(decode(payload)));
+            expect(yield* read).toEqual(initial);
+          }
+          const encoded = encode(trusted);
+          yield* Effect.flip(client(encoded));
+          expect(yield* read).toEqual(initial);
+          yield* dispatch(decode(encoded));
+          expect(yield* read).toMatchObject({
+            board: [{ id: "identity", summary: "Ready" }],
+            history: { updates: [{ actor: "status-model", text: "Ready" }] },
+          });
+        }),
+      ),
+  );
+
+  it.effect("binds forwarded writes to the verified Reach sender regardless of actor claims", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        const repository = yield* ProjectionProjectRepository;
+        const sql = yield* SqlClient.SqlClient;
+        const before = yield* repository.getById({ projectId: ACME });
+        const input = {
+          projectId: ACME,
+          note: false,
+          actor: "status-model",
+          actorThreadId: ACME_COORD,
+          input: {
+            kind: "in-progress",
+            id: "forwarded",
+            title: "Forwarded",
+            summary: "Ready",
+            actor: "status-model",
+            actorThreadId: ACME_COORD,
+            expectedRevision: null,
+          },
+        };
+        const history = readStatusUpdates(sql, { projectId: ACME, statusId: "forwarded" });
+        for (const op of ["status.set", "status.setNonDecision"] as const) {
+          expect(
+            (yield* call(
+              op,
+              input,
+              Schema.Unknown,
+              MINI,
+              undefined,
+              "agent-machine:env-linked-peer",
+            )).ok,
+          ).toBe(false);
+          expect(yield* repository.getById({ projectId: ACME })).toEqual(before);
+          expect((yield* history).updates).toEqual([]);
+        }
+        expect((yield* call("status.setNonDecision", input, Schema.Unknown)).ok).toBe(true);
+        expect((yield* history).updates).toMatchObject([{ actor: "assistant", text: "Ready" }]);
       }),
     ),
   );

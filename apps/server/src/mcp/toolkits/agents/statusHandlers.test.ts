@@ -329,6 +329,31 @@ describe("status tool access", () => {
     ),
   );
 
+  it.effect(
+    "uses the MCP invocation identity even when a payload claims a coordinator or model",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const before = yield* readMarker(PROJECT_ID);
+          const input = {
+            kind: "in-progress",
+            id: "identity",
+            title: "Identity",
+            summary: "Ready",
+            actor: "status-model",
+            actorThreadId: COORDINATOR,
+            expectedRevision: null,
+          } as const;
+          const denied = yield* tools.set(SALES, input).pipe(Effect.flip);
+          expect(denied._tag).toBe("StatusCoordinatorOnlyError");
+          expect(yield* readMarker(PROJECT_ID)).toEqual(before);
+          yield* tools.set(COORDINATOR, input);
+          expect(statusOf(yield* readMarker(PROJECT_ID), "identity").summary).toBe("Ready");
+        }),
+      ),
+  );
+
   it.effect("keeps each coordinator to its own Project's board", () =>
     withSeededEngine(
       Effect.gen(function* () {
