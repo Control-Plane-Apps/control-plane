@@ -17,6 +17,8 @@ import {
   type LiveActivityLayout,
 } from "expo-widgets";
 
+import { mobileScheme } from "../lib/mobileScheme";
+
 type LiveActivityEnvironment = Parameters<LiveActivityComponent<AgentActivityProps>>[1];
 
 export type AgentActivityPhase =
@@ -149,12 +151,10 @@ export function AgentActivity(
   const activeLabel = allDone ? doneLabel : `${props.activeCount} active`;
   const summary = attentionSuffix || activeLabel;
 
-  // Any registered scheme variant routes back to this app; taps are delivered
-  // to the widget's containing app, so the prod scheme is safe for all builds.
   const deepLinkRow = attentionRow ?? row0;
   const deepLink =
     deepLinkRow && deepLinkRow.deepLink.startsWith("/") && !deepLinkRow.deepLink.startsWith("//")
-      ? `t3code://${deepLinkRow.deepLink.slice(1)}`
+      ? `controlplane://${deepLinkRow.deepLink.slice(1)}`
       : null;
 
   // A scannable status glyph per phase — reads faster than colored words and
@@ -386,4 +386,17 @@ export function AgentActivity(
   };
 }
 
-export default createLiveActivity<AgentActivityProps>("AgentActivity", AgentActivity);
+// Expo serializes the widget function at build time. Bind the installed scheme
+// once here so remote updates can keep sending variant-independent paths.
+function bindWidgetScheme(layout: LiveActivityComponent<AgentActivityProps> | string) {
+  if (typeof layout !== "string") return layout;
+  return layout.replaceAll(
+    "controlplane://",
+    mobileScheme + "://",
+  ) as unknown as LiveActivityComponent<AgentActivityProps>;
+}
+
+export default createLiveActivity<AgentActivityProps>(
+  "AgentActivity",
+  bindWidgetScheme(AgentActivity),
+);

@@ -1,6 +1,8 @@
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 
+import { mobilePrefixes } from "../../lib/appLinking";
+
 const MOBILE_PAIRING_URL_PARAM = "pairingUrl";
 
 function isIpLiteral(host: string): boolean {
@@ -78,7 +80,14 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
 
   try {
     const url = new URL(trimmed);
-    if (url.protocol === "t3code:") {
+    // Older t3code QR wrappers carried the URL without requiring a route.
+    const pairingRoute =
+      (url.host === "pair" && (url.pathname === "" || url.pathname === "/")) ||
+      (!url.host && url.pathname === "/pair");
+    if (
+      url.protocol === "t3code:" ||
+      (mobilePrefixes.includes(url.protocol + "//") && pairingRoute)
+    ) {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
       if (pairingUrl.length > 0) {
         return pairingUrl;
