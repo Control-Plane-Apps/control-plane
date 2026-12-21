@@ -90,6 +90,8 @@ export interface OrchestrationEngineShape {
       readonly managerPhaseApproval?: ManagerPhaseApproval;
       readonly localAgentSender?: ThreadId;
       readonly clarificationText?: string;
+      /** Only the completion reactor can attest to an empty local stopped notice. */
+      readonly emptyStoppedNotice?: { readonly worker: ThreadId; readonly request: MessageId };
       readonly interruptedRecovery?: InterruptedRecovery;
       readonly managedAnswer?: ManagedAnswer;
       /** Only the completion reactor can consume a previously bound route. */
