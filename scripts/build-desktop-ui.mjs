@@ -6,6 +6,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 import * as NodePath from "node:path";
 
 const sha256 = (bytes) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
@@ -34,8 +35,13 @@ function eligibleRevision(base) {
   return revision;
 }
 
-function inspect(base, dist, destination) {
+export function inspect(base, dist, destination) {
   const revision = eligibleRevision(base);
+  return { base, revision, ...measureAssets(revision, dist, destination) };
+}
+
+// The destination checks the transferred dist without needing the source checkout.
+export function measureAssets(revision, dist, destination) {
   const files = [];
   let index;
   function visit(relative) {
@@ -80,10 +86,10 @@ function inspect(base, dist, destination) {
   ) {
     throw Error("Missing or unpinned UI entry assets");
   }
-  return { base, revision, files, filesSha256: sha256(JSON.stringify(files)) };
+  return { files, filesSha256: sha256(JSON.stringify(files)) };
 }
 
-function produce(receipt, dist, output, sequence, publicKey) {
+export function produce(receipt, dist, output, sequence, publicKey, readKey = () => NodeFS.readFileSync(0)) {
   const { base, shell, server, bridge } = receipt;
   if (
     receipt.passed !== true ||
@@ -116,7 +122,7 @@ function produce(receipt, dist, output, sequence, publicKey) {
         files,
       }),
     );
-    const privateKey = NodeCrypto.createPrivateKey(NodeFS.readFileSync(0));
+    const privateKey = NodeCrypto.createPrivateKey(readKey());
     if (privateKey.asymmetricKeyType !== "ed25519") throw Error("Expected Ed25519");
     const signature = NodeCrypto.sign(null, manifest, privateKey);
     if (!NodeCrypto.verify(null, manifest, key, signature))
@@ -129,18 +135,33 @@ function produce(receipt, dist, output, sequence, publicKey) {
   }
 }
 
-const [command, input, dist, output, sequence, pin, ...extra] = process.argv.slice(2);
-if (command === "inspect" && dist && output === undefined) {
-  const { base, revision, filesSha256 } = inspect(input, dist);
-  console.log(JSON.stringify({ base, revision, filesSha256 }));
-} else if (command === "sign" && pin && extra.length === 0) {
-  produce(
-    JSON.parse(NodeFS.readFileSync(input, "utf8")),
-    dist,
-    output,
-    Number(sequence),
-    NodeFS.readFileSync(pin),
-  );
-} else {
-  throw Error("Expected inspect BASE DIST or sign RECEIPT DIST OUTPUT SEQUENCE PUBLIC_KEY");
+// node scripts/build-desktop-ui.mjs run DIRECTORY DIST < private.pem
+async function main() {
+  const [command, input, dist, output, sequence, pin, ...extra] = process.argv.slice(2);
+  if (command === "run" && dist && output === undefined) {
+    const { runDesktopUi } = await import("./lib/desktop-ui-job.mjs");
+    const results = await runDesktopUi(input, dist);
+    console.log(JSON.stringify(results));
+    if (results.some((host) => host.status !== "active")) process.exitCode = 1;
+  } else if (command === "inspect" && dist && output === undefined) {
+    const { base, revision, filesSha256 } = inspect(input, dist);
+    console.log(JSON.stringify({ base, revision, filesSha256 }));
+  } else if (command === "sign" && pin && extra.length === 0) {
+    produce(
+      JSON.parse(NodeFS.readFileSync(input, "utf8")),
+      dist,
+      output,
+      Number(sequence),
+      NodeFS.readFileSync(pin),
+    );
+  } else {
+    throw Error("Expected inspect BASE DIST or sign RECEIPT DIST OUTPUT SEQUENCE PUBLIC_KEY");
+  }
+}
+
+if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]).href) {
+  void main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }
