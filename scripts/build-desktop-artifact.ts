@@ -3694,7 +3694,15 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   yield* Effect.log("[desktop-artifact] Staging release app...");
-  yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
+  const stagedDesktopDist = path.join(stageAppDir, "apps/desktop/dist-electron");
+  yield* fs.copy(distDirs.desktopDist, stagedDesktopDist);
+  yield* runCommand(
+    ChildProcess.make(process.execPath, [
+      path.join(repoRoot, "apps/desktop/scripts/verify-preload-bundle.mjs"),
+      path.join(stagedDesktopDist, "preload.cjs"),
+    ]),
+    { label: "Verify staged desktop preload in the Electron sandbox", verbose: options.verbose },
+  );
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
   if (options.platform === "linux") {
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
