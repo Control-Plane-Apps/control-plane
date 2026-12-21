@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
@@ -19,7 +19,7 @@ export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* 
   inFlight = new Set<string>(),
 ) {
   if (!owner || self !== owner || !peers.length) return;
-  const db = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+  const db = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
   yield* Effect.gen(function* () {
     yield* Effect.forEach(
       db.assignments(owner),
