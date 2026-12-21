@@ -80,7 +80,16 @@ export function cardForDecision(decision: QuietDecision, cards: readonly NeedsYo
 }
 
 // Never put a new hold behind "Show more", even with a full decision index.
-const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold", "delayed"]);
+const urgent = new Set([
+  "risk",
+  "hold",
+  "failed",
+  "blocking",
+  "safety",
+  "release-hold",
+  "delayed",
+  "needs-input",
+]);
 export function visibleSummary(state: QuietThreadState, expanded: boolean, conversing: boolean) {
   const decisionLimit = expanded ? state.decisions.length : Math.min(3, state.decisions.length);
   const slots = conversing ? 0 : 3 - decisionLimit;

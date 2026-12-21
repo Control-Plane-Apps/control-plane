@@ -8,6 +8,7 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import { QuietStore } from "./store.ts";
+import { AGENT_ITEM_PREFIX } from "./agentProgress.ts";
 
 export interface QuietCheckpoint {
   projectId: string;
@@ -41,6 +42,9 @@ export interface QuietSync {
   // missing row alone may just mean the reader temporarily lost access.
   answered?: readonly QuietDecision[];
   handoffs?: readonly QuietHandoff[];
+  // Complete progress rows for the coordinator's own agents. Replaced
+  // wholesale: these come from live projection state, not versioned Status.
+  agents?: readonly QuietSummaryItem[];
 }
 
 export interface QuietHandoff {
@@ -68,7 +72,11 @@ interface Round {
   offlineSince: number | null;
   offlineDelay: number;
   publishedBlocking: readonly string[];
+  agents?: readonly QuietSummaryItem[];
 }
+
+export const AGENT_PROGRESS_INTERVAL_MS = 5 * 60_000;
+export const AGENT_FINISH_WINDOW_MS = 20_000;
 
 const iso = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
 const key = (item: {
@@ -183,6 +191,11 @@ export class QuietThreadEngine {
     return this.store.activity<QuietActivity>(threadId, offset, limit);
   }
 
+  // Agent rows derived so far, published or still inside their window.
+  agents(threadId: string) {
+    return this.store.load<Round>(threadId)?.agents ?? [];
+  }
+
   offlineDelay(threadId: string) {
     return this.store.load<Round>(threadId)?.offlineDelay ?? 0;
   }
@@ -203,7 +216,10 @@ export class QuietThreadEngine {
         const round = initial(this.now());
         round.state = projected;
         round.assistant = assistant;
-        round.items = projected.items;
+        // Agent rows are re-derived wholesale. Keep them apart from Status
+        // rows so a restore never lists the same agent twice.
+        round.items = projected.items.filter((item) => !item.id.startsWith(AGENT_ITEM_PREFIX));
+        round.agents = projected.items.filter((item) => item.id.startsWith(AGENT_ITEM_PREFIX));
         round.decisions = projected.decisions;
         round.publishedBlocking = projected.decisions.map((d) => d.id);
         for (const revision of [...projected.history, projected]) {
@@ -328,6 +344,7 @@ export class QuietThreadEngine {
         }
         round.blocking = input.blockingIds ?? round.blocking;
         round.checkpoints = input.checkpoints ?? round.checkpoints;
+        round.agents = input.agents ?? round.agents;
       }
       const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
       const deliveryChanged =
@@ -352,7 +369,7 @@ export class QuietThreadEngine {
         pending[id] = Math.min(round.pending[id] ?? Infinity, at);
       };
       const alerts: string[] = [];
-      const items = [...round.items];
+      const items = [...round.items, ...(round.agents ?? [])];
       for (const [id, handoff] of Object.entries(round.handoffs)) {
         const { projectId, statusId, stage, text, updatedAt } = handoff;
         const labels = {
@@ -393,6 +410,22 @@ export class QuietThreadEngine {
         const old = oldItems.get(itemKey(item));
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
+        if (item.id.startsWith(AGENT_ITEM_PREFIX)) {
+          // Input and failures publish now, finishes and manager reports
+          // coalesce briefly, and plan progress waits for the five-minute
+          // check. A later change never pushes an earlier deadline back.
+          // Agent rows never raise alerts.
+          schedule(
+            "item:" + itemKey(item),
+            now +
+              (item.kind === "progress"
+                ? AGENT_PROGRESS_INTERVAL_MS
+                : item.kind === "done" || item.kind === "reported"
+                  ? AGENT_FINISH_WINDOW_MS
+                  : 0),
+          );
+          continue;
+        }
         const immediate =
           (old && explicitStop(old.kind)) ||
           urgent.has(item.kind) ||
@@ -412,8 +445,11 @@ export class QuietThreadEngine {
         );
         if (urgent.has(item.kind) || action) alerts.push(itemValue(item, false));
       }
-      for (const [id, old] of oldItems)
+      for (const [id, old] of oldItems) {
+        // A departed agent row is not news. It leaves with the next update.
+        if (old.id.startsWith(AGENT_ITEM_PREFIX)) continue;
         schedule("item:" + id, explicitStop(old.kind) ? now : now + 60000);
+      }
       const oldChoices = new Map(previous.decisions.map((d) => [key(d), d]));
       for (const d of round.decisions) {
         const old = oldChoices.get(key(d));
@@ -458,11 +494,21 @@ export class QuietThreadEngine {
             ? []
             : alerts.filter((id) => this.store.claim(id, threadId, now));
           const revision = previous.revision + 1;
+          // Agent rows take the publication time, so one coalesced burst lands
+          // as one update at its true place. Unchanged rows keep their time.
+          const published = items.map((item) => {
+            if (!item.id.startsWith(AGENT_ITEM_PREFIX)) return item;
+            const old = previous.items.find((p) => itemKey(p) === itemKey(item));
+            return {
+              ...item,
+              updatedAt: old && itemValue(old) === itemValue(item) ? old.updatedAt : iso(now),
+            };
+          });
           round.state = {
             ...round.state,
             revision,
             updatedAt: iso(now),
-            items,
+            items: published,
             decisions: round.decisions,
             alertIds,
             // Never renumber a frozen reply by filtering individual questions.

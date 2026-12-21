@@ -24,6 +24,13 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
+import {
+  activeWorkers,
+  agentProgress,
+  linkedAgentRows,
+  type AgentProgressRow,
+} from "../quietThreads/agentProgress.ts";
+import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
@@ -32,6 +39,13 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodePlan = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      plan: Schema.Array(Schema.Struct({ step: Schema.String, status: Schema.String })),
+    }),
+  ),
+);
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -54,6 +68,12 @@ function relevant(event: OrchestrationEvent) {
         "status.answer-retried",
         "agent-send.dropped",
         "provider.user-steer.accepted",
+        // Coordinator agents' progress, input requests and their resolution.
+        "turn.plan.updated",
+        "approval.requested",
+        "approval.resolved",
+        "user-input.requested",
+        "user-input.resolved",
       ].includes(event.payload.activity.kind);
     case "thread.meta-updated":
       return !!event.payload.quietThread;
@@ -77,6 +97,7 @@ export const layer = Layer.effect(
     const needsYou = yield* AssistantNeedsYou;
     const reach = yield* Reach;
     const environment = yield* ServerEnvironment;
+    const remoteAgents = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
     return Effect.gen(function* () {
       const db = yield* Effect.acquireRelease(
         Effect.sync(
@@ -131,6 +152,12 @@ export const layer = Layer.effect(
         }
       });
       const activeCounts = new Map<ThreadId, number>();
+      // Last derived agent rows per coordinator, to skip coordinators whose
+      // agents did not change. In memory only: the engine owns what was shown.
+      const agentValues = new Map<ThreadId, string>();
+      // Linked agents live only in the home's remote agent store. A failed read
+      // keeps the last records so shown rows never flap on a slow disk.
+      let linkedRecords: readonly RemoteAgentRecord[] = [];
       const failedAnswers = new Map<ThreadId, string[]>();
       const retry = new Map<
         ThreadId,
@@ -264,6 +291,78 @@ export const layer = Layer.effect(
       FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
       WHERE s.status='running' AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.created_by_thread_id IS NOT NULL
       GROUP BY t.project_id`;
+        // Agents each Project coordinator started itself. Managers report for
+        // their own workers, so deeper levels stay out of the coordinator.
+        const coordinatorIds = projects.flatMap((p) =>
+          p.assistant?.scope ? [] : [p.assistant!.coordinatorThreadId],
+        );
+        if (coordinatorIds.length && remoteAgents) {
+          const read = yield* Effect.suspend(() => remoteAgents.listForStatus).pipe(
+            Effect.timeout("2 seconds"),
+            Effect.option,
+          );
+          if (Option.isSome(read)) linkedRecords = read.value;
+        }
+        // Running local workers, so a manager whose turn ended is not called finished.
+        const localWorkers = coordinatorIds.length
+          ? yield* sql<{
+              threadId: string;
+              creator: string;
+            }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator
+        FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
+        WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND t.created_by_thread_id IS NOT NULL`
+          : [];
+        const workers = activeWorkers(localWorkers, linkedRecords);
+        const agentRows = coordinatorIds.length
+          ? yield* sql<{
+              threadId: string;
+              projectId: string;
+              coordinator: ThreadId;
+              title: string;
+              session: string | null;
+              lastError: string | null;
+              pendingInput: number;
+              turnState: string | null;
+              turnAt: string | null;
+              plan: string | null;
+              planAt: string | null;
+              updatedAt: string;
+            }>`SELECT t.thread_id AS "threadId",t.project_id AS "projectId",
+          t.created_by_thread_id AS coordinator,t.title,s.status AS session,
+          s.last_error AS "lastError",
+          t.pending_approval_count+t.pending_user_input_count AS "pendingInput",
+          lt.state AS "turnState",coalesce(lt.completed_at,lt.started_at,lt.requested_at) AS "turnAt",
+          pa.payload_json AS plan,pa.created_at AS "planAt",t.updated_at AS "updatedAt"
+        FROM projection_threads t
+        LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+        LEFT JOIN projection_turns lt ON lt.thread_id=t.thread_id AND lt.turn_id=t.latest_turn_id
+        LEFT JOIN projection_thread_activities pa ON pa.rowid=(
+          SELECT a.rowid FROM projection_thread_activities a
+          WHERE a.thread_id=t.thread_id AND a.kind='turn.plan.updated' AND a.turn_id=t.latest_turn_id
+          ORDER BY a.rowid DESC LIMIT 1)
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND t.created_by_thread_id IN (SELECT value FROM json_each(${encodeJson(coordinatorIds)}))
+        ORDER BY t.created_at,t.thread_id`
+          : [];
+        // One row per agent: a thread the local projection lists keeps its local row.
+        const localIds = new Set(agentRows.map((row) => row.threadId));
+        const agentsOf = (threadId: ThreadId): AgentProgressRow[] =>
+          [
+            ...agentRows.flatMap(({ coordinator, plan, ...row }) =>
+              coordinator === threadId
+                ? [
+                    {
+                      ...row,
+                      plan: plan
+                        ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan))
+                        : null,
+                    },
+                  ]
+                : [],
+            ),
+            ...linkedAgentRows(linkedRecords, threadId, localIds),
+          ].map((row) => ({ ...row, workers: workers.get(row.threadId) ?? 0 }));
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -275,11 +374,14 @@ export const layer = Layer.effect(
           const activeCount = active
             .filter((a) => boards.some((b) => b.id === a.project))
             .reduce((sum, a) => sum + a.count, 0);
+          const agents = global ? [] : agentsOf(threadId);
+          const agentValue = encodeJson(agents);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
           if (
             !reconnect &&
             activeCounts.get(threadId) === activeCount &&
+            agentValues.get(threadId) === agentValue &&
             !due.has(threadId) &&
             !activity.has(threadId) &&
             !(
@@ -309,7 +411,8 @@ export const layer = Layer.effect(
             const visible = new Set(previous?.items.map((item) => item.id));
             // Keep a newly completed item through the coalescing window, even
             // when unrelated events arrive before its publication deadline.
-            for (const item of pending) if (item.kind === "done") visible.add(item.id);
+            for (const item of pending)
+              if (item.kind === "done" || item.kind === "reported") visible.add(item.id);
             const statuses = [...(answered.get(p.id) ?? []), ...(p.assistant?.statuses ?? [])];
             const prior = previous?.answerReceipts ?? [];
             const answers = [
@@ -398,6 +501,10 @@ export const layer = Layer.effect(
                   ),
                 ]
               : [];
+            const shown = new Set([
+              ...(previous?.items.map((item) => item.id) ?? []),
+              ...engine.agents(threadId).map((item) => item.id),
+            ]);
             const outcome = quietStatus(
               global ? shared : boards,
               global,
@@ -444,10 +551,12 @@ export const layer = Layer.effect(
                   }
                 : {}),
               activeCount,
+              ...(global ? {} : { agents: agentProgress(agents, shown, now()) }),
               activity: updates.activity,
               requested: updates.requested,
             });
             activeCounts.set(threadId, activeCount);
+            agentValues.set(threadId, agentValue);
             if (NodeUtil.isDeepStrictEqual(previous, state)) return;
             yield* commands.dispatch({
               type: "thread.quiet.publish",
