@@ -2,6 +2,8 @@ import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/ho
 import {
   MessageId,
   type ManagerPhaseApproval,
+  type ManagerPhaseReceipt,
+  type RemoteAgentRecord,
   OrchestrationAgentMessageSource,
   type ProjectId,
   type OrchestrationEvent,
@@ -54,10 +56,12 @@ export const recordPhaseEvent = (
     if (event.type === "thread.session-set") {
       const { session, threadId } = event.payload;
       if (session.status !== "running" || !session.activeTurnId) return;
-      yield* sql`UPDATE manager_phases SET adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence},
+      yield* sql`UPDATE manager_phases SET receipt_state=CASE WHEN receipt_state='queued' AND request_id=${bound ?? null}
+        AND stopped IS NULL AND hold IS NULL THEN 'delivered' ELSE receipt_state END,
+        adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence},
         blocker=CASE WHEN request_id=${bound ?? null} THEN NULLIF(blocker,'Awaiting manager start proof') ELSE blocker END
       WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
-        AND (${bound ?? null} IS NULL OR request_id=${bound ?? null}) AND next_worker_id=${threadId} AND accepted=1 AND adopted_at IS NULL
+        AND (${bound ?? null} IS NULL OR request_id=${bound ?? null}) AND COALESCE(next_worker_id,manager_id)=${threadId} AND accepted=1 AND adopted_at IS NULL
         AND (attempt_sequence IS NULL OR attempt_sequence<${event.sequence})
         AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=${threadId}
           AND t.pending_message_id=manager_phases.request_id)=1
@@ -96,6 +100,7 @@ export const recordPhaseEvent = (
 
 export const phasePrefix = MANAGER_PHASE_PREFIX;
 type Grant = {
+  scope?: ManagerPhaseApproval["scope"];
   linkedWorker?: ManagerPhaseApproval["linkedWorker"];
   projectId: ProjectId;
   assignmentId: string;
@@ -185,17 +190,26 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           ))
       )
         return null;
+      const scope = grant.scope ? yield* encodePhaseValue(grant.scope) : null;
       const linked = grant.linkedWorker ? yield* encodePhaseValue(grant.linkedWorker) : null;
-      if (mode === "approve")
-        yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker,linked_grant)
+      if (mode === "approve") {
+        // A changed scope needs a new phase and a fresh decision. Never supersede
+        // an outstanding delivery or an unverified writer with a newer version.
+        const conflict = yield* sql`SELECT 1 FROM manager_phases
+          WHERE project_id=${projectId} AND assignment_id=${assignmentId} AND request_id<>${id}
+            AND (scope_version>${grant.scope?.version ?? 1} OR (scope_version<${grant.scope?.version ?? 1}
+              AND receipt_state IS NOT 'verified' AND NOT (stopped IS NOT NULL AND accepted=0 AND linked_sent=0))) LIMIT 1`;
+        if (conflict.length) return null;
+        yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker,linked_grant,scope_version,scope_json)
    VALUES(${id},${projectId},${assignmentId},${phaseId},${decisionId},${managerId},${coordinatorId},${destinationId},${action},${encoded},${grant.nextWorkerId ?? null},
-    (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),${grant.nextWorkerId ? "Waiting for guarded manager assignment" : "Waiting for guarded coordinator request"},${linked})
+    (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),${grant.nextWorkerId ? "Waiting for guarded manager assignment" : "Waiting for guarded coordinator request"},${linked},${grant.scope?.version ?? 1},${scope})
    ON CONFLICT DO NOTHING`;
+      }
       const [match] =
         yield* sql`SELECT 1 FROM manager_phases WHERE request_id=${id} AND decision_id=${decisionId}
     AND project_id=${projectId} AND assignment_id=${assignmentId} AND phase_id=${phaseId}
     AND manager_id=${managerId} AND coordinator_id=${coordinatorId} AND destination_id=${destinationId}
-    AND linked_grant IS ${linked} AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND (${mode} = 'replay' OR (stopped IS NULL AND accepted=0))`;
+    AND scope_json IS ${scope} AND linked_grant IS ${linked} AND next_worker_id IS ${grant.nextWorkerId ?? null} AND action=${action} AND results_json=${encoded} AND (${mode} = 'replay' OR (stopped IS NULL AND accepted=0))`;
       return match ? id : null;
     });
   const approve = (grant: Grant) =>
@@ -223,8 +237,14 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           source.replyPath?.at(-1) !== source.threadId
         )
           return false;
+        const [grant] = yield* sql<{
+          model: string | null;
+        }>`SELECT json_extract(scope_json,'$.requestedModel') AS model
+          FROM manager_phases WHERE request_id=${id} AND project_id=${project}`;
+        if (!grant || (source.requiredModel && source.requiredModel !== grant.model)) return false;
+        const route = grant.model ? { ...source, requiredModel: grant.model } : source;
         const bound =
-          yield* sql`UPDATE manager_phases SET source_json=${yield* encodePhaseValue(source)},blocker='Waiting for worker results'
+          yield* sql`UPDATE manager_phases SET receipt_state='queued',source_json=${yield* encodePhaseValue(route)},blocker='Waiting for worker results'
     WHERE request_id=${id} AND project_id=${project} AND COALESCE(next_worker_id,manager_id)=${target}
       AND CASE WHEN next_worker_id IS NULL THEN coordinator_id ELSE manager_id END=${source.threadId}
       AND action=${action} AND source_json IS NULL AND stopped IS NULL AND accepted=0 RETURNING request_id`;
@@ -239,9 +259,27 @@ export function managerPhases(sql: SqlClient.SqlClient) {
     action: string;
     blocker: string;
     bound: number;
+    assignmentId: string;
+    phaseId: string;
+    scopeVersion: number;
+    scopeJson: string | null;
+    decisionId: string;
+    dependenciesJson: string;
+    receiptState: string | null;
+    revision: number;
+    evidence: string | null;
+    hold: string | null;
+    stopped: string | null;
   }>`
    SELECT q.request_id AS requestId,q.manager_id AS managerId,COALESCE(q.next_worker_id,q.manager_id) AS targetId,q.action,q.source_json IS NOT NULL AS bound,
-     CASE WHEN q.accepted=0 THEN COALESCE(q.blocker,'Waiting for recheck')
+     q.assignment_id AS assignmentId,q.phase_id AS phaseId,q.scope_version AS scopeVersion,
+     q.scope_json AS scopeJson,q.decision_id AS decisionId,q.results_json AS dependenciesJson,
+     q.receipt_state AS receiptState,q.receipt_revision AS revision,q.receipt_evidence AS evidence,
+     q.hold,q.stopped,
+     CASE WHEN q.stopped IS NOT NULL THEN q.stopped WHEN q.hold IS NOT NULL THEN q.hold
+       WHEN q.receipt_state='blocked' THEN q.receipt_evidence
+       WHEN q.receipt_state='verified' THEN 'Verified'
+       WHEN q.accepted=0 THEN COALESCE(q.blocker,'Waiting for recheck')
        WHEN q.linked_grant IS NOT NULL THEN 'Linked start confirmed. Waiting for verified result.'
        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND a.kind='provider.turn.start.failed'
         AND json_extract(a.payload_json,'$.requestId')=q.request_id) THEN 'Manager start failed. Reconcile before assigning again.'
@@ -249,9 +287,9 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         THEN CASE WHEN q.next_worker_id IS NULL THEN 'Manager adopted request' ELSE 'Worker adopted request' END
        ELSE 'Start accepted. Awaiting proof of adoption.' END AS blocker
    FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
-   WHERE q.linked_completed IS NULL AND q.project_id=${project} AND q.coordinator_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
-    AND ${viewer} IN(q.manager_id,q.coordinator_id)
-    AND NOT EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND v.pending_message_id=q.request_id AND v.turn_id IS NOT NULL AND v.state='completed')
+   WHERE q.project_id=${project} AND q.coordinator_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
+    AND (${viewer} IN(q.manager_id,q.coordinator_id) OR (q.next_worker_id=${viewer} AND q.source_json IS NOT NULL))
+    AND (q.receipt_state IS NOT NULL OR (q.linked_completed IS NULL AND NOT EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id) AND v.pending_message_id=q.request_id AND v.turn_id IS NOT NULL AND v.state='completed')))
    ORDER BY q.rowid`;
   const waiting = (
     project: ProjectId,
@@ -309,6 +347,86 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         AND (CASE ${authority} ${workerAuthority} ELSE NULL END) IS NULL`.pipe(
       Effect.map((rows) => rows.length === 1),
       Effect.orDie,
+    );
+  // The caller is resolved by the local toolkit or authenticated placement route.
+  // Receipts never enqueue a message or authorize another attempt.
+  const receipt = (
+    project: ProjectId,
+    reporter: ThreadId,
+    input: ManagerPhaseReceipt,
+    remote?: RemoteAgentRecord,
+  ) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const { requestId, scopeVersion, revision, state, evidence } = input;
+        if ((yield* projectMoveFenceOwner(sql, project)) !== null) return false;
+        const [phase] = yield* sql<{
+          target: ThreadId;
+          sender: ThreadId;
+          linked: number;
+          current: string;
+          revision: number;
+          completed: number;
+          consent: number;
+        }>`
+        SELECT COALESCE(q.next_worker_id,q.manager_id) AS target,
+          CASE WHEN q.next_worker_id IS NULL THEN q.coordinator_id ELSE q.manager_id END AS sender,
+          q.linked_grant IS NOT NULL AS linked,q.receipt_state AS current,q.receipt_revision AS revision,
+          EXISTS(SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=q.request_id AND r.state='accepted') AS consent,
+          (q.linked_completed IS NOT NULL OR (q.linked_grant IS NULL AND EXISTS(
+            SELECT 1 FROM projection_turns v WHERE v.thread_id=COALESCE(q.next_worker_id,q.manager_id)
+              AND v.pending_message_id=q.request_id AND v.turn_id=q.adopted_turn_id AND v.state='completed'
+              AND v.completed_at IS NOT NULL))) AS completed
+        FROM manager_phases q WHERE q.project_id=${project} AND q.request_id=${requestId}
+          AND q.scope_version=${scopeVersion} AND q.receipt_state IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
+            AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
+          AND (q.linked_grant IS NULL OR COALESCE(json_extract(q.linked_route,'$.scopeVersion'),1)=q.scope_version)
+          AND (q.linked_grant IS NULL OR ${reporter}=q.manager_id OR (
+            ${remote?.creatorThreadId ?? null}=q.manager_id AND ${remote?.machineId ?? null}=json_extract(q.linked_route,'$.machineId')
+            AND ${remote?.peerProjectId ?? null}=json_extract(q.linked_route,'$.peerProjectId')
+            AND ${remote?.createdAt ?? null}=json_extract(q.linked_route,'$.createdAt')))`;
+        if (!phase || reporter !== (state === "verified" ? phase.sender : phase.target))
+          return false;
+        if (
+          remote &&
+          (!phase.linked ||
+            remote.state !== "open" ||
+            remote.stoppingAt ||
+            remote.waitId ||
+            remote.handoff ||
+            remote.preservedMoveWaitId ||
+            remote.threadId !== reporter ||
+            remote.homeProjectId !== project)
+        )
+          return false;
+        if (!remote && phase.linked && reporter === phase.target) return false;
+        if (revision < phase.revision) {
+          const duplicate =
+            yield* sql`SELECT 1 FROM manager_phase_receipts WHERE request_id=${requestId}
+          AND scope_version=${scopeVersion} AND revision=${revision + 1} AND reporter_id=${reporter}
+          AND state=${state} AND evidence=${evidence}`;
+          return duplicate.length === 1;
+        }
+        if (
+          revision !== phase.revision ||
+          phase.current === "verified" ||
+          phase.current === "queued" ||
+          !(yield* canDeliver(MessageId.make(requestId), project, phase.target))
+        )
+          return false;
+        if (state === "verified" && (!phase.completed || phase.current !== "working")) return false;
+        if (state !== "verified" && phase.completed) return false;
+        if (state === "accepted" && phase.consent) return false;
+        if (state === "working" && (!phase.consent || phase.completed)) return false;
+        const changed =
+          yield* sql`UPDATE manager_phases SET receipt_state=${state},receipt_evidence=${evidence},receipt_revision=receipt_revision+1
+        WHERE request_id=${requestId} AND receipt_revision=${revision} AND scope_version=${scopeVersion} RETURNING request_id`;
+        if (!changed.length) return false;
+        yield* sql`INSERT INTO manager_phase_receipts(request_id,scope_version,revision,state,reporter_id,evidence,recorded_at)
+        VALUES(${requestId},${scopeVersion},${revision + 1},${state},${reporter},${evidence},strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
+        return true;
+      }),
     );
   const reason = (id: string) =>
     Effect.gen(function* () {
@@ -386,6 +504,7 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         );
     });
   return {
+    receipt,
     approve,
     matchApproval,
     bind,

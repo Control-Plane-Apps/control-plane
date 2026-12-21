@@ -1,4 +1,13 @@
-import { EventId, CommandId, MessageId, ThreadId, isStandingAgent } from "@t3tools/contracts";
+import { assignmentEvidence, reportAssignment } from "../orchestration/assignmentReceipts.ts";
+import { managerPhases } from "../orchestration/managerPhases.ts";
+import {
+  ManagerPhaseReceipt,
+  EventId,
+  CommandId,
+  MessageId,
+  ThreadId,
+  isStandingAgent,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -14,7 +23,11 @@ import {
 } from "../agentMachines/remoteAgentState.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
-import { agentPeerMessageId, agentPeerFyiId } from "../orchestration/agentProtocol.ts";
+import {
+  MANAGER_PHASE_PREFIX,
+  agentPeerMessageId,
+  agentPeerFyiId,
+} from "../orchestration/agentProtocol.ts";
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
@@ -33,6 +46,7 @@ import { PlacedManagerRequest, PlacedManagerRpc } from "./placedManagerProtocol.
 const Caller = { threadId: Schema.String, projectId: Schema.String };
 const Input = Schema.Union([
   PlacedManagerRequest,
+  Schema.Struct({ ...Caller, action: Schema.Literal("receipt"), receipt: ManagerPhaseReceipt }),
   Schema.Struct({ ...Caller, action: Schema.Literal("list") }),
   Schema.Struct({ ...Caller, action: Schema.Literal("read"), target: AgentReadInput }),
   Schema.Struct({
@@ -125,6 +139,36 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const project = snapshot.projects.find((p) => p.id === caller.homeProjectId);
       if (!project?.assistant || project.assistant.archivedAt != null) return yield* denied;
       const coordinator = project.assistant.coordinatorThreadId;
+      if (input.action === "receipt") {
+        if (!input.receipt.requestId.startsWith(MANAGER_PHASE_PREFIX)) {
+          const records = [
+            caller,
+            ...(caller.manager
+              ? (yield* remote.list(project.id))
+                  .map(({ record }) => record)
+                  .filter((r) => r.creatorThreadId === caller.threadId)
+              : []),
+          ];
+          return {
+            recorded: yield* reportAssignment(
+              sql,
+              engine,
+              project.id,
+              ThreadId.make(caller.threadId),
+              records,
+              input.receipt,
+            ),
+          };
+        }
+        return {
+          recorded: yield* managerPhases(sql).receipt(
+            project.id,
+            ThreadId.make(caller.threadId),
+            input.receipt,
+            caller,
+          ),
+        };
+      }
       const local = snapshot.threads.filter(
         (t) => t.projectId === project.id && t.archivedAt === null && t.settledAt === null,
       );
@@ -155,7 +199,19 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             phase,
             machine: record.machineLabel,
           });
-        return { peers, ...(isActiveManager(caller, coordinator) ? { manager: true } : {}) };
+        const viewer = ThreadId.make(caller.threadId);
+        const phases = [
+          ...(yield* managerPhases(sql).evidence(project.id, viewer)),
+          ...(yield* assignmentEvidence(sql, project.id, viewer, [
+            caller,
+            ...linked.map(({ record }) => record),
+          ])),
+        ];
+        return {
+          peers,
+          ...(phases.length ? { managerPhases: phases } : {}),
+          ...(isActiveManager(caller, coordinator) ? { manager: true } : {}),
+        };
       }
       const id = input.action === "read" ? input.target.agent : input.thread;
       const thread = local.find((t) => t.id === id);

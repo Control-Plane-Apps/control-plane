@@ -62,6 +62,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
 export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 
 export const RemoteAgentRecord = Schema.Struct({
+  requiredModel: Schema.optionalKey(Schema.String),
   manager: Schema.optionalKey(Schema.Boolean),
   /** The peer thread's id, derived from the create like a local agent's. */
   threadId: Schema.String,

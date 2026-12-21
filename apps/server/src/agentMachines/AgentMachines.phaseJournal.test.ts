@@ -1,3 +1,4 @@
+import migrateReceipts from "../persistence/Migrations/080_ManagerPhaseReceipts.ts";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -129,6 +130,7 @@ const approved = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
   yield* linkedBacklog;
+  yield* migrateReceipts;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,status,result_sequence)`;
   yield* sql`CREATE TABLE project_move_fences(project_id TEXT PRIMARY KEY NOT NULL, move_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE projection_projects(project_id,deleted_at,assistant_json)`;

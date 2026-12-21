@@ -1,3 +1,4 @@
+import migrateReceipts from "../persistence/Migrations/080_ManagerPhaseReceipts.ts";
 import { assert, it } from "@effect/vitest";
 import { OrchestrationEvent } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -29,6 +30,7 @@ const secondClaim: PhaseClaim = {
 const fixture = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
+  yield* migrateReceipts;
   yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,event_id,aggregate_kind,stream_id,event_type,command_id,payload_json,metadata_json)`;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id)`;
   yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;

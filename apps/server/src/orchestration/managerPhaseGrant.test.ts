@@ -1,3 +1,4 @@
+import { assignmentEvidence, reportAssignment } from "./assignmentReceipts.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { makeFakePeer, MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
@@ -1103,3 +1104,135 @@ for (const stop of [false, true]) {
     );
   }
 }
+
+it.effect("requires owner consent and one exact completed scope before the sender verifies", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    const sql = yield* SqlClient.SqlClient;
+    const phases = managerPhases(sql);
+    const scope = {
+      version: 2,
+      criteria: ["reviewed"],
+      nextAction: "Review",
+      requestedModel: "gpt-5-codex",
+    };
+    const grant = { ...approval, coordinatorId: COORDINATOR, decisionId: "scope", scope };
+    const requestId = yield* phases.approve(grant);
+    if (!requestId) return assert.fail("expected grant");
+    assert.isNull(
+      yield* phases.matchApproval({ ...grant, scope: { ...scope, criteria: ["publish"] } }),
+    );
+    assert.isTrue(
+      yield* phases.bind(requestId, PROJECT, managerId, grant.action, {
+        kind: "agent",
+        threadId: COORDINATOR,
+        replyTo: COORDINATOR,
+        replyPath: [COORDINATOR],
+      }),
+    );
+    assert.isNull(
+      yield* phases.approve({ ...grant, phaseId: "replacement", scope: { ...scope, version: 3 } }),
+    );
+    const report = {
+      requestId,
+      scopeVersion: 2,
+      revision: 1,
+      state: "accepted",
+      evidence: "I accept",
+    } as const;
+    yield* sql`UPDATE manager_phases SET accepted=1 WHERE request_id=${requestId}`;
+    assert.isFalse(yield* phases.receipt(PROJECT, managerId, report));
+    assert.deepStrictEqual(
+      yield* sql`SELECT receipt_state,json_extract(source_json,'$.requiredModel') AS model FROM manager_phases`,
+      [{ receipt_state: "queued", model: scope.requestedModel }],
+    );
+    yield* sql`UPDATE manager_phases SET receipt_state='delivered',adopted_turn_id='actual' WHERE request_id=${requestId}`;
+    const accept = { ...report, revision: 2 };
+    assert.isFalse(yield* phases.receipt(PROJECT, COORDINATOR, accept));
+    assert.isFalse(yield* phases.receipt(PROJECT, managerId, { ...accept, scopeVersion: 1 }));
+    assert.isFalse(yield* phases.receipt(PROJECT, managerId, { ...accept, state: "working" }));
+    yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${PROJECT},'moving')`;
+    assert.isFalse(yield* phases.receipt(PROJECT, managerId, accept));
+    yield* sql`DELETE FROM project_move_fences WHERE project_id=${PROJECT}`;
+    assert.isTrue(yield* phases.receipt(PROJECT, managerId, accept));
+    const restored = managerPhases(sql);
+    assert.isTrue(yield* restored.receipt(PROJECT, managerId, accept));
+    assert.isFalse(
+      yield* restored.receipt(PROJECT, managerId, { ...accept, evidence: "different" }),
+    );
+    const work = { ...accept, revision: 3, state: "working", evidence: "review started" } as const;
+    yield* sql`UPDATE manager_phases SET hold='held' WHERE request_id=${requestId}`;
+    assert.isFalse(yield* restored.receipt(PROJECT, managerId, work));
+    yield* sql`UPDATE manager_phases SET hold=NULL WHERE request_id=${requestId}`;
+    assert.isTrue(yield* restored.receipt(PROJECT, managerId, work));
+    const verify = {
+      ...accept,
+      revision: 4,
+      state: "verified",
+      evidence: "review accepted",
+    } as const;
+    assert.isFalse(yield* restored.receipt(PROJECT, COORDINATOR, verify));
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,completed_at,checkpoint_files_json)
+      VALUES(${managerId},'actual',${requestId},'completed',${NOW},${NOW},'[]')`;
+    assert.isFalse(yield* restored.receipt(PROJECT, managerId, verify));
+    assert.isTrue(yield* restored.receipt(PROJECT, COORDINATOR, verify));
+    assert.isTrue(yield* restored.receipt(PROJECT, COORDINATOR, verify));
+    assert.deepStrictEqual(
+      (yield* sql<{
+        state: string;
+      }>`SELECT state FROM manager_phase_receipts ORDER BY revision`).map((r) => r.state),
+      ["queued", "delivered", "accepted", "working", "verified"],
+    );
+  }).pipe(Effect.provide(EngineLayer)),
+);
+
+it.effect(
+  "busy managed sends retain their assignment without counting peer messages as consent",
+  () =>
+    Effect.gen(function* () {
+      const engine = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const first = agentCreateIds(COORDINATOR, "ordinary").messageId;
+      const source = { kind: "agent" as const, threadId: COORDINATOR, replyTo: COORDINATOR };
+      const append = (messageId: string, followUp: boolean) =>
+        engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(messageId),
+          threadId: managerId,
+          createdAt: NOW,
+          message: {
+            messageId: MessageId.make(messageId),
+            text: "Review",
+            attachments: [],
+            source: followUp ? { ...source, assignmentFollowUp: true } : source,
+          },
+        });
+      yield* append(first, false);
+      yield* append("peer", false);
+      const list = assignmentEvidence(sql, PROJECT, managerId, []);
+      const [queued] = yield* list;
+      assert.strictEqual(queued?.requestId, first);
+      assert.strictEqual(queued?.receiptState, "queued");
+      const accept = {
+        requestId: first,
+        scopeVersion: 1,
+        revision: 0,
+        state: "accepted",
+        evidence: "Accepted review",
+      } as const;
+      const record = reportAssignment(sql, engine, PROJECT, managerId, [], accept);
+      assert.isFalse(yield* record);
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES(${managerId},'live',${first},'running',${NOW},'[]')`;
+      assert.isTrue(yield* record);
+      assert.isTrue(yield* record);
+      assert.strictEqual((yield* list)[0]?.revision, 1);
+      yield* append("follow-up", true);
+      const [next] = yield* list;
+      assert.strictEqual(next?.assignmentId, first);
+      assert.strictEqual(next?.requestId, "follow-up");
+      assert.strictEqual(next?.receiptState, "queued");
+      assert.isFalse(yield* record);
+      assert.deepStrictEqual(yield* sql`SELECT request_id FROM manager_phases`, []);
+    }).pipe(Effect.provide(EngineLayer)),
+);
