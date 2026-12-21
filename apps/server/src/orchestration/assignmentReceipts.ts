@@ -1,4 +1,5 @@
 import {
+  AssignmentContext,
   CommandId,
   EventId,
   ThreadId,
@@ -17,11 +18,18 @@ import {
   AGENT_FIRST_MESSAGE_PREFIX,
   MANAGER_PHASE_PREFIX,
 } from "./agentProtocol.ts";
-import { managerReport } from "../agentMachines/remoteAgentState.ts";
-import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
+import { managerReport, isActiveManager } from "../agentMachines/remoteAgentState.ts";
+import {
+  currentManagerCreator,
+  boundManagerPlacement,
+} from "../agentMachines/verifiedManagerCreator.ts";
 import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
 
+const decodeContext = Schema.decodeUnknownSync(Schema.fromJsonString(AssignmentContext));
 interface Assignment {
+  version: number;
+  originalAction: string;
+  context: string | null;
   since: string;
   reason: string | null;
   completed: number;
@@ -46,39 +54,6 @@ export const assignmentEvidence = (
   recovery = false,
 ) =>
   Effect.gen(function* () {
-    const local = yield* sql<Assignment>`
-    SELECT m.created_at AS since,
-      CASE WHEN w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 'Owner unavailable'
-        WHEN w.settled_at IS NOT NULL OR w.settled_override='settled' OR s.settled_at IS NOT NULL OR s.settled_override='settled' THEN 'Owner settled before verification'
-        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.thread_id AND a.kind='provider.turn.start.failed'
-          AND json_extract(a.payload_json,'$.requestId')=m.message_id) THEN 'Provider failed to start'
-        WHEN EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state IN ('error','failed','interrupted')) THEN 'Owner turn failed'
-        END AS reason,
-      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state='completed' AND v.turn_id IS NOT NULL) AS completed,
-      m.message_id AS requestId,first.message_id AS assignmentId,s.thread_id AS managerId,
-      w.thread_id AS targetId,m.text AS action,json_extract(first.source_json,'$.requiredModel') AS model,
-      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
-        AND v.turn_id IS NOT NULL AND v.state IN ('running','completed')) AS delivered,
-      CASE WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 OR s.pending_approval_count>0 OR s.pending_user_input_count>0 THEN 'Waiting for input' END AS hold,
-      CASE WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.stream_id IN (w.thread_id,s.thread_id) AND e.aggregate_kind='thread'
-        AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested') AND e.occurred_at>=m.created_at)
-        THEN 'Stopped' END AS stopped
-    FROM projection_threads w JOIN projection_projects p ON p.project_id=w.project_id
-    JOIN projection_threads s ON s.thread_id=w.created_by_thread_id AND s.project_id=w.project_id
-    JOIN projection_thread_messages first ON first.thread_id=w.thread_id AND first.role='user'
-      AND first.message_id GLOB 'cp-agent-message:*' AND json_extract(first.source_json,'$.threadId')=s.thread_id
-    JOIN projection_thread_messages m ON m.thread_id=w.thread_id AND m.role='user'
-      AND json_extract(m.source_json,'$.kind')='agent' AND json_extract(m.source_json,'$.threadId')=s.thread_id
-      AND json_extract(m.source_json,'$.replyTo')=s.thread_id
-      AND (m.message_id=first.message_id OR json_extract(m.source_json,'$.assignmentFollowUp')=1)
-    WHERE w.project_id=${project} AND (${recovery ? 1 : 0}=1 AND (json_extract(first.source_json,'$.assignmentVersion')=1 OR m.message_id<>first.message_id)
-      OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND w.settled_at IS NULL AND w.settled_override IS NOT 'settled'
-      AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
-      AND (s.pinned_at IS NOT NULL OR s.thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
-      AND ${viewer} IN (w.thread_id,s.thread_id,json_extract(p.assistant_json,'$.coordinatorThreadId'))
-      AND m.rowid=(SELECT max(next.rowid) FROM projection_thread_messages next WHERE next.thread_id=w.thread_id
-        AND (next.message_id=first.message_id OR json_extract(next.source_json,'$.assignmentFollowUp')=1))`;
-    const requests = [...local];
     const [home] = records.length
       ? yield* sql<{
           coordinator: ThreadId;
@@ -87,15 +62,64 @@ export const assignmentEvidence = (
       WHERE p.project_id=${project} AND p.deleted_at IS NULL AND t.deleted_at IS NULL AND t.archived_at IS NULL`
       : [];
     const journal = new Map<string, ThreadId>();
+    const placed = home
+      ? records
+          .filter((r) => r.homeProjectId === project && isActiveManager(r, home.coordinator))
+          .map((r) => r.threadId)
+      : [];
+    const local = yield* sql<Assignment>`
+    SELECT m.created_at AS since, first.text AS originalAction,
+      (SELECT COUNT(*) FROM projection_thread_messages v WHERE v.thread_id=w.thread_id AND v.role='user'
+        AND json_extract(v.source_json,'$.threadId')=w.created_by_thread_id AND json_extract(v.source_json,'$.replyTo')=w.created_by_thread_id
+        AND (v.message_id=first.message_id OR json_extract(v.source_json,'$.assignmentFollowUp')=1)) AS version,
+      (SELECT CASE WHEN v.message_id=m.message_id THEN json_extract(v.source_json,'$.assignmentContext')
+        ELSE json_set(json_extract(v.source_json,'$.assignmentContext'),'$.nextAction',m.text) END FROM projection_thread_messages v
+        WHERE v.thread_id=w.thread_id AND v.role='user' AND json_extract(v.source_json,'$.threadId')=w.created_by_thread_id
+        AND json_extract(v.source_json,'$.replyTo')=w.created_by_thread_id AND json_extract(v.source_json,'$.assignmentContext') IS NOT NULL
+        AND (v.message_id=first.message_id OR json_extract(v.source_json,'$.assignmentFollowUp')=1)
+        ORDER BY v.rowid DESC LIMIT 1) AS context,
+      CASE WHEN w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 'Owner unavailable'
+        WHEN w.settled_at IS NOT NULL OR w.settled_override='settled' OR s.settled_at IS NOT NULL OR s.settled_override='settled' THEN 'Owner settled before verification'
+        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.thread_id AND a.kind='provider.turn.start.failed'
+          AND json_extract(a.payload_json,'$.requestId')=m.message_id) THEN 'Provider failed to start'
+        WHEN EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state IN ('error','failed','interrupted')) THEN 'Owner turn failed'
+        END AS reason,
+      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state='completed' AND v.turn_id IS NOT NULL) AS completed,
+      m.message_id AS requestId,first.message_id AS assignmentId,w.created_by_thread_id AS managerId,
+      w.thread_id AS targetId,m.text AS action,json_extract(first.source_json,'$.requiredModel') AS model,
+      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
+        AND v.turn_id IS NOT NULL AND v.state IN ('running','completed')) AS delivered,
+      CASE WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 OR s.pending_approval_count>0 OR s.pending_user_input_count>0 THEN 'Waiting for input' END AS hold,
+      CASE WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.stream_id IN (w.thread_id,w.created_by_thread_id) AND e.aggregate_kind='thread'
+        AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested') AND e.occurred_at>=m.created_at)
+        THEN 'Stopped' END AS stopped
+    FROM projection_threads w JOIN projection_projects p ON p.project_id=w.project_id
+    LEFT JOIN projection_threads s ON s.thread_id=w.created_by_thread_id AND s.project_id=w.project_id
+    JOIN projection_thread_messages first ON first.thread_id=w.thread_id AND first.role='user'
+      AND first.message_id GLOB 'cp-agent-message:*' AND json_extract(first.source_json,'$.threadId')=w.created_by_thread_id
+    JOIN projection_thread_messages m ON m.thread_id=w.thread_id AND m.role='user'
+      AND json_extract(m.source_json,'$.kind')='agent' AND json_extract(m.source_json,'$.threadId')=w.created_by_thread_id
+      AND json_extract(m.source_json,'$.replyTo')=w.created_by_thread_id
+      AND (m.message_id=first.message_id OR json_extract(m.source_json,'$.assignmentFollowUp')=1)
+    WHERE w.project_id=${project} AND (${recovery ? 1 : 0}=1 AND (json_extract(first.source_json,'$.assignmentVersion')=1 OR m.message_id<>first.message_id)
+      OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND w.settled_at IS NULL AND w.settled_override IS NOT 'settled'
+      AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
+      AND NOT EXISTS(SELECT 1 FROM manager_phases q WHERE q.project_id=w.project_id AND q.request_id=m.message_id)
+      AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${JSON.stringify(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
+      AND ${viewer} IN (w.thread_id,w.created_by_thread_id,json_extract(p.assistant_json,'$.coordinatorThreadId'))
+      AND m.rowid=(SELECT max(next.rowid) FROM projection_thread_messages next WHERE next.thread_id=w.thread_id AND next.role='user'
+        AND json_extract(next.source_json,'$.threadId')=w.created_by_thread_id AND json_extract(next.source_json,'$.replyTo')=w.created_by_thread_id
+        AND (next.message_id=first.message_id OR json_extract(next.source_json,'$.assignmentFollowUp')=1))`;
+    const requests = [...local];
+    for (const row of local)
+      if (home && placed.includes(row.managerId)) journal.set(row.targetId, home.coordinator);
     for (const r of records) {
       const first = r.firstMessageId;
       if (
         r.homeProjectId !== project ||
         !first ||
         !first.startsWith(AGENT_FIRST_MESSAGE_PREFIX) ||
-        first.startsWith(
-          AGENT_FIRST_MESSAGE_PREFIX + r.creatorThreadId + ":" + MANAGER_PHASE_PREFIX,
-        ) ||
+        first.slice(AGENT_FIRST_MESSAGE_PREFIX.length).includes(":" + MANAGER_PHASE_PREFIX) ||
         (recovery ? !r.assignment : r.state !== "open" && r.state !== "pending") ||
         (!recovery && viewer !== r.threadId && viewer !== r.creatorThreadId)
       )
@@ -105,13 +129,19 @@ export const assignmentEvidence = (
         id.startsWith("cp-remote-send:" + r.threadId + ":") &&
         !id.slice(("cp-remote-send:" + r.threadId + ":").length).includes(":");
       const pending = r.queuedSends.find(
-        (q) => q.replyTo === r.creatorThreadId && !q.noResult && direct(q.messageId),
+        (q) =>
+          q.replyTo === r.creatorThreadId &&
+          !q.noResult &&
+          !q.messageId.startsWith("cp-remote-send:" + r.threadId + ":peer:") &&
+          (q.revisionOf || direct(q.messageId)),
       );
       const active =
         flight &&
         !flight.noResult &&
         flight.replyTo === r.creatorThreadId &&
-        (flight.messageId === first || direct(flight.messageId))
+        (flight.messageId === first ||
+          flight.messageId === r.assignment?.requestId ||
+          direct(flight.messageId))
           ? flight
           : null;
       // The bridge clears inFlight once the result lands. Only a matching
@@ -137,7 +167,16 @@ export const assignmentEvidence = (
         r.statusFollowUp?.requestId ??
         first;
       if (r.creatorPlacement && home) journal.set(r.threadId, home.coordinator);
+      const queued = pending?.messageId === requestId && requestId !== r.assignment?.requestId;
+      const context =
+        queued && pending
+          ? (pending.assignmentContext ??
+            (r.assignment?.context && { ...r.assignment.context, nextAction: pending.text }))
+          : r.assignment?.context;
       requests.push({
+        version: (r.assignment?.version ?? 1) + (queued ? 1 : 0),
+        originalAction: r.assignment?.originalAction ?? r.assignment?.action ?? r.title,
+        context: context ? JSON.stringify(context) : null,
         requestId,
         assignmentId: first,
         managerId: ThreadId.make(r.creatorThreadId),
@@ -146,11 +185,13 @@ export const assignmentEvidence = (
           requestId === r.assignment?.requestId ? r.assignment.action : (pending?.text ?? r.title),
         since: active?.sentAt ?? pending?.queuedAt ?? r.assignment?.since ?? r.createdAt,
         reason:
-          r.failedStartRequestId === requestId
-            ? "Provider failed to start"
-            : r.assignment?.requestId === requestId && r.assignment.outcome === "failed"
-              ? "Owner turn failed"
-              : null,
+          r.assignment?.transferred && !queued
+            ? "Ownership transferred, awaiting a new request"
+            : r.failedStartRequestId === requestId
+              ? "Provider failed to start"
+              : r.assignment?.requestId === requestId && r.assignment.outcome === "failed"
+                ? "Owner turn failed"
+                : null,
         completed:
           r.assignment?.requestId === requestId && r.assignment.outcome === "completed" ? 1 : 0,
         model: r.requiredModel ?? null,
@@ -173,6 +214,9 @@ export const assignmentEvidence = (
     }
     if (!requests.length) return [];
     const reports = yield* sql<{
+      version: number;
+      assignment: string;
+      owner: string | null;
       at: string;
       manager: ThreadId;
       target: ThreadId;
@@ -181,7 +225,10 @@ export const assignmentEvidence = (
       state: string;
       evidence: string;
     }>`
-    SELECT a.created_at AS at,a.thread_id AS manager,json_extract(a.payload_json,'$.target') AS target,
+    SELECT json_extract(a.payload_json,'$.scopeVersion') AS version,
+      json_extract(a.payload_json,'$.assignmentId') AS assignment,
+      json_extract(a.payload_json,'$.managerId') AS owner,
+      a.created_at AS at,a.thread_id AS manager,json_extract(a.payload_json,'$.target') AS target,
       json_extract(a.payload_json,'$.requestId') AS request,json_extract(a.payload_json,'$.revision') AS revision,
       json_extract(a.payload_json,'$.state') AS state,json_extract(a.payload_json,'$.evidence') AS evidence
     FROM projection_thread_activities a JOIN projection_threads t ON t.thread_id=a.thread_id
@@ -189,23 +236,32 @@ export const assignmentEvidence = (
     return requests.map((q) => {
       const journalId = journal.get(q.targetId) ?? q.managerId;
       const history = reports.filter(
-        (a) => a.manager === journalId && a.target === q.targetId && a.request === q.requestId,
+        (a) =>
+          a.version === q.version &&
+          a.assignment === q.assignmentId &&
+          (a.owner === q.managerId || (!a.owner && q.version === 1 && journalId === q.managerId)) &&
+          a.manager === journalId &&
+          a.target === q.targetId &&
+          a.request === q.requestId,
       );
       const last = history[0];
+      const context = q.context ? decodeContext(q.context) : null;
       const receiptState = last?.state ?? (q.delivered ? "delivered" : "queued");
       return {
         ...q,
         since: last?.at ?? q.since,
         journalId,
         phaseId: q.requestId,
-        scopeVersion: 1,
+        scopeVersion: q.version,
         scopeJson: JSON.stringify({
-          version: 1,
-          nextAction: q.action,
+          version: q.version,
+          criteria: context?.criteria ?? [q.originalAction],
+          approvalRefs: context?.approvalRefs ?? [],
+          nextAction: context?.nextAction ?? q.action,
           ...(q.model ? { requestedModel: q.model } : {}),
         }),
-        decisionId: q.assignmentId,
-        dependenciesJson: "[]",
+        decisionId: null,
+        dependenciesJson: JSON.stringify(context?.dependencies ?? []),
         receiptState,
         revision: last ? last.revision + 1 : 0,
         evidence: last?.evidence ?? null,
@@ -226,8 +282,7 @@ export const reportAssignment = (
   input: ManagerPhaseReceipt,
 ) =>
   Effect.gen(function* () {
-    if (input.scopeVersion !== 1 || (yield* projectMoveFenceOwner(sql, project)) !== null)
-      return false;
+    if ((yield* projectMoveFenceOwner(sql, project)) !== null) return false;
     const rows = (yield* assignmentEvidence(sql, project, viewer, records)).filter(
       (q) => q.requestId === input.requestId,
     );
@@ -235,6 +290,7 @@ export const reportAssignment = (
     if (
       !q ||
       rows.length !== 1 ||
+      input.scopeVersion !== q.scopeVersion ||
       q.stopped ||
       q.reason ||
       q.hold ||
@@ -242,8 +298,25 @@ export const reportAssignment = (
       viewer !== (input.state === "verified" ? q.managerId : q.targetId)
     )
       return false;
+    const placement = records.find((r) => r.threadId === q.targetId);
+    const manager = records.find((r) => r.threadId === q.managerId);
+    if (placement?.creatorPlacement) {
+      if (!manager || !(yield* currentManagerCreator(sql, records, placement, manager)))
+        return false;
+    } else if (placement) {
+      const [owner] =
+        yield* sql`SELECT 1 FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+        WHERE t.project_id=${project} AND t.thread_id=${q.managerId} AND p.deleted_at IS NULL
+        AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.settled_at IS NULL AND t.settled_override IS NOT 'settled'
+        AND t.pending_approval_count=0 AND t.pending_user_input_count=0
+        AND (t.thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId') OR t.pinned_at IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM projection_threads w WHERE w.thread_id=${q.targetId})`;
+      if (!owner || manager || placement.unreachableSince || placement.lastPhase === "stale")
+        return false;
+    }
     const id =
-      "cp-assignment-receipt:" + encodeId([q.managerId, q.targetId, q.requestId, input.revision]);
+      "cp-assignment-receipt:" +
+      encodeId([q.managerId, q.targetId, q.requestId, q.scopeVersion, input.revision]);
     const matches = () =>
       sql`SELECT 1 FROM projection_thread_activities WHERE activity_id=${id} AND thread_id=${q.journalId}
       AND kind='agent.assignment.receipt' AND json_extract(payload_json,'$.state')=${input.state}
@@ -258,7 +331,6 @@ export const reportAssignment = (
       (input.state === "working" && !q.consent)
     )
       return false;
-    const placement = records.find((r) => r.threadId === q.targetId);
     const [result] =
       yield* sql`SELECT 1 FROM projection_thread_messages WHERE thread_id=${q.managerId}
       AND message_id=${agentPushId(q.targetId, q.requestId)} AND json_extract(source_json,'$.threadId')=${q.targetId}
@@ -272,7 +344,6 @@ export const reportAssignment = (
         AND length(json_extract(source_json,'$.linkedResult.turnId'))>0))`;
     // A placed manager receives the result through its durable queue. Verify
     // both placement generations and the completed child binding after drain.
-    const manager = records.find((r) => r.threadId === q.managerId);
     const push = agentPushId(q.targetId, q.requestId);
     const prior = manager?.resultPlacements?.[push];
     const delivery = "cp-remote-send:" + q.managerId + ":result:" + encodeURIComponent(push);
@@ -289,9 +360,18 @@ export const reportAssignment = (
       prior.peerProjectId === placement.peerProjectId &&
       prior.createdAt === placement.createdAt &&
       prior.peerCreatedAt === (placement.peerCreatedAt ?? placement.createdAt);
+    const placedLocal =
+      !placement &&
+      manager &&
+      q.journalId !== q.managerId &&
+      q.completed &&
+      managerReport(manager, delivery) === q.targetId &&
+      !prior &&
+      !manager.queuedSends.some((item) => item.messageId === delivery);
     if (
       input.state === "verified"
-        ? !(placement?.creatorPlacement ? linked : result) || q.receiptState !== "working"
+        ? !(placement?.creatorPlacement ? linked : placedLocal || result) ||
+          q.receiptState !== "working"
         : !!result || !!q.completed
     )
       return false;
@@ -311,7 +391,13 @@ export const reportAssignment = (
         kind: "agent.assignment.receipt",
         tone: "info",
         summary: "Assignment " + input.state,
-        payload: { ...input, target: q.targetId, reporter: viewer, assignmentId: q.assignmentId },
+        payload: {
+          ...input,
+          managerId: q.managerId,
+          target: q.targetId,
+          reporter: viewer,
+          assignmentId: q.assignmentId,
+        },
         turnId: null,
         createdAt,
       },

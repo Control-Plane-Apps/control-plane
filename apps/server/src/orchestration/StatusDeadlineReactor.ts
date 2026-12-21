@@ -311,6 +311,9 @@ export const make = Effect.gen(function* () {
   // projects table only once it has passed or a status write invalidated it.
   let nextAtMs: number | null = null;
   let dirty = true;
+  let nextRecovery = 0;
+  const tracked = new Map<ProjectId, Set<string>>();
+  const changedOwners = new Set<ThreadId>();
   let lastPaused = new Set<string>();
 
   const logRejected =
@@ -504,8 +507,34 @@ export const make = Effect.gen(function* () {
     lastPaused = paused;
     // Receipt writes and linked settlement need not emit a local domain event.
     const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
-    const linked = yield* linkedOwners.pipe(Effect.orElseSucceed(() => null));
-    const handoffs = yield* currentHandoffs(sql, linked);
+    // Status edits and routine progress receipts must not scan every assignment.
+    const all = force || ownersChanged || nowMs >= nextRecovery;
+    const changed = [...changedOwners];
+    changedOwners.clear();
+    const affected =
+      !all && changed.length
+        ? yield* sql<{
+            project: ProjectId;
+          }>`SELECT DISTINCT project_id AS project FROM projection_threads WHERE thread_id IN ${sql.in(changed)}`
+        : [];
+    const linked =
+      all || affected.length ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null)) : null;
+    const handoffs = all
+      ? yield* currentHandoffs(sql, linked)
+      : (yield* Effect.forEach(affected, ({ project }) =>
+          currentHandoffs(sql, linked, project),
+        )).flat();
+    if (all) {
+      nextRecovery = nowMs + 60_000;
+      tracked.clear();
+    }
+    for (const { project } of affected) tracked.delete(project);
+    for (const row of handoffs) {
+      const ids = tracked.get(row.project) ?? new Set<string>();
+      ids.add(row.target);
+      if (row.manager !== row.coordinator) ids.add(row.manager);
+      tracked.set(row.project, ids);
+    }
 
     for (const row of handoffs) {
       const wake = recoveryWake(row, nowMs, stallMinutes);
@@ -575,14 +604,7 @@ export const make = Effect.gen(function* () {
     yield* Effect.forEach(
       // A phase with its own receipt clock already has a versioned reminder.
       stalls.stalled.filter(
-        (entry) =>
-          !handoffs.some(
-            (row) =>
-              row.project === entry.projectId &&
-              row.assignment === entry.status.id &&
-              (entry.status.agents?.includes(row.manager) ||
-                entry.status.agents?.includes(row.target)),
-          ),
+        (entry) => !entry.status.agents?.some((id) => tracked.get(entry.projectId)?.has(id)),
       ),
 
       (entry) =>
@@ -660,8 +682,20 @@ export const make = Effect.gen(function* () {
           event.payload.activity.kind !== "agent.assignment.receipt"
         )
           return Effect.void;
+        if (
+          event.payload.activity.kind === "agent.assignment.receipt" &&
+          !(
+            typeof event.payload.activity.payload === "object" &&
+            event.payload.activity.payload &&
+            "state" in event.payload.activity.payload &&
+            event.payload.activity.payload.state === "blocked"
+          )
+        )
+          return Effect.void;
+        changedOwners.add(event.payload.threadId);
         return worker.enqueue(false);
       case "thread.settled":
+        changedOwners.add(event.payload.threadId);
         dirty = true;
         return worker.enqueue(false);
       case "thread.session-set":

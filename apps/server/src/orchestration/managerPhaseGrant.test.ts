@@ -2,7 +2,7 @@ import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
 import { assignmentEvidence, reportAssignment } from "./assignmentReceipts.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
-import { makeFakePeer, MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
+import { makeFakePeer, makeRecord, MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
 import { linkedBacklog, selectLinkedHost } from "../agentMachines/linkedBacklog.ts";
 import type { PlacementInputs } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -1220,6 +1220,12 @@ it.effect(
         threadId: COORDINATOR,
         replyTo: COORDINATOR,
         assignmentVersion: 1,
+        assignmentContext: {
+          criteria: ["verify branch"],
+          approvalRefs: ["original instruction"],
+          dependencies: ["build"],
+          nextAction: "review diff",
+        },
       };
       const append = (messageId: string, followUp: boolean) =>
         engine.dispatch({
@@ -1258,6 +1264,14 @@ it.effect(
       const [next] = yield* list;
       assert.strictEqual(next?.assignmentId, first);
       assert.strictEqual(next?.requestId, "follow-up");
+      assert.strictEqual(next?.scopeVersion, 2);
+      assert.strictEqual(next?.revision, 0);
+      assert.strictEqual(next?.consent, false);
+      assert.strictEqual(next?.decisionId, null);
+      assert.strictEqual(next?.dependenciesJson, '["build"]');
+      assert.include(next?.scopeJson ?? "", "verify branch");
+      assert.include(next?.scopeJson ?? "", "original instruction");
+      assert.include(next?.scopeJson ?? "", "review diff");
       const handoffs = currentHandoffs(sql, [], PROJECT);
       assert.strictEqual((yield* handoffs)[0]?.request, "follow-up");
       yield* sql`UPDATE projection_threads SET settled_at=${NOW} WHERE thread_id=${managerId}`;
@@ -1269,6 +1283,81 @@ it.effect(
       yield* sql`UPDATE projection_threads SET settled_at=NULL WHERE thread_id=${managerId}`;
       assert.strictEqual(next?.receiptState, "queued");
       assert.isFalse(yield* record);
+      assert.deepStrictEqual(yield* sql`SELECT request_id FROM manager_phases`, []);
+    }).pipe(Effect.provide(EngineLayer)),
+);
+
+it.effect(
+  "fences old linked owners and versions while retaining the original task and evidence",
+  () =>
+    Effect.gen(function* () {
+      const engine = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const target = ThreadId.make("linked-ordinary");
+      const first = agentCreateIds(managerId, "ordinary").messageId;
+      const context = {
+        criteria: ["check artifact"],
+        dependencies: ["build"],
+        approvalRefs: ["release"],
+        nextAction: "verify",
+      };
+      const owner = makeRecord({
+        threadId: target,
+        homeProjectId: PROJECT,
+        creatorThreadId: managerId,
+        firstMessageId: first,
+        firstMessageAccepted: true,
+        requiredModel: "requested",
+        assignment: { requestId: first, version: 1, context, action: "Review", since: NOW },
+      });
+      const accept = {
+        requestId: first,
+        scopeVersion: 1,
+        revision: 0,
+        state: "accepted",
+        evidence: "received",
+      } as const;
+      const record = (r: RemoteAgentRecord, input: Parameters<typeof reportAssignment>[5]) =>
+        reportAssignment(sql, engine, PROJECT, target, [r], input);
+      assert.isTrue(yield* record(owner, accept));
+      assert.isTrue(yield* record(owner, accept));
+      assert.isFalse(yield* record(owner, { ...accept, evidence: "conflict" }));
+      const moved = {
+        ...owner,
+        creatorThreadId: COORDINATOR,
+        assignment: { ...owner.assignment!, version: 2, transferred: true },
+      };
+      assert.isFalse(yield* record(moved, accept));
+      assert.isFalse(yield* record(moved, { ...accept, scopeVersion: 2 }));
+      assert.deepStrictEqual(yield* assignmentEvidence(sql, PROJECT, managerId, [moved]), []);
+      const requestId = "cp-remote-send:" + target + ":updated";
+      const updated = {
+        ...moved,
+        assignment: { ...owner.assignment!, requestId, version: 3 },
+        inFlight: {
+          messageId: requestId,
+          replyTo: COORDINATOR,
+          sentAt: NOW,
+          baselineTurnId: null,
+          suppressed: false,
+        },
+      };
+      const [row] = yield* assignmentEvidence(sql, PROJECT, target, [updated]);
+      assert.strictEqual(row?.assignmentId, first);
+      assert.strictEqual(row?.revision, 0);
+      assert.isFalse(row?.consent);
+      assert.strictEqual(row?.dependenciesJson, '["build"]');
+      assert.include(row?.scopeJson ?? "", "requested");
+      const next = { ...accept, requestId, scopeVersion: 3 };
+      assert.isFalse(yield* record(updated, { ...next, state: "working" }));
+      assert.isFalse(yield* record({ ...updated, waitId: "hold" }, next));
+      assert.isTrue(yield* record(updated, next));
+      assert.isTrue(
+        yield* record(updated, { ...next, state: "working", revision: 1, evidence: "started" }),
+      );
+      const [restored] = yield* assignmentEvidence(sql, PROJECT, COORDINATOR, [updated]);
+      assert.strictEqual(restored?.evidence, "started");
+      assert.strictEqual(restored?.revision, 2);
       assert.deepStrictEqual(yield* sql`SELECT request_id FROM manager_phases`, []);
     }).pipe(Effect.provide(EngineLayer)),
 );

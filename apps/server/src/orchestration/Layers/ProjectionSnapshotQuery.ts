@@ -607,12 +607,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         row.assistant?.statuses?.some((status) => status.agents?.length),
       );
       const phases = boards.length
-        ? yield* currentHandoffs(
-            sql,
-            records,
-            boards.length === 1 ? boards[0]?.projectId : undefined,
-            true,
-          ).pipe(Effect.orElseSucceed(() => [] as Handoff[]))
+        ? (yield* Effect.forEach(boards, (board) =>
+            currentHandoffs(sql, records, board.projectId, true).pipe(
+              Effect.orElseSucceed(() => [] as Handoff[]),
+            ),
+          )).flat()
         : [];
       return {
         placements: Map.groupBy(records, (record) => record.homeProjectId),

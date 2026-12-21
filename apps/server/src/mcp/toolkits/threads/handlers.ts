@@ -938,6 +938,7 @@ const make = Effect.gen(function* () {
     const { queued } = yield* remote
       .send(record, {
         ...reply.route,
+        assignmentContext: input.assignmentContext,
         ...(reply.completedAnswer
           ? {
               peer: true,
@@ -1727,6 +1728,7 @@ const make = Effect.gen(function* () {
             cause: new Error("Sender thread was not found."),
           });
         }
+        if (input.assignmentContext && !input.followUp) return yield* followUpDenied();
         if (input.followUp) {
           if (!input.threadId || input.threadTitle || input.approvedPhaseId)
             return yield* followUpDenied();
@@ -1804,6 +1806,9 @@ const make = Effect.gen(function* () {
                 op: "send",
                 input: {
                   threadId,
+                  ...(input.assignmentContext
+                    ? { assignmentContext: input.assignmentContext }
+                    : {}),
                   message: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
                   ...("parent" in reply && reply.parent && reply.route.replyPath
                     ? { adoptedMessageId: reply.parent }
@@ -1936,6 +1941,9 @@ const make = Effect.gen(function* () {
           ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
           ...(followUp ? { assignmentFollowUp: true as const } : {}),
+          ...(followUp && input.assignmentContext
+            ? { assignmentContext: input.assignmentContext }
+            : {}),
           ...(original?.model ? { requiredModel: original.model } : {}),
           ...(!answer && !reply.completedAnswer && route?.replyTo !== undefined
             ? { replyTo: route.replyTo }

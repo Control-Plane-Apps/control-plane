@@ -393,9 +393,21 @@ describe("remote revision delivery", () => {
       Effect.gen(function* () {
         const store = yield* RemoteAgentStore;
         const remote = yield* RemoteAgents;
-        yield* store.put(child);
-        const sent = yield* remote.send(child, {
+        const context = {
+          criteria: ["review"],
+          dependencies: ["build"],
+          approvalRefs: ["decision"],
+          nextAction: "retry checks",
+        };
+        const original = {
+          ...child,
+          firstMessageId: ids.messageId,
+          assignment: { version: 3, requestId: ids.messageId, action: "Review", since: TEST_NOW },
+        };
+        yield* store.put(original);
+        const sent = yield* remote.send(original, {
           ...input,
+          assignmentContext: context,
           text: "Continue the existing assignment within its original scope.",
         });
         expect(sent.queued).toBe(true);
@@ -405,9 +417,28 @@ describe("remote revision delivery", () => {
         yield* remote.startQueued(queued, completed);
         yield* remote.startQueued(queued, completed);
         expect(peer.commands).toHaveLength(1);
-        expect(Option.getOrThrow(yield* store.get(child.threadId)).inFlight?.messageId).toBe(
-          queued.queuedSends[0]?.messageId,
-        );
+        const started = Option.getOrThrow(yield* store.get(child.threadId));
+        expect(started.inFlight?.messageId).toBe(queued.queuedSends[0]?.messageId);
+        expect(started.assignment).toMatchObject({
+          version: 4,
+          context,
+          originalAction: "Review",
+          requestId: started.inFlight?.messageId,
+        });
+        const moved = yield* remote.reassign(started, "replacement", {
+          archive: false,
+          linked: false,
+          coordinatorId: "coordinator",
+        });
+        expect(moved.assignment).toMatchObject({ version: 5, context, transferred: true });
+        expect(moved.firstMessageId).toBe(ids.messageId);
+        expect(moved.inFlight).toEqual(started.inFlight);
+        const again = yield* remote.reassign(moved, "replacement", {
+          archive: false,
+          linked: false,
+          coordinatorId: "coordinator",
+        });
+        expect(again.assignment).toEqual(moved.assignment);
       }),
     );
   });

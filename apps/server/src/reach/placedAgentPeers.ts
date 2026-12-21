@@ -143,11 +143,14 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         if (!input.receipt.requestId.startsWith(MANAGER_PHASE_PREFIX)) {
           const records = [
             caller,
-            ...(caller.manager
-              ? (yield* remote.list(project.id))
-                  .map(({ record }) => record)
-                  .filter((r) => r.creatorThreadId === caller.threadId)
-              : []),
+            ...(yield* remote.list(project.id))
+              .map(({ record }) => record)
+              .filter(
+                (r) =>
+                  r.threadId !== caller.threadId &&
+                  (r.threadId === caller.creatorThreadId ||
+                    (caller.manager && r.creatorThreadId === caller.threadId)),
+              ),
           ];
           return {
             recorded: yield* reportAssignment(

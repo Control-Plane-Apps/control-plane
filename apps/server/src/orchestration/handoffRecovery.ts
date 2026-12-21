@@ -161,6 +161,16 @@ export const currentHandoffs = (
       );
       for (const q of ordinary) {
         if (q.receiptState === "verified" && !includeVerified) continue;
+        // An approved phase bound to the same worker owns its recovery clock.
+        if (
+          phases.some(
+            (phase) =>
+              phase.project === home.project &&
+              phase.target === q.targetId &&
+              phase.state !== "verified",
+          )
+        )
+          continue;
         const owner = records?.find(
           (r) => r.homeProjectId === home.project && r.threadId === q.targetId,
         );

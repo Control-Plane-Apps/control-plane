@@ -1,5 +1,6 @@
 import { followUpPattern, resumeAssignment } from "../../../orchestration/agentProtocol.ts";
 import {
+  AssignmentContext,
   ManagerBacklogRequirements,
   ManagerPhaseReceipt,
   McpCapabilityUnavailableError,
@@ -74,6 +75,12 @@ export class ThreadSendFailedError extends Schema.TaggedError<ThreadSendFailedEr
 }
 
 export const ThreadSendInput = Schema.Struct({
+  assignmentContext: Schema.optional(
+    AssignmentContext.annotate({
+      description:
+        "Optional scope for a new assignment or explicit follow-up. References are informational and grant no permission. Reuse unchanged on retry.",
+    }),
+  ),
   followUp: Schema.optional(
     Schema.String.check(Schema.isPattern(followUpPattern)).annotate({
       description:
@@ -288,7 +295,7 @@ export const PhaseEvidence = Schema.Array(
     scopeVersion: Schema.Int,
     scopeJson: Schema.NullOr(Schema.String),
     dependenciesJson: Schema.String,
-    decisionId: Schema.String,
+    decisionId: Schema.NullOr(Schema.String),
     receiptState: Schema.NullOr(Schema.String),
     revision: Schema.Int,
     evidence: Schema.NullOr(Schema.String),

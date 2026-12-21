@@ -642,6 +642,15 @@ export const ManagerBacklogRequirements = Schema.Struct({
 
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
+// Descriptive references only. Only the administrative approval path issues grants.
+export const AssignmentContext = Schema.Struct({
+  criteria: Schema.Array(TrimmedNonEmptyString),
+  dependencies: Schema.Array(TrimmedNonEmptyString),
+  approvalRefs: Schema.Array(TrimmedNonEmptyString),
+  nextAction: TrimmedNonEmptyString,
+});
+export type AssignmentContext = typeof AssignmentContext.Type;
+
 const ClientAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
@@ -696,6 +705,7 @@ const ClientAgentMessageSource = Schema.Struct({
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   backlog: Schema.optionalKey(ManagerBacklogRequirements),
   requiredModel: Schema.optionalKey(TrimmedNonEmptyString),
+  assignmentContext: Schema.optionalKey(AssignmentContext),
   assignmentVersion: Schema.optionalKey(PositiveInt),
   assignmentFollowUp: Schema.optionalKey(Schema.Literal(true)),
 });

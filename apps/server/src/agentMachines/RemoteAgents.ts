@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
+  type AssignmentContext,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   CommandId,
@@ -279,6 +280,7 @@ export interface CreateRemoteInput {
   /** The Project's default, else the coordinator's; the peer Project's default wins over it. */
   readonly baseModel: ModelSelection;
   /** An explicit `model`: the slug on the base instance. */
+  readonly assignmentContext?: AssignmentContext | undefined;
   readonly requestedModel: string | undefined;
   readonly createdAt: string;
   /**
@@ -427,6 +429,7 @@ export interface RemoteAgentsShape {
       readonly managedOneOff?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly assignmentContext?: AssignmentContext | undefined;
       readonly revisionOf?: TurnId | undefined;
       /** A causal exception for one question must never fall back to queued work. */
       readonly requiredAnswer?: { readonly assignment: string; readonly question: string };
@@ -636,6 +639,7 @@ const make = Effect.gen(function* () {
       readonly answerTurnId?: TurnId;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
       readonly replyPath?: ReadonlyArray<ThreadId> | undefined;
+      readonly assignmentContext?: AssignmentContext | undefined;
       readonly revisionOf?: TurnId | undefined;
       readonly messageId: string;
       readonly text: string;
@@ -1025,7 +1029,9 @@ const make = Effect.gen(function* () {
       // deliveries share the prefix but carry additional route segments.
       const prefix = REMOTE_SEND_PREFIX + record.threadId + ":";
       const direct =
-        input.messageId.startsWith(prefix) && /^[^:]+$/.test(input.messageId.slice(prefix.length));
+        input.messageId.startsWith(prefix) &&
+        !isRemotePeerRequestId(input.messageId) &&
+        (input.revisionOf || /^[^:]+$/.test(input.messageId.slice(prefix.length)));
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -1059,6 +1065,16 @@ const make = Effect.gen(function* () {
             input.sender.id === current.creatorThreadId
               ? {
                   assignment: {
+                    version: (current.assignment?.version ?? 1) + 1,
+                    originalAction:
+                      current.assignment?.originalAction ??
+                      current.assignment?.action ??
+                      current.title,
+                    ...(input.assignmentContext
+                      ? { context: input.assignmentContext }
+                      : current.assignment?.context
+                        ? { context: { ...current.assignment.context, nextAction: input.text } }
+                        : {}),
                     requestId: input.messageId,
                     action: input.text,
                     since: input.createdAt,
@@ -1214,6 +1230,8 @@ const make = Effect.gen(function* () {
         createAttempted: false,
         firstMessageId: input.ids.messageId,
         assignment: {
+          version: 1,
+          ...(input.assignmentContext ? { context: input.assignmentContext } : {}),
           requestId: input.ids.messageId,
           action: input.message,
           since: input.createdAt,
@@ -2118,6 +2136,15 @@ const make = Effect.gen(function* () {
           return {
             ...rest,
             creatorThreadId: managerId,
+            ...(latest.assignment && latest.creatorThreadId !== managerId
+              ? {
+                  assignment: {
+                    ...latest.assignment,
+                    version: (latest.assignment.version ?? 1) + 1,
+                    transferred: true,
+                  },
+                }
+              : {}),
             ...(creatorPlacement ? { creatorPlacement } : {}),
           };
         })
@@ -2426,6 +2453,9 @@ const make = Effect.gen(function* () {
                 ...current.queuedSends,
                 {
                   ...managed,
+                  ...(input.assignmentContext
+                    ? { assignmentContext: input.assignmentContext }
+                    : {}),
                   messageId,
                   text: input.text,
                   replyTo: input.replyTo ?? input.sender.id,
@@ -2474,6 +2504,7 @@ const make = Effect.gen(function* () {
         origin: input.peer ? "peer" : "follow-up",
         peerMessageLimits: input.peerMessageLimits ? limits : undefined,
         replyPath: input.replyPath,
+        assignmentContext: input.assignmentContext,
         revisionOf: input.revisionOf,
         ...(answering ? { answering } : {}),
         ...(answerTurnId ? { answerTurnId } : {}),
@@ -2546,6 +2577,7 @@ const make = Effect.gen(function* () {
           ? linkedPeerLimits(next.peerMessageLimits, shell)
           : undefined,
         replyPath: next.replyPath,
+        assignmentContext: next.assignmentContext,
         revisionOf: next.revisionOf,
         messageId: next.messageId,
         text: next.text,

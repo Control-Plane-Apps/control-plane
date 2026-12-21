@@ -6,7 +6,7 @@ import {
 } from "./agentPlacement.ts";
 import { PeerMessageLimits } from "./assistants.ts";
 import { ThreadId, TurnId } from "./baseSchemas.ts";
-import { RuntimeMode } from "./orchestration.ts";
+import { AssignmentContext, RuntimeMode } from "./orchestration.ts";
 
 import { AgentPhase } from "./agentPhase.ts";
 export { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
@@ -45,6 +45,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   replyTo: Schema.String,
   replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   noResult: Schema.optionalKey(Schema.Literal(true)),
+  assignmentContext: Schema.optionalKey(AssignmentContext),
   revisionOf: Schema.optionalKey(TurnId),
   /** A queued revision belongs to the placement whose edit was verified. */
   revisionPlacement: Schema.optionalKey(
@@ -64,6 +65,10 @@ export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 export const RemoteAgentRecord = Schema.Struct({
   assignment: Schema.optionalKey(
     Schema.Struct({
+      version: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+      context: Schema.optionalKey(AssignmentContext),
+      originalAction: Schema.optionalKey(Schema.String),
+      transferred: Schema.optionalKey(Schema.Boolean),
       requestId: Schema.String,
       action: Schema.String,
       since: Schema.String,

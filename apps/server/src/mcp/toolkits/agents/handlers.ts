@@ -1,4 +1,5 @@
 import {
+  type AssignmentContext,
   type AgentWorkloadEstimate,
   agentManagerRole,
   canManageAgent,
@@ -434,6 +435,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const pinAndStart = (input: {
     readonly manager: Manager;
     readonly ids: ReturnType<typeof agentCreateIds>;
+    readonly assignmentContext: AssignmentContext | undefined;
     readonly requiredModel: string | undefined;
     readonly threadId: ThreadId;
     readonly pin: boolean;
@@ -464,6 +466,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             source: {
               kind: "agent",
               assignmentVersion: 1,
+              ...(input.assignmentContext ? { assignmentContext: input.assignmentContext } : {}),
               ...(input.requiredModel ? { requiredModel: input.requiredModel } : {}),
               threadId: caller.id,
               threadTitle: caller.title,
@@ -650,6 +653,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                         yield* requireCurrentManager(manager);
                         yield* Effect.uninterruptible(
                           pinAndStart({
+                            assignmentContext: input.assignmentContext,
                             requiredModel: input.model ? shell.modelSelection.model : undefined,
                             manager,
                             ids,
@@ -727,6 +731,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       );
                       createdHere = true;
                       yield* pinAndStart({
+                        assignmentContext: input.assignmentContext,
                         requiredModel: input.model ? model.modelSelection.model : undefined,
                         manager,
                         ids,
@@ -910,6 +915,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 threadId,
                 title: input.title,
                 message: input.message,
+                assignmentContext: input.assignmentContext,
                 ...(projectContext ? { projectContext } : {}),
                 runtimeMode,
                 baseModel: project.defaultModelSelection ?? coordinator.modelSelection,
