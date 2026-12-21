@@ -160,25 +160,85 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
-  it.effect("refuses Astra without invoking the tool-capable exec path", () =>
-    Effect.gen(function* () {
-      const service = yield* makeCodexTextGeneration(
-        decodeCodexSettings({ binaryPath: "/missing/fixture-codex" }),
-        {},
-        Effect.die("Must not resolve a fallback model"),
-      );
-      const error = yield* Effect.flip(
-        service.generateCoordinatorAnswer({
+  for (const scenario of ["success", "missing-isolation", "wrong-model", "hooks", "rerouted"]) {
+    it.effect(`isolated Codex coordinator answer: ${scenario}`, () =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-answer-fixture-" });
+        const binaryPath = writeFakeCli({
+          name: "codex",
+          directory: dir,
+          source: `
+            import { createInterface } from "node:readline";
+            import { dirname } from "node:path";
+            import { writeFileSync } from "node:fs";
+            import assert from "node:assert/strict";
+            const scenario = ${JSON.stringify(scenario)};
+            const features = {};
+            const args = process.argv.slice(2);
+            for (const [i,arg] of args.entries()) if (arg === "--disable") features[args[i+1]] = false;
+            for (const name of ["hooks","plugins","shell_tool","apps"]) assert.equal(features[name],false);
+            if (scenario === "hooks") features.hooks = true;
+            assert.equal(process.env.CODEX_HOME, dirname(process.argv[1]));
+            assert.equal(process.env.HOME, process.cwd());
+            assert.equal(process.env.CP_MCP_BEARER_TOKEN, undefined);
+            const send = value => console.log(JSON.stringify(value));
+            for await (const line of createInterface({input:process.stdin})) {
+              const {id,method,params} = JSON.parse(line);
+              const reply = result => send({id,result});
+              if (method === "initialize") reply({codexHome: process.env.CODEX_HOME});
+              if (method === "config/read") reply({config:{features,model_provider:null,notify:[]}});
+              if (method === "thread/start") {
+                assert.deepEqual(params.dynamicTools,[]);
+                assert.deepEqual(params.environments,[]);
+                assert(params.isolatedDynamicTools && params.ephemeral);
+                assert.equal(params.model,"gpt-6.3-astra");
+                assert.equal(params.allowProviderModelFallback,false);
+                assert(!line.includes("private question"));
+                const model = scenario === "wrong-model" ? "other" : params.model;
+                reply({
+                  isolatedDynamicTools: scenario === "missing-isolation" ? undefined : true,
+                  approvalPolicy:"never",sandbox:{type:"readOnly",networkAccess:false},
+                  activePermissionProfile:null,instructionSources:[],runtimeWorkspaceRoots:[],
+                  model,modelProvider:"openai",
+                  thread:{id:"isolated",model,modelProvider:"openai",ephemeral:true,environments:[],turns:[]}
+                });
+              }
+              if (method === "turn/start") {
+                writeFileSync(process.env.CODEX_HOME+"/turn","started");
+                assert.equal(params.threadId,"isolated");
+                assert.deepEqual(params.environments,[]);
+                assert.equal(JSON.parse(params.input[0].text).question,"private question");
+                reply({turn:{id:"one"}});
+                if (scenario === "rerouted") send({method:"model/rerouted",params:{}});
+                send({method:"turn/completed",params:{threadId:"isolated",turn:{
+                  id:"one",status:"completed",error:null,items:[{type:"agentMessage",text:"Passed."}]
+                }}});
+              }
+            }
+          `,
+        });
+        const service = yield* makeCodexTextGeneration(
+          decodeCodexSettings({ binaryPath, homePath: dir }),
+          { PATH: process.env.PATH, HOME: dir, CP_MCP_BEARER_TOKEN: "fixture" },
+          Effect.die("Must not resolve a fallback model"),
+        );
+        const answer = service.generateCoordinatorAnswer({
           modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.3-astra"),
           frozenPublication: "Build started.",
           verifiedContext: "Build passed.",
           recentDiscussion: [],
-          question: "Did it pass?",
-        }),
-      );
-      expect(error.detail).toContain("cannot disable all built-in tools");
-    }),
-  );
+          question: "private question",
+        });
+        if (scenario === "success") expect(yield* answer).toBe("Passed.");
+        else expect((yield* Effect.flip(answer)).operation).toBe("generateCoordinatorAnswer");
+        expect(yield* fs.exists(dir + "/turn")).toBe(
+          scenario === "success" || scenario === "rerouted",
+        );
+      }).pipe(Effect.scoped),
+    );
+  }
 
   for (const selectedModel of ["gpt-5.6-luna", "openai.gpt-5.6-luna"]) {
     it.effect(`dispatches the qualified live model for ${selectedModel}`, () =>
