@@ -1357,6 +1357,7 @@ const make = Effect.gen(function* () {
           role: row.role,
           text: row.text,
           senderThreadId: row.source?.threadId ?? null,
+          delivered: row.turnId !== null,
         })),
       ),
       senderThreadId: sender.id,

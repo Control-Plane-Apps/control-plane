@@ -213,7 +213,11 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         const budget = decidePeerBudget({
           limits: project.assistant?.peerMessageLimits,
           window: peerWindow(
-            history.map((m) => ({ ...m, senderThreadId: m.source?.threadId ?? null })),
+            history.map((m) => ({
+              ...m,
+              senderThreadId: m.source?.threadId ?? null,
+              delivered: m.turnId !== null,
+            })),
           ),
           senderThreadId: caller.threadId,
           text,

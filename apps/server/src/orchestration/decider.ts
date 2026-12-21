@@ -142,6 +142,9 @@ function rejectUnavailablePeerDelivery(
           : readModel.projects.find((p) => p.id === thread.projectId)?.assistant?.peerMessageLimits,
       senderThreadId,
       text: command.message.text,
+      // Identity, not wording: an exact replay returned above, and a new
+      // delivery repeating an earlier handoff's text is a new message.
+      messageId: command.message.messageId,
       window: peerWindow(
         thread.messages.map((message) => ({
           messageId: message.id,
