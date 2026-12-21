@@ -278,7 +278,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
             Effect.gen(function* () {
               const valid = () =>
                 !signal.aborted && epoch === detach && !updating && current?.session === session;
-              if (!valid() || !(yield* localEnabled) || !valid()) return;
+              if (!valid() || !(yield* localEnabled) || !valid()) return "deferred" as const;
               const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
               checkIdentity(expected, candidate);
               const next = yield* Effect.promise(() =>

@@ -142,14 +142,33 @@ it("ignores a late discovery after intentional detach", async () => {
   }
 });
 
-it("bounds rediscovery while the writer is absent", async () => {
+it("backs off after 60 probes and never replays an ambiguous lease claim", async () => {
   vi.useFakeTimers();
   const request = vi.fn<typeof contact>().mockRejectedValue(Error("gone"));
-  const health = desktopServiceHealth("fixture", owner, request, async () => {});
+  const replace = vi.fn(async (next: ServiceStatus) => {
+    if (next.generation === "uncertain") throw Error("lost acknowledgement");
+    health.stop();
+  });
+  const health = desktopServiceHealth("fixture", owner, request, replace);
   try {
     await health.check();
     await vi.advanceTimersByTimeAsync(61000);
     expect(request.mock.calls.filter((call) => call[2] === "")).toHaveLength(60);
+    let generation = "uncertain";
+    request.mockImplementation(async (_, operation, lease) => {
+      if (operation !== "status" || lease !== "") throw Error("old lease");
+      return { ...owner, generation };
+    });
+    await vi.advanceTimersByTimeAsync(28_999);
+    expect(replace).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(replace).toHaveBeenCalledTimes(1);
+    generation = "replacement";
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(replace.mock.calls.map(([next]) => next.generation)).toEqual([
+      "uncertain",
+      "replacement",
+    ]);
     expect(vi.getTimerCount()).toBe(0);
     expect(health.version()).toBeNull();
   } finally {
