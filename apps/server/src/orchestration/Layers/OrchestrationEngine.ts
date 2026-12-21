@@ -124,6 +124,9 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 
 interface CommandEnvelope {
   localAgentSender: ThreadId | undefined;
+  emptyStoppedNotice: NonNullable<
+    Parameters<OrchestrationEngineShape["dispatch"]>[1]
+  >["emptyStoppedNotice"];
   interruptedRecovery: InterruptedRecovery | undefined;
   managedAnswer: ManagedAnswer | undefined;
   managerPhaseApproval: ManagerPhaseApproval | undefined;
@@ -197,6 +200,8 @@ function commandToAggregateRef(command: OrchestrationCommand): {
   }
 }
 
+const stoppedNoticePrefix = "cp-empty-interruption:";
+
 const recoveryOwner = (row: InterruptedRecovery["row"]) =>
   row.target === row.manager ? row.coordinator : row.manager;
 
@@ -238,6 +243,7 @@ const canRecover = Effect.fnUntraced(function* (
     request.startsWith(prefix) && request.length > prefix.length
       ? agentCreateIds(owner, request.slice(prefix.length))
       : undefined;
+  const push = agentPushId(target, request);
   const [eligible] = yield* sql`
     SELECT 1 FROM projection_projects p
     JOIN projection_threads w ON w.project_id=p.project_id AND w.thread_id=${target}
@@ -292,14 +298,40 @@ const canRecover = Effect.fnUntraced(function* (
             AND json_extract(a.payload_json,'$.target')=w.thread_id
             AND json_extract(a.payload_json,'$.state')='accepted'
             AND json_extract(a.payload_json,'$.revision')<${row.revision}))
-      AND NOT EXISTS (SELECT 1 FROM projection_thread_messages result
-        WHERE result.message_id=${agentPushId(target, request)})
+      AND EXISTS (
+        SELECT 1 FROM orchestration_command_receipts notice
+        JOIN orchestration_command_receipts proof ON proof.result_sequence=notice.result_sequence
+          AND proof.command_id=${stoppedNoticePrefix + push} || ':' || t.turn_id AND proof.aggregate_id=w.thread_id
+          AND proof.status='accepted'
+        JOIN orchestration_events sent ON sent.sequence=notice.result_sequence AND sent.command_id=notice.command_id
+          AND sent.stream_id=m.thread_id AND sent.event_type='thread.message-sent'
+        JOIN projection_thread_messages result ON result.message_id=notice.command_id
+          AND result.thread_id=m.thread_id AND result.text=json_extract(sent.payload_json,'$.text')
+          AND json_extract(result.source_json,'$.threadId')=w.thread_id
+        JOIN orchestration_command_receipts delivery ON delivery.command_id=${agentDeliveryStartId(push)}
+          AND delivery.status='accepted' AND delivery.aggregate_id=m.thread_id
+        JOIN orchestration_events started ON started.sequence=delivery.result_sequence
+          AND started.stream_id=m.thread_id AND started.event_type='thread.turn-start-requested'
+          AND json_extract(started.payload_json,'$.messageId')=result.message_id
+        JOIN projection_turns review ON review.thread_id=m.thread_id AND review.pending_message_id=result.message_id
+          AND review.turn_id IS NOT NULL AND review.state='completed'
+        JOIN projection_thread_sessions recipient ON recipient.thread_id=m.thread_id
+          AND recipient.active_turn_id IS NULL AND recipient.status IN ('ready','idle') AND recipient.last_error IS NULL
+        WHERE notice.command_id=${push} AND notice.status='accepted' AND notice.aggregate_id=m.thread_id
+          AND notice.result_sequence>e.sequence AND delivery.result_sequence>notice.result_sequence
+          AND NOT EXISTS (SELECT 1 FROM projection_turns later WHERE later.thread_id=m.thread_id
+            AND (later.row_id>review.row_id OR later.state IN ('pending','running')))
+          AND NOT EXISTS (SELECT 1 FROM projection_thread_messages action
+            WHERE action.thread_id=m.thread_id AND action.rowid>result.rowid AND action.role='user')
+          AND NOT EXISTS (SELECT 1 FROM orchestration_events action WHERE action.sequence>notice.result_sequence
+            AND ((action.event_type='thread.message-sent' AND json_extract(action.metadata_json,'$.localAgentSender')=m.thread_id)
+              OR (action.event_type='thread.created' AND json_extract(action.payload_json,'$.createdByThreadId')=m.thread_id)))
+      )
       AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id
         AND (v.row_id>t.row_id OR v.state IN ('pending','running')))
       AND NOT EXISTS (SELECT 1 FROM projection_thread_messages a WHERE a.thread_id=w.thread_id
         AND (a.turn_id=t.turn_id AND a.role='assistant' OR a.message_id=${recoveryPrefix + request}))
-      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id IN
-        (${agentStopId(owner, target, request)},${agentPushId(target, request)}))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${agentStopId(owner, target, request)})
       AND NOT EXISTS (SELECT 1 FROM orchestration_events later WHERE later.aggregate_kind='thread'
         AND later.stream_id IN (w.thread_id,m.thread_id,${coordinator}) AND later.sequence>e.sequence
         AND (later.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
@@ -496,6 +528,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               detail: "The original manager placement could not be verified.",
             });
         }
+        if (probe.commandId.startsWith(stoppedNoticePrefix))
+          return yield* new AgentCapacityDeferred({ detail: "Reserved completion notice." });
         const recovery = envelope.interruptedRecovery;
         if (
           recovery ||
@@ -1473,6 +1507,44 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 error: null,
               });
 
+              // A displayed "stopped" label is not proof. Bind the reactor's
+              // empty notice to the exact provider interruption in this commit.
+              // Missing or conflicting evidence still delivers the notice normally.
+              const notice = envelope.emptyStoppedNotice;
+              if (
+                notice &&
+                command.type === "thread.message.user.append" &&
+                command.commandId === agentPushId(notice.worker, notice.request) &&
+                String(command.message.messageId) === String(command.commandId) &&
+                command.message.source?.kind === "agent" &&
+                command.message.source.threadId === notice.worker
+              ) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+                  SELECT ${stoppedNoticePrefix + command.commandId} || ':' || t.turn_id,'thread',t.thread_id,
+                    ${lastSavedEvent.occurredAt},${lastSavedEvent.sequence},'accepted'
+                  FROM projection_turns t JOIN projection_thread_messages original
+                    ON original.thread_id=t.thread_id AND original.message_id=t.pending_message_id
+                  WHERE t.thread_id=${notice.worker} AND t.pending_message_id=${notice.request}
+                    AND json_extract(original.source_json,'$.replyTo')=${command.threadId}
+                    AND t.turn_id IS NOT NULL AND t.state='interrupted' AND t.assistant_message_id IS NULL
+                    AND t.row_id=(SELECT max(row_id) FROM projection_turns WHERE thread_id=t.thread_id)
+                    AND EXISTS (SELECT 1 FROM orchestration_events terminal
+                      JOIN orchestration_command_receipts accepted ON accepted.command_id=terminal.command_id
+                        AND accepted.status='accepted' AND accepted.aggregate_id=t.thread_id
+                      WHERE terminal.aggregate_kind='thread' AND terminal.stream_id=t.thread_id
+                        AND terminal.event_type='thread.session-set'
+                        AND terminal.command_id GLOB 'provider:*:thread-session-set:*'
+                        AND json_extract(terminal.payload_json,'$.session.status')='interrupted'
+                        AND json_extract(terminal.payload_json,'$.session.activeTurnId') IS NULL
+                        AND json_extract(terminal.payload_json,'$.session.updatedAt')=t.completed_at
+                        AND (SELECT json_extract(a.payload_json,'$.session.activeTurnId')
+                          FROM orchestration_events a WHERE a.stream_id=t.thread_id AND a.aggregate_kind='thread'
+                            AND a.event_type='thread.session-set' AND a.sequence<terminal.sequence
+                          ORDER BY a.sequence DESC LIMIT 1)=t.turn_id)
+                  ON CONFLICT(command_id) DO NOTHING`;
+              }
+
               // A shared result_sequence identifies the complete batch, including
               // on retry. INSERT (never upsert) makes a competing claim roll back
               // the entire start, without overwriting a Stop or prior delivery.
@@ -1694,6 +1766,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           release,
           command,
           localAgentSender: options?.localAgentSender,
+          emptyStoppedNotice: options?.emptyStoppedNotice,
           interruptedRecovery: options?.interruptedRecovery,
           managedAnswer: options?.managedAnswer,
           managerPhaseApproval: options?.managerPhaseApproval,

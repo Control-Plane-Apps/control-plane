@@ -848,7 +848,14 @@ export const make = Effect.gen(function* () {
           },
           createdAt,
         },
-        yield* resultPhaseOptions(sql, terminals, owed),
+        result.outcome.kind === "stopped" &&
+          result.text === null &&
+          !questions.length &&
+          !blockedManagerId &&
+          !manager &&
+          target === owed.replyTo
+          ? { emptyStoppedNotice: { worker: agentThreadId, request: requestId } }
+          : yield* resultPhaseOptions(sql, terminals, owed),
       )
       .pipe(
         Effect.catchIf(isOrchestrationCommandRejection, (error) =>
