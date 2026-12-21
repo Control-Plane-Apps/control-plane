@@ -1476,7 +1476,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             });
             if (
               Option.isNone(pending) ||
-              pending.value.messageId !== extractActivityRequestId(activity.payload)
+              String(pending.value.messageId) !== extractActivityRequestId(activity.payload)
             )
               return;
             const session = yield* projectionThreadSessionRepository.getByThreadId({ threadId });
