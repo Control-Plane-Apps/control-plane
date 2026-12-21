@@ -1431,12 +1431,17 @@ it.layer(
           const env = yield* spawnedEnv({
             t3Home: undefined,
             cwd: root,
-            ambient: { CPLANE_HOME: "/home/user/.cplane", T3CODE_HOME: "/home/user/.t3" },
+            ambient: {
+              CP_HOME: "/home/user/.cp",
+              CPLANE_HOME: "/home/user/.cplane",
+              T3CODE_HOME: "/home/user/.t3",
+            },
           });
           assert.equal(env?.T3CODE_HOME, path.join(path.resolve(root), ".cplane"));
           // The child resolves CPLANE_HOME first, so an inherited one would
           // outrank the home chosen here.
           assert.notProperty(env, "CPLANE_HOME");
+          assert.notProperty(env, "CP_HOME");
         }).pipe(Effect.scoped),
       );
 
@@ -1446,10 +1451,15 @@ it.layer(
           const env = yield* spawnedEnv({
             t3Home: undefined,
             cwd: NodeOS.tmpdir(),
-            ambient: { CPLANE_HOME: "/home/user/.cplane", T3CODE_HOME: "/home/user/.t3" },
+            ambient: {
+              CP_HOME: "/home/user/.cp",
+              CPLANE_HOME: "/home/user/.cplane",
+              T3CODE_HOME: "/home/user/.t3",
+            },
           });
           assert.equal(env?.T3CODE_HOME, path.resolve("/home/user/.cplane"));
           assert.notProperty(env, "CPLANE_HOME");
+          assert.notProperty(env, "CP_HOME");
         }),
       );
 

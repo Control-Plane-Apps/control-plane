@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { resolveBaseDir } from "../os-jank.ts";
 import { deriveServerPaths } from "../config.ts";
 import { resolveDatabaseRetentionPolicy } from "../persistence/DatabaseRetentionPolicy.ts";
 import { resolveServerConfig } from "./config.ts";
@@ -608,6 +609,28 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         tailscaleServePort: 443,
       });
     }),
+  );
+
+  it.effect(
+    "prepares the default before writes and keeps CP_HOME above the desktop bootstrap",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const home = NodeOS.homedir();
+        const startup = (env: Record<string, string>, bootstrapHome?: string) =>
+          resolveBaseDir({ prepare: true, bootstrapHome }).pipe(
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          );
+        const implicit = yield* startup({});
+        assert.equal(implicit.baseDir, path.join(home, ".cp"));
+        assert.equal(
+          NodeFS.realpathSync(implicit.baseDir),
+          NodeFS.realpathSync(path.join(home, ".t3")),
+        );
+        const custom = yield* startup({ CP_HOME: "~/custom", T3CODE_HOME: "~/old" }, "~/desktop");
+        assert.equal(custom.baseDir, path.join(home, "custom"));
+        assert.isTrue(custom.explicit);
+      }),
   );
 
   it.effect("ranks --base-dir over CPLANE_HOME over T3CODE_HOME and the bootstrap home", () =>

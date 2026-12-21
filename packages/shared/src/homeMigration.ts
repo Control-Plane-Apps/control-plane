@@ -35,12 +35,20 @@ function directory(name: string) {
   return real;
 }
 
+function linksUnavailable(error: unknown) {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(String(error.code))
+  );
+}
+
 function publish(target: string, name: string) {
   try {
     NodeFS.symlinkSync(target, name, "dir");
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-    if (directory(name) !== target)
+    if (!sameHomeDirectory(directory(name), target))
       throw new Error(`Conflicting home at ${name}`, { cause: error });
   }
 }
@@ -69,10 +77,23 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
   const override = [input.homeDir, ...HOME_ENV_NAMES.map((key) => input.env[key])]
     .map((value) => value?.trim())
     .find(Boolean);
+  const recordPath = NodePath.join(previous, "userdata", "home-migration.json");
   if (override || input.variant === "dev") {
     // An explicit, absent .cp would bypass the old reader's ownership check
     // and allow startup to initialize a second database.
-    if (override && NodePath.resolve(override.replace(/^~(?=[/\\]|$)/, () => parent)) === cp) {
+    const explicit = override && NodePath.resolve(override.replace(/^~(?=[/\\]|$)/, () => parent));
+    if (explicit && sameHomeDirectory(explicit, legacy)) {
+      // A record may redirect an inherited legacy override. Never silently
+      // ignore an unreadable decision and reopen the pre-move database.
+      const raw = probe.readFileString(recordPath);
+      if (raw !== undefined) decodeRecord(raw);
+    }
+    if (
+      explicit &&
+      ((NodePath.basename(explicit) === ".cp" &&
+        sameHomeDirectory(NodePath.dirname(explicit), parent)) ||
+        sameHomeDirectory(explicit, cp))
+    ) {
       const target = directory(cp);
       const compatible = prepareControlPlaneHome({
         homeDirectory: parent,
@@ -112,26 +133,43 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
     existing.set(name, target);
   }
 
-  const recordPath = NodePath.join(previous, "userdata", "home-migration.json");
   const raw = probe.readFileString(recordPath);
   const record = raw === undefined ? undefined : decodeRecord(raw);
+  const cpRoot = existing.get(cp);
+  const ownerAt = (root: string) => {
+    const owner = probe.readFileString(NodePath.join(root, "userdata", "cplane-owner"));
+    return owner === undefined ? undefined : decodeOwner(owner);
+  };
+  const cpOwner = cpRoot ? ownerAt(cpRoot) : undefined;
+  const compatibleChoice = () => {
+    const choice = read();
+    if (
+      cpRoot &&
+      !cpOwner &&
+      (sameHomeDirectory(choice.baseDir, cp) ||
+        sameHomeDirectory(NodePath.join(choice.baseDir, "userdata"), NodePath.join(cp, "userdata")))
+    ) {
+      throw new Error("Cannot verify Control Plane ownership of .cp");
+    }
+    return choice;
+  };
   if (record?.state === "rolled-back" && record.from !== legacy) {
     if (!NodePath.isAbsolute(record.from)) throw new Error("Invalid rollback path");
     directory(NodePath.join(record.from, "userdata"));
-    return read();
+    return compatibleChoice();
   }
-  if (pinned) return read();
+  if (pinned) return compatibleChoice();
   const old = existing.get(legacy);
   const prior = existing.get(previous);
   if (
     old &&
     prior &&
-    old !== prior &&
+    !sameHomeDirectory(old, prior) &&
     !(record && (record.state === "fresh" || record.from === legacy))
   ) {
     throw new Error("Conflicting .t3 and .cplane homes");
   }
-  let source = record?.state === "rolled-back" ? old : (prior ?? old ?? existing.get(cp));
+  const source = record?.state === "rolled-back" ? old : (prior ?? old ?? cpRoot);
   if (!source) {
     if (record) throw new Error("Missing rollback source");
     if (input.mode === "rollback") return read();
@@ -151,33 +189,89 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
       { flag: "wx", mode: 0o600 },
     );
     try {
-      NodeFS.symlinkSync(candidate, previous, "dir");
+      // An old process may already have selected the absent .t3. Claim that
+      // name first so its first mkdir either wins or follows our link.
+      NodeFS.symlinkSync(candidate, legacy, "dir");
     } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      const unsupported = linksUnavailable(error);
+      if (!unsupported && !(error instanceof Error && "code" in error && error.code === "EEXIST"))
+        throw error;
       NodeFS.unlinkSync(owner);
       NodeFS.rmdirSync(data);
       NodeFS.rmdirSync(candidate);
+      if (unsupported) {
+        // Claim the old default before re-reading, just like an older writer.
+        NodeFS.mkdirSync(legacy, { recursive: true, mode: 0o700 });
+      }
       return prepareControlPlaneHome(input);
     }
-    source = candidate;
+    return prepareControlPlaneHome(input);
   }
-  const marker = NodePath.join(source, "userdata", "cplane-owner");
-  const owner = probe.readFileString(marker);
-  if (owner === undefined) throw new Error(`Missing Control Plane owner at ${source}`);
-  decodeOwner(owner);
-  if (existing.has(cp) && existing.get(cp) !== source) throw new Error("Conflicting .cp home");
+  const owner = source === cpRoot ? cpOwner : ownerAt(source);
+  if (cpRoot && !sameHomeDirectory(cpRoot, source)) {
+    if (cpOwner || entry(NodePath.join(cp, "userdata"))) throw new Error("Conflicting .cp home");
+    // A foreign .cp occupies the alias. Never claim it or write into it.
+    return compatibleChoice();
+  }
+  if (!owner) {
+    // Older versions wrote the marker best-effort. Preserve their selection
+    // without claiming an unmarked home or publishing any aliases.
+    if (cpRoot) throw new Error("Missing Control Plane owner at .cp");
+    const choice = compatibleChoice();
+    if (!sameHomeDirectory(choice.baseDir, source)) throw new Error("Missing compatibility path");
+    return choice;
+  }
   if (!prior && entry(NodePath.join(source, "userdata", "home-migration.json"))) {
     throw new Error("Creating .cplane would activate an unexpected migration record");
   }
   if (old || prior || input.mode === "rollback") {
     const choice = read();
-    if (directory(choice.baseDir) !== source) throw new Error("Missing compatibility path");
+    if (!sameHomeDirectory(choice.baseDir, source)) throw new Error("Missing compatibility path");
     if (input.mode === "rollback") return choice;
   }
-  if (!prior) publish(source, previous);
-  if (!old) publish(source, legacy);
-  publish(source, cp);
+  try {
+    // Claim the old writer's default before exposing .cplane to old readers.
+    if (!old) publish(source, legacy);
+    if (!prior) publish(source, previous);
+    if (!cpRoot) publish(source, cp);
+  } catch (error) {
+    if (!linksUnavailable(error)) throw error;
+    const choice = compatibleChoice();
+    if (!sameHomeDirectory(choice.baseDir, source)) throw error;
+    return choice;
+  }
   const choice = read();
-  if (directory(choice.baseDir) !== source) throw new Error("Legacy reader selects another home");
+  if (!sameHomeDirectory(choice.baseDir, source))
+    throw new Error("Legacy reader selects another home");
   return { ...choice, baseDir: cp };
+}
+
+/** Normalize the selected override once, including desktop environment values. */
+export function prepareStartupHome(input: Omit<MigrationInput, "mode">): HomeResolution {
+  const absolute = (value?: string) => {
+    const path = value?.trim();
+    return path
+      ? NodePath.resolve(path.replace(/^~(?=[/\\]|$)/, () => input.homeDirectory))
+      : undefined;
+  };
+  return prepareControlPlaneHome({
+    ...input,
+    homeDir: absolute(input.homeDir),
+    env: {
+      CPLANE_HOME: absolute(input.env.CPLANE_HOME),
+      CP_HOME: absolute(input.env.CP_HOME),
+      T3CODE_HOME: absolute(input.env.T3CODE_HOME),
+    },
+    mode: "migrate",
+  });
+}
+
+/** Keep missing paths comparable while recognizing existing directory aliases. */
+export function sameHomeDirectory(left: string, right: string): boolean {
+  if (NodePath.resolve(left) === NodePath.resolve(right)) return true;
+  const a = NodeFS.statSync(left, { bigint: true, throwIfNoEntry: false });
+  const b = NodeFS.statSync(right, { bigint: true, throwIfNoEntry: false });
+  return (
+    !!a?.isDirectory() && !!b?.isDirectory() && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
+  );
 }

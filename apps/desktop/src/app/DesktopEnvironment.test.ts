@@ -41,6 +41,21 @@ const makeEnvironment = (
   DesktopEnvironment.DesktopEnvironment.pipe(Effect.provide(makeEnvironmentLayer(overrides, env)));
 
 describe("DesktopEnvironment", () => {
+  it.effect("keeps the pre-ready home when the environment changes", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        {
+          preparedHome: { baseDir: "/home/test/.cp", explicit: false, warnings: [] },
+        },
+        { CP_HOME: "/other" },
+      );
+      assert.equal(
+        environment.desktopSettingsPath,
+        "/home/test/.cp/userdata/desktop-settings.json",
+      );
+    }),
+  );
+
   it.effect("derives state paths and development identity inside Effect", () =>
     Effect.gen(function* () {
       const environment = yield* makeEnvironment(

@@ -1,3 +1,6 @@
+import * as NodeOS from "node:os";
+import { prepareStartupHome, sameHomeDirectory } from "@t3tools/shared/homeMigration";
+import packageJson from "../../package.json" with { type: "json" };
 import * as Effect from "effect/Effect";
 import { Command } from "effect/unstable/cli";
 
@@ -17,6 +20,18 @@ export const serviceLauncherCommand = Command.make("__service-launcher").pipe(
   Command.unlisted,
   Command.withHandler(() =>
     Effect.sync(() => {
+      const installed = process.env.T3CODE_HOME?.trim();
+      if (!installed) throw new Error("Missing installed service home (T3CODE_HOME).");
+      const selected = prepareStartupHome({
+        homeDirectory: NodeOS.homedir(),
+        env: process.env,
+        version: packageJson.version,
+      });
+      if (!sameHomeDirectory(installed, selected.baseDir)) {
+        throw new Error(
+          "The installed service and server select different homes. Reinstall the service before starting.",
+        );
+      }
       runServiceLauncher().catch((cause: unknown) => {
         const error = cause instanceof Error ? cause : new Error(String(cause));
         process.stderr.write(`[service-launcher] ${error.message}\n`);

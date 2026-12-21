@@ -16,6 +16,7 @@ import {
 } from "@t3tools/shared/cliRelease";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
+import { sameHomeDirectory } from "@t3tools/shared/homeMigration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -106,7 +107,14 @@ export function launcherOwnsVersionsDir(
   versionsDir: string,
   candidate: string,
 ): boolean {
-  const relative = path.relative(versionsDir, path.resolve(candidate));
+  const target = path.resolve(candidate);
+  // A launcher installed before migration can still spell the same versions
+  // directory through the old home. Only accept the expected version/file depth.
+  const installed = path.dirname(path.dirname(target));
+  const relative = path.relative(
+    sameHomeDirectory(versionsDir, installed) ? installed : versionsDir,
+    target,
+  );
   return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
@@ -404,7 +412,7 @@ const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   // install on this machine and restarting it would take that server down.
   const servesThisHome =
     status.installedBaseDir !== undefined &&
-    path.resolve(status.installedBaseDir) === path.resolve(input.baseDir);
+    sameHomeDirectory(status.installedBaseDir, input.baseDir);
   const serviceInstalled = status.supported && status.installed && servesThisHome;
   const foreground = yield* findForegroundServer({
     serverRuntimeStatePath: input.serverRuntimeStatePath,

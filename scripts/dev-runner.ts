@@ -332,6 +332,7 @@ export function createDevRunnerEnv({
     // The child gets the chosen home as T3CODE_HOME only. An inherited
     // CPLANE_HOME would outrank it there and put dev state on a real home.
     delete output.CPLANE_HOME;
+    delete output.CP_HOME;
 
     // A dev-runner server is never launcher-managed. When the shell that runs
     // this script was itself spawned by the machine's managed t3 service (an
@@ -717,6 +718,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
       (input.t3Home?.trim() || undefined) ??
       worktreeHome ??
       (hostEnvironment.CPLANE_HOME?.trim() || undefined) ??
+      (hostEnvironment.CP_HOME?.trim() || undefined) ??
       (hostEnvironment.T3CODE_HOME?.trim() || undefined);
     const env = yield* createDevRunnerEnv({
       mode: input.mode,
