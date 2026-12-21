@@ -519,8 +519,11 @@ const checkDelivery = (scenario: "lost" | "rotation" | "first" | "stop" | "archi
     );
     assert.deepStrictEqual(recovered, history);
   }).pipe(
-    Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "later-ack-" })),
-    Effect.provide(NodeServices.layer),
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "later-ack-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
   );
 };
 it.effect(

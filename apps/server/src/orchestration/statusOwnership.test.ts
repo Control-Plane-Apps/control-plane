@@ -106,8 +106,9 @@ it.effect(
       expect(yield* read).toBeNull();
       expect(verify).not.toHaveBeenCalled();
     }).pipe(
-      Effect.provide(store),
-      Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+      Effect.provide(
+        store.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      ),
     );
   },
 );
@@ -157,5 +158,9 @@ it.effect("runs peer verifications concurrently across bound workers", () => {
 
     const result = yield* Fiber.join(fiber);
     expect(result.map((row) => row.statusOwnerId)).toEqual([null, owner, owner, owner]);
-  }).pipe(Effect.provide(store), Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+  }).pipe(
+    Effect.provide(
+      store.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    ),
+  );
 });

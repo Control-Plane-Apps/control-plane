@@ -738,8 +738,7 @@ for (const { manager, answered } of [
         }).pipe(Effect.scoped, Effect.provide(services));
       }).pipe(
         Effect.ensuring(Effect.sync(() => clearAssistantRuntime(COORDINATOR))),
-        Effect.provide(directoryLayer),
-        Effect.provide(EngineLayer),
+        Effect.provide(directoryLayer.pipe(Layer.provideMerge(EngineLayer))),
       ),
   );
 }

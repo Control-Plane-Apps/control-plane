@@ -390,7 +390,11 @@ it.effect("repeated reconnects deliver one pending question only to the requesti
     }).pipe(Effect.scoped, Effect.provide(services));
   }).pipe(
     Effect.ensuring(Effect.sync(() => clearAssistantRuntime(COORDINATOR))),
-    Effect.provide(ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer))),
-    Effect.provide(EngineLayer),
+    Effect.provide(
+      ProviderSessionDirectoryLive.pipe(
+        Layer.provide(ProviderSessionRuntime.layer),
+        Layer.provideMerge(EngineLayer),
+      ),
+    ),
   ),
 );

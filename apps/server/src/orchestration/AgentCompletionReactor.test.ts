@@ -3563,7 +3563,7 @@ describe("Causal agent replies", () => {
           yield* send.pipe(Effect.flip);
           assert.deepStrictEqual(yield* f.userMessages(asker), before);
         }
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
     );
   }
 
@@ -3584,7 +3584,7 @@ describe("Causal agent replies", () => {
       assert.lengthOf(yield* f.userMessages(COORDINATOR), 1);
       yield* f.send(f.worker, f.other, "Independent");
       assert.lengthOf(yield* f.userMessages(f.other), 1);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("preserves the return edge for every worker in a batch", () =>
@@ -3602,7 +3602,7 @@ describe("Causal agent replies", () => {
         assert.strictEqual(error._tag, "ThreadSendFailedError");
         assert.lengthOf(yield* f.userMessages(worker), 1);
       }
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("does not use a prior human or pending human as permission during adoption", () =>
@@ -3623,7 +3623,7 @@ describe("Causal agent replies", () => {
       yield* f.beginTurn(COORDINATOR, T("incoming-human"));
       yield* f.send(COORDINATOR, f.worker, "Repeat");
       assert.lengthOf(yield* f.userMessages(f.worker), 2);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -3673,7 +3673,7 @@ describe("Causal agent replies", () => {
         assert.lengthOf(yield* f.userMessages(f.worker), 2);
         assert.lengthOf(yield* f.userMessages(f.other), 2);
         assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -3705,7 +3705,7 @@ describe("Causal agent replies", () => {
         yield* f.beginTurn(f.worker, T("answer"));
         yield* f.peer(f.worker, COORDINATOR, "Bounce").pipe(Effect.flip);
         assert.lengthOf(yield* f.activities(f.worker, "agent-reply.cycle"), 1);
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("holds unattributed machine IDs until an adopted human request", () =>
@@ -3722,7 +3722,7 @@ describe("Causal agent replies", () => {
       yield* f.human(COORDINATOR);
       yield* f.send(COORDINATOR, f.worker, "Independent");
       assert.lengthOf(yield* f.userMessages(f.worker), 1);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -3787,9 +3787,12 @@ describe("Causal agent replies", () => {
           yield* f.endTurn(f.worker, turn, "Thanks");
         }
       }).pipe(
-        Effect.provide(reach.layer),
-        Effect.provide(RemoteAgentsLocalOnly),
-        Effect.provide(EngineLayer),
+        Effect.provide(
+          reach.layer.pipe(
+            Layer.provideMerge(RemoteAgentsLocalOnly),
+            Layer.provideMerge(EngineLayer),
+          ),
+        ),
       );
     },
   );
@@ -3835,9 +3838,12 @@ describe("Causal agent replies", () => {
       assert.isEmpty(Option.getOrThrow(yield* store.get(linked)).queuedSends);
     }).pipe(
       Effect.provide(
-        RemoteAgentsLive.pipe(Layer.provide(machine), Layer.provideMerge(MemoryRemoteAgentStore)),
+        RemoteAgentsLive.pipe(
+          Layer.provide(machine),
+          Layer.provideMerge(MemoryRemoteAgentStore),
+          Layer.provideMerge(EngineLayer),
+        ),
       ),
-      Effect.provide(EngineLayer),
     );
   });
 
@@ -4153,9 +4159,9 @@ describe("Causal agent replies", () => {
             RemoteAgentsLive.pipe(
               Layer.provide(machine),
               Layer.provideMerge(MemoryRemoteAgentStore),
+              Layer.provideMerge(EngineLayer),
             ),
           ),
-          Effect.provide(EngineLayer),
         );
       },
     );
@@ -4214,7 +4220,7 @@ describe("Causal agent replies", () => {
       }
       assert.deepStrictEqual(paths, [[COORDINATOR, linked, COORDINATOR]]);
       assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 4);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("retains the last adopted result without an active turn until a fresh human turn", () =>
@@ -4235,7 +4241,7 @@ describe("Causal agent replies", () => {
       yield* f.finishTurn(COORDINATOR, T("fresh-human"), "OK");
       yield* f.send(COORDINATOR, f.worker, "Repeat");
       assert.lengthOf(yield* f.userMessages(f.worker), 2);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("keeps an unprompted manager continuation attached to a result without progress", () =>
@@ -4248,7 +4254,7 @@ describe("Causal agent replies", () => {
       yield* f.beginTurn(COORDINATOR, T("continued"));
       yield* f.send(COORDINATOR, f.worker, "Review").pipe(Effect.flip);
       assert.lengthOf(yield* f.userMessages(f.worker), 1);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("a push-shaped trigger with no owned worker request cannot reset a repeated edge", () =>
@@ -4263,7 +4269,7 @@ describe("Causal agent replies", () => {
       const error = yield* f.send(COORDINATOR, f.worker, "Retry").pipe(Effect.flip);
       assert.strictEqual(error._tag, "ThreadSendFailedError");
       assert.isEmpty(yield* f.userMessages(f.worker));
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -4289,7 +4295,7 @@ describe("Causal agent replies", () => {
             yield* f.send(COORDINATOR, other, "Independent.");
           }),
         );
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("allows the original manager to revise after an unprompted continuation result", () =>
@@ -4318,7 +4324,7 @@ describe("Causal agent replies", () => {
           assert.strictEqual((yield* f.userMessages(worker)).at(-1)?.text, "Revise pricing");
         }),
       );
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("rejects an inherited cycle on a rerouted continuation after a later assignment", () =>
@@ -4350,7 +4356,7 @@ describe("Causal agent replies", () => {
       const error = yield* f.send(COORDINATOR, worker, "Again").pipe(Effect.flip);
       assert.strictEqual(error._tag, "ThreadSendFailedError");
       assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect("allows one productive revision and keeps the entire earlier clarification path", () =>
@@ -4386,7 +4392,7 @@ describe("Causal agent replies", () => {
       yield* f.beginTurn(COORDINATOR, T("no-new-edit"));
       yield* f.send(COORDINATOR, worker, "Revise.").pipe(Effect.flip);
       assert.lengthOf(yield* f.userMessages(worker), 3);
-    }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -4419,7 +4425,7 @@ describe("Causal agent replies", () => {
         yield* f.beginTurn(COORDINATOR, T("human"));
         yield* f.send(COORDINATOR, worker, "Revise");
         assert.lengthOf(yield* f.userMessages(worker), 11);
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -4461,7 +4467,7 @@ describe("Causal agent replies", () => {
             assert.strictEqual((yield* f.userMessages(COORDINATOR)).at(-1)?.text, "Return again");
           }),
         );
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -4482,6 +4488,6 @@ describe("Causal agent replies", () => {
         assert.lengthOf(yield* f.userMessages(worker), 1);
         yield* f.send(COORDINATOR, other, "Four");
         assert.lengthOf(yield* f.userMessages(other), 2);
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly), Effect.provide(EngineLayer)),
+      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 });

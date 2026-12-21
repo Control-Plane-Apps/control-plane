@@ -495,8 +495,11 @@ for (const fault of ["failure", "timeout", "live", "withdrawal"] as const) {
         restored = true;
         yield* reopen.pipe(Effect.provide(runtime), Effect.scoped, Effect.ensuring(clear));
       }).pipe(
-        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "exhausted-registry-" })),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "exhausted-registry-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
       );
     },
   );

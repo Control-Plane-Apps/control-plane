@@ -306,8 +306,11 @@ it.effect(
       const sequence = yield* open(true);
       assert.strictEqual(yield* open(false), sequence);
     }).pipe(
-      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "first-ack-reopen-" })),
-      Effect.provide(NodeServices.layer),
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "first-ack-reopen-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
     );
   },
 );

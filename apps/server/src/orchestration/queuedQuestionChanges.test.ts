@@ -407,8 +407,7 @@ for (const change of [
       }).pipe(Effect.scoped, Effect.provide(services));
     }).pipe(
       Effect.ensuring(Effect.sync(() => clearAssistantRuntime(COORDINATOR))),
-      Effect.provide(Layer.merge(EngineLayer, directoryLayer)),
-      Effect.provide(Database),
+      Effect.provide(Layer.merge(EngineLayer, directoryLayer).pipe(Layer.provideMerge(Database))),
     ),
   );
 }
