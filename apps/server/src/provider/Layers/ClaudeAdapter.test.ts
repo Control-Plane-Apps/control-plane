@@ -371,6 +371,37 @@ const sendCompletedClaudeTurn = (
   });
 
 describe("ClaudeAdapterLive", () => {
+  it.effect("refuses required Claude models before queuing any SDK input", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const model = "claude-opus-5-6";
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), model),
+        runtimeMode: "full-access",
+      });
+      for (const required of [model, "changed-model"]) {
+        const failure = yield* Effect.flip(
+          adapter.sendTurn(
+            { threadId: THREAD_ID, input: "blocked", attachments: [] },
+            undefined,
+            required,
+          ),
+        );
+        assert.instanceOf(failure, ProviderAdapterValidationError);
+      }
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "ordinary", attachments: [] });
+      assert.equal(
+        yield* Effect.promise(() => readFirstPromptText(harness.getLastCreateQueryInput())),
+        "ordinary",
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
   it.effect("returns validation error for non-claude provider on startSession", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

@@ -1975,6 +1975,105 @@ describe("RemoteAgentBridge delivery", () => {
     }),
   );
 
+  for (const scenario of [
+    "Office-1",
+    "Office-2",
+    "stale",
+    "sender",
+    "duplicate",
+    "ambiguous",
+    "uncertain",
+    "error",
+    "turn",
+    "model",
+    "missing",
+    "replacement",
+  ] as const) {
+    it.effect(`checks assigned refusal before resolving a starting peer: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const requiredModel = "claude-opus-5-6";
+        const id = request().messageId;
+        const accepted = scenario.startsWith("Office");
+        const queuedSends =
+          scenario === "Office-2"
+            ? [
+                {
+                  messageId: "cp-remote-send:remote-1:later",
+                  text: "Later",
+                  replyTo: COORDINATOR,
+                  queuedAt: TEST_NOW,
+                },
+              ]
+            : [];
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            yield* seed(
+              h,
+              {
+                requiredModel,
+                queuedSends,
+                ...(queuedSends.length ? { waitId: "01234567-89ab-cdef-0123-456789abcdef" } : {}),
+                machineId: scenario === "Office-1" ? "office-1" : "office-2",
+                machineLabel: scenario === "Office-1" ? "Office-1" : "Office-2",
+              },
+              {
+                session: {
+                  threadId: ThreadId.make("remote-1"),
+                  status: scenario === "error" ? "error" : "starting",
+                  providerName: "claudeAgent",
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              },
+            );
+            const failure = {
+              kind: "provider.turn.start.failed",
+              turnId: null,
+              payload: {
+                requestId: scenario === "stale" ? "older" : id,
+                ...(scenario === "uncertain" ? { resultDelivery: "uncertain" } : {}),
+                refusedBeforeSend: scenario !== "ambiguous" && scenario !== "error",
+                detail: "No model proof",
+              },
+            };
+            h.detail.missing = scenario === "missing";
+            h.peer.details.set("remote-1", {
+              ...(scenario === "replacement" ? { createdAt: "2026-01-01T10:00:00.000Z" } : {}),
+              messages: [
+                {
+                  id,
+                  role: "user",
+                  text: "work",
+                  turnId: scenario === "turn" ? "started" : null,
+                  source: {
+                    kind: "agent",
+                    threadId: scenario === "sender" ? "other" : "coordinator",
+                    requiredModel: scenario === "model" ? "wrong" : requiredModel,
+                  },
+                },
+              ] as never,
+              activities: (scenario === "duplicate" ? [failure, failure] : [failure]) as never,
+            });
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(saved.inFlight?.messageId).toBe(accepted ? undefined : id);
+            expect(saved.failedStartRequestId).toBe(accepted ? id : undefined);
+            if (accepted) expect(saved.lastPhase).toBe("failed");
+            expect(saved.queuedSends).toEqual(queuedSends);
+          }),
+        );
+        expect(h.pushes()).toHaveLength(accepted ? 1 : 0);
+        expect(h.peer.commands).toHaveLength(0);
+      }),
+    );
+  }
+
   for (const failing of [false, true]) {
     it.effect(`reports a failed start using ${failing ? "the shell error" : "peer detail"}`, () =>
       Effect.gen(function* () {

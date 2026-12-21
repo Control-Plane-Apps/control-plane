@@ -107,6 +107,7 @@ export class ProviderWorkspaceMissingError extends Schema.TaggedError<ProviderWo
 export class ProviderValidationError extends Schema.TaggedError<ProviderValidationError>()(
   "ProviderValidationError",
   {
+    modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
     operation: Schema.String,
     issue: Schema.String,
     cause: Schema.optional(Schema.Defect()),

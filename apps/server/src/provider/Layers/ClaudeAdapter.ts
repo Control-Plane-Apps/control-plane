@@ -5353,7 +5353,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
-  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
+  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (
+    input,
+    ...guards
+  ) {
+    // SDK init and SessionStart do not guarantee session-bound model proof
+    // before prompt consumption. setModel only acknowledges a selection.
+    const [, requiredModel] = guards;
+    if (requiredModel !== undefined)
+      return yield* new ProviderAdapterValidationError({
+        provider: PROVIDER,
+        operation: "sendTurn",
+        issue: "Claude cannot verify the required model before SDK input.",
+      });
     const context = yield* requireSession(input.threadId);
     const modelCatalog = yield* modelCatalogEffect;
     const selectedModel =

@@ -261,7 +261,14 @@ the message queued under the original command ID for reconciliation.
 
 **RemoteAgentBridge.** One poll per machine with open records (every 3 seconds, jittered), reading
 the shell snapshot, which carries each thread's `latestTurn`, `session`, pending flags and
-`latestUserMessageAt`. Thread detail is fetched only when a record's state changes or for a read.
+`latestUserMessageAt`. For model-bound requests without a new turn, the bridge also checks
+the newest detail page for an explicit failure before dispatch. A session can return to
+`starting` after that failure. Only a matching request, sender, placement and model with
+no conflicting turn evidence can close the request. A transport error leaves delivery unknown.
+
+Claude SDK initialization and model selection do not prove the active session's exact model
+both before dispatch and when the SDK consumes input. Required-model Claude assignments
+therefore fail before input, including on resume. Ordinary Claude turns are unaffected.
 
 - **A request is done** (`judgeRequest`) when the session is not busy and either
   (a) the peer's `latestTurn` differs from the `baselineTurnId` recorded before the send and is

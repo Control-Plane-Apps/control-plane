@@ -1873,10 +1873,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   (input.modelSelection.instanceId !== routed.instanceId ||
                     input.modelSelection.model !== required))
               )
-                return yield* toValidationError(
-                  "ProviderService.sendTurn",
-                  `Assignment requires ${required}. ${routed.adapter.provider} ${actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model"}. No work was sent.`,
-                );
+                return yield* new ProviderValidationError({
+                  modelRefusedBeforeSend: true,
+                  operation: "ProviderService.sendTurn",
+                  issue: `Assignment requires ${required}. ${routed.adapter.provider} ${actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model"}. No work was sent.`,
+                });
             }
             const turn = yield* guard?.requiredModel !== undefined
               ? routed.adapter.sendTurn(input, guard.phaseAuthorized, guard.requiredModel)

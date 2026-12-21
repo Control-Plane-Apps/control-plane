@@ -85,6 +85,7 @@ import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterValidationError,
+  ProviderValidationError,
   ProviderWorkspaceMissingError,
 } from "../../provider/Errors.ts";
 import type { ProviderServiceError } from "../../provider/Errors.ts";
@@ -140,6 +141,7 @@ import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
+const isProviderValidationError = Schema.is(ProviderValidationError);
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
 const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const isProviderWorkspaceMissingError = Schema.is(ProviderWorkspaceMissingError);
@@ -366,6 +368,7 @@ const make = Effect.gen(function* () {
     readonly resultDelivery?: "registry-deferred" | "uncertain";
     readonly requestId?: string;
     readonly deliveryHeld?: boolean;
+    readonly refusedBeforeSend?: boolean;
   }) =>
     Effect.all({
       commandId: serverCommandId("provider-failure-activity"),
@@ -383,6 +386,7 @@ const make = Effect.gen(function* () {
             summary: input.summary,
             payload: {
               detail: input.detail,
+              ...(input.refusedBeforeSend ? { refusedBeforeSend: true } : {}),
               ...(input.deliveryHeld ? { deliveryHeld: true } : {}),
               ...(input.resultDelivery ? { resultDelivery: input.resultDelivery } : {}),
               ...(input.requestId ? { requestId: input.requestId } : {}),
@@ -2206,6 +2210,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const { message, hasOtherUserMessages, handoffTranscript } = turnStart.value;
+    let refusedBeforeSend = false;
     let resultDelivery: "registry-deferred" | "uncertain" | undefined;
     const appendTurnStartFailure = (summary: string, detail: string, deliveryHeld = false) =>
       appendProviderFailureActivity({
@@ -2214,6 +2219,7 @@ const make = Effect.gen(function* () {
         summary,
         detail,
         deliveryHeld,
+        refusedBeforeSend,
         turnId: null,
         createdAt: event.payload.createdAt,
         ...(resultDelivery ? { resultDelivery } : {}),
@@ -2254,6 +2260,14 @@ const make = Effect.gen(function* () {
       if (Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
+      const only = cause.reasons.length === 1 ? cause.reasons[0] : undefined;
+      if (
+        only &&
+        Cause.isFailReason(only) &&
+        isProviderValidationError(only.error) &&
+        only.error.modelRefusedBeforeSend
+      )
+        refusedBeforeSend = true;
       const detail = formatFailureDetail(cause);
       // Failure of an answer to T1 must never fail a newer T2.
       if (answerTurnId)
@@ -2610,6 +2624,9 @@ const make = Effect.gen(function* () {
         ) {
           resultDelivery = "registry-deferred";
         }
+        // Building the request failed before sendTurn could run. Never infer
+        // non-delivery from a transport error after entering the adapter.
+        refusedBeforeSend = requiredModel !== undefined && !linked && !answerTurnId;
         return handleTurnStartFailure(cause).pipe(Effect.as(Option.none()));
       }),
     );
