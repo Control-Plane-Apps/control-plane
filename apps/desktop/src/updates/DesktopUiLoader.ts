@@ -44,6 +44,9 @@ export interface UiFiles {
 /** Captures the Effect file services for the Promise-based IPC callers. */
 export const uiFiles = Effect.all({ fs: FileSystem.FileSystem, path: Path.Path });
 
+/** The Promise-based loader the protocol handler and window IPC share. */
+export type UiLoader = Awaited<ReturnType<typeof createUiLoader>>;
+
 // Only successful trials replace the startup selection. Keep the high-water
 // mark on rollback so polling the same bad release cannot restart a trial.
 export const openUiLoader = Effect.fn("desktop.ui.openUiLoader")(function* (

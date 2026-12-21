@@ -2,8 +2,15 @@ import * as NodeSqlite from "node:sqlite";
 // node scripts/stage-desktop-ui.mjs BUNDLE DESKTOP_UI_ROOT VERSION PUBLIC_KEY
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
 import { openSignedUi } from "../apps/desktop/src/updates/DesktopUiSignature.ts";
 import * as NodeURL from "node:url";
+
+// The loader keeps the Node file services it captured, so it stays usable as a
+// Promise API after the Effect that opened it has finished.
+const openLoader = (root, version, pin) =>
+  Effect.runPromise(openSignedUi({ root, version }, pin).pipe(Effect.provide(NodeServices.layer)));
 
 export async function stageDesktopUi(source, root, version, pin) {
   const { revision } = JSON.parse(
@@ -22,10 +29,10 @@ export async function stageDesktopUi(source, root, version, pin) {
       await NodeFSP.cp(source, bundle, { recursive: true });
       const pointer = NodePath.join(scratch, "candidate.json");
       await NodeFSP.writeFile(pointer, JSON.stringify({ revision }));
-      const trial = await openSignedUi({ root: scratch, version }, pin);
+      const trial = await openLoader(scratch, version, pin);
       const ui = await trial?.candidate();
       if (!ui) throw Error("Invalid UI bundle");
-      const loader = await openSignedUi({ root, version }, pin);
+      const loader = await openLoader(root, version, pin);
       const pending = await loader?.candidate();
       if (
         !loader ||
