@@ -100,6 +100,8 @@ interface HarnessOptions {
   readonly queuedReply?: Effect.Effect<void>;
   readonly registry?: { readonly store: RemoteAgentStoreShape; readonly sql: SqlClient.SqlClient };
   readonly replayPush?: boolean;
+  /** While it returns true, reading an event fails as a transient store error would. */
+  readonly failEventReads?: () => boolean;
   readonly refuseStep?: "thread.session.stop" | "thread.archive";
   readonly loseFirstStopReply?: boolean;
   readonly settleReply?: Effect.Effect<void, PeerError>;
@@ -228,6 +230,7 @@ const harness = (options: HarnessOptions = {}) => {
           ),
         ),
       readEvents: (after) => {
+        if (options.failEventReads?.()) return Stream.fail(new Error("event store busy") as never);
         const command = appended[after];
         if (command?.type !== "thread.message.user.append") return Stream.empty;
         return Stream.succeed({
@@ -1307,16 +1310,22 @@ describe("RemoteAgentBridge delivery", () => {
       }),
   );
 
-  for (const placement of ["this", "earlier"] as const) {
+  // Local server times relative to this record's local creation (TEST_NOW).
+  const legacyLandedAt = {
+    later: "1970-01-01T00:01:00.000Z",
+    equal: TEST_NOW,
+    earlier: "1969-12-31T23:59:00.000Z",
+  } as const;
+  for (const placement of ["later", "equal", "earlier"] as const) {
     it.effect(
-      `uses a pre-upgrade unverified notice's receipt only for this placement: ${placement}`,
+      `uses a pre-upgrade unverified notice's receipt only when it lands after this placement: ${placement}`,
       () =>
         Effect.gen(function* () {
           const store = yield* RemoteAgentStore;
           const sql = yield* SqlClient.SqlClient;
           const h = harness({ replayPush: true, registry: { store, sql } });
           const legacyId = `cp-push:remote-1:${request().messageId}:unverified`;
-          const landedAt = placement === "this" ? TEST_NOW : "1969-12-31T23:59:00.000Z";
+          const landedAt = legacyLandedAt[placement];
           // 0.0.135 appended the notice under its old id, then crashed before the record update.
           h.appended.push({
             type: "thread.message.user.append",
@@ -1344,9 +1353,9 @@ describe("RemoteAgentBridge delivery", () => {
             }),
           );
           // A proven notice is acknowledged without a second delivery. An earlier
-          // placement's notice proves nothing here, so this result is appended.
+          // or same-instant notice proves nothing here, so this result is appended.
           expect(h.pushes().map((push) => push.commandId)).toEqual(
-            placement === "this" ? [legacyId] : [legacyId, unverifiedPushId],
+            placement === "later" ? [legacyId] : [legacyId, unverifiedPushId],
           );
         }).pipe(
           Effect.provide(
@@ -1357,6 +1366,126 @@ describe("RemoteAgentBridge delivery", () => {
         ),
     );
   }
+
+  const legacyLayers = Layer.mergeAll(MemoryRemoteAgentStore, SqlitePersistenceMemory).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+  // 0.0.135 appended a notice under its placement-free id, then crashed before the record update.
+  const seedLegacyNotice = (
+    h: ReturnType<typeof harness>,
+    sql: SqlClient.SqlClient,
+    legacyId: string,
+    landedAt: string,
+  ) =>
+    Effect.gen(function* () {
+      h.appended.push({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(legacyId),
+        threadId: ThreadId.make(request().replyTo),
+        message: {
+          messageId: MessageId.make(legacyId),
+          text: "Pricing (on Mac Mini): failed.",
+          attachments: [],
+          source: { kind: "agent", threadId: ThreadId.make("remote-1") },
+        },
+        createdAt: landedAt,
+      } as OrchestrationCommand);
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error)
+        VALUES (${legacyId}, 'thread', ${request().replyTo}, ${landedAt}, ${h.appended.length}, 'accepted', NULL)
+      `;
+    });
+
+  it.effect("defers an unverified notice while the legacy receipt query fails", () =>
+    Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      const sql = yield* SqlClient.SqlClient;
+      const h = harness({ replayPush: true, registry: { store, sql } });
+      const legacyId = `cp-push:remote-1:${request().messageId}:unverified`;
+      yield* seedLegacyNotice(h, sql, legacyId, legacyLandedAt.later);
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+          // A temporary failure is not absence: nothing is sent and the request stays.
+          yield* sql`ALTER TABLE orchestration_command_receipts RENAME TO receipts_offline`;
+          yield* waitOutUnverified(bridge);
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(request());
+          expect(h.pushes().map((push) => push.commandId)).toEqual([legacyId]);
+        }),
+      );
+      expect(h.pushes().map((push) => push.commandId)).toEqual([legacyId]);
+    }).pipe(Effect.provide(legacyLayers)),
+  );
+
+  for (const lookup of ["healthy", "failing"] as const) {
+    it.effect(
+      `acknowledges a pre-upgrade lost notice once its receipt is readable: ${lookup}`,
+      () =>
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const sql = yield* SqlClient.SqlClient;
+          let failing = lookup === "failing";
+          const h = harness({
+            replayPush: true,
+            registry: { store, sql },
+            failEventReads: () => failing,
+          });
+          const legacyId = `cp-push:remote-1:${request().messageId}:lost`;
+          yield* seedLegacyNotice(h, sql, legacyId, legacyLandedAt.later);
+          yield* h.run(
+            Effect.gen(function* () {
+              const bridge = yield* RemoteAgentBridge;
+              yield* seed(h, {});
+              h.peer.threads.delete("remote-1");
+              if (failing) {
+                yield* bridge.pollOnce;
+                // Not marked lost and nothing sent while the receipt cannot be read.
+                expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+                  state: "open",
+                  inFlight: request(),
+                });
+                expect(h.pushes().map((push) => push.commandId)).toEqual([legacyId]);
+                failing = false;
+              }
+              yield* bridge.pollOnce;
+              expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+                state: "lost",
+                inFlight: null,
+              });
+            }),
+          );
+          expect(h.pushes().map((push) => push.commandId)).toEqual([legacyId]);
+        }).pipe(Effect.provide(legacyLayers)),
+    );
+  }
+
+  it.effect("does not tie a pre-upgrade thread receipt to a moved placement", () =>
+    Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      const sql = yield* SqlClient.SqlClient;
+      const h = harness({ replayPush: true, registry: { store, sql } });
+      const legacyId = `cp-push:remote-1:${request().messageId}:lost`;
+      // The destination's clock is far behind; its time cannot place a local receipt.
+      const moved = "1969-12-31T00:00:00.000Z";
+      yield* seedLegacyNotice(h, sql, legacyId, legacyLandedAt.later);
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(h, {});
+          yield* store.put(makeRecord({ inFlight: request(), peerCreatedAt: moved }));
+          h.peer.threads.delete("remote-1");
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).state).toBe("lost");
+        }),
+      );
+      expect(h.pushes().map((push) => push.commandId)).toEqual([
+        legacyId,
+        `cp-push:remote-1:${request().messageId}:mini@${moved}:lost`,
+      ]);
+    }).pipe(Effect.provide(legacyLayers)),
+  );
 
   for (const placement of ["this", "earlier"] as const) {
     it.effect(

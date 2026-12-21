@@ -277,8 +277,12 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
    * update leaves the request in flight. Reuse the old id only when a durable
    * receipt proves the notice landed for this placement: the manager registry
    * recorded it against this child placement, or the target thread's accepted
-   * append came from this agent after this placement began. Otherwise the new
-   * id appends, so an unproven old notice never counts as this result.
+   * append came from this agent strictly after this record was created here.
+   * Both times are this server's clock. A moved placement's start is the
+   * destination's clock, so an old thread receipt cannot be tied to it, and an
+   * equal time is ambiguous. Neither counts: the new id appends instead.
+   * A failed lookup is `unknown`, never `absent`: the caller defers and the
+   * next poll looks again, so a temporary error cannot send a second notice.
    */
   const legacyNoticeLanded = Effect.fn("RemoteAgentBridge.legacyNoticeLanded")(function* (
     record: RemoteAgentRecord,
@@ -286,31 +290,39 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     legacyId: string,
   ) {
     if (resolved.manager) {
-      const manager = Option.getOrNull(yield* store.get(resolved.manager.threadId));
-      const placement = manager?.resultPlacements?.[legacyId];
-      return (
-        manager?.resultReceipts?.includes(legacyId) === true &&
+      const found = yield* store.get(resolved.manager.threadId).pipe(
+        Effect.map(Option.getOrNull),
+        Effect.map((manager) => ({ manager })),
+        Effect.orElseSucceed(() => null),
+      );
+      if (!found) return "unknown" as const;
+      const placement = found.manager?.resultPlacements?.[legacyId];
+      return found.manager?.resultReceipts?.includes(legacyId) === true &&
         placement !== undefined &&
         placement.threadId === record.threadId &&
         placement.machineId === record.machineId &&
         placement.peerProjectId === record.peerProjectId &&
         placement.createdAt === record.createdAt &&
         placement.peerCreatedAt === peerCreatedAt(record)
-      );
+        ? ("landed" as const)
+        : ("absent" as const);
     }
-    if (!sql) return false;
+    if (!sql) return "absent" as const;
     const rows = yield* sql<{ readonly sequence: number }>`
       SELECT result_sequence AS sequence FROM orchestration_command_receipts
       WHERE command_id = ${legacyId} AND status = 'accepted'
-    `.pipe(Effect.orElseSucceed(() => []));
+    `.pipe(Effect.orElseSucceed(() => null));
+    if (rows === null) return "unknown" as const;
     const sequence = rows[0]?.sequence;
-    if (typeof sequence !== "number") return false;
-    const event = Option.getOrNull(
-      yield* engine.readEvents(sequence - 1, 1).pipe(
-        Stream.runHead,
-        Effect.orElseSucceed(() => Option.none()),
-      ),
+    if (typeof sequence !== "number") return "absent" as const;
+    const read = yield* engine.readEvents(sequence - 1, 1).pipe(
+      Stream.runHead,
+      Effect.map((event) => ({ event: Option.getOrNull(event) })),
+      Effect.orElseSucceed(() => null),
     );
+    // A failed read is not proof of absence. A missing event proves nothing landed here.
+    if (read === null) return "unknown" as const;
+    const event = read.event;
     if (
       event?.type !== "thread.message-sent" ||
       event.sequence !== sequence ||
@@ -319,14 +331,20 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       event.payload.messageId !== legacyId ||
       event.payload.role !== "user"
     )
-      return false;
+      return "absent" as const;
     const source = event.payload.source;
-    return (
-      source?.kind === "agent" &&
+    const moved = record.peerCreatedAt !== undefined && record.peerCreatedAt !== record.createdAt;
+    const at = Date.parse(event.occurredAt);
+    const start = Date.parse(record.createdAt);
+    return source?.kind === "agent" &&
       source.threadId === record.threadId &&
       !source.linkedResult &&
-      Date.parse(event.occurredAt) >= Date.parse(peerCreatedAt(record))
-    );
+      !moved &&
+      Number.isFinite(at) &&
+      Number.isFinite(start) &&
+      at > start
+      ? ("landed" as const)
+      : ("absent" as const);
   });
 
   const deliver = Effect.fn("RemoteAgentBridge.deliver")(function* (
@@ -345,10 +363,20 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     // same append can then acknowledge it instead of holding the queue forever.
     // The suffix stays last: callers recognize these ids by it.
     const legacyId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
+    const legacy = idSuffix ? yield* legacyNoticeLanded(record, resolved, legacyId) : null;
+    // Unknown is not absent. Send nothing; the request stays in flight and the
+    // next poll looks again.
+    if (legacy === "unknown") {
+      yield* Effect.logWarning("legacy agent notice lookup failed, deferring", {
+        agentThreadId: record.threadId,
+        legacyId,
+      });
+      return false;
+    }
     const pushId =
-      idSuffix && !(yield* legacyNoticeLanded(record, resolved, legacyId))
+      legacy === "absent"
         ? `${agentPushId(record.threadId, request.messageId)}:${record.machineId}@${peerCreatedAt(record)}${idSuffix}`
-        : idSuffix
+        : legacy === "landed"
           ? legacyId
           : agentPushId(record.threadId, request.messageId);
     if (resolved.manager && !managerResultBlocked(resolved.manager, pushId)) {
