@@ -2222,6 +2222,11 @@ const make = Effect.gen(function* () {
                 .map((entry) => ({ ...entry, role: "user" })),
               senderThreadId: receipt.senderThreadId,
               text: receipt.text,
+              // A caller's receipt id is the delivery identity: its retry is a duplicate and a new
+              // id repeating earlier wording is a new handoff. Generated ids and reply digests
+              // carry no caller identity, so those keep matching by text.
+              messageId:
+                input.receiptId !== undefined && !answering ? receipt.messageId : undefined,
             });
             if (decision.kind !== "send" || answering !== undefined) return current;
             return {

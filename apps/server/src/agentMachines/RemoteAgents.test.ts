@@ -1900,6 +1900,44 @@ describe("RemoteAgents.send and startQueued", () => {
     }),
   );
 
+  it.effect("keys linked peer duplicates on the caller receipt id, not repeated wording", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      peer.threads.set("remote-1", makePeerThread("remote-1"));
+      yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const record = makeRecord();
+          yield* store.put(record);
+          const send = (receiptId: string) =>
+            remote.send(record, {
+              text: "Release cleared to marketing.",
+              sender,
+              peer: true,
+              receiptId,
+              replyTo: null,
+              runtimeMode: "approval-required",
+            });
+          const first = yield* send("handoff-1");
+          expect(yield* send("handoff-1")).toMatchObject({
+            duplicate: true,
+            messageId: first.messageId,
+          });
+          const second = yield* send("handoff-2");
+          expect(second.duplicate).toBeUndefined();
+          expect(second.messageId).not.toBe(first.messageId);
+          const saved = Option.getOrThrow(yield* store.get(record.threadId));
+          expect(saved.peerReceipts?.map((item) => item.messageId)).toEqual([
+            first.messageId,
+            second.messageId,
+          ]);
+          expect(peer.commands).toHaveLength(1);
+        }),
+      );
+    }),
+  );
+
   it.effect("persists a causal reply path across a busy linked queue and later start", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
