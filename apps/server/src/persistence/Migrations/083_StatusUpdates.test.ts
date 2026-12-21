@@ -1,12 +1,14 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
-import { ProjectId } from "@cp/contracts";
+import { ProjectAssistant, ProjectId, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { runMigrations } from "../Migrations.ts";
 import { projectStatusUpdate, readStatusUpdates } from "../../orchestration/statusUpdates.ts";
 
+const encodeBoard = Schema.encodeSync(Schema.fromJsonString(ProjectAssistant));
 const at = "2026-12-21T00:00:00.000Z";
 const projectId = ProjectId.make("acme");
 const status = {
@@ -23,7 +25,10 @@ for (const start of [80, 82]) {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations({ toMigrationInclusive: start });
-      const marker = JSON.stringify({ coordinatorThreadId: "owner", statuses: [status] });
+      const marker = encodeBoard({
+        coordinatorThreadId: ThreadId.make("owner"),
+        statuses: [status],
+      });
       yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,assistant_json)
         VALUES (${projectId},'Acme','/tmp/acme','[]',${at},${at},${marker})`;
       yield* runMigrations({ toMigrationInclusive: 83 });

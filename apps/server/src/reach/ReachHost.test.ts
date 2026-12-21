@@ -477,7 +477,8 @@ describe("ReachHost", () => {
         expect(Legacy.decodeStatus(status)).toMatchObject({
           summary: "Checked",
         });
-        expect(JSON.stringify(row.assistant)).not.toContain(update);
+        expect(status).not.toHaveProperty("update");
+        expect(status).not.toHaveProperty("updates");
         const history = yield* readStatusUpdates(yield* SqlClient.SqlClient, {
           projectId: ACME,
           statusId: "work",
