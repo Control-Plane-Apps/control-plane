@@ -1,4 +1,10 @@
 import {
+  recommendationReplyText,
+  sentRecommendationKeys,
+  isRecommendationPending,
+} from "./projectStatus.logic";
+import { applyStatusReplyTag, statusReplyTagFor } from "./statusReplyStore";
+import {
   AuthOrchestrationOperateScope,
   type ProjectStatus,
   type ProjectStatusDecision,
@@ -7,6 +13,7 @@ import { expect, it } from "vite-plus/test";
 import {
   canWriteStatusCard,
   currentLegacyDecision,
+  canDeliverDecision,
   cardLines,
   openQuestions,
   selectedAnswers,
@@ -142,3 +149,32 @@ it("only accepts the single open legacy decision shown at click time", () => {
     expect(currentLegacyDecision(shown, changed)).toBe(false);
   }
 });
+
+it.each(["custom", "recommended"])(
+  "blocks either competing answer while a %s reply is pending and rechecks its own drain",
+  (kind) => {
+    const status = row("release", { state: "needs-you", decision: first });
+    const replacement = { ...status, decision: second };
+    const reply = { statusId: status.id, revision: Date.parse(first.openedAt) };
+    const updated = { statusId: status.id, revision: Date.parse(second.openedAt) };
+    const prompt =
+      kind === "custom"
+        ? applyStatusReplyTag("Only after review", statusReplyTagFor(status))
+        : recommendationReplyText(status, first);
+    const entry = { id: "pending", prompt };
+    const none = new Set<string>();
+    expect(canDeliverDecision(reply, status, [], none)).toBe(true);
+    expect(canDeliverDecision(reply, replacement, [], none)).toBe(false);
+    expect(isRecommendationPending({ status, queue: [entry], sentKeys: none })).toBe(true);
+    expect(canDeliverDecision(reply, status, [entry], none)).toBe(false);
+    expect(canDeliverDecision(reply, status, [entry], none, entry.id)).toBe(true);
+    expect(canDeliverDecision(reply, replacement, [entry], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(reply, undefined, [], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(reply, replacement, [], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(updated, replacement, [entry], none)).toBe(true);
+    const sent = sentRecommendationKeys([{ role: "user", text: prompt }], [status]);
+    expect(isRecommendationPending({ status, queue: [], sentKeys: sent })).toBe(true);
+    expect(canDeliverDecision(reply, status, [], sent, entry.id)).toBe(false);
+    expect(canDeliverDecision(updated, replacement, [], sent)).toBe(true);
+  },
+);

@@ -281,6 +281,7 @@ it("opens the single decision directly from Status without Summary or a portal s
     );
     expect(button("Sending...").props.disabled).toBe(true);
     expect(button("Wait").props.disabled).toBe(true);
+    expect(button("Other").props.disabled).toBe(true);
     await act(async () => view.update(<Fixture status={status} send={null} legacy={legacy} />));
     await act(async () => button("Other").props.onClick());
     expect(legacy.other).toHaveBeenCalledExactlyOnceWith(status);
@@ -400,6 +401,9 @@ it.each(["confirmed", "rejected"])(
       await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
       await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
       await act(async () => button("Post").props.onClick());
+      await act(async () => view.update(fixture(old)));
+      expect(button("Other").props.disabled).toBe(true);
+      expect(button("Sending...").props.disabled).toBe(true);
       const taken = queue.take(key, entries()[0]!.id, null)!;
       expect(parseStatusReply(taken.prompt)?.revision).toBe(Date.parse(first.openedAt));
       await act(async () => view.update(fixture(changed)));
@@ -436,6 +440,10 @@ it.each(["confirmed", "rejected"])(
       expect(tag()).toBeUndefined();
       retireConfirmedRetries(key, [taken]);
       expect(entries()).toEqual([sent]);
+      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+      expect(button("Sending...").props.disabled).toBe(true);
+      expect(button("Other").props.disabled).toBe(true);
     } finally {
       drafts.clearComposerContent(ref);
       queue.drain(key);

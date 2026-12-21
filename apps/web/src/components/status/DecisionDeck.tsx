@@ -150,7 +150,7 @@ export function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         <button
           type="button"
           aria-label={`Other answer to ${status.title}`}
-          disabled={props.disabled === true}
+          disabled={props.sending || props.disabled === true}
           onClick={() => props.onOther(status)}
           className={ghostPill}
         >

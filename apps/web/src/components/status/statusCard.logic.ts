@@ -1,3 +1,4 @@
+import { isRecommendationPending } from "./projectStatus.logic";
 import {
   AuthOrchestrationOperateScope,
   recommendedAnswerLabel,
@@ -79,14 +80,19 @@ export function canWriteStatusCard(
 // A 0.0.139 board has exactly one decision per line. Never reinterpret a
 // multi-question row or a stale click as permission to send its first answer.
 export function currentLegacyDecision(shown: ProjectStatus, current: ProjectStatus | undefined) {
-  const decision = current?.decision;
+  return (
+    current?.id === shown.id &&
+    current.decision?.openedAt === shown.decision?.openedAt &&
+    isOpenDecision(current)
+  );
+}
+
+function isOpenDecision(current: ProjectStatus) {
+  const decision = current.decision;
   if (
-    !current ||
     !decision ||
-    current.id !== shown.id ||
     current.dismissedAt ||
     current.scheduleId ||
-    decision.openedAt !== shown.decision?.openedAt ||
     decision.answeredAt ||
     decision.heldAt ||
     decision.response !== undefined
@@ -94,4 +100,26 @@ export function currentLegacyDecision(shown: ProjectStatus, current: ProjectStat
     return false;
   const questions = openQuestions(current);
   return questions.length === 1 && questions[0]?.openedAt === decision.openedAt;
+}
+
+// Queue retries may deliver their own entry. No other reply may own that version.
+export function canDeliverDecision(
+  reply: { statusId: string; revision: number },
+  current: ProjectStatus | undefined,
+  queue: readonly { id: string; prompt: string }[],
+  sentKeys: ReadonlySet<string>,
+  ownId?: string,
+) {
+  if (
+    !current?.decision ||
+    current.id !== reply.statusId ||
+    Date.parse(current.decision.openedAt) !== reply.revision ||
+    !isOpenDecision(current)
+  )
+    return false;
+  return !isRecommendationPending({
+    status: current,
+    queue: ownId === undefined ? queue : queue.filter((entry) => entry.id !== ownId),
+    sentKeys,
+  });
 }

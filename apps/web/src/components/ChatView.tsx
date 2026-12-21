@@ -247,12 +247,13 @@ import { useQuietClock, useQuietRead, useQuietRetry } from "./quiet/useQuietRead
 import { useQuietReadWhenSeen } from "./quiet/useQuietReadWhenSeen";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
 import {
+  parseStatusReply,
   quietAutoDecision,
   quietDraftChanged,
   statusDecisionButtonReplyText,
 } from "@cp/contracts";
 import { requestDecision } from "./quiet/decisionRequest";
-import { currentLegacyDecision } from "./status/statusCard.logic";
+import { canDeliverDecision, currentLegacyDecision } from "./status/statusCard.logic";
 import { useStatusCardActions } from "./status/useStatusCardActions";
 import { useStatusCard } from "./status/StatusCard";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
@@ -4872,7 +4873,7 @@ export default function ChatView(props: ChatViewProps) {
   const sendRelayedReply = useAtomCommand(serverEnvironment.assistantNeedsYouReply, {
     reportFailure: false,
   });
-  // "Go with recommendation" messages already in the thread, by question version.
+  // Custom and button answers share one pending key per decision version.
   const sentStatusRecommendations = useMemo(
     () =>
       statusBoardEnabled
@@ -4880,7 +4881,22 @@ export default function ChatView(props: ChatViewProps) {
         : EMPTY_KEY_SET,
     [statusBoardEnabled, timelineMessages, projectStatuses],
   );
-  const recommendationsInFlightRef = useRef(new Set<string>());
+  const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
+  // A claimed message can spend time uploading before its optimistic bubble exists.
+  // Keep it visible in its original position without giving delivery a second owner.
+  const [claimedQueueRow, setClaimedQueueRow] = useState<{
+    threadKey: string;
+    message: QueuedComposerMessage;
+    precedingIds: ReadonlySet<string>;
+  } | null>(null);
+  const visibleQueuedMessages = useMemo(() => {
+    if (!claimedQueueRow || claimedQueueRow.threadKey !== activeThreadKey) return queuedMessages;
+    const insertion = queuedMessages.filter((message) =>
+      claimedQueueRow.precedingIds.has(message.id),
+    ).length;
+    return queuedMessages.toSpliced(insertion, 0, claimedQueueRow.message);
+  }, [activeThreadKey, claimedQueueRow, queuedMessages]);
+  const decisionInFlight = useRef<string | null>(null);
   const startStatusReply = useCallback(
     (status: ProjectStatus, prefillWhenEmpty?: string) => {
       if (!activeThreadKey) return;
@@ -4933,8 +4949,7 @@ export default function ChatView(props: ChatViewProps) {
       // The queue hands the message to the send before it shows in the thread;
       // a click in that gap must not queue a second one.
       const key = recommendationKey(status, decision);
-      if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
-      recommendationsInFlightRef.current.add(key);
+      if (decisionInFlight.current === key && sendInFlightRef.current) return;
       enqueueStatusReply(
         second && decision.secondAnswer
           ? statusDecisionButtonReplyText(status, decision, decision.secondAnswer)
@@ -4943,7 +4958,6 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadKey, sentStatusRecommendations, enqueueStatusReply],
   );
-  const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
   const isCurrentDecision = (shown: ProjectStatus) => {
     if (!activeProjectRef || !activeThreadRef) return false;
     const board = readProject(activeProjectRef)?.assistant;
@@ -4964,17 +4978,31 @@ export default function ChatView(props: ChatViewProps) {
       pending: (status) =>
         isRecommendationPending({
           status,
-          queue: queuedMessages,
+          queue: visibleQueuedMessages,
           sentKeys: sentStatusRecommendations,
         }),
       answer: (status, second) => {
         if (isCurrentDecision(status)) sendStatusAnswer(status, second);
       },
       other: (status) => {
-        if (isCurrentDecision(status)) startStatusReply(status);
+        if (!activeThreadKey || !isCurrentDecision(status) || !status.decision) return;
+        const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
+        if (isRecommendationPending({ status, queue, sentKeys: sentStatusRecommendations })) return;
+        if (
+          sendInFlightRef.current &&
+          decisionInFlight.current === recommendationKey(status, status.decision)
+        )
+          return;
+        startStatusReply(status);
       },
     },
   );
+  // Check remote echoes again after uploads without counting our own optimistic bubble.
+  const mayAnswerDecision = !!(statusActions.legacy || statusActions.answer);
+  const liveDecisionContext = useRef({ activeThreadKey, serverMessages, mayAnswerDecision });
+  useLayoutEffect(() => {
+    liveDecisionContext.current = { activeThreadKey, serverMessages, mayAnswerDecision };
+  }, [activeThreadKey, serverMessages, mayAnswerDecision]);
   const statusCard = useStatusCard(
     projectStatuses,
     statusActions,
@@ -7801,20 +7829,6 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeThreadKey || !serverMessages || queuedMessages.length === 0) return;
     retireConfirmedRetries(activeThreadKey, serverMessages);
   }, [activeThreadKey, queuedMessages, serverMessages]);
-  // A claimed message can spend time uploading before its optimistic bubble exists.
-  // Keep it visible in its original position without giving delivery a second owner.
-  const [claimedQueueRow, setClaimedQueueRow] = useState<{
-    threadKey: string;
-    message: QueuedComposerMessage;
-    precedingIds: ReadonlySet<string>;
-  } | null>(null);
-  const visibleQueuedMessages = useMemo(() => {
-    if (!claimedQueueRow || claimedQueueRow.threadKey !== activeThreadKey) return queuedMessages;
-    const insertion = queuedMessages.filter((message) =>
-      claimedQueueRow.precedingIds.has(message.id),
-    ).length;
-    return queuedMessages.toSpliced(insertion, 0, claimedQueueRow.message);
-  }, [activeThreadKey, claimedQueueRow, queuedMessages]);
   // Puts queued messages back into the composer, e.g. after Stop or a failed
   // send. Prompts join with blank lines; attachments and contexts are added.
   const restoreQueuedMessagesToComposer = (messages: ReadonlyArray<QueuedComposerMessage>) => {
@@ -8000,9 +8014,54 @@ export default function ChatView(props: ChatViewProps) {
       }
       return;
     }
+    // A 139 coordinator may treat a stale header as an ordinary provider turn.
+    // Use the same version check for the composer, automatic drain and Send now.
+    const reply = queuedMessage
+      ? parseStatusReply(queuedMessage.prompt)
+      : !directAnnotation && relayTag?.openedAt && !relayTag.asking && !relayTag.relay
+        ? { statusId: relayTag.statusId, revision: Date.parse(relayTag.openedAt) }
+        : null;
+    const decisionReply =
+      reply?.statusId && reply.revision !== undefined
+        ? { statusId: reply.statusId, revision: reply.revision }
+        : null;
+    const canDeliver = (afterTake = false) => {
+      if (!decisionReply) return true;
+      const live = liveDecisionContext.current;
+      if (
+        !activeProjectRef ||
+        !activeThreadRef ||
+        !activeThreadKey ||
+        live.activeThreadKey !== activeThreadKey ||
+        !live.mayAnswerDecision
+      )
+        return false;
+      const board = readProject(activeProjectRef)?.assistant;
+      const row = board?.statuses?.find((entry) => entry.id === decisionReply.statusId);
+      return (
+        board?.coordinatorThreadId === activeThreadRef.threadId &&
+        canDeliverDecision(
+          decisionReply,
+          row,
+          useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [],
+          afterTake && row
+            ? sentRecommendationKeys(live.serverMessages ?? [], [row])
+            : sentStatusRecommendations,
+          queuedMessage?.id,
+        )
+      );
+    };
+    const staleDecision = "This question changed or already has an answer.";
+    if (!canDeliver()) {
+      if (queuedMessage && activeThreadKey && !queuedMessage.holdUntilUserAction)
+        useQueuedMessageStore.getState().holdAtFront(activeThreadKey, queuedMessage);
+      if (activeThreadRef) setThreadError(activeThreadRef.threadId, staleDecision);
+      return;
+    }
     // Typed out in full rather than picked from the menu. Attachments or contexts
     // mean the user is sending a prompt, so those go through as usual.
     if (
+      !decisionReply &&
       usageLimitsOffered &&
       usageLimitsKey !== null &&
       !directAnnotation &&
@@ -8097,7 +8156,7 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const multipleModelSelections =
-      queuedMessage || clarifying ? null : sendCtx.multipleModelSelections;
+      queuedMessage || clarifying || decisionReply ? null : sendCtx.multipleModelSelections;
     // A queued message is sent later with the composer's single model, so a
     // multiple-model start cannot wait in the queue.
     if (queueUntilReconnected && multipleModelSelections !== null) {
@@ -8205,7 +8264,13 @@ export default function ChatView(props: ChatViewProps) {
       composerReviewComments.length === 0
         ? parseCodexFeedbackCommand(trimmed)
         : null;
-    if (feedbackCommand && !clarifying && !queuedMessage && multipleModelSelections === null) {
+    if (
+      feedbackCommand &&
+      !decisionReply &&
+      !clarifying &&
+      !queuedMessage &&
+      multipleModelSelections === null
+    ) {
       if (queueUntilReconnected) {
         rejectWhileReconnecting();
         return;
@@ -8297,6 +8362,7 @@ export default function ChatView(props: ChatViewProps) {
     if (
       !directAnnotation &&
       !queuedMessage &&
+      !decisionReply &&
       sendInteractionModeEnabled &&
       showPlanFollowUpPrompt &&
       !clarifying &&
@@ -8382,6 +8448,7 @@ export default function ChatView(props: ChatViewProps) {
         : null;
     if (
       standaloneSlashCommand &&
+      !decisionReply &&
       !clarifying &&
       !queuedMessage &&
       multipleModelSelections === null
@@ -8428,7 +8495,9 @@ export default function ChatView(props: ChatViewProps) {
       !queuedMessage &&
       !directAnnotation &&
       activeThreadKey &&
-      (queueUntilReconnected ||
+      // Keep 139 custom answers on the same guarded queue as button replies.
+      ((decisionReply && statusActions.legacy) ||
+        queueUntilReconnected ||
         (phase === "running" &&
           (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")))
     ) {
@@ -8602,6 +8671,9 @@ export default function ChatView(props: ChatViewProps) {
       });
     }
 
+    decisionInFlight.current = decisionReply
+      ? decisionReply.statusId + "@" + decisionReply.revision
+      : null;
     sendInFlightRef.current = true;
     const sendGeneration = ++composerSendGenerationRef.current;
     // Every early return above leaves a queued message in the queue for a
@@ -9177,6 +9249,11 @@ export default function ChatView(props: ChatViewProps) {
       failure = turnAttachmentsResult;
     }
 
+    // Settings and uploads can yield after take. Fail through the existing
+    // held-retry path without starting a turn for the replacement question.
+    if (failure === null && !canDeliver(true)) {
+      failure = AsyncResult.failure(Cause.fail(new Error(staleDecision)));
+    }
     let turnStartSucceeded = false;
     let backgroundDraftOpened = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
