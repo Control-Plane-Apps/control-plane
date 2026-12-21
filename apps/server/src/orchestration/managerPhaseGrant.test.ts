@@ -315,6 +315,128 @@ it("selects only approved candidates and honors pinned placement", () => {
   );
 });
 
+it.effect("requeues a refused admitted launch and the next wake starts it elsewhere", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const sql = yield* SqlClient.SqlClient;
+    const phases = managerPhases(sql);
+    const thread = ThreadId.make("refused-linked-worker");
+    const grant = {
+      ...approval,
+      results: [],
+      destinationId: "a",
+      nextWorkerId: thread,
+      coordinatorId: COORDINATOR,
+      decisionId: "decision",
+      linkedWorker: { title: "verify", alternateDestinationIds: ["b"] },
+    };
+    const id = yield* phases.approve(grant);
+    if (!id) return assert.fail("expected approval");
+    assert.isTrue(
+      yield* phases.bind(id, PROJECT, thread, grant.action, {
+        kind: "agent",
+        threadId: managerId,
+        replyPath: [managerId],
+        replyTo: managerId,
+        backlog: requirements,
+      }),
+    );
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    // b ranks first; its own launch check then refuses before creating.
+    let inputs = offers(now, 1, now + 1000);
+    let stored: RemoteAgentRecord | null = null;
+    const starts: Array<{ machineId: string; automatic: boolean | undefined }> = [];
+    const pass = () =>
+      linkedBacklog(
+        sql,
+        { placementInputs: () => Effect.succeed(inputs) },
+        {
+          homeLabel: Effect.succeed("home"),
+          get: () => Effect.succeed(Option.fromNullishOr(stored)),
+          reserve: (input) =>
+            Effect.sync(() => {
+              const record: RemoteAgentRecord = {
+                threadId: thread,
+                machineId: input.machineId,
+                machineLabel: input.machineLabel,
+                peerProjectId: input.peerProjectId,
+                homeProjectId: PROJECT,
+                title: input.title,
+                creatorThreadId: managerId,
+                runtimeMode: input.runtimeMode,
+                createdAt: input.createdAt,
+                state: "pending",
+                firstMessageId: input.ids.messageId,
+                createAttempted: false,
+                endedAt: null,
+                inFlight: null,
+                queuedSends: [],
+                lastPhase: "starting",
+                lastActivityAt: null,
+              };
+              stored = record;
+              return { record, existed: false };
+            }),
+          start: (input, record, check, beforeFirstTurn) =>
+            Effect.gen(function* () {
+              if (check) yield* check;
+              if (beforeFirstTurn) yield* beforeFirstTurn;
+              starts.push({ machineId: input.machineId, automatic: input.automatic });
+              if (input.machineId === "b") {
+                // What RemoteAgents.start does on a proven refusal: the record is gone.
+                stored = null;
+                return yield* new RemoteAgentError({
+                  detail: "Not enough memory on b",
+                  stage: "create",
+                  createRefused: true,
+                });
+              }
+              stored = {
+                ...record,
+                createAttempted: true,
+                firstMessageAccepted: true,
+                state: "open",
+              };
+              return stored;
+            }),
+          recoverStart: () => Effect.succeed(null),
+        },
+        snapshots,
+        "home",
+        () => Effect.succeed(undefined),
+      );
+    yield* pass();
+    assert.deepStrictEqual(starts, [{ machineId: "b", automatic: true }]);
+    // Back in the queue with no route and the refusal as its reason.
+    assert.deepStrictEqual(
+      yield* sql`SELECT linked_route,linked_sent,accepted,blocker FROM manager_phases`,
+      [
+        {
+          linked_route: null,
+          linked_sent: 0,
+          accepted: 0,
+          blocker: "Waiting for fresh eligible linked capacity: Not enough memory on b",
+        },
+      ],
+    );
+    // The bridge's next wake re-plans from fresh readings, where b now reports
+    // its shortage, and starts the same request on a. Nobody resubmits it.
+    inputs = {
+      ...inputs,
+      candidates: inputs.candidates.map((c) =>
+        c.id === "b" ? { ...c, capacity: null, ineligibleReason: "Not enough memory on b" } : c,
+      ),
+    };
+    yield* pass();
+    assert.deepStrictEqual(starts, [
+      { machineId: "b", automatic: true },
+      { machineId: "a", automatic: true },
+    ]);
+    assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [{ accepted: 1 }]);
+  }).pipe(Effect.provide(EngineLayer)),
+);
+
 it.effect("pins a lost linked start across fresh offers, holds, restart and receipt recovery", () =>
   Effect.gen(function* () {
     yield* setup;

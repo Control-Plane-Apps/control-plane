@@ -511,6 +511,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         const planFor = Effect.fnUntraced(function* (
           manager: Manager,
           requested: string | undefined,
+          refused?: ReadonlyMap<string, string>,
         ) {
           const { project } = manager;
           const baseModel =
@@ -528,6 +529,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 repositoryIdentity: project.repositoryIdentity,
               },
               requested,
+              ...(refused?.size ? { refused } : {}),
             })
             .pipe(Effect.mapError((error) => new AgentToolFailedError({ detail: error.detail })));
         });
@@ -734,6 +736,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 })),
               );
 
+          // Automatic peers that refused this request's create for capacity, by id.
+          const refused = new Map<string, string>();
           /** Where this agent runs: here, or a linked machine the settings allow. */
           const route = Effect.gen(function* () {
             const named = namedWait?.machineId ?? input.machine?.trim();
@@ -795,7 +799,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               }
               return { kind: "local", note: undefined } as const;
             }
-            const plan = yield* planFor(manager, named);
+            const plan = yield* planFor(manager, named, named === undefined ? refused : undefined);
             if (plan.decision.kind === "rejected") {
               // Resolve the label once, even before a shell or receipt exists.
               namedWait ??= plan.namedWait;
@@ -846,6 +850,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             readonly machineId: string;
             readonly machineLabel: string;
             readonly peerProjectId: string;
+            readonly automatic?: boolean;
           }) =>
             Effect.gen(function* () {
               const homeLabel = yield* remote.homeLabel;
@@ -870,6 +875,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 machineId: target.machineId,
                 machineLabel: target.machineLabel,
                 peerProjectId: target.peerProjectId,
+                ...(target.automatic ? { automatic: true } : {}),
                 home: {
                   machineId: manager.environmentId,
                   project: {
@@ -971,31 +977,41 @@ export const makeAgentHandlers = Effect.gen(function* () {
           // after this start was accepted or refused.
           return yield* remote.launching(
             Effect.gen(function* () {
-              const routed = yield* route;
-              if (routed.kind === "local") return yield* createLocal(routed.note);
-              if (routed.kind === "remote-retry") {
-                const record = yield* remote.get(threadId);
-                if (Option.isNone(record))
-                  return yield* new AgentToolFailedError({
-                    detail: "The original linked destination is no longer available.",
-                  });
-                if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
-                return yield* createRemote(record.value).pipe(
-                  Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
+              // A peer that refuses the create before committing it leaves nothing
+              // behind, so rerank the rest. Each round excludes one more peer.
+              for (;;) {
+                const routed = yield* route;
+                if (routed.kind === "local") return yield* createLocal(routed.note);
+                if (routed.kind === "remote-retry") {
+                  const record = yield* remote.get(threadId);
+                  if (Option.isNone(record))
+                    return yield* new AgentToolFailedError({
+                      detail: "The original linked destination is no longer available.",
+                    });
+                  if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
+                  return yield* createRemote(record.value).pipe(
+                    Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
+                  );
+                }
+                const automatic = input.machine === undefined && namedWait === undefined;
+                const outcome = yield* createRemote({ ...routed, automatic }).pipe(
+                  Effect.map((result) => ({
+                    result:
+                      routed.note === undefined ? result : { ...result, placement: routed.note },
+                  })),
+                  Effect.catchTag("RemoteAgentError", (error) =>
+                    error.createRefused && automatic && !refused.has(routed.machineId)
+                      ? Effect.succeed({ refusedBy: routed, detail: error.detail })
+                      : error.stage === "create" && routed.fallbackAllowed
+                        ? createLocal(
+                            `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
+                          ).pipe(Effect.map((result) => ({ result })))
+                        : Effect.fail(toolFailed(error)),
+                  ),
                 );
+                if ("result" in outcome) return outcome.result;
+                refused.set(outcome.refusedBy.machineId, outcome.detail);
               }
-              return yield* createRemote(routed).pipe(
-                Effect.map((result) =>
-                  routed.note === undefined ? result : { ...result, placement: routed.note },
-                ),
-                Effect.catchTag("RemoteAgentError", (error) =>
-                  error.stage === "create" && routed.fallbackAllowed
-                    ? createLocal(
-                        `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
-                      )
-                    : Effect.fail(toolFailed(error)),
-                ),
-              );
             }),
           );
         });

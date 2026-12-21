@@ -159,12 +159,15 @@ export const makeAdmission = Effect.gen(function* () {
 
   /**
    * Final check when a turn that starts agent work commits. Returns the
-   * refusal, or null to launch.
+   * refusal, or null to launch. `measured` means the caller already took this
+   * launch's one capacity reading under the admitted launch lock: only the
+   * role is verified again.
    */
-  const launch = (threadId: string) =>
+  const launch = (threadId: string, measured = false) =>
     Effect.gen(function* () {
       const stored = yield* creation(threadId).pipe(Effect.result);
       if (stored._tag === "Failure") return "Could not verify the original agent role.";
+      if (measured) return null;
       const decision = yield* check();
       return decision.ok ? null : decision.reason;
     });

@@ -27,6 +27,7 @@ import {
   TURN_DISPATCH_TIMEOUT,
   PeerError,
   classifyPeerFailure,
+  CREATE_REFUSED,
   dispatchPeerCommand,
   exchangePairingCredential,
   fetchPeerDescriptor,
@@ -651,6 +652,73 @@ describe("dispatchPeerCommand", () => {
       ]);
       expect(decodeJson(peer.requests[0]!.body ?? "null")).toEqual({ command: create, manager });
     }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("launches a create with its first turn, or sends both plainly to an older peer", () => {
+    const create = {
+      type: "thread.create",
+      commandId: CommandId.make("cp-agent-create:coordinator:2"),
+      threadId: ThreadId.make("agent"),
+      projectId: ProjectId.make("peer"),
+      title: "Review",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    const turn = {
+      type: "thread.turn.start",
+      threadId: create.threadId,
+      commandId: CommandId.make("cp-agent-message:coordinator:2"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:coordinator:2"),
+        role: "user",
+        text: "start",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    const LAUNCH = BASE_URL + "/api/orchestration/admitted-agent-launch";
+    const launch = (layer: Layer.Layer<HttpClient.HttpClient>) =>
+      dispatchPeerCommand(BASE_URL, "token", turn, undefined, undefined, create).pipe(
+        Effect.provide(layer),
+      );
+    const refusal = (commandId: string) => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId: create.threadId,
+        detail: "Not enough memory",
+      },
+    });
+    return Effect.gen(function* () {
+      // One request carries both commands.
+      const ok = fakePeer(() => ({ status: 200, body: { sequence: 2 } }));
+      yield* launch(ok.layer);
+      expect(ok.requests.map((r) => r.url)).toEqual([LAUNCH]);
+      expect(decodeJson(ok.requests[0]!.body ?? "null")).toEqual({ create, turn });
+      // A refusal naming the create proves nothing was created.
+      const refused = yield* Effect.flip(launch(fakePeer(() => refusal(create.commandId)).layer));
+      expect([refused.kind, refused.code]).toEqual(["deferred", CREATE_REFUSED]);
+      // A refusal naming anything else is not that proof.
+      const other = yield* Effect.flip(launch(fakePeer(() => refusal("other")).layer));
+      expect([other.kind, other.code]).toEqual(["unreachable", undefined]);
+      // An older peer answers 404: the plain create, then the first turn, once each.
+      const older = fakePeer((request) =>
+        request.url === LAUNCH ? { status: 404, body: {} } : { status: 200, body: { sequence: 3 } },
+      );
+      yield* launch(older.layer);
+      expect(older.requests.map((r) => r.url)).toEqual([
+        LAUNCH,
+        BASE_URL + "/api/orchestration/dispatch",
+        BASE_URL + "/api/orchestration/agent-start",
+      ]);
+    });
   });
 
   it.effect("never downgrades a guarded lifecycle command on an older peer", () => {

@@ -124,6 +124,7 @@ interface CommandEnvelope {
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
   linkedStartHomeId: string | undefined;
+  launchMeasured: boolean;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -665,7 +666,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               );
               if (destination && (!destination.agent || destination.active)) continue;
             }
-            launchDecisions.set(thread.id, yield* admission.launch(thread.id));
+            launchDecisions.set(
+              thread.id,
+              yield* admission.launch(thread.id, envelope.launchMeasured && firstAgentTurn),
+            );
             break;
           }
         }
@@ -1439,6 +1443,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,
         linkedStartHomeId: options?.linkedStartHomeId,
+        launchMeasured: options?.launchMeasured === true,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

@@ -293,6 +293,9 @@ export function linkedBacklog(
         baseModel,
         requestedModel: undefined,
         estimate: requirements.nextPhase,
+        // More than one approved destination: a capacity refusal before the
+        // create clears the route, and the next drain re-plans from fresh readings.
+        ...(named ? {} : { automatic: true }),
         runtimeMode: stricterRuntimeMode(coordinator.runtimeMode, manager.runtimeMode),
         projectContext: yield* context({
           project,
@@ -353,8 +356,17 @@ export function linkedBacklog(
               yield* sql`UPDATE manager_phases SET linked_route=NULL,linked_sent=0 WHERE request_id=${id} AND linked_route=${encoded} AND accepted=0`;
           }),
         ),
+        // A refusal before the create is a capacity wait, not a reconciliation:
+        // the route is clear and the next wake re-plans from fresh readings.
+        Effect.catchIf(
+          (error) => error.createRefused === true,
+          (error) =>
+            phases
+              .block(id, `Waiting for fresh eligible linked capacity: ${error.detail}`)
+              .pipe(Effect.as(null)),
+        ),
       );
-      if (started.firstMessageAccepted) yield* confirm;
+      if (started?.firstMessageAccepted) yield* confirm;
     });
   return Effect.gen(function* () {
     const rows =

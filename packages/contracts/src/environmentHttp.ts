@@ -685,6 +685,25 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
+    /**
+     * Creates an automatically placed agent thread and starts its first turn
+     * under one fresh launch check on this machine, serialized with other
+     * admitted launches here. A capacity refusal commits nothing, so the home
+     * may place the agent elsewhere. Older servers answer 404 and the home
+     * sends the plain create and first turn.
+     */
+    HttpApiEndpoint.post("admittedAgentLaunch", "/api/orchestration/admitted-agent-launch", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        create: ClientOrchestrationCommand,
+        turn: ClientThreadTurnStartCommand,
+        estimate: Schema.optionalKey(AgentWorkloadEstimate),
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
     HttpApiEndpoint.post("estimatedAgentStart", "/api/orchestration/estimated-agent-start", {
       headers: OptionalBearerHeaders,
       payload: Schema.Struct({

@@ -7,7 +7,7 @@ import {
 import { Reach } from "../reach/Reach.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
-import { inspectAdmission } from "../agentMachines/admission.ts";
+import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 import {
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
@@ -27,6 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 import * as HttpEffect from "effect/unstable/http/HttpEffect";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
@@ -81,6 +82,8 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
 
     const projectReadiness = yield* makeProjectReadiness;
     const inspect = yield* inspectAdmission;
+    const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
+    const admittedLaunches = yield* Semaphore.make(1);
     const reach = yield* Reach;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
@@ -94,6 +97,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       payload: ClientOrchestrationCommand,
       estimate?: AgentWorkloadEstimate,
       remoteManager?: RemoteManagerIdentity,
+      launchMeasured?: true,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
@@ -109,7 +113,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       )
         return yield* failEnvironmentInvalidRequest("invalid_command");
       if (
-        (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
+        (endpoint === "agentStart" ||
+          endpoint === "estimatedAgentStart" ||
+          endpoint === "admittedAgentLaunchTurn") &&
         (payload.type !== "thread.turn.start" ||
           !payload.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX))
       )
@@ -137,14 +143,20 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           ? { ...normalized, createdAt }
           : normalized;
       const holder =
-        (endpoint === "agentStart" || endpoint === "estimatedAgentStart") &&
+        (endpoint === "agentStart" ||
+          endpoint === "estimatedAgentStart" ||
+          endpoint === "admittedAgentLaunchTurn") &&
         principal.method === "bearer-access-token" &&
         isLinkTokenScopes([...principal.scopes])
           ? linkSubjectHolder(principal.subject)
           : null;
       const options =
         holder && LINK_HOLDER_ID_PATTERN.test(holder)
-          ? { linkedStartHomeId: holder, ...(estimate ? { agentEstimate: estimate } : {}) }
+          ? {
+              linkedStartHomeId: holder,
+              ...(estimate ? { agentEstimate: estimate } : {}),
+              ...(launchMeasured ? { launchMeasured } : {}),
+            }
           : remoteManager
             ? { remoteManager }
             : estimate
@@ -484,6 +496,62 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       )
       .handle("remoteManagerCreate", (args) =>
         dispatch("remoteManagerCreate", args.payload.command, undefined, args.payload.manager),
+      )
+      .handle(
+        "admittedAgentLaunch",
+        Effect.fn("environment.orchestration.admittedAgentLaunch")(function* (args) {
+          const { create, turn, estimate } = args.payload;
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          // Only a linked home's automatic agent create and its own first turn.
+          if (
+            create.type !== "thread.create" ||
+            linkedCreationTime("admittedAgentLaunch", principal, create) === undefined ||
+            turn.threadId !== create.threadId ||
+            !turn.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX)
+          )
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          // One admitted launch at a time on this machine: the next one's check
+          // reads after this one's create and first turn have committed.
+          return yield* admittedLaunches.withPermits(1)(
+            Effect.gen(function* () {
+              const decided = Option.isSome(
+                yield* receipts
+                  .getByCommandId({ commandId: create.commandId })
+                  .pipe(
+                    Effect.catch((cause) =>
+                      failEnvironmentInternal("orchestration_dispatch_failed", cause),
+                    ),
+                  ),
+              );
+              const existing = Option.isSome(
+                yield* projectionSnapshotQuery
+                  .getThreadShellById(create.threadId)
+                  .pipe(
+                    Effect.catch((cause) =>
+                      failEnvironmentInternal("orchestration_snapshot_failed", cause),
+                    ),
+                  ),
+              );
+              // A retry of a create this machine already decided replays it, and
+              // its first turn gets the ordinary independent check.
+              if (decided || existing || !admission) {
+                yield* dispatch("admittedAgentLaunch", create);
+                return yield* dispatch("admittedAgentLaunchTurn", turn, estimate);
+              }
+              // The launch's one capacity reading. A refusal is before any side
+              // effect, so the home may place the agent elsewhere.
+              const decision = yield* admission.inspect(create.projectId);
+              if ("reason" in decision)
+                return yield* new EnvironmentCapacityDeferredError({
+                  commandId: create.commandId,
+                  threadId: create.threadId,
+                  detail: decision.reason,
+                });
+              yield* dispatch("admittedAgentLaunch", create);
+              return yield* dispatch("admittedAgentLaunchTurn", turn, estimate, undefined, true);
+            }),
+          );
+        }),
       )
       .handle("estimatedAgentStart", (args) =>
         dispatch("estimatedAgentStart", args.payload.command, args.payload.estimate),

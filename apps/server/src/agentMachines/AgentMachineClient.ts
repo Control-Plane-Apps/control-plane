@@ -475,6 +475,9 @@ export const fetchPeerThread = (
     HttpClient.HttpClient
   >;
 
+/** A destination refused an automatic create for capacity before committing it. */
+export const CREATE_REFUSED = "create-capacity-refused";
+
 /**
  * A matched capacity deferral can retry the same command. A matched durable
  * refusal is terminal. Opaque delivery failures retain the original command ID.
@@ -485,6 +488,8 @@ export const dispatchPeerCommand = (
   command: PeerCommand,
   estimate?: AgentWorkloadEstimate,
   manager?: RemoteManagerIdentity,
+  /** Create this thread and start this first turn under the peer's one launch check. */
+  bundledCreate?: PeerCommand,
 ) =>
   isPeerCommand(command)
     ? call(
@@ -511,6 +516,67 @@ export const dispatchPeerCommand = (
               payload: { command, manager },
             });
             return;
+          }
+          if (bundledCreate) {
+            if (
+              bundledCreate.type !== "thread.create" ||
+              !firstTurn ||
+              bundledCreate.threadId !== command.threadId
+            )
+              return yield* new PeerError({
+                kind: "rejected",
+                detail: "Only an agent's create and its first turn launch together.",
+              });
+            // Only a refusal naming the create proves nothing was created. An
+            // older peer without the route gets the plain create, then the turn below.
+            const launched = yield* client.orchestration
+              .admittedAgentLaunch({
+                headers: bearer(token),
+                payload: {
+                  create: bundledCreate,
+                  turn: command,
+                  ...(estimate ? { estimate } : {}),
+                },
+              })
+              .pipe(
+                Effect.as(true),
+                Effect.catchTag("EnvironmentCapacityDeferredError", (error) =>
+                  Effect.fail(
+                    error.commandId === bundledCreate.commandId &&
+                      error.threadId === bundledCreate.threadId
+                      ? new PeerError({
+                          kind: "deferred",
+                          code: CREATE_REFUSED,
+                          detail: error.detail,
+                        })
+                      : error.commandId === command.commandId && error.threadId === command.threadId
+                        ? new PeerError({ kind: "deferred", detail: error.detail })
+                        : new PeerError({
+                            kind: "unreachable",
+                            detail: "Mismatched capacity response.",
+                          }),
+                  ),
+                ),
+                Effect.catchTag("EnvironmentTurnRefusedError", (refusal) =>
+                  Effect.fail(
+                    refusal.commandId === command.commandId && refusal.threadId === command.threadId
+                      ? new PeerError({ kind: "turn-refused", detail: refusal.detail })
+                      : new PeerError({
+                          kind: "unreachable",
+                          detail: "Received a refusal for a different command.",
+                        }),
+                  ),
+                ),
+                Effect.catchIf(
+                  (error) => classifyPeerFailure(error).code === "missing-route",
+                  () => Effect.succeed(false),
+                ),
+              );
+            if (launched) return;
+            yield* client.orchestration.dispatch({
+              headers: bearer(token),
+              payload: bundledCreate,
+            } as Parameters<typeof client.orchestration.dispatch>[0]);
           }
           const dispatch =
             "agentLifecycle" in command && command.agentLifecycle

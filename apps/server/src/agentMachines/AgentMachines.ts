@@ -183,6 +183,8 @@ export interface AgentMachinesShape {
     command: PeerCommand,
     estimate?: AgentWorkloadEstimate,
     manager?: RemoteManagerIdentity,
+    /** With a first turn: create the thread and start the turn under one peer launch check. */
+    bundledCreate?: PeerCommand,
   ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
@@ -2080,10 +2082,11 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command, estimate, manager) =>
+    dispatch: (machineId, command, estimate, manager, bundledCreate) =>
       withPeer(
         machineId,
-        ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command, estimate, manager),
+        ({ baseUrl, token }) =>
+          dispatchPeerCommand(baseUrl, token, command, estimate, manager, bundledCreate),
         manager ? "remoteManager" : false,
       ),
     markNeedsRelink: (machineId) =>
