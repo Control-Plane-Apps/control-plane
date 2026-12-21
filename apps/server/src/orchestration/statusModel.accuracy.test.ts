@@ -135,7 +135,26 @@ describe("plain progress from untrusted reports", () => {
     }
   });
   it.each([
+    "Calendar links passed tests.",
+    "Calendar links passed tests. Packaging is underway.",
+    "Calendar links failed tests. The rerun passed.",
+  ])("credits unambiguous test progress with or without an edit for %s", (text) => {
+    for (const proposals of [[], [active]]) {
+      expect(validatedChanges([row], [report(text)], proposals)[0]?.outcomes).toEqual(tested);
+    }
+  });
+
+  it.each([
     "Calendar links passed tests. The latest rerun failed.",
+    "Calendar links passed tests. The final rerun failed.",
+    "Calendar links passed tests. Our second verification is inconclusive.",
+    "Calendar links passed tests, but the full suite failed.",
+    "Calendar links passed tests. The full suite is pending.",
+    "Calendar links passed tests. It did not pass.",
+    "Calendar links passed tests. That was incorrect.",
+    "Calendar links passed tests. The final rerun failed. Tests passed.",
+    "Calendar links failed tests. Checks passed.",
+    "Calendar links passed tests. The independent checks are pending.",
     "Calendar links passed tests. Those results were withdrawn.",
     "Calendar links passed tests. Correction. That result was for calendar fonts.",
     "Calendar links passed tests. Retesting is underway.",
@@ -164,6 +183,8 @@ describe("plain progress from untrusted reports", () => {
     expect(
       validatedChanges([row], [held, passed, report("Checks failed.", 1)], [wait])[0]?.outcomes,
     ).toBeUndefined();
+    const unclear = report("The final rerun failed. Packaging is blocked by review.");
+    expect(validatedChanges([row], [passed, unclear], [wait])[0]?.outcomes).toBeUndefined();
     const withdrawn = report("Those results were withdrawn. Packaging is blocked by review.");
     const [hold] = validatedChanges([row], [passed, withdrawn], [wait]);
     expect(hold?.statusKind).toBe("waiting");

@@ -450,6 +450,7 @@ function testedProgress(row: ProjectStatus, passed: boolean | undefined) {
 // completion, inclusion in a build, merge or release.
 function activityIn(row: ProjectStatus, body: string) {
   let checks: "uncertain" | "running" | "reported" | "failed" | undefined;
+  let ambiguousChecks = false;
   let packaging = false;
   const text = body
     .toLowerCase()
@@ -471,9 +472,14 @@ function activityIn(row: ProjectStatus, body: string) {
         /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
           predicate,
         )
-      )
-        checks = scoped ? "reported" : "uncertain";
-      else if (
+      ) {
+        // A generic pass cannot resolve conflicting results. A successful
+        // rerun can supersede a known failure, but not an unclear report.
+        const rerun = /\b(?:re-?runs?|retests?)\b/.test(predicate);
+        if (!scoped || ((checks === "failed" || checks === "running") && !rerun))
+          ambiguousChecks = true;
+        checks = "reported";
+      } else if (
         /^(?:the )?(?:tests?|checks?|verification|testing|re-?runs?|retests?) (?:(?:is|are) )?(?:still )?(?:running|under ?way|in progress|continues?)$/.test(
           predicate,
         )
@@ -488,20 +494,26 @@ function activityIn(row: ProjectStatus, body: string) {
         )
       )
         checks = "failed";
-      else if (
-        /^(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?|retesting)\b/.test(
-          predicate,
-        ) ||
-        /^(?:correction|(?:those|these|that|this|the) (?:test )?results?)\b/.test(predicate)
-      )
-        checks = "uncertain";
-      else if (!clause.includes("@row")) scoped = false;
+      else {
+        // Look for the subject anywhere in an unparsed clause. Unknown
+        // results must also prevent borrowing a pass from an earlier event.
+        if (
+          /\b(?:(?:re-?)?test(?:s|ing|ed)?|checks?|verification|(?:re-?)?runs?|suites?|results?|pass(?:ed|ing)?|fail(?:s|ed|ing)?|withdrawn|invalid)\b/.test(
+            predicate,
+          ) ||
+          (checks !== undefined && /^(?:that|those|this|these)\b/.test(clause)) ||
+          (/\bcorrection\b/.test(predicate) && (checks !== undefined || predicate !== "correction"))
+        )
+          ambiguousChecks = true;
+        if (!clause.includes("@row")) scoped = false;
+      }
       packaging =
         /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
           predicate,
         );
     }
   }
+  if (ambiguousChecks && (!checks || checks === "reported")) checks = "uncertain";
   return { checks, packaging };
 }
 
