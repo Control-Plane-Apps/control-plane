@@ -381,7 +381,8 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
                 top: removeButtonPlacement === "gutter" ? 0 : 4,
                 right: removeButtonPlacement === "gutter" ? 0 : 4,
               }}
-              // 22pt glyph plus 11pt on each side gives the 44pt minimum touch target.
+              // 22pt button plus 11pt slop: about 44pt wide; the strip clips touches above it,
+              // so about 37pt tall.
               hitSlop={11}
               // Removes at once, with no confirmation.
               onPress={() => props.onRemove(attachment.id)}
