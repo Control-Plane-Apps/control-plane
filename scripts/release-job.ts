@@ -50,7 +50,18 @@ export interface Scope {
   notes: string;
   adapter: string;
   transport?: string;
-  supervisor?: { command: string; inputs: string[] };
+  supervisor?: {
+    command: string;
+    inputs: string[];
+    operations?: {
+      ledger: string;
+      sample: string;
+      checks: string;
+      linux?: string;
+      signer: string;
+      hosts: Record<string, string>;
+    };
+  };
   hosts?: import("./release-adapter.ts").Host[];
   linux: boolean;
   peaks: Record<Phase, { bytes: number; millicores: number }>;

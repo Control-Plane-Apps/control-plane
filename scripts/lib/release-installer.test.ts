@@ -280,11 +280,44 @@ it("requires receipt continuity after the delivery fence opens", async () => {
   expect(actions).toEqual(["stop old", "replace new", "launch new"]);
 });
 
-it("restores the old service when permission is withdrawn after replacement", async () => {
-  const { host, target, activate, actions, status } = await fixture();
-  host.held = () => status.installed === "new";
-  expect(await activate(target)).toMatchObject({ state: "rolled-back" });
-  expect(actions).toEqual(["stop old", "replace new", "replace old", "launch old"]);
+it.each(["replace new", "launch new", "stop new", "replace old"])(
+  "holds recovery after %s and resumes without replay",
+  async (boundary) => {
+    const { host, target, activate, actions, status, inspect } = await fixture();
+    const session = host.session;
+    host.session = async () => ({ ...(await session()), signedIn: status.running === "old" });
+    host.held = () => actions.at(-1) === boundary;
+    await expect(activate(target)).rejects.toThrow("Stopped or held");
+    const paused = [...actions];
+    expect(paused.at(-1)).toBe(boundary);
+    expect(await inspect(target)).toBeUndefined();
+    expect(actions).toEqual(paused);
+    host.held = () => false;
+    expect(await inspect(target)).toMatchObject({ state: "rolled-back" });
+    expect(actions).toEqual([
+      "stop old",
+      "replace new",
+      ...(boundary === "replace new" ? [] : ["launch new", "stop new"]),
+      "replace old",
+      "launch old",
+    ]);
+  },
+);
+
+it("never retries a rollback mutation with no confirmed outcome", async () => {
+  const { host, target, activate, status, inspect } = await fixture();
+  const session = host.session;
+  host.session = async () => ({ ...(await session()), signedIn: status.running === "old" });
+  const stop = host.stop;
+  let attempts = 0;
+  host.stop = async (version) => {
+    if (version === "old") return stop(version);
+    attempts++;
+    throw Error("Lost response");
+  };
+  await expect(activate(target)).rejects.toThrow("Lost response");
+  await expect(inspect(target)).rejects.toThrow("Unconfirmed recovery action");
+  expect(attempts).toBe(1);
 });
 
 it("keeps delivery fenced when permission changes during health verification", async () => {
@@ -302,5 +335,27 @@ it("keeps delivery fenced when permission changes during health verification", a
   };
   await expect(activate(target)).rejects.toThrow("Delivery paused");
   expect(modes).toEqual(["pause"]);
+  expect(actions).toEqual(["stop old", "replace new", "launch new"]);
+});
+
+it("reconciles a held preflight without starting a second switch", async () => {
+  const { host, target, activate, inspect, actions } = await fixture();
+  let held = false;
+  let released = false;
+  host.held = () => held;
+  host.acquire = async (_, mode) => {
+    if (mode === "install" && !released) held = true;
+    return async (delivery) => {
+      released = delivery === "resume";
+    };
+  };
+  host.released = async () => released;
+  expect((await activate(target)).state).toBe("waiting");
+  expect(released).toBe(false);
+  expect(actions).toEqual([]);
+  held = false;
+  expect((await inspect(target))?.state).toBe("not-started");
+  expect(released).toBe(true);
+  expect((await activate(target)).state).toBe("healthy");
   expect(actions).toEqual(["stop old", "replace new", "launch new"]);
 });

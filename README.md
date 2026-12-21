@@ -14,7 +14,7 @@ This flavor of T3 includes:
 - A Cursor-style sidebar
 - Missing key bindings for things like the pull requests and usage views
 
-Ship a new signed Mac build with `vp run release:fork:desktop` after loading Apple notary credentials. That bumps the patch version, notarizes, and publishes a GitHub Release. Commit the version bump with the ship.
+Prepare the patch with `vp run release:fork:desktop --bump-only` and commit the version bump. From the clean approved checkout, load Apple notary credentials and run `vp run release:fork:desktop`. The [desktop release supervisor](docs/operations/desktop-release-supervisor.md) reads the approved job for that version and resumes it on subsequent runs.
 
 ## Why do this?
 Nick: I build with agents from different subscriptions all day, every day. I like having a surface I can control. I'm also very opinionated about interface clutter, and I wanted to bring a lot of the simplicity I enjoy from Codex/Cursor into my development experience. T3 has done a great job with the platform, I just want to take the front end in a different direction.

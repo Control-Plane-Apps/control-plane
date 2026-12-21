@@ -1824,10 +1824,11 @@ export const signAndNotarizeMacDmgs = Effect.fn("signAndNotarizeMacDmgs")(functi
       ChildProcess.make("codesign", ["--sign", identity, "--timestamp", "--force", dmg]),
       { label: `codesign ${name}`, verbose: input.verbose },
     );
-    yield* runCommand(
+    const [elapsed] = yield* runCommand(
       ChildProcess.make("xcrun", ["notarytool", "submit", dmg, ...authArgs, "--wait"]),
       { label: `notarytool submit ${name}`, verbose: true },
-    );
+    ).pipe(Effect.timed);
+    yield* Effect.log(`[desktop-artifact] notary-ms=${Math.round(Duration.toMillis(elapsed))}`);
     yield* runCommand(ChildProcess.make("xcrun", ["stapler", "staple", dmg]), {
       label: `stapler staple ${name}`,
       verbose: input.verbose,

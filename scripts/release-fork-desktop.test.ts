@@ -118,10 +118,10 @@ process.stdout.write(JSON.stringify(reply));
       ),
     };
     NodeFS.writeFileSync(NodePath.join(directory, "scope.json"), JSON.stringify(scope));
-    const run = () =>
+    const run = (args = ["--job", directory]) =>
       NodeChildProcess.spawnSync(
         process.execPath,
-        [NodePath.join(import.meta.dirname, "release-fork-desktop.ts"), "--job", directory],
+        [NodePath.join(import.meta.dirname, "release-fork-desktop.ts"), ...args],
         { cwd, env, encoding: "utf8", timeout: 30000 },
       );
     const events = () => NodeFS.readFileSync(NodePath.join(home, "events"), "utf8");
@@ -130,7 +130,7 @@ process.stdout.write(JSON.stringify(reply));
     expect(events()).not.toContain("sign ");
     NodeFS.unlinkSync(NodePath.join(home, "mutate"));
     NodeFS.writeFileSync(config, "original");
-    expect(run().stderr).toContain("publication disabled");
+    expect(run(["--release-version", version]).stderr).toContain("publication disabled");
     const prepared = events();
     expect(prepared.match(/^sign /gm)).toHaveLength(2);
     NodeFS.writeFileSync(config, "altered");

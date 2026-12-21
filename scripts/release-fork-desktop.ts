@@ -2,6 +2,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fork ship script spawns vp/gh with inherited stdio.
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
 import { releaseCli } from "./release-job.ts";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -279,9 +281,28 @@ if (import.meta.main) {
     args.includes("--job") ||
     (!args.includes("--skip-github") && !args.includes("--bump-only"))
   ) {
-    if (args.length && (args.length !== 2 || args[0] !== "--job"))
+    if (args.length && (args.length !== 2 || !["--job", "--release-version"].includes(args[0]!)))
       throw Error("Use --job DIRECTORY with the approved release scope");
-    await releaseCli("run", args[1] ?? process.env.CPLANE_RELEASE_JOB, true);
+    const version =
+      args[0] === "--release-version"
+        ? args[1]
+        : JSON.parse(
+            NodeFS.readFileSync(NodePath.join(REPO_ROOT, "apps/desktop/package.json"), "utf8"),
+          ).version;
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error("Invalid desktop version");
+    const standard = NodePath.join(
+      NodeOS.homedir(),
+      ".control-plane-releases",
+      FORK_DESKTOP_UPDATE_REPOSITORY,
+      version,
+    );
+    const directory =
+      args[0] === "--job"
+        ? args[1]
+        : args.length
+          ? standard
+          : (process.env.CPLANE_RELEASE_JOB ?? standard);
+    await releaseCli("run", directory, true);
   } else
     Command.run(releaseForkDesktopCommand, { version: "0.0.0" }).pipe(
       Effect.provide(NodeServices.layer),
