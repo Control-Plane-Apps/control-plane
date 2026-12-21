@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
+  COMPOSER_CONTEXT_MAX_RECORDS,
   ComposerContextId,
   EnvironmentId,
   MessageId,
@@ -551,11 +552,7 @@ describe("mobile composer drafts", () => {
     expect(reloaded.cloudDrafts.signedOut).toEqual({});
   });
 
-  it.each([
-    { name: "notes.txt", mimeType: "text/plain" },
-    { name: "document-photo.png", mimeType: "image/png" },
-    { name: "recording.mp4", mimeType: "video/mp4" },
-  ])(
+  it.each([{ name: "notes.txt", mimeType: "text/plain" }])(
     "removes $name after its last reference is deleted, while retaining native images",
     async ({ name, mimeType }) => {
       const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
@@ -602,6 +599,116 @@ describe("mobile composer drafts", () => {
       await cleanup.promise;
     },
   );
+
+  it("shows pasted and picked media only as thumbnails, with no inline chip", () => {
+    const key = "environment-1:media-without-chips";
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    const documentPhoto = {
+      id: "doc-photo",
+      type: "file" as const,
+      name: "scan.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 4,
+      fileUri: "file:///scan.jpg",
+    };
+    const video = { ...documentPhoto, id: "clip", name: "clip.mov", mimeType: "video/quicktime" };
+    const notes = { ...documentPhoto, id: "notes", name: "notes.txt", mimeType: "text/plain" };
+    setComposerDraftText(key, "look at this");
+    const insertion = captureComposerDraftInsertion(key, { start: 5, end: 7 });
+
+    expect(
+      appendComposerDraftAttachments(key, [photo, documentPhoto, video], {
+        appendReference: true,
+        insertion,
+      }),
+    ).toBe(0);
+    // Typed text, including a selection the paste was made over, is left alone.
+    expect(getComposerDraftSnapshot(key)).toMatchObject({
+      text: "look at this",
+      attachments: [photo, documentPhoto, video],
+    });
+    expect(getComposerDraftSnapshot(key).context).toBeUndefined();
+
+    // A document still reads as its chip beside the media.
+    appendComposerDraftAttachments(key, [notes], { appendReference: true });
+    const draft = getComposerDraftSnapshot(key);
+    expect(draft.text).toBe("look at this [notes.txt](t3-context://v1/file/notes) ");
+    expect(draft.context?.records.map((record) => record.contextId)).toEqual(["notes"]);
+    expect(draft.attachments.map((attachment) => attachment.id)).toEqual([
+      "photo-1",
+      "doc-photo",
+      "clip",
+      "notes",
+    ]);
+  });
+
+  it("removes a draft photo immediately and keeps the text and other attachments", () => {
+    const key = "environment-1:remove-photo";
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    const notes = {
+      id: "notes",
+      type: "file" as const,
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+      fileUri: "file:///notes.txt",
+    };
+    setComposerDraftText(key, "keep me");
+    appendComposerDraftAttachments(key, [photo, notes], { appendReference: true });
+    const before = getComposerDraftSnapshot(key);
+
+    removeComposerDraftAttachment(key, photo.id);
+
+    const after = getComposerDraftSnapshot(key);
+    expect(after.text).toBe(before.text);
+    expect(after.context).toEqual(before.context);
+    expect(after.attachments).toEqual([notes]);
+  });
+
+  it("still accepts media when every context slot is taken", () => {
+    const key = "environment-1:full-context-media";
+    const records = Array.from({ length: COMPOSER_CONTEXT_MAX_RECORDS }, (_, index) => ({
+      version: 1 as const,
+      contextId: `ctx-${index}` as never,
+      kind: "skill" as const,
+      label: "Skill",
+      name: "skill",
+    }));
+    const text = records
+      .map((record) => `[Skill](t3-context://v1/skill/${record.contextId})`)
+      .join(" ");
+    appAtomRegistry.set(composerDraftsAtom, {
+      [key]: { text, context: { version: 1, records }, attachments: [] },
+    });
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    expect(appendComposerDraftAttachments(key, [photo], { appendReference: true })).toBe(0);
+    expect(getComposerDraftSnapshot(key).attachments).toEqual([photo]);
+    expect(getComposerDraftSnapshot(key).text).toBe(text);
+  });
 
   it("rejects attachments atomically when no context slots remain", async () => {
     const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);

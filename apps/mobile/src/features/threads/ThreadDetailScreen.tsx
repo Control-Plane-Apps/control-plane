@@ -89,7 +89,11 @@ import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
 import type { ComposerEditorHandle } from "../../components/ComposerEditor";
 import type { StatusTone } from "../../components/StatusPill";
 import type { ComposerMediaSource, DraftComposerAttachment } from "../../lib/composerImages";
-import { CHAT_CONTENT_MAX_WIDTH, type LayoutVariant } from "../../lib/layout";
+import {
+  CHAT_CONTENT_MAX_WIDTH,
+  THREAD_FEED_COMPOSER_GAP,
+  type LayoutVariant,
+} from "../../lib/layout";
 import { IOS_NAV_BAR_HEIGHT } from "../../lib/layoutMetrics";
 import { editPendingThreadMessage } from "../../state/edit-pending-thread-message";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
@@ -616,11 +620,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // includes the card — the coverage extra is iOS-only.
   const userInputCoverageApplies = Platform.OS === "ios" && activeUserInputRequestId !== null;
   const combinedContentInsetEndAdjustment = useSharedValue(
-    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount),
+    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount) + THREAD_FEED_COMPOSER_GAP,
   );
   useAnimatedReaction(
     () =>
-      contentInsetEndAdjustment.value -
+      contentInsetEndAdjustment.value +
+      THREAD_FEED_COMPOSER_GAP -
       keyboardDockOffset * keyboardProgress.value +
       floatingControlCoverage.value +
       (userInputCoverageApplies ? userInputInsetProgress.value * userInputCardCoverage.value : 0),
@@ -1074,7 +1079,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
             contentTopInset={0}
             contentBottomInset={
-              estimatedOverlayHeight + (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0)
+              estimatedOverlayHeight +
+              THREAD_FEED_COMPOSER_GAP +
+              (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0)
             }
             contentMaxWidth={contentMaxWidth}
             layoutVariant={layoutVariant}

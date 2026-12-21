@@ -175,6 +175,7 @@ import {
   deriveThreadFeedInitialContentInset,
   deriveThreadWorkLogSizing,
   type LayoutVariant,
+  THREAD_WORK_ENTRY_GAP,
 } from "../../lib/layout";
 import {
   resolveMarkdownFontSizes,
@@ -279,7 +280,8 @@ const WIDE_MARKDOWN_BLOCK_OPTIONS = {
 
 // Fixed heights mirror renderFeedEntry's classNames and are only used while
 // text fits at the current font settings. Larger accessibility text is measured.
-const TURN_FOLD_HEIGHT = 42; // min-h-11 (38.5) + mb-1 (3.5), with the mobile 14px rem
+const TURN_FOLD_ROW_HEIGHT = 38.5; // min-h-11 with the mobile 14px rem
+const TURN_FOLD_HEIGHT = TURN_FOLD_ROW_HEIGHT + THREAD_WORK_ENTRY_GAP;
 // Tailwind spacing on the mobile 14px rem: px-3.5 on the user bubble, px-1 on
 // assistant rows. Images size their frame from these before their own layout.
 const USER_BUBBLE_HORIZONTAL_PADDING = 16;
@@ -1602,9 +1604,10 @@ function renderFeedEntry(
         accessibilityState={{ expanded: entry.expanded }}
         onPress={() => props.onToggleTurnFold(entry.turnId)}
         hitSlop={4}
-        className="mb-1 min-h-11 flex-row items-center gap-1 self-start"
+        className="min-h-11 flex-row items-center gap-1 self-start"
         style={{
-          minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.workRowSizing.estimatedRowHeight),
+          minHeight: Math.max(TURN_FOLD_ROW_HEIGHT, props.workRowSizing.estimatedRowHeight),
+          marginBottom: THREAD_WORK_ENTRY_GAP,
         }}
       >
         <Text
@@ -3161,13 +3164,14 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         case "message":
           // A collapsed reasoning row is the same chrome as a work toggle.
           return entry.message.role === "reasoning" && !expandedReasoningMessageIds.has(entry.id)
-            ? WORK_GROUP_TOGGLE_HEIGHT
+            ? WORK_GROUP_TOGGLE_HEIGHT + THREAD_WORK_ENTRY_GAP
             : undefined;
         case "turn-fold":
           return TURN_FOLD_HEIGHT;
         case "work-toggle":
+          return WORK_GROUP_TOGGLE_HEIGHT + (entry.expanded ? 0 : THREAD_WORK_ENTRY_GAP);
         case "thinking":
-          return WORK_GROUP_TOGGLE_HEIGHT;
+          return WORK_GROUP_TOGGLE_HEIGHT + THREAD_WORK_ENTRY_GAP;
         case "activity-group":
           if (isFeedDividerActivityGroup(entry)) {
             return undefined;

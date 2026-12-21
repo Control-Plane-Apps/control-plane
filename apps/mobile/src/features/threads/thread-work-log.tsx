@@ -38,7 +38,11 @@ import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPlaneMark } from "../../components/ControlPlaneMark";
 import { cn } from "../../lib/cn";
-import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
+import {
+  THREAD_WORK_ENTRY_GAP,
+  THREAD_WORK_ROW_MIN_HEIGHT,
+  type deriveThreadWorkLogSizing,
+} from "../../lib/layout";
 import {
   TEXT_SHIMMER_REST_MS,
   TEXT_SHIMMER_SWEEP_MS,
@@ -360,7 +364,6 @@ export function ShimmeringWorkContent(props: {
 // accessibility scaling can make the single-line text taller than that minimum.
 const WORK_ROW_HEIGHT = THREAD_WORK_ROW_MIN_HEIGHT;
 const WORK_ROW_GAP = 1; // gap-px
-const WORK_LOG_BOTTOM_MARGIN = 3.5; // mb-1 with the mobile 14px rem
 const WORK_GROUP_MAX_HEIGHT = 256;
 const WORK_GROUP_EDGE_FADE_HEIGHT = 12;
 
@@ -379,7 +382,7 @@ export function collapsedWorkLogHeight(activities: ReadonlyArray<ThreadFeedActiv
   }
   const height = workLogRowsHeight(activities);
   return (
-    WORK_LOG_BOTTOM_MARGIN +
+    THREAD_WORK_ENTRY_GAP +
     (activities[0]?.groupedToolDetail ? Math.min(height, WORK_GROUP_MAX_HEIGHT) : height)
   );
 }
@@ -443,7 +446,7 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
   }
 
   return (
-    <View className="-mx-1 mb-1 px-1 py-0">
+    <View className="-mx-1 px-1 py-0" style={{ marginBottom: THREAD_WORK_ENTRY_GAP }}>
       {props.activities[0]?.groupedToolDetail ? (
         <ThreadWorkGroupList
           activities={props.activities}
@@ -961,7 +964,11 @@ export function ThreadWorkGroupToggle(props: {
         : toolGroupSummaryGlyphName(props.summaryKind);
 
   return (
-    <View className="-mx-1 px-1 py-0">
+    // An open toggle stays flush with the rows it reveals; the group below carries the gap.
+    <View
+      className="-mx-1 px-1 py-0"
+      style={{ marginBottom: props.expanded ? 0 : THREAD_WORK_ENTRY_GAP }}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: props.expanded }}
@@ -1045,7 +1052,7 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
   const memberCount = summary.members.length;
   const canExpand = memberCount > 0;
   return (
-    <View className="-mx-1 mb-1 px-1">
+    <View className="-mx-1 px-1" style={{ marginBottom: THREAD_WORK_ENTRY_GAP }}>
       <Pressable
         accessibilityRole={canExpand ? "button" : undefined}
         accessibilityState={canExpand ? { expanded } : undefined}
@@ -1154,7 +1161,10 @@ export function ThreadThinkingRow(props: {
       accessible
       accessibilityLabel="Thinking"
       className="-mx-1 min-h-8 flex-row items-center px-1.5 py-0"
-      style={{ minHeight: props.rowSizing.estimatedRowHeight }}
+      style={{
+        minHeight: props.rowSizing.estimatedRowHeight,
+        marginBottom: THREAD_WORK_ENTRY_GAP,
+      }}
     >
       {/* Text only, as on the boards: no brain icon on Thinking. */}
       <ShimmeringWorkContent
@@ -1182,7 +1192,10 @@ export function ThreadReasoningRow(props: {
   readonly children: ReactNode;
 }) {
   return (
-    <View className={cn("-mx-1 px-1 py-0", props.expanded && "pb-1.5")}>
+    <View
+      className={cn("-mx-1 px-1 py-0", props.expanded && "pb-1.5")}
+      style={{ marginBottom: THREAD_WORK_ENTRY_GAP }}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: props.expanded }}

@@ -1,6 +1,11 @@
 // Fork-owned. Pure presentation for the phone Project menu's Managers section
 // (boards Clean-Phone-1 to 4) and the Summary badge in a thread header.
 
+import {
+  sectionAssistantAgents,
+  type AssistantAgentSectionInput,
+} from "@t3tools/client-runtime/state/assistants";
+
 /** What a menu row's dot says: running now, finished and unseen, or nothing. */
 export type AgentRunState = "working" | "finished" | null;
 
@@ -39,28 +44,36 @@ function runRank(state: AgentRunState): number {
  * another agent in the list belongs to that agent's top manager; everything
  * else (started by the coordinator, by the user, or with no record) is a
  * top-level row. Without `createdByThreadId` every agent is top-level.
+ *
+ * Hidden agents (settled ones, in the menu) are never listed, but the creator
+ * chain still runs through them: a worker belongs to its highest visible
+ * ancestor, and one whose only ancestors are hidden becomes a top-level row.
  */
 export function groupProjectManagers<T extends ManagedThread>(
   agents: ReadonlyArray<T>,
   stateOf: (thread: T) => AgentRunState,
+  isHidden: (thread: T) => boolean = () => false,
 ): ReadonlyArray<ManagerGroup<T>> {
   const byId = new Map(agents.map((agent) => [String(agent.id), agent]));
   const topOf = (agent: T): T => {
     const seen = new Set<string>();
     let current = agent;
+    let top = agent;
     for (;;) {
       seen.add(String(current.id));
       const parentId = readCreatedByThreadId(current);
       const parent = parentId === null ? undefined : byId.get(String(parentId));
-      if (parent === undefined) return current;
+      if (parent === undefined) return top;
       // A creator loop has no top; each agent in it stays a top-level row.
       if (seen.has(String(parent.id))) return agent;
       current = parent;
+      if (!isHidden(current)) top = current;
     }
   };
   const workers = new Map<string, T[]>();
   const managers: T[] = [];
   for (const agent of agents) {
+    if (isHidden(agent)) continue;
     const top = topOf(agent);
     if (top === agent) {
       managers.push(agent);
@@ -92,6 +105,23 @@ export function managerRunState<T>(
 ): AgentRunState {
   if (own === "working") return own;
   return workers.some((worker) => stateOf(worker) === "working") ? "working" : own;
+}
+
+/**
+ * The Project menu's agents: settled ones are hidden, decided exactly as Home
+ * and the Settled screen decide it, so the menu never lists what Home calls
+ * settled. Reopening an agent clears its settled state, so it lists again.
+ * The capability flags belong to the Project's environment.
+ */
+export function settledProjectMenuAgents<T extends AssistantAgentSectionInput>(
+  agents: ReadonlyArray<T>,
+  options: {
+    readonly now: string;
+    readonly supportsSnooze: boolean;
+    readonly supportsSettlement: boolean;
+  },
+): ReadonlySet<T> {
+  return new Set(sectionAssistantAgents(agents, options).settled);
 }
 
 /** The workers an open manager shows, and how many sit behind "N more". */

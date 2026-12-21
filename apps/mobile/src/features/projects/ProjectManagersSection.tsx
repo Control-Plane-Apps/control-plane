@@ -81,6 +81,8 @@ export function ProjectManagersSection(props: {
   readonly projectKey: string;
   /** The Project's agents in menu order (coordinator excluded). */
   readonly agents: ReadonlyArray<EnvironmentThreadShell>;
+  /** Agents in `agents` that are settled: not listed, but still link workers to managers. */
+  readonly settled: ReadonlySet<EnvironmentThreadShell>;
   readonly onOpenThread: (thread: EnvironmentThreadShell) => void;
 }) {
   const { projectKey, onOpenThread } = props;
@@ -92,8 +94,8 @@ export function ProjectManagersSection(props: {
     [visits],
   );
   const groups = useMemo(
-    () => groupProjectManagers(props.agents, stateOf),
-    [props.agents, stateOf],
+    () => groupProjectManagers(props.agents, stateOf, (thread) => props.settled.has(thread)),
+    [props.agents, props.settled, stateOf],
   );
   if (groups.length === 0) return null;
 

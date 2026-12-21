@@ -486,6 +486,15 @@ export function resetComposerDraftsLoadState(): void {
   persistRetryNeeded = false;
 }
 
+/** Pictures and videos preview as thumbnails above the composer instead of as inline chips. */
+function isComposerMediaAttachment(attachment: DraftComposerAttachment): boolean {
+  return (
+    attachment.type === "image" ||
+    imageMimeType(attachment) !== null ||
+    videoMimeType(attachment) !== null
+  );
+}
+
 function attachmentContextRecord(
   attachment: DraftComposerAttachment,
   contextId = ComposerContextId.make(attachment.id),
@@ -1372,9 +1381,11 @@ export function appendComposerDraftAttachments(
   let removed: ReadonlyArray<DraftComposerAttachment> = [];
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
-    const retained = options?.appendReference
-      ? draftWithoutInsertionSelection(draftKey, existing, options.insertion)
-      : existing;
+    // A chip replaces the selection it was pasted over, so that selection's chips free up room.
+    const retained =
+      options?.appendReference && !attachments.every(isComposerMediaAttachment)
+        ? draftWithoutInsertionSelection(draftKey, existing, options.insertion)
+        : existing;
     const remaining = options?.allowOverflow
       ? attachments.length
       : Math.max(
@@ -1384,26 +1395,43 @@ export function appendComposerDraftAttachments(
             options?.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
           ) - retained.attachments.length,
         );
-    const contextCapacity = options?.appendReference
+    // Only files that read as an inline chip take a context record. Media shows as its
+    // thumbnail above the composer, and a chip beside it would show the same item twice.
+    let contextCapacity = options?.appendReference
       ? Math.max(0, COMPOSER_CONTEXT_MAX_RECORDS - (retained.context?.records.length ?? 0))
       : attachments.length;
-    const accepted = attachments.slice(0, Math.min(remaining, contextCapacity));
+    let acceptedCount = 0;
+    while (acceptedCount < Math.min(remaining, attachments.length)) {
+      const next = attachments[acceptedCount]!;
+      if (options?.appendReference && !isComposerMediaAttachment(next)) {
+        if (contextCapacity === 0) break;
+        contextCapacity -= 1;
+      }
+      acceptedCount += 1;
+    }
+    const accepted = attachments.slice(0, acceptedCount);
     rejected = attachments.slice(accepted.length);
     if (accepted.length === 0) {
       return current;
     }
     let draft = { ...existing, attachments: [...existing.attachments, ...accepted] };
     if (options?.appendReference) {
-      const records = accepted.map((attachment) => attachmentContextRecord(attachment));
-      const inserted = draftWithInsertedContext(
-        draftKey,
-        draft,
-        {
-          text: records.map(formatComposerContextReference).join(" "),
-          context: { version: 1, records },
-        },
-        options?.insertion,
-      );
+      const records = accepted
+        .filter((attachment) => !isComposerMediaAttachment(attachment))
+        .map((attachment) => attachmentContextRecord(attachment));
+      // Media alone leaves the text, and any selection the paste was made over, untouched.
+      const inserted =
+        records.length > 0
+          ? draftWithInsertedContext(
+              draftKey,
+              draft,
+              {
+                text: records.map(formatComposerContextReference).join(" "),
+                context: { version: 1, records },
+              },
+              options?.insertion,
+            )
+          : draft;
       if (!inserted) {
         rejected = attachments;
         return current;
