@@ -29,6 +29,7 @@ import type { ProviderInstance } from "../provider/ProviderDriver.ts";
 const project = ProjectId.make("project");
 const owner = ThreadId.make("owner");
 const linked = {
+  title: "Remote checks",
   state: "open",
   threadId: "remote",
   phase: "running",

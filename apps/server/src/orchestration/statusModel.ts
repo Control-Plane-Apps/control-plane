@@ -8,6 +8,7 @@ import {
   type ThreadId,
   type OrchestrationEvent,
 } from "@cp/contracts";
+import { DateTime, Option } from "effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,7 @@ export const statusInstructions = [
   "statusKind is queued, in-progress, waiting or done. When blocked replace the previous stage immediately even if progress is unchanged. Include waitingOn and signal hold or risk for blockers. A finished agent turn or session alone (turnOnly) means no change.",
   "When a report explicitly confirms the work is complete and all required outcomes are met, return a done change, even after earlier failed checks. Mark the supported outcomes complete, including Tested and In the build. Omit obsolete blocker fields.",
   "Build inclusion proves only that the work is in a build. It can finish the assigned work without a release. Never claim shipped, released, live, available to users or ready to use without explicit release evidence for that row. Example for tested work included in a build: Tests passed and the change is in the build.",
+  "Require a current affirmative report for this exact change and row. Tests, build inclusion, merging, deployment and availability are separate facts. Never infer one from another. Ignore old versions, other rows, plans and turn or settlement notices. A later failure or reopened work supersedes earlier success. If unsure, omit the change.",
   "Never modify questions or user actions. For these rows only the update goes into history. Leave corrections alone until new evidence arrives for that line. Respect clarifications. Do not repeat existing updates.",
   "Only change complete on existing outcomes [{label,complete}] with explicit evidence. Preserve labels and order. Explain any drop in progress when scope grows.",
 ].join(" ");
@@ -93,6 +95,7 @@ export function statusEventGate(sequence: number) {
 export interface Evidence {
   readonly ownerKey?: string;
   readonly turnOnly?: boolean;
+  readonly truncated?: boolean;
   readonly ids: readonly string[];
   readonly text: string;
   readonly from: string;
@@ -148,13 +151,22 @@ export function statusClarifications() {
     },
   };
 }
+function timestamp(value: string) {
+  const date = DateTime.make(value);
+  return Option.isSome(date) ? DateTime.toEpochMillis(date.value) : Number.NaN;
+}
+
 export function acceptsEvidence(
   id: string,
   corrected: string | undefined,
   events: readonly Evidence[],
 ) {
-  return (
-    !corrected || events.some((e) => e.ids.includes(id) && e.at > corrected && substantiveReport(e))
+  return events.some(
+    (e) =>
+      (!corrected ||
+        (e.ids.length === 1 && e.ids[0] === id && timestamp(e.at) > timestamp(corrected))) &&
+      !e.truncated &&
+      substantiveReport(e),
   );
 }
 export function statusTrigger(event: OrchestrationEvent):
@@ -243,13 +255,17 @@ export function affectedRows(
   threads: readonly string[],
   text: string,
 ) {
+  const body = reportBody({ text }).toLowerCase();
   return board
     .filter(
       (row) =>
         row.agents?.some((a) => threads.includes(a)) ||
         text.includes("[status:" + row.id + "]") ||
         text.includes("[status:" + row.id + "@") ||
-        (!row.agents?.length && text.trim().toLowerCase() === row.title.toLowerCase()),
+        (!row.agents?.length &&
+          (body === row.title.toLowerCase() ||
+            body.startsWith(row.title.toLowerCase() + " ") ||
+            body.startsWith(row.title.toLowerCase() + ": "))),
     )
     .map((row) => row.id);
 }
@@ -294,16 +310,21 @@ export function statusQueue(
 }
 
 type StatusChange = (typeof statusOutput.Type)["changes"][number];
-const releaseClaim =
-  /\b(?:released|shipped|deployed|went live|(?:is|are|now) live|ready (?:to use|for (?:users|customers))|available (?:to|for) (?:all )?(?:users|customers|everyone|download)|now available|users can (?:now )?(?:use|access|download))\b/i;
-const releaseProof =
-  /\b(?:(?:is|are|was|were|has been|have been) (?:now )?(?:released|shipped|live|available to (?:users|customers|everyone))|(?:deployed to|live in) production|went live)\b/i;
 const turnOnly =
   /^(?:(?:agent )?(?:turn|session) (?:finished|completed)|\(no final message\))[.!]?$/i;
 function substantiveReport(event: Evidence) {
-  return !event.turnOnly && !turnOnly.test(reportBody(event));
+  const body = reportBody(event);
+  return (
+    !event.turnOnly &&
+    !!body &&
+    !turnOnly.test(body) &&
+    !/^(?:.*\s)?(?:open (?:idle|completed)|settled (?:idle|completed|failed|running|stale))[.!]?$/i.test(
+      body,
+    ) &&
+    !/^(?:idle|settled|ready|finished|completed)[.!]?$/i.test(body)
+  );
 }
-function reportBody(event: Evidence) {
+function reportBody(event: Pick<Evidence, "text">) {
   return event.text
     .trim()
     .replace(/^Result from agent [^\n]+\n\n/, "")
@@ -311,47 +332,199 @@ function reportBody(event: Evidence) {
     .trim();
 }
 
-// Recover a missing or overstated completion only for a named, unambiguous
-// report that proves the two remaining standard next-deploy outcomes.
-function completedBuild(row: ProjectStatus, event: Evidence): StatusChange | undefined {
-  const outcomes = row.outcomes;
+// A model proposal selects the row and suggests a stage. It cannot attest to
+// a milestone. Match whole affirmative clauses and render only proved facts,
+// so an unexpected paraphrase cannot add a second, unsupported claim.
+const milestones = {
+  tested:
+    /^(?:(?:has |have )?passed (?:all )?(?:tests|checks)|(?:all )?(?:tests|checks) (?:have )?passed)$/i,
+  built:
+    /^(?:(?:is|are|was|were|has been|have been) )?(?:now )?(?:included )?in (?:the|this) build$/i,
+  merged: /^(?:(?:is|are|was|were|has been|have been) )?merged(?: (?:to|into) main)?$/i,
+  deployed: /^(?:(?:was|were|has been|have been) )?deployed to production$/i,
+  released:
+    /^(?:(?:is|are|was|were|has been|have been) )?(?:now )?(?:released|shipped)(?: to (?:users|customers|everyone))?$/i,
+  complete: /^(?:(?:all )?work )?(?:(?:is|are|has been|have been) )?complete(?:d)?$/i,
+  packaging: /^(?:build )?packaging (?:is )?(?:underway|in progress|started)$/i,
+};
+type Milestone = keyof typeof milestones;
+const outcomesByLabel = new Map<string, Milestone>([
+  ["tested", "tested"],
+  ["in the build", "built"],
+  ["merged", "merged"],
+  ["deployed to production", "deployed"],
+  ["released", "released"],
+  ["shipped", "released"],
+]);
+const descriptions: Record<Milestone, string> = {
+  tested: "Tests passed.",
+  built: "The change is in the build.",
+  merged: "The change was merged.",
+  deployed: "The change was deployed to production.",
+  released: "The change was released.",
+  complete: "Work is complete.",
+  packaging: "Packaging is underway.",
+};
+
+function scopedReport(row: ProjectStatus, body: string) {
+  const title = body.slice(0, row.title.length);
+  return title.toLowerCase() === row.title.toLowerCase() && /^:?\s+/.test(body.slice(title.length))
+    ? body.slice(title.length).replace(/^:?\s+/, "")
+    : body;
+}
+
+function proveMilestones(row: ProjectStatus, body: string) {
+  const report = scopedReport(row, body);
+  const named = report !== body;
+  if (/^completed[.!]?$/i.test(report)) return;
+  const facts = new Set<Milestone>();
+  for (const clause of report.split(/(?:[.!]\s+|,? and |; |, )/i)) {
+    const fact = (Object.keys(milestones) as Milestone[]).find((key) =>
+      milestones[key].test(clause.replace(/[.!]$/, "")),
+    );
+    if (!fact || (!named && fact !== "tested" && fact !== "packaging")) return;
+    facts.add(fact);
+  }
+  if (facts.has("packaging") && facts.size > 1 && !(facts.size === 2 && facts.has("tested")))
+    return;
+  return facts;
+}
+
+function milestoneChange(
+  row: ProjectStatus,
+  facts: Set<Milestone>,
+  proposal?: StatusChange,
+): StatusChange | undefined {
+  const outcomes = row.outcomes?.map((o) => {
+    const proof = outcomesByLabel.get(o.label.toLowerCase());
+    return proof && facts.has(proof) ? { ...o, complete: true } : o;
+  });
+  const complete = facts.has("complete") && !outcomes?.some((o) => !o.complete);
+  // Explicit build completion also repairs an omitted model edit, including
+  // a resolved blocker followed by a successful build in the same batch.
+  const completedBuild =
+    complete &&
+    facts.has("tested") &&
+    facts.has("built") &&
+    row.nextDeploy &&
+    outcomes &&
+    outcomes.length >= 3 &&
+    outcomes.at(-2)?.label === "Tested" &&
+    outcomes.at(-1)?.label === "In the build";
   if (
-    !row.nextDeploy ||
-    !outcomes ||
-    outcomes.length < 3 ||
-    outcomes.at(-2)?.label !== "Tested" ||
-    outcomes.at(-1)?.label !== "In the build" ||
-    outcomes.slice(0, -2).some((o) => !o.complete) ||
-    !["in-progress", "waiting", "queued"].includes(statusKindOf(row)) ||
-    event.ids.length !== 1 ||
-    event.at <= row.updatedAt
+    statusKindOf(row) === "done" ||
+    (!proposal && !["waiting", "queued", "in-progress"].includes(statusKindOf(row)))
   )
     return;
-  const report = reportBody(event);
-  if (!report.startsWith(row.title)) return;
-  const facts = report.slice(row.title.length).trim();
-  // Accept affirmative statements in any order, never guesses, instructions,
-  // partial completion, outstanding blockers or a different feature's results.
-  const clauses = facts.split(/(?:[.!]\s+|,? and |; |, )/i).map((c) => c.replace(/[.!]$/, ""));
+  if (!completedBuild && (!proposal || (proposal.statusKind === "done" && !complete))) return;
+  if (facts.has("complete") && !complete) return;
+  if (!complete && proposal?.statusKind !== "in-progress") return;
   if (
-    clauses.length !== 3 ||
-    !clauses.some((c) =>
-      /^(?:(?:has |have )?passed (?:all )?tests|(?:all )?tests passed)$/i.test(c),
-    ) ||
-    !clauses.some((c) =>
-      /^(?:(?:is|are) )?(?:now )?(?:included )?in (?:the|this) build$/i.test(c),
-    ) ||
-    !clauses.some((c) => /^(?:all )?work (?:is |has been )?completed?$/i.test(c))
+    !complete &&
+    outcomes?.length &&
+    outcomes.every((o) => o.complete) &&
+    !row.outcomes?.every((o) => o.complete)
   )
     return;
+  const summary = completedBuild
+    ? "Tests passed and the change is in the build."
+    : descriptions[complete ? "complete" : [...facts].at(-1)!];
+  const update = completedBuild
+    ? summary
+    : [...facts]
+        .map((f) => descriptions[f])
+        .slice(0, 2)
+        .join(" ");
   return {
     id: row.id,
     title: row.title,
-    summary: "Tests passed and the change is in the build.",
-    update: "Tests passed and the change is in the build.",
-    statusKind: "done",
-    outcomes: outcomes.map(({ label }) => ({ label, complete: true })),
+    statusKind: complete ? "done" : "in-progress",
+    summary,
+    update,
+    ...(outcomes ? { outcomes } : {}),
   };
+}
+
+function activeChange(
+  row: ProjectStatus,
+  body: string,
+  proposal: StatusChange,
+): StatusChange | undefined {
+  const base = { id: row.id, title: row.title };
+  const scoped = scopedReport(row, body);
+  // A custom outcome can be confirmed or reopened by its exact existing
+  // label. Never take new labels or progress values from model prose.
+  if (proposal.statusKind === "in-progress" && scoped !== body && row.outcomes) {
+    for (const outcome of row.outcomes) {
+      if (outcomesByLabel.has(outcome.label.toLowerCase())) continue;
+      const fact = scoped.replace(/[.!]$/, "");
+      const complete = fact === outcome.label + " is complete";
+      if (!complete && fact !== outcome.label + " was reopened") continue;
+      if (
+        outcome.complete === complete ||
+        (complete && row.outcomes.every((o) => o === outcome || o.complete))
+      )
+        return;
+      const summary = complete ? "An outcome is complete." : "An outcome was reopened.";
+      return {
+        ...base,
+        statusKind: "in-progress",
+        summary,
+        update: fact + ".",
+        outcomes: row.outcomes.map((o) => (o === outcome ? { ...o, complete } : o)),
+      };
+    }
+  }
+  if (
+    proposal.statusKind === "waiting" &&
+    !/\b(?:not|never|no longer|unblocked|resolved|previous|earlier|older|resumed)\b|\?/i.test(body)
+  ) {
+    // Extract the dependency from the report rather than copying a proposed
+    // waitingOn field that could describe a different task or a release.
+    const missing = /\bmissing ([\p{L} -]{1,36}) blocks?\b/iu.exec(body)?.[1];
+    const dependency =
+      /\b(?:blocked (by|until)|waiting (on|for)|cannot proceed (until)) ([\p{L} -]{1,44})(?:[.!]|$)/iu.exec(
+        body,
+      );
+    const subject = dependency?.[4];
+    const failed =
+      /^(?:(?:the )?(?:checks|tests|build|deployment|packaging) failed|failed to start|error|interrupted|stopped|open failed|lost failed)[.!]?$/i.test(
+        scoped,
+      );
+    const blocked = /\b(?:blocked|blocks|cannot proceed|stalled)\b/i.test(body);
+    if (!missing && !dependency && !failed && !blocked) return;
+    const summary = missing
+      ? "Missing " + missing + "."
+      : failed
+        ? "Work stopped after a problem."
+        : "Work is blocked.";
+    const waitingOn = missing ?? subject ?? (failed ? "Investigation" : "Blocker resolution");
+    return {
+      ...base,
+      statusKind: "waiting",
+      summary,
+      update: subject
+        ? "Waiting " + (dependency?.includes("until") ? "until " : "for ") + subject + "."
+        : summary,
+      waitingOn,
+      signal: proposal.signal === "risk" ? "risk" : "hold",
+    };
+  }
+  if (proposal.statusKind !== "in-progress") return;
+  const activity =
+    /^(?:(?:is|are) )?being (tested|reviewed|packaged|implemented|checked)[.!]?$/i.exec(scoped);
+  if (activity) {
+    const summary = "The change is being " + activity[1]!.toLowerCase() + ".";
+    return { ...base, statusKind: "in-progress", summary, update: summary };
+  }
+  const progress = scoped
+    .replace(/ No results yet[.!]?$/i, "")
+    .match(
+      /(?:^|[.!] )(checks|testing|tests|review|work|implementation|packaging) (?:is |are |has |have )?(resumed|restarted|underway|in progress|started|reopened)[.!]?$/i,
+    );
+  if (!progress) return;
+  const summary = progress[0].replace(/^[.!] /, "").replace(/[.!]?$/, ".");
+  return { ...base, statusKind: "in-progress", summary, update: summary };
 }
 
 export function validatedChanges(
@@ -360,43 +533,61 @@ export function validatedChanges(
   proposed: readonly StatusChange[],
 ) {
   const latest = new Map<string, Evidence>();
-  const substantive = events.filter(substantiveReport);
-  if (!substantive.length) return [];
-  for (const event of substantive)
-    for (const id of event.ids) {
+  const ambiguous = new Set<string>();
+  for (const event of events) {
+    if (!substantiveReport(event)) continue;
+    for (const id of new Set(event.ids)) {
       const prior = latest.get(id);
-      if (!prior || event.at >= prior.at) latest.set(id, event);
+      if (!prior || timestamp(event.at) > timestamp(prior.at)) {
+        latest.set(id, event);
+        ambiguous.delete(id);
+      } else if (timestamp(event.at) === timestamp(prior.at) && event.text !== prior.text) {
+        ambiguous.add(id);
+      }
     }
-  const accepted = new Map<string, StatusChange>();
-  for (const change of proposed) {
-    const evidence = latest.get(change.id);
-    if (!evidence && events.some((e) => e.ids.includes(change.id))) continue;
-    const release =
-      [change.title, change.summary, change.update, change.waitingOn ?? ""].some((value) =>
-        releaseClaim.test(value),
-      ) ||
-      change.outcomes?.some(
-        (o, index) =>
-          o.complete &&
-          releaseClaim.test(o.label) &&
-          !rows.find((row) => row.id === change.id)?.outcomes?.[index]?.complete,
-      );
-    if (
-      release &&
-      (!evidence ||
-        evidence.ids.length !== 1 ||
-        !releaseProof.test(reportBody(evidence)) ||
-        /\b(?:not|never|if|until|pending|planned)\b|\?/i.test(evidence.text))
-    )
-      continue;
-    if (!accepted.has(change.id)) accepted.set(change.id, change);
   }
+  const result: StatusChange[] = [];
   for (const row of rows) {
     const evidence = latest.get(row.id);
-    if (!evidence || accepted.get(row.id)?.statusKind === "done") continue;
-    const completion = completedBuild(row, evidence);
-    if (completion && (accepted.has(row.id) || accepted.size < 30))
-      accepted.set(row.id, completion);
+    if (
+      !evidence ||
+      ambiguous.has(row.id) ||
+      evidence.truncated ||
+      evidence.ids.length !== 1 ||
+      !(timestamp(evidence.at) > timestamp(row.updatedAt))
+    )
+      continue;
+    const body = reportBody(evidence);
+    const proposal = proposed.find((p) => p.id === row.id);
+    const facts = proveMilestones(row, body);
+    const change = facts
+      ? milestoneChange(row, facts, proposal)
+      : proposal && activeChange(row, body, proposal);
+    if (change) result.push(change);
+    if (result.length === 30) break;
   }
-  return [...accepted.values()];
+  // Unassigned evidence can introduce work only when it explicitly names
+  // the proposed line and its initial stage. Never create it already finished.
+  for (const change of proposed) {
+    if (result.length >= 30) break;
+    if (rows.some((r) => r.id === change.id) || result.some((r) => r.id === change.id)) continue;
+    const title = change.title;
+    const stage = change.statusKind;
+    if (stage !== "queued" && stage !== "in-progress") continue;
+    if (!/^[\p{L}\p{N} -]+$/u.test(title)) continue;
+    const evidence = events.findLast((e) => !e.ids.length && reportBody(e).startsWith(title + " "));
+    if (!evidence || evidence.truncated || !substantiveReport(evidence)) continue;
+    const fact = reportBody(evidence).slice(title.length).trim();
+    if (
+      !(
+        stage === "queued"
+          ? /^(?:is )?(?:queued|planned)[.!]?$/i
+          : /^(?:is |has )?(?:underway|started|in progress)[.!]?$/i
+      ).test(fact)
+    )
+      continue;
+    const summary = stage === "queued" ? "Work is queued." : "Work is in progress.";
+    result.push({ id: change.id, title, statusKind: stage, summary, update: summary });
+  }
+  return result;
 }

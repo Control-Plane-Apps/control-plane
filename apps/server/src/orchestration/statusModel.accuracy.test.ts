@@ -82,9 +82,10 @@ describe("status evidence", () => {
         [{ ...done, outcomes: [{ label: "Released", complete: true }] }],
       ),
     ).toEqual([]);
-    expect(validatedChanges([row], [report("Calendar links were released.")], [release])).toEqual([
-      release,
-    ]);
+    // Release alone cannot attest to the remaining tests and build.
+    expect(validatedChanges([row], [report("Calendar links were released.")], [release])).toEqual(
+      [],
+    );
     expect(
       validatedChanges([row], [report("Calendar links were not released.")], [release]),
     ).toEqual([]);
@@ -127,5 +128,182 @@ describe("status evidence", () => {
         [done],
       ),
     ).toEqual([]);
+  });
+});
+
+describe("proposals are not evidence", () => {
+  const unsafe = {
+    ...done,
+    title: "Customers can now use it",
+    summary: "Already merged and available.",
+    update: "Everyone has it. The rollout is over.",
+    waitingOn: "Customers can now use it",
+  };
+  const advancing = { ...unsafe, statusKind: "in-progress" as const };
+  it("rejects proposed completion and unsupported text, even when stage stays active", () => {
+    for (const text of [
+      "Checks failed. Work is blocked.",
+      "Calendar links have not been merged.",
+      "Calendar links were never released.",
+      "Calendar links weren't shipped.",
+      "Calendar links may have been deployed to production.",
+      "Calendar links will be merged if tests pass.",
+      "Calendar links were released?",
+      "Calendar links were merged last year.",
+      "The previous version was released. Calendar links are still testing.",
+      "Calendar links v1 was released. This change is still testing.",
+      "Calendar links were released. The change was reverted.",
+      "Calendar links are in the build, but tests failed.",
+      "Help pages were released.",
+      "Calendar links: the guide was released.",
+      "Calendar links work is not complete.",
+      "Result from agent worker: finished\n\n(no final message)",
+    ]) {
+      for (const proposal of [unsafe, advancing]) {
+        expect(validatedChanges([row], [report(text)], [proposal]), text).toEqual([]);
+      }
+    }
+  });
+  it("does not replay success across a later failure, reopening or ambiguous batch", () => {
+    for (const events of [
+      [build, report("Tests failed.", 4)],
+      [report("Work reopened.", 4), build],
+      [build, report("Work reopened.")],
+      [{ ...build, ids: ["other"] }],
+      [{ ...build, ids: ["feature", "other"] }],
+      [{ ...build, truncated: true }],
+      [{ ...build, at: "2026-01-01T10:00:00.000Z" }],
+      [{ ...build, at: "2026-01-01T11:00:00+02:00" }],
+    ])
+      expect(validatedChanges([row], events, [unsafe])).toEqual([]);
+    for (const proposal of [unsafe, advancing]) {
+      expect(validatedChanges([row], [build], [proposal])).toEqual(
+        validatedChanges([row], [build], []),
+      );
+    }
+  });
+  it("treats testing, inclusion, merging, deployment and release as independent facts", () => {
+    const facts = [
+      ["Tested", "passed all tests", "Tests passed."],
+      ["In the build", "are included in the build", "The change is in the build."],
+      ["Merged", "were merged into main", "The change was merged."],
+      [
+        "Deployed to production",
+        "were deployed to production",
+        "The change was deployed to production.",
+      ],
+      ["Released", "were released", "The change was released."],
+    ] as const;
+    const board = {
+      ...row,
+      nextDeploy: false,
+      outcomes: facts.map(([label]) => ({ label, complete: false })),
+    };
+    for (const [label, fact, summary] of facts) {
+      const events = [report(row.title + " " + fact + ".")];
+      expect(validatedChanges([board], events, [unsafe])).toEqual([]);
+      expect(validatedChanges([board], events, [advancing])).toEqual([
+        {
+          id: row.id,
+          title: row.title,
+          statusKind: "in-progress",
+          summary,
+          update: summary,
+          outcomes: board.outcomes.map((o) => ({ ...o, complete: o.label === label })),
+        },
+      ]);
+    }
+  });
+  it("does not turn shell lifecycle notices into evidence or unlock corrections", () => {
+    for (const event of [
+      report("Agent turn finished."),
+      report("Calendar links open idle"),
+      report("Calendar links settled completed"),
+      report("Calendar links settled idle"),
+      { ...build, turnOnly: true },
+    ]) {
+      expect(acceptsEvidence(row.id, row.updatedAt, [event])).toBe(false);
+      expect(validatedChanges([row], [event], [unsafe])).toEqual([]);
+    }
+  });
+  it("reports only the supported current stage and preserves unverified outcomes", () => {
+    const waiting = { ...unsafe, statusKind: "waiting" as const };
+    const [blocked] = validatedChanges(
+      [row],
+      [report("Calendar links are blocked until the editor returns.")],
+      [waiting],
+    );
+    expect(blocked).toEqual({
+      id: row.id,
+      title: row.title,
+      statusKind: "waiting",
+      summary: "Work is blocked.",
+      update: "Waiting until the editor returns.",
+      waitingOn: "the editor returns",
+      signal: "hold",
+    });
+    const [resumed] = validatedChanges(
+      [row],
+      [report("The editor returned. Checks have resumed. No results yet.")],
+      [advancing],
+    );
+    expect(resumed).toEqual({
+      id: row.id,
+      title: row.title,
+      statusKind: "in-progress",
+      summary: "Checks have resumed.",
+      update: "Checks have resumed.",
+    });
+    expect(
+      validatedChanges([row], [report("Calendar links are being tested.")], [advancing])[0]?.update,
+    ).toBe("The change is being tested.");
+  });
+  it("requires separate confirmation of completion after a release", () => {
+    const plain = { ...row, nextDeploy: false, outcomes: [] };
+    expect(validatedChanges([plain], [report("Calendar links were released.")], [unsafe])).toEqual(
+      [],
+    );
+    expect(
+      validatedChanges(
+        [plain],
+        [report("Calendar links were released. Work is complete.")],
+        [unsafe],
+      ),
+    ).toEqual([
+      {
+        id: row.id,
+        title: row.title,
+        statusKind: "done",
+        summary: "Work is complete.",
+        update: "The change was released. Work is complete.",
+        outcomes: [],
+      },
+    ]);
+  });
+  it("can reopen a named custom outcome without adopting unrelated model claims", () => {
+    const [change] = validatedChanges(
+      [row],
+      [report("Calendar links: Work offline was reopened.")],
+      [advancing],
+    );
+    expect(change?.update).toBe("Work offline was reopened.");
+    expect(change?.outcomes).toEqual(row.outcomes?.map((o) => ({ ...o, complete: false })));
+    expect(
+      validatedChanges([row], [report("Help pages: Work offline was reopened.")], [advancing]),
+    ).toEqual([]);
+  });
+  it("allows a named new queue entry without ungrounded text or progress", () => {
+    const event = { ...report("Calendar links are complete."), ids: [] };
+    expect(validatedChanges([], [event], [done])).toEqual([]);
+    const queued = { ...unsafe, title: row.title, statusKind: "queued" as const };
+    expect(validatedChanges([], [{ ...event, text: "Calendar links queued." }], [queued])).toEqual([
+      {
+        id: row.id,
+        title: row.title,
+        summary: "Work is queued.",
+        update: "Work is queued.",
+        statusKind: "queued",
+      },
+    ]);
   });
 });

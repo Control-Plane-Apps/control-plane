@@ -272,7 +272,8 @@ export const layer = Layer.effect(
               ownerKey: current.ownerKey,
               ids,
               from: agent.threadId,
-              turnOnly: agent.phase === "completed" && agent.state === "open",
+              turnOnly:
+                agent.state === "settled" || agent.phase === "idle" || agent.phase === "completed",
               text: agent.title + " " + agent.state + " " + agent.phase,
               at: event.occurredAt,
             });
@@ -322,6 +323,7 @@ export const layer = Layer.effect(
           turnOnly: trigger.terminal === true && text === "ready",
           from: trigger.agent ?? thread.title,
           text: text.slice(-12000),
+          truncated: text.length > 12000,
           at: event.occurredAt,
         });
         if (work) yield* Effect.forkIn(work, scope);
