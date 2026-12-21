@@ -447,6 +447,7 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     const thread = ThreadId.make("new-linked-worker");
     const grant = {
       ...approval,
+      scope: { version: 2, criteria: ["Review"], nextAction: "Verify" },
       results: [],
       destinationId: "a",
       nextWorkerId: thread,
@@ -568,6 +569,11 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     yield* pass();
     yield* pass();
     assert.strictEqual(reconciled, 2);
+    yield* pass();
+    assert.deepStrictEqual(
+      yield* sql`SELECT scope_version,receipt_state,receipt_revision FROM manager_phases`,
+      [{ scope_version: 2, receipt_state: "delivered", receipt_revision: 0 }],
+    );
     assert.deepStrictEqual(starts, ["b"]);
     assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [{ accepted: 1 }]);
     const engine = yield* OrchestrationEngineService;
@@ -597,7 +603,15 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
       },
       createdAt: NOW,
     });
+    yield* sql`UPDATE manager_phases SET linked_route=json_set(linked_route,'$.scopeVersion',1)`;
     yield* pass();
+    assert.deepStrictEqual(yield* sql`SELECT linked_completed FROM manager_phases`, [
+      { linked_completed: null },
+    ]);
+    yield* sql`UPDATE manager_phases SET linked_route=json_set(linked_route,'$.scopeVersion',2)`;
+    yield* pass();
+    yield* pass();
+    assert.deepStrictEqual(starts, ["b"]);
     assert.deepStrictEqual(yield* sql`SELECT linked_completed FROM manager_phases`, [
       { linked_completed: push },
     ]);

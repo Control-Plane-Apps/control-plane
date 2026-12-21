@@ -1,5 +1,6 @@
 import {
   LinkedWorkerGrant,
+  ManagerPhaseScope,
   LOCAL_AGENT_MACHINE,
   type ProjectId,
   type ThreadId,
@@ -93,11 +94,13 @@ export const makeLinkedBatch = Effect.fnUntraced(function* (size: number) {
 });
 
 const decodeGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(LinkedWorkerGrant));
+const decodeScope = Schema.decodeUnknownEffect(Schema.fromJsonString(ManagerPhaseScope));
 const decodePin = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
       machineId: Schema.String,
       machineLabel: Schema.String,
+      scopeVersion: Schema.optionalKey(Schema.Number),
       peerProjectId: Schema.String,
       createdAt: Schema.String,
     }),
@@ -105,6 +108,8 @@ const decodePin = Schema.decodeUnknownEffect(
 );
 interface Pending {
   request_id: string;
+  scope_version: number;
+  scope_json: string | null;
   decision_id: string;
   manager_id: ThreadId;
   next_worker_id: ThreadId;
@@ -141,6 +146,10 @@ export function linkedBacklog(
         project_id: projectId,
       } = q;
       const ids = agentCreateIds(managerId, id);
+      const scope = q.scope_json ? yield* decodeScope(q.scope_json) : undefined;
+      if (scope && scope.version !== q.scope_version) return;
+      const pinned = q.linked_route ? yield* decodePin(q.linked_route) : null;
+      if (pinned && (pinned.scopeVersion ?? 1) !== q.scope_version) return;
       const reconcile = (
         pin: { machineId: string; peerProjectId: string },
         peerCreatedAt: string,
@@ -148,6 +157,7 @@ export function linkedBacklog(
         Effect.gen(function* () {
           const push = agentPushId(threadId, ids.messageId);
           yield* sql`UPDATE manager_phases SET linked_completed=${push},blocker=stopped WHERE request_id=${id}
+       AND scope_version=${q.scope_version} AND scope_json IS ${q.scope_json}
        AND linked_route=${q.linked_route} AND linked_completed IS NULL
        AND manager_id=${managerId} AND next_worker_id=${threadId} AND project_id=${projectId}
        AND (accepted=1 OR (stopped IS NOT NULL AND linked_sent=1)) AND EXISTS(
@@ -169,8 +179,8 @@ export function linkedBacklog(
       const stopped = q.stopped !== null || reason === "Stopped after approval";
       const prior = stopped ? null : Option.getOrNull(yield* remote.get(threadId));
       if (stopped || q.accepted) {
-        if (!q.linked_route) return;
-        const route = yield* decodePin(q.linked_route);
+        if (!pinned) return;
+        const route = pinned;
         const live =
           prior &&
           prior.machineId === route.machineId &&
@@ -185,8 +195,7 @@ export function linkedBacklog(
       const requirements = (yield* decodeRoute(q.source_json)).backlog;
       if (!requirements) return;
       // A crash before reservation leaves no worker or dispatch marker. Recheck all approved offers.
-      const pin =
-        q.linked_route && (prior || q.linked_sent) ? yield* decodePin(q.linked_route) : null;
+      const pin = prior || q.linked_sent ? pinned : null;
       if (
         prior &&
         (!pin ||
@@ -197,6 +206,7 @@ export function linkedBacklog(
           prior.homeProjectId !== projectId ||
           prior.manager ||
           prior.firstMessageId !== ids.messageId ||
+          prior.requiredModel !== scope?.requestedModel ||
           prior.stoppingAt ||
           prior.preservedMoveWaitId ||
           prior.unreachableSince ||
@@ -206,10 +216,16 @@ export function linkedBacklog(
       )
         return yield* phases.block(id, "Linked identity changed or held");
       if (reason) return yield* phases.block(id, reason);
-      const confirm = sql`UPDATE manager_phases SET accepted=1,blocker=COALESCE(stopped,'Linked start confirmed') WHERE request_id=${id} AND linked_route IS NOT NULL AND linked_completed IS NULL`;
+      // The peer acknowledged delivery only. A worker must report consent separately.
+      const confirm = (route: string | null) => sql`UPDATE manager_phases SET accepted=1,
+        receipt_state=CASE WHEN receipt_state='queued' THEN 'delivered' ELSE receipt_state END,
+        blocker='Linked start confirmed' WHERE request_id=${id} AND linked_route=${route}
+        AND scope_version=${q.scope_version} AND scope_json IS ${q.scope_json}
+        AND project_id=${projectId} AND manager_id=${managerId} AND next_worker_id=${threadId}
+        AND linked_completed IS NULL AND accepted=0 AND stopped IS NULL AND hold IS NULL`;
       if (!prior && q.linked_sent)
         return yield* phases.block(id, "Missing linked receipt. Reconcile before retry");
-      if (prior?.firstMessageAccepted) return yield* confirm;
+      if (prior?.firstMessageAccepted) return yield* confirm(q.linked_route);
       // A durable send marker outranks a stale registry snapshot. Only a
       // confirmed refusal or proof of a create-only attempt permits another turn.
       if (prior?.createAttempted === false && q.linked_sent === 1)
@@ -221,7 +237,7 @@ export function linkedBacklog(
           undefined,
           q.linked_sent === 3,
         );
-        if (found?.firstMessageAccepted) return yield* confirm;
+        if (found?.firstMessageAccepted) return yield* confirm(q.linked_route);
         const emptyCreate = q.linked_sent === 3 && found?.state === "pending";
         if (prior.state !== "pending" || (!emptyCreate && q.linked_sent !== 2) || prior.inFlight)
           return yield* phases.block(id, "Linked start needs reconciliation");
@@ -253,7 +269,11 @@ export function linkedBacklog(
         yield* phases.block(id, "Waiting for fresh eligible linked capacity");
         return;
       }
-      const route = pin ?? { ...selected, createdAt: DateTime.formatIso(now) };
+      const route = pin ?? {
+        ...selected,
+        createdAt: DateTime.formatIso(now),
+        ...(scope ? { scopeVersion: scope.version } : {}),
+      };
       const encoded = pin && q.linked_route ? q.linked_route : yield* encodePhaseValue(route);
       // The first committed route owns the writer even if the peer response is lost.
       const authorize = Effect.gen(function* () {
@@ -264,7 +284,7 @@ export function linkedBacklog(
           return false;
         const [ok] =
           yield* sql`SELECT 1 FROM manager_phases WHERE request_id=${id} AND linked_route=${encoded}
-       AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action}`;
+       AND scope_version=${q.scope_version} AND scope_json IS ${q.scope_json} AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action}`;
         return !!ok;
       });
       const claimed = yield* sql.withTransaction(
@@ -277,7 +297,7 @@ export function linkedBacklog(
             return false;
           const changed =
             yield* sql`UPDATE manager_phases SET linked_route=${encoded} WHERE request_id=${id} AND linked_route IS ${q.linked_route} AND linked_sent=${q.linked_sent}
-       AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action} RETURNING request_id`;
+       AND scope_version=${q.scope_version} AND scope_json IS ${q.scope_json} AND linked_grant=${q.linked_grant} AND source_json=${q.source_json} AND action=${q.action} RETURNING request_id`;
           return changed.length === 1;
         }),
       );
@@ -292,7 +312,7 @@ export function linkedBacklog(
         title: grant.title,
         message: q.action,
         baseModel,
-        requestedModel: undefined,
+        requestedModel: scope?.requestedModel,
         estimate: requirements.nextPhase,
         // More than one approved destination: a capacity refusal before the
         // create clears the route, and the next drain re-plans from fresh readings.
@@ -322,6 +342,7 @@ export function linkedBacklog(
         record.manager ||
         record.createdAt !== route.createdAt ||
         record.firstMessageId !== ids.messageId ||
+        record.requiredModel !== scope?.requestedModel ||
         record.machineId !== route.machineId ||
         record.peerProjectId !== route.peerProjectId
       )
@@ -368,7 +389,7 @@ export function linkedBacklog(
               .pipe(Effect.as(null)),
         ),
       );
-      if (started?.firstMessageAccepted) yield* confirm;
+      if (started?.firstMessageAccepted) yield* confirm(encoded);
     });
   return Effect.gen(function* () {
     const rows =
@@ -381,8 +402,13 @@ export function linkedBacklog(
       (row, index) =>
         run(row, index, batch).pipe(
           Effect.ensuring(batch.finish(index)),
-          Effect.catch(() =>
-            phases.block(row.request_id, "Reconcile linked placement before retry"),
+          Effect.catch((error) =>
+            phases.block(
+              row.request_id,
+              isRemoteAgentError(error) && error.stage === "create"
+                ? error.detail
+                : "Reconcile linked placement before retry",
+            ),
           ),
         ),
       { concurrency: "unbounded", discard: true },

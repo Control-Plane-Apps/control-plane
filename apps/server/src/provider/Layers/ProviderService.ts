@@ -1823,9 +1823,28 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 "ProviderService.sendTurn",
                 "Approved phase stopped or ownership changed before delivery.",
               );
-            const turn = yield* guard?.phaseAuthorized
-              ? routed.adapter.sendTurn(input, guard.phaseAuthorized)
-              : routed.adapter.sendTurn(input);
+            if (guard?.requiredModel !== undefined) {
+              const required = guard.requiredModel;
+              const actual = yield* (
+                routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
+              );
+              if (
+                !actual ||
+                actual !== required ||
+                (input.modelSelection &&
+                  (input.modelSelection.instanceId !== routed.instanceId ||
+                    input.modelSelection.model !== required))
+              )
+                return yield* toValidationError(
+                  "ProviderService.sendTurn",
+                  `Assignment requires ${required}. ${routed.adapter.provider} ${actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model"}. No work was sent.`,
+                );
+            }
+            const turn = yield* guard?.requiredModel !== undefined
+              ? routed.adapter.sendTurn(input, guard.phaseAuthorized, guard.requiredModel)
+              : guard?.phaseAuthorized
+                ? routed.adapter.sendTurn(input, guard.phaseAuthorized)
+                : routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,
               threadId: input.threadId,

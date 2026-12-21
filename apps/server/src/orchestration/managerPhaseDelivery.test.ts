@@ -47,6 +47,7 @@ const modes = [
   "duplicate",
   "replayed request",
   "wrong owner",
+  "missing model requirement",
   "wrong project",
   "ambiguous",
 ] as const;
@@ -197,13 +198,25 @@ const exercise = (mode: (typeof modes)[number]) =>
     );
     yield* recordPhaseEvent(sql, result, undefined, terminal);
     yield* sql`UPDATE manager_phases SET accepted=1`;
+    if (mode === "missing model requirement")
+      yield* sql`UPDATE manager_phases SET scope_json='{"version":1,"requestedModel":"required"}'`;
     const second = yield* request("second", id);
     const adopted = yield* lifecycle(mode === "replayed request" ? { ...second } : second, true);
     if (mode === "duplicate") yield* lifecycle(second, true);
-    const ok = ["live", "duplicate", "wrong owner", "wrong project", "replayed request"].includes(
-      mode,
-    );
-    const started = !["wrong owner", "wrong project", "replayed request"].includes(mode);
+    const ok = [
+      "live",
+      "duplicate",
+      "missing model requirement",
+      "wrong owner",
+      "wrong project",
+      "replayed request",
+    ].includes(mode);
+    const started = ![
+      "missing model requirement",
+      "wrong owner",
+      "wrong project",
+      "replayed request",
+    ].includes(mode);
     assert.deepEqual(
       yield* sql`SELECT trigger_delivery,adopted_delivery FROM manager_phases WHERE request_id=${id}`,
       [{ trigger_delivery: ok ? "original" : null, adopted_delivery: started ? "original" : null }],

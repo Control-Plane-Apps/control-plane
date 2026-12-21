@@ -165,6 +165,7 @@ export const classifyPhaseDelivery = (
         AND (json_array_length(q.results_json)=0 OR EXISTS (SELECT 1 FROM json_each(q.results_json) j
           WHERE json_extract(j.value,'$.push')=${event.commandId}))`
           : sql`q.next_worker_id=w.thread_id AND q.request_id=t.pending_message_id AND q.accepted=1
+          AND json_extract(m.source_json,'$.requiredModel') IS json_extract(q.scope_json,'$.requestedModel')
           AND q.attempt_sequence=r.sequence AND q.attempt>0 AND q.adopted_sequence IS NULL AND q.adopted_at IS NULL`
       }
       AND (SELECT count(*) FROM projection_turns x WHERE x.thread_id=w.thread_id

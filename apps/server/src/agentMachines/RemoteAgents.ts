@@ -153,6 +153,7 @@ const samePlacement = (current: RemoteAgentRecord, expected: RemoteAgentRecord) 
   current.peerProjectId === expected.peerProjectId &&
   current.createdAt === expected.createdAt &&
   current.peerCreatedAt === expected.peerCreatedAt &&
+  current.requiredModel === expected.requiredModel &&
   current.runtimeMode === expected.runtimeMode &&
   current.placementOrigin?.machineId === expected.placementOrigin?.machineId &&
   current.placementOrigin?.projectId === expected.placementOrigin?.projectId;
@@ -679,6 +680,15 @@ const make = Effect.gen(function* () {
       if (current.stoppingAt)
         return yield* new RemoteAgentError({ detail: "Stop is pending on this machine." });
       if (current.waitId) return yield* onHold(current);
+      if (current.requiredModel && input.origin !== "create") {
+        const shell = yield* machines
+          .shell(current.machineId, { fresh: true })
+          .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
+        if (shell.projectRequiredModel !== true)
+          return yield* new RemoteAgentError({
+            detail: `Update Control Plane on ${current.machineLabel} to verify required model ${current.requiredModel} before dispatch.`,
+          });
+      }
       const queued = current.queuedSends.find((item) => item.messageId === input.messageId);
       if (
         input.revisionOf &&
@@ -899,6 +909,7 @@ const make = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...(current.requiredModel ? { requiredModel: current.requiredModel } : {}),
               ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
               ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
@@ -1190,6 +1201,7 @@ const make = Effect.gen(function* () {
         state: "pending",
         createAttempted: false,
         firstMessageId: input.ids.messageId,
+        ...(input.requestedModel ? { requiredModel: input.requestedModel } : {}),
         ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
         inFlight: null,
@@ -1221,6 +1233,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const pending = (current: RemoteAgentRecord) =>
             samePlacement(current, record) &&
+            current.firstMessageId === record.firstMessageId &&
             current.state === "pending" &&
             current.createAttempted !== false &&
             !current.firstMessageAccepted &&
@@ -1266,10 +1279,13 @@ const make = Effect.gen(function* () {
             thread.checkpoints.length === 0
           )
             return record;
-          const message = thread.messages.find((item) => item.id === messageId);
+          const matching = thread.messages.filter((item) => item.id === messageId);
+          if (matching.length !== 1) return null;
+          const [message] = matching;
           if (
             message?.role !== "user" ||
             message.source?.kind !== "agent" ||
+            message.source.requiredModel !== record.requiredModel ||
             message.source.threadId !== record.creatorThreadId
           )
             return null;
@@ -1326,6 +1342,7 @@ const make = Effect.gen(function* () {
         (record.firstMessageId !== undefined && input.ids.messageId !== record.firstMessageId) ||
         input.machineId !== record.machineId ||
         input.peerProjectId !== record.peerProjectId ||
+        input.requestedModel !== record.requiredModel ||
         input.runtimeMode !== record.runtimeMode
       )
         return yield* new RemoteAgentError({ detail: "Retry with the original agent identity." });
@@ -1400,6 +1417,13 @@ const make = Effect.gen(function* () {
           (!possiblyDispatched || !livePlacement(peerShell, record)))
       )
         return yield* placementChanged();
+      if (record.requiredModel && peerShell.projectRequiredModel !== true) {
+        yield* discardUnsent;
+        return yield* new RemoteAgentError({
+          stage: possiblyDispatched ? "start" : "create",
+          detail: `Update Control Plane on ${record.machineLabel} to verify required model ${record.requiredModel} before dispatch.`,
+        });
+      }
       const modelSelection = yield* machines
         .resolveModel(
           record.machineId,
