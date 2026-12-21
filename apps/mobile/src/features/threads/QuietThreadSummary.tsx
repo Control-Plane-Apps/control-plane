@@ -27,7 +27,6 @@ import {
   quietItemLabel,
   quietVisibleItemLabel,
   quietStopList,
-  quietProgressLine,
 } from "@cp/contracts";
 import type {
   OrchestrationThread,
@@ -239,12 +238,9 @@ export function QuietInline({
     ...updates.map((update) => ({ at: update.createdAt, update })),
     ...(events.length || active ? [{ at: events[0]?.at ?? state.updatedAt }] : []),
   ].sort((a, b) => a.at.localeCompare(b.at));
-  // Phones show the collapsed progress line only. Details stay on desktop.
-  const progress = tail && state.progress?.items.length ? quietProgressLine(state.progress) : null;
-  if (!rows.length && !progress) return null;
+  if (!rows.length) return null;
   return (
     <View className={tail ? "px-4 pb-3" : undefined}>
-      {progress ? <Text className="py-1 text-[13px] text-foreground-muted">{progress}</Text> : null}
       {rows.map((row) =>
         row.update ? (
           <QuietUpdateRow
@@ -261,17 +257,7 @@ export function QuietInline({
             activityIcon="agent-messages"
             reading={reading}
             running={active}
-            title={
-              active && state.activeCount > 0
-                ? "Coordinating " +
-                  state.activeCount +
-                  (state.activeCount === 1 ? " agent" : " agents")
-                : events.length
-                  ? events.some((e) => e.id.startsWith("coordination:"))
-                    ? "Coordinating agents"
-                    : quietFold(events)
-                  : "Coordinating work"
-            }
+            title={active ? "Coordinating agents" : quietFold(events)}
           >
             {events.length ? (
               <Activity project={project} events={events} messages={messages} />

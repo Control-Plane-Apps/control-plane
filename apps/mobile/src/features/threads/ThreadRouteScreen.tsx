@@ -1401,7 +1401,15 @@ function ThreadRouteContent(
             renderFeedEntryAccessory={
               quiet?.answerReceipts?.length
                 ? (entry, markdown) => {
-                    const receipt = quietReceiptLabel(quiet.answerReceipts, entry.id);
+                    const receipt =
+                      !quietHistory ||
+                      quiet.answerReceipts?.some(
+                        (r) =>
+                          r.messageId === entry.id &&
+                          ["failed", "held", "replaced"].includes(r.stage),
+                      )
+                        ? quietReceiptLabel(quiet.answerReceipts, entry.id)
+                        : undefined;
                     return (
                       <>
                         {receipt ? (

@@ -5,8 +5,8 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
-  ThreadPullRequestSnapshot,
   isProjectInAssistantReach,
+  isThreadAlert,
   type OrchestrationEvent,
   type QuietActivity,
   type ProjectStatus,
@@ -25,11 +25,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
-import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import {
-  materialRows,
   projectAgents,
   readPlacements,
   reconcileWork,
@@ -61,7 +58,6 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadPullRequestSnapshot));
 const decodePlan = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -69,47 +65,6 @@ const decodePlan = Schema.decodeUnknownOption(
     }),
   ),
 );
-
-// Threads and linked pull requests in one coordinator's reach, settled ones
-// included so merged work still counts toward its deploy.
-function loadProgress(
-  sql: SqlClient.SqlClient,
-  coordinator: string,
-  linkedManagers: readonly RemoteAgentRecord[],
-) {
-  return Effect.gen(function* () {
-    const managers = encodeJson(linkedManagers.map((r) => r.threadId));
-    const threads = (yield* sql<{
-      threadId: string;
-      creator: string | null;
-      title: string;
-      settled: number;
-    }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
-      (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
-    FROM projection_threads t
-    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-    AND (t.thread_id=${coordinator} OR t.created_by_thread_id=${coordinator}
-      OR t.created_by_thread_id IN (SELECT value FROM json_each(${managers}))
-      OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
-        WHERE created_by_thread_id=${coordinator} AND archived_at IS NULL AND deleted_at IS NULL))`).map(
-      (t) => ({ ...t, settled: !!t.settled }),
-    );
-    const ids = encodeJson(threads.map((t) => t.threadId));
-    const pullRequests = (yield* sql<{
-      threadId: string;
-      url: string;
-      number: number;
-      snapshot: string | null;
-    }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
-    FROM projection_thread_pull_requests
-    WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${ids}))
-    ORDER BY linked_at`).map((pr) => ({
-      ...pr,
-      snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
-    }));
-    return { threads, pullRequests };
-  });
-}
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -220,9 +175,6 @@ export const layer = Layer.effect(
         }
       });
       const activeCounts = new Map<ThreadId, number>();
-      // Last derived agent rows per coordinator, to skip coordinators whose
-      // agents did not change. In memory only: the engine owns what was shown.
-      const agentValues = new Map<ThreadId, string>();
       // Keep the last known ownership only for reconciling unverified work.
       let verified = true;
       let linkedRecords: readonly RemoteAgentRecord[] = [];
@@ -239,7 +191,6 @@ export const layer = Layer.effect(
         )
           yield* Queue.offer(queue, "deadline");
       });
-      const loadAgents = makeAgentReader(sql);
       const failedAnswers = new Map<ThreadId, string[]>();
       const retry = new Map<
         ThreadId,
@@ -349,21 +300,41 @@ export const layer = Layer.effect(
             if (!turnId) continue;
             const [agent] = yield* sql<{
               source: string;
-            }>`SELECT coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
+              owner: string | null;
+            }>`SELECT CASE WHEN json_extract(m.source_json,'$.linkedResult') IS NULL
+              THEN json_extract(m.source_json,'$.threadId') END AS owner, coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
           FROM projection_turns t JOIN projection_thread_messages m
           ON t.thread_id=m.thread_id AND t.pending_message_id=m.message_id
           WHERE t.thread_id=${threadId} AND t.turn_id=${turnId}
           AND json_extract(m.source_json,'$.kind')='agent'
           AND json_extract(m.source_json,'$.quietOrigin')=1
           AND json_extract(m.source_json,'$.scheduleId') IS NULL`;
-            if (agent)
+            if (agent) {
+              const board = projects.find(
+                (p) => p.assistant?.coordinatorThreadId === threadId,
+              )?.assistant;
+              const line =
+                agent.owner &&
+                board?.scope !== "global" &&
+                board?.statuses?.find(
+                  (row) =>
+                    row.kind === "in-progress" &&
+                    !row.decision &&
+                    !row.signal &&
+                    !row.scheduleId &&
+                    !row.dismissedAt &&
+                    row.agents?.some((id) => id === agent.owner),
+                );
               add(threadId, {
                 id: "turn:" + turnId,
                 turnId,
                 at,
                 source: agent.source,
                 action: "Agent turn",
+                // Persist the exact board association at dispatch, never infer it from reply text.
+                ...(agent.owner && line ? { threadId: agent.owner, boardStatusId: line.id } : {}),
               });
+            }
           }
         }
         const active = yield* sql<{
@@ -383,25 +354,6 @@ export const layer = Layer.effect(
           verified = read !== undefined;
           if (read) linkedRecords = read;
         }
-        // Running local workers, so a manager whose turn ended is not called finished.
-        const localWorkers = coordinatorIds.length
-          ? yield* sql<{
-              threadId: string;
-              creator: string;
-            }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator
-        FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
-        WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND t.created_by_thread_id IS NOT NULL`
-          : [];
-        const workers = activeWorkers(
-          localWorkers,
-          verified
-            ? linkedRecords.filter(
-                (r) => !r.stoppingAt && !r.unreachableSince && !r.waitId && !r.preservedMoveWaitId,
-              )
-            : [],
-        );
-        const local = yield* loadAgents(coordinatorIds, linkedRecords);
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -413,31 +365,11 @@ export const layer = Layer.effect(
           const activeCount = active
             .filter((a) => boards.some((b) => b.id === a.project))
             .reduce((sum, a) => sum + a.count, 0);
-          const { agents, work }: ReturnType<typeof projectAgents> = global
-            ? { agents: [], work: [] }
-            : projectAgents(threadId, p.id, local, linkedRecords, workers, verified);
-          const progress = global
-            ? undefined
-            : (deployProgress({
-                coordinator: threadId,
-                projectId: p.id,
-                ...(yield* loadProgress(
-                  sql,
-                  threadId,
-                  linkedRecords.filter((r) => r.creatorThreadId === threadId && r.state === "open"),
-                )),
-                phases: new Map(local.map((row) => [row.threadId, row])),
-                records: linkedRecords,
-                verified,
-                self: { version: self.serverVersion, label: self.label },
-              }) ?? null);
-          const agentValue = encodeJson([agents, work, progress]);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
           if (
             !reconnect &&
             activeCounts.get(threadId) === activeCount &&
-            agentValues.get(threadId) === agentValue &&
             !due.has(threadId) &&
             !activity.has(threadId) &&
             !(
@@ -557,10 +489,6 @@ export const layer = Layer.effect(
                   ),
                 ]
               : [];
-            const shown = new Set([
-              ...(previous?.items.map((item) => item.id) ?? []),
-              ...engine.agents(threadId).map((item) => item.id),
-            ]);
             const outcome = quietStatus(
               global ? shared : boards,
               global,
@@ -569,36 +497,6 @@ export const layer = Layer.effect(
               delivery,
               now(),
             );
-            for (const item of outcome.items) {
-              if (global) continue;
-              const status = p.assistant?.statuses?.find((row) => row.id === item.statusId);
-              const owners = status?.agents ?? [];
-              const checkpoint = outcome.checkpoints.some((c) => c.statusId === item.statusId);
-              if (item.kind !== "in-progress" || checkpoint) {
-                if (["hold", "risk", "waiting", "your-move"].includes(item.kind) || checkpoint) {
-                  for (let index = work.length - 1; index >= 0; index--)
-                    if (owners.some((id) => id === work[index]?.id)) work.splice(index, 1);
-                }
-                continue;
-              }
-              const assigned = work.filter((w) => owners.some((id) => id === w.id));
-              if (assigned.length) {
-                // A confirmed objective update also advances its workers' check.
-                for (const w of assigned) {
-                  w.evidence += encodeJson([item.statusId, item.text]);
-                  if (Date.parse(item.updatedAt) > Date.parse(w.at)) w.at = item.updatedAt;
-                }
-                continue;
-              }
-              if (owners.length) continue;
-              work.push({
-                id: "status:" + item.statusId,
-                projectId: p.id,
-                title: item.title ?? item.text,
-                evidence: item.text,
-                at: item.updatedAt,
-              });
-            }
             const receipts = global
               ? []
               : answerReceipts(
@@ -618,7 +516,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
-              items: global ? outcome.items : materialRows(outcome.items, previous?.items ?? []),
+              items: global ? outcome.items : outcome.items.filter(isThreadAlert),
               answerReceipts: receipts,
               resume: true,
               ...(global
@@ -641,18 +539,15 @@ export const layer = Layer.effect(
               ...(global
                 ? {}
                 : {
-                    agents: materialRows(
-                      agentProgress(agents, shown, now(), p.assistant!.statuses ?? []),
-                      previous?.items ?? [],
-                    ),
-                    work,
-                    progress: progress ?? null,
+                    agents: [],
+                    immediateQuestions: true,
+                    progress: null,
+                    // No publication watch. Recovery reads placements independently.
                   }),
               activity: updates.activity,
               requested: updates.requested,
             });
             activeCounts.set(threadId, activeCount);
-            agentValues.set(threadId, agentValue);
             if (NodeUtil.isDeepStrictEqual(previous, state)) return;
             yield* commands.dispatch({
               type: "thread.quiet.publish",

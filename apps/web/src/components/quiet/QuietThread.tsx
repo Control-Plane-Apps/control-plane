@@ -18,6 +18,7 @@ function timestamp(value: string) {
 }
 
 export interface QuietProps {
+  foldReceipts?: boolean;
   state: QuietThreadState;
   reply?: ((draft: PulseSelection) => void) | undefined;
   latestSnapshot?: QuietRevision | undefined;

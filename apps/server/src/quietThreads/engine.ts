@@ -32,6 +32,7 @@ export interface QuietCheckpoint {
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
+  immediateQuestions?: boolean;
   work?: readonly PulseWork[];
   answerReceipts?: QuietThreadState["answerReceipts"];
   activity?: readonly QuietActivity[];
@@ -532,7 +533,10 @@ export class QuietThreadEngine {
         const changed = !old || choiceValue(old) !== choiceValue(d);
         const escalated = blocking && !round.publishedBlocking.includes(d.id);
         if (changed || escalated) {
-          schedule("decision:" + key(d), now + (pulse || blocking || imminent ? 0 : 30000));
+          schedule(
+            "decision:" + key(d),
+            now + (pulse || input.immediateQuestions || blocking || imminent ? 0 : 30000),
+          );
           alerts.push(JSON.stringify([key(d), d.version, d.deadline, blocking]));
         }
       }

@@ -1,3 +1,6 @@
+import { statusTrigger, statusWrite } from "./statusModel.ts";
+import { makeStatusUpdating } from "./statusUpdates.ts";
+import { isThreadAlert } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
@@ -402,4 +405,71 @@ it("binds a clarification to the seen update without answering or withdrawing a 
     decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("a") },
   };
   expect(correctedAnswers(quoteReplyText(ref, "stop all"), [answered])).toEqual([]);
+});
+
+it("keeps a busy board live without publishing agent turns, deploy counts or silence as chat", () => {
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  let now = Date.parse(at);
+  const engine = new QuietThreadEngine(db, () => now);
+  const updating = makeStatusUpdating();
+  const statuses: ProjectStatus[] = [];
+  try {
+    for (const [index, status] of ["ready", "error", "running"].entries()) {
+      const id = "sample-" + index;
+      const trigger = statusTrigger({
+        type: "thread.session-set",
+        metadata: {},
+        payload: { session: { threadId: id, status } },
+      } as OrchestrationEvent);
+      const line: ProjectStatus = {
+        id,
+        title: id,
+        state: "working",
+        kind: "in-progress",
+        summary: "Checking",
+        updatedAt: at,
+      };
+      if (trigger) {
+        const end = updating.begin("site", id);
+        expect(updating.has("site", id)).toBe(true);
+        const summary = status === "ready" ? "Reviewing results" : "Retrying the check";
+        const write = statusWrite(line, {
+          id,
+          title: id,
+          statusKind: "in-progress",
+          summary,
+          update: summary,
+        });
+        expect(write?.change).toMatchObject({ id, summary });
+        statuses.push({ ...line, summary });
+        end();
+      } else statuses.push(line);
+    }
+    expect(statuses.map((s) => s.summary)).toEqual([
+      "Reviewing results",
+      "Retrying the check",
+      "Checking",
+    ]);
+    for (const elapsed of [0, 20_000, 120_000, 300_001, 600_001]) {
+      now = Date.parse(at) + elapsed;
+      const snapshot = quietStatus([{ ...first, statuses }], false, new Set(), new Set());
+      const state = engine.sync("owner", {
+        ...snapshot,
+        items: snapshot.items.filter(isThreadAlert),
+        agents: [],
+        progress: null,
+        immediateQuestions: true,
+        activeCount: 1,
+      });
+      expect(state).toMatchObject({ revision: 0, items: [], history: [], alertIds: [] });
+      expect(state.progress).toBeUndefined();
+      expect(engine.nextDeadline()).toBeNull();
+    }
+    const urgent = quietStatus([first], false, new Set(), new Set());
+    expect(
+      engine.sync("owner", { ...urgent, immediateQuestions: true }).decisions[0]?.question,
+    ).toBe(question.question);
+  } finally {
+    db.close();
+  }
 });

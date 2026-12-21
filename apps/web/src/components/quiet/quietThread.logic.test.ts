@@ -33,7 +33,17 @@ const state: QuietThreadState = {
   revision: 1,
   updatedAt: at,
   decisions: [question],
-  activity: [{ id: "auto", at, source: "Agent", action: "Agent turn", turnId: "auto" }],
+  activity: [
+    {
+      id: "auto",
+      at,
+      source: "Agent",
+      action: "Agent turn",
+      turnId: "auto",
+      threadId: "worker",
+      boardStatusId: "site",
+    },
+  ],
   items: [],
   alertIds: [],
   readRevision: 0,
@@ -177,7 +187,7 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 2 }, [], []);
     const progress = view.work.filter((e) => e.quietReceipt?.active);
     expect(progress.map((e) => [e.id, e.label, e.createdAt])).toEqual([
-      ["quiet:tail", "Coordinating 2 agents", at],
+      ["quiet:tail", "Coordinating agents", at],
     ]);
     const idle = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 0 }, [], []);
     expect(idle.work.some((e) => e.quietReceipt?.active)).toBe(false);
@@ -186,7 +196,7 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
   });
-  it("keeps old projected automation quiet beyond the activity window and retains schedules", () => {
+  it("keeps uncertain replies without board evidence and retains schedules", () => {
     const past = { ...message("old", "assistant", "past"), quiet: true };
     const scheduled = {
       ...message("schedule", "user", "brief", true),
@@ -197,8 +207,8 @@ describe("quiet coordinator timeline", () => {
       source: { kind: "agent" as const, threadId: ThreadId.make("worker") },
     };
     expect(quietTimeline(state, [past, scheduled, unknown], []).messages).toEqual([
+      past,
       scheduled,
-      unknown,
     ]);
   });
   it("ignores older detail snapshots while preserving cross-device reads", () => {
@@ -386,10 +396,10 @@ describe("coordinator interactions in a steered turn", () => {
   const ids = (entries: readonly WorkLogEntry[] | undefined) =>
     (entries ?? []).map((e) => e.id.replace(/^quiet:event:/, ""));
 
-  it("folds routine calls in order and keeps messages, failures and hands-on work visible", () => {
+  it("folds all calls including failed tools in order around visible replies", () => {
     const view = quietTimeline(snapshot, messages, work);
     expect(view.messages).toBe(messages);
-    expect(plain(view).map((e) => e.id)).toEqual(["bash", "broken", "propose", "browse"]);
+    expect(plain(view)).toEqual([]);
     const [first, last] = folds(view);
     expect(ids(first!.quietReceipt!.entries)).toEqual([
       "s1",
@@ -400,9 +410,13 @@ describe("coordinator interactions in a steered turn", () => {
       "mem",
       "l1",
       "s2",
+      "bash",
+      "broken",
+      "propose",
+      "browse",
       "r2",
     ]);
-    expect(first!.id).toBe("quiet:before:next");
+    expect(first!.id).toBe("quiet:before:answer");
     expect(first!.label).toBe("Coordinated 2 agents for 5m");
     expect(ids(last!.quietReceipt!.entries)).toEqual(["s3", "m2", "t2", "mem2", "r3"]);
     expect(last!.label).toBe("Coordinated 1 agent");
@@ -411,13 +425,13 @@ describe("coordinator interactions in a steered turn", () => {
     expect(new Set(folded.map((e) => e.id)).size).toBe(folded.length);
   });
 
-  it("keeps a live call in the active tail without counting another fold's agents", () => {
+  it("keeps a live call ordered across a visible reply", () => {
     const running = call("wait", 3, "cp_thread_send", { toolLifecycleStatus: "inProgress" });
     const view = quietTimeline({ ...snapshot, activeCount: 1 }, messages, [...work, running]);
     const tail = view.work.find((e) => e.id === "quiet:tail")!;
     expect(tail.quietReceipt?.active).toBe(true);
-    expect(ids(tail.quietReceipt!.entries)).toContain("wait");
-    expect(ids(folds(view)[0]!.quietReceipt!.entries)).not.toContain("wait");
+    expect(ids(tail.quietReceipt!.entries)).not.toContain("wait");
+    expect(ids(folds(view)[0]!.quietReceipt!.entries)).toContain("wait");
     // The running call started at minute 3; r1 and r2 still belong to the earlier fold only.
     expect(folds(view)[0]!.label).toBe("Coordinated 2 agents for 5m");
     const finished = quietTimeline(snapshot, messages, [
@@ -425,7 +439,7 @@ describe("coordinator interactions in a steered turn", () => {
       { ...running, toolLifecycleStatus: "completed" },
     ]);
     expect(ids(folds(finished)[0]!.quietReceipt!.entries)).toContain("wait");
-    expect(finished.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.active).toBe(false);
+    expect(finished.work.find((e) => e.id === "quiet:tail")).toBeUndefined();
   });
 
   it("rebuilds the same folds after reload and keeps their ids when earlier turns load", () => {
@@ -466,7 +480,7 @@ it("folds standalone and repeated linked receipts once per interval while preser
   const idle = { ...state, activity: [], activeCount: 0 };
   const alone = quietTimeline(idle, [], [queued, queued]);
   expect(plain(alone)).toEqual([]);
-  expect(alone.work[0]?.label).toBe("Coordinating agents");
+  expect(alone.work[0]?.label).toBe("Coordinated work");
   expect(tailOf(alone)).toEqual([queued]);
   const direct = { ...message("user", "user", "human"), createdAt: "2026-12-19T22:01:00.000Z" };
   const later = {
@@ -479,10 +493,11 @@ it("folds standalone and repeated linked receipts once per interval while preser
   const approval = { ...queued, id: "approval", sourceActivityKind: "approval.requested" };
   const mixed = [queued, queued, error, approval, later];
   const view = quietTimeline(idle, [direct], mixed);
-  expect(plain(view)).toEqual([error, approval]);
+  expect(plain(view)).toEqual([approval]);
   expect(view.messages).toEqual([direct]);
   expect(view.work.find((e) => e.id === "quiet:before:user")?.quietReceipt?.entries).toEqual([
     queued,
+    error,
   ]);
   expect(tailOf(view)).toEqual([later]);
   expect(quietTimeline(structuredClone(idle), [direct], structuredClone(mixed))).toEqual(view);
@@ -661,5 +676,34 @@ it("keeps identical progress from different sources replyable after reload", () 
     expect(selections).toEqual(
       [first, second, third].map((row) => ({ revision: row.revision, item: row.items[0] })),
     );
+  }
+});
+
+it("preserves every page of unknown calls, inter-agent errors and answer receipts across replay", () => {
+  const entries: WorkLogEntry[] = Array.from({ length: 240 }, (_, i) => ({
+    id: String(i),
+    createdAt: new Date(Date.parse(at) + i).toISOString(),
+    turnId: null,
+    label: "Future tool",
+    tone: i === 9 ? "error" : "tool",
+    sourceActivityKind: i === 9 ? "agent-results.undelivered" : "tool.completed",
+  }));
+  const receipt = {
+    messageId: "answer",
+    statusId: "site",
+    projectId: "one",
+    coordinatorThreadId: "c",
+    version: at,
+    answeredAt: at,
+    stage: "received" as const,
+  };
+  const input = { ...state, activity: [], answerReceipts: [receipt] };
+  const direct = message("answer", "user", "direct");
+  for (const page of [entries.slice(40), entries, structuredClone(entries)]) {
+    const view = quietTimeline(input, [direct], page);
+    expect(view.messages).toEqual([direct]);
+    expect(view.work).toHaveLength(1);
+    expect(tailOf(view).filter((e) => e.id.startsWith("quiet:event:answer:"))).toHaveLength(1);
+    expect(tailOf(view).filter((e) => !e.quietReceipt)).toEqual(page);
   }
 });

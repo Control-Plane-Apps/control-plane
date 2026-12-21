@@ -10,6 +10,7 @@ import {
   quietOwner,
   quietStopList,
   quietVisibleMessages,
+  quietMessageGroups,
   type QuietThreadState,
 } from "./quietThread.ts";
 
@@ -26,6 +27,20 @@ it("leaves worker history untouched and folds only linked agent requests and the
     updatedAt: at,
     activity: [{ id: "1", source: "Worker", action: "Agent turn", at, turnId: "automatic" }],
   };
+  const report = [
+    { id: "reply", role: "assistant", turnId: "automatic" },
+    { id: "file", role: "assistant", turnId: "automatic", attachments: [{}] },
+  ];
+  expect(
+    quietMessageGroups({
+      coordinator: true,
+      messages: report,
+      quietThread: {
+        ...quietThread,
+        activity: [{ ...quietThread.activity[0]!, boardStatusId: "site", threadId: "worker" }],
+      },
+    }).visible,
+  ).toEqual(report);
   const messages = [
     { id: "human", role: "user" },
     {

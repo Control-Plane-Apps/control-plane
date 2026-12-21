@@ -45,6 +45,8 @@ const state: QuietThreadState = {
     turnId,
     at,
     source: "worker",
+    threadId: "worker",
+    boardStatusId: "site",
     action: "Agent turn",
   })),
   decisions: [decision],
@@ -118,14 +120,14 @@ describe("quiet thread projection", () => {
     expect(raw.messages).toHaveLength(202);
     expect(raw.activities).toHaveLength(2);
   });
-  it("preserves tools and replies if a human intervenes during automation", () => {
+  it("folds tools but preserves replies if a human intervenes", () => {
     const messages = [
       message("intervention", "user"),
       { ...message("reply", "assistant"), quiet: true },
     ];
     expect(quietConversation({ messages, activities: [event] }, state)).toEqual({
       messages,
-      activities: [event],
+      activities: [],
     });
   });
   it("never masks a human or system prompt even with a bad reference", () => {
@@ -156,8 +158,8 @@ describe("quiet thread projection", () => {
       activities: [event, ...activities],
     };
     const result = quietConversation(history, { ...state, activity: [] });
-    expect(result.messages).toEqual([scheduled]);
-    expect(result.activities).toEqual(activities);
+    expect(result.messages).toEqual([scheduled, history.messages[2]]);
+    expect(result.activities).toEqual([activities[0]]);
   });
   it("preserves all history for workers and when the server lacks a projection", () => {
     const worker = { id: ThreadId.make("worker"), quietThread: state };
@@ -222,7 +224,7 @@ it("keeps the release hold visible while writing and beyond the three-item cutof
   expect(visibleSummary(busy, true, true).items).toEqual(items);
 });
 
-it("caps loaded activity and hidden messages together without exposing direct replies", () => {
+it("retains loaded activity and hidden messages beyond 200 without exposing direct replies", () => {
   const old = TurnId.make("older");
   const messages = [
     {
@@ -240,7 +242,7 @@ it("caps loaded activity and hidden messages together without exposing direct re
     { ...message("direct", "assistant"), turnId: TurnId.make("direct") },
   ];
   const expanded = quietMobileHistory(state, messages, []).tail;
-  expect(expanded).toHaveLength(200);
+  expect(expanded).toHaveLength(202);
   expect(expanded.some((e) => e.id === "direct")).toBe(false);
   expect(expanded.at(-1)?.id).toBe("recent");
 });
@@ -395,9 +397,9 @@ it("places an update between a direct message and the coordinator's reply before
   const all = [...history.updates.before.values()].flat().concat(history.updates.tail);
   expect(all.filter((u) => u.decisions.length).map((u) => u.id)).toEqual(["quiet:update:6"]);
   expect(all.every((u) => !u.line.unread)).toBe(true);
-  // Work still folds by direct message: the hidden worker turn sits before the next send.
-  expect((history.before.get("next") ?? []).map((e) => e.id)).toEqual(["w"]);
-  expect(history.before.get("reply")).toBeUndefined();
+  // A visible reply closes the stretch.
+  expect((history.before.get("reply") ?? []).map((e) => e.id)).toEqual(["w"]);
+  expect(history.before.get("next")).toBeUndefined();
   expect(history.tail).toEqual([]);
 });
 
@@ -496,9 +498,14 @@ describe("coordinator interactions in a steered turn", () => {
 
   it("folds routine calls into the history and leaves the rest in the conversation", () => {
     const view = quietConversation({ messages: [ask], activities }, quiet);
-    expect(view.activities.map((a) => a.id)).toEqual(["broken", "browse"]);
+    expect(view.activities).toEqual([]);
     const history = quietMobileHistory(quiet, [ask], activities);
-    expect(history.tail.map((e) => e.id)).toEqual(["command:send", "command:status"]);
+    expect(history.tail.map((e) => e.id)).toEqual([
+      "command:send",
+      "command:status",
+      "command:broken",
+      "command:browse",
+    ]);
     // The Assistant keeps its own calls inline.
     expect(quietConversation({ messages: [ask], activities }, quiet, true).activities).toEqual(
       activities,
@@ -506,7 +513,7 @@ describe("coordinator interactions in a steered turn", () => {
   });
 });
 
-it("keeps a replayed pulse between messages without hiding an open decision", () => {
+it("filters a replayed pulse without hiding an open decision", () => {
   const pulse = {
     id: "agent:pulse",
     statusId: "agent:pulse",
@@ -537,15 +544,12 @@ it("keeps a replayed pulse between messages without hiding an open decision", ()
   const { updates, before } = quietMobileHistory(current, [reply], []);
   expect(before.get("reply")).toBeUndefined();
   const rows = updates.before.get("reply") ?? [];
-  expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question, pulse.text]);
+  expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question]);
   expect(rows[0]?.decisions).toEqual([decision]);
-  expect(rows[1]?.decisions).toEqual([]);
-  expect(rows[1]?.detail).toBe("");
-  expect(rows[1]?.reply).toEqual({ item: pulse, revision: 2 });
   expect(updates.tail).toEqual([]);
 });
 
-it("keeps reply targets bound to the original publication after replay", () => {
+it("does not recreate old pulse targets after replay", () => {
   const revision = (n: number) => {
     const updatedAt = `2026-12-19T21:0${n}:00Z`;
     return {
@@ -581,10 +585,7 @@ it("keeps reply targets bound to the original publication after replay", () => {
       row.line.visibleText,
       row.reply?.revision,
     ]),
-  ).toEqual([
-    ["Update 1", 1],
-    ["Update 2", 2],
-  ]);
+  ).toEqual([]);
 });
 
 it("keeps null-turn deliveries in chronological disclosures exactly once across replay", () => {
@@ -619,10 +620,13 @@ it("keeps null-turn deliveries in chronological disclosures exactly once across 
   const mixed = { messages: [direct], activities: [queued, queued, error, approval, later] };
   expect(quietConversation(mixed, idle)).toEqual({
     messages: [direct],
-    activities: [error, approval],
+    activities: [approval],
   });
   const history = quietMobileHistory(idle, mixed.messages, mixed.activities);
-  expect(history.before.get("user")?.map((e) => e.id)).toEqual(["coordination:queued"]);
+  expect(history.before.get("user")?.map((e) => e.id)).toEqual([
+    "coordination:queued",
+    "coordination:error",
+  ]);
   expect(history.tail.map((e) => e.id)).toEqual(["coordination:later"]);
   expect(
     quietMobileHistory(structuredClone(idle), mixed.messages, structuredClone(mixed.activities)),
@@ -675,11 +679,11 @@ it("folds turn receipts once without replaying unverified finishes or inferring 
     };
     expect(
       quietMobileHistory(confirmed, [], []).updates.tail.map((u) => u.line.visibleText),
-    ).toEqual(["PDF delivered"]);
+    ).toEqual([]);
   }
 });
 
-it("folds an earlier board hold into its bullet without losing same-time overflow", () => {
+it("keeps the board hold when suppressing the synthetic bullet", () => {
   const pulse = {
     id: "agent:pulse",
     statusId: "agent:pulse",
@@ -701,13 +705,10 @@ it("folds an earlier board hold into its bullet without losing same-time overflo
     [],
     [],
   );
-  expect(view.updates.tail.map((entry) => entry.line.visibleText)).toEqual(
-    expect.arrayContaining([pulse.text, overflow.text]),
-  );
-  expect(view.updates.tail).toHaveLength(2);
+  expect(view.updates.tail.map((entry) => entry.line.visibleText)).toEqual([hold.text]);
 });
 
-it("keeps identical progress from different sources replyable after reload", () => {
+it("suppresses automatic progress from every source after reload", () => {
   const publication = (revision: number, id: string, statusId: string, updatedAt = at) => ({
     revision,
     updatedAt,
@@ -737,10 +738,6 @@ it("keeps identical progress from different sources replyable after reload", () 
   };
   for (const snapshot of [current, structuredClone(current)]) {
     const rows = quietMobileHistory(snapshot, [], []).updates.tail;
-    const selections = rows.map((row) => row.reply);
-    expect(new Set(rows.map((row) => row.id)).size).toBe(3);
-    expect(selections).toEqual(
-      [first, second, third].map((row) => ({ revision: row.revision, item: row.items[0] })),
-    );
+    expect(rows).toEqual([]);
   }
 });
