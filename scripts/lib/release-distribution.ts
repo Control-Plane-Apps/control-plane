@@ -133,6 +133,7 @@ export interface DistributionRow extends Destination {
   state: Outcome["state"] | "downloading" | "staged" | "switching" | "uncertain" | "pending";
   startedAt: number;
   elapsedMs: number;
+  approvalToVerifiedMs?: number;
   lastCheck: number | null;
   evidence: string;
   blocker: string;
@@ -140,6 +141,7 @@ export interface DistributionRow extends Destination {
 }
 
 export interface DistributionOptions {
+  independent?: boolean;
   mode?: "stage" | "inspect" | "install";
   targets: readonly Destination[];
   previous: readonly DistributionRow[];
@@ -186,6 +188,7 @@ export async function distributeRelease(options: DistributionOptions) {
     const target = rows.get(row.host);
     if (
       !target ||
+      (row.state !== "healthy" && row.installed !== target.installed) ||
       row.role !== target.role ||
       row.target !== target.target ||
       row.sha512 !== target.sha512
@@ -230,6 +233,7 @@ export async function distributeRelease(options: DistributionOptions) {
     await Promise.all(dependencies);
     const blockers = [...rows.values()].filter(
       (row) =>
+        !options.independent &&
         row.state !== "healthy" &&
         (role === "macbook" ? row.role !== "macbook" : role === "office" && row.role === "mini"),
     );
@@ -268,7 +272,7 @@ export async function distributeRelease(options: DistributionOptions) {
 
   const jobs: Promise<void>[] = [];
   for (const role of ["mini", "office", "macbook"] as const) {
-    const dependencies = jobs.slice();
+    const dependencies = options.independent ? [] : jobs.slice();
     jobs.push(
       ...targets
         .filter((target) => target.role === role)

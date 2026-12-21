@@ -15,7 +15,7 @@ import type { Request, Scope } from "./release-job.ts";
 const version = "0.0.126";
 const commit = "a".repeat(40);
 const names = forkDesktopReleaseAssetNames(version);
-function fixture(losePromotion = true) {
+function fixture(losePromotion = true, independent = false) {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "release-test-"));
   const output = NodePath.join(directory, "artifacts");
   NodeFS.mkdirSync(output);
@@ -51,6 +51,19 @@ function fixture(losePromotion = true) {
     recovery: "restore",
     peaks: peaks as Scope["peaks"],
   };
+  if (independent) {
+    const keys = NodeCrypto.generateKeyPairSync("ed25519");
+    scope.independent = {
+      publicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      approvedAtMs: DateTime.toEpochMillis(DateTime.nowUnsafe()),
+      inputsSha256: NodeCrypto.createHash("sha256").update("fixture").digest("hex"),
+    };
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "fixture.pem"),
+      keys.privateKey.export({ type: "pkcs8", format: "pem" }),
+      { mode: 0o600 },
+    );
+  }
   const file = NodePath.join(directory, "scope.json");
   NodeFS.writeFileSync(file, JSON.stringify(scope));
   const entries = names
@@ -152,10 +165,13 @@ it("rechecks approval before dependent hosts switch", async () => {
   using f = fixture();
   await expect(f.run()).rejects.toThrow("lost response");
   f.mark("host0.revokeAfterLaunch");
-  await expect(f.run()).rejects.toThrow("Approval scope changed");
+  await expect(f.run()).rejects.toThrow("Switch outcome unknown");
+  expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(true);
+  expect(NodeFS.existsSync(f.at("host0/released"))).toBe(false);
+  expect(NodeFS.readFileSync(f.at("launches"), "utf8").trim()).toBe("host0 " + version);
   expect(f.switches()).toEqual(["host0 " + version]);
   const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
-  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "healthy" }));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "uncertain" }));
   for (const host of ["host1", "host2", "host3"]) {
     expect(rows).toContainEqual(expect.objectContaining({ host, state: "staged" }));
   }
@@ -164,10 +180,13 @@ it("recovers the stopped host when approval changes during backup", async () => 
   using f = fixture();
   await expect(f.run()).rejects.toThrow("lost response");
   f.mark("host0.revokeBeforeReplace");
-  await expect(f.run()).rejects.toThrow("Activation interrupted");
+  await expect(f.run()).rejects.toThrow("Switch outcome unknown");
+  expect(NodeFS.existsSync(f.at("host0/fence"))).toBe(true);
+  expect(NodeFS.existsSync(f.at("host0/released"))).toBe(false);
+  expect(NodeFS.readFileSync(f.at("launches"), "utf8").trim()).toBe("host0 0.0.125");
   expect(NodeFS.existsSync(f.at("switches"))).toBe(false);
   const { rows } = JSON.parse(NodeFS.readFileSync(f.at("distribution.json"), "utf8"));
-  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "rolled-back" }));
+  expect(rows).toContainEqual(expect.objectContaining({ host: "host0", state: "uncertain" }));
 }, 30000);
 it("halts dependent activation after rollback", async () => {
   using f = fixture();
@@ -213,10 +232,10 @@ it("reconciles a lost release with the saved token even after Stop", async () =>
   const attempt = () =>
     runJob(
       f.directory,
-      async ({ action, acquisition }) => {
-        seen.push(acquisition);
+      async ({ action, phase, acquisition }) => {
+        if (phase === "checks") seen.push(acquisition);
         if (action === "acquire") return { status: "waiting", reason: "busy" };
-        if (seen.length === 2) throw Error("lost release");
+        if (phase === "checks" && seen.length === 2) throw Error("lost release");
         return { status: "done" };
       },
       undefined,
@@ -325,3 +344,49 @@ it.each(["crashAfterLaunch", "crashBeforeRelease"])(
   },
   30000,
 );
+
+it("verifies independent hosts while the mini is offline and an Office host is busy", async () => {
+  using f = fixture(false, true);
+  f.mark("host0.offline");
+  f.mark("host1.busy");
+  let polls = 0;
+  await f.run(async () => {
+    polls += 1;
+    expect(polls).toBe(1);
+    expect(f.switches().sort()).toEqual(["host2 " + version, "host3 " + version]);
+    f.clear("host0.offline");
+    f.clear("host1.busy");
+  });
+  expect(polls).toBe(1);
+  expect(f.switches().sort()).toEqual(f.scope.destinations.map((h) => h + " " + version));
+  expect(NodeFS.readFileSync(f.at("notifications"), "utf8").trim().split("\n").sort()).toEqual(
+    f.scope.destinations,
+  );
+  const db = new NodeSqlite.DatabaseSync(f.at("receipts.sqlite"), { readOnly: true });
+  try {
+    const read = db.prepare("SELECT value FROM events WHERE key=? ORDER BY id DESC LIMIT 1");
+    expect(read.get("elapsedMs:packaging")?.value).toBe("11");
+    expect(read.get("elapsedMs:notarization")?.value).toBe("7");
+    for (const phase of ["checks", "build", "prepareLinux", "distribute", "wait", "install"])
+      expect(Number(read.get("elapsedMs:" + phase)?.value)).toBeGreaterThanOrEqual(0);
+    expect(Number(read.get("approvalToVerifiedMs")?.value)).toBeGreaterThan(0);
+  } finally {
+    db.close();
+  }
+}, 30000);
+
+it("refuses a forged preparation receipt before publication", async () => {
+  using f = fixture(false, true);
+  f.mark("build.tamper");
+  await expect(f.run()).rejects.toThrow("Invalid release proof for build");
+  expect(f.promotions()).toBe(0);
+}, 30000);
+
+it("checks final bytes against the signed proof after a publication interruption", async () => {
+  using f = fixture(true, true);
+  await expect(f.run()).rejects.toThrow("lost response");
+  NodeFS.appendFileSync(f.at("artifacts/" + names[2]), "changed");
+  await expect(f.run()).rejects.toThrow("Final assets differ");
+  expect(f.promotions()).toBe(1);
+  expect(NodeFS.existsSync(f.at("switches"))).toBe(false);
+}, 30000);

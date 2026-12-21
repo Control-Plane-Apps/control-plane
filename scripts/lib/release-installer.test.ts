@@ -279,3 +279,28 @@ it("requires receipt continuity after the delivery fence opens", async () => {
   expect((await inspect(target))?.state).toBe("healthy");
   expect(actions).toEqual(["stop old", "replace new", "launch new"]);
 });
+
+it("restores the old service when permission is withdrawn after replacement", async () => {
+  const { host, target, activate, actions, status } = await fixture();
+  host.held = () => status.installed === "new";
+  expect(await activate(target)).toMatchObject({ state: "rolled-back" });
+  expect(actions).toEqual(["stop old", "replace new", "replace old", "launch old"]);
+});
+
+it("keeps delivery fenced when permission changes during health verification", async () => {
+  const { host, target, activate, actions } = await fixture();
+  let held = false;
+  const modes: string[] = [];
+  host.held = () => held;
+  const session = host.session;
+  host.session = async () => {
+    held = true;
+    return session();
+  };
+  host.acquire = async () => async (mode) => {
+    modes.push(mode);
+  };
+  await expect(activate(target)).rejects.toThrow("Delivery paused");
+  expect(modes).toEqual(["pause"]);
+  expect(actions).toEqual(["stop old", "replace new", "launch new"]);
+});

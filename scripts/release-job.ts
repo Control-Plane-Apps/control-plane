@@ -7,6 +7,7 @@
 // places verified files in DIRECTORY/artifacts and owns host-specific actions.
 // Never return secrets in receipts. The journal persists them outside Electron.
 // @effect-diagnostics nodeBuiltinImport:off - External job runner, independent of Electron.
+import * as DateTime from "effect/DateTime";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeTimersPromises from "node:timers/promises";
@@ -21,6 +22,8 @@ import {
   type Journal,
   type Publication,
 } from "./lib/fork-publication.ts";
+import { checkInputs } from "./lib/release-command-transport.ts";
+import { verifyProof } from "./lib/release-proof.ts";
 import { withJournal } from "./lib/release-journal.ts";
 import { FORK_GITHUB_REPOSITORY } from "./lib/fork-identity.ts";
 
@@ -36,6 +39,8 @@ const phases = [
 type Phase = (typeof phases)[number];
 export interface Scope {
   approval: string;
+  // Independent activation requires approved mixed-version compatibility.
+  independent?: { publicKey: string; approvedAtMs: number; inputsSha256: string };
   version: string;
   commit: string;
   testedTree: string;
@@ -45,6 +50,7 @@ export interface Scope {
   notes: string;
   adapter: string;
   transport?: string;
+  supervisor?: { command: string; inputs: string[] };
   hosts?: import("./release-adapter.ts").Host[];
   linux: boolean;
   peaks: Record<Phase, { bytes: number; millicores: number }>;
@@ -59,7 +65,17 @@ export interface Reply {
     typecheck: string;
     comparison: string;
   };
-  build?: { commit: string; signed: boolean; notarized: boolean; packaged: boolean };
+  signature?: string;
+  build?: {
+    commit: string;
+    signed: boolean;
+    notarized: boolean;
+    packaged: boolean;
+    stapled?: boolean;
+    assets?: import("./lib/fork-publication.ts").Asset[];
+    packagingMs?: number;
+    notarizationMs?: number;
+  };
   healthy?: string[];
   linuxAssets?: import("./release-adapter.ts").LinuxAsset[];
   status: "done" | "missing" | "waiting" | "uncertain";
@@ -116,6 +132,7 @@ export function verifySource(scope: Scope) {
     throw Error("Expected clean approved commit");
   git("merge-base", "--is-ancestor", scope.base, scope.commit);
   if (git("cat-file", "-t", scope.testedTree) !== "tree") throw Error("Expected tested tree");
+  checkInputs(scope);
   const paths = git("diff", "--name-only", scope.testedTree, scope.commit)
     .split("\n")
     .filter(Boolean);
@@ -147,11 +164,19 @@ export async function runJob(
   remote = github(FORK_GITHUB_REPOSITORY),
   checkSource = verifySource,
   wait?: (reason: string) => Promise<void>,
+  expectedScope?: string,
 ) {
   const file = NodePath.join(directory, "scope.json");
   const raw = NodeFS.readFileSync(file, "utf8");
+  if (expectedScope !== undefined && raw !== expectedScope) throw Error("Approval scope changed");
   const scope: Scope = JSON.parse(raw);
   if (
+    (scope.independent !== undefined &&
+      (!scope.independent?.publicKey ||
+        !Number.isSafeInteger(scope.independent.approvedAtMs) ||
+        scope.independent.approvedAtMs <= 0 ||
+        scope.independent.approvedAtMs > DateTime.toEpochMillis(DateTime.nowUnsafe()) ||
+        !/^[a-f0-9]{64}$/.test(scope.independent.inputsSha256))) ||
     !Array.isArray(scope.destinations) ||
     typeof scope.notes !== "string" ||
     ![scope.approval, scope.recovery, ...scope.destinations].every(
@@ -174,6 +199,10 @@ export async function runJob(
     directory,
     raw,
     async (j) => {
+      const recordTime = (name: string, start: number) => {
+        const key = "elapsedMs:" + name;
+        j.save(key, String(Number(j.get(key) ?? 0) + Math.round(performance.now() - start)));
+      };
       const request = (phase: Phase, action: Request["action"]) => {
         const acquisition = j.get("acquisition:" + phase);
         if (!acquisition) throw Error("Cannot reconcile unscoped capacity claim");
@@ -204,6 +233,8 @@ export async function runJob(
       const phaseRun = async (phase: Phase, action?: () => Promise<void>) => {
         if (j.get(phase) === "done") return;
         j.guard();
+        const started = performance.now();
+        let admitted = false;
         j.save("acquisition:" + phase, NodeCrypto.randomUUID());
         j.save("lease:" + phase, "acquiring");
         try {
@@ -214,6 +245,7 @@ export async function runJob(
             if (reply.status === "waiting") throw new ReleaseWait(details);
             throw Error(details);
           }
+          admitted = true;
           j.guard();
           if (action) {
             j.save(phase, "intent");
@@ -234,6 +266,8 @@ export async function runJob(
               throw new ReleaseWait(JSON.stringify({ phase, ...receipt }));
             if (receipt.status !== "done" || !receipt.evidence?.trim())
               throw Error(receipt.reason || "Unconfirmed " + phase);
+            if (phase === "checks" || phase === "build" || phase === "prepareLinux")
+              verifyProof({ scope, phase }, receipt);
             if (phase === "checks") {
               const proof = receipt.checks;
               if (
@@ -258,6 +292,19 @@ export async function runJob(
               )
                 throw Error("Missing signed, notarized package verification");
             }
+            if (scope.independent && phase === "build") {
+              const proof = receipt.build!;
+              if (
+                proof.stapled !== true ||
+                !proof.assets?.length ||
+                ![proof.packagingMs, proof.notarizationMs].every(
+                  (ms) => typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0,
+                )
+              )
+                throw Error("Missing final stapled build evidence");
+              j.save("elapsedMs:packaging", String(proof.packagingMs));
+              j.save("elapsedMs:notarization", String(proof.notarizationMs));
+            }
             if (
               phase === "install" &&
               (!Array.isArray(receipt.healthy) ||
@@ -271,6 +318,7 @@ export async function runJob(
           j.save(phase, "done");
         } finally {
           await release(phase);
+          recordTime(admitted ? phase : "wait", started);
         }
       };
       j.guard();
@@ -290,21 +338,36 @@ export async function runJob(
           if (!pending) return;
           j.guard();
           if (!wait) throw pending;
+          const started = performance.now();
           await wait(pending.message);
+          recordTime("wait", started);
           j.guard();
           checkSource(scope);
         }
       };
-      await advance(() => phaseRun("checks"));
-      checkSource(scope);
+      // Each preparation has its own capacity claim. No publishing until
+      // validation and both platform receipts agree on the approved source.
       await advance(
+        () => phaseRun("checks"),
         () => phaseRun("build"),
         ...(scope.linux ? [() => phaseRun("prepareLinux")] : []),
       );
+      // Revalidate the completed receipts too, including on a resumed job.
+      if (scope.independent) {
+        for (const phase of ["checks", "build", "prepareLinux"] as const) {
+          if (phase === "prepareLinux" && !scope.linux) continue;
+          verifyProof({ scope, phase }, JSON.parse(j.get("receipt:" + phase)!));
+        }
+      }
       const publication = async (journal: Journal, verifyOnly: boolean) => {
         checkSource(scope);
         const output = NodePath.join(directory, "artifacts");
         const assets = await desktopAssets(output, scope.version);
+        if (scope.independent) {
+          const receipt: Reply = JSON.parse(journal.get("receipt:build")!);
+          if (!NodeUtil.isDeepStrictEqual(receipt.build?.assets, assets))
+            throw Error("Final assets differ from stapled build proof");
+        }
         if (journal.get("assets") && journal.get("assets") !== JSON.stringify(assets))
           throw Error("Build assets changed");
         journal.save("assets", JSON.stringify(assets));
@@ -320,20 +383,27 @@ export async function runJob(
       await advance(() => phaseRun("verify", () => publication(j, true)));
       await advance(() => phaseRun("distribute"));
       await advance(() => phaseRun("install"));
+      if (scope.independent)
+        j.save(
+          "approvalToVerifiedMs",
+          String(DateTime.toEpochMillis(DateTime.nowUnsafe()) - scope.independent.approvedAtMs),
+        );
     },
     file,
   );
 }
 
-if (import.meta.main) {
-  const [, , command, path] = process.argv;
+export async function releaseCli(
+  command: string | undefined,
+  path: string | undefined,
+  standard = false,
+) {
   if (!path || !["run", "pause", "stop"].includes(command ?? ""))
     throw Error("Usage: node scripts/release-job.ts run|pause|stop JOB_DIRECTORY");
   const directory = NodePath.resolve(path);
   if (command === "run") {
-    const scope: Scope = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(directory, "scope.json"), "utf8"),
-    );
+    const raw = NodeFS.readFileSync(NodePath.join(directory, "scope.json"), "utf8");
+    const scope: Scope = JSON.parse(raw);
     if (
       !/^\d+\.\d+\.\d+$/.test(scope.version) ||
       directory !==
@@ -347,9 +417,26 @@ if (import.meta.main) {
       throw Error(
         "Use the shared publication directory under ~/.control-plane-releases/Control-Plane-Apps/control-plane/VERSION",
       );
-    await runJob(directory, execute, github(FORK_GITHUB_REPOSITORY), verifySource, waitForRelease);
+    if (
+      standard &&
+      (!scope.independent ||
+        !scope.supervisor ||
+        scope.adapter !== NodePath.join(import.meta.dirname, "release-adapter.ts") ||
+        scope.transport)
+    )
+      throw Error("Expected approved desktop supervisor");
+    await runJob(
+      directory,
+      execute,
+      github(FORK_GITHUB_REPOSITORY),
+      verifySource,
+      waitForRelease,
+      raw,
+    );
   } else
     NodeFS.writeFileSync(NodePath.join(directory, command === "stop" ? "STOP" : "HOLD"), command!, {
       flush: true,
     });
 }
+
+if (import.meta.main) await releaseCli(process.argv[2], process.argv[3]);

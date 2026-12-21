@@ -2,7 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fork ship script spawns vp/gh with inherited stdio.
 
 import * as NodeChildProcess from "node:child_process";
-import * as NodeOS from "node:os";
+import { releaseCli } from "./release-job.ts";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -21,9 +21,6 @@ import {
   forkDesktopReleaseAssetNames,
   resolveNextForkDesktopVersion,
 } from "./fork-desktop-version.ts";
-import { FORK_APP_BASE_NAME } from "./lib/fork-identity.ts";
-import { desktopAssets, github, publish } from "./lib/fork-publication.ts";
-import { withJournal } from "./lib/release-journal.ts";
 import { updateReleasePackageVersions } from "./update-release-package-versions.ts";
 
 const REPO_ROOT = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
@@ -64,7 +61,6 @@ export class ForkDesktopReleaseCommandError extends Schema.TaggedError<ForkDeskt
 }
 
 const isForkDesktopReleaseCommandError = Schema.is(ForkDesktopReleaseCommandError);
-const encodeReleaseScope = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export class ForkDesktopReleaseArtifactError extends Schema.TaggedError<ForkDesktopReleaseArtifactError>()(
   "ForkDesktopReleaseArtifactError",
@@ -219,10 +215,6 @@ export const releaseForkDesktopCommand = Command.make(
       Flag.withDescription("GitHub repository that hosts desktop releases."),
       Flag.withDefault(FORK_DESKTOP_UPDATE_REPOSITORY),
     ),
-    notes: Flag.String("notes").pipe(
-      Flag.withDescription("GitHub release notes. Defaults to a short version title."),
-      Flag.optional,
-    ),
     bumpOnly: Flag.Boolean("bump-only").pipe(
       Flag.withDescription("Write the next version into package manifests and exit."),
       Flag.withDefault(false),
@@ -236,8 +228,9 @@ export const releaseForkDesktopCommand = Command.make(
       Flag.withDefault(false),
     ),
   },
-  ({ releaseVersion, repo, notes, bumpOnly, skipBuild, skipGithub }) =>
+  ({ releaseVersion, repo, bumpOnly, skipBuild, skipGithub }) =>
     Effect.gen(function* () {
+      if (!bumpOnly && !skipGithub) return yield* Effect.die("Use the approved supervisor");
       const path = yield* Path.Path;
       const fs = yield* FileSystem.FileSystem;
       const repoRoot = REPO_ROOT;
@@ -275,41 +268,23 @@ export const releaseForkDesktopCommand = Command.make(
           return yield* new ForkDesktopReleaseArtifactError({ artifactPath });
         }
       }
-
-      if (skipGithub) {
-        return;
-      }
-
-      const releaseNotes =
-        Option.getOrUndefined(notes)?.trim() || `${FORK_APP_BASE_NAME} ${nextVersion}`;
-      const targetSha = (yield* readCommandStdout("git", ["rev-parse", "HEAD"], repoRoot)).trim();
-      yield* Effect.tryPromise(async () => {
-        const remote = github(repo);
-        const directory = path.join(NodeOS.homedir(), ".control-plane-releases", repo, nextVersion);
-        const assets = await desktopAssets(outputDir, nextVersion);
-        const scope = { version: nextVersion, commit: targetSha, notes: releaseNotes, assets };
-        await withJournal(directory, encodeReleaseScope(scope), async (journal) => {
-          const publication = {
-            ...scope,
-            directory: outputDir,
-            downloads: path.join(directory, "downloads"),
-          };
-          await publish(publication, journal, remote);
-          await publish(publication, journal, remote, true);
-        });
-      });
-
-      yield* Console.log(`https://github.com/${repo}/releases/tag/${nextVersion}`);
     }),
 ).pipe(
-  Command.withDescription(
-    "Bump the fork desktop patch version, sign an arm64 DMG, and publish a GitHub Release.",
-  ),
+  Command.withDescription("Prepare a version or build locally. Publish with --job DIRECTORY."),
 );
 
 if (import.meta.main) {
-  Command.run(releaseForkDesktopCommand, { version: "0.0.0" }).pipe(
-    Effect.provide(NodeServices.layer),
-    NodeRuntime.runMain,
-  );
+  const args = process.argv.slice(2);
+  if (
+    args.includes("--job") ||
+    (!args.includes("--skip-github") && !args.includes("--bump-only"))
+  ) {
+    if (args.length && (args.length !== 2 || args[0] !== "--job"))
+      throw Error("Use --job DIRECTORY with the approved release scope");
+    await releaseCli("run", args[1] ?? process.env.CPLANE_RELEASE_JOB, true);
+  } else
+    Command.run(releaseForkDesktopCommand, { version: "0.0.0" }).pipe(
+      Effect.provide(NodeServices.layer),
+      NodeRuntime.runMain,
+    );
 }
