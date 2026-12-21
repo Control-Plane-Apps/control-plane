@@ -1,3 +1,19 @@
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { scopeThreadRef, scopedThreadKey } from "@cp/client-runtime/environment";
+import { EnvironmentId, ThreadId, parseStatusReply } from "@cp/contracts";
+import { retireConfirmedRetries, useQueuedMessageStore } from "../../queuedMessageStore";
+import {
+  enqueueComposerReply,
+  statusDraftReplaced,
+  setComposerReply,
+  clearComposerReply,
+} from "../chat/composerReplyContext";
+import { applyStatusReplyTag, statusReplyTagFor, useStatusReplyStore } from "./statusReplyStore";
+import {
+  isRecommendationPending,
+  recommendationReplyText,
+  sentRecommendationKeys,
+} from "./projectStatus.logic";
 import type { ProjectStatus } from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -272,5 +288,179 @@ it("opens the single decision directly from Status without Summary or a portal s
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();
+  }
+});
+
+it.each(["confirmed", "rejected"])(
+  "keeps a replacement batch draft when the previous request is %s",
+  async (outcome) => {
+    vi.stubGlobal("window", new EventTarget());
+    let view!: ReactTestRenderer;
+    let resolve!: (value: { queued: boolean }) => void;
+    let reject!: (reason: Error) => void;
+    const pending = new Promise<{ queued: boolean }>((accept, fail) => {
+      resolve = accept;
+      reject = fail;
+    });
+    const send = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ queued: true });
+    const replacement = { ...first, openedAt: "2026-12-21T00:03:00Z" };
+    const changed = { ...row, questions: [second, replacement] };
+    const fixture = (status: ProjectStatus) => (
+      <Fixture scope={"pending:" + outcome} status={status} send={send} />
+    );
+    const controls = () => view.root.findByType("ol").findAllByType("button");
+    const submit = () => view.root.findByType("footer").findByType("button");
+    const input = () => view.root.findByType("input");
+    try {
+      await act(async () => {
+        view = create(fixture(row));
+      });
+      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+      await act(async () => controls()[0]!.props.onClick());
+      await act(async () => submit().props.onClick());
+      expect(send).toHaveBeenCalledWith(row, [{ openedAt: first.openedAt, response: "Post" }]);
+      await act(async () => view.update(fixture(changed)));
+      expect(controls()[3]!.props.disabled).toBe(false);
+      await act(async () => controls()[3]!.props.onClick());
+      await act(async () => input().props.onChange({ target: { value: "Wait until tomorrow" } }));
+      await act(async () => {
+        if (outcome === "confirmed") resolve({ queued: false });
+        else reject(new Error("replaced"));
+      });
+      expect(input().props.value).toBe("Wait until tomorrow");
+      expect(submit().props.disabled).toBe(false);
+      await act(async () => submit().props.onClick());
+      expect(send).toHaveBeenLastCalledWith(changed, [
+        { openedAt: replacement.openedAt, response: "Wait until tomorrow" },
+      ]);
+      await act(async () => view.update(fixture(row)));
+      expect(controls()[0]!.props.disabled).toBe(outcome === "confirmed");
+      expect(controls()[0]!.props["aria-pressed"]).toBe(outcome === "rejected");
+    } finally {
+      await act(async () => view?.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each(["confirmed", "rejected"])(
+  "isolates the new legacy decision while the taken reply is %s",
+  async (outcome) => {
+    vi.stubGlobal("window", new EventTarget());
+    let view!: ReactTestRenderer;
+    const ref = scopeThreadRef(EnvironmentId.make("env"), ThreadId.make("decision:" + outcome));
+    const key = scopedThreadKey(ref);
+    const drafts = useComposerDraftStore.getState();
+    const queue = useQueuedMessageStore.getState();
+    const old: ProjectStatus = {
+      id: row.id,
+      title: row.title,
+      state: row.state,
+      summary: row.summary,
+      updatedAt: first.openedAt,
+      decision: first,
+    };
+    const changed = { ...old, decision: second };
+    const snapshot = {
+      images: [],
+      files: [],
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+      submissionIntent: "foreground" as const,
+      createdAt: first.openedAt,
+    };
+    const messages: { role: string; text: string }[] = [];
+    const entries = () => useQueuedMessageStore.getState().queuesByThreadKey[key] ?? [];
+    const tag = () => useStatusReplyStore.getState().tagsByThreadKey[key]!;
+    const legacy: NonNullable<CardActions["legacy"]> = {
+      pending: (status) =>
+        isRecommendationPending({
+          status,
+          queue: entries(),
+          sentKeys: sentRecommendationKeys(messages, [status]),
+        }),
+      answer: (status) =>
+        queue.enqueue(key, {
+          ...snapshot,
+          prompt: recommendationReplyText(status, status.decision!),
+        }),
+      other: (status) => setComposerReply(key, { kind: "status", tag: statusReplyTagFor(status) }),
+    };
+    const fixture = (status: ProjectStatus) => (
+      <Fixture scope={key} status={status} legacy={legacy} send={null} />
+    );
+    const button = (text: string) =>
+      view.root.findAllByType("button").find((b) => b.children.includes(text))!;
+    try {
+      await act(async () => {
+        view = create(fixture(old));
+      });
+      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+      await act(async () => button("Post").props.onClick());
+      const taken = queue.take(key, entries()[0]!.id, null)!;
+      expect(parseStatusReply(taken.prompt)?.revision).toBe(Date.parse(first.openedAt));
+      await act(async () => view.update(fixture(changed)));
+      expect(button("Include").props.disabled).toBe(false);
+      await act(async () => button("Other").props.onClick());
+      const draft = "Use only public links";
+      drafts.setPrompt(ref, draft);
+      const prompt = applyStatusReplyTag(drafts.getComposerDraft(ref)!.prompt, tag());
+      expect(parseStatusReply(prompt)).toMatchObject({
+        revision: Date.parse(second.openedAt),
+        body: draft,
+      });
+      if (outcome === "confirmed") {
+        messages.push({ role: "user", text: taken.prompt });
+        retireConfirmedRetries(key, [taken]);
+      } else queue.holdAtFront(key, taken);
+      expect(legacy.pending(old)).toBe(true);
+      expect(legacy.pending(changed)).toBe(false);
+      expect(tag()).toEqual(statusReplyTagFor(changed));
+      const fail = vi
+        .spyOn(useQueuedMessageStore.getState(), "enqueue")
+        .mockImplementationOnce(() => {
+          throw new Error("queue unavailable");
+        });
+      try {
+        expect(enqueueComposerReply(key, { ...snapshot, prompt }, tag(), null)).toBeNull();
+        expect(drafts.getComposerDraft(ref)?.prompt).toBe(draft);
+        expect(applyStatusReplyTag(draft, tag())).toBe(prompt);
+      } finally {
+        fail.mockRestore();
+      }
+      const sent = enqueueComposerReply(key, { ...snapshot, prompt }, tag(), null);
+      expect(sent?.prompt).toBe(prompt);
+      expect(tag()).toBeUndefined();
+      retireConfirmedRetries(key, [taken]);
+      expect(entries()).toEqual([sent]);
+    } finally {
+      drafts.clearComposerContent(ref);
+      queue.drain(key);
+      clearComposerReply(key);
+      await act(async () => view?.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("does not clear a replacement reply or edited prose after attachment preparation", () => {
+  const key = "coordinator:upload";
+  const text = "Keep the draft";
+  try {
+    setComposerReply(key, { kind: "status", tag: statusReplyTagFor({ ...row, decision: first }) });
+    const submitted = useStatusReplyStore.getState().tagsByThreadKey[key]!;
+    expect(statusDraftReplaced(key, submitted, text, text)).toBe(false);
+    expect(statusDraftReplaced(key, submitted, text, text + " edited")).toBe(true);
+    setComposerReply(key, { kind: "status", tag: statusReplyTagFor({ ...row, decision: second }) });
+    expect(statusDraftReplaced(key, submitted, text, text)).toBe(true);
+    expect(parseStatusReply(applyStatusReplyTag(text, submitted))?.revision).toBe(
+      Date.parse(first.openedAt),
+    );
+    expect(useStatusReplyStore.getState().tagsByThreadKey[key]?.openedAt).toBe(second.openedAt);
+  } finally {
+    clearComposerReply(key);
   }
 });

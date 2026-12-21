@@ -263,7 +263,12 @@ import {
   agentSummarySubagents,
 } from "@cp/client-runtime/state/projectSummary";
 import { ComposerReplyBar } from "./chat/ComposerReplyBar";
-import { setComposerReply, clearComposerReply } from "./chat/composerReplyContext";
+import {
+  setComposerReply,
+  clearComposerReply,
+  enqueueComposerReply,
+  statusDraftReplaced,
+} from "./chat/composerReplyContext";
 import {
   ASK_FOR_UPDATE_PROMPT,
   isRecommendationPending,
@@ -8254,6 +8259,7 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     // The composer's "Re: <workstream>" tag rides on the live draft only.
+    const promptAtSubmission = promptRef.current;
     const statusReplyTagForSend =
       !queuedMessage && !directAnnotation && activeThreadKey
         ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
@@ -8430,19 +8436,27 @@ export default function ChatView(props: ChatViewProps) {
       if (composerRef.current?.validateProviderInput(queuedPrompt) === false) {
         return;
       }
-      clearReplyHeaders();
-      useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt: queuedPrompt,
-        ...quietBinding,
-        images: [...composerImages],
-        files: [...composerFiles],
-        terminalContexts: [...composerTerminalContexts],
-        previewAnnotations: [...composerPreviewAnnotations],
-        reviewComments: [...composerReviewComments],
-        submissionIntent,
-        queuedAfterToolActivityId: latestCompletedToolActivityId(threadActivities),
-        createdAt: new Date().toISOString(),
-      });
+      const enqueued = enqueueComposerReply(
+        activeThreadKey,
+        {
+          prompt: queuedPrompt,
+          ...quietBinding,
+          images: [...composerImages],
+          files: [...composerFiles],
+          terminalContexts: [...composerTerminalContexts],
+          previewAnnotations: [...composerPreviewAnnotations],
+          reviewComments: [...composerReviewComments],
+          submissionIntent,
+          queuedAfterToolActivityId: latestCompletedToolActivityId(threadActivities),
+          createdAt: new Date().toISOString(),
+        },
+        statusReplyTagForSend,
+        quoteReplyDraftForSend,
+      );
+      if (!enqueued) {
+        setThreadError(activeThread.id, "Could not queue the message. Your draft is still here.");
+        return;
+      }
       promptRef.current = "";
       // Attachments move with the message; their uploads stay pending. The
       // refs clear now too, so a Stop before the composer's sync effect runs
@@ -9077,7 +9091,13 @@ export default function ChatView(props: ChatViewProps) {
         }),
       );
     }
-    if (!queuedMessage) {
+    const replacedStatusDraft = statusDraftReplaced(
+      activeThreadKey,
+      statusReplyTagForSend,
+      promptAtSubmission,
+      promptRef.current,
+    );
+    if (!queuedMessage && !replacedStatusDraft) {
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
@@ -9323,7 +9343,14 @@ export default function ChatView(props: ChatViewProps) {
         holdFailedFollowUp(
           activeThreadKey,
           queuedMessage,
-          phase === "running" && !directAnnotation,
+          (phase === "running" && !directAnnotation) ||
+            replacedStatusDraft ||
+            // Never restore old prose under a replacement reply tag or over a new draft.
+            (!!statusReplyTagForSend?.openedAt &&
+              !!activeThreadKey &&
+              (!!useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ||
+                !!readQuoteReplyDraft(activeThreadKey) ||
+                promptRef.current.length > 0)),
           {
             id: messageIdForSend,
             prompt: withReplyHeaders(messageTextForSend),
