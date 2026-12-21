@@ -310,8 +310,7 @@ const scenario = (withChild = true, completed = false) =>
             const settleAgent = (agent: ThreadId) =>
               invoke(toolkit.handle("cp_agent_settle", { agent }), AgentSettleResult);
             const bridge = makeRemoteAgentBridge.pipe(
-              Effect.provide(Completion.layer),
-              Effect.provide(runtimeLayer),
+              Effect.provide(Completion.layer.pipe(Layer.provideMerge(runtimeLayer))),
             );
             // The launch check reads a roomy fake host; nothing to publish.
             const sample = Effect.void;

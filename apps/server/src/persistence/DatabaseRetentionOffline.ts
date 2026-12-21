@@ -8,7 +8,6 @@
  */
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
-// @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodeOS from "node:os";
 
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";

@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -76,7 +77,7 @@ it.effect(
       ]) {
         expect((yield* Effect.result(check({ ...thread, ...change })))._tag).toBe("Failure");
       }
-    }).pipe(Effect.provide(SqlitePersistenceMemory), Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(SqlitePersistenceMemory.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
 
 it.effect("keeps a destination-hosted wait blocked even if the link inventory contains self", () =>

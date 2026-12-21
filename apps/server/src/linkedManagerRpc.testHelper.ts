@@ -210,6 +210,5 @@ export const dispatchLinkedFrame = (
   }).pipe(
     Effect.scoped,
     Effect.provideService(OrchestrationEngine.OrchestrationEngineService, engine),
-    Effect.provide(dependencies),
-    Effect.provide(NodeServices.layer),
+    Effect.provide(dependencies.pipe(Layer.provideMerge(NodeServices.layer))),
   );
