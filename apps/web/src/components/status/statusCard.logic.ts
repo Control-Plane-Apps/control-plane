@@ -1,0 +1,77 @@
+import {
+  AuthOrchestrationOperateScope,
+  recommendedAnswerLabel,
+  showsYourMoveAsStuck,
+  type AuthSessionState,
+  type ProjectStatus,
+  type ProjectStatusDecision,
+} from "@cp/contracts";
+
+const ranks = { deploy: 0, irreversible: 1, normal: 2 };
+function compareQuestions(a: ProjectStatusDecision, b: ProjectStatusDecision) {
+  return (
+    ranks[a.rank ?? "normal"] - ranks[b.rank ?? "normal"] ||
+    Date.parse(a.openedAt) - Date.parse(b.openedAt)
+  );
+}
+export function openQuestions(row: ProjectStatus) {
+  if (row.kind === "your-move") return [];
+  return (row.questions ?? (row.decision ? [row.decision] : []))
+    .filter((q) => !q.answeredAt && !q.heldAt && q.response === undefined)
+    .sort(compareQuestions);
+}
+export function cardLine(row: ProjectStatus) {
+  const questions = openQuestions(row);
+  const yourMove = !questions.length && showsYourMoveAsStuck(row);
+  const progress = row.outcomes?.length
+    ? row.outcomes.filter((o) => o.complete).length / row.outcomes.length
+    : 0;
+  const state = questions.length
+    ? "question"
+    : row.state === "done"
+      ? "done"
+      : row.signal || row.kind === "waiting" || yourMove
+        ? "stuck"
+        : row.state === "queued"
+          ? "queued"
+          : "working";
+  return { row, questions, progress, state, yourMove } as const;
+}
+export type CardLine = ReturnType<typeof cardLine>;
+const order = { question: 0, stuck: 1, working: 2, queued: 3, done: 4 };
+export function cardLines(rows: readonly ProjectStatus[]) {
+  return rows
+    .filter((row) => !row.scheduleId && !row.dismissedAt)
+    .map(cardLine)
+    .sort((a, b) => {
+      const left = a.questions[0],
+        right = b.questions[0];
+      if (left && right) return compareQuestions(left, right);
+      return (
+        order[a.state] - order[b.state] ||
+        Number(b.yourMove) - Number(a.yourMove) ||
+        b.progress - a.progress
+      );
+    });
+}
+export type Choices = Readonly<Record<string, { custom: boolean; text: string }>>;
+export function selectedAnswers(questions: readonly ProjectStatusDecision[], choices: Choices) {
+  return questions.flatMap((q) => {
+    const choice = choices[q.openedAt];
+    const response = choice?.custom ? choice.text.trim() : choice ? recommendedAnswerLabel(q) : "";
+    return response ? [{ openedAt: q.openedAt, response }] : [];
+  });
+}
+
+export function canWriteStatusCard(
+  supported: boolean,
+  desktopPrimary: boolean,
+  session: Pick<AuthSessionState, "authenticated" | "scopes"> | null,
+) {
+  return (
+    supported &&
+    (desktopPrimary ||
+      (session?.authenticated === true &&
+        session.scopes?.includes(AuthOrchestrationOperateScope) === true))
+  );
+}
