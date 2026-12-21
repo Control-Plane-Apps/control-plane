@@ -300,3 +300,39 @@ it("keeps mobile revision history available after an explicit hold returns to wa
   expect(quietHasStopHistory(waiting)).toBe(true);
   expect(quietRevisionText(waiting.history[0]!.items[0]!)).toBe("Hold · Review");
 });
+
+it("places each coordinator update inline at its time and keeps decisions on the latest", () => {
+  const t = (minute: number) => `2026-12-19T20:${String(minute).padStart(2, "0")}:00.000Z`;
+  const item = (id: string, text: string) => ({
+    id,
+    kind: "update" as const,
+    text,
+    projectId: "site",
+    statusId: id,
+    updatedAt: at,
+  });
+  const updates: QuietThreadState = {
+    ...state,
+    revision: 3,
+    readRevision: 3,
+    activeCount: 0,
+    activity: [],
+    updatedAt: t(30),
+    items: [item("b", "Second update")],
+    history: [
+      { ...state, revision: 1, updatedAt: t(5), decisions: [], items: [item("a", "First update")] },
+      // An unchanged repeat is not shown twice.
+      { ...state, revision: 2, updatedAt: t(6), decisions: [], items: [item("a", "First update")] },
+    ],
+  };
+  const reply = { ...message("reply", "user"), createdAt: t(10), turnId: TurnId.make("direct") };
+  const history = quietMobileHistory(updates, [reply], []);
+  const before = history.updates.before.get("reply") ?? [];
+  expect(before.map((u) => u.id)).toEqual(["quiet:update:1"]);
+  expect(before[0]?.decisions).toEqual([]);
+  expect(before[0]?.line.unread).toBe(false);
+  expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:3"]);
+  expect(history.updates.tail[0]?.decisions).toEqual([decision]);
+  expect(history.active).toBe(false);
+  expect(quietMobileHistory({ ...updates, activeCount: 2 }, [reply], []).active).toBe(true);
+});

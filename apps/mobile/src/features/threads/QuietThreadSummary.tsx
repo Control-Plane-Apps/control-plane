@@ -61,7 +61,9 @@ function Toggle({
   line,
   open,
   toggle,
+  running = false,
 }: {
+  running?: boolean;
   title: string;
   activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
   scrollCaretVisible?: boolean | undefined;
@@ -69,7 +71,7 @@ function Toggle({
   open: boolean;
   toggle: () => void;
 }) {
-  const icon = line?.icon;
+  const icon = running ? "running" : line?.icon;
   return (
     <Pressable
       accessibilityRole="button"
@@ -81,7 +83,7 @@ function Toggle({
       {activityIcon && activityIcon !== "agent-messages" && (
         <SymbolView name={activityIcon} size={16} tintColorClassName="accent-foreground-muted" />
       )}
-      {activityIcon === "agent-messages" || line?.icon === "running" ? (
+      {activityIcon === "agent-messages" || icon === "running" ? (
         <AppGlyph name="agent-messages" size={16} colorClassName="accent-foreground-muted" />
       ) : icon === "risk" || icon === "hold" ? (
         <AppGlyph
@@ -158,7 +160,9 @@ function Disclosure({
   scrollCaretVisible,
   children,
   line,
+  running,
 }: {
+  running?: boolean | undefined;
   title: string;
   children: ReactNode;
   activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
@@ -178,6 +182,7 @@ function Disclosure({
             scrollCaretVisible={scrollCaretVisible}
             title={title}
             line={line}
+            running={running}
             open={open}
             toggle={() => setOpen(!open)}
           />
@@ -193,13 +198,149 @@ type ActivityProps = {
   events: readonly QuietActivity[];
   messages: OrchestrationThread["messages"];
 };
-export function FrozenQuietActivity(props: ActivityProps) {
+type QuietHistory = ReturnType<typeof quietMobileHistory>;
+type QuietUpdate = QuietHistory["updates"]["tail"][number];
+
+/**
+ * Coordinator history in the conversation: folded work and each published
+ * update at its own time. `key` is a user message id, or undefined for the
+ * rows after the last direct message.
+ */
+export function QuietInline({
+  project,
+  history,
+  state,
+  deck,
+  messages,
+  reading,
+  at,
+}: {
+  project: EnvironmentProject;
+  history: QuietHistory;
+  state: QuietThreadState;
+  deck: ReturnType<typeof useQuietDeck>;
+  messages: OrchestrationThread["messages"];
+  reading?: ((open: boolean) => void) | undefined;
+  at?: string | undefined;
+}) {
+  const tail = at === undefined;
+  const events = (tail ? history.tail : history.before.get(at)) ?? [];
+  const updates = (tail ? history.updates.tail : history.updates.before.get(at)) ?? [];
+  const active = tail && history.active;
+  const rows: ({ at: string; update: QuietUpdate } | { at: string; update?: undefined })[] = [
+    ...updates.map((update) => ({ at: update.createdAt, update })),
+    ...(events.length || active ? [{ at: events[0]?.at ?? state.updatedAt }] : []),
+  ].sort((a, b) => a.at.localeCompare(b.at));
+  if (!rows.length) return null;
   return (
-    <Disclosure activityIcon="agent-messages" title={quietFold(props.events)}>
-      <Activity {...props} />
+    <View className={tail ? "px-4 pb-3" : undefined}>
+      {rows.map((row) =>
+        row.update ? (
+          <QuietUpdateRow
+            key={row.update.id}
+            update={row.update}
+            state={state}
+            deck={deck}
+            project={project}
+            reading={reading}
+          />
+        ) : (
+          <Disclosure
+            key="work"
+            activityIcon="agent-messages"
+            reading={reading}
+            running={active}
+            title={
+              active && state.activeCount > 0
+                ? "Coordinating " +
+                  state.activeCount +
+                  (state.activeCount === 1 ? " agent" : " agents")
+                : events.length
+                  ? quietFold(events)
+                  : "Coordinating work"
+            }
+          >
+            {events.length ? (
+              <Activity project={project} events={events} messages={messages} />
+            ) : null}
+          </Disclosure>
+        ),
+      )}
+    </View>
+  );
+}
+
+function QuietUpdateRow({
+  update,
+  state,
+  deck,
+  project,
+  reading,
+}: {
+  update: QuietUpdate;
+  state: QuietThreadState;
+  deck: ReturnType<typeof useQuietDeck>;
+  project: EnvironmentProject;
+  reading?: ((open: boolean) => void) | undefined;
+}) {
+  const decision = update.decisions.length
+    ? (update.line.decision ?? update.decisions[0])
+    : undefined;
+  return (
+    <Disclosure
+      title={update.line.visibleText}
+      line={update.line}
+      reading={reading}
+      answer={decision ? <Answer decision={decision} state={state} deck={deck} /> : null}
+    >
+      <Text className="text-[13px] text-foreground-muted">{timestamp(update.createdAt)}</Text>
+      {update.decisions.length ? (
+        <DecisionList decisions={update.decisions} deck={deck} projectId={project.id} />
+      ) : update.detail ? (
+        <Text selectable className="py-1 text-[15px] leading-[21px]">
+          {update.detail}
+        </Text>
+      ) : null}
     </Disclosure>
   );
 }
+
+function DecisionList({
+  decisions,
+  deck,
+  projectId,
+}: {
+  decisions: readonly QuietDecision[];
+  deck: ReturnType<typeof useQuietDeck>;
+  projectId: string;
+}) {
+  return decisions.map((decision, index) => {
+    const card = cardForDecision(decision, deck.decisions);
+    const pending = card && deck.sent.has(sentNeedsYouKey(card));
+    const project =
+      decision.projectId === projectId
+        ? null
+        : (decision.projectTitle ??
+          card?.projectTitle ??
+          deck.boards.find((board) => board.projectId === decision.projectId)?.projectTitle);
+    return (
+      <Pressable
+        key={decision.id}
+        accessibilityRole="button"
+        disabled={Boolean(pending)}
+        onPress={() => deck.open(decision, index + 1, decisions.length)}
+        className="min-h-11 justify-center py-1"
+      >
+        <Text className="text-[17px] leading-[23px]">
+          {index + 1}. {project ? project + " · " : ""}
+          {decision.question}
+          {pending ? " (submitted)" : ""}
+        </Text>
+      </Pressable>
+    );
+  });
+}
+
 function Activity({ project, events, messages }: ActivityProps) {
   const openThread = useOpenThread();
   const threads = useThreadShells();
