@@ -23,6 +23,9 @@ import {
   forkDesktopReleaseAssetNames,
   resolveNextForkDesktopVersion,
 } from "./fork-desktop-version.ts";
+import { FORK_APP_BASE_NAME } from "./lib/fork-identity.ts";
+import { desktopAssets, github, publish } from "./lib/fork-publication.ts";
+import { withJournal } from "./lib/release-journal.ts";
 import { updateReleasePackageVersions } from "./update-release-package-versions.ts";
 
 const REPO_ROOT = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
@@ -63,6 +66,7 @@ export class ForkDesktopReleaseCommandError extends Schema.TaggedError<ForkDeskt
 }
 
 const isForkDesktopReleaseCommandError = Schema.is(ForkDesktopReleaseCommandError);
+const encodeReleaseScope = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export class ForkDesktopReleaseArtifactError extends Schema.TaggedError<ForkDesktopReleaseArtifactError>()(
   "ForkDesktopReleaseArtifactError",
@@ -217,6 +221,10 @@ export const releaseForkDesktopCommand = Command.make(
       Flag.withDescription("GitHub repository that hosts desktop releases."),
       Flag.withDefault(FORK_DESKTOP_UPDATE_REPOSITORY),
     ),
+    notes: Flag.String("notes").pipe(
+      Flag.withDescription("GitHub release notes. Defaults to a short version title."),
+      Flag.optional,
+    ),
     bumpOnly: Flag.Boolean("bump-only").pipe(
       Flag.withDescription("Write the next version into package manifests and exit."),
       Flag.withDefault(false),
@@ -230,9 +238,16 @@ export const releaseForkDesktopCommand = Command.make(
       Flag.withDefault(false),
     ),
   },
-  ({ releaseVersion, repo, bumpOnly, skipBuild, skipGithub }) =>
+  ({ releaseVersion, repo, notes, bumpOnly, skipBuild, skipGithub }) =>
     Effect.gen(function* () {
-      if (!bumpOnly && !skipGithub) return yield* Effect.die("Use the approved supervisor");
+      if (!bumpOnly && !skipGithub) {
+        const version = Option.getOrUndefined(releaseVersion);
+        if (!skipBuild || !version || !/^\d+\.\d+\.\d+$/.test(version)) {
+          return yield* Effect.die(
+            "Prebuilt publication requires --release-version X.Y.Z --skip-build",
+          );
+        }
+      }
       const path = yield* Path.Path;
       const fs = yield* FileSystem.FileSystem;
       const repoRoot = REPO_ROOT;
@@ -270,16 +285,45 @@ export const releaseForkDesktopCommand = Command.make(
           return yield* new ForkDesktopReleaseArtifactError({ artifactPath });
         }
       }
+
+      if (skipGithub) {
+        return;
+      }
+
+      const releaseNotes =
+        Option.getOrUndefined(notes)?.trim() || `${FORK_APP_BASE_NAME} ${nextVersion}`;
+      const targetSha = (yield* readCommandStdout("git", ["rev-parse", "HEAD"], repoRoot)).trim();
+      yield* Effect.tryPromise(async () => {
+        const remote = github(repo);
+        const directory = path.join(NodeOS.homedir(), ".control-plane-releases", repo, nextVersion);
+        const assets = await desktopAssets(outputDir, nextVersion);
+        const scope = { version: nextVersion, commit: targetSha, notes: releaseNotes, assets };
+        await withJournal(directory, encodeReleaseScope(scope), async (journal) => {
+          const publication = {
+            ...scope,
+            directory: outputDir,
+            downloads: path.join(directory, "downloads"),
+          };
+          await publish(publication, journal, remote);
+          await publish(publication, journal, remote, true);
+        });
+      });
+
+      yield* Console.log(`https://github.com/${repo}/releases/tag/${nextVersion}`);
     }),
 ).pipe(
-  Command.withDescription("Prepare a version or build locally. Publish with --job DIRECTORY."),
+  Command.withDescription(
+    "Prepare locally, publish a versioned prebuilt release with --skip-build, or supervise with --job DIRECTORY.",
+  ),
 );
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
   if (
     args.includes("--job") ||
-    (!args.includes("--skip-github") && !args.includes("--bump-only"))
+    (!args.includes("--skip-github") &&
+      !args.includes("--bump-only") &&
+      !args.includes("--skip-build"))
   ) {
     if (args.length && (args.length !== 2 || !["--job", "--release-version"].includes(args[0]!)))
       throw Error("Use --job DIRECTORY with the approved release scope");

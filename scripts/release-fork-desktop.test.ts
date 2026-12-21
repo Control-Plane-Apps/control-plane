@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
+import { forkDesktopReleaseAssetNames } from "./fork-desktop-version.ts";
 import { measureInputs } from "./lib/release-command-transport.ts";
 import { FORK_GITHUB_REPOSITORY } from "./lib/fork-identity.ts";
 
@@ -136,6 +137,81 @@ process.stdout.write(JSON.stringify(reply));
     NodeFS.writeFileSync(config, "altered");
     expect(run().stderr).toContain("Measured release inputs changed");
     expect(events()).toBe(prepared);
+  } finally {
+    NodeFS.rmSync(home, { recursive: true, force: true });
+  }
+}, 90000);
+
+it("journals prebuilt publication and never retries an uncertain draft creation", () => {
+  const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "prebuilt-cli-"));
+  try {
+    const version = "0.0.140";
+    const scripts = NodePath.join(home, "scripts");
+    const entry = NodePath.join(scripts, "release-fork-desktop.ts");
+    NodeFS.mkdirSync(scripts);
+    NodeFS.copyFileSync(NodePath.join(import.meta.dirname, "release-fork-desktop.ts"), entry);
+    for (const name of [
+      "lib",
+      "node_modules",
+      "package.json",
+      "release-job.ts",
+      "fork-desktop-version.ts",
+      "update-release-package-versions.ts",
+    ]) {
+      NodeFS.symlinkSync(NodePath.join(import.meta.dirname, name), NodePath.join(scripts, name));
+    }
+    for (const pkg of ["apps/server", "apps/desktop", "apps/web", "packages/contracts"]) {
+      NodeFS.mkdirSync(NodePath.join(home, pkg), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(home, pkg, "package.json"), JSON.stringify({ version }));
+    }
+    const output = NodePath.join(home, "release");
+    NodeFS.mkdirSync(output);
+    const names = forkDesktopReleaseAssetNames(version);
+    for (const name of names) NodeFS.writeFileSync(NodePath.join(output, name), name);
+    const files = names
+      .slice(0, 2)
+      .map((name) =>
+        [
+          "  - url: " + name,
+          "    size: " + name.length,
+          "    sha512: " + NodeCrypto.createHash("sha512").update(name).digest("base64"),
+        ].join("\n"),
+      );
+    NodeFS.writeFileSync(
+      NodePath.join(output, "latest-mac.yml"),
+      ["version: " + version, "releaseDate: today", "files:", ...files].join("\n"),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(home, "git"),
+      '#!/bin/sh\ncase "$1" in rev-parse) echo fixture;; ls-remote) exit 0;; *) exit 99;; esac\n',
+      { mode: 0o700 },
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(home, "gh"),
+      `#!/bin/sh
+echo "$2" >> "$HOME/events"
+case "$2" in list) echo '[]';; create) exit 42;; *) exit 99;; esac
+`,
+      { mode: 0o700 },
+    );
+    const run = (...args: string[]) =>
+      NodeChildProcess.spawnSync(process.execPath, [entry, ...args], {
+        cwd: home,
+        env: { HOME: home, PATH: home },
+        encoding: "utf8",
+        timeout: 10000,
+      });
+    const args = ["--release-version", version, "--skip-build"];
+    const events = NodePath.join(home, "events");
+    expect(run("--release-version", version, "--bump-only", "--skip-github").status).toBe(0);
+    expect(run(...args, "--skip-github").status).toBe(0);
+    expect(run("--skip-build").status).toBe(1);
+    expect(run("--job", home, ...args).status).toBe(1);
+    expect(run("--release-version", version).status).toBe(1);
+    expect(NodeFS.existsSync(events)).toBe(false);
+    expect(run(...args).status).toBe(1);
+    expect(run(...args).stderr).toContain("Uncertain or missing remote outcome: create");
+    expect(NodeFS.readFileSync(events, "utf8").match(/^create$/gm)).toHaveLength(1);
   } finally {
     NodeFS.rmSync(home, { recursive: true, force: true });
   }
