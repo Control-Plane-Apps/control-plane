@@ -1,4 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../../provider/Services/ProviderSessionDirectory.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import * as Deferred from "effect/Deferred";
 import { registerDrain, serviceDrain } from "../../serviceDrain.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -24,6 +32,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
+  ProviderDriverKind,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
@@ -150,6 +159,7 @@ async function createOrchestrationSystem(
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   return {
     engine,
+    runWithServices: runtime.runPromise,
     admission: await runtime.runPromise(Effect.service(AgentAdmission)),
     stateDir: (await runtime.runPromise(Effect.service(ServerConfig))).stateDir,
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
@@ -1341,6 +1351,158 @@ describe("OrchestrationEngine", () => {
       system = await createOrchestrationSystem(db);
       expect(await system.run(system.engine.dispatch(turn))).toEqual(accepted);
       expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("respects a committed Stop across SQLite reopen until a different turn is authorized", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "restart-stop-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    try {
+      const projectId = asProjectId("restart");
+      const threadId = ThreadId.make("restart");
+      const createdAt = now();
+      const instance = ProviderInstanceId.make("codex");
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-retry"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/retry",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-retry"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const session = (name: string, activeTurnId: TurnId | null) =>
+        system.run(
+          system.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(name),
+            threadId,
+            createdAt,
+            session: {
+              threadId,
+              status: activeTurnId ? "running" : "stopped",
+              activeTurnId,
+              providerName: "codex",
+              providerInstanceId: instance,
+              runtimeMode: "approval-required",
+              lastError: null,
+              updatedAt: createdAt,
+            },
+          }),
+        );
+      const start = async (id: string) => {
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("start-" + id),
+            threadId,
+            createdAt,
+            message: {
+              role: "user",
+              messageId: asMessageId(id),
+              text: "Run " + id,
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+          }),
+        );
+        await session(id, asTurnId(id));
+      };
+      await start("first");
+      const stop = await system.run(
+        system.engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop"),
+          threadId,
+          createdAt,
+        }),
+      );
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      const snapshot = await system.runWithServices(
+        Effect.flatMap(ProjectionSnapshotQuery, (q) => q.getCommandReadModel()),
+      );
+      expect(snapshot.snapshotSequence).toBeGreaterThanOrEqual(stop.sequence);
+      expect(snapshot.threads[0]?.session?.status).toBe("running");
+      const sends: string[] = [];
+      const preparations: string[] = [];
+      const recover = (id: string) =>
+        system.runWithServices(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const sent = yield* Deferred.make<void>();
+              let binding: ProviderRuntimeBinding = {
+                threadId,
+                provider: ProviderDriverKind.make("codex"),
+                providerInstanceId: instance,
+                status: "running",
+                resumeCursor: { threadId },
+                runtimePayload: { activeTurnId: id },
+              };
+              yield* reconcileProviderSessions.pipe(
+                Effect.provide(
+                  ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+                ),
+                Effect.provide(
+                  Layer.mock(ProviderSessionDirectory)({
+                    listBindings: () => Effect.succeed([]),
+                    getBinding: () => Effect.sync(() => Option.some(binding)),
+                    upsert: (next) =>
+                      Effect.sync(() => {
+                        binding = next;
+                        preparations.push(id);
+                      }),
+                  }),
+                ),
+                Effect.provide(
+                  Layer.mock(ProviderService)({
+                    listSessions: () => Effect.succeed([]),
+                    getCapabilities: () =>
+                      Effect.succeed({
+                        sessionModelSwitch: "in-session" as const,
+                        promptlessTurnContinuation: true,
+                      }),
+                    sendTurn: () =>
+                      Effect.gen(function* () {
+                        sends.push(id);
+                        yield* Deferred.succeed(sent, undefined);
+                        return { threadId, turnId: asTurnId("resumed") };
+                      }),
+                  }),
+                ),
+              );
+              if (preparations.includes(id)) yield* Deferred.await(sent);
+            }),
+          ),
+        );
+      await recover("first");
+      expect(sends).toEqual([]);
+      expect(preparations).toEqual([]);
+      await session("settled", null);
+      await start("second");
+      await recover("second");
+      expect(sends).toEqual(["second"]);
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

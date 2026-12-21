@@ -1,3 +1,4 @@
+import { restartAllowedByStop } from "./orchestration/restartStop.ts";
 import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
 import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
 import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
@@ -725,6 +726,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           },
           {
             restartPreparation: {
+              previousTurnId: previous,
               snapshotSequence,
               status: session.status,
               activeTurnId: session.activeTurnId,
@@ -771,7 +773,8 @@ export const reconcileProviderSessions = Effect.gen(function* () {
             const [claim] = yield* sql`INSERT INTO provider_restart_attempts
               (thread_id,thread_created_at,previous_turn)
               SELECT ${thread.id},${thread.createdAt},${previous}
-              WHERE NOT EXISTS (SELECT 1 FROM projection_thread_sessions
+              WHERE ${restartAllowedByStop(sql, thread.id, previous)}
+              AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
                 WHERE thread_id=${thread.id} AND (status IN ('stopped','interrupted','error') OR active_turn_id IS NOT NULL))
               AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${thread.id}
                 AND (created_at<>${thread.createdAt} OR archived_at IS NOT NULL OR deleted_at IS NOT NULL

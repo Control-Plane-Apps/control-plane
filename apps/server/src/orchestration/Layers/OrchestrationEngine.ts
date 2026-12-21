@@ -1,3 +1,4 @@
+import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
 import { isNudgeMessageId } from "../../quietThreads/coordinatorNudge.ts";
@@ -909,6 +910,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 const [owned] = yield* sql`SELECT 1 FROM projection_thread_sessions s
                   JOIN projection_threads t ON t.thread_id=s.thread_id
                   WHERE s.thread_id=${command.threadId} AND s.status=${restart.status}
+                    AND ${restartAllowedByStop(sql, command.threadId, restart.activeTurnId ?? restart.previousTurnId ?? null)}
                     AND s.active_turn_id IS ${restart.activeTurnId} AND s.updated_at=${restart.updatedAt}
                     AND t.created_at=${restart.createdAt} AND t.deleted_at IS NULL AND t.archived_at IS NULL
                     AND t.pending_approval_count=0 AND t.pending_user_input_count=0
