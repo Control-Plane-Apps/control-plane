@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import * as NodeSqlite from "node:sqlite";
 
 import type { ClaudePlanRole } from "@t3tools/contracts";
 
@@ -12,10 +12,10 @@ const initialChoice: StoredChoice = { revision: 0, identity: null, accountId: nu
 
 /** Kept outside settings.json so older servers can still save provider settings. */
 export class ClaudePlanChoiceStore {
-  private readonly db: DatabaseSync;
+  private readonly db: NodeSqlite.DatabaseSync;
 
   constructor(path: string) {
-    this.db = new DatabaseSync(path);
+    this.db = new NodeSqlite.DatabaseSync(path);
     this.db.exec(`CREATE TABLE IF NOT EXISTS claude_plan_choices (
       owner TEXT NOT NULL, instance TEXT NOT NULL, role TEXT NOT NULL,
       revision INTEGER NOT NULL, identity TEXT, accountId TEXT,

@@ -1,5 +1,5 @@
 import { runningOnPreviousAccount } from "./running.ts";
-import { join } from "node:path";
+import * as NodePath from "node:path";
 
 import {
   ClaudePlanError,
@@ -32,7 +32,9 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
       });
     const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir, Boolean(change));
     const result = yield* Effect.try(() => {
-      const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+      const store = new ClaudePlanChoiceStore(
+        NodePath.join(stateDir, "claude-plan-choices.sqlite"),
+      );
       try {
         let undo: SetClaudePlanInput | undefined;
         if (change) {

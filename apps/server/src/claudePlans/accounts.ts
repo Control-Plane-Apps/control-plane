@@ -1,5 +1,5 @@
 import { ClaudeAccountProbeCache } from "./accountProbeCache.ts";
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import { expandHomePath } from "../pathExpansion.ts";
 
 import {
@@ -17,7 +17,7 @@ import { claudeUsageResponseToLimits } from "../provider/Layers/claudeUsageLimit
 import { mergeProviderInstanceEnvironment } from "../provider/ProviderInstanceEnvironment.ts";
 
 export function claudeAccountIdentity(email: string) {
-  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+  return NodeCrypto.createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 }
 
 export function claudeInstanceSettings(settings: ServerSettings, instanceId: ProviderInstanceId) {
@@ -47,7 +47,7 @@ export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
   return yield* Effect.forEach(config.accounts ?? [], (account) =>
     Effect.gen(function* () {
       const key = JSON.stringify([stateDir, instanceId, account.id]);
-      const fingerprint = createHash("sha256")
+      const fingerprint = NodeCrypto.createHash("sha256")
         .update(
           JSON.stringify([
             config.binaryPath,
