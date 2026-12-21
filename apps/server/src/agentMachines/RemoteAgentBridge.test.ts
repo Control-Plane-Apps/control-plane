@@ -1220,6 +1220,134 @@ describe("RemoteAgentBridge delivery", () => {
     }),
   );
 
+  const unverifiedMessages = [
+    { id: "previous", role: "user", text: "Earlier request." },
+    { id: "old", role: "assistant", text: "Earlier reply." },
+  ];
+  const unverifiedPushId = `cp-push:remote-1:${request().messageId}:mini@${TEST_NOW}:unverified`;
+  const waitOutUnverified = (bridge: { readonly pollOnce: Effect.Effect<void> }) =>
+    Effect.gen(function* () {
+      yield* bridge.pollOnce;
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* bridge.pollOnce;
+      yield* TestClock.adjust(Duration.minutes(3));
+      yield* bridge.pollOnce;
+    });
+
+  it.effect("labels an unverifiable reply as unverified and keeps the reported completion", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+          yield* waitOutUnverified(bridge);
+          expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+            inFlight: null,
+            lastPhase: "completed",
+          });
+        }),
+      );
+      const [push] = h.pushes();
+      expect(h.pushes()).toHaveLength(1);
+      expect(push?.commandId).toBe(unverifiedPushId);
+      expect(push?.message.text).toContain("result unverified (its turn reported finished)");
+      expect(push?.message.text).not.toContain(": failed");
+    }),
+  );
+
+  it.effect(
+    "acknowledges a replayed unverified notice after a restart lost the record update",
+    () =>
+      Effect.gen(function* () {
+        const h = harness({ replayPush: true });
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const queued = {
+              messageId: "cp-remote-send:remote-1:later",
+              text: "Next task.",
+              replyTo: "coordinator",
+              queuedAt: TEST_NOW,
+            };
+            yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+            yield* waitOutUnverified(bridge);
+            yield* bridge.pollOnce;
+            // The notice landed but the store write did not: the request is back in flight.
+            yield* seed(
+              h,
+              { queuedSends: [queued] },
+              { latestTurn: completedTurn() },
+              unverifiedMessages,
+            );
+            yield* waitOutUnverified(bridge);
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight?.messageId).toBe(
+              queued.messageId,
+            );
+          }),
+        );
+        expect(h.pushes().map((push) => push.commandId)).toEqual([unverifiedPushId]);
+        expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.turn.start"]);
+      }),
+  );
+
+  it.effect("holds an unverified notice while a Stop is in progress", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+          yield* bridge.pollOnce;
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* bridge.pollOnce;
+          const record = Option.getOrThrow(yield* store.get("remote-1"));
+          yield* store.put({ ...record, stoppingAt: TEST_NOW });
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toEqual(request());
+        }),
+      );
+      expect(h.pushes()).toEqual([]);
+    }),
+  );
+
+  it.effect("reports a vanished peer thread as unverified once, across a replayed restart", () =>
+    Effect.gen(function* () {
+      const h = harness({ replayPush: true });
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, {});
+          h.peer.threads.delete("remote-1");
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1")).state).toBe("lost");
+          // Replay the poll as if the lost marker had not been saved.
+          yield* store.put(makeRecord({ inFlight: request() }));
+          yield* bridge.pollOnce;
+          expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+            state: "lost",
+            inFlight: null,
+          });
+        }),
+      );
+      const pushes = h.pushes();
+      expect(pushes.map((push) => push.commandId)).toEqual([
+        `cp-push:remote-1:${request().messageId}:mini@${TEST_NOW}:lost`,
+      ]);
+      expect(pushes[0]?.message.text).toContain(
+        "result unverified: Pricing is gone from Mac Mini.",
+      );
+    }),
+  );
+
   it.effect(
     "recovers a linked reply behind 35 turns without using a later answer on a legacy peer",
     () =>

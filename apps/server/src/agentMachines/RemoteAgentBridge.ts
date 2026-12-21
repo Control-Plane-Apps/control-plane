@@ -89,6 +89,19 @@ export class RemoteAgentBridge extends Context.Service<
  */
 export const UNVERIFIED_RELEASE_MS = 5 * 60_000;
 
+/** An unverified result reminds about Status rows by what the peer reported. */
+const statusEvent = (outcome: AgentResultOutcome): "finished" | "stopped" | "failed" => {
+  const kind = outcome.kind === "unverified" ? outcome.reported : outcome.kind;
+  return kind === "finished" || kind === "stopped" ? kind : "failed";
+};
+
+const reportedKind = (outcome: AgentResultOutcome) =>
+  outcome.kind === "finished" || outcome.kind === "stopped"
+    ? outcome.kind
+    : outcome.kind === "failed"
+      ? ("failed" as const)
+      : null;
+
 const isBusyRecord = (record: RemoteAgentRecord) =>
   record.state === "pending" || record.state === "open";
 
@@ -269,7 +282,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     detail?: OrchestrationThreadDetailSnapshot,
   ) {
     const createdAt = yield* nowIso;
-    const pushId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
+    // A synthesized notice (`:unverified`, `:lost`) has no turn to prove its
+    // placement, so its id carries the placement. A restart that replays the
+    // same append can then acknowledge it instead of holding the queue forever.
+    // The suffix stays last: callers recognize these ids by it.
+    const pushId = idSuffix
+      ? `${agentPushId(record.threadId, request.messageId)}:${record.machineId}@${peerCreatedAt(record)}${idSuffix}`
+      : agentPushId(record.threadId, request.messageId);
     if (resolved.manager && !managerResultBlocked(resolved.manager, pushId)) {
       const title = `${record.title} (on ${record.machineLabel})`;
       return yield* queueManagerResult(store, engine, resolved.manager, {
@@ -327,7 +346,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           ? agentStatusReminder(
               resolved.project.assistant.statuses,
               record.threadId,
-              outcome.kind === "finished" || outcome.kind === "stopped" ? outcome.kind : "failed",
+              statusEvent(outcome),
             )
           : undefined,
     });
@@ -402,7 +421,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               const source = event.payload.source;
               if (source?.kind !== "agent" || source.threadId !== record.threadId) return false;
               const prior = source.linkedResult;
-              if (!linkedResult) return !prior && before !== undefined && sequence > before;
+              if (!linkedResult)
+                return !prior && (idSuffix !== "" || (before !== undefined && sequence > before));
               if (!prior) return false;
               return (
                 prior.machineId === linkedResult.machineId &&
@@ -566,11 +586,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       if (text === undefined && wait?.notified) {
         // The peer keeps answering but never proves this reply. Report it once
-        // as unverified, under its own push ID, so queued sends can go on.
+        // as unverified, under its own push ID, so queued sends can go on. It is
+        // not a task failure: keep what the peer's shell reported about the turn.
         if (!thread || (yield* nowMs) - wait.since < UNVERIFIED_RELEASE_MS) return;
         outcome = {
-          kind: "failed",
-          lastError: `The reply could not be verified on ${record.machineLabel}.`,
+          kind: "unverified",
+          reported: reportedKind(verdict.outcome),
+          detail: `The reply could not be verified on ${record.machineLabel}. Read the agent's thread before acting on it.`,
         };
         text = null;
         idSuffix = ":unverified";
@@ -638,7 +660,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   const markLost = Effect.fn("RemoteAgentBridge.markLost")(function* (
     record: RemoteAgentRecord,
-    reason: string,
+    outcome: AgentResultOutcome,
   ) {
     const createdAt = yield* nowIso;
     const request = record.inFlight;
@@ -650,14 +672,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         isRemotePeerRequestId(request.messageId),
       );
       if (!recipient) return;
-      const delivered = yield* deliver(
-        record,
-        request,
-        recipient,
-        { kind: "failed", lastError: reason },
-        null,
-        ":lost",
-      );
+      const delivered = yield* deliver(record, request, recipient, outcome, null, ":lost");
       if (!delivered) return;
     }
     yield* update(record, (current) => ({
@@ -964,12 +979,18 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const age = now - toMs(record.createdAt);
       if (thread === undefined) {
         if (record.state === "pending" && age < PENDING_LIMIT_MS) continue;
-        yield* markLost(record, `${record.title} is gone from ${record.machineLabel}.`);
+        // The thread vanished with a request in flight: its outcome is unknown.
+        yield* markLost(record, {
+          kind: "unverified",
+          reported: null,
+          detail: `${record.title} is gone from ${record.machineLabel}.`,
+        });
         continue;
       }
       if (record.state === "pending" && record.inFlight === null) {
         // The start never landed and no retry finished it.
-        if (age >= PENDING_LIMIT_MS) yield* markLost(record, "The agent never started.");
+        if (age >= PENDING_LIMIT_MS)
+          yield* markLost(record, { kind: "failed-to-start", detail: "The agent never started." });
         continue;
       }
       if (
