@@ -1,13 +1,10 @@
-// Trusted transport receives one JSON request on stdin. validate runs the exact
-// dist in an isolated shell against the running service and exercises bridge,
-// render and authenticated connection. stage transfers bundle and invokes
-// stage-desktop-ui.mjs receive BUNDLE ROOT POLICY_DIR on the destination.
-// inspect is read-only, including after a lost stage reply. The host signs
-// proofBytes only after observing the result. No credentials travel in JSON.
+// The controller delivers signed, scoped requests to a private host mount.
+// Run stage-desktop-ui.mjs serve POLICY_DIRECTORY on each authorized host.
+// Only isolated tests inject alternate transports or probes programmatically.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import * as NodeChildProcess from "node:child_process";
+import { deliverUi, probeUi } from "./desktop-ui-transport.mjs";
 import * as NodeUtil from "node:util";
 import { withJournal } from "./release-journal.ts";
 
@@ -21,7 +18,7 @@ export function proofBytes(request, result) {
   return Buffer.from(JSON.stringify(["control-plane-desktop-ui-v1", request, result]));
 }
 
-function policy(directory) {
+export function policy(directory) {
   const file = NodePath.join(directory, "ui-scope.json");
   const raw = NodeFS.readFileSync(file, "utf8");
   const scope = JSON.parse(raw);
@@ -54,23 +51,6 @@ function checkLive(scope, host, result) {
     throw Error("UI permission, hold or running service changed");
 }
 
-function command({ path, sha256 }, request) {
-  if (!NodePath.isAbsolute(path) || digest(NodeFS.readFileSync(path)) !== sha256)
-    throw Error("Unapproved UI adapter");
-  return new Promise((resolve, reject) => {
-    const child = NodeChildProcess.execFile(path, [], { timeout: 300_000 }, (error, stdout) => {
-      if (error) return reject(Error("UI adapter failed"));
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        reject(Error("Invalid UI adapter response"));
-      }
-    });
-    child.stdin.on("error", reject);
-    child.stdin.end(JSON.stringify(request));
-  });
-}
-
 function checkManifest(scope, bundle) {
   const bytes = read(bundle, "manifest.json");
   const manifest = JSON.parse(bytes);
@@ -86,10 +66,8 @@ function checkManifest(scope, bundle) {
 // Local policy is provisioned independently of the incoming bundle. Its probe
 // checks live authority (including controller STOP/HOLD), identity and service
 // generation. Recheck after copying and verifying, immediately before rename.
-// observe DIST ROOT POLICY_DIR validates a transferred dist through the pinned
-// host smoke probe. For inspect, DIST is unused. The transport signs this
-// response with its host key after checking the request nonce and authority.
-export async function observeDesktopUi(request, dist, root, directory) {
+// The host signs the response only after the local probe and asset checks.
+export async function observeDesktopUi(request, dist, root, directory, probe = probeUi) {
   const { scope, scopeId, guard } = policy(directory);
   const host = scope.hosts.find(({ id }) => id === request.host);
   if (!host || request.scopeId !== scopeId || host.root !== NodePath.resolve(root) ||
@@ -102,7 +80,7 @@ export async function observeDesktopUi(request, dist, root, directory) {
       throw Error("Unapproved compatibility assets");
   };
   if (request.action === "validate") verifyAssets();
-  const live = await command(host.probe, request.action === "validate" ?
+  const live = await probe(directory, request.action === "validate" ?
     { ...request, dist: NodePath.resolve(dist) } : request);
   checkLive(scope, host, live);
   guard();
@@ -138,7 +116,7 @@ export async function observeDesktopUi(request, dist, root, directory) {
   return { ...live, revision, manifest, status };
 }
 
-export async function receiveDesktopUi(request, bundle, root, directory) {
+export async function receiveDesktopUi(request, bundle, root, directory, probe = probeUi) {
   const { stageDesktopUi } = await import("../stage-desktop-ui.mjs");
   const { scope, scopeId, guard } = policy(directory);
   const host = scope.hosts.find(({ id }) => id === request.host);
@@ -148,7 +126,7 @@ export async function receiveDesktopUi(request, bundle, root, directory) {
   let latest;
   async function authorize() {
     guard();
-    const live = await command(host.probe, request);
+    const live = await probe(directory, request);
     checkLive(scope, host, live);
     latest = live;
     if (live.current !== host.rollback)
@@ -164,7 +142,8 @@ export async function receiveDesktopUi(request, bundle, root, directory) {
   return { ...latest, status: "staged", revision: scope.revision, manifest: request.manifest };
 }
 
-export async function runDesktopUi(directory, dist, readKey) {
+export async function runDesktopUi(directory, dist, readKey, transport = deliverUi) {
+  directory = NodePath.resolve(directory);
   const { inspect, produce } = await import("../build-desktop-ui.mjs");
   const { scope, raw, file, scopeId, guard } = policy(directory);
   const { base, revision, filesSha256, shell, server, bridge, sequence } = scope;
@@ -194,7 +173,7 @@ export async function runDesktopUi(directory, dist, readKey) {
         ...(action === "validate" ? { dist: NodePath.resolve(dist) } : { manifest, bundle }),
       };
       const { result, signature } = await timed(host.id + ":" + action, () =>
-        command(scope.transport, request));
+        transport(directory, request));
       check();
       if (!NodeCrypto.verify(null, proofBytes(request, result), host.publicKey,
         Buffer.from(signature, "base64"))) throw Error("Invalid UI host proof");

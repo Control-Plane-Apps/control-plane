@@ -45,10 +45,10 @@ function fixture(run) {
     const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ed25519");
     const pin = NodePath.join(root, "pin.pem");
     NodeFS.writeFileSync(pin, publicKey.export({ type: "spki", format: "pem" }));
-    const cli = (...args) =>
+    const invoke = (script, ...args) =>
       NodeChildProcess.execFileSync(
         process.execPath,
-        [NodePath.join(import.meta.dirname, "build-desktop-ui.mjs"), ...args],
+        [script, ...args],
         {
           cwd,
           stdio: "pipe",
@@ -56,6 +56,7 @@ function fixture(run) {
           encoding: "utf8",
         },
       );
+    const cli = (...args) => invoke(NodePath.join(import.meta.dirname, "build-desktop-ui.mjs"), ...args);
     const inspect = () => JSON.parse(cli("inspect", base, dist));
     const receipt = { ...inspect(), passed: true, shell: "0.0.126", server: "0.0.126", bridge: 1 };
     const output = NodePath.join(root, "bundle");
@@ -64,7 +65,7 @@ function fixture(run) {
       NodeFS.writeFileSync(input, JSON.stringify({ ...receipt, ...changes }));
       cli("sign", input, dist, output, sequence, pin);
     };
-    run({ sign, inspect, revision, output, publicKey, pin, asset, git, cwd, commit, dist, cli, root });
+    run({ sign, inspect, revision, output, publicKey, pin, asset, git, cwd, commit, dist, cli, root, invoke });
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
@@ -191,16 +192,15 @@ test("stages verified bytes before replacing the pointer and resumes interrupted
 // The transport and host probe run only against a temporary checkout. They
 // have no signing authority outside this fixture.
 function jobFixture(run) {
-  fixture(({ inspect, root, cli, dist, pin }) => {
+  fixture(({ inspect, root, invoke, dist, pin }) => {
     const path = (name) => NodePath.join(root, name);
     const write = (name, content) => NodeFS.writeFileSync(path(name), content);
-    const executable = (name, source) => {
-      const code = "#!" + process.execPath + "\n" + source;
-      write(name, code);
-      NodeFS.chmodSync(path(name), 0o700);
-      return { path: path(name), sha256: NodeCrypto.createHash("sha256").update(code).digest("hex") };
-    };
-    const common = `
+    const adapter = `
+      import { execFileSync } from "node:child_process";
+      const call = (file) => (directory, request) => JSON.parse(execFileSync(process.execPath,
+        [directory + "/" + file], { input: JSON.stringify(request), encoding: "utf8" }));
+    `;
+    const common = adapter + `
       import * as fs from "node:fs";
       import * as path from "node:path";
       const file = name => path.join(import.meta.dirname, name);
@@ -215,7 +215,7 @@ function jobFixture(run) {
         revision: scope.revision, filesSha256: scope.filesSha256, manifest: request.manifest,
       };
     `;
-    const probe = executable("probe.mjs", common + `
+    write("probe.mjs", common + `
       if (request.action === "inspect") {
         if (["active", "forged", "revoked", "paused", "replaced", "unauthenticated"].includes(mode))
           result.current = scope.revision;
@@ -240,17 +240,17 @@ function jobFixture(run) {
       console.log(JSON.stringify(result));
     `);
     const moduleUrl = new URL("./lib/desktop-ui-job.mjs", import.meta.url).href;
-    const transport = executable("transport.mjs", common + `
+    write("transport.mjs", common + `
       import { proofBytes, receiveDesktopUi, observeDesktopUi } from ${JSON.stringify(moduleUrl)};
       import { sign } from "node:crypto";
       if (request.action === "validate") {
         const dist = file(host.id + ".validation");
         fs.cpSync(request.dist, dist, {recursive: true});
-        Object.assign(result, await observeDesktopUi(request, dist, host.root, import.meta.dirname));
+        Object.assign(result, await observeDesktopUi(request, dist, host.root, import.meta.dirname, call("probe.mjs")));
         if (mode === "failed") result.bridgeRoundTrip = false;
       } else if (request.action === "stage") {
         fs.appendFileSync(file("attempts"), host.id);
-        Object.assign(result, await receiveDesktopUi(request, request.bundle, host.root, import.meta.dirname));
+        Object.assign(result, await receiveDesktopUi(request, request.bundle, host.root, import.meta.dirname, call("probe.mjs")));
         if (mode === "lost") process.exit(1);
       } else {
         if (["active", "rolled-back", "revoked", "paused", "replaced", "unauthenticated"].includes(mode)) {
@@ -260,7 +260,7 @@ function jobFixture(run) {
         }
         if (mode === "ready" && fs.existsSync(path.join(host.root, "candidate.json")))
           result.status = "missing";
-        else Object.assign(result, await observeDesktopUi(request, null, host.root, import.meta.dirname));
+        else Object.assign(result, await observeDesktopUi(request, null, host.root, import.meta.dirname, call("probe.mjs")));
         if (mode === "unknown") result.server = null;
         if (mode === "held") result.held = true;
       }
@@ -272,19 +272,25 @@ function jobFixture(run) {
       const keys = NodeCrypto.generateKeyPairSync("ed25519");
       write(id + ".pem", keys.privateKey.export({ type: "pkcs8", format: "pem" }));
       return {
-        id, root: path(id), serviceId: id + "-service", rollback: "bundled", probe,
+        id, root: path(id), serviceId: id + "-service", rollback: "bundled",
         publicKey: keys.publicKey.export({ type: "spki", format: "pem" }),
       };
     });
     write("ui-scope.json", JSON.stringify({
       ...inspect(), approval: "fixture", shell: "0.0.140", server: "0.0.139", bridge: 1,
-      sequence: 7, pin: NodeFS.readFileSync(pin, "utf8"), transport, hosts,
+      sequence: 7, pin: NodeFS.readFileSync(pin, "utf8"), hosts,
     }));
+    write("runner.mjs", adapter + `
+      import { runDesktopUi } from ${JSON.stringify(moduleUrl)};
+      const results = await runDesktopUi(import.meta.dirname, process.argv[2], undefined,
+        call("transport.mjs"));
+      console.log(JSON.stringify(results));
+    `);
     const execute = (a, b) => {
       write("a.mode", a);
       write("b.mode", b);
       try {
-        return JSON.parse(cli("run", root, dist)).map((item) => item.status);
+        return JSON.parse(invoke(path("runner.mjs"), dist)).map((item) => item.status);
       } catch (error) {
         if (!error.stdout) throw error;
         return JSON.parse(error.stdout).map((item) => item.status);
@@ -333,3 +339,116 @@ test("rechecks permission, holds and service after health and requires authentic
     NodeAssert.deepEqual(execute("active", "active"), ["active", "active"]);
     NodeAssert.equal(NodeFS.readFileSync(path("attempts"), "utf8").length, 2);
   }));
+
+test("mounted UI delivery authenticates both peers, the live service and separate shell evidence", async () => {
+  const { serveControl, contact } = await import("../packages/shared/src/independentService.ts");
+  const { deliverUi, serveUi, probeUi } = await import("./lib/desktop-ui-transport.mjs");
+  const { proofBytes } = await import("./lib/desktop-ui-job.mjs");
+  const { measureAssets } = await import("./build-desktop-ui.mjs");
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ui-wire-"));
+  const dir = (name) => {
+    const path = NodePath.join(root, name);
+    NodeFS.mkdirSync(path, { mode: 0o700 });
+    return path;
+  };
+  const write = (where, name, value) =>
+    NodeFS.writeFileSync(NodePath.join(where, name), value, { mode: 0o600 });
+  const controller = dir("controller");
+  const destination = dir("destination");
+  const serviceRoot = dir("service");
+  const pair = () => NodeCrypto.generateKeyPairSync("ed25519");
+  const pub = (key) => key.publicKey.export({ type: "spki", format: "pem" });
+  const secret = (key) => key.privateKey.export({ type: "pkcs8", format: "pem" });
+  const sign = (key, bytes) => NodeCrypto.sign(null, bytes, key.privateKey).toString("base64");
+  const start = async () => {
+    const server = await serveControl(serviceRoot, {
+      appId: "fixture", host: "127.0.0.1", port: 9999,
+      tailscaleServeEnabled: false, tailscaleServePort: 0,
+    }, "0.0.139", {});
+    server.markReady();
+    return server;
+  };
+  const stop = new AbortController();
+  let receiver;
+  let server;
+  try {
+    server = await start();
+    const authority = pair(), agent = pair(), shell = pair(), release = pair();
+    const revision = "a".repeat(40);
+    const bundle = dir("bundle");
+    const dist = dir("bundle/client");
+    write(dist, "index.html", '<script src="/__ui/' + revision + '/main.js"></script>');
+    write(dist, "main.js", "console.log(1)");
+    const { files, filesSha256 } = measureAssets(revision, dist);
+    const tuple = { shell: "0.0.140", server: "0.0.139", bridge: 1 };
+    const manifest = Buffer.from(JSON.stringify({
+      channel: "stable", revision, sequence: 3, compatibility: [tuple], files,
+    }));
+    write(bundle, "manifest.json", manifest);
+    write(bundle, "manifest.sig", sign(release, manifest));
+    const host = {
+      id: "fixture", root: dir("desktop"), inbox: dir("inbox"), serviceRoot,
+      serviceId: (await contact(serviceRoot)).generation, rollback: "bundled",
+      publicKey: pub(agent), evidenceKey: pub(shell),
+    };
+    const raw = JSON.stringify({
+      ...tuple, approval: "fixture", revision, sequence: 3, filesSha256,
+      pin: pub(release), controllerKey: pub(authority), hosts: [host],
+    });
+    const digest = (value) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+    const scopeId = digest(raw);
+    for (const path of [controller, destination]) write(path, "ui-scope.json", raw);
+    write(destination, "host-id", host.id);
+    write(destination, "permission", scopeId);
+    write(destination, "host.pem", secret(agent));
+    const evidence = (kind, overrides = {}, key = shell) => {
+      const data = {
+        ...tuple, scopeId, host: host.id, serviceId: host.serviceId, revision,
+        current: kind === "validation" ? revision : host.rollback, filesSha256,
+        authenticated: true, rendered: true, bridgeRoundTrip: true, at: Date.now(), ...overrides,
+      };
+      const signature = sign(key, Buffer.from(JSON.stringify(["desktop-ui-" + kind + "-v1", data])));
+      write(destination, kind + ".json", JSON.stringify({ data, signature }));
+    };
+    const request = (action) => ({
+      scopeId, host: host.id, action, nonce: NodeCrypto.randomUUID(),
+      ...(action === "validate" ? { dist } : { bundle, manifest: digest(manifest) }),
+    });
+    await NodeAssert.rejects(deliverUi(controller, request("validate")));
+    write(controller, "controller.pem", secret(authority));
+    await NodeAssert.rejects(probeUi(destination, request("validate")));
+    evidence("validation", {}, agent);
+    await NodeAssert.rejects(probeUi(destination, request("validate")), /Invalid or expired/);
+    evidence("validation", { at: 1 });
+    await NodeAssert.rejects(probeUi(destination, request("validate")), /Invalid or expired/);
+    evidence("validation");
+    receiver = serveUi(destination, stop.signal);
+    const send = async (action) => {
+      const input = request(action);
+      const { result, signature } = await deliverUi(controller, input);
+      NodeAssert.ok(NodeCrypto.verify(null, proofBytes(input, result), agent.publicKey,
+        Buffer.from(signature, "base64")));
+      return result;
+    };
+    NodeAssert.equal((await send("validate")).filesSha256, filesSha256);
+    evidence("observation");
+    NodeAssert.equal((await send("inspect")).status, "missing");
+    evidence("observation");
+    NodeAssert.equal((await send("stage")).status, "staged");
+    evidence("observation");
+    NodeAssert.equal((await send("inspect")).status, "staged");
+    NodeAssert.ok(!NodeFS.existsSync(NodePath.join(host.root, "selection.json")));
+    NodeAssert.ok((await deliverUi(controller, request("stage"))).error);
+    write(destination, "permission", "");
+    await NodeAssert.rejects(probeUi(destination, request("inspect")), /authorization/);
+    write(destination, "permission", scopeId);
+    server.close();
+    server = await start();
+    await NodeAssert.rejects(probeUi(destination, request("inspect")), /service is unavailable or changed/);
+  } finally {
+    stop.abort();
+    await receiver;
+    server?.close();
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
