@@ -133,11 +133,7 @@ export function FloatingWorkingControl(props: {
           style={{ width: labelWidth }}
         >
           <FloatingStatusLabel
-            key={
-              props.status.kind === "compacting"
-                ? props.status.kind
-                : `${props.status.kind}:${props.status.label}`
-            }
+            key={`${props.status.kind}:${props.status.label}`}
             status={props.status}
             onLayout={handleLabelLayout}
           />
@@ -242,20 +238,14 @@ export function FloatingWorkingControl(props: {
   );
 }
 
-function CompactingLabel(props: { readonly onLayout: (event: LayoutChangeEvent) => void }) {
+function SessionActivityLabel(props: { readonly label: string; readonly onLayout: (event: LayoutChangeEvent) => void }) {
   return (
     <StatusLabelRow
-      accessibilityLabel="Compacting context"
+      accessibilityLabel={props.label}
       className="gap-1.5"
       onLayout={props.onLayout}
     >
-      <SymbolView
-        name="arrow.down.right.and.arrow.up.left"
-        size={13}
-        tintColorClassName="foreground"
-        type="monochrome"
-      />
-      <Text className="font-t3-medium text-xs text-foreground">Compacting context…</Text>
+      <Text className="font-t3-medium text-xs text-foreground">{props.label}</Text>
     </StatusLabelRow>
   );
 }
@@ -281,8 +271,8 @@ function FloatingStatusLabel(props: {
       </StatusLabelRow>
     );
   }
-  if (props.status.kind === "compacting") {
-    return <CompactingLabel key="compacting" onLayout={props.onLayout} />;
+  if (props.status.kind === "session") {
+    return <SessionActivityLabel label={props.status.label} onLayout={props.onLayout} />;
   }
   if (props.status.kind === "connection") {
     return (

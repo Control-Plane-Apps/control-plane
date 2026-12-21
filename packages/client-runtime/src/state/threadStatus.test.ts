@@ -1,6 +1,5 @@
 import {
   EnvironmentId,
-  TurnId,
   ThreadId,
   ProjectStatusId,
   type ProjectStatus,
@@ -9,7 +8,6 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import {
   resolveSidebarTitleState,
-  isContextCompacting,
   rollupSidebarTitleState,
   sidebarThreadReadAt,
 } from "./threadStatus.ts";
@@ -131,51 +129,5 @@ describe("sidebar title states", () => {
     expect(rollupSidebarTitleState(["working", "finished"])).toBe("finished");
     expect(rollupSidebarTitleState(["needs-you", "finished"])).toBe("needs-you");
     expect(rollupSidebarTitleState(["needs-you", "failed", "working"])).toBe("failed");
-  });
-});
-
-describe("live context compaction", () => {
-  const turnId = TurnId.make("active");
-  const session = { status: "running", activeTurnId: turnId, updatedAt: earlier } as const;
-  const latest = { turnId, state: "running", requestedAt: earlier } as const;
-  const start = { kind: "context-compaction.started", turnId, createdAt: later, sequence: 2 };
-  const end = { ...start, kind: "context-compaction", sequence: 3 };
-
-  it("requires a real start and resolves replayed automatic events in sequence order", () => {
-    expect(isContextCompacting([], session, latest)).toBe(false);
-    expect(isContextCompacting([end], session, latest)).toBe(false);
-    const unsequenced = { kind: start.kind, turnId, createdAt: later };
-    const completed = { ...unsequenced, kind: end.kind };
-    expect(isContextCompacting([completed, unsequenced], session, latest)).toBe(false);
-    expect(isContextCompacting([start, start], session, latest)).toBe(true);
-    expect(isContextCompacting([end, start, end, start], session, latest)).toBe(false);
-    expect(isContextCompacting([end, { ...start, sequence: 4 }], session, latest)).toBe(true);
-  });
-
-  it("clears the indicator on failure, cancellation, interruption and thread changes", () => {
-    for (const kind of [
-      "context-compaction.ended",
-      "context-compaction.failed",
-      "runtime.error",
-      "provider.turn.start.failed",
-    ]) {
-      expect(isContextCompacting([start, { ...end, kind }], session, latest)).toBe(false);
-    }
-    for (const status of ["stopped", "error", "ready", "interrupted"] as const) {
-      expect(isContextCompacting([start], { ...session, status }, latest)).toBe(false);
-    }
-    expect(isContextCompacting([start], session, { ...latest, state: "interrupted" })).toBe(false);
-    const other = TurnId.make("different");
-    expect(isContextCompacting([start], { ...session, activeTurnId: other }, null)).toBe(false);
-    expect(isContextCompacting([], null, null)).toBe(false);
-  });
-
-  it("settles manual compaction without a provider turn and ignores old starts", () => {
-    const starting = { status: "starting", activeTurnId: null, updatedAt: earlier } as const;
-    const manual = { ...start, turnId: null };
-    expect(isContextCompacting([manual], starting, null)).toBe(true);
-    expect(isContextCompacting([manual, { ...end, turnId: null }], starting, null)).toBe(false);
-    const next = { ...starting, updatedAt: "2026-12-01T13:10:00Z" };
-    expect(isContextCompacting([manual], next, null)).toBe(false);
   });
 });

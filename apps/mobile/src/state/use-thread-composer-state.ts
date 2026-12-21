@@ -1,4 +1,4 @@
-import { isContextCompacting } from "@t3tools/client-runtime/state/thread-status";
+import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
@@ -293,9 +293,9 @@ export function useThreadComposerState() {
     };
   }, [selectedThreadDetail, selectedThreadShell]);
 
-  const isCompacting = useMemo(
+  const sessionActivity = useMemo(
     () =>
-      isContextCompacting(
+      sessionActivityLabel(
         selectedThreadDetail?.activities ?? [],
         selectedThread?.session,
         selectedThread?.latestTurn,
@@ -777,7 +777,7 @@ export function useThreadComposerState() {
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,
     activeWorkStartedAt,
-    isCompacting,
+    sessionActivity,
     draftMessage,
     draftAttachments,
     modelSelection,

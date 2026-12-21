@@ -1,6 +1,7 @@
+import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import {
-  isContextCompacting,
+
   sidebarThreadReadAt,
 } from "@t3tools/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
@@ -3317,8 +3318,8 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput: activePendingUserInput?.requestId ?? null,
     threadError,
   });
-  const isCompacting = useMemo(
-    () => isContextCompacting(threadActivities, activeThread?.session, activeLatestTurn),
+  const sessionActivity = useMemo(
+    () => sessionActivityLabel(threadActivities, activeThread?.session, activeLatestTurn),
     [threadActivities, activeThread?.session, activeLatestTurn],
   );
   // The server records a running worktree setup on the thread for the whole
@@ -3342,7 +3343,7 @@ export default function ChatView(props: ChatViewProps) {
     isSendBusy ||
     isConnecting ||
     isRevertingCheckpoint ||
-    isCompacting ||
+    sessionActivity !== null ||
     awaitingBootstrapTurn;
   const isPreparingWorktree = isLocallyPreparingWorktree || awaitingBootstrapTurn;
   const activeWorkStartedAt = deriveActiveWorkStartedAt(
@@ -10800,10 +10801,10 @@ export default function ChatView(props: ChatViewProps) {
                       }
                     : {})}
                   isWorking={
-                    !paintOnlyDisplayedTimeline && (isCompacting || (!quietWorking && isWorking))
+                    !paintOnlyDisplayedTimeline && (sessionActivity !== null || (!quietWorking && isWorking))
                   }
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
-                  isCompacting={!paintOnlyDisplayedTimeline && isCompacting}
+                  sessionActivity={paintOnlyDisplayedTimeline ? null : sessionActivity}
                   activeTurnStartedAt={paintOnlyDisplayedTimeline ? null : activeWorkStartedAt}
                   worktreeSetup={paintOnlyDisplayedTimeline ? null : worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetup}
