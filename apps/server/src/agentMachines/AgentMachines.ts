@@ -40,6 +40,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
@@ -2028,15 +2029,18 @@ const make = Effect.gen(function* () {
     );
   });
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
+  const pathService = yield* Effect.serviceOption(Path.Path);
 
   return {
     manage,
-    syncClaudePlans: Option.isSome(serverConfig)
-      ? syncClaudePlans.pipe(
-          Effect.provideService(ServerConfig, serverConfig.value),
-          Effect.ignoreCause,
-        )
-      : Effect.void,
+    syncClaudePlans:
+      Option.isSome(serverConfig) && Option.isSome(pathService)
+        ? syncClaudePlans.pipe(
+            Effect.provideService(ServerConfig, serverConfig.value),
+            Effect.provideService(Path.Path, pathService.value),
+            Effect.ignoreCause,
+          )
+        : Effect.void,
     resolveModel: (id, projectId, base, requested, estimate) =>
       withPeer(id, ({ baseUrl, token }) =>
         fetchPeerReadiness(
