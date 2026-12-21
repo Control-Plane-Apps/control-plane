@@ -32,6 +32,8 @@ export interface PeerWindowMessage {
   readonly role: string;
   readonly text: string;
   readonly senderThreadId: string | null;
+  /** True once a turn adopted it. Only a still-held message absorbs an id-less resend. */
+  readonly delivered?: boolean | undefined;
 }
 
 /**
@@ -65,20 +67,29 @@ export type PeerBudgetDecision =
 
 /**
  * Whether `senderThreadId` may send `text` to a recipient whose window is
- * `window`. The same text again from the same sender is a duplicate, not a
- * new message.
+ * `window`. When the caller knows the delivery's `messageId`, identity decides:
+ * a retry of the same id is a duplicate, and a new request is a new message
+ * even when its wording repeats an earlier one (a second "release cleared"
+ * handoff). Without an id, the same text again from the same sender is a
+ * duplicate only while the earlier one is still held; once a turn adopted it,
+ * the repeat is a new handoff. Budgets count either way.
  */
 export function decidePeerBudget(input: {
   readonly limits?: PeerMessageLimits | undefined;
   readonly window: ReadonlyArray<PeerWindowMessage>;
   readonly senderThreadId: string;
   readonly text: string;
+  readonly messageId?: string | undefined;
 }): PeerBudgetDecision {
   const { total, perSender } = input.limits ?? DEFAULT_PEER_MESSAGE_LIMITS;
   const fromSender = input.window.filter(
     (message) => message.senderThreadId === input.senderThreadId,
   );
-  const duplicate = fromSender.find((message) => message.text === input.text);
+  const duplicate = fromSender.find((message) =>
+    input.messageId === undefined
+      ? message.text === input.text && message.delivered !== true
+      : message.messageId === input.messageId,
+  );
   if (duplicate !== undefined) return { kind: "duplicate", messageId: duplicate.messageId };
   if (fromSender.length >= perSender) {
     return { kind: "pair-exhausted", limit: perSender };
