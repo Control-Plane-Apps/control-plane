@@ -10557,6 +10557,228 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  const statusBatchFixture = () => {
+    const projectId = ProjectId.make("status-recovery");
+    const now = "2026-12-21T00:00:00.000Z";
+    const row = (id: string, summary: string) => ({
+      id,
+      title: id,
+      state: "working" as const,
+      summary,
+      updatedAt: now,
+    });
+    const a = row("first", "Updated first");
+    const b = row("second", "Updated second");
+    const project = {
+      id: projectId,
+      title: "Renamed",
+      workspaceRoot: "/tmp/recovery",
+      scripts: [],
+      defaultModelSelection: null,
+      createdAt: now,
+      updatedAt: now,
+      assistant: { coordinatorThreadId: ThreadId.make("owner"), statuses: [a, b] },
+    };
+    const event = (sequence: number, status: typeof a): OrchestrationEvent => ({
+      sequence,
+      eventId: EventId.make("status-" + sequence),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: now,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.status-updated",
+      payload: { projectId, statusId: status.id, status },
+    });
+    return { projectId, now, a, b, project, event };
+  };
+
+  for (const replay of [false, true]) {
+    it.effect(
+      `subscribeShell recovers a missed ${replay ? "replayed" : "live"} Status row before another delta`,
+      () =>
+        Effect.gen(function* () {
+          const { project, now, a, b, event } = statusBatchFixture();
+          const liveEvents = yield* PubSub.unbounded<OrchestrationEvent>();
+          const first = event(2, a);
+          const second = event(3, b);
+          let head = replay ? 2 : 1;
+          let attempts = 0;
+          const recovered = {
+            snapshotSequence: 2,
+            updatedAt: now,
+            threads: [],
+            projects: [
+              {
+                ...project,
+                assistant: { ...project.assistant, statuses: [a, { ...b, summary: "Pending" }] },
+              },
+            ],
+          };
+          yield* buildAppUnderTest({
+            layers: {
+              orchestrationEngine: {
+                latestSequence: Effect.sync(() => head),
+                streamDomainEvents: Stream.fromPubSub(liveEvents),
+                readEvents: (after) =>
+                  Stream.fromIterable(
+                    [first, second].filter((e) => e.sequence > after && e.sequence <= head),
+                  ),
+              },
+              projectionSnapshotQuery: {
+                getShellSnapshot: () => Effect.succeed(recovered),
+                getProjectShellById: () =>
+                  Effect.suspend(() => {
+                    attempts++;
+                    return attempts <= 2
+                      ? Effect.fail(
+                          new PersistenceSqlError({
+                            operation: "test.status",
+                            detail: "unavailable",
+                          }),
+                        )
+                      : Effect.succeed(Option.some(project));
+                  }),
+              },
+            },
+          });
+          const wsUrl = yield* getWsServerUrl("/ws");
+          const items = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence: 1,
+                statusDeltas: true,
+                requestCompletionMarker: true,
+              }).pipe(
+                Stream.tap((item) => {
+                  if (item.kind === "synchronized" && !replay)
+                    return PubSub.publish(liveEvents, first);
+                  if (item.kind === "snapshot") return PubSub.publish(liveEvents, second);
+                  return Effect.void;
+                }),
+                Stream.take(3),
+                Stream.runCollect,
+              ),
+            ),
+          );
+          const [reset, delta] = items.filter((item) => item.kind !== "synchronized");
+          assert.deepStrictEqual(reset, { kind: "snapshot", snapshot: recovered });
+          assert.equal(attempts, 3);
+          assert.deepStrictEqual(delta, {
+            kind: "project-status-changed",
+            projectId: project.id,
+            baseSequence: 2,
+            sequence: 3,
+            rows: [{ index: 1, status: b }],
+            removed: [],
+            count: 2,
+          });
+          head = 3;
+          const reconnect = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence: recovered.snapshotSequence,
+                statusDeltas: true,
+              }).pipe(Stream.runHead, Effect.map(Option.getOrThrow)),
+            ),
+          );
+          assert.deepStrictEqual(reconnect, delta);
+        }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+    );
+  }
+
+  it.effect("subscribeShell cannot acknowledge an incomplete recovery snapshot", () =>
+    Effect.gen(function* () {
+      const { now, a, b, event } = statusBatchFixture();
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            latestSequence: Effect.succeed(3),
+            readEvents: () => Stream.make(event(2, a), event(3, b)),
+          },
+          projectionSnapshotQuery: {
+            getProjectShellById: () =>
+              Effect.fail(
+                new PersistenceSqlError({ operation: "test.status", detail: "unavailable" }),
+              ),
+            getShellSnapshot: () =>
+              Effect.succeed({ snapshotSequence: 2, updatedAt: now, projects: [], threads: [] }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const error = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+            afterSequence: 1,
+            statusDeltas: true,
+            requestCompletionMarker: true,
+          }).pipe(Stream.runHead, Effect.flip),
+        ),
+      );
+      assert.equal(error._tag, "OrchestrationGetSnapshotError");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "subscribeShell coalesces distinct Status rows and preserves mixed project metadata",
+    () =>
+      Effect.gen(function* () {
+        const { projectId, project, now, a, b, event } = statusBatchFixture();
+        const metadata: OrchestrationEvent = {
+          ...event(2, a),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          type: "project.meta-updated",
+          payload: { projectId, title: project.title, updatedAt: now },
+        };
+        const events = [metadata, event(3, b), event(4, a), event(5, b)];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              latestSequence: Effect.succeed(5),
+              readEvents: (after) => Stream.fromIterable(events.filter((e) => e.sequence > after)),
+            },
+            projectionSnapshotQuery: {
+              getProjectShellById: () => Effect.succeed(Option.some(project)),
+            },
+          },
+        });
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const read = (afterSequence: number) =>
+          Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence,
+                statusDeltas: true,
+                requestCompletionMarker: true,
+              }).pipe(Stream.take(2), Stream.runCollect),
+            ),
+          );
+        assert.deepStrictEqual(yield* read(2), [
+          {
+            kind: "project-status-changed",
+            sequence: 5,
+            baseSequence: 2,
+            projectId,
+            count: 2,
+            rows: [
+              { index: 0, status: a },
+              { index: 1, status: b },
+            ],
+            removed: [],
+          },
+          { kind: "synchronized" },
+        ]);
+        assert.deepStrictEqual(yield* read(1), [
+          { kind: "project-upserted", sequence: 5, project },
+          { kind: "synchronized" },
+        ]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("subscribeShell sends projected Status rows only to opted-in clients", () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("acme");

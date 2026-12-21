@@ -1,3 +1,4 @@
+import type { ProjectionRepositoryError } from "./persistence/Errors.ts";
 import { subscribeStatusUpdating } from "./statusLive.ts";
 import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
@@ -947,7 +948,7 @@ const makeWsRpcLayer = (
 
       const toShellStreamEvent = (
         event: ShellEvent,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> => {
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> => {
         switch (event.type) {
           case "project.created":
           case "project.meta-updated":
@@ -992,16 +993,14 @@ const makeWsRpcLayer = (
       // Coalescing makes each projection read represent every event for that
       // aggregate in the current window. Retry a typed persistence failure once
       // so a brief read failure cannot strand the shell at its previous state.
-      // If both attempts fail, log and drop the stream item; treating an error as
-      // a missing row would incorrectly remove a still-active aggregate.
+      // Keep exhausted reads distinct from a successful read of a deleted row.
       const retryShellProjectionRead = <A, E>(
         aggregateKind: "project" | "thread",
         aggregateId: string,
         read: Effect.Effect<A, E>,
-      ): Effect.Effect<Option.Option<A>, never, never> =>
+      ): Effect.Effect<A, E> =>
         read.pipe(
           Effect.retry({ times: 1 }),
-          Effect.map(Option.some),
           Effect.tapError((error) =>
             Effect.logWarning("orchestration shell projection refetch failed", {
               aggregateKind,
@@ -1009,58 +1008,55 @@ const makeWsRpcLayer = (
               error,
             }),
           ),
-          Effect.orElseSucceed(() => Option.none()),
         );
 
       const projectUpsertOrRemove = (
         projectId: ProjectId,
         sequence: number,
         statusIds: ReadonlySet<string> | undefined,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> =>
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> =>
         retryShellProjectionRead(
           "project",
           projectId,
           projectionSnapshotQuery.getProjectShellById(projectId),
         ).pipe(
-          Effect.map(
-            Option.flatMap((project) =>
-              Option.match(project, {
-                onNone: () =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "project-removed" as const,
-                    sequence,
-                    projectId,
-                  }),
-                onSome: (nextProject) => {
-                  const assistant = nextProject.assistant;
-                  if (!statusIds || !assistant) {
-                    return Option.some<OrchestrationShellStreamEvent>({
-                      kind: "project-upserted",
-                      sequence,
-                      project: nextProject,
-                    });
-                  }
-                  const statuses = assistant.statuses ?? [];
-                  const removed = new Set(statusIds);
-                  const rows = statuses.flatMap((status, index) =>
-                    removed.delete(status.id) ? [{ index, status }] : [],
-                  );
+          Effect.map((project) =>
+            Option.match(project, {
+              onNone: () =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "project-removed" as const,
+                  sequence,
+                  projectId,
+                }),
+              onSome: (nextProject) => {
+                const assistant = nextProject.assistant;
+                if (!statusIds || !assistant) {
                   return Option.some<OrchestrationShellStreamEvent>({
-                    kind: "project-status-changed",
+                    kind: "project-upserted",
                     sequence,
-                    projectId,
-                    // Bound to the actual cursor after replay and live filtering.
-                    baseSequence: 0,
-                    rows,
-                    removed: [...removed],
-                    count: statuses.length,
-                    ...(assistant.removedStatusVersion
-                      ? { removedStatusVersion: assistant.removedStatusVersion }
-                      : {}),
+                    project: nextProject,
                   });
-                },
-              }),
-            ),
+                }
+                const statuses = assistant.statuses ?? [];
+                const removed = new Set(statusIds);
+                const rows = statuses.flatMap((status, index) =>
+                  removed.delete(status.id) ? [{ index, status }] : [],
+                );
+                return Option.some<OrchestrationShellStreamEvent>({
+                  kind: "project-status-changed",
+                  sequence,
+                  projectId,
+                  // Bound to the actual cursor after replay and live filtering.
+                  baseSequence: 0,
+                  rows,
+                  removed: [...removed],
+                  count: statuses.length,
+                  ...(assistant.removedStatusVersion
+                    ? { removedStatusVersion: assistant.removedStatusVersion }
+                    : {}),
+                });
+              },
+            }),
           ),
         );
 
@@ -1077,31 +1073,42 @@ const makeWsRpcLayer = (
       const threadUpsertOrRemove = (
         threadId: ThreadId,
         sequence: number,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> =>
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> =>
         retryShellProjectionRead(
           "thread",
           threadId,
           projectionSnapshotQuery.getThreadShellById(threadId),
         ).pipe(
-          Effect.map(
-            Option.flatMap((thread) =>
-              Option.match(thread, {
-                onNone: () =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "thread-removed" as const,
-                    sequence,
-                    threadId,
-                  }),
-                onSome: (nextThread) =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "thread-upserted" as const,
-                    sequence,
-                    thread: nextThread,
-                  }),
-              }),
-            ),
+          Effect.map((thread) =>
+            Option.match(thread, {
+              onNone: () =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "thread-removed" as const,
+                  sequence,
+                  threadId,
+                }),
+              onSome: (nextThread) =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "thread-upserted" as const,
+                  sequence,
+                  thread: nextThread,
+                }),
+            }),
           ),
         );
+
+      const loadSnapshot = Effect.suspend(() => projectionSnapshotQuery.getShellSnapshot()).pipe(
+        Effect.tapError((cause) =>
+          Effect.logError("orchestration shell snapshot load failed", { cause }),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new OrchestrationGetSnapshotError({
+              message: "Failed to load orchestration shell snapshot",
+              cause,
+            }),
+        ),
+      );
 
       // Turn a batch of domain events into shell stream items, coalescing by
       // aggregate first. `toShellStreamEvent` re-reads the *current* projected
@@ -1118,7 +1125,10 @@ const makeWsRpcLayer = (
       const SHELL_REFETCH_CONCURRENCY = 8;
       const coalesceShellEvents = (
         events: ReadonlyArray<ShellEvent>,
-      ): Effect.Effect<ReadonlyArray<OrchestrationShellStreamEvent>, never, never> =>
+      ): Effect.Effect<
+        ReadonlyArray<OrchestrationShellStreamItem>,
+        OrchestrationGetSnapshotError
+      > =>
         Effect.gen(function* () {
           if (events.length === 0) {
             return [];
@@ -1141,8 +1151,21 @@ const makeWsRpcLayer = (
           );
           const shellEvents = yield* Effect.forEach(survivors, toShellStreamEvent, {
             concurrency: SHELL_REFETCH_CONCURRENCY,
-          });
-          return shellEvents.flatMap((option) => (Option.isSome(option) ? [option.value] : []));
+          }).pipe(Effect.option);
+          if (Option.isNone(shellEvents)) {
+            // A later row delta cannot repair a skipped row. Replace the entire
+            // batch, or fail the stream before publishing any cursor from it.
+            const snapshot = yield* loadSnapshot;
+            if (snapshot.snapshotSequence < survivors[survivors.length - 1]!.sequence) {
+              return yield* new OrchestrationGetSnapshotError({
+                message: "Recovery snapshot does not cover the shell batch",
+              });
+            }
+            return [{ kind: "snapshot" as const, snapshot }];
+          }
+          return shellEvents.value.flatMap((option) =>
+            Option.isSome(option) ? [option.value] : [],
+          );
         });
 
       // Small time/size window over which to coalesce shell events. The window
@@ -1171,7 +1194,7 @@ const makeWsRpcLayer = (
       const coalesceShellStream = <E, R>(
         deltas: boolean,
         stream: Stream.Stream<OrchestrationEvent, E, R>,
-      ): Stream.Stream<OrchestrationShellStreamEvent, E, R> =>
+      ): Stream.Stream<OrchestrationShellStreamItem, E | OrchestrationGetSnapshotError, R> =>
         stream.pipe(
           Stream.map(toShellEvent(deltas)),
           Stream.grouped(SHELL_COALESCE_MAX_CHUNK),
@@ -1188,7 +1211,10 @@ const makeWsRpcLayer = (
       // batch at markers and coalesce only the event segments on either side.
       const coalesceShellLiveInputs = (
         inputs: ReadonlyArray<ShellLiveInput>,
-      ): Effect.Effect<ReadonlyArray<OrchestrationShellStreamItem>, never, never> =>
+      ): Effect.Effect<
+        ReadonlyArray<OrchestrationShellStreamItem>,
+        OrchestrationGetSnapshotError
+      > =>
         Effect.gen(function* () {
           const output: Array<OrchestrationShellStreamItem> = [];
           let pendingEvents: Array<ShellEvent> = [];
@@ -2338,19 +2364,6 @@ const makeWsRpcLayer = (
               }).pipe(
                 Stream.mapEffect(coalesceRetainedInputs),
                 Stream.flatMap((items) => Stream.fromIterable(items)),
-              );
-
-              const loadSnapshot = projectionSnapshotQuery.getShellSnapshot().pipe(
-                Effect.tapError((cause) =>
-                  Effect.logError("orchestration shell snapshot load failed", { cause }),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationGetSnapshotError({
-                      message: "Failed to load orchestration shell snapshot",
-                      cause,
-                    }),
-                ),
               );
 
               // Offer the completion marker into the same queue as live events.
