@@ -64,7 +64,7 @@ function fixture(run) {
       NodeFS.writeFileSync(input, JSON.stringify({ ...receipt, ...changes }));
       cli("sign", input, dist, output, sequence, pin);
     };
-    run({ sign, inspect, revision, output, publicKey, pin, asset, git, cwd, commit, dist });
+    run({ sign, inspect, revision, output, publicKey, pin, asset, git, cwd, commit, dist, cli, root });
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
@@ -186,4 +186,117 @@ test("stages verified bytes before replacing the pointer and resumes interrupted
     NodeFS.writeFileSync(installed, "corrupt");
     NodeAssert.throws(stage);
     NodeAssert.equal(NodeFS.readFileSync(pointer, "utf8"), previous);
+  }));
+
+// The transport and host probe run only against a temporary checkout. They
+// have no signing authority outside this fixture.
+function jobFixture(run) {
+  fixture(({ inspect, root, cli, dist, pin }) => {
+    const path = (name) => NodePath.join(root, name);
+    const write = (name, content) => NodeFS.writeFileSync(path(name), content);
+    const executable = (name, source) => {
+      const code = "#!" + process.execPath + "\n" + source;
+      write(name, code);
+      NodeFS.chmodSync(path(name), 0o700);
+      return { path: path(name), sha256: NodeCrypto.createHash("sha256").update(code).digest("hex") };
+    };
+    const common = `
+      import * as fs from "node:fs";
+      import * as path from "node:path";
+      const file = name => path.join(import.meta.dirname, name);
+      const scope = JSON.parse(fs.readFileSync(file("ui-scope.json")));
+      const request = JSON.parse(fs.readFileSync(0));
+      const host = scope.hosts.find(h => h.id === request.host);
+      const mode = fs.readFileSync(file(host.id + ".mode"), "utf8");
+      const result = {
+        shell: scope.shell, server: scope.server, bridge: scope.bridge, host: host.id,
+        serviceId: host.serviceId, current: host.rollback, authorized: true, held: false,
+        stopped: false, rendered: true, authenticated: true, bridgeRoundTrip: true,
+        revision: scope.revision, filesSha256: scope.filesSha256, manifest: request.manifest,
+      };
+    `;
+    const probe = executable("probe.mjs", common + `
+      if (request.action === "inspect") {
+        if (mode === "active" || mode === "forged") result.current = scope.revision;
+        if (mode === "rolled-back") result.quarantined = true;
+      }
+      if (mode === "changed" && fs.existsSync(path.join(host.root, "revisions", scope.revision)))
+        result.serviceId = "replacement";
+      console.log(JSON.stringify(result));
+    `);
+    const moduleUrl = new URL("./lib/desktop-ui-job.mjs", import.meta.url).href;
+    const transport = executable("transport.mjs", common + `
+      import { proofBytes, receiveDesktopUi, observeDesktopUi } from ${JSON.stringify(moduleUrl)};
+      import { sign } from "node:crypto";
+      if (request.action === "validate") {
+        Object.assign(result, await observeDesktopUi(request, request.dist, host.root, import.meta.dirname));
+        if (mode === "failed") result.bridgeRoundTrip = false;
+      } else if (request.action === "stage") {
+        fs.appendFileSync(file("attempts"), host.id);
+        Object.assign(result, await receiveDesktopUi(request, request.bundle, host.root, import.meta.dirname));
+        if (mode === "lost") process.exit(1);
+      } else {
+        if (["active", "rolled-back"].includes(mode)) {
+          const active = mode === "active" ? {revision: scope.revision, sequence: scope.sequence} : null;
+          fs.writeFileSync(path.join(host.root, "selection.json"),
+            JSON.stringify({highest: scope.sequence, active, previous: null}));
+        }
+        if (mode === "ready" && fs.existsSync(path.join(host.root, "candidate.json")))
+          result.status = "missing";
+        else Object.assign(result, await observeDesktopUi(request, null, host.root, import.meta.dirname));
+        if (mode === "unknown") result.server = null;
+        if (mode === "held") result.held = true;
+      }
+      const signature = sign(null, proofBytes(request, result), fs.readFileSync(file(host.id + ".pem")));
+      if (mode === "forged" && request.action === "inspect") signature[0] ^= 1;
+      console.log(JSON.stringify({result, signature: signature.toString("base64")}));
+    `);
+    const hosts = ["a", "b"].map((id) => {
+      const keys = NodeCrypto.generateKeyPairSync("ed25519");
+      write(id + ".pem", keys.privateKey.export({ type: "pkcs8", format: "pem" }));
+      return {
+        id, root: path(id), serviceId: id + "-service", rollback: "bundled", probe,
+        publicKey: keys.publicKey.export({ type: "spki", format: "pem" }),
+      };
+    });
+    write("ui-scope.json", JSON.stringify({
+      ...inspect(), approval: "fixture", shell: "0.0.140", server: "0.0.139", bridge: 1,
+      sequence: 7, pin: NodeFS.readFileSync(pin, "utf8"), transport, hosts,
+    }));
+    const execute = (a, b) => {
+      write("a.mode", a);
+      write("b.mode", b);
+      try {
+        return JSON.parse(cli("run", root, dist)).map((item) => item.status);
+      } catch (error) {
+        if (!error.stdout) throw error;
+        return JSON.parse(error.stdout).map((item) => item.status);
+      }
+    };
+    run({ execute, path, write });
+  });
+}
+
+test("resumes lost replies by observation and verifies independent activation and rollback", () =>
+  jobFixture(({ execute, path }) => {
+    NodeAssert.deepEqual(execute("lost", "ready"), ["blocked", "staged"]);
+    NodeAssert.deepEqual(execute("ready", "active"), ["blocked", "active"]);
+    NodeAssert.deepEqual(execute("staged", "forged"), ["staged", "blocked"]);
+    NodeAssert.deepEqual(execute("active", "rolled-back"), ["active", "rolled-back"]);
+    NodeAssert.equal(NodeFS.readFileSync(path("attempts"), "utf8").split("").sort().join(""), "ab");
+  }));
+
+test("rejects failed validation, unknown service, holds and a change just before promotion", () =>
+  jobFixture(({ execute, path, write }) => {
+    NodeAssert.throws(() => execute("failed", "ready"), /UI compatibility failed/);
+    NodeAssert.ok(!NodeFS.existsSync(path("ui-bundle")));
+    NodeAssert.deepEqual(execute("unknown", "held"), ["blocked", "blocked"]);
+    NodeAssert.ok(!NodeFS.existsSync(path("attempts")));
+    NodeAssert.deepEqual(execute("changed", "ready"), ["blocked", "staged"]);
+    NodeAssert.ok(!NodeFS.existsSync(path("a/candidate.json")));
+    NodeAssert.ok(NodeFS.existsSync(path("b/candidate.json")));
+    write("STOP", "");
+    NodeAssert.throws(() => execute("ready", "active"), /stopped/);
+    NodeFS.unlinkSync(path("STOP"));
+    NodeAssert.throws(() => execute("ready", "active"), /stopped/);
   }));

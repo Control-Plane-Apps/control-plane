@@ -9,12 +9,12 @@ import * as NodeURL from "node:url";
 
 // The loader keeps the Node file services it captured, so it stays usable as a
 // Promise API after the Effect that opened it has finished.
-const openLoader = (root, version, pin, serverVersion) =>
+export const openLoader = (root, version, pin, serverVersion) =>
   Effect.runPromise(openSignedUi({ root, version, serverVersion }, pin).pipe(
     Effect.provide(NodeServices.layer),
   ));
 
-export async function stageDesktopUi(source, root, version, pin, serverVersion = version) {
+export async function stageDesktopUi(source, root, version, pin, serverVersion = version, beforePromotion) {
   const { revision } = JSON.parse(
     await NodeFSP.readFile(NodePath.join(source, "manifest.json"), "utf8"),
   );
@@ -60,6 +60,7 @@ export async function stageDesktopUi(source, root, version, pin, serverVersion =
         if (!(await loader.load(revision)))
           throw Error("Damaged installed revision", { cause: error });
       }
+      if (beforePromotion) await beforePromotion(target, ui);
       await NodeFSP.rename(pointer, NodePath.join(root, "candidate.json"));
       return revision;
     } finally {
@@ -70,8 +71,27 @@ export async function stageDesktopUi(source, root, version, pin, serverVersion =
   }
 }
 
+async function main() {
+  const args = process.argv.slice(2);
+  const [source, root, version, key, serverVersion] = args;
+  if (source === "receive" || source === "observe") {
+    // Trusted host transport supplies local paths and live policy, never the sender.
+    const { receiveDesktopUi, observeDesktopUi } = await import("./lib/desktop-ui-job.mjs");
+    const [, bundle, destination, policyDirectory] = args;
+    let input = "";
+    for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
+    const request = JSON.parse(input);
+    const operation = source === "receive" ? receiveDesktopUi : observeDesktopUi;
+    console.log(JSON.stringify(await operation(request, bundle, destination, policyDirectory)));
+  } else {
+    const pin = await NodeFSP.readFile(key, "utf8");
+    console.log(await stageDesktopUi(source, root, version, pin, serverVersion));
+  }
+}
+
 if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]).href) {
-  const [source, root, version, key, serverVersion] = process.argv.slice(2);
-  const pin = await NodeFSP.readFile(key, "utf8");
-  console.log(await stageDesktopUi(source, root, version, pin, serverVersion));
+  void main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }
