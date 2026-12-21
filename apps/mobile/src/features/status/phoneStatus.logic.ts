@@ -2,6 +2,7 @@ import {
   type ProjectStatus,
   type ProjectStatusDecision,
   recommendedAnswerLabel,
+  showsYourMoveAsStuck,
   statusKindOf,
 } from "@cp/contracts";
 
@@ -30,7 +31,7 @@ export function phoneLine(status: ProjectStatus) {
     ? "question"
     : kind === "done"
       ? "done"
-      : kind === "waiting" || kind === "your-move" || status.signal
+      : kind === "waiting" || showsYourMoveAsStuck(status) || status.signal
         ? "stuck"
         : "working";
   return { status, questions, progress, stage, next: status.nextDeploy === true } as const;

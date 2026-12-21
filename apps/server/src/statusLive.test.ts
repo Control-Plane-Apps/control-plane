@@ -6,6 +6,9 @@ import * as Stream from "effect/Stream";
 import { StatusSetInput } from "./mcp/toolkits/agents/tools.ts";
 import { setStatusUpdating, subscribeStatusUpdating } from "./statusLive.ts";
 
+const isClientCommand = Schema.is(ClientOrchestrationCommand);
+const decodeStatusInput = Schema.decodeUnknownSync(StatusSetInput);
+
 it("keeps status writes private to the server and strips MCP actor claims", () => {
   const forged = {
     type: "project.status.set",
@@ -19,10 +22,11 @@ it("keeps status writes private to the server and strips MCP actor claims", () =
     { actor: "status-model", expectedRevision: null },
     { actorThreadId: "owner" },
   ]) {
-    expect(Schema.is(ClientOrchestrationCommand)({ ...forged, ...claims })).toBe(false);
-    expect(
-      Schema.decodeUnknownSync(StatusSetInput)({ id: "work", kind: "in-progress", ...claims }),
-    ).toEqual({ id: "work", kind: "in-progress" });
+    expect(isClientCommand({ ...forged, ...claims })).toBe(false);
+    expect(decodeStatusInput({ id: "work", kind: "in-progress", ...claims })).toEqual({
+      id: "work",
+      kind: "in-progress",
+    });
   }
 });
 

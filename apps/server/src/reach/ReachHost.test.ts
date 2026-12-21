@@ -3,6 +3,7 @@ import * as Legacy from "./status139.fixture.ts";
 import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
 import { TestClock } from "effect/testing";
 import {
+  StatusHistoryResult,
   quietRetryCommand,
   MessageId,
   AssistantNeedsYouReplyResult,
@@ -590,15 +591,31 @@ describe("ReachHost", () => {
         });
         expect(status).not.toHaveProperty("update");
         expect(status).not.toHaveProperty("updates");
-        const history = yield* readStatusUpdates(yield* SqlClient.SqlClient, {
-          projectId: ACME,
-          statusId: "work",
-        });
-        expect(history.updates).toEqual([
+        const target = { environmentId: SELF, projectId: ACME, statusId: "work", limit: 2 };
+        const page = (before?: number) =>
+          call(
+            "status.history",
+            before === undefined ? target : { ...target, before },
+            StatusHistoryResult,
+          );
+        const first = yield* page();
+        expect(first.ok).toBe(true);
+        if (!first.ok) return;
+        expect(first.value.updates).toEqual([
           { text: "Checked", actor: "assistant", at: AT },
           { text: update, actor: "status-model", at: AT },
-          { text: "Ready", actor: "coordinator", at: AT },
         ]);
+        expect(first.value.before).toBeDefined();
+        expect(yield* page(first.value.before)).toEqual({
+          ok: true,
+          value: { updates: [{ text: "Ready", actor: "coordinator", at: AT }] },
+        });
+        yield* TestClock.adjust("5 days");
+        expect(yield* page(first.value.before)).toEqual({ ok: true, value: { updates: [] } });
+        expect(yield* page()).toEqual({
+          ok: true,
+          value: { updates: [{ text: "Checked", actor: "assistant", at: AT }] },
+        });
       }),
     ),
   );
@@ -772,7 +789,7 @@ describe("ReachHost", () => {
               AssistantNeedsYouReplyResult,
             );
           expect((yield* submit(answers)).ok).toBe(true);
-          expect((yield* submit([...answers].reverse())).ok).toBe(true);
+          expect((yield* submit(answers.toReversed())).ok).toBe(true);
           expect((yield* submit([{ ...answers[0]!, response: "No" }])).ok).toBe(false);
           expect(
             (yield* submit([{ openedAt: "2000-01-01T00:00:00.000Z", response: "No" }])).ok,
