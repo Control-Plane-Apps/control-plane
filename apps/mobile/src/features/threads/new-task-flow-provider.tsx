@@ -29,7 +29,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
+import { projectConfigRead, resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
 import {
   isDefaultThreadEnvModeSettled,
   resolveDefaultThreadEnvMode,
@@ -497,13 +497,17 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         })
       : null,
   );
+  const preferredConfig = projectConfigRead(
+    cpProjectFileQuery.data as ProjectReadFileResult | null,
+    cpProjectFileQuery.failure,
+  );
+  const legacyConfig = projectConfigRead(
+    t3ProjectFileQuery.data as ProjectReadFileResult | null,
+    t3ProjectFileQuery.failure,
+  );
   const t3ProjectFileDefaultMode = useMemo(
-    () =>
-      resolveProjectConfig(
-        cpProjectFileQuery.data as ProjectReadFileResult | null,
-        t3ProjectFileQuery.data as ProjectReadFileResult | null,
-      ).file?.defaultThreadEnvMode ?? null,
-    [cpProjectFileQuery.data, t3ProjectFileQuery.data],
+    () => resolveProjectConfig(preferredConfig, legacyConfig).file?.defaultThreadEnvMode ?? null,
+    [preferredConfig, legacyConfig],
   );
   // Environment settings with the project's overrides applied; the
   // aggregate's own legacy fields still count until the server folds them.
@@ -532,7 +536,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     explicitMode: selectedProjectDraft.workspaceSelection?.mode,
     projectSetting: projectThreadEnvMode,
     projectFilePending:
-      cpProjectFileQuery.isPending || (!cpProjectFileQuery.data && t3ProjectFileQuery.isPending),
+      cpProjectFileQuery.isPending || (preferredConfig === null && t3ProjectFileQuery.isPending),
   });
   const displayedWorkspaceSelection = resolveProjectDraftWorkspaceSelection({
     project: selectedProject,

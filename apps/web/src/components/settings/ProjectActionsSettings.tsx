@@ -213,6 +213,13 @@ export function ProjectActionsSettings() {
           className="text-warning"
         />
       ) : null}
+      {t3File.status === "unreadable" ? (
+        <SettingsRow
+          title={`Could not read ${t3File.fileName}`}
+          description="Project file actions are unavailable. Check your connection and file permissions."
+          className="text-warning"
+        />
+      ) : null}
       {t3File.status === "invalid" ? (
         <SettingsRow
           title={`${t3File.fileName} is invalid`}

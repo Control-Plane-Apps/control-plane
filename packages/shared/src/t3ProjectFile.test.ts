@@ -1,9 +1,11 @@
+import { ProjectReadFileError } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildT3ProjectFileJsonSchema,
   parseT3ProjectFile,
+  projectConfigRead,
   resolveProjectConfig,
   T3ProjectFileFromJson,
 } from "./t3ProjectFile.ts";
@@ -19,6 +21,40 @@ it("resolves a single client config before parsing, including truncated or malfo
   });
   expect(resolveProjectConfig({ ...preferred, truncated: true }, legacy).file).toBeNull();
   expect(resolveProjectConfig({ ...preferred, contents: "{" }, legacy).file).toBeNull();
+});
+
+const decodeReadError = Schema.decodeUnknownSync(ProjectReadFileError);
+const encodeReadError = Schema.encodeSync(ProjectReadFileError);
+
+it("only falls back on confirmed absence across server versions and refresh failures", () => {
+  const legacy = { contents: '{"defaultThreadEnvMode":"worktree"}', truncated: false };
+  const readError = (code: string, targetMissing?: boolean) => {
+    const error = new ProjectReadFileError({
+      cwd: "/repo",
+      relativePath: "cp.json",
+      failure: "operation_failed",
+      operation: "realpath-target",
+      ...(targetMissing === undefined ? {} : { targetMissing }),
+      cause: new Error("realpath failed", { cause: new Error(`${code}: realpath`) }),
+    });
+    return decodeReadError(encodeReadError(error));
+  };
+  for (const error of [readError("ENOENT"), readError("unknown", true)]) {
+    expect(resolveProjectConfig(projectConfigRead(null, error), legacy).fileName).toBe("t3.json");
+  }
+  for (const error of [
+    readError("EACCES"),
+    readError("ENOENT", false),
+    new Error("disconnected"),
+  ]) {
+    for (const data of [null, legacy]) {
+      const read = projectConfigRead(data, error);
+      expect(read).toBe("unreadable");
+      expect(resolveProjectConfig(read, legacy).file).toBeNull();
+    }
+  }
+  expect(resolveProjectConfig(projectConfigRead(null, null), legacy).file).toBeNull();
+  expect(resolveProjectConfig(projectConfigRead(legacy, null), null).fileName).toBe("cp.json");
 });
 
 const decodeJson = Schema.decodeUnknownSync(T3ProjectFileFromJson);
