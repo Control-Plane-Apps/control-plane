@@ -49,13 +49,17 @@ import { currentHandoffs } from "./handoffRecovery.ts";
 import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
 import {
   dueAssignments,
+  interruptedCandidate,
   reconcileAssignments,
   INVESTIGATION_MS,
 } from "../quietThreads/assignmentRecovery.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
-import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  recoverInterruptedAssignment,
+} from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
@@ -901,6 +905,28 @@ export const layer = Layer.effect(
               completion.enqueueProject,
             );
           }
+          const claimed = new Set<string>();
+          for (const { row: assignment } of overdue) {
+            const turnId = interruptedCandidate(
+              assignment,
+              local,
+              p.assistant!.statuses ?? [],
+              ok && remoteAgents ? records : undefined,
+            );
+            if (!turnId) continue;
+            const receipt = yield* recoverInterruptedAssignment(
+              commands,
+              assignment,
+              turnId,
+              DateTime.formatIso(DateTime.makeUnsafe(at)),
+            ).pipe(
+              Effect.tapError((error) =>
+                Effect.logDebug("Interrupted assignment claim deferred", error._tag),
+              ),
+              Effect.option,
+            );
+            if (Option.isSome(receipt)) claimed.add(assignment.request);
+          }
           const reviews = overdue.map(({ row, since }) => ({
             owner: row.manager,
             target: row.target,
@@ -910,6 +936,7 @@ export const layer = Layer.effect(
             receipt: row.state,
             since,
             completed: !!row.completed,
+            continuationAccepted: claimed.has(row.request),
           }));
           const facts = encodeJson({
             ...evidence,

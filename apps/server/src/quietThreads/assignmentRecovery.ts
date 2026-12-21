@@ -1,4 +1,11 @@
-import { statusKindOf, type ProjectStatus, type ProjectId } from "@t3tools/contracts";
+import {
+  statusKindOf,
+  type ProjectStatus,
+  type ProjectId,
+  type ThreadId,
+  type TurnId,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
@@ -38,17 +45,61 @@ export function canReconcile(row: Handoff, statuses: readonly ProjectStatus[]) {
     (row.state === "queued" ||
       (!!row.completed &&
         (row.state === "working" || row.state === "accepted" || row.state === "delivered"))) &&
-    !statuses.some(
-      (s) =>
-        !s.dismissedAt &&
-        !s.scheduleId &&
-        statusKindOf(s) !== "done" &&
-        (s.id === row.assignment ||
-          s.agents?.includes(row.manager) ||
-          s.agents?.includes(row.target)) &&
-        (s.decision || s.signal || ["decide", "waiting", "your-move"].includes(statusKindOf(s))),
-    )
+    boardAllows(row, statuses)
   );
+}
+
+function boardAllows(row: Handoff, statuses: readonly ProjectStatus[]) {
+  return !statuses.some(
+    (s) =>
+      !s.dismissedAt &&
+      !s.scheduleId &&
+      statusKindOf(s) !== "done" &&
+      (s.id === row.assignment ||
+        s.agents?.includes(row.manager) ||
+        s.agents?.includes(row.target)) &&
+      (s.decision || s.signal || ["decide", "waiting", "your-move"].includes(statusKindOf(s))),
+  );
+}
+
+// The engine owns the final claim. Never even propose a linked continuation
+// based on local projection data or a cached placement.
+export function interruptedCandidate(
+  row: Handoff,
+  runs: readonly (AgentProgressRow & { turnId: TurnId | null; coordinator: ThreadId })[],
+  statuses: readonly ProjectStatus[],
+  records: readonly RemoteAgentRecord[] | undefined,
+) {
+  if (
+    !records ||
+    row.machine ||
+    row.held ||
+    row.completed ||
+    (row.reason &&
+      row.reason !== "Owner turn ended without verification" &&
+      row.reason !== "Owner turn failed") ||
+    (row.state !== "accepted" && row.state !== "working") ||
+    !boardAllows(row, statuses) ||
+    records.some(
+      (r) =>
+        r.threadId === row.target ||
+        r.threadId === row.manager ||
+        (r.creatorThreadId === row.target && (r.state === "pending" || r.state === "open")),
+    )
+  )
+    return;
+  const run = runs.find((r) => r.projectId === row.project && r.threadId === row.target);
+  if (
+    !run?.turnId ||
+    run.requestId !== row.request ||
+    run.turnState !== "interrupted" ||
+    run.pendingInput ||
+    run.session === "running" ||
+    run.session === "starting" ||
+    run.coordinator !== (row.target === row.manager ? row.coordinator : row.manager)
+  )
+    return;
+  return run.turnId;
 }
 
 // Wake only the queue owner. No action, sender, or permission travels with

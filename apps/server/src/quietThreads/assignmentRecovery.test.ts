@@ -1,12 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId, TurnId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { currentHandoffs, type Handoff } from "../orchestration/handoffRecovery.ts";
-import { canReconcile, dueAssignments, reconcileAssignments } from "./assignmentRecovery.ts";
+import {
+  canReconcile,
+  dueAssignments,
+  interruptedCandidate,
+  reconcileAssignments,
+} from "./assignmentRecovery.ts";
 
 const since = "2026-12-21T10:00:00.000Z";
 const start = Date.parse(since);
@@ -119,3 +124,43 @@ it.effect(
       expect(yield* sql`SELECT * FROM projection_thread_messages`).toHaveLength(0);
     }).pipe(Effect.provide(Layer.mergeAll(SqlitePersistenceMemory, NodeServices.layer))),
 );
+
+it("requires an accepted interrupted request on the original local owner before proposing a claim", () => {
+  const request = { ...row, state: "working" as const, reason: "Owner turn failed" };
+  const run = {
+    coordinator: row.coordinator,
+    threadId: manager,
+    requestId: row.request,
+    projectId: project,
+    title: "Manager",
+    session: "ready",
+    lastError: null,
+    pendingInput: 0,
+    turnState: "interrupted",
+    turnId: TurnId.make("interrupted-turn"),
+    turnAt: since,
+    plan: null,
+    planAt: null,
+    updatedAt: since,
+  };
+  expect(interruptedCandidate(request, [run], [], [])).toBe(run.turnId);
+  expect(interruptedCandidate(request, [run], [], undefined)).toBeUndefined();
+  for (const patch of [
+    { machine: "linked" },
+    { state: "delivered" },
+    { held: 1 },
+    { completed: 1 },
+  ] as const) {
+    expect(interruptedCandidate({ ...request, ...patch }, [run], [], [])).toBeUndefined();
+  }
+  for (const patch of [
+    { requestId: "new" },
+    { coordinator: ThreadId.make("other") },
+    { turnId: null },
+    { session: "running" },
+    { pendingInput: 1 },
+    { turnState: "completed" },
+  ]) {
+    expect(interruptedCandidate(request, [{ ...run, ...patch }], [], [])).toBeUndefined();
+  }
+});
