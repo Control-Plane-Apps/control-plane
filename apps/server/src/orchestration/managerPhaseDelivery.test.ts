@@ -39,6 +39,8 @@ const manager = { kind: "agent", threadId: "manager", replyTo: "manager", replyP
 
 const modes = [
   "live",
+  "manager adoption",
+  "wrong coordinator",
   "history",
   "import",
   "recreated",
@@ -180,6 +182,34 @@ const exercise = (mode: (typeof modes)[number]) =>
           live,
         );
       });
+    if (mode === "manager adoption" || mode === "wrong coordinator") {
+      const source = {
+        kind: "agent",
+        threadId: "coordinator",
+        replyTo: "coordinator",
+        replyPath: ["coordinator"],
+      };
+      yield* sql`UPDATE manager_phases SET next_worker_id=NULL,accepted=1,receipt_state='queued',
+        source_json=${yield* encodePhaseValue(source)} WHERE request_id=${id}`;
+      yield* message("manager", id, mode === "wrong coordinator" ? manager : source);
+      const requestEvent = yield* append(
+        "thread.turn-start-requested",
+        "manager",
+        { messageId: id, createdAt: at },
+        id,
+      );
+      if (requestEvent.type !== "thread.turn-start-requested") throw new Error("request missing");
+      yield* lifecycle(requestEvent, true);
+      assert.deepEqual(
+        yield* sql`SELECT receipt_state,adopted_delivery FROM manager_phases WHERE request_id=${id}`,
+        [
+          mode === "manager adoption"
+            ? { receipt_state: "delivered", adopted_delivery: "original" }
+            : { receipt_state: "queued", adopted_delivery: null },
+        ],
+      );
+      return;
+    }
     if (mode === "ambiguous")
       yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,next_worker_id,source_json)
  VALUES ('other','project','manager','coordinator','assignment','other','decision','office','verify','[]',${serial},'second',${yield* encodePhaseValue(manager)})`;
