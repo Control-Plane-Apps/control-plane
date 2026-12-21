@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "../progressClarification.ts";
 import { managerPhases } from "../managerPhases.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { commands, forkTracked } from "../../serviceDrain.ts";
@@ -2207,6 +2208,11 @@ const make = Effect.gen(function* () {
         ...(resultDelivery ? { resultDelivery } : {}),
         requestId: event.payload.messageId,
       });
+    if (isProgressQuestion(message.text))
+      return yield* appendTurnStartFailure(
+        "Clarification held",
+        "Progress questions cannot start or steer a provider turn.",
+      );
     const answerTurnId = message.source?.kind === "agent" ? message.source.answerTurnId : undefined;
     const staleAnswer = () =>
       appendTurnStartFailure(

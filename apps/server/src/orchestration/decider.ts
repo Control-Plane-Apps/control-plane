@@ -1,3 +1,4 @@
+import { isProgressQuestion, publishedAnswer } from "./progressClarification.ts";
 import { clarificationDestinationMatches, quietRetryCommand } from "@t3tools/contracts";
 import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
@@ -235,7 +236,12 @@ function hasQueuedTurnStartForThread(
   let latestUserMessageAt: string | null = null;
   let latestUserMessageAtMs = Number.NEGATIVE_INFINITY;
   for (const message of thread.messages) {
-    if (message.role !== "user" || isImportedAgentSessionMessageId(message.id)) continue;
+    if (
+      message.role !== "user" ||
+      isImportedAgentSessionMessageId(message.id) ||
+      isProgressQuestion(message.text)
+    )
+      continue;
     const messageAtMs = Date.parse(message.createdAt);
     latestUserMessageAtMs = Math.max(latestUserMessageAtMs, messageAtMs);
     if (messageAtMs === latestUserMessageAtMs) {
@@ -2169,6 +2175,55 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail:
             "This update is no longer available here. Select the update again before replying.",
         });
+      if (isProgressQuestion(command.message.text)) {
+        const answer =
+          targetThread.quietThread &&
+          publishedAnswer(targetThread.quietThread, command.message.text, command.threadId);
+        if (
+          !answer ||
+          command.bootstrap ||
+          persistedUserMessage ||
+          command.message.source?.kind === "agent" ||
+          command.sourceProposedPlan ||
+          command.message.attachments.length ||
+          command.message.context
+        )
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "This clarification is no longer available or has already been submitted.",
+          });
+        // A visible exchange without a turn, pending prompt, lifecycle reset or steer.
+        const exchange: PlannedOrchestrationEvent[] = [];
+        for (const role of ["user", "assistant"] as const) {
+          const base = yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          });
+          exchange.push({
+            ...base,
+            type: "thread.message-sent",
+            payload: {
+              threadId: command.threadId,
+              messageId:
+                role === "user"
+                  ? command.message.messageId
+                  : MessageId.make(`clarification:${command.message.messageId}`),
+              role,
+              text: role === "user" ? command.message.text : answer,
+              ...(role === "user" && command.message.source
+                ? { source: command.message.source }
+                : {}),
+              turnId: null,
+              streaming: false,
+              createdAt: command.createdAt,
+              updatedAt: command.createdAt,
+            },
+          });
+        }
+        return exchange;
+      }
       const numbered =
         !persistedUserMessage &&
         command.message.source === undefined &&
@@ -2340,9 +2395,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       yield* rejectUnavailablePeerDelivery(readModel, command, thread);
-      if (
-        !clarificationDestinationMatches(command.message.text, command.threadId, thread.quietThread)
-      )
+      if (isProgressQuestion(command.message.text))
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail:

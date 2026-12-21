@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "./progressClarification.ts";
 import type {
   OrchestrationEvent,
   OrchestrationProject,
@@ -184,7 +185,11 @@ function projectCommandThreadMessage(
   // Imported transcripts and non-user (assistant/system) messages are never
   // consulted by command invariants at runtime (and startup command snapshots
   // already start with messages: []).
-  if (event.metadata?.historyImport === true || payload.role !== "user") {
+  if (
+    event.metadata?.historyImport === true ||
+    payload.role !== "user" ||
+    isProgressQuestion(payload.text)
+  ) {
     return thread.messages;
   }
 

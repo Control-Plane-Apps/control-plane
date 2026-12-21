@@ -2891,6 +2891,29 @@ describe("OrchestrationEngine", () => {
       const owner = Option.getOrThrow(await system.readThread(threadId));
       expect(owner.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([text]);
       expect(owner.quietThread?.revision).toBe(2);
+      expect(owner.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual([
+        "Latest update. Checks passed.",
+      ]);
+      await expect(
+        send({
+          ...wire,
+          commandId: "replay-as-approval",
+          message: { ...wire.message, text: "yes 1" },
+        }),
+      ).rejects.toThrow(/already been submitted/);
+      const events = await system.run(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ event_type: string }>`SELECT event_type FROM orchestration_events
+          WHERE stream_id=${threadId} AND command_id='pulse-send' ORDER BY sequence`,
+        ),
+      );
+      expect(events.map((row) => row.event_type)).toEqual([
+        "thread.message-sent",
+        "thread.message-sent",
+      ]);
+      expect(owner.latestTurn).toBeNull();
     } finally {
       await system.dispose();
     }

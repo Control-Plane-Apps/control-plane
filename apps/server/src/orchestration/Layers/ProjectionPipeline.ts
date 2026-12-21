@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "../progressClarification.ts";
 import { isStaleUserInputFailure } from "../userInputFailure.ts";
 import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
 import {
@@ -1074,6 +1075,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             latestUserMessageAt:
               event.payload.role === "user" &&
               !isImportedAgentSessionMessageId(event.payload.messageId) &&
+              !isProgressQuestion(event.payload.text) &&
               !isHiddenMessage(event.payload) &&
               (previousLatest === null || event.payload.createdAt > previousLatest)
                 ? event.payload.createdAt
