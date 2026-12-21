@@ -8,6 +8,7 @@
  */
 import {
   isRunningAgent,
+  type OrchestrationThread,
   type OrchestrationThreadShell,
   type RemoteAgentRecord,
 } from "@t3tools/contracts";
@@ -250,9 +251,10 @@ export function remoteResultText(input: {
     readonly text: string;
     readonly streaming: boolean;
     readonly turnId?: string | null;
+    readonly source?: OrchestrationThread["messages"][number]["source"];
   }>;
   readonly requestMessageId: string;
-  readonly continuationThreadId?: string;
+  readonly answers?: NonNullable<RemoteAgentRecord["inFlight"]>["answers"];
   readonly latestTurn?: PeerThreadView["latestTurn"];
   /** Exact historical association from the peer's bounded projection. */
   readonly requestTurnId?: string | undefined;
@@ -263,13 +265,25 @@ export function remoteResultText(input: {
   if (at === -1) return undefined;
   // An answer to a worker's question steers the same running turn. Any
   // other user message starts a separate response window.
-  const prefix = input.continuationThreadId && `cp-remote-send:${input.continuationThreadId}:`;
   const after = input.messages.slice(at + 1);
-  const next = after.findIndex(
-    (m) =>
-      m.role === "user" &&
-      !(prefix && (m.id.startsWith(prefix + "reply:") || m.id.startsWith(prefix + "peer:reply:"))),
-  );
+  let index = 0;
+  const next = after.findIndex((m) => {
+    if (m.role !== "user") return false;
+    const receipt = input.answers?.[index++];
+    return (
+      !receipt ||
+      receipt.messageId !== m.id ||
+      receipt.turnId !== input.requestTurnId ||
+      m.source?.kind !== "agent" ||
+      m.source.threadId !== receipt.sender ||
+      m.source.answerTurnId !== receipt.turnId
+    );
+  });
+  if (
+    input.answers?.length &&
+    (index < input.answers.length || (next >= 0 && index <= input.answers.length))
+  )
+    return undefined;
   const window = next < 0 ? after : after.slice(0, next);
   // Some windows contain turn-linked assistant rows but omit the turnless
   // user row between them. Their order alone cannot identify the reply.
@@ -320,4 +334,68 @@ export function remoteStartFailureDetail(input: {
   });
   const detail = (failure?.payload as { readonly detail?: unknown } | undefined)?.detail;
   return typeof detail === "string" && detail.length > 0 ? detail : null;
+}
+
+// A restart join needs both the peer's private provider receipt and the
+// sender's exact acknowledgments. Reply-looking IDs alone prove neither.
+export function resumedResult(input: {
+  request: NonNullable<RemoteAgentRecord["inFlight"]>;
+  thread: OrchestrationThread;
+  previous: string;
+  resumed: string;
+}): string | undefined {
+  const { request, thread, previous, resumed } = input;
+  const end = thread.latestTurn;
+  if (
+    !end ||
+    end.state !== "completed" ||
+    end.turnId !== resumed ||
+    previous === resumed ||
+    previous === request.baselineTurnId ||
+    resumed === request.baselineTurnId
+  )
+    return;
+  const at = thread.messages.findIndex((m) => m.id === request.messageId);
+  const original = thread.messages[at];
+  if (
+    original?.role !== "user" ||
+    original.source?.kind !== "agent" ||
+    original.source.threadId !== request.replyTo ||
+    (original.source.replyTo !== undefined && original.source.replyTo !== request.replyTo)
+  )
+    return;
+  const answers = request.answers ?? [];
+  if (answers.at(-1)?.question !== request.answeredPeerMessageId) return;
+  let count = 0;
+  let resumedSeen = false;
+  const tail = thread.messages.slice(at + 1);
+  for (const m of tail) {
+    if (m.role === "user") {
+      const receipt = answers[count++];
+      if (
+        resumedSeen ||
+        !receipt ||
+        receipt.messageId !== m.id ||
+        receipt.sender !== request.replyTo ||
+        receipt.turnId !== previous ||
+        m.source?.kind !== "agent" ||
+        m.source.threadId !== receipt.sender ||
+        m.source.answerTurnId !== previous
+      )
+        return;
+    } else if (m.role === "assistant") {
+      if (m.turnId === resumed) resumedSeen = true;
+      else if (resumedSeen || m.turnId !== previous) return;
+    }
+  }
+  const final = tail.findLast((m) => m.role === "assistant");
+  if (
+    count === answers.length &&
+    final &&
+    final.turnId === resumed &&
+    final.id === end.assistantMessageId &&
+    !final.streaming &&
+    final.text.trim()
+  )
+    return final.text;
 }

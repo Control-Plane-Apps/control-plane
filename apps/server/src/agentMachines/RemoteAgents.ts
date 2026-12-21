@@ -6,6 +6,7 @@
  *
  * @module RemoteAgents
  */
+import { currentDecision, enqueueDecision } from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
@@ -792,6 +793,23 @@ const make = Effect.gen(function* () {
       }
       const baselineTurnId =
         queued?.baselineTurnId === undefined ? observedTurn : queued.baselineTurnId;
+      // startQueued only admits an attempted decision after the peer
+      // proves adoption. Apply the normal acknowledgement without resending.
+      const adopted = queued?.decision && queued.baselineTurnId !== undefined;
+      if (queued?.decision && !adopted) {
+        const latest = Option.getOrNull(
+          yield* store.get(current.threadId).pipe(Effect.mapError(storeFailed)),
+        );
+        if (
+          !latest ||
+          !sameManagedState(latest, current) ||
+          !isActiveManager(latest, input.sender.id) ||
+          !(yield* currentDecision(sql, latest, queued, queued.decision).pipe(
+            Effect.mapError(storeFailed),
+          ))
+        )
+          return;
+      }
       if (queued && queued.baselineTurnId === undefined) {
         const saved = yield* store
           .update(record.threadId, (latest) => {
@@ -898,103 +916,117 @@ const make = Effect.gen(function* () {
       // A bundled send creates the thread too, and nothing is committed before it.
       // The record reads above yield, so the caller is checked last.
       if (input.bundledCreate && input.recheckCaller) yield* input.recheckCaller;
-      yield* send(
-        {
-          type: "thread.turn.start",
-          ...(input.peerMessageLimits ? { remotePeerLimits: input.peerMessageLimits } : {}),
-          commandId: CommandId.make(input.messageId),
-          threadId: ThreadId.make(record.threadId),
-          message: {
-            messageId: MessageId.make(input.messageId),
-            role: "user",
-            text: current.handoffContext
-              ? current.handoffContext + "\n\n" + input.text
-              : input.text,
-            attachments: [],
-            source: {
-              kind: "agent",
-              ...(current.requiredModel ? { requiredModel: current.requiredModel } : {}),
-              ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
-              ...(input.replyPath ? { replyPath: input.replyPath } : {}),
-              ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
-              ...(current.handoffHomeMachine
-                ? {
-                    placementHome: {
-                      machineId: current.handoffHomeMachine,
-                      projectId: ProjectId.make(current.homeProjectId),
-                    },
-                  }
-                : {}),
-              ...(input.placementHome ? { placementHome: input.placementHome } : {}),
-              ...(input.placementHome && input.placementContext
-                ? { placementContext: input.placementContext }
-                : {}),
-              threadId: ThreadId.make(input.sender.id),
-              threadTitle: input.sender.title,
+      if (!adopted)
+        yield* send(
+          {
+            type: "thread.turn.start",
+            ...(input.peerMessageLimits ? { remotePeerLimits: input.peerMessageLimits } : {}),
+            commandId: CommandId.make(input.messageId),
+            threadId: ThreadId.make(record.threadId),
+            message: {
+              messageId: MessageId.make(input.messageId),
+              role: "user",
+              text: current.handoffContext
+                ? current.handoffContext + "\n\n" + input.text
+                : input.text,
+              attachments: [],
+              source: {
+                kind: "agent",
+                ...(current.requiredModel ? { requiredModel: current.requiredModel } : {}),
+                ...(input.answerTurnId ? { answerTurnId: input.answerTurnId } : {}),
+                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                ...(input.revisionOf ? { revisionOf: input.revisionOf } : {}),
+                ...(current.handoffHomeMachine
+                  ? {
+                      placementHome: {
+                        machineId: current.handoffHomeMachine,
+                        projectId: ProjectId.make(current.homeProjectId),
+                      },
+                    }
+                  : {}),
+                ...(input.placementHome ? { placementHome: input.placementHome } : {}),
+                ...(input.placementHome && input.placementContext
+                  ? { placementContext: input.placementContext }
+                  : {}),
+                threadId: ThreadId.make(input.sender.id),
+                threadTitle: input.sender.title,
+              },
             },
+            runtimeMode: record.runtimeMode,
+            interactionMode: "default",
+            createdAt: input.createdAt,
           },
-          runtimeMode: record.runtimeMode,
-          interactionMode: "default",
-          createdAt: input.createdAt,
-        },
-        record,
-        input.origin === "create" ? record.estimate : undefined,
-        undefined,
-        input.origin === "create" ? input.bundledCreate : undefined,
-      ).pipe(
-        Effect.tapError((error) => {
-          if (
-            error.capacityDeferred &&
-            error.detail !== "stale capacity decision" &&
-            queued &&
-            !input.noResult &&
-            !isRemotePeerRequestId(input.messageId)
-          )
+          record,
+          input.origin === "create" ? record.estimate : undefined,
+          undefined,
+          input.origin === "create" ? input.bundledCreate : undefined,
+        ).pipe(
+          Effect.tapError((error) => {
+            if (queued?.decision && error.capacityDeferred) {
+              // Explicit deferral proves no effect. A lost response keeps the
+              // baseline and requires reconciliation instead of a second send.
+              return store
+                .update(current.threadId, (latest) => {
+                  const head = latest.queuedSends[0];
+                  if (!sameManagedState(latest, current) || head?.messageId !== queued.messageId)
+                    return latest;
+                  const { baselineTurnId: _baseline, ...rest } = head;
+                  return { ...latest, queuedSends: [rest, ...latest.queuedSends.slice(1)] };
+                })
+                .pipe(Effect.mapError(storeFailed));
+            }
+            if (
+              error.capacityDeferred &&
+              error.detail !== "stale capacity decision" &&
+              queued &&
+              !input.noResult &&
+              !isRemotePeerRequestId(input.messageId)
+            )
+              return store
+                .update(current.threadId, (latest) => {
+                  const head = latest.queuedSends[0];
+                  if (
+                    !sameManagedState(latest, current) ||
+                    !head ||
+                    head.messageId !== input.messageId ||
+                    head.capacityDeferred
+                  )
+                    return latest;
+                  return {
+                    ...latest,
+                    queuedSends: [
+                      { ...head, capacityDeferred: true },
+                      ...latest.queuedSends.slice(1),
+                    ],
+                  };
+                })
+                .pipe(Effect.mapError(storeFailed));
+            if (!error.turnRefused || !queued || !isRemotePeerRequestId(input.messageId))
+              return Effect.void;
             return store
-              .update(current.threadId, (latest) => {
-                const head = latest.queuedSends[0];
-                if (
-                  !sameManagedState(latest, current) ||
-                  !head ||
-                  head.messageId !== input.messageId ||
-                  head.capacityDeferred
-                )
-                  return latest;
+              .update(record.threadId, (latest) => {
+                if (input.revisionOf && !currentRevision(latest, current)) return latest;
+                const receipts = latest.peerReceipts ?? [];
+                const refusal = {
+                  messageId: input.messageId,
+                  senderThreadId: input.sender.id,
+                  text: queued.text,
+                  refusal: error.detail,
+                };
                 return {
                   ...latest,
-                  queuedSends: [
-                    { ...head, capacityDeferred: true },
-                    ...latest.queuedSends.slice(1),
+                  peerReceipts: [
+                    ...receipts.filter((item) => item.messageId !== input.messageId),
+                    refusal,
                   ],
+                  queuedSends: latest.queuedSends.filter(
+                    (item) => item.messageId !== input.messageId,
+                  ),
                 };
               })
               .pipe(Effect.mapError(storeFailed));
-          if (!error.turnRefused || !queued || !isRemotePeerRequestId(input.messageId))
-            return Effect.void;
-          return store
-            .update(record.threadId, (latest) => {
-              if (input.revisionOf && !currentRevision(latest, current)) return latest;
-              const receipts = latest.peerReceipts ?? [];
-              const refusal = {
-                messageId: input.messageId,
-                senderThreadId: input.sender.id,
-                text: queued.text,
-                refusal: error.detail,
-              };
-              return {
-                ...latest,
-                peerReceipts: [
-                  ...receipts.filter((item) => item.messageId !== input.messageId),
-                  refusal,
-                ],
-                queuedSends: latest.queuedSends.filter(
-                  (item) => item.messageId !== input.messageId,
-                ),
-              };
-            })
-            .pipe(Effect.mapError(storeFailed));
-        }),
-      );
+          }),
+        );
       if (input.answering !== undefined) {
         const answeredPeerMessageId = input.answering;
         yield* store
@@ -1005,7 +1037,23 @@ const make = Effect.gen(function* () {
             const receipts = latest.peerReceipts ?? [];
             return {
               ...latest,
-              inFlight: { ...latest.inFlight, answeredPeerMessageId },
+              inFlight: {
+                ...latest.inFlight,
+                answeredPeerMessageId,
+                ...(input.answerTurnId
+                  ? {
+                      answers: [
+                        ...(latest.inFlight.answers ?? []),
+                        {
+                          question: answeredPeerMessageId,
+                          messageId: input.messageId,
+                          turnId: input.answerTurnId,
+                          sender: input.sender.id,
+                        },
+                      ],
+                    }
+                  : {}),
+              },
               ...(input.origin === "peer" &&
               !receipts.some((item) => item.messageId === input.messageId)
                 ? {
@@ -1059,6 +1107,7 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(queued?.decision ? { deliveredDecision: queued.decision.answer } : {}),
             ...(direct &&
             !input.noResult &&
             input.replyTo === current.creatorThreadId &&
@@ -2351,6 +2400,28 @@ const make = Effect.gen(function* () {
           .digest("hex");
         messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }
+      const userDecision =
+        !answering &&
+        !input.revisionOf &&
+        !input.receiptId &&
+        !input.assignmentContext &&
+        input.replyTo === input.sender.id &&
+        isActiveManager(latest, input.sender.id)
+          ? yield* currentDecision(sql, latest, {
+              text: input.text,
+              sender: input.sender,
+              messageId,
+            }).pipe(Effect.mapError(storeFailed))
+          : undefined;
+      if (userDecision) {
+        const prior = latest.queuedSends.find((q) => q.decision?.answer === userDecision.answer);
+        if (prior || latest.deliveredDecision === userDecision.answer)
+          return {
+            queued: !!prior,
+            duplicate: true,
+            ...(prior ? { messageId: prior.messageId } : {}),
+          };
+      }
       const revision = input.revisionOf
         ? { revisionOf: input.revisionOf, revisionPlacement: placementIdentity(latest) }
         : {};
@@ -2384,20 +2455,18 @@ const make = Effect.gen(function* () {
             return {
               ...current,
               peerReceipts: [...previous, receipt],
-              queuedSends: [
-                ...current.queuedSends,
-                {
-                  messageId,
-                  ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
-                  text: input.text,
-                  replyTo: input.replyTo ?? input.sender.id,
-                  ...(input.replyPath ? { replyPath: input.replyPath } : {}),
-                  ...revision,
-                  sender: input.sender,
-                  queuedAt: createdAt,
-                  ...(input.replyTo === null ? { noResult: true as const } : {}),
-                },
-              ],
+              queuedSends: enqueueDecision(current, {
+                ...(userDecision ? { decision: userDecision } : {}),
+                messageId,
+                ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
+                text: input.text,
+                replyTo: input.replyTo ?? input.sender.id,
+                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                ...revision,
+                sender: input.sender,
+                queuedAt: createdAt,
+                ...(input.replyTo === null ? { noResult: true as const } : {}),
+              }),
             };
           })
           .pipe(Effect.mapError(storeFailed));
@@ -2432,6 +2501,7 @@ const make = Effect.gen(function* () {
       // During that gap a new manager request still joins behind the head.
       if (
         (busy ||
+          userDecision ||
           latest.queuedSends.length > 0 ||
           (input.revisionOf && isContinuation(input.text))) &&
         !answering
@@ -2449,23 +2519,19 @@ const make = Effect.gen(function* () {
               return current;
             return {
               ...current,
-              queuedSends: [
-                ...current.queuedSends,
-                {
-                  ...managed,
-                  ...(input.assignmentContext
-                    ? { assignmentContext: input.assignmentContext }
-                    : {}),
-                  messageId,
-                  text: input.text,
-                  replyTo: input.replyTo ?? input.sender.id,
-                  ...(input.replyPath ? { replyPath: input.replyPath } : {}),
-                  ...revision,
-                  queuedAt: createdAt,
-                  sender: input.sender,
-                  ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
-                },
-              ],
+              queuedSends: enqueueDecision(current, {
+                ...(userDecision ? { decision: userDecision } : {}),
+                ...managed,
+                ...(input.assignmentContext ? { assignmentContext: input.assignmentContext } : {}),
+                messageId,
+                text: input.text,
+                replyTo: input.replyTo ?? input.sender.id,
+                ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                ...revision,
+                queuedAt: createdAt,
+                sender: input.sender,
+                ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
+              }),
             };
           })
           .pipe(Effect.mapError(storeFailed));
@@ -2569,6 +2635,53 @@ const make = Effect.gen(function* () {
             next.managedPeerProjectId !== undefined
       )
         return yield* placementChanged();
+      if (next.decision) {
+        if (
+          !isActiveManager(current, next.sender?.id ?? "") ||
+          current.creatorThreadId !== next.replyTo ||
+          view.session?.status === "stopped" ||
+          ("settledAt" in view && view.settledAt != null)
+        )
+          return;
+        if (next.baselineTurnId !== undefined) {
+          const detail = Option.getOrUndefined(yield* readView(current, 16));
+          if (
+            !detail ||
+            detail.thread.id !== current.threadId ||
+            detail.thread.projectId !== current.peerProjectId ||
+            detail.thread.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
+            detail.thread.deletedAt ||
+            detail.thread.archivedAt ||
+            detail.thread.settledAt ||
+            !detail.page?.agentTurns?.some(
+              (t) => t.requestId === next.messageId && t.turnId !== next.baselineTurnId,
+            ) ||
+            !detail.thread.messages.some(
+              (m) =>
+                m.id === next.messageId &&
+                m.role === "user" &&
+                m.source?.kind === "agent" &&
+                m.source.threadId === next.replyTo &&
+                m.text === next.text,
+            )
+          )
+            return;
+        } else if (
+          current.deliveredDecision === next.decision.answer ||
+          !(yield* currentDecision(sql, current, next, next.decision).pipe(
+            Effect.mapError(storeFailed),
+          ))
+        ) {
+          yield* store
+            .update(current.threadId, (latest) =>
+              sameManagedState(latest, current)
+                ? { ...latest, queuedSends: latest.queuedSends.slice(1) }
+                : latest,
+            )
+            .pipe(Effect.mapError(storeFailed));
+          return;
+        }
+      }
       const createdAt = yield* nowIso;
       yield* startRequest(current, {
         origin: "queue",

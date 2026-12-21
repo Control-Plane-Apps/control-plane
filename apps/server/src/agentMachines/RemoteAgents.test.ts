@@ -2381,6 +2381,14 @@ describe("RemoteAgents.send and startQueued", () => {
             expect(saved.inFlight).toEqual({
               ...runningRequest.inFlight,
               answeredPeerMessageId: questionId,
+              answers: [
+                {
+                  question: questionId,
+                  sender: sender.id,
+                  turnId: runningEvidence.turnId,
+                  messageId: expect.any(String),
+                },
+              ],
             });
             expect(saved.queuedSends).toHaveLength(0);
             if (peerMessage) {
@@ -3272,4 +3280,161 @@ describe("RemoteAgents.start late workspace observation after a bundled launch",
         if (race === "request") expect(stored.inFlight?.messageId).toBe("cp-remote:newer");
       }),
     );
+});
+
+const encodeDecisionMarker = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+describe("user decision delivery", () => {
+  for (const scenario of [
+    "current",
+    "ack lost",
+    "forged",
+    "stale",
+    "scope",
+    "uncertain",
+    "dependency",
+    "stop",
+    "hold",
+    "same sender",
+  ] as const) {
+    it.effect(scenario, () => {
+      const evidence: Array<NonNullable<OrchestrationThreadDetailPage["agentTurns"]>[number]> = [];
+      const { peer, run } = harness(undefined, evidence);
+      return run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const sender = { id: "coordinator", title: "Coordinator" };
+          const view = makePeerThread("remote-1", { pinnedAt: TEST_NOW });
+          peer.threads.set(view.id, view);
+          const peers = Array.from({ length: 35 }, (_, i) => ({
+            messageId: "cp-remote-send:remote-1:peer:" + i,
+            replyTo: "peer" + i,
+            text: "update " + i,
+            queuedAt: TEST_NOW,
+            sender:
+              scenario === "same sender" && i === 1 ? sender : { id: "peer" + i, title: "Peer" },
+            ...(i === 0 && scenario === "uncertain" ? { baselineTurnId: null } : {}),
+          }));
+          const record = makeRecord({
+            manager: true,
+            firstMessageAccepted: true,
+            firstMessageId: "assignment",
+            assignment: {
+              requestId: "assignment",
+              version: 1,
+              action: "work",
+              since: TEST_NOW,
+              ...(scenario === "dependency"
+                ? {
+                    context: {
+                      dependencies: ["prior"],
+                      approvalRefs: [],
+                      criteria: ["check"],
+                      nextAction: "work",
+                    },
+                  }
+                : {}),
+            },
+            queuedSends: peers.slice(0, 33),
+          });
+          yield* store.put(record);
+          const marker = yield* encodeDecisionMarker({
+            coordinatorThreadId: sender.id,
+            statuses: [
+              {
+                id: "ship",
+                kind: "decide",
+                agents: [record.threadId],
+                decision: { answerMessageId: "answer", openedAt: TEST_NOW, answeredAt: TEST_NOW },
+              },
+            ],
+          });
+          yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+          VALUES ('project-1','Acme','/tmp','[]',${marker},${TEST_NOW},${TEST_NOW})`;
+          yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
+          VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
+          yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,source_json,created_at,updated_at)
+          VALUES ('answer','coordinator','user',${"Re: Release [status:ship@0]\n\nApproved"},0,${scenario === "forged" ? '{"kind":"agent"}' : null},${TEST_NOW},${TEST_NOW})`;
+          yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,active_turn_id,updated_at)
+          VALUES ('coordinator','running','turn',${TEST_NOW})`;
+          yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+          VALUES ('coordinator','turn','answer','running',${TEST_NOW},'[]')`;
+          const send = remote.send(record, {
+            text: "Approved",
+            sender,
+            replyTo: sender.id,
+            runtimeMode: "approval-required",
+          });
+          yield* send;
+          const get = store.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
+          const queued = yield* get;
+          const blocked = ["uncertain", "forged", "dependency", "same sender"].includes(scenario);
+          expect(queued.queuedSends.findIndex((q) => q.text === "Approved")).toBe(blocked ? 33 : 0);
+          if (blocked) return;
+          expect(yield* send).toMatchObject({ duplicate: true });
+          const saved = decodeRemoteAgent({
+            ...queued,
+            queuedSends: [...queued.queuedSends, ...peers.slice(33)],
+          });
+          expect(saved.queuedSends).toHaveLength(36);
+          yield* store.put({
+            ...saved,
+            ...(scenario === "stop" ? { stoppingAt: TEST_NOW } : {}),
+            ...(scenario === "hold" ? { waitId: "manual" } : {}),
+            ...(scenario === "scope" ? { assignment: { ...saved.assignment!, version: 2 } } : {}),
+          });
+          if (scenario === "ack lost") {
+            const first = saved.queuedSends[0]!;
+            const pending = {
+              ...saved,
+              queuedSends: [{ ...first, baselineTurnId: null }, ...peers],
+            };
+            yield* store.put(pending);
+            yield* remote.startQueued(pending, view);
+            expect(peer.commands).toHaveLength(0);
+            expect((yield* get).queuedSends).toHaveLength(36);
+            evidence.push({
+              requestId: MessageId.make(first.messageId),
+              turnId: TurnId.make("adopted"),
+              state: "completed",
+            });
+            peer.details.set(view.id, {
+              messages: [
+                {
+                  id: MessageId.make(first.messageId),
+                  role: "user",
+                  text: first.text,
+                  source: { kind: "agent", threadId: ThreadId.make(sender.id) },
+                  streaming: false,
+                  turnId: null,
+                  createdAt: TEST_NOW,
+                  updatedAt: TEST_NOW,
+                },
+              ],
+            });
+            yield* remote.startQueued(pending, view);
+            expect(peer.commands).toHaveLength(0);
+            expect(yield* get).toMatchObject({
+              inFlight: { messageId: first.messageId },
+              assignment: { requestId: first.messageId },
+              queuedSends: peers,
+            });
+            return;
+          }
+          if (scenario === "stale")
+            yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].decision.answerMessageId','other')`;
+          yield* Effect.result(remote.startQueued(saved, view));
+          expect(peer.commands).toHaveLength(scenario === "current" ? 1 : 0);
+          if (scenario === "current") {
+            expect(yield* send).toMatchObject({ duplicate: true, queued: false });
+            yield* remote.startQueued(saved, view);
+            expect(peer.commands).toMatchObject([{ message: { text: "Approved" } }]);
+            expect((yield* get).queuedSends).toEqual(peers);
+          }
+        }),
+      );
+    });
+  }
 });

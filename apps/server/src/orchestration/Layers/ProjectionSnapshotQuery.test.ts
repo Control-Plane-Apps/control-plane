@@ -2834,6 +2834,31 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
       }),
   );
 
+  it.effect("exposes only an exact unprompted restart from the same thread incarnation", () =>
+    Effect.gen(function* () {
+      yield* seedFanOutThread();
+      const sql = yield* SqlClient.SqlClient;
+      const query = yield* ProjectionSnapshotQuery;
+      const read = () =>
+        query
+          .getThreadDetailSnapshot(threadW, { turnLimit: 3, agentTurns: true })
+          .pipe(
+            Effect.map(
+              (detail) =>
+                Option.getOrThrow(detail).page?.agentTurns?.find((t) => t.turnId === "turn-4")
+                  ?.resumedTurnId,
+            ),
+          );
+      yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}' WHERE message_id='user-msg-4'`;
+      yield* sql`INSERT INTO provider_restart_lineage SELECT thread_id,created_at,'turn-4','turn-5' FROM projection_threads WHERE thread_id=${threadW}`;
+      assert.isUndefined(yield* read());
+      yield* sql`UPDATE projection_turns SET pending_message_id=NULL WHERE turn_id='turn-5'`;
+      assert.equal(yield* read(), "turn-5");
+      yield* sql`UPDATE provider_restart_lineage SET thread_created_at='other'`;
+      assert.isUndefined(yield* read());
+    }),
+  );
+
   it.effect(
     "proves a linked edit only from an exact raw successful tool result and ready checkpoint",
     () =>
