@@ -1,4 +1,4 @@
-import { decisionValue, itemValue } from "./quietUpdates";
+import { decisionValue, type QuietSnapshot } from "./quietUpdates";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -43,7 +43,7 @@ function Revision({
   openDecision,
   current,
 }: {
-  snapshot: QuietRevision;
+  snapshot: QuietSnapshot;
   projectName: QuietProps["projectName"];
   openDecision?: QuietProps["openDecision"];
   current?: QuietThreadState;
@@ -107,12 +107,7 @@ function Revision({
         <p key={item.id} className="mt-3 first:mt-0">
           {item.kind === "hold" && (
             <span className="text-(--text-3)">
-              {current &&
-              [current, ...current.history].every(
-                (revision) =>
-                  revision.revision <= snapshot.revision ||
-                  revision.items.some((i) => itemValue(i) === itemValue(item)),
-              )
+              {current && (snapshot === current || snapshot.currentHoldIds?.has(item.id))
                 ? "On hold"
                 : "Previous hold"}{" "}
               ·{" "}
@@ -146,7 +141,7 @@ function Revision({
   );
 }
 
-export function QuietThread(props: QuietProps & { snapshot?: QuietRevision }) {
+export function QuietThread(props: QuietProps & { snapshot?: QuietSnapshot }) {
   const { state, conversation, onRead } = props;
   const snapshot = props.snapshot ?? state;
   const latest = !props.latestSnapshot || snapshot === props.latestSnapshot;

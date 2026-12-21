@@ -5,11 +5,13 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 
+export type QuietSnapshot = QuietRevision & { currentHoldIds?: ReadonlySet<string> };
+
 export type QuietUpdate = {
   kind: "quiet-update";
   id: string;
   createdAt: string;
-  snapshot: QuietRevision;
+  snapshot: QuietSnapshot;
 };
 
 export function itemValue(item: QuietSummaryItem) {
@@ -47,6 +49,7 @@ export function decisionValue(item: QuietDecision) {
 export function quietUpdates(state: QuietThreadState): QuietUpdate[] {
   const revisions = new Map([...state.history, state].map((r) => [r.revision, r]));
   const updates: QuietUpdate[] = [];
+  const latestHold = new Map<string, Set<string>>();
   const seen = new Set<string>();
   let previous: QuietRevision | undefined;
   for (const revision of [...revisions.values()].sort((a, b) => a.revision - b.revision)) {
@@ -75,14 +78,22 @@ export function quietUpdates(state: QuietThreadState): QuietUpdate[] {
       decisions.add(key);
     }
     for (const [createdAt, changes] of groups) {
+      const currentHoldIds = new Set<string>();
+      for (const item of changes.items) {
+        if (item.kind === "hold") latestHold.set(itemValue(item), currentHoldIds);
+      }
       updates.push({
         kind: "quiet-update",
         id: "quiet:" + revision.revision + ":" + createdAt,
         createdAt,
-        snapshot: { revision: revision.revision, updatedAt: createdAt, ...changes },
+        snapshot: { revision: revision.revision, updatedAt: createdAt, ...changes, currentHoldIds },
       });
     }
     previous = revision;
+  }
+  // Replays and unchanged snapshots share the last emitted occurrence.
+  for (const item of state.items) {
+    if (item.kind === "hold") latestHold.get(itemValue(item))?.add(item.id);
   }
   return updates.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }

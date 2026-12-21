@@ -1,3 +1,4 @@
+import { quietUpdates } from "./quietUpdates";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -162,4 +163,47 @@ it("uses live decision order for older updates and retires closed actions", asyn
   await act(() => history.props.onClick());
   expect(renderer.root.findAllByType("details")).toHaveLength(1);
   expect(history.props["aria-expanded"]).toBe(true);
+});
+
+it.each([
+  [at, ["On hold"]],
+  ["2026-12-20T01:00:00Z", ["Previous hold", "On hold"]],
+  [null, ["Previous hold"]],
+] as const)("labels only the current hold after reloading %s", async (updatedAt, labels) => {
+  const hold = {
+    id: "x",
+    projectId: "p",
+    statusId: "x",
+    kind: "hold",
+    text: "Preview",
+    updatedAt: at,
+  };
+  const initial = { ...state, decisions: [], items: [hold] };
+  const empty = { ...initial, revision: 2, items: [] };
+  const current = structuredClone({
+    ...initial,
+    revision: 3,
+    history: [initial, empty],
+    items: updatedAt ? [{ ...hold, updatedAt }] : [],
+  });
+  await act(() => {
+    renderer = create(
+      <>
+        {quietUpdates(current).map(({ id, snapshot }) => (
+          <QuietThread
+            key={id}
+            state={current}
+            snapshot={snapshot}
+            conversation={false}
+            openDecision={() => {}}
+          />
+        ))}
+      </>,
+    );
+  });
+  expect(
+    renderer.root
+      .findAllByType("article")
+      .map((article) => article.findByType("p").findByType("span").children[0]),
+  ).toEqual(labels);
 });
