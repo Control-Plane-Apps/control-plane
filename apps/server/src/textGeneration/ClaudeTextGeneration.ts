@@ -1,3 +1,9 @@
+import {
+  answerError,
+  answerInstructions,
+  answerPrompt,
+  type CoordinatorAnswerInput,
+} from "./CoordinatorAnswer.ts";
 import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 /**
  * ClaudeTextGeneration – Text generation layer using the Claude CLI.
@@ -123,27 +129,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       ),
     );
 
-  /**
-   * Spawn the Claude CLI with structured JSON output and return the parsed,
-   * schema-validated result.
-   */
-  const runClaudeJson = Effect.fn("runClaudeJson")(function* <S extends Schema.Top>({
-    operation,
-    cwd,
-    prompt,
-    outputSchemaJson,
-    modelSelection,
-  }: {
-    operation:
-      | "generateCommitMessage"
-      | "generatePrContent"
-      | "generateBranchName"
-      | "generateThreadTitle";
-    cwd: string;
-    prompt: string;
-    outputSchemaJson: S;
-    modelSelection: ModelSelection;
-  }): Effect.fn.Return<S["Type"], TextGenerationError, S["DecodingServices"]> {
+  const resolveEnvironment = Effect.fnUntraced(function* (
+    operation: string,
+    modelSelection: ModelSelection,
+  ) {
     let claudeEnvironment = defaultEnvironment;
     if (claudeSettings.accounts?.length) {
       if (Option.isNone(server))
@@ -179,7 +168,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           new TextGenerationError({ operation, detail: "Could not read Claude plan choice." }),
       });
       const account = claudeSettings.accounts.find((entry) => entry.id === selected);
-      if (selected && !account)
+      if ((selected || operation === "generateCoordinatorAnswer") && !account)
         return yield* new TextGenerationError({
           operation,
           detail: "Selected Claude account is unavailable.",
@@ -190,6 +179,142 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           environment,
         ).pipe(Effect.provideService(Path.Path, path));
     }
+    return claudeEnvironment;
+  });
+
+  const generateCoordinatorAnswer = Effect.fn("ClaudeTextGeneration.generateCoordinatorAnswer")(
+    function* (input: CoordinatorAnswerInput) {
+      const prompt = yield* answerPrompt(input);
+      const source = yield* resolveEnvironment("generateCoordinatorAnswer", input.modelSelection);
+      if (
+        source.ANTHROPIC_API_KEY ||
+        source.ANTHROPIC_AUTH_TOKEN ||
+        source.CLAUDE_CODE_OAUTH_TOKEN ||
+        source.ANTHROPIC_BASE_URL ||
+        source.CLAUDE_CODE_USE_BEDROCK ||
+        source.CLAUDE_CODE_USE_VERTEX ||
+        source.CLAUDE_CODE_USE_FOUNDRY ||
+        claudeSettings.launchArgs.trim()
+      ) {
+        return yield* answerError(
+          "Cannot isolate this Claude configuration without changing account.",
+        );
+      }
+      const env = {
+        HOME: source.HOME,
+        PATH: source.PATH,
+        CLAUDE_CONFIG_DIR: source.CLAUDE_CONFIG_DIR,
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+        CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+      };
+      const catalog = yield* scopedModelCatalog;
+      const model = resolveClaudeCatalogApiModelId(catalog, input.modelSelection);
+      const effort = normalizeClaudeCatalogEffort(
+        catalog,
+        resolveClaudeCatalogEffort(
+          catalog,
+          input.modelSelection.model,
+          getModelSelectionStringOptionValue(input.modelSelection, "effort"),
+        ),
+        input.modelSelection.model,
+      );
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-answer-" });
+      const command = yield* resolveSpawnCommand(
+        claudeSettings.binaryPath || "claude",
+        [
+          "-p",
+          "--model",
+          model,
+          ...(effort ? ["--effort", effort] : []),
+          "--output-format",
+          "json",
+          "--no-session-persistence",
+          "--setting-sources",
+          "",
+          "--settings",
+          '{"disableAllHooks":true}',
+          "--system-prompt",
+          answerInstructions,
+          "--tools",
+          "",
+          "--disable-slash-commands",
+          "--strict-mcp-config",
+          "--permission-mode",
+          "dontAsk",
+        ],
+        { env },
+      );
+      if (command.shell) return yield* answerError("Claude requires a direct executable.");
+      const child = yield* commandSpawner.spawn(
+        ChildProcess.make(command.command, command.args, {
+          cwd,
+          env,
+          extendEnv: false,
+          shell: false,
+          stdin: { stream: Stream.encodeText(Stream.make(prompt)) },
+          stderr: "ignore",
+        }),
+      );
+      const [code, stdout] = yield* Effect.all(
+        [
+          child.exitCode,
+          child.stdout.pipe(
+            Stream.decodeText(),
+            Stream.runFoldEffect(
+              () => "",
+              (text, chunk) =>
+                text.length + chunk.length > 128_000
+                  ? Effect.fail(answerError("Claude response exceeds the limit."))
+                  : Effect.succeed(text + chunk),
+            ),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (code !== 0) return yield* answerError("Claude could not produce an isolated answer.");
+      const response = yield* Schema.decodeEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            type: Schema.Literal("result"),
+            subtype: Schema.Literal("success"),
+            is_error: Schema.Literal(false),
+            result: Schema.String,
+          }),
+        ),
+      )(stdout);
+      return response.result;
+    },
+    Effect.scoped,
+    Effect.timeout("90 seconds"),
+    Effect.mapError((error) =>
+      error instanceof TextGenerationError
+        ? error
+        : answerError("Claude isolated generation timed out, failed or returned invalid output."),
+    ),
+  );
+
+  /**
+   * Spawn the Claude CLI with structured JSON output and return the parsed,
+   * schema-validated result.
+   */
+  const runClaudeJson = Effect.fn("runClaudeJson")(function* <S extends Schema.Top>({
+    operation,
+    cwd,
+    prompt,
+    outputSchemaJson,
+    modelSelection,
+  }: {
+    operation:
+      | "generateCommitMessage"
+      | "generatePrContent"
+      | "generateBranchName"
+      | "generateThreadTitle";
+    cwd: string;
+    prompt: string;
+    outputSchemaJson: S;
+    modelSelection: ModelSelection;
+  }): Effect.fn.Return<S["Type"], TextGenerationError, S["DecodingServices"]> {
+    const claudeEnvironment = yield* resolveEnvironment(operation, modelSelection);
     const catalog = yield* scopedModelCatalog;
     const resolvedModelSelection = {
       ...modelSelection,
@@ -463,6 +588,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     });
 
   return {
+    generateCoordinatorAnswer,
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

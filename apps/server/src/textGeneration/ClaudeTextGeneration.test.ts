@@ -260,6 +260,58 @@ function withFakeClaudeEnv<A, E, R>(
 }
 
 it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
+  it.effect("answers in an isolated process with only the selected account and supplied text", () =>
+    Effect.gen(function* () {
+      if (yield* isHostWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "answer-fixture-" });
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "answer-fixture",
+        source: `
+          import { readFileSync } from "node:fs";
+          import assert from "node:assert/strict";
+          import { dirname } from "node:path";
+          const args = process.argv.slice(2);
+          const option = name => args[args.indexOf(name) + 1];
+          assert.equal(process.env.CLAUDE_CONFIG_DIR, dirname(process.argv[1]));
+          assert.notEqual(process.cwd(), process.env.CLAUDE_CONFIG_DIR);
+          assert.equal(process.env.CP_MCP_BEARER_TOKEN, undefined);
+          assert.equal(process.env.CLAUDE_CODE_SESSION_ID, undefined);
+          assert.equal(option("--model"), "claude-test");
+          assert.equal(option("--tools"), "");
+          assert.equal(option("--setting-sources"), "");
+          assert.equal(JSON.parse(option("--settings")).disableAllHooks, true);
+          for (const flag of ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]) {
+            assert(args.includes(flag));
+          }
+          assert(!args.includes("--resume"));
+          assert.equal(JSON.parse(readFileSync(0, "utf8")).question, "What passed?");
+          console.log(JSON.stringify({
+            type: "result", subtype: "success", is_error: false, result: "The build passed."
+          }));
+        `,
+      });
+      const service = yield* makeClaudeTextGeneration(
+        decodeClaudeSettings({ binaryPath, homePath: dir }),
+        {
+          PATH: process.env.PATH,
+          HOME: dir,
+          CLAUDE_CODE_SESSION_ID: "unrelated",
+          CP_MCP_BEARER_TOKEN: "fixture",
+        },
+      );
+      const answer = yield* service.generateCoordinatorAnswer({
+        modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-test"),
+        frozenPublication: "Building.",
+        verifiedContext: "Build passed.",
+        recentDiscussion: [],
+        question: "What passed?",
+      });
+      expect(answer).toBe("The build passed.");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("forwards Claude thinking settings without passing unsupported effort", () =>
     withFakeClaudeEnv(
       {

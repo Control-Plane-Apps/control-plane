@@ -160,6 +160,26 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
+  it.effect("refuses Astra without invoking the tool-capable exec path", () =>
+    Effect.gen(function* () {
+      const service = yield* makeCodexTextGeneration(
+        decodeCodexSettings({ binaryPath: "/missing/fixture-codex" }),
+        {},
+        Effect.die("Must not resolve a fallback model"),
+      );
+      const error = yield* Effect.flip(
+        service.generateCoordinatorAnswer({
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.3-astra"),
+          frozenPublication: "Build started.",
+          verifiedContext: "Build passed.",
+          recentDiscussion: [],
+          question: "Did it pass?",
+        }),
+      );
+      expect(error.detail).toContain("cannot disable all built-in tools");
+    }),
+  );
+
   for (const selectedModel of ["gpt-5.6-luna", "openai.gpt-5.6-luna"]) {
     it.effect(`dispatches the qualified live model for ${selectedModel}`, () =>
       withFakeCodexEnv(
