@@ -318,6 +318,56 @@ export function remoteResultText(input: {
   return reply?.text ?? null;
 }
 
+/** Only an explicit pre-dispatch receipt can override a nonterminal shell.
+ * A previous turn, a later message or a second failure can make the window ambiguous. */
+export function assignedStartRefusal(record: RemoteAgentRecord, thread: OrchestrationThread) {
+  const request = record.inFlight;
+  const original = thread.messages.at(-1);
+  if (
+    !request ||
+    !record.requiredModel ||
+    request.answers?.length ||
+    request.quarantined ||
+    request.answeredPeerMessageId ||
+    request.suppressed ||
+    request.noResult ||
+    thread.session?.activeTurnId ||
+    thread.session?.status === "running" ||
+    (thread.latestTurn?.turnId ?? null) !== request.baselineTurnId ||
+    thread.latestTurn?.state === "running" ||
+    original?.id !== request.messageId ||
+    original.role !== "user" ||
+    original.turnId ||
+    original.source?.kind !== "agent" ||
+    original.source.answerTurnId ||
+    original.source.threadId !== request.replyTo ||
+    original.source.requiredModel !== record.requiredModel ||
+    (original.source.replyTo !== undefined && original.source.replyTo !== request.replyTo) ||
+    thread.messages.filter((m) => m.id === request.messageId).length !== 1
+  )
+    return null;
+  const failures = thread.activities.filter(
+    (a) =>
+      a.kind === "provider.turn.start.failed" &&
+      (a.payload as { requestId?: unknown } | null)?.requestId === request.messageId,
+  );
+  const failure = failures[0];
+  if (failures.length !== 1 || !failure || failure.turnId !== null) return null;
+  const payload = failure.payload as {
+    refusedBeforeSend?: unknown;
+    resultDelivery?: unknown;
+    deliveryHeld?: unknown;
+    detail?: unknown;
+  };
+  return payload.refusedBeforeSend === true &&
+    payload.resultDelivery === undefined &&
+    payload.deliveryHeld === undefined &&
+    typeof payload.detail === "string" &&
+    payload.detail.trim()
+    ? payload.detail
+    : null;
+}
+
 /** The detail the peer recorded when the provider could not start the request's turn. */
 export function remoteStartFailureDetail(input: {
   readonly activities: ReadonlyArray<{ readonly kind: string; readonly payload: unknown }>;

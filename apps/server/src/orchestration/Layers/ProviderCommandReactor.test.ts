@@ -72,6 +72,7 @@ import { deriveServerPaths, ServerConfig } from "../../config.ts";
 import { TextGenerationError } from "@cp/contracts";
 import {
   ProviderAdapterRequestError,
+  ProviderValidationError,
   ProviderWorkspaceMissingError,
   type ProviderServiceError,
 } from "../../provider/Errors.ts";
@@ -4702,6 +4703,7 @@ describe("ProviderCommandReactor", () => {
       readonly text: string;
       readonly modelSelection?: ModelSelection;
       readonly messageId?: MessageId;
+      readonly requiredModel?: string;
     },
   ) =>
     Effect.runPromise(
@@ -4711,6 +4713,15 @@ describe("ProviderCommandReactor", () => {
         threadId: ThreadId.make("thread-1"),
         message: {
           messageId: input.messageId ?? asMessageId(`user-message-${input.id}`),
+          ...(input.requiredModel
+            ? {
+                source: {
+                  kind: "agent" as const,
+                  threadId: ThreadId.make("manager"),
+                  requiredModel: input.requiredModel,
+                },
+              }
+            : {}),
           role: "user",
           text: input.text,
           attachments: [],
@@ -4721,6 +4732,57 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
+  it.each(["model", "startup", "transport"])(
+    "records definitive assignment failures before send (%s)",
+    async (scenario) => {
+      const receipt = Promise.withResolvers<void>();
+      const harness = await createHarness({
+        ...(scenario === "startup"
+          ? {
+              startSessionEffect: () =>
+                Effect.fail(
+                  new ProviderWorkspaceMissingError({
+                    threadId: ThreadId.make("thread-1"),
+                    cwd: "/missing/worktree",
+                  }),
+                ),
+            }
+          : {}),
+        afterStartFailure: () => Effect.sync(() => receipt.resolve()),
+      });
+      harness.sendTurn.mockImplementationOnce(
+        () =>
+          Effect.fail(
+            scenario === "model"
+              ? new ProviderValidationError({
+                  operation: "ProviderService.sendTurn",
+                  issue: "unknown model",
+                  modelRefusedBeforeSend: true,
+                })
+              : new ProviderAdapterRequestError({
+                  provider: "claudeAgent",
+                  method: "turn/start",
+                  detail: "transport lost",
+                }),
+          ) as never,
+      );
+      await dispatchUserTurn(harness, {
+        id: "assigned",
+        text: "work",
+        requiredModel: "claude-opus-5-6",
+        modelSelection: claudeSelection,
+      });
+      await receipt.promise;
+      const failure = (await readThread(harness))?.activities.find(
+        (a) => a.kind === "provider.turn.start.failed",
+      );
+      expect(failure?.payload).toMatchObject({ requestId: "user-message-assigned" });
+      if (scenario === "transport")
+        expect(failure?.payload).not.toHaveProperty("refusedBeforeSend");
+      else expect(failure?.payload).toMatchObject({ refusedBeforeSend: true });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(scenario === "startup" ? 0 : 1);
+    },
+  );
   it("records a user steer only after the provider accepts it on the same turn", async () => {
     const harness = await createHarness();
     const threadId = ThreadId.make("thread-1");

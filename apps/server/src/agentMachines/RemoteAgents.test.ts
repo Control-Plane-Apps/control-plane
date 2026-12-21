@@ -1156,6 +1156,25 @@ describe("RemoteAgents.find, list", () => {
 });
 
 describe("RemoteAgents.read", () => {
+  it.effect("reports a collected refusal only for the matching latest request", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      peer.threads.set("remote-1", makePeerThread("remote-1"));
+      peer.details.set("remote-1", {
+        messages: [{ id: "m1", role: "user", text: "Work", streaming: false }] as never,
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          for (const id of ["m1", "old"]) {
+            const read = yield* remote.read(makeRecord({ failedStartRequestId: id }), 1);
+            expect(read.turns[0]?.state).toBe(id === "m1" ? "failed" : "queued");
+            expect(read.phase).toBe(id === "m1" ? "failed" : "idle");
+          }
+        }),
+      );
+    }),
+  );
   it.effect("maps the peer's messages to requests and results", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();

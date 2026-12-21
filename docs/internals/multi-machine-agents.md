@@ -261,7 +261,17 @@ the message queued under the original command ID for reconciliation.
 
 **RemoteAgentBridge.** One poll per machine with open records (every 3 seconds, jittered), reading
 the shell snapshot, which carries each thread's `latestTurn`, `session`, pending flags and
-`latestUserMessageAt`. Thread detail is fetched only when a record's state changes or for a read.
+`latestUserMessageAt`. For model-bound requests without a new turn, the bridge also checks
+the newest detail page for an explicit failure before dispatch. A session can return to
+`starting` after that failure. Only a matching request, sender, placement and model with
+no conflicting turn evidence can close the request. A transport error leaves delivery unknown.
+
+For assigned Claude Opus 5.6, the adapter checks the first-party query's summary model
+before dispatch and again when its input iterator requests the message. Control Plane binds
+the query to the selected instance, thread, explicit session and dispatch generation. A
+resume needs fresh proof. The last check covers Control Plane's handoff only. Main-loop
+assistant output confirms the actual model separately. Missing or conflicting evidence
+after handoff fails the turn without reporting a pre-send refusal or replaying it.
 
 - **A request is done** (`judgeRequest`) when the session is not busy and either
   (a) the peer's `latestTurn` differs from the `baselineTurnId` recorded before the send and is

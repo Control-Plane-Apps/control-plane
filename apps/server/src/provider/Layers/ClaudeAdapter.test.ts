@@ -47,7 +47,20 @@ import {
   SYNTHETIC_CLAUDE_STANDARD_MODEL,
   SYNTHETIC_CLAUDE_THINKING_MODEL,
 } from "../ClaudeModelCatalog.testFixtures.ts";
-import { ProviderAdapterProcessError, ProviderAdapterValidationError } from "../Errors.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
+import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
+import { ProviderService } from "../Services/ProviderService.ts";
+import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
+import { NoOpProviderEventLoggers, ProviderEventLoggers } from "./ProviderEventLoggers.ts";
+import { makeProviderServiceLive } from "./ProviderService.ts";
+import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
+import {
+  ProviderValidationError,
+  ProviderAdapterProcessError,
+  ProviderAdapterValidationError,
+} from "../Errors.ts";
 import type { ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import type { ClaudeScopedLimitNames } from "./claudeUsageLimits.ts";
 import { makeClaudeAdapter, type ClaudeAdapterLiveOptions } from "./ClaudeAdapter.ts";
@@ -108,6 +121,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     }
   }
 
+  getContextUsage?: (opts: { detail: "summary" }) => Promise<{ model: string }>;
   initializationResult = (): Promise<unknown> => Promise.resolve({});
 
   readonly setModel = async (model?: string): Promise<void> => {
@@ -371,6 +385,306 @@ const sendCompletedClaudeTurn = (
   });
 
 describe("ClaudeAdapterLive", () => {
+  const opus = "claude-opus-5-6";
+  const assignedSession = {
+    threadId: THREAD_ID,
+    provider: ProviderDriverKind.make("claudeAgent"),
+    runtimeMode: "full-access" as const,
+    modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), opus),
+  };
+  const assignedPrompt = { threadId: THREAD_ID, input: "assignment", attachments: [] };
+
+  it.effect.each(["Office-1", "Office-2", "late refusal"] as const)(
+    "routes pinned Opus through ProviderService and the Claude SDK iterator: %s",
+    (scenario) => {
+      const harness = makeHarness();
+      let reads = 0;
+      harness.query.initializationResult = async () => ({ account: { apiProvider: "firstParty" } });
+      harness.query.getContextUsage = async () => ({
+        model: ++reads === 3 && scenario === "late refusal" ? "other" : opus,
+      });
+      const registry = Layer.effect(
+        ProviderAdapterRegistry,
+        Effect.map(ClaudeAdapter, (adapter) =>
+          makeAdapterRegistryMock({ [assignedSession.provider]: adapter }),
+        ),
+      );
+      const service = makeProviderServiceLive().pipe(
+        Layer.provide(registry),
+        Layer.provide(
+          ProviderSessionDirectoryLive.pipe(
+            Layer.provide(ProviderSessionRuntime.layer),
+            Layer.provide(SqlitePersistenceMemory),
+          ),
+        ),
+        Layer.provide(AnalyticsService.layerTest),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+        Layer.provide(harness.layer),
+      );
+      return Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = ThreadId.make("assigned-" + scenario);
+        const instance = assignedSession.modelSelection.instanceId;
+        yield* provider.startSession(threadId, {
+          ...assignedSession,
+          threadId,
+          providerInstanceId: instance,
+          ...(scenario === "Office-2"
+            ? { resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID } }
+            : {}),
+        });
+        const query = harness.getLastCreateQueryInput()!;
+        const first = readFirstPromptMessage(query);
+        const send = provider.sendTurn(
+          { ...assignedPrompt, threadId, modelSelection: assignedSession.modelSelection },
+          { requiredModel: opus, phaseAuthorized: Effect.succeed(true) },
+        );
+        if (scenario === "late refusal") {
+          const failure = yield* Effect.flip(send);
+          assert.instanceOf(failure, ProviderValidationError);
+          assert.equal(failure.modelRefusedBeforeSend, true);
+          yield* provider.sendTurn({ ...assignedPrompt, threadId, input: "ordinary" });
+          assert.deepEqual((yield* Effect.promise(() => first))?.message.content, [
+            { type: "text", text: "ordinary" },
+          ]);
+          return;
+        }
+        const turn = yield* send;
+        const message = yield* Effect.promise(() => first);
+        assert.equal(String(message?.uuid), String(turn.turnId));
+        assert.equal(
+          message?.session_id,
+          scenario === "Office-2" ? CLAUDE_ORIGINAL_SESSION_ID : query.options.sessionId,
+        );
+        assert.equal(reads, 3);
+        // A clarification has an independent target even if the model matches.
+        const answer = readFirstPromptText(query);
+        const steered = yield* provider.sendTurn(
+          { ...assignedPrompt, threadId, input: "answer" },
+          { expectedTurnId: turn.turnId, requiredModel: opus },
+        );
+        assert.equal(steered.turnId, turn.turnId);
+        assert.equal(yield* Effect.promise(() => answer), "answer");
+      }).pipe(Effect.provide(service));
+    },
+  );
+
+  it.effect.each(["match", "wrong model", "wrong session", "missing"] as const)(
+    "checks assigned Claude output after SDK handoff: %s",
+    (scenario) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events = yield* Stream.takeUntil(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runCollect, Effect.forkChild);
+        harness.query.initializationResult = async () => ({
+          account: { apiProvider: "firstParty" },
+        });
+        harness.query.getContextUsage = async ({ detail }) => {
+          assert.equal(detail, "summary");
+          return { model: opus };
+        };
+        yield* adapter.startSession(assignedSession);
+        const query = harness.getLastCreateQueryInput()!;
+        assert.equal(query.options.model, opus);
+        assert.equal(query.options.fallbackModel, undefined);
+        const session = query.options.sessionId;
+        assert.ok(session);
+        const confirmation = yield* adapter.confirmedModel!(THREAD_ID);
+        assert.ok(typeof confirmation === "object");
+        assert.equal(confirmation.model, opus);
+        const iterator = query.prompt[Symbol.asyncIterator]();
+        const first = iterator.next();
+        const turn = yield* adapter.sendTurn(
+          assignedPrompt,
+          Effect.sync(confirmation.isCurrent),
+          opus,
+        );
+        const sent = yield* Effect.promise(() => first);
+        assert.equal(sent.value.session_id, session);
+        assert.equal(sent.value.uuid, turn.turnId);
+        const next = iterator.next();
+        const steer = yield* adapter.sendTurn(
+          { ...assignedPrompt, input: "steer" },
+          Effect.succeed(true),
+          opus,
+        );
+        assert.equal(steer.turnId, turn.turnId);
+        assert.equal((yield* Effect.promise(() => next)).value.session_id, session);
+        if (scenario !== "missing")
+          harness.query.emit({
+            type: "assistant",
+            session_id: scenario === "wrong session" ? "other" : session,
+            uuid: "response",
+            parent_tool_use_id: null,
+            message: {
+              id: "answer",
+              model: scenario === "wrong model" ? "other" : opus,
+              content: [{ type: "text", text: "answer" }],
+            },
+          } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          session_id: session,
+          uuid: "end",
+        } as unknown as SDKMessage);
+        const all = Array.from(yield* Fiber.join(events));
+        assert.equal(all.filter((event) => event.type === "turn.started").length, 1);
+        const end = all.find((event) => event.type === "turn.completed");
+        assert.equal(end?.payload.state, scenario === "match" ? "completed" : "failed");
+        assert.equal(confirmation.isCurrent(), false);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect.each([
+    "unknown provider",
+    "changed model",
+    "revoked",
+    "stop",
+    "closure",
+    "replacement",
+    "switch",
+  ] as const)("discards stale assigned input before SDK consumption: %s", (scenario) => {
+    const harness = makeHarness({ getSessionMessages: async () => [] });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      let reads = 0;
+      const checking = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      harness.query.initializationResult = async () => ({
+        account: { apiProvider: scenario === "unknown provider" ? "bedrock" : "firstParty" },
+      });
+      harness.query.getContextUsage = async () => {
+        if (++reads === 2) {
+          checking.resolve();
+          await release.promise;
+        }
+        return { model: reads === 2 && scenario === "changed model" ? "other" : opus };
+      };
+      yield* adapter.startSession(assignedSession);
+      const query = harness.getLastCreateQueryInput()!;
+      if (scenario === "switch") {
+        yield* adapter.sendTurn({
+          ...assignedPrompt,
+          modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), "other"),
+        });
+        assert.equal(yield* adapter.confirmedModel!(THREAD_ID), undefined);
+        return;
+      }
+      const prompt = readFirstPromptText(query);
+      const failure = yield* Effect.flip(
+        adapter.sendTurn(assignedPrompt, Effect.succeed(scenario !== "revoked"), opus),
+      ).pipe(Effect.forkChild);
+      if (scenario !== "unknown provider") {
+        yield* Effect.promise(() => checking.promise);
+        if (scenario === "stop") yield* adapter.stopSession(THREAD_ID);
+        if (scenario === "closure") harness.query.finish();
+        if (scenario === "replacement")
+          yield* adapter.startSession({
+            ...assignedSession,
+            resumeCursor: { resume: query.options.sessionId },
+          });
+        if (scenario === "closure") yield* Fiber.join(failure);
+        release.resolve();
+      }
+      const error = yield* Fiber.join(failure);
+      assert.instanceOf(error, ProviderAdapterValidationError);
+      assert.equal(error.modelRefusedBeforeSend, true);
+      if (scenario === "stop" || scenario === "replacement" || scenario === "closure") {
+        assert.equal(yield* Effect.promise(() => prompt), undefined);
+      } else {
+        assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
+        yield* adapter.sendTurn({ ...assignedPrompt, input: "ordinary" });
+        assert.equal(yield* Effect.promise(() => prompt), "ordinary");
+      }
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect.each(["--fallback-model other", "--session-id other", "--model other"])(
+    "refuses conflicting Claude launch options despite a matching readback: %s",
+    (launchArgs) => {
+      const harness = makeHarness({ claudeConfig: { launchArgs } });
+      harness.query.initializationResult = async () => ({ account: { apiProvider: "firstParty" } });
+      harness.query.getContextUsage = async () => ({ model: opus });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession(assignedSession);
+        assert.equal(yield* adapter.confirmedModel!(THREAD_ID), undefined);
+        const failure = yield* Effect.flip(adapter.sendTurn(assignedPrompt, undefined, opus));
+        assert.instanceOf(failure, ProviderAdapterValidationError);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect("does not turn a queued clarification into a new Claude turn", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession(assignedSession);
+      const query = harness.getLastCreateQueryInput()!;
+      yield* adapter.sendTurn(assignedPrompt);
+      yield* Effect.promise(() => readFirstPromptText(query));
+      const answer = readFirstPromptText(query);
+      const checking = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<boolean>();
+      const before = Effect.andThen(Deferred.succeed(checking, undefined), Deferred.await(resume));
+      const failed = yield* Effect.flip(
+        adapter.sendTurn({ ...assignedPrompt, input: "stale answer" }, before),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(checking);
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: query.options.sessionId,
+        uuid: "done",
+      } as unknown as SDKMessage);
+      yield* Stream.filter(adapter.streamEvents, (e) => e.type === "turn.completed").pipe(
+        Stream.runHead,
+      );
+      yield* Deferred.succeed(resume, true);
+      assert.instanceOf(yield* Fiber.join(failed), ProviderAdapterValidationError);
+      yield* adapter.sendTurn({ ...assignedPrompt, input: "new turn" });
+      assert.equal(yield* Effect.promise(() => answer), "new turn");
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("refuses required Claude models before queuing any SDK input", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const model = "claude-opus-5-6";
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), model),
+        runtimeMode: "full-access",
+      });
+      for (const required of [model, "changed-model"]) {
+        const failure = yield* Effect.flip(
+          adapter.sendTurn(
+            { threadId: THREAD_ID, input: "blocked", attachments: [] },
+            undefined,
+            required,
+          ),
+        );
+        assert.instanceOf(failure, ProviderAdapterValidationError);
+      }
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "ordinary", attachments: [] });
+      assert.equal(
+        yield* Effect.promise(() => readFirstPromptText(harness.getLastCreateQueryInput())),
+        "ordinary",
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
   it.effect("returns validation error for non-claude provider on startSession", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

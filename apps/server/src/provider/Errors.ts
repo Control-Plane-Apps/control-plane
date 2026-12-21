@@ -8,6 +8,7 @@ import type { CheckpointServiceError } from "../checkpointing/Errors.ts";
 export class ProviderAdapterValidationError extends Schema.TaggedError<ProviderAdapterValidationError>()(
   "ProviderAdapterValidationError",
   {
+    modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
     provider: Schema.String,
     operation: Schema.String,
     issue: Schema.String,
@@ -107,6 +108,7 @@ export class ProviderWorkspaceMissingError extends Schema.TaggedError<ProviderWo
 export class ProviderValidationError extends Schema.TaggedError<ProviderValidationError>()(
   "ProviderValidationError",
   {
+    modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
     operation: Schema.String,
     issue: Schema.String,
     cause: Schema.optional(Schema.Defect()),

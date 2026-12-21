@@ -59,6 +59,7 @@ import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "./RemoteAgents.ts";
 import {
+  assignedStartRefusal,
   isThreadBusy,
   judgeRequest,
   remotePhase,
@@ -116,6 +117,7 @@ const samePlacement = (a: RemoteAgentRecord, b: RemoteAgentRecord) =>
   a.creatorThreadId === b.creatorThreadId &&
   a.createdAt === b.createdAt &&
   peerCreatedAt(a) === peerCreatedAt(b) &&
+  a.requiredModel === b.requiredModel &&
   a.manager === b.manager;
 
 export const makeRemoteAgentBridge = Effect.gen(function* () {
@@ -545,6 +547,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     record: RemoteAgentRecord,
     view: OrchestrationThreadShell,
     verdict: Extract<ReturnType<typeof judgeRequest>, { kind: "done" }>,
+    refusalDetail?: OrchestrationThreadDetailSnapshot,
   ) {
     const request = record.inFlight;
     if (request === null) return;
@@ -595,7 +598,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         thread.createdAt === view.createdAt &&
         thread.deletedAt === null &&
         thread.archivedAt === null;
-      let detail = yield* read(cursor ? 16 : 2);
+      let detail = refusalDetail ? Option.some(refusalDetail) : yield* read(cursor ? 16 : 2);
       if (Option.isSome(detail) && !matchesView(detail.value.thread)) return;
       // A busy peer may have moved beyond the two-turn window. Widen once
       // only when the peer actually advertises older history.
@@ -790,6 +793,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         latest.handoff ||
         latest.inFlight?.messageId !== request.messageId ||
         (unverified && !latest.inFlight.quarantined) ||
+        latest.inFlight.baselineTurnId !== request.baselineTurnId ||
         latest.inFlight.suppressed ||
         latest.inFlight.replyTo !== request.replyTo ||
         latest.inFlight.noResult ||
@@ -1196,26 +1200,75 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       // finishRequest; it must not read as "stale", which every client shows as Offline.
       yield* setPhase(
         record,
-        remotePhase({
-          thread,
-          reachable: true,
-          requestPending: verdict !== null && verdict.kind === "waiting",
-        }),
+        !request &&
+          record.failedStartRequestId &&
+          record.lastPhase === "failed" &&
+          record.lastActivityAt === thread.updatedAt
+          ? "failed"
+          : remotePhase({
+              thread,
+              reachable: true,
+              requestPending: verdict !== null && verdict.kind === "waiting",
+            }),
         thread.updatedAt,
       );
-      if (verdict?.kind === "done") {
+      // Session events can overwrite the error with "starting". Probe just
+      // the newest page for assigned requests without a provider turn.
+      const probe =
+        verdict?.kind === "waiting" &&
+        record.requiredModel &&
+        request &&
+        !request.suppressed &&
+        !request.noResult &&
+        !request.quarantined &&
+        !thread.hasPendingApprovals &&
+        !thread.hasPendingUserInput &&
+        !thread.session?.activeTurnId &&
+        thread.session?.status !== "running" &&
+        (thread.latestTurn?.turnId ?? null) === request.baselineTurnId;
+      if (verdict?.kind === "done" || probe) {
         const deferredDelivery = yield* withRemoteAgentLock(
           record.threadId,
           Effect.gen(function* () {
             const current = Option.getOrNull(yield* store.get(record.threadId));
             if (
-              current &&
-              samePlacement(current, record) &&
-              !current.handoff &&
-              !current.stoppingAt &&
-              current.inFlight?.messageId === request?.messageId
+              !current ||
+              !request ||
+              !samePlacement(current, record) ||
+              current.handoff ||
+              current.stoppingAt ||
+              current.inFlight?.messageId !== request.messageId ||
+              current.inFlight.replyTo !== request.replyTo ||
+              current.inFlight.baselineTurnId !== request.baselineTurnId
+            )
+              return;
+            if (
+              verdict?.kind === "done" &&
+              (!verdict.startFailure ||
+                !current.requiredModel ||
+                current.inFlight.suppressed ||
+                current.inFlight.noResult)
             )
               return yield* finishRequest(current, thread, verdict);
+            const detail = Option.getOrNull(
+              yield* machines
+                .thread(current.machineId, current.threadId, 2)
+                .pipe(Effect.orElseSucceed(() => Option.none())),
+            );
+            if (!detail || detail.page?.agentTurns?.some((t) => t.requestId === request.messageId))
+              return;
+            const refusal = assignedStartRefusal(current, detail.thread);
+            if (!refusal) return;
+            return yield* finishRequest(
+              current,
+              thread,
+              {
+                kind: "done",
+                startFailure: true,
+                outcome: { kind: "failed-to-start", detail: refusal },
+              },
+              detail,
+            );
           }),
         );
         if (deferredDelivery) yield* deferredDelivery;

@@ -1801,21 +1801,32 @@ const make = Effect.gen(function* () {
       if (Option.isNone(detail)) return yield* lostError(record);
       const thread = detail.value.thread;
       const view = viewOf(thread);
+      const failedStart =
+        record.failedStartRequestId !== undefined &&
+        !record.inFlight &&
+        thread.id === record.threadId &&
+        thread.projectId === record.peerProjectId &&
+        thread.createdAt === (record.peerCreatedAt ?? record.createdAt) &&
+        thread.messages.at(-1)?.id === record.failedStartRequestId &&
+        !thread.session?.activeTurnId &&
+        thread.session?.status !== "running";
       const waiting =
         record.lastPhase === "waiting_for_approval" || record.lastPhase === "waiting_for_input";
       return {
-        phase: waiting
-          ? record.lastPhase
-          : remotePhase({
-              thread: view,
-              reachable: true,
-              requestPending:
-                record.inFlight !== null &&
-                view.latestTurn?.turnId === record.inFlight.baselineTurnId,
-            }),
+        phase: failedStart
+          ? "failed"
+          : waiting
+            ? record.lastPhase
+            : remotePhase({
+                thread: view,
+                reachable: true,
+                requestPending:
+                  record.inFlight !== null &&
+                  view.latestTurn?.turnId === record.inFlight.baselineTurnId,
+              }),
         turns: remoteReadTurns({
           messages: thread.messages,
-          latestTurnState: thread.latestTurn?.state ?? null,
+          latestTurnState: failedStart ? "error" : (thread.latestTurn?.state ?? null),
           limit: turns,
         }),
       };

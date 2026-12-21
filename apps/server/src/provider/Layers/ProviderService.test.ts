@@ -3083,7 +3083,11 @@ routing.layer("ProviderServiceLive routing", (it) => {
         routing.codex.sendTurn.mockClear();
         const send = provider.sendTurn({ threadId, input: "work" }, { requiredModel: "required" });
         if (actual === "required") yield* send;
-        else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
+        else {
+          const failure = yield* Effect.flip(send);
+          assert.instanceOf(failure, ProviderValidationError);
+          assert.equal(failure.modelRefusedBeforeSend, true);
+        }
         assert.equal(routing.codex.sendTurn.mock.calls.length, actual === "required" ? 1 : 0);
       }),
   );
