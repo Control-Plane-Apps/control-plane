@@ -43,7 +43,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";

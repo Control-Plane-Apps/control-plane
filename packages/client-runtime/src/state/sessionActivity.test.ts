@@ -1,4 +1,4 @@
-import { TurnId } from "@t3tools/contracts";
+import { TurnId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { sessionActivityLabel } from "./sessionActivity.ts";
 

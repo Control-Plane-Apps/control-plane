@@ -1,6 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
-import type { RemoteAgentRecord, ThreadPullRequestSnapshot } from "@t3tools/contracts";
-import { quietProgressLine } from "@t3tools/contracts";
+import type { RemoteAgentRecord, ThreadPullRequestSnapshot } from "@cp/contracts";
+import { quietProgressLine } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import type { AgentProgressRow } from "./agentProgress.ts";
 import { deployProgress, type ProgressInput } from "./deployProgress.ts";

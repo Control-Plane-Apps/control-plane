@@ -1,10 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - compare the canonical roots owned by registered Projects.
 import * as NodeChildProcess from "node:child_process";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";

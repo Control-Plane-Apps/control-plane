@@ -14,7 +14,7 @@ import type {
   CreatorMicroKeymapState,
   CreatorMicroSlot,
   CreatorMicroState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   AGENT_KEYCODES,

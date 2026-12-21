@@ -1,6 +1,6 @@
 import { isIPhone } from "../../lib/isIPhone";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 import { useNavigation } from "@react-navigation/native";

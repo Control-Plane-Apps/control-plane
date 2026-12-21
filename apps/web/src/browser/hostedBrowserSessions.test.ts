@@ -1,5 +1,5 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { PreviewSessionSnapshot, ScopedThreadRef } from "@t3tools/contracts";
+import { scopedThreadKey } from "@cp/client-runtime/environment";
+import type { PreviewSessionSnapshot, ScopedThreadRef } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

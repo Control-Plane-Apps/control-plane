@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, it } from "@effect/vitest";
-import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import { OrchestrationDispatchCommandError } from "@cp/contracts";
 import { Cause, Data, Effect, Fiber, Option, Schema } from "effect";
 
 // The bootstrap is private to the per-connection RPC layer. Run its declarations

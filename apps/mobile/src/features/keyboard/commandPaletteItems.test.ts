@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 
 import {
   buildCommandPaletteAssistantRows,

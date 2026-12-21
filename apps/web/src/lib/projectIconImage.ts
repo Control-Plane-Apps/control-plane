@@ -1,4 +1,4 @@
-import { PROJECT_IMAGE_ICON_MAX_DATA_URL_LENGTH } from "@t3tools/contracts";
+import { PROJECT_IMAGE_ICON_MAX_DATA_URL_LENGTH } from "@cp/contracts";
 
 export const PROJECT_ICON_IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/svg+xml";
 export const PROJECT_ICON_IMAGE_MAX_SOURCE_BYTES = 5 * 1024 * 1024;

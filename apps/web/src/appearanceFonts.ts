@@ -12,7 +12,7 @@ import {
   MAX_INTERFACE_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
   MIN_INTERFACE_FONT_SIZE,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export const DEFAULT_SANS_FONT_STACK =
   'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';

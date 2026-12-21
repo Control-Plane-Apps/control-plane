@@ -35,8 +35,8 @@ import {
   type ThreadTokenUsageSnapshot,
   TurnId,
   type TurnTokenUsage,
-} from "@t3tools/contracts";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

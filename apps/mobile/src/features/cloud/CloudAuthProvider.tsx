@@ -5,14 +5,14 @@ import {
   finishManagedRelaySessionBootstrap,
   ManagedRelay,
   setManagedRelaySession,
-} from "@t3tools/client-runtime/relay";
+} from "@cp/client-runtime/relay";
 import {
   type AtomCommandResult,
   reportAtomCommandResult,
   settleAsyncResult,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 

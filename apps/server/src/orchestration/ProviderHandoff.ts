@@ -6,9 +6,9 @@ import {
   type OrchestrationThreadActivity,
   type ProviderDriverKind,
   quoteReplyForProvider,
-} from "@t3tools/contracts";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+} from "@cp/contracts";
+import { assistantCitationsToPlainText } from "@cp/shared/assistantCitations";
+import { projectComposerContextForProvider } from "@cp/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

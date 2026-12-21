@@ -1,4 +1,4 @@
-import type { AgentMachinesInput, AgentMachinesResult } from "@t3tools/contracts";
+import type { AgentMachinesInput, AgentMachinesResult } from "@cp/contracts";
 
 export function agentMachinesRpcResult(
   input: AgentMachinesInput,

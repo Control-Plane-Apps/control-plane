@@ -32,7 +32,7 @@ vi.mock("electron", () => ({
 }));
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { HomeMigrationRecord } from "@t3tools/shared/home";
+import { HomeMigrationRecord } from "@cp/shared/home";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";

@@ -1,5 +1,5 @@
-import type { ProjectEntry } from "@t3tools/contracts";
-import { isWindowsAbsolutePath } from "@t3tools/shared/path";
+import type { ProjectEntry } from "@cp/contracts";
+import { isWindowsAbsolutePath } from "@cp/shared/path";
 
 import { isAbsolutePath } from "~/terminal-links";
 

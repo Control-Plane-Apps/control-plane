@@ -37,7 +37,7 @@ export function homeCards<T extends HomeProjectItem>(
 }
 
 // Shared with the iPhone Assistant (F6): one rule for when the welcome covers Today.
-export { TODAY_HOME_AWAY_MS, showsTodayHome } from "@t3tools/client-runtime/state/assistant-home";
+export { TODAY_HOME_AWAY_MS, showsTodayHome } from "@cp/client-runtime/state/assistant-home";
 
 /**
  * The "Show earlier chats" pill: whenever the welcome stands in front of

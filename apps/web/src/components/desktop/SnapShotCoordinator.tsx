@@ -1,12 +1,12 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
 import {
   type DesktopPendingSnapShot,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ScopedProjectRef,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef } from "react";
 

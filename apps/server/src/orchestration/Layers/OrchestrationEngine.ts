@@ -9,7 +9,7 @@ import {
   permitsResultStatusWrite,
   statusAssignmentAtWrite,
 } from "../statusResultGuard.ts";
-import type { ManagerPhaseApproval } from "@t3tools/contracts";
+import type { ManagerPhaseApproval } from "@cp/contracts";
 import {
   recordPhaseEvent,
   managerPhases,
@@ -34,14 +34,14 @@ import type {
   ProjectId,
   TaskId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   agentManagerRole,
   isStatusMessageId,
   canManageAgent,
   OrchestrationCommand,
   taskIntentKey,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";

@@ -1,4 +1,4 @@
-import type { AgentWorkspaceProbe, RemoteAgentRecord } from "@t3tools/contracts";
+import type { AgentWorkspaceProbe, RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import * as Option from "effect/Option";

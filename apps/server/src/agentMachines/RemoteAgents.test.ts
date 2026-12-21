@@ -10,7 +10,7 @@ import {
   TurnId,
   MessageId,
   type OrchestrationThreadDetailPage,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";

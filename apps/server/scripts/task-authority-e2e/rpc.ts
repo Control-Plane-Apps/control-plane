@@ -3,7 +3,7 @@
 //   node rpc.ts <baseUrl> <token> <method> [json-input]
 // Prints the result as JSON. Used by run.sh; never point it at a real server.
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
-import { WsRpcGroup } from "@t3tools/contracts";
+import { WsRpcGroup } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";

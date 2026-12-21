@@ -15,17 +15,17 @@ import {
   typedProjectFolderError,
   type FolderResolution,
   type NewFolderBase,
-} from "@t3tools/client-runtime/state/assistant-flows";
+} from "@cp/client-runtime/state/assistant-flows";
 import {
   convertSummary,
   defaultProjectFolder,
   localCoordinatorCandidates,
-} from "@t3tools/client-runtime/state/assistants";
-import { findProjectByPath } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/assistants";
+import { findProjectByPath } from "@cp/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_SERVER_SETTINGS,
@@ -34,8 +34,8 @@ import {
   ThreadId,
   type ModelSelection,
   type ProjectIconOverride,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

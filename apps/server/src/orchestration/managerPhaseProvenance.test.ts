@@ -1,7 +1,7 @@
 import migrateReceipts from "../persistence/Migrations/080_ManagerPhaseReceipts.ts";
 import { assert, it } from "@effect/vitest";
-import { OrchestrationEvent } from "@t3tools/contracts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { OrchestrationEvent } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";

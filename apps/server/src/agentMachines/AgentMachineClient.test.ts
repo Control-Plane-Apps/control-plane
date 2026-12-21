@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type ClientOrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

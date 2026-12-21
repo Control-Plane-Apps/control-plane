@@ -8,7 +8,7 @@ import {
   WS_METHODS,
   type AssistantNeedsYouResult,
   type ServerConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";

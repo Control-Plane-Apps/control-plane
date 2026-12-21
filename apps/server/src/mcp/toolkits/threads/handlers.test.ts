@@ -1,7 +1,7 @@
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   managerPhases,
   decodeRoute,
@@ -18,7 +18,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";

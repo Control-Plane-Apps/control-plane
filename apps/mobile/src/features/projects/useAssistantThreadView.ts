@@ -1,6 +1,6 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { AgentMessageTimeline } from "@t3tools/client-runtime/state/assistant-thread-view";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
+import type { AgentMessageTimeline } from "@cp/client-runtime/state/assistant-thread-view";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
 import type {
   NativeStackHeaderItem,
@@ -12,9 +12,9 @@ import {
   isStandingAgent,
   type EnvironmentId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { createElement, useCallback, useMemo } from "react";
-import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
+import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { appAtomRegistry } from "../../state/atom-registry";

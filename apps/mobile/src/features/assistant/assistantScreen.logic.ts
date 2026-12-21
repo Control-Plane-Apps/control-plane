@@ -1,5 +1,5 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { summaryDecisionCountAcrossProjects } from "@t3tools/client-runtime/state/projectSummary";
+import type { AssistantAskCard } from "@cp/client-runtime/state/assistant-home";
+import { summaryDecisionCountAcrossProjects } from "@cp/client-runtime/state/projectSummary";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
   SCHEDULE_MESSAGE_PREFIX,
@@ -10,7 +10,7 @@ import {
   type OrchestrationProjectShell,
   type ProjectStatus,
   type ProjectStatusDecision,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { pendingDecisionCount } from "../projects/projectPhoneChrome.logic";
 
 // Fork-owned. Pure view logic of the iPhone Assistant screen: which

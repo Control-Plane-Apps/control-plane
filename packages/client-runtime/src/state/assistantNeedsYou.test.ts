@@ -3,7 +3,7 @@ import {
   ProjectId,
   ThreadId,
   type AssistantNeedsYouEntry,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { assistantNeedsYouKey, mergeAssistantNeedsYou } from "./assistantHome.ts";

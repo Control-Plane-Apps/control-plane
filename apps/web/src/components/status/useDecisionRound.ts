@@ -1,5 +1,5 @@
-import { nextSummaryDecision } from "@t3tools/client-runtime/state/projectSummary";
-import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
+import { nextSummaryDecision } from "@cp/client-runtime/state/projectSummary";
+import type { AssistantNeedsYouEntry } from "@cp/contracts";
 import { useEffect, useState } from "react";
 import {
   clearDecisionRequest,

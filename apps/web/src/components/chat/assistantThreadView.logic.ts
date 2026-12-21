@@ -1,4 +1,4 @@
-import type { AssistantThreadRole, ProjectStatus, ThreadId } from "@t3tools/contracts";
+import type { AssistantThreadRole, ProjectStatus, ThreadId } from "@cp/contracts";
 
 import type { ProjectFaviconProject } from "../ProjectFavicon";
 
@@ -7,7 +7,7 @@ export {
   resolveAssistantThreadChrome,
   type AgentMessagePresentation,
   type AssistantThreadChrome,
-} from "@t3tools/client-runtime/state/assistant-thread-view";
+} from "@cp/client-runtime/state/assistant-thread-view";
 
 /** The coordinator reads as a conversation, so it has no turn minimap. */
 export function showsTurnMinimap(role: AssistantThreadRole | null): boolean {

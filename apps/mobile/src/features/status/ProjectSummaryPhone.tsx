@@ -1,4 +1,4 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   groupSummaryWaiting,
   SUMMARY_SECTION_LIMIT,
@@ -14,14 +14,14 @@ import {
   summaryWaitingGroupPage,
   summaryWorking,
   type SummaryPage,
-} from "@t3tools/client-runtime/state/projectSummary";
+} from "@cp/client-runtime/state/projectSummary";
 import {
   EnvironmentId,
   statusKindOf,
   statusKindSince,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Linking, ScrollView, View } from "react-native";
 

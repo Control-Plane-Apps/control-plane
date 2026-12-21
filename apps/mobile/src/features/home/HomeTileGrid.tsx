@@ -1,7 +1,7 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { todayTasks } from "@t3tools/client-runtime/state/projects";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { todayTasks } from "@cp/client-runtime/state/projects";
+import type { EnvironmentId } from "@cp/contracts";
 import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 

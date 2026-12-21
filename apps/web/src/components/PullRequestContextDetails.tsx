@@ -1,4 +1,4 @@
-import type { PullRequestContextMetadata } from "@t3tools/contracts";
+import type { PullRequestContextMetadata } from "@cp/contracts";
 import { ArrowRightIcon } from "~/icons";
 
 import { cn } from "~/lib/utils";

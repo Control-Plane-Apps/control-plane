@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ProjectId, ThreadId, TurnId } from "@t3tools/contracts";
+import { CommandId, MessageId, ProjectId, ThreadId, TurnId } from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";

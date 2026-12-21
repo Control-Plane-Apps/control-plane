@@ -20,7 +20,7 @@ import {
   homeForMove,
   type TaskBacklogFilter,
   type TaskLifecycleThread,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   projectSourceLabel,
   findGlobalAssistantProject,
@@ -29,7 +29,7 @@ import {
   type TaskHome,
   type TaskHorizon,
   type TaskIntent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, PlusIcon } from "~/icons";
@@ -46,7 +46,7 @@ import {
 } from "../../keybindings";
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn } from "../../lib/utils";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
 import { useProjects, useThreadShells } from "../../state/entities";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useTaskEnvironmentStatus, useTaskToday, useTasks } from "../../state/tasks";

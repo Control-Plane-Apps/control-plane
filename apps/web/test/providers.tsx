@@ -7,11 +7,11 @@ import {
   type ClaudePlanState,
   type ServerProvider,
   type ServerProviderUsageLimits,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { accountStatus, ClaudeAccountChoice } from "../src/components/settings/ClaudePlansSettings";
 import { ProviderInstanceCard } from "../src/components/settings/ProviderInstanceCard";
 import { getDriverOption } from "../src/components/settings/providerDriverMeta";
-import { pickMeterProvider } from "@t3tools/shared/usageMeterPick";
+import { pickMeterProvider } from "@cp/shared/usageMeterPick";
 import {
   ProviderUsageButton,
   UsageReading,
@@ -21,7 +21,7 @@ import {
 import { SidebarMenu, SidebarProvider } from "../src/components/ui/sidebar";
 import { UsageLimitsPooled } from "../src/components/usage/UsageLimitsPooled";
 import { selectedClaudeLimitAccounts } from "../src/components/usage/providerQuota";
-import { claudePlanLimitAccounts } from "@t3tools/shared/usageLimits";
+import { claudePlanLimitAccounts } from "@cp/shared/usageLimits";
 import "../src/index.css";
 
 const query = new URLSearchParams(location.search);

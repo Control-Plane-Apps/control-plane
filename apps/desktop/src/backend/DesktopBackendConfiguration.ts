@@ -1,7 +1,7 @@
 import * as NodeOS from "node:os";
 
-import { HOME_ENV_NAMES } from "@t3tools/shared/home";
-import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
+import { HOME_ENV_NAMES } from "@cp/shared/home";
+import { parsePersistedServerObservabilitySettings } from "@cp/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -63,7 +63,7 @@ export class DesktopBackendConfiguration extends Context.Service<
     // backend that actually resolved to Windows.
     readonly resolvePrimaryLabel: Effect.Effect<string>;
   }
->()("@t3tools/desktop/backend/DesktopBackendConfiguration") {}
+>()("@cp/desktop/backend/DesktopBackendConfiguration") {}
 
 interface BackendObservabilitySettings {
   readonly otlpTracesUrl: Option.Option<string>;

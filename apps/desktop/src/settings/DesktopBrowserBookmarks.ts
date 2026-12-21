@@ -5,8 +5,8 @@
  *
  * @module DesktopBrowserBookmarks
  */
-import { BrowserBookmarks } from "@t3tools/contracts";
-import { normalizeBrowserBookmarks } from "@t3tools/shared/browserBookmarks";
+import { BrowserBookmarks } from "@cp/contracts";
+import { normalizeBrowserBookmarks } from "@cp/shared/browserBookmarks";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -42,7 +42,7 @@ export class DesktopBrowserBookmarks extends Context.Service<
       bookmarks: BrowserBookmarks,
     ) => Effect.Effect<void, DesktopBrowserBookmarksWriteError>;
   }
->()("@t3tools/desktop/settings/DesktopBrowserBookmarks") {}
+>()("@cp/desktop/settings/DesktopBrowserBookmarks") {}
 
 export const BROWSER_BOOKMARKS_FILE_NAME = "browser-bookmarks.json";
 

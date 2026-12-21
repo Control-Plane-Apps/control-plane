@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderInstanceId, type ClaudePlanState } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, type ClaudePlanState } from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
 import {
   claudePlanFollowUpInput,

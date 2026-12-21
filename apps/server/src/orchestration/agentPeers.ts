@@ -14,7 +14,7 @@ import {
   type PeerMessageLimits,
   isAgentPeerMessageId,
   isAgentPushMessageId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /** Activity kind of the coordinator's heads-up about a peer message. */
 export const AGENT_PEER_FYI_KIND = "agent-peer.fyi";

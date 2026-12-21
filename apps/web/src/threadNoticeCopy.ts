@@ -1,12 +1,12 @@
-import { derivePendingRequests } from "@t3tools/client-runtime/pending-requests";
+import { derivePendingRequests } from "@cp/client-runtime/pending-requests";
 import {
   assistantThreadRole,
   type OrchestrationProjectShell,
   type OrchestrationThread,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { quietPreview } from "./components/quiet/quietThread.logic";
-import { noticeExcerpt } from "@t3tools/shared/noticeExcerpt";
+import { noticeExcerpt } from "@cp/shared/noticeExcerpt";
 
 type NoticeEvent = "completion" | "approval" | "input" | "failed";
 type NoticeDetail = Pick<OrchestrationThread, "messages" | "activities">;

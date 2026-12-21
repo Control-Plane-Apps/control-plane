@@ -1,5 +1,5 @@
-import type { AgentMessagePresentation } from "@t3tools/client-runtime/state/assistant-thread-view";
-import { formatScheduledMessageTime } from "@t3tools/client-runtime/state/schedules";
+import type { AgentMessagePresentation } from "@cp/client-runtime/state/assistant-thread-view";
+import { formatScheduledMessageTime } from "@cp/client-runtime/state/schedules";
 import { Pressable, View, type ColorValue } from "react-native";
 
 import { AppGlyph } from "../../components/AppSymbolGlyph";

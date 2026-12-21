@@ -6,7 +6,7 @@
  *
  * @module ServerConfig
  */
-import { HostProcessHostname } from "@t3tools/shared/hostProcess";
+import { HostProcessHostname } from "@cp/shared/hostProcess";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import type { DatabaseRetentionPolicy } from "./persistence/DatabaseRetentionPolicy.ts";
-import { OtlpProtocol } from "@t3tools/shared/observability";
+import { OtlpProtocol } from "@cp/shared/observability";
 
 export const DEFAULT_PORT = 3773;
 

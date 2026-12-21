@@ -1,4 +1,4 @@
-import type { QuietActivity, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import type { QuietActivity, QuietSummaryItem, RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { linkedAgentRows, type AgentProgressRow } from "./agentProgress.ts";
 

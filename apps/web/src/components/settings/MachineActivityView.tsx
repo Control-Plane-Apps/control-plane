@@ -1,11 +1,11 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
 import type {
   AgentMachineStatus,
   AgentMachineTurnover,
   AgentPlacementSettings,
   EnvironmentId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 

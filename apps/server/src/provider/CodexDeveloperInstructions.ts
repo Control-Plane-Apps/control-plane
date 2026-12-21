@@ -1,4 +1,4 @@
-import type { ProviderInteractionMode, ThreadId } from "@t3tools/contracts";
+import type { ProviderInteractionMode, ThreadId } from "@cp/contracts";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { MCP_SERVER_NAME } from "../mcp/McpProviderSession.ts";
 import { buildProjectInstructions, buildRuntimeInstructions } from "./RuntimeInstructions.ts";

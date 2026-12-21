@@ -1,8 +1,8 @@
-import type { GlobalInstructionsScopes, GlobalInstructionsScopesPatch } from "@t3tools/contracts";
+import type { GlobalInstructionsScopes, GlobalInstructionsScopesPatch } from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { useCallback, useEffect, useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";

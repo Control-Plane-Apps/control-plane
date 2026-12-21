@@ -9,7 +9,7 @@ import {
   type OrchestrationMessage,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { askPillPlaceholder, askSheetState, askUndoLine, replyParagraphs } from "./askAssistant";

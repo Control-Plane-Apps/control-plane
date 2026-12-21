@@ -1,8 +1,8 @@
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { AssistantHomeStatus, EnvironmentId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import type { AssistantHomeStatus, EnvironmentId } from "@cp/contracts";
 import { useCallback, useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";

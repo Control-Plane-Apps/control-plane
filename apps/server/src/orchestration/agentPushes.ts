@@ -19,7 +19,7 @@ import {
   SCHEDULE_MESSAGE_PREFIX,
   STATUS_MESSAGE_PREFIX,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { isStaleUserInputFailure } from "./userInputFailure.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

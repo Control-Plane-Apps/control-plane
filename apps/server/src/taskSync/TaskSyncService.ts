@@ -11,8 +11,8 @@ import {
   setTaskWeekStartsOn,
   type OrchestrationEvent,
   type TaskSyncStatus,
-} from "@t3tools/contracts";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -32,7 +32,7 @@ import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { forkParked } from "../serverActivation.ts";
-import { makeTaskSyncCloudClient, TaskSyncCloudError } from "@t3tools/shared/taskSync/cloudClient";
+import { makeTaskSyncCloudClient, TaskSyncCloudError } from "@cp/shared/taskSync/cloudClient";
 import { readTaskSyncConfig } from "./config.ts";
 import { refreshTaskAuthority, taskAuthorityStatus } from "../reach/taskAuthority.ts";
 import {
@@ -40,7 +40,7 @@ import {
   TaskSyncEngine,
   type TaskSyncPersistedState,
   type TaskSyncRolloverResult,
-} from "@t3tools/shared/taskSync/engine";
+} from "@cp/shared/taskSync/engine";
 
 const TOKEN_SECRET = "task-sync-device-token";
 const SYNC_COMMAND_PREFIX = "task-sync:";

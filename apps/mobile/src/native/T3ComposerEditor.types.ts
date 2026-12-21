@@ -1,5 +1,5 @@
 import type { ComposerDocumentPaste } from "../lib/composerImages";
-import type { OrchestrationMessageContext, ServerProviderSkill } from "@t3tools/contracts";
+import type { OrchestrationMessageContext, ServerProviderSkill } from "@cp/contracts";
 import type { Ref } from "react";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
 

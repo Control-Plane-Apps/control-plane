@@ -1,4 +1,4 @@
-import { QUOTE_REPLY_SELF_LABEL } from "@t3tools/contracts";
+import { QUOTE_REPLY_SELF_LABEL } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -3,7 +3,7 @@ import {
   MAX_PEER_MESSAGES,
   MAX_PEER_MESSAGES_PER_SENDER,
   type PeerMessageLimits,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useId, useState } from "react";
 import { SettingsNumberInput, SettingsTextButton } from "./SettingsControls";
 

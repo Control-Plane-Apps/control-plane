@@ -1,5 +1,5 @@
 import { isIPhone } from "../../lib/isIPhone";
-import type { ProjectEntry } from "@t3tools/contracts";
+import type { ProjectEntry } from "@cp/contracts";
 import { SymbolView } from "../../components/AppSymbol";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, FlatList, Pressable, RefreshControl, View } from "react-native";

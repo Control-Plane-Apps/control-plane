@@ -1,9 +1,9 @@
-import { EnvironmentId, ProjectId, ThreadId, type ScheduleHostProblem } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, type ScheduleHostProblem } from "@cp/contracts";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

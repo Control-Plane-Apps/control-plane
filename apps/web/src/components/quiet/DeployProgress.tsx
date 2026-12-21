@@ -1,4 +1,4 @@
-import { quietProgressLine, quietProgressStage, type QuietProgress } from "@t3tools/contracts";
+import { quietProgressLine, quietProgressStage, type QuietProgress } from "@cp/contracts";
 import { useState } from "react";
 
 // Collapsed to one line. Stages come only from linked pull requests, agent

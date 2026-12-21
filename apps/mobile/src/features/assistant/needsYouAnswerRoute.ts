@@ -4,7 +4,7 @@ import {
   type AssistantNeedsYouMachine,
   type ExecutionEnvironmentCapabilities,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /** A direct answer goes through the phone outbox. The home server adds the Status reference when forwarding a linked-machine reply. */
 export function needsYouAnswerRoute(

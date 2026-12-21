@@ -5,7 +5,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
-import type { RemoteAgentRecord } from "@t3tools/contracts";
+import type { RemoteAgentRecord } from "@cp/contracts";
 import {
   activeWorkers,
   agentProgress,

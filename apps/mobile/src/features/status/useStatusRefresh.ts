@@ -1,10 +1,10 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   STATUS_REFRESH_PROMPT,
   STATUS_REFRESH_TIMEOUT_MS,
   statusBoardSignature,
   statusRefreshBlockReason,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useEnvironmentPresentation } from "../../state/presentation";

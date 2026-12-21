@@ -11,7 +11,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Duration from "effect/Duration";
 
 /** Path a holder posts its current token to for a fresh one. */

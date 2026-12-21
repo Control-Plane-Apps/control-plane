@@ -1,5 +1,5 @@
-import { assistantSummaryTodayTasks } from "@t3tools/client-runtime/state/assistantSummary";
-import type { Task } from "@t3tools/contracts";
+import { assistantSummaryTodayTasks } from "@cp/client-runtime/state/assistantSummary";
+import type { Task } from "@cp/contracts";
 import { Link } from "@tanstack/react-router";
 import { useMemo } from "react";
 

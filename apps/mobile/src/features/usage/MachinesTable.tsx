@@ -1,5 +1,5 @@
 import { View } from "react-native";
-import { formatResourcePercent } from "@t3tools/shared/fleetResources";
+import { formatResourcePercent } from "@cp/shared/fleetResources";
 import { AppText as Text } from "../../components/AppText";
 import type { machineRow } from "./machineRows";
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type {
   OrchestrationThreadActivity,
   OrchestrationThreadDetailSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   hasCheckpointedEdit,
   markActivitiesProjected,

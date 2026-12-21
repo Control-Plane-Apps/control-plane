@@ -1,5 +1,5 @@
-import { ThreadId, type RemoteAgentRecord } from "@t3tools/contracts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { ThreadId, type RemoteAgentRecord } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

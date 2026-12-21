@@ -1,5 +1,5 @@
 import { useReplyTitle } from "./ComposerReplyBar";
-import type { ParsedQuoteReply, ParsedStatusReply } from "@t3tools/contracts";
+import type { ParsedQuoteReply, ParsedStatusReply } from "@cp/contracts";
 import * as Haptics from "expo-haptics";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { ActionSheetIOS, Alert, Platform, Pressable, StyleSheet, View } from "react-native";

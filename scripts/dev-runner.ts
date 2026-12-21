@@ -2,15 +2,15 @@
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NetService from "@t3tools/shared/Net";
-import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@t3tools/shared/devHome";
-import { resolveHome } from "@t3tools/shared/home";
+import * as NetService from "@cp/shared/Net";
+import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@cp/shared/devHome";
+import { resolveHome } from "@cp/shared/home";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessWorkingDirectory,
-} from "@t3tools/shared/hostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+} from "@cp/shared/hostProcess";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -76,15 +76,15 @@ export function isProxiableBindHost(host: string): boolean {
 const MODE_ARGS = {
   dev: [
     "run",
-    "--filter=@t3tools/contracts",
-    "--filter=@t3tools/web",
+    "--filter=@cp/contracts",
+    "--filter=@cp/web",
     "--filter=t3",
     "--parallel",
     "dev",
   ],
   "dev:server": ["run", "--filter=t3", "dev"],
-  "dev:web": ["run", "--filter=@t3tools/web", "dev"],
-  "dev:desktop": ["run", "--filter=@t3tools/desktop", "dev"],
+  "dev:web": ["run", "--filter=@cp/web", "dev"],
+  "dev:desktop": ["run", "--filter=@cp/desktop", "dev"],
 } as const satisfies Record<string, ReadonlyArray<string>>;
 
 type DevMode = keyof typeof MODE_ARGS;
@@ -400,7 +400,7 @@ export function createDevRunnerEnv({
       // Serve the already-built web client from disk. Vite's bundled graph is a
       // multi-GB watcher that makes the Electron window feel frozen; UI work
       // rebuilds via desktop's `t3#build` dependency. T3CODE_DESKTOP_STATIC_RENDERER=0
-      // plus a separately started `vp run --filter=@t3tools/web dev` restores HMR.
+      // plus a separately started `vp run --filter=@cp/web dev` restores HMR.
       if (output.T3CODE_DESKTOP_STATIC_RENDERER === undefined) {
         output.T3CODE_DESKTOP_STATIC_RENDERER = "1";
       }
@@ -707,7 +707,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
     const hostEnvironment = yield* HostProcessEnvironment;
     // A dev server started inside a worktree defaults to that worktree's own
     // (gitignored) `.cplane` if it exists, else `.t3`. See
-    // @t3tools/shared/devHome for why this must outrank an ambient home
+    // @cp/shared/devHome for why this must outrank an ambient home
     // variable. `--home-dir` still wins.
     const worktreeHome = yield* resolveWorktreeT3Home(yield* HostProcessWorkingDirectory);
     // Trim before choosing: `--home-dir ""` is not a selection, and treating it

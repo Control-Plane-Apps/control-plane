@@ -1,4 +1,4 @@
-import { findGlobalAssistantProject, isProposedTask, type Task } from "@t3tools/contracts";
+import { findGlobalAssistantProject, isProposedTask, type Task } from "@cp/contracts";
 import { useCallback } from "react";
 
 import { uuidv4 } from "../../lib/uuid";

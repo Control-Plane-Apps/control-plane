@@ -6,7 +6,7 @@ import {
   quoteReplyFirstLine,
   quoteReplyText,
   type QuoteReplyRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { applyStatusReplyTag, type StatusReplyTag } from "../status/projectStatus.logic";
 

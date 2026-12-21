@@ -1,14 +1,14 @@
 /**
  * Which task reminders are due on the Mac's local clock: the desktop's rule
- * (@t3tools/shared/taskReminders) plus a grace window. Fork-owned and pure.
+ * (@cp/shared/taskReminders) plus a grace window. Fork-owned and pure.
  *
  * @module taskReminders
  */
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 import {
   dueTaskReminders as sharedDueTaskReminders,
   taskReminderKey,
-} from "@t3tools/shared/taskReminders";
+} from "@cp/shared/taskReminders";
 
 /** A reminder this late is dropped rather than sent (the Mac was asleep or off). */
 export const TASK_REMINDER_GRACE_MINUTES = 30;

@@ -5,7 +5,7 @@ import {
   type ProjectAssistant,
   type ProjectSchedule,
   type ProjectScheduleRun,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

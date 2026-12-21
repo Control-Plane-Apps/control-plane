@@ -7,7 +7,7 @@ import {
   type HostResourcesSnapshot,
   LOCAL_AGENT_MACHINE,
   type OrchestrationShellSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

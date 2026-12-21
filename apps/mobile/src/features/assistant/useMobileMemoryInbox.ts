@@ -1,8 +1,8 @@
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, MemoryInboxInput, MemoryProposalView } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentId, MemoryInboxInput, MemoryProposalView } from "@cp/contracts";
 import { useCallback, useEffect, useState } from "react";
 
 import { serverEnvironment } from "../../state/server";

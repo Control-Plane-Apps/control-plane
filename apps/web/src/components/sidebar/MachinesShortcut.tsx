@@ -2,9 +2,9 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   selectFleetResourcesState,
   startFleetResourcesPolling,
-} from "@t3tools/client-runtime/state/fleet-resources";
-import type { FleetResourcesSnapshot } from "@t3tools/contracts";
-import { watchCapacityClock } from "@t3tools/shared/fleetResources";
+} from "@cp/client-runtime/state/fleet-resources";
+import type { FleetResourcesSnapshot } from "@cp/contracts";
+import { watchCapacityClock } from "@cp/shared/fleetResources";
 import { useContext, useEffect, useLayoutEffect, useState } from "react";
 import { isElectron } from "~/env";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";

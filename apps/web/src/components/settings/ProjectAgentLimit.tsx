@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_CONCURRENT_AGENTS } from "@t3tools/contracts";
+import { DEFAULT_MAX_CONCURRENT_AGENTS } from "@cp/contracts";
 import { useId, useState } from "react";
 
 import { SettingsNumberInput, SettingsTextButton } from "./SettingsControls";

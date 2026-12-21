@@ -1,5 +1,5 @@
 import { isIPhone } from "../../lib/isIPhone";
-import { projectSourceLabel } from "@t3tools/contracts";
+import { projectSourceLabel } from "@cp/contracts";
 import { NewTaskDraftScreen } from "./NewTaskDraftScreen";
 import { MaterialListRow } from "../../components/MaterialListRow";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
@@ -10,7 +10,7 @@ import {
   type StaticScreenProps,
 } from "@react-navigation/native";
 import { SymbolView } from "../../components/AppSymbol";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { useEffect, useRef } from "react";
 import { ActivityIndicator, Alert, Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

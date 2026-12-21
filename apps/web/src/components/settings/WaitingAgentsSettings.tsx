@@ -1,4 +1,4 @@
-import type { AgentHandoffPhase, WaitingAgent } from "@t3tools/contracts";
+import type { AgentHandoffPhase, WaitingAgent } from "@cp/contracts";
 import { useState } from "react";
 import { Button } from "../ui/button";
 

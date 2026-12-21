@@ -1,4 +1,4 @@
-import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef } from "@cp/contracts";
 import { create } from "zustand";
 
 export type AssistantDialogRequest =

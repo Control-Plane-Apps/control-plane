@@ -1,10 +1,10 @@
-import { LOCAL_AGENT_MACHINE } from "@t3tools/contracts";
+import { LOCAL_AGENT_MACHINE } from "@cp/contracts";
 import type {
   AgentMachineStatusKind,
   FleetMachineResources,
   FleetResourcesSnapshot,
   HostResourcesSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export const DISK_FREE_LOW_BYTES = 25 * 1024 ** 3;
 type Sample = HostResourcesSnapshot | null | undefined;

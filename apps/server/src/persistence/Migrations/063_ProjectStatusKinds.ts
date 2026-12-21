@@ -1,4 +1,4 @@
-import { ProjectStatus, withStatusKind } from "@t3tools/contracts";
+import { ProjectStatus, withStatusKind } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

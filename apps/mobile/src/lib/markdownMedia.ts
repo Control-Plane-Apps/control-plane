@@ -1,6 +1,6 @@
-import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { normalizeNativeMarkdownUrl } from "@t3tools/mobile-markdown-text/links";
+import { resolveMediaSource } from "@cp/client-runtime/media-source";
+import type { EnvironmentId, ThreadId } from "@cp/contracts";
+import { normalizeNativeMarkdownUrl } from "@cp/mobile-markdown-text/links";
 
 import type { FilePreviewSource } from "../components/FilePreviewModal";
 import type { MediaVideoPreviewSource } from "./videoPreviewSource";

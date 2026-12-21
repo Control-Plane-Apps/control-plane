@@ -9,7 +9,7 @@ import {
   type AgentMachinesInput,
   type OrchestrationProjectShell,
   type AgentMachinesResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

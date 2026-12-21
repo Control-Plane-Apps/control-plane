@@ -5,7 +5,7 @@ import {
   AgentMachinesInput,
   AgentMachinesResult,
   WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 import { agentMachinesRpcResult } from "./rpc.ts";

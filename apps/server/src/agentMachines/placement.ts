@@ -7,7 +7,7 @@
  */
 import { capacityWake } from "./launchCheck.ts";
 import type { Offer, OfferLoad } from "./admission.ts";
-import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@t3tools/contracts";
+import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@cp/contracts";
 
 export interface PlacementCandidate {
   /** `LOCAL_AGENT_MACHINE` for this machine, else the linked machine's id. */

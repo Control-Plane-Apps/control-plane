@@ -1,5 +1,5 @@
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { PreviewSessionSnapshot, ScopedThreadRef } from "@t3tools/contracts";
+import { parseScopedThreadKey } from "@cp/client-runtime/environment";
+import type { PreviewSessionSnapshot, ScopedThreadRef } from "@cp/contracts";
 
 import type { ThreadPreviewState } from "~/previewStateStore";
 

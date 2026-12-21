@@ -2,8 +2,8 @@ import { StackActions, useNavigation, type StaticScreenProps } from "@react-navi
 import {
   trimTrailingPathSeparators,
   typedProjectFolderError,
-} from "@t3tools/client-runtime/state/assistant-flows";
-import { ensureBrowseDirectoryPath } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/assistant-flows";
+import { ensureBrowseDirectoryPath } from "@cp/client-runtime/state/projects";
 import { useCallback, useEffect, useRef } from "react";
 
 import { EmptyState } from "../../components/EmptyState";

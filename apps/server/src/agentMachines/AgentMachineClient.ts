@@ -29,8 +29,8 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationShellSnapshot,
   type OrchestrationThreadDetailSnapshot,
-} from "@t3tools/contracts";
-import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+} from "@cp/contracts";
+import { isLocalLoopbackHost, isPrivateNetworkHost } from "@cp/shared/hostClassification";
 import * as Clock from "effect/Clock";
 import * as Layer from "effect/Layer";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";

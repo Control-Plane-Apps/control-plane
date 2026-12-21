@@ -2,12 +2,12 @@ import { isIPhone } from "../../lib/isIPhone";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   threadSearchMatchKey,
   type EnvironmentThreadSearchMatch,
-} from "@t3tools/client-runtime/state/thread-search";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/thread-search";
+import { type EnvironmentId, type SidebarProjectGroupingMode } from "@cp/contracts";
 import { useFocusEffect } from "@react-navigation/native";
 import { HeaderHeightContext } from "@react-navigation/elements";
 import { useCallback, useContext, useMemo, useState } from "react";

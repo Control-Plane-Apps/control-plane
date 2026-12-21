@@ -3,8 +3,8 @@ import {
   BearerConnectionTarget,
   ConnectionDriverOverride,
   type ConnectionCatalogEntry,
-} from "@t3tools/client-runtime/connection";
-import { EnvironmentId } from "@t3tools/contracts";
+} from "@cp/client-runtime/connection";
+import { EnvironmentId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { afterEach, describe, vi } from "vite-plus/test";

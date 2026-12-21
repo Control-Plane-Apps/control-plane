@@ -10,11 +10,11 @@ import {
   type EnvironmentId,
   type EnvironmentMachineKind,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { MoreVertical, PlusIcon } from "~/icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 

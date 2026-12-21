@@ -1,10 +1,10 @@
-import type { BrowserBookmarkNode, BrowserBookmarks, ScopedThreadRef } from "@t3tools/contracts";
+import type { BrowserBookmarkNode, BrowserBookmarks, ScopedThreadRef } from "@cp/contracts";
 import {
   bookmarkChildren,
   bookmarkDisplayTitle,
   isBookmarkFolder,
   listBrowserBookmarkFolders,
-} from "@t3tools/shared/browserBookmarks";
+} from "@cp/shared/browserBookmarks";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { useFaviconForThreadUrl } from "~/browserFaviconStore";

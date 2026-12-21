@@ -1,7 +1,7 @@
 import { Icon, type IconNode, type LucideIcon } from "lucide-react";
 import { forwardRef } from "react";
 
-import { CHAT_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
+import { CHAT_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@cp/shared/chatGlyphs";
 
 export { createLucideIcon, type LucideIcon, type LucideProps } from "lucide-react";
 

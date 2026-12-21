@@ -3,7 +3,7 @@ import type {
   PullRequestReaction,
   PullRequestReactionContent,
   PullRequestRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { SmilePlusIcon } from "~/icons";
 import { useState } from "react";
 

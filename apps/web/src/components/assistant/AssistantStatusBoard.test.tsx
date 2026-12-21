@@ -2,7 +2,7 @@ import {
   EnvironmentId,
   ProjectId,
   type AssistantStatusBoard as StatusBoard,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";

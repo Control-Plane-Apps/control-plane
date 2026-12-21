@@ -1,4 +1,4 @@
-import type { DesktopOpenAtLoginState } from "@t3tools/contracts";
+import type { DesktopOpenAtLoginState } from "@cp/contracts";
 import { useCallback, useEffect, useState } from "react";
 
 import { Switch } from "../ui/switch";

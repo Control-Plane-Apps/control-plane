@@ -2,7 +2,7 @@ import {
   parseStatusReply,
   parseQuoteReply,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { quoteReplyDisplayLabelFromLabel } from "../features/threads/quoteReply.logic";
 import { setQuoteReply, setStatusReplyTag } from "../features/threads/replyContextStore";
 import { scopedThreadKey } from "../lib/scopedEntities";

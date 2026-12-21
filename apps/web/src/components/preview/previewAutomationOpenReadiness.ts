@@ -2,7 +2,7 @@ import type {
   PreviewAutomationOperation,
   PreviewAutomationOpenInput,
   PreviewSessionSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /**
  * An explicit `open`/`show` is the agent deliberately surfacing or suppressing

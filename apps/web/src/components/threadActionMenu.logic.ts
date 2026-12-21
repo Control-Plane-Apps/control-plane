@@ -3,8 +3,8 @@ import {
   type ContextMenuItem,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
-import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
+} from "@cp/contracts";
+import type { SnoozePreset } from "@cp/client-runtime/state/thread-settled";
 
 /**
  * Ids for the per-thread action menu. Snooze presets are dispatched as

@@ -1,4 +1,4 @@
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 import * as Haptics from "expo-haptics";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";

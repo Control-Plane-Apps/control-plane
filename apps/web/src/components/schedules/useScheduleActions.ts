@@ -4,13 +4,13 @@ import {
   scheduleRunNotice,
   type ScheduleDraft,
   type ScheduleListChange,
-} from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/schedules";
 import type {
   EnvironmentId,
   ProjectId,
   ProjectScheduleInput,
   ScopedProjectRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useCallback, useMemo } from "react";
 
 import { readProject, readProjects } from "../../state/entities";

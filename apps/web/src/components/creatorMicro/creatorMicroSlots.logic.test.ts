@@ -1,4 +1,4 @@
-import { sortPinnedThreadsByOrderKey } from "@t3tools/client-runtime/state/thread-sort";
+import { sortPinnedThreadsByOrderKey } from "@cp/client-runtime/state/thread-sort";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildCreatorMicroSlots, creatorMicroJumpOrder } from "./creatorMicroSlots.logic";

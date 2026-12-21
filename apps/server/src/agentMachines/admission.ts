@@ -1,5 +1,5 @@
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { AgentExecutionCapabilities, AgentWorkloadEstimate } from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
+import { AgentExecutionCapabilities, AgentWorkloadEstimate } from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";

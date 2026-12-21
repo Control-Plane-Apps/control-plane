@@ -1,5 +1,5 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import { ArchiveX } from "~/icons";
 import { useMemo } from "react";
 

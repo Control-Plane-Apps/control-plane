@@ -1,4 +1,4 @@
-import type { QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import type { QuietSummaryItem, RemoteAgentRecord } from "@cp/contracts";
 
 export interface AgentPlanStep {
   readonly step: string;

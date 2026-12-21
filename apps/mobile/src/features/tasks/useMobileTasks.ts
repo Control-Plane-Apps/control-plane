@@ -2,8 +2,8 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   getTaskWeekStartsOn,
   localTaskDate,
@@ -18,14 +18,14 @@ import {
   type TaskIntent,
   type TaskPatch,
   type TaskSyncStatus,
-} from "@t3tools/contracts";
-import { presentConnectionState } from "@t3tools/client-runtime/connection";
+} from "@cp/contracts";
+import { presentConnectionState } from "@cp/client-runtime/connection";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState } from "react-native";
 
-import type { HandoffDelivery } from "@t3tools/client-runtime/state/projects";
+import type { HandoffDelivery } from "@cp/client-runtime/state/projects";
 import { uuidv4 } from "../../lib/uuid";
 import { environmentCatalog } from "../../connection/catalog";
 import { useProjects, useServerConfigs } from "../../state/entities";

@@ -1,4 +1,4 @@
-import type { Task, TaskHandoff, ThreadId } from "@t3tools/contracts";
+import type { Task, TaskHandoff, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { assistantChip, handTasksToAssistant, handoffChipLabel } from "./assistantHandoff";

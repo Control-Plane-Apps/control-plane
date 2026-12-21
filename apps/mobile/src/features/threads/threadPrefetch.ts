@@ -1,6 +1,6 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import type { EnvironmentThreadState } from "@cp/client-runtime/state/threads";
+import type { EnvironmentId, ThreadId } from "@cp/contracts";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
 

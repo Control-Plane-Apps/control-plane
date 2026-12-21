@@ -15,7 +15,7 @@ import {
   type AssistantSettings,
   type OrchestrationCommand,
   type Task,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

@@ -7,8 +7,8 @@ import {
   taskProposalBlocksFromActivities,
   type TaskProposalAnchorEntry,
   type TaskProposalBlock,
-} from "@t3tools/client-runtime/state/projects";
-import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import type { OrchestrationThread, ThreadId } from "@cp/contracts";
 import { useCallback, useMemo, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 

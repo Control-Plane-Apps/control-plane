@@ -1,12 +1,12 @@
 import {
   sectionAssistantAgents,
   type AssistantPartition,
-} from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, SidebarProjectGroupingMode } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/shell";
+import type { EnvironmentId, SidebarProjectGroupingMode } from "@cp/contracts";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { buildThreadListV2Items } from "../threads/threadListV2";

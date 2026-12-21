@@ -1,6 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 
-import type { ClaudePlanRole } from "@t3tools/contracts";
+import type { ClaudePlanRole } from "@cp/contracts";
 
 interface StoredChoice {
   readonly revision: number;

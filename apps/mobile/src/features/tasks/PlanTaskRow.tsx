@@ -1,6 +1,6 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { TaskAgentState } from "@t3tools/client-runtime/state/projects";
-import type { ProjectStatus, Task, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import type { TaskAgentState } from "@cp/client-runtime/state/projects";
+import type { ProjectStatus, Task, ThreadId } from "@cp/contracts";
 import { memo, useRef } from "react";
 import { Pressable, View } from "react-native";
 import ReanimatedSwipeable, {

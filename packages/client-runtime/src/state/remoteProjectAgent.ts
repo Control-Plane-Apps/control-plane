@@ -5,7 +5,7 @@ import {
   statusRemoteAgentLabel,
   statusRemoteAgentOfflineAt,
   type StatusRemoteAgent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 
 export function isRemoteAgentOffline(agent: StatusRemoteAgent, nowMs: number): boolean {

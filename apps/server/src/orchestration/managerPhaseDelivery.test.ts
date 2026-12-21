@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { OrchestrationEvent, ProviderRuntimeEvent } from "@t3tools/contracts";
+import { OrchestrationEvent, ProviderRuntimeEvent } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";

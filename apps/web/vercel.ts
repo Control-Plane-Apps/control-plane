@@ -25,12 +25,12 @@ function channelCookie(channel: "latest" | "nightly"): string {
 
 export const config: VercelConfig = {
   buildCommand:
-    "vp run --filter @t3tools/web build && node ../../scripts/apply-web-brand-assets.ts",
+    "vp run --filter @cp/web build && node ../../scripts/apply-web-brand-assets.ts",
   git: {
     deploymentEnabled: false,
   },
   installCommand:
-    "npm install -g vite-plus && vp install --ignore-scripts --filter '@t3tools/scripts...' --filter '@t3tools/web...'",
+    "npm install -g vite-plus && vp install --ignore-scripts --filter '@cp/scripts...' --filter '@cp/web...'",
   routes: [
     {
       src: "/__t3code/channel",

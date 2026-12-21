@@ -1,4 +1,4 @@
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 
 // Fork-owned. Check-off on iPhone and iPad, matching Lucive mobile
 // (lucive/mobile/src/screens/planning/TodayScreen.tsx:95-148, the same in

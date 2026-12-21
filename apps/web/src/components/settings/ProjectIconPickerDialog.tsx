@@ -9,7 +9,7 @@ import {
   resolveProjectMark,
   type ProjectIconOverride,
   type ProjectMarkId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { DynamicIcon, type IconName } from "lucide-react/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {

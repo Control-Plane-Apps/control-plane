@@ -1,1 +1,1 @@
-export { AgentPhase } from "@t3tools/contracts";
+export { AgentPhase } from "@cp/contracts";

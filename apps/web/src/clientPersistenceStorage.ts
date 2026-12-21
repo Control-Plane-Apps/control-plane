@@ -2,7 +2,7 @@ import {
   adoptClientFeatureDefaults,
   ClientSettingsSchema,
   type ClientSettings,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 

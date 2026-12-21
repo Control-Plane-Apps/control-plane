@@ -6,7 +6,7 @@ import {
   type OrchestrationLatestTurn,
   type OrchestrationSession,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export type SidebarThreadStatus =
   | "approval"

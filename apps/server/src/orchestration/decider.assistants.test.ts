@@ -13,7 +13,7 @@ import {
   type OrchestrationSession,
   type OrchestrationThread,
   type ProjectAssistant,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

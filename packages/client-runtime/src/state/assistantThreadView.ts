@@ -6,7 +6,7 @@ import {
   type AssistantThreadRole,
   type OrchestrationMessageSource,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 // Fork-owned. How a thread in a Project renders, shared by the desktop chat
 // view and the mobile thread screen.

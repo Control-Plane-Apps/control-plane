@@ -1,4 +1,4 @@
-import { LOCAL_AGENT_MACHINE, type AgentMachinePreference } from "@t3tools/contracts";
+import { LOCAL_AGENT_MACHINE, type AgentMachinePreference } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
 import { placeAgent, placementScore, type PlacementCandidate } from "./placement.ts";

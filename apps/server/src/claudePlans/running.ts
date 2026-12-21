@@ -1,4 +1,4 @@
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 import { ProviderService } from "../provider/Services/ProviderService.ts";

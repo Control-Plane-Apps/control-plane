@@ -1,13 +1,13 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   convertSummary,
   defaultProjectFolder,
   localCoordinatorCandidates,
-} from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/assistants";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_SERVER_SETTINGS,
@@ -17,9 +17,9 @@ import {
   type ProjectIconOverride,
   type ProjectMarkId,
   type ThreadId,
-} from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { createModelSelection } from "@cp/shared/model";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDownIcon, FolderOpenIcon, FolderPlusIcon, GitForkIcon, XIcon } from "~/icons";
 import {
@@ -84,7 +84,7 @@ import {
   typedProjectFolderError,
   type FolderResolution,
   type NewFolderBase,
-} from "@t3tools/client-runtime/state/assistant-flows";
+} from "@cp/client-runtime/state/assistant-flows";
 
 const ProjectIconPickerDialog = lazy(() =>
   import("../settings/ProjectIconPickerDialog").then((module) => ({

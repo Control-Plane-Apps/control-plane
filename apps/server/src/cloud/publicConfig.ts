@@ -2,10 +2,10 @@ import {
   connectLoopbackRedirectUri,
   CONNECT_OAUTH_SCOPES,
   DEFAULT_HOSTED_APP_URL,
-} from "@t3tools/shared/connectAuth";
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import { clerkFrontendApiUrlFromPublishableKey } from "@t3tools/shared/relayAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+} from "@cp/shared/connectAuth";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import { clerkFrontendApiUrlFromPublishableKey } from "@cp/shared/relayAuth";
+import { normalizeSecureRelayUrl } from "@cp/shared/relayUrl";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";

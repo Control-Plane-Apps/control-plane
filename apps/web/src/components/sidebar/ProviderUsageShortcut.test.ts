@@ -5,9 +5,9 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   type ClaudePlanState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
-import { pickMeterProvider } from "@t3tools/shared/usageMeterPick";
+import { pickMeterProvider } from "@cp/shared/usageMeterPick";
 import {
   enabledProviders,
   meterCandidate,

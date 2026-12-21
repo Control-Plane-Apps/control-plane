@@ -1,19 +1,19 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
 import {
   formatTaskHome,
   formatTaskRecurrence,
   formatTaskTime,
   homeForMove,
   parseQuickAdd,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   TASK_TITLE_MAX,
   type ProjectId,
   type TaskHome,
   type TaskHorizon,
   type TaskRecurrence,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";

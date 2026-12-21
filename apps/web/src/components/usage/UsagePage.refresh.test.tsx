@@ -3,9 +3,9 @@ import {
   ProviderInstanceId,
   USAGE_CONTRACT_VERSION,
   type UsageSummaryInput,
-} from "@t3tools/contracts";
-import { enumerateDays, enumerateHourStarts } from "@t3tools/shared/usageFormat";
-import { mergeUsage } from "@t3tools/shared/usageMerge";
+} from "@cp/contracts";
+import { enumerateDays, enumerateHourStarts } from "@cp/shared/usageFormat";
+import { mergeUsage } from "@cp/shared/usageMerge";
 import { StrictMode, act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";

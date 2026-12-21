@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import { collectLimitAccounts } from "@t3tools/shared/usageLimits";
+import { collectLimitAccounts } from "@cp/shared/usageLimits";
 import { useEffect, useMemo, useState } from "react";
 
 import { environmentPresentations } from "../../state/presentation";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { selectedClaudeLimitAccounts } from "../claude-plans/mobileClaudePlans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
-import { makeWindow } from "@t3tools/shared/usageFormat";
+import { makeWindow } from "@cp/shared/usageFormat";
 
 import { useUsage } from "../../state/usage";
 import { buildUsageMeter, meterRingLabel, pickMeterRing } from "./usageMeter";

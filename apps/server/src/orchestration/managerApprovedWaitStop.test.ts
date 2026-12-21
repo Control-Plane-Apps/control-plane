@@ -11,7 +11,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
   type OrchestrationAgentMessageSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";

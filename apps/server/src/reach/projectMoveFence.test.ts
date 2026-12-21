@@ -9,8 +9,8 @@ import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { managerPhases } from "../orchestration/managerPhases.ts";
-import * as Client from "@t3tools/shared/nodeSqliteClient";
-import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts";
+import * as Client from "@cp/shared/nodeSqliteClient";
+import { CommandId, ProjectId, ThreadId } from "@cp/contracts";
 
 import {
   makeScheduleEngineLayer,
@@ -109,7 +109,7 @@ it.effect(
                 `
           import * as Effect from "effect/Effect";
           import * as SqlClient from "effect/unstable/sql/SqlClient";
-          import * as Client from "@t3tools/shared/nodeSqliteClient";
+          import * as Client from "@cp/shared/nodeSqliteClient";
           const { withProjectWriter } = await import(process.argv[2]);
           setInterval(() => {}, 60_000);
           await Effect.runPromise(Effect.gen(function* () {

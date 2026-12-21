@@ -5,9 +5,9 @@ import {
   ThreadId,
   TurnId,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { resolveWorkEntryToolPresentation } from "@t3tools/client-runtime/work-log/presentation";
+import { resolveWorkEntryToolPresentation } from "@cp/client-runtime/work-log/presentation";
 
 import {
   createMessageAttachmentPreviewProjector,

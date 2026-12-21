@@ -1,13 +1,13 @@
-import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
+import { projectQuestionToolInput } from "@cp/shared/toolActivity";
 import {
   isHiddenMessage,
   type OrchestrationCheckpointFile,
   type OrchestrationEvent,
   type OrchestrationThreadActivity,
   type OrchestrationThreadDetailSnapshot,
-} from "@t3tools/contracts";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
-import { extractJsonObject } from "@t3tools/shared/schemaJson";
+} from "@cp/contracts";
+import { isWorkspaceImagePreviewPath } from "@cp/shared/filePreview";
+import { extractJsonObject } from "@cp/shared/schemaJson";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)

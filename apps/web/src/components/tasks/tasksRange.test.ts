@@ -1,4 +1,4 @@
-import type { TaskSyncStatus } from "@t3tools/contracts";
+import type { TaskSyncStatus } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { taskSyncIndicator } from "./TaskSyncIndicator";

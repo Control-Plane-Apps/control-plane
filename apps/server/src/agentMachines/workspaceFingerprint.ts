@@ -5,8 +5,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - The digest uses a single no-follow file handle.
 import * as NodeFSP from "node:fs/promises";
-import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
-import type { RepositoryIdentity } from "@t3tools/contracts";
+import { normalizeGitRemoteUrl } from "@cp/shared/git";
+import type { RepositoryIdentity } from "@cp/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Resolve native paths for the no-follow file handles.
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
