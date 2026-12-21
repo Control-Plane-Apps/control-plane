@@ -70,3 +70,7 @@ it("does not offer a held answer for a second submission", () => {
     [],
   );
 });
+
+it("recognizes an older user action without an explicit kind as stuck", () => {
+  expect(cardLines([row("handoff", { state: "needs-you" })])[0]?.state).toBe("stuck");
+});

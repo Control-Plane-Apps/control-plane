@@ -1,3 +1,12 @@
+/* A tall existing draft takes priority over the scrollable card. */
+[data-chat-composer-stack][data-status-open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 84px);
+}
+[data-chat-composer-stack][data-status-open] > :not(.sc-card) {
+  flex-shrink: 0;
+}
 .sc-card,
 .sc-toggle {
   color: var(--text);
@@ -15,15 +24,24 @@
   flex-direction: column;
   box-sizing: border-box;
   margin-bottom: 10px;
+  min-height: 0;
   max-height: calc(100dvh - 200px);
   padding: 9px 18px 6px;
   border-radius: var(--r-composer);
   border: var(--card-border);
-  background: var(--surface);
+  background: var(--composer);
   box-shadow: var(--card-shadow);
   font-size: 14px;
   line-height: 21px;
   overflow-wrap: anywhere;
+}
+.dark .sc-card,
+.dark .sc-toggle {
+  --sc-progress: var(--agent);
+  --sc-done: var(--ok);
+  --sc-stuck: var(--bad);
+  --sc-question: var(--tile-amber-fg);
+  --sc-symbol: var(--on-primary);
 }
 .sc-card button,
 .sc-toggle {
@@ -139,7 +157,7 @@
   line-height: 20px;
 }
 .sc-card ul span {
-  flex: 1;
+  margin-right: auto;
 }
 .sc-detail {
   padding: 12px 0;

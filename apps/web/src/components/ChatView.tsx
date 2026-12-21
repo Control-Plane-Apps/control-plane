@@ -11066,6 +11066,7 @@ export default function ChatView(props: ChatViewProps) {
               >
                 <div
                   data-chat-composer-stack="true"
+                  data-status-open={statusCard.card ? "true" : undefined}
                   className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--msg-width)"
                 >
                   {isDraftHeroState ? (
@@ -11120,11 +11121,13 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
+                            statusOpen={statusCard.card !== null}
                             statusButton={statusCard.button}
                             statusLineTitle={statusCard.line?.title}
                             onStatusTyping={() => {
                               if (
                                 statusCard.line &&
+                                !composerHasUnsentContent &&
                                 activeThreadKey &&
                                 !statusReplyTag &&
                                 !quoteReplyDraft

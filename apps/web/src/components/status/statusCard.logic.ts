@@ -1,4 +1,4 @@
-import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
+import { statusKindOf, type ProjectStatus, type ProjectStatusDecision } from "@cp/contracts";
 
 const ranks = { deploy: 0, irreversible: 1, normal: 2 };
 function compareQuestions(a: ProjectStatusDecision, b: ProjectStatusDecision) {
@@ -21,7 +21,7 @@ export function cardLine(row: ProjectStatus) {
     ? "question"
     : row.state === "done"
       ? "done"
-      : row.signal || row.kind === "waiting" || row.kind === "your-move"
+      : row.signal || row.kind === "waiting" || statusKindOf(row) === "your-move"
         ? "stuck"
         : row.state === "queued"
           ? "queued"

@@ -33,7 +33,11 @@ function Mark({ line }: { line: CardLine }) {
       }
     >
       {ring ? (
-        <g fill="none" stroke={state === "queued" ? "var(--text-3)" : "#3b82f6"} strokeWidth="2.2">
+        <g
+          fill="none"
+          stroke={state === "queued" ? "var(--text-3)" : "var(--sc-progress, #3b82f6)"}
+          strokeWidth="2.2"
+        >
           <circle cx="9" cy="9" r="7.4" strokeOpacity=".2" />
           {progress > 0 && (
             <circle
@@ -53,10 +57,16 @@ function Mark({ line }: { line: CardLine }) {
             cx="9"
             cy="9"
             r="8.5"
-            fill={state === "question" ? "#f97316" : state === "done" ? "#16a34a" : "#dc2626"}
+            fill={
+              state === "question"
+                ? "var(--sc-question, #f97316)"
+                : state === "done"
+                  ? "var(--sc-done, #16a34a)"
+                  : "var(--sc-stuck, #dc2626)"
+            }
           />
           <path
-            stroke="white"
+            stroke="var(--sc-symbol, white)"
             fill="none"
             strokeWidth="1.7"
             strokeLinecap="round"
@@ -229,9 +239,22 @@ function Move({ row, move }: { row: ProjectStatus; move: NonNullable<CardActions
     </div>
   );
 }
-function Detail({ line, actions }: { line: CardLine; actions: CardActions }) {
+function Detail({
+  line,
+  actions,
+  drafts,
+}: {
+  line: CardLine;
+  actions: CardActions;
+  drafts: Map<string, Choices>;
+}) {
   const { row, questions } = line;
-  const [choices, setChoices] = useState<Choices>({});
+  const [choices, renderChoices] = useState<Choices>(() => drafts.get(row.id) ?? {});
+  function setChoices(next: Choices) {
+    if (Object.keys(next).length) drafts.set(row.id, next);
+    else drafts.delete(row.id);
+    renderChoices(next);
+  }
   const [sending, setSending] = useState(false);
   const answers = selectedAnswers(questions, choices);
   const multiple = questions.length > 1;
@@ -242,7 +265,14 @@ function Detail({ line, actions }: { line: CardLine; actions: CardActions }) {
     void actions
       .answer(row, batch)
       .then(
-        () => setChoices({}),
+        () => {
+          const remaining = Object.fromEntries(
+            Object.entries(drafts.get(row.id) ?? {}).filter(
+              ([key]) => !batch.some((a) => a.openedAt === key),
+            ),
+          );
+          setChoices(remaining);
+        },
         () => {},
       )
       .finally(() => setSending(false));
@@ -340,6 +370,8 @@ function Detail({ line, actions }: { line: CardLine; actions: CardActions }) {
 }
 export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActions, scope: string) {
   const lines = useMemo(() => cardLines(rows), [rows]);
+  // Keep custom answers while moving between lines without rerendering the thread on each key.
+  const drafts = useMemo(() => ({ scope, byLine: new Map<string, Choices>() }), [scope]);
   const [page, setPage] = useState<{ scope: string; next: boolean; id?: string }>();
   const visible = !!lines.length && page?.scope === scope;
   const line = visible ? lines.find((l) => l.row.id === page?.id) : undefined;
@@ -385,7 +417,9 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
           width="17"
           height="8.5"
           rx="3.5"
-          {...(pending ? { stroke: "#f97316", fill: "#f97316" } : {})}
+          {...(pending
+            ? { stroke: "var(--sc-question, #f97316)", fill: "var(--sc-question, #f97316)" }
+            : {})}
         />
       </svg>
     </button>
@@ -417,7 +451,12 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
         </button>
       </header>
       {line ? (
-        <Detail key={scope + line.row.id} line={line} actions={actions} />
+        <Detail
+          key={drafts.scope + ":" + line.row.id}
+          line={line}
+          actions={actions}
+          drafts={drafts.byLine}
+        />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>
           {lines

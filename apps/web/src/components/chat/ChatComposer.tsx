@@ -1090,6 +1090,7 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
+  statusOpen?: boolean;
   statusButton?: React.ReactNode;
   statusLineTitle?: string | undefined;
   onStatusTyping?: () => void;
@@ -3110,7 +3111,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         return;
       }
-      if (nextPrompt && nextPrompt !== promptRef.current) onStatusTyping?.();
+      if (nextPrompt !== promptRef.current) onStatusTyping?.();
       promptRef.current = nextPrompt;
       setPrompt(nextPrompt);
       // Any edit ends browsing, even one later undone by hand: typing a
@@ -4448,10 +4449,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // its collapsed thumbnail is enough to signal that the draft has images.
     return nonPersistedComposerImageIdSet.has(image.id) && !failedInCurrentEnvironment;
   });
-  // Banners and the tasks badge dock above the surface rather than inside
-  // it, so they do not hold the composer open; only surface-internal chrome
-  // does.
+  // Status keeps its composer controls available while the timeline scrolls.
+  // Banners and the tasks badge can stay docked over a resting composer.
   const composerHasExpandedChrome =
+    props.statusOpen === true ||
     showComposerTopDrawer ||
     isTasksDrawerOpen ||
     composerMenuOpen ||
