@@ -30,7 +30,7 @@ export const AGENT_ITEM_PREFIX = "agent:";
 // finishes and failures leave once stale, so settled agents never pile up.
 const FRESH_MS = 15 * 60_000;
 const LIVE_KINDS = new Set(["needs-input", "progress"]);
-const TERMINAL_KINDS = new Set(["done", "failed"]);
+const TERMINAL_KINDS = new Set(["failed"]);
 const ACTIVE_PHASES = new Set(["starting", "running", "waiting_for_approval", "waiting_for_input"]);
 
 /**
@@ -121,9 +121,11 @@ function publicPhrase(value: string) {
 function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[], now: number) {
   const project = publicPhrase(row.title.replace(/^manager\s*:\s*/i, "")) ?? "Project";
   let latest = now - 5 * 60_000;
+  let observedAt = row.updatedAt;
   let description: string | undefined;
   for (const source of [...children, row]) {
     if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
+    if (source !== row && source.session !== "running") continue;
     if (!source.plan?.length || !source.planAt) {
       // Linked agents do not expose a plan. Only a recent, active assignment
       // can supply a task name, never a cached title alone.
@@ -133,6 +135,7 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
       if (!task || /^(worker|agent|manager|linked)\b/i.test(task)) continue;
       description = task;
       latest = assigned;
+      observedAt = source.turnAt!;
       continue;
     }
     const at = Date.parse(source.planAt);
@@ -141,23 +144,27 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
       source.session === "running"
         ? source.plan.find((step) => step.status === "inProgress")
         : undefined;
-    const completed = source.plan.findLast((step) => step.status === "completed");
-    const step = active ?? completed;
+    // A recorded plan can name the next step. A turn boundary, settlement
+    // or empty worker list cannot establish that the assignment is done.
+    const step = active ?? source.plan.find((step) => step.status === "pending");
     const label = step && publicPhrase(step.step);
     if (!label) continue;
     latest = at;
-    description = active ? label : "Completed " + label;
+    observedAt = source.planAt;
+    description = active ? label : "Next: " + label;
   }
-  return clip(project, 44) + " · " + (description ?? "Awaiting a progress update");
+  return description
+    ? { text: clip(project, 44) + " · " + description, at: observedAt }
+    : undefined;
 }
 
 /**
  * Derive coordinator progress rows from child agent state. A row exists only
- * for something worth saying: input needed, a failure, a finish, or plan
+ * for something worth saying: input needed, a failure, a named next step, or plan
  * progress while running. Identical state yields identical rows, so the quiet
  * engine's value comparison suppresses empty or replayed updates. Live rows
  * (input needed, progress, a manager still waiting on workers) come before
- * finishes and failures.
+ * failures.
  */
 export function agentProgress(
   rows: readonly AgentProgressRow[],
@@ -189,20 +196,23 @@ export function agentProgress(
     } else if (row.session === "error" || row.turnState === "error") {
       kind = "failed";
       const error = row.lastError?.trim().split("\n", 1)[0];
-      const reason = manager && error ? publicPhrase(error) : error;
+      const reason = error && publicPhrase(error);
       text = `${title} failed` + (reason ? `: ${clip(reason, 160)}` : "");
       at = row.turnAt ?? row.updatedAt;
     } else if (row.turnState === "completed" && !running) {
-      const workers = row.workers ?? 0;
-      kind = workers ? "reported" : "done";
-      text = workers ? reportLine(row, children.get(row.threadId) ?? [], now) : `${title} finished`;
-      at = row.turnAt ?? row.updatedAt;
+      const report = reportLine(row, children.get(row.threadId) ?? [], now);
+      if (!report) continue;
+      kind = "reported";
+      text = report.text;
+      at = report.at;
     } else if (running && row.plan?.length && row.planAt) {
+      if (row.turnAt && Date.parse(row.planAt) < Date.parse(row.turnAt)) continue;
       const total = row.plan.length;
       const completed = row.plan.filter((s) => s.status === "completed").length;
       const next =
         row.plan.find((s) => s.status === "inProgress") ??
         row.plan.find((s) => s.status !== "completed");
+      if (!next || !publicPhrase(next.step) || now - Date.parse(row.planAt) >= 5 * 60_000) continue;
       kind = "progress";
       text =
         `${title}: ${completed} of ${total} steps done, ${total - completed} left` +

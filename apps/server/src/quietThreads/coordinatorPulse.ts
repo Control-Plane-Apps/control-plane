@@ -188,10 +188,11 @@ export function coordinatorPulse(
   revision: number,
   at: string,
   changes: readonly QuietSummaryItem[],
-  work: readonly PulseWork[],
+  _work: readonly PulseWork[],
 ) {
   const rows = changes.filter(
     (i) =>
+      !(i.id.startsWith("agent:") && i.kind === "done") &&
       !i.id.startsWith("handoff:") &&
       !i.id.startsWith("checkpoint:") &&
       i.kind !== "queued" &&
@@ -201,45 +202,24 @@ export function coordinatorPulse(
     rows.find((i) =>
       ["failed", "hold", "risk", "needs-input", "quiet-delay", "your-move"].includes(i.kind),
     ) ??
+    rows.find((i) => i.kind === "review") ??
     rows.find((i) => i.kind === "done") ??
     rows.find((i) => i.kind === "reported") ??
     rows[0];
   if (!lead) return;
+  // Completion comes only from an explicit Status outcome. Never append
+  // a guessed next step from a different assignment in the same burst.
   const describe = (i: QuietSummaryItem) => {
-    if (!i.title) return i.text;
-    if (i.kind === "done") return i.title + " finished" + (i.text ? ". " + i.text : "");
-    return i.text || i.title;
+    const title = i.title?.replace(/^manager\s*:\s*/i, "");
+    if (i.kind === "done" && title) return title + " · " + (i.text || "Complete");
+    if (i.kind === "review" || i.kind === "your-move") return i.text || title || "";
+    if (i.kind === "progress" && i.id.startsWith("agent:")) {
+      const next = i.text.split(". Next: ")[1];
+      if (next) return i.text.split(": ")[0] + " · Next: " + next;
+    }
+    return i.text || title || "";
   };
-  const more = rows.filter((i) => i !== lead);
-  const remaining = work.find(
-    (w) =>
-      !w.unverified &&
-      (w.reason || Date.parse(at) - Date.parse(w.at) < CHECK_MS) &&
-      "agent:" + w.id !== lead.id &&
-      !lead.id.startsWith("agent:quiet:" + w.id + ":") &&
-      w.id !== "status:" + lead.statusId,
-  );
-  const next =
-    lead.kind === "quiet-delay"
-      ? lead.text.split(". ")[1]
-      : lead.kind === "progress"
-        ? lead.text.split(". Next: ")[1]
-        : remaining
-          ? remaining.title + (remaining.reason ? " " + remaining.reason : " is still in progress")
-          : undefined;
-  const text =
-    lead.kind === "reported"
-      ? sentence(lead.text)
-      : sentence(
-          lead.kind === "progress"
-            ? lead.text.replace(/: (\d+ of \d+) steps done,/, " completed $1 steps,")
-            : describe(lead),
-        ) +
-        (next
-          ? " " + sentence(lead.kind === "progress" ? "Next up is " + next : next)
-          : more.length
-            ? " " + sentence(describe(more[0]!))
-            : "");
+  const text = lead.kind === "quiet-delay" ? lead.text : sentence(describe(lead));
   const item: QuietSummaryItem = {
     id: PULSE_ID,
     statusId: PULSE_ID,
@@ -260,7 +240,7 @@ export function coordinatorPulse(
             ? i.text + " · " + i.workerCount + (i.workerCount === 1 ? " worker" : " workers")
             : i.title
               ? [i.title, i.text].join(" · ")
-              : describe(i),
+              : i.text,
         ),
       ),
     ]

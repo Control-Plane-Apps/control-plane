@@ -501,3 +501,43 @@ it("folds standalone and repeated linked receipts once per interval while preser
   ).toHaveLength(1);
   expect(quietTimeline(idle, [], [queued], true).work).toEqual([queued]);
 });
+
+it("folds turn markers and excludes old generated finishes without hiding verified outcomes", () => {
+  const old = {
+    id: "agent:m",
+    statusId: "agent:m",
+    projectId: "one",
+    kind: "done",
+    updatedAt: at,
+    text: "manager: PDF delivery finished",
+  };
+  const pulse = { ...old, id: "agent:pulse", kind: "progress", text: "PDF delivery finished." };
+  const history = [{ ...state, items: [old, pulse], decisions: [] }];
+  const snapshot = {
+    ...state,
+    revision: 2,
+    history,
+    items: [
+      { ...old, id: '["one","pilot"]', statusId: "pilot", title: "Pilot", text: "Pilot approved" },
+    ],
+    activity: [
+      { id: "pulse:t:1", source: "Coordinator", action: "Progress update", at, result: old.text },
+    ],
+  };
+  const markers = ["turn.started", "turn.completed"].map((kind): WorkLogEntry => ({
+    id: kind,
+    sourceActivityKind: kind,
+    label: kind,
+    tone: "info",
+    createdAt: at,
+    turnId: TurnId.make("t"),
+  }));
+  for (const replay of [snapshot, structuredClone(snapshot)]) {
+    const view = quietTimeline(replay, [], [...markers, markers[0]!]);
+    expect(plain(view)).toEqual([]);
+    expect(tailOf(view)).toEqual(markers);
+    const updates = quietUpdates(replay);
+    expect(updates.flatMap((u) => u.snapshot.items.map((i) => i.text))).toEqual(["Pilot approved"]);
+    expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
+  }
+});

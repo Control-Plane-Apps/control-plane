@@ -1,5 +1,6 @@
 import {
   latestQuietState,
+  quietAssignmentState,
   quietActivityLabel,
   quietMessageGroups,
   TurnId,
@@ -38,7 +39,8 @@ export function quietState(
   detail?: QuietThreadState,
 ) {
   if (role !== "coordinator") return;
-  return latestQuietState(shell, detail);
+  const state = latestQuietState(shell, detail);
+  return state && quietAssignmentState(state);
 }
 
 // Never infer authorship from prose. A remote user and a user steering an
@@ -68,7 +70,9 @@ export function quietTimeline(
   const remaining = new Map<string, ChatMessage>(hidden.map((m) => [m.id, m]));
   const seen = new Set<string>();
   for (const event of state.activity) {
-    if (event.action === "Direct steer" || seen.has(event.id)) continue;
+    // Pulse details already have a disclosure on the published line.
+    if (event.action === "Direct steer" || event.id.startsWith("pulse:") || seen.has(event.id))
+      continue;
     seen.add(event.id);
     // Scoped reports retain the original message id as the event id.
     const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);

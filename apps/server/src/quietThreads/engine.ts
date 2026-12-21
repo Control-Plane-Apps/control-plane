@@ -1,5 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
+import { quietAssignmentState } from "@t3tools/contracts";
 import type {
   QuietActivity,
   QuietDecision,
@@ -223,12 +224,12 @@ export class QuietThreadEngine {
     if (projected && (!stored || stored.state.revision < projected.revision)) {
       this.store.transaction(() => {
         const round = initial(this.now());
-        round.state = projected;
+        round.state = quietAssignmentState(projected);
         round.assistant = assistant;
         // Agent rows are re-derived wholesale. Keep them apart from Status
         // rows so a restore never lists the same agent twice.
         round.items = projected.items.filter((item) => !item.id.startsWith(AGENT_ITEM_PREFIX));
-        round.agents = projected.items.filter(
+        round.agents = round.state.items.filter(
           (item) =>
             item.id.startsWith(AGENT_ITEM_PREFIX) &&
             item.id !== PULSE_ID &&
@@ -289,7 +290,7 @@ export class QuietThreadEngine {
     return this.store.transaction(() => {
       const now = this.now();
       const round = this.store.load<Round>(threadId) ?? initial(now);
-      const previous = round.state;
+      const previous = quietAssignmentState(round.state);
       const routes = input.assistantRoutes;
       const permitted = (h: QuietRevision) =>
         !routes ||
@@ -390,7 +391,10 @@ export class QuietThreadEngine {
       };
       const alerts: string[] = [];
       const pulse = !routes && input.work !== undefined;
-      const items = [...round.items, ...(round.agents ?? [])];
+      const items = [
+        ...round.items,
+        ...(round.agents ?? []).filter((item) => item.kind !== "done"),
+      ];
       if (pulse && fresh) {
         const { watches, delays } = reconcileWork(round.watches ?? [], input.work ?? [], now);
         round.watches = watches;
@@ -534,8 +538,13 @@ export class QuietThreadEngine {
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
           ) ||
-          JSON.stringify(originals.map((item) => itemValue(item))) !==
-            JSON.stringify(items.map((item) => itemValue(item))) ||
+          JSON.stringify(
+            originals
+              .filter(
+                (item) => !item.id.startsWith(AGENT_ITEM_PREFIX) || !oldItems.has(itemKey(item)),
+              )
+              .map((item) => itemValue(item)),
+          ) !== JSON.stringify(items.map((item) => itemValue(item))) ||
           JSON.stringify(previous.decisions.map(choiceValue)) !==
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {

@@ -109,6 +109,28 @@ export const QuietThreadState = Schema.Struct({
 });
 export type QuietThreadState = typeof QuietThreadState.Type;
 
+// Older coordinator snapshots promoted the end of a provider turn to an
+// assignment outcome. Only discard generated agent rows. Explicit Status
+// outcomes, user text and open decisions keep their original identities.
+export function quietAssignmentRevision<T extends QuietRevision>(revision: T): T {
+  const items = revision.items.filter((item) => {
+    if (!item.id.startsWith("agent:")) return true;
+    if (item.kind === "done") return false;
+    if (item.kind !== "reported" && item.id !== "agent:pulse") return true;
+    return !/\bfinished(?:[.!]|$)|\breported, \d+ workers? still running|^Received \d+ updates?\.?$|· Awaiting a progress update\.?$/i.test(
+      item.text,
+    );
+  });
+  return items.length === revision.items.length ? revision : { ...revision, items };
+}
+
+export function quietAssignmentState(state: QuietThreadState) {
+  const current = quietAssignmentRevision(state);
+  const history = state.history.map(quietAssignmentRevision);
+  if (current === state && history.every((r, i) => r === state.history[i])) return state;
+  return { ...current, history };
+}
+
 // Read marks and delivery progress can arrive on separate streams without
 // advancing the work revision. Never carry receipts across a route change.
 export function latestQuietState(shell?: QuietThreadState, detail?: QuietThreadState) {
@@ -373,7 +395,7 @@ export function quietVersions(state: QuietThreadState) {
       .sort((a, b) => a.revision - b.revision)
       .slice(-10),
     state,
-  ];
+  ].map(quietAssignmentRevision);
 }
 
 export function quietLine(
@@ -382,7 +404,9 @@ export function quietLine(
   now = Date.parse(state.updatedAt),
 ) {
   const unread = state.revision > state.readRevision;
-  const items = state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
+  const items = quietAssignmentRevision(state).items.filter(
+    (i) => !i.id.startsWith("handoff:") || i.kind === "failed",
+  );
   const project = (item: QuietDecision | QuietSummaryItem) =>
     assistant ? (item.projectTitle ?? "Project") + " · " : "";
   const result = (
@@ -452,7 +476,9 @@ export function quietLine(
   if (
     unread &&
     !items.length &&
-    state.history.at(-1)?.items.some((i) => !i.id.startsWith("handoff:"))
+    state.history
+      .at(-1)
+      ?.items.some((i) => !i.id.startsWith("handoff:") && !i.id.startsWith("agent:"))
   )
     return result("Resolved", "update");
   if (state.activeCount)
@@ -514,7 +540,7 @@ export function quietIntervals<T extends { createdAt: string }>(
 }
 
 export function quietSummary(snapshot: QuietRevision, line: ReturnType<typeof quietLine>) {
-  const items = snapshot.items.filter((i) => !i.id.startsWith("handoff:"));
+  const items = quietAssignmentRevision(snapshot).items.filter((i) => !i.id.startsWith("handoff:"));
   const lead = line?.item;
   return {
     ...snapshot,

@@ -10,6 +10,7 @@ import {
 } from "../../lib/threadActivity";
 import {
   latestQuietState,
+  quietAssignmentState,
   quietIntervals,
   quietLine,
   quietMessageGroups,
@@ -57,7 +58,8 @@ export function quietStateFor(
 ) {
   if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
   const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
-  return latestQuietState(shell.quietThread, state);
+  const latest = latestQuietState(shell.quietThread, state);
+  return latest && quietAssignmentState(latest);
 }
 
 // Only server-attributed work goes in the disclosure. A turn can include
@@ -147,7 +149,9 @@ export function quietMobileHistory(
   );
   const events: QuietActivity[] = [
     ...new Map(
-      state.activity.filter((e) => e.action !== "Direct steer").map((e) => [e.id, e]),
+      state.activity
+        .filter((e) => e.action !== "Direct steer" && !e.id.startsWith("pulse:"))
+        .map((e) => [e.id, e]),
     ).values(),
   ];
   const known = new Set(events.flatMap((e) => [e.id, e.messageId ?? e.id]));

@@ -534,7 +534,7 @@ it("keeps a replayed pulse between messages without hiding an open decision", ()
     history: [progress, first, progress],
   });
   const { updates, before } = quietMobileHistory(current, [reply], []);
-  expect(before.get("reply")?.map((event) => event.result)).toEqual([detail.result]);
+  expect(before.get("reply")).toBeUndefined();
   const rows = updates.before.get("reply") ?? [];
   expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question, pulse.text]);
   expect(rows[0]?.decisions).toEqual([decision]);
@@ -632,4 +632,47 @@ it("keeps null-turn deliveries in chronological disclosures exactly once across 
     ),
   ).toHaveLength(1);
   expect(quietConversation(alone, idle, true)).toEqual(alone);
+});
+
+it("folds turn receipts once without replaying unverified finishes or inferring resolution", () => {
+  const old = {
+    id: "agent:m",
+    statusId: "agent:m",
+    projectId: "one",
+    kind: "done",
+    updatedAt: at,
+    text: "manager: PDF delivery finished",
+  };
+  const pulse = { ...old, id: "agent:pulse", kind: "progress", text: "PDF delivery finished." };
+  const snapshot = {
+    ...state,
+    decisions: [],
+    activeCount: 0,
+    revision: 2,
+    history: [{ revision: 1, updatedAt: at, items: [old, pulse], decisions: [] }],
+    items: [],
+    activity: [
+      { id: "pulse:t:1", source: "Coordinator", action: "Progress update", at, result: old.text },
+    ],
+  };
+  const markers = ["turn.started", "turn.completed"].map((kind) => ({
+    ...event,
+    kind,
+    id: EventId.make(kind),
+    summary: kind,
+  }));
+  for (const replay of [snapshot, structuredClone(snapshot)]) {
+    const activities = [...markers, markers[0]!];
+    expect(quietConversation({ messages: [], activities }, replay).activities).toEqual([]);
+    const history = quietMobileHistory(replay, [], activities);
+    expect(history.tail.map((e) => e.action)).toEqual(["turn.started", "turn.completed"]);
+    expect(history.updates.tail).toEqual([]);
+    const confirmed = {
+      ...replay,
+      items: [{ ...old, id: '["one","pdf"]', statusId: "pdf", text: "PDF delivered" }],
+    };
+    expect(
+      quietMobileHistory(confirmed, [], []).updates.tail.map((u) => u.line.visibleText),
+    ).toEqual(["PDF delivered"]);
+  }
 });

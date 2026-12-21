@@ -13,7 +13,7 @@ import {
   type AgentProgressRow,
 } from "./agentProgress.ts";
 import { coordinatorPulse, projectAgents, readPlacements } from "./coordinatorPulse.ts";
-import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
+import { AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const HOUR = 3_600_000;
@@ -62,13 +62,13 @@ it("says nothing for a running agent without a plan, and nothing for stale finis
     updatedAt: iso(now - HOUR),
   });
   expect(agentProgress([failed], new Set(["agent:d"]), now)).toEqual([]);
-  // A shown live row stays so its later changes are visible.
+  // Replaying an old plan cannot refresh it.
   const slow = row("e", { plan: plan(1, 3), planAt: iso(now - HOUR) });
   expect(agentProgress([slow], new Set(), now)).toEqual([]);
-  expect(agentProgress([slow], new Set(["agent:e"]), now)).toMatchObject([{ kind: "progress" }]);
+  expect(agentProgress([slow], new Set(["agent:e"]), now)).toEqual([]);
 });
 
-it("lists live rows ahead of finishes and failures", () => {
+it("lists live rows ahead of failures and omits turn endings", () => {
   const items = agentProgress(
     [
       row("f", { session: "ready", turnState: "completed" }),
@@ -82,7 +82,6 @@ it("lists live rows ahead of finishes and failures", () => {
   expect(items.map((i) => [i.kind, i.text])).toEqual([
     ["needs-input", "Worker a needs input"],
     ["progress", "Worker c: 2 of 5 steps done, 3 left. Next: Step 3"],
-    ["done", "Worker f finished"],
     ["failed", "Worker b failed: Provider crashed"],
   ]);
 });
@@ -108,21 +107,28 @@ it("publishes plan progress only at the two-minute check and never an empty upda
   expect(engine.nextDeadline()).toBeNull();
 });
 
-it("coalesces agents finishing together into one update", () => {
+it("keeps local and linked turn endings silent for managers and workers, including replay", () => {
   const engine = start();
-  const done = (id: string) => row(id, { session: "ready", turnState: "completed" });
-  engine.sync("c", { agents: derive(engine, [done("a")]) });
-  const deadline = now + AGENT_FINISH_WINDOW_MS;
-  now += 5_000;
-  engine.sync("c", { agents: derive(engine, [done("a"), done("b")]) });
-  now += 5_000;
-  engine.sync("c", { agents: derive(engine, [done("a"), done("b"), done("d")]) });
-  expect(engine.nextDeadline()).toBe(deadline);
-  now = deadline;
-  expect(engine.due()).toEqual(["c"]);
-  const state = engine.sync("c", { agents: derive(engine, [done("a"), done("b"), done("d")]) });
-  expect(state.revision).toBe(1);
-  expect(new Set(state.items.map((i) => i.updatedAt))).toEqual(new Set([iso(deadline)]));
+  const local = ["manager: Model comparison", "PDF delivery"].map((title, i) =>
+    row("local-" + i, { title, session: "ready", turnState: "completed", workers: 0 }),
+  );
+  const remote = linkedAgentRows(
+    [
+      linked("m", { title: "manager: Report grouping", lastPhase: "completed" }),
+      linked("w", { lastPhase: "completed" }),
+      linked("idle", { lastPhase: "idle" }),
+      linked("settled", { state: "settled", lastPhase: "completed" }),
+    ],
+    "c",
+    new Set(),
+  );
+  for (const reconnect of [false, true]) {
+    const agents = derive(engine, [...local, ...remote]);
+    expect(agents).toEqual([]);
+    expect(engine.sync("c", { agents, work: [], reconnect }).revision).toBe(0);
+    expect(engine.nextDeadline()).toBeNull();
+    now += 300_000;
+  }
 });
 
 it("publishes failures and input requests at once and never replays them", () => {
@@ -174,7 +180,7 @@ const linked = (threadId: string, patch: Partial<RemoteAgentRecord> = {}): Remot
   ...patch,
 });
 
-it("maps linked agents to input, failure and finish milestones without a plan", () => {
+it("only maps verified linked input and failure signals without a plan", () => {
   const rows = linkedAgentRows(
     [
       linked("a", { lastPhase: "waiting_for_input" }),
@@ -193,7 +199,6 @@ it("maps linked agents to input, failure and finish milestones without a plan", 
     ["agent:a", "needs-input", "Linked a needs input"],
     ["agent:b", "needs-input", "Linked b needs input"],
     ["agent:d", "failed", "Linked d failed"],
-    ["agent:e", "done", "Linked e finished"],
   ]);
 });
 
@@ -201,9 +206,7 @@ it("lists a thread known locally and in the linked store once, from the local ro
   const local = row("a", { session: "ready", turnState: "completed", title: "Local a" });
   const remote = linkedAgentRows([linked("a", { lastPhase: "failed" })], "c", new Set(["a"]));
   expect(remote).toEqual([]);
-  expect(agentProgress([local, ...remote], new Set(), now)).toMatchObject([
-    { id: "agent:a", kind: "done", text: "Local a finished" },
-  ]);
+  expect(agentProgress([local, ...remote], new Set(), now)).toEqual([]);
   // A worker known both ways counts once.
   const counts = activeWorkers(
     [{ threadId: "w", creator: "m" }],
@@ -212,7 +215,7 @@ it("lists a thread known locally and in the linked store once, from the local ro
   expect(counts.get("m")).toBe(1);
 });
 
-it("reports a manager with running workers instead of calling it finished", () => {
+it("does not treat worker counts as progress", () => {
   const counts = activeWorkers(
     [{ threadId: "w1", creator: "m" }],
     [
@@ -228,12 +231,8 @@ it("reports a manager with running workers instead of calling it finished", () =
   const manager = (workers: number) => [
     { ...row("m", { session: "ready", turnState: "completed", title: "Manager" }), workers },
   ];
-  expect(agentProgress(manager(3), new Set(), now)).toMatchObject([
-    { kind: "reported", text: "Manager · Awaiting a progress update" },
-  ]);
-  expect(agentProgress(manager(0), new Set(), now)).toMatchObject([
-    { kind: "done", text: "Manager finished" },
-  ]);
+  expect(agentProgress(manager(3), new Set(), now)).toEqual([]);
+  expect(agentProgress(manager(0), new Set(), now)).toEqual([]);
   // A linked manager follows the same rule.
   const remote = linkedAgentRows([linked("m", { lastPhase: "completed" })], "c", new Set());
   expect(
@@ -242,7 +241,7 @@ it("reports a manager with running workers instead of calling it finished", () =
       new Set(),
       now,
     ),
-  ).toMatchObject([{ kind: "reported", text: "Linked m · Awaiting a progress update" }]);
+  ).toEqual([]);
 });
 
 it("stays silent for stale, unreachable or unknown linked agents", () => {
@@ -288,7 +287,7 @@ it("coalesces changing objectives in one chronological pulse without replaying o
   });
   expect(snapshot.items[0]).toMatchObject({
     id: "agent:pulse",
-    text: expect.stringContaining("2 of 5"),
+    text: "Worker build · Next: Step 3.",
   });
   db.close();
   engine = start();
@@ -338,13 +337,13 @@ it("finds linked children of idle managers and respects holds, project scope and
   expect(engine.sync("c", { work }).alertIds).toEqual([]);
 });
 
-it("publishes finishes, failures and decisions immediately and ignores stale evidence", () => {
+it("publishes failures and decisions immediately and ignores empty turn receipts", () => {
   const engine = start();
   const finished = row("a", { session: "ready", turnState: "completed" });
   const changes = { agents: derive(engine, [finished, row("b", { session: "error" })]), work: [] };
   const first = engine.sync("c", changes);
   expect(first.revision).toBe(1);
-  expect(first.activity[0]?.result).toContain("Worker a finished");
+  expect(first.activity[0]?.result).not.toContain("finished");
   expect(first.items.some((i) => i.kind === "failed")).toBe(true);
   const stale = row("a", { plan: plan(1, 3), planAt: iso(now - 1) });
   engine.sync("c", { agents: derive(engine, [stale, row("b", { session: "error" })]), work: [] });
@@ -413,8 +412,8 @@ it("does not report cached claims or a manager finish during a failed read", () 
   const engine = start();
   expect(work).toMatchObject([{ id: "w", unverified: true }]);
   const result = engine.sync("c", { agents: derive(engine, agents), work });
-  expect(result.items[0]?.text).toBe("Worker other finished.");
-  expect(result.activity[0]?.result).toBe("Worker other finished");
+  expect(result.items).toEqual([]);
+  expect(result.activity).toEqual([]);
 });
 
 it("distinguishes placement waits from stalls and skips recovery already reported to this coordinator", () => {
@@ -445,9 +444,9 @@ it("does not repeat an unknown delay if a later read times out and reconnects", 
   expect(sync(true).activity).toHaveLength(1);
 });
 
-it("does not replay a linked finish after an unrelated publication during an outage", () => {
+it("does not replay a linked failure after an unrelated publication during an outage", () => {
   const engine = start();
-  const records = [linked("done", { lastPhase: "completed" })];
+  const records = [linked("failed", { lastPhase: "failed" })];
   const sync = (verified: boolean, local: AgentProgressRow[]) => {
     const { agents, work } = projectAgents("c", "p", [], records, new Map(), verified);
     return engine.sync("c", { agents: derive(engine, [...agents, ...local]), work });
@@ -510,12 +509,13 @@ it("omits stale, pending and internal steps from published manager updates", () 
       agentProgress([child, m], new Set(), now),
       [],
     );
-    expect(update?.item.text).toBe("Mobile navigation · Awaiting a progress update.");
-    expect(update?.activity.result).toContain("2 workers");
+    expect(update?.item.text).not.toBe("Mobile navigation · Awaiting a progress update.");
+    expect(update?.item.text ?? "").not.toContain("finished");
+    if (status !== "pending") expect(update).toBeUndefined();
   }
 });
 
-it("uses a verified linked assignment or the manager's completed milestone without quoting logs", () => {
+it("uses verified linked work without promoting completed plan steps or quoting logs", () => {
   const manager = {
     ...row("m", { session: "ready", turnState: "completed", title: "Manager: Web navigation" }),
     coordinator: "c",
@@ -534,7 +534,7 @@ it("uses a verified linked assignment or the manager's completed milestone witho
   };
   expect(
     coordinatorPulse("c", 2, iso(now), agentProgress([milestone], new Set(), now), [])?.item.text,
-  ).toBe("Web navigation · Completed Keyboard checks.");
+  ).toBeUndefined();
   const failed = {
     ...manager,
     session: "error",
@@ -543,4 +543,80 @@ it("uses a verified linked assignment or the manager's completed milestone witho
   expect(
     coordinatorPulse("c", 3, iso(now), agentProgress([failed], new Set(), now), [])?.item.text,
   ).toBe("Web navigation failed.");
+});
+
+it("shows the recorded review step after a turn, then only the explicit Status outcome", () => {
+  const engine = start();
+  const report = row("m", {
+    title: "manager: Report grouping and PDF delivery",
+    session: "ready",
+    turnState: "completed",
+    workers: 0,
+    planAt: iso(now),
+    plan: [
+      { step: "Preview checks", status: "completed" },
+      { step: "Review PDF layout", status: "pending" },
+    ],
+  });
+  const review = engine.sync("c", { agents: derive(engine, [report]), work: [] });
+  expect(review.items[0]?.text).toBe("Report grouping and PDF delivery · Next: Review PDF layout.");
+  now += 300_000;
+  expect(derive(engine, [report])).toEqual([]);
+  expect(engine.sync("c", { agents: [], work: [], reconnect: true }).revision).toBe(
+    review.revision,
+  );
+  const outcome = {
+    id: '["p","pdf"]',
+    projectId: "p",
+    statusId: "pdf",
+    kind: "done",
+    title: "Report grouping",
+    text: "PDF delivered",
+    updatedAt: iso(now),
+  };
+  const verified = engine.sync("c", { items: [outcome], agents: [], work: [] });
+  expect(verified.items[0]?.text).toBe("Report grouping · PDF delivered.");
+  expect(
+    engine.sync("c", { items: [outcome], agents: [], work: [], reconnect: true }).revision,
+  ).toBe(verified.revision);
+});
+
+it("drops old generated finishes on restore without replaying or losing a decision", () => {
+  const engine = start();
+  const old = {
+    id: "agent:m",
+    projectId: "p",
+    statusId: "agent:m",
+    kind: "done",
+    text: "manager: Model comparison finished",
+    updatedAt: iso(now),
+  };
+  const choice = {
+    id: "q",
+    projectId: "p",
+    statusId: "q",
+    question: "Send PDF?",
+    recommendation: "Review",
+    version: iso(now),
+    openedAt: iso(now),
+  };
+  const revision = { revision: 1, updatedAt: iso(now), items: [old], decisions: [choice] };
+  engine.reconcile(
+    "c",
+    {
+      ...revision,
+      revision: 2,
+      history: [revision],
+      readRevision: 0,
+      activeCount: 0,
+      activity: [],
+      alertIds: [],
+    },
+    false,
+  );
+  const result = engine.sync("c", { agents: [], decisions: [choice], work: [], reconnect: true });
+  expect(result.revision).toBe(2);
+  expect(result.decisions).toEqual([choice]);
+  expect(result.items).toEqual([]);
+  expect(result.history[0]?.items).toEqual([]);
 });

@@ -189,7 +189,11 @@ const CONTROL_PLANE_SERVER_NAME = new RegExp(`^${CONTROL_PLANE_SERVER}$`, "i");
 export function isCoordinationReceipt(kind: string | undefined, tone: string) {
   return (
     tone === "info" &&
-    (kind === "agent-results.queued" ||
+    (kind === "turn.started" ||
+      kind === "turn.completed" ||
+      kind === "provider.user-steer.accepted" ||
+      kind === "agent.handoff.released" ||
+      kind === "agent-results.queued" ||
       kind === "agent-results.reconciled" ||
       kind === "agent-results.capacity-deferred")
   );
