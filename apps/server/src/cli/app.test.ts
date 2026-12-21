@@ -34,7 +34,7 @@ import { DesktopAppUnreachableError } from "./app.ts";
 // path nothing listens on.
 vi.mock("node:os", async (importOriginal) => {
   const os = await importOriginal<typeof import("node:os")>();
-  const unset = `${os.tmpdir()}/t3-app-test-unset`;
+  const unset = `${os.tmpdir()}/cp-app-test-unset`;
   return { ...os, homedir: vi.fn(() => `${unset}/home`), tmpdir: vi.fn(() => `${unset}/tmp`) };
 });
 
@@ -152,7 +152,7 @@ const withSandbox = <A, E, R>(use: (sandbox: Sandbox) => Effect.Effect<A, E, R>)
         platform === "win32"
           ? (yield* Effect.promise(() => vi.importActual<typeof NodeOS>("node:os"))).tmpdir()
           : "/tmp";
-      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(parent, "t3a-")));
+      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(parent, "cpa-")));
       const sandbox = { home: NodePath.join(root, "home"), tmp: NodePath.join(root, "tmp") };
       yield* Effect.promise(() => NodeFSP.mkdir(sandbox.home));
       yield* Effect.promise(() => NodeFSP.mkdir(sandbox.tmp));
@@ -207,7 +207,7 @@ describe("cplane app", () => {
   it.effect("rejects SSH before it tries to reach a desktop app", () =>
     withSandbox((sandbox) =>
       Effect.gen(function* () {
-        const baseDir = NodePath.join(sandbox.home, "missing-t3-home");
+        const baseDir = NodePath.join(sandbox.home, "missing-cp-home");
         const error = yield* runCli(["app", "--base-dir", baseDir], {
           SSH_CONNECTION: "client server",
         }).pipe(Effect.flip);
@@ -225,7 +225,7 @@ describe("cplane app", () => {
   it.effect("rejects unsupported platforms without creating state", () =>
     withSandbox((sandbox) =>
       Effect.gen(function* () {
-        const baseDir = NodePath.join(sandbox.home, "missing-t3-home");
+        const baseDir = NodePath.join(sandbox.home, "missing-cp-home");
         const error = yield* runCli(["app", "--base-dir", baseDir]).pipe(
           Effect.provideService(HostProcessPlatform, "freebsd"),
           Effect.flip,
@@ -244,7 +244,7 @@ describe("cplane app", () => {
   it.effect("does not create state when only a server or no desktop app is running", () =>
     withSandbox((sandbox) =>
       Effect.gen(function* () {
-        const baseDir = NodePath.join(sandbox.home, "missing-t3-home");
+        const baseDir = NodePath.join(sandbox.home, "missing-cp-home");
         const error = yield* runCli(["app", "--base-dir", baseDir]).pipe(Effect.flip);
 
         expect(error).toMatchObject({
@@ -262,7 +262,7 @@ describe("cplane app", () => {
   it.effect("uses T3CODE_HOME or --base-dir and sends the default or explicit path", () =>
     withSandbox((sandbox) =>
       Effect.gen(function* () {
-        const baseDir = NodePath.join(sandbox.home, "t3-home");
+        const baseDir = NodePath.join(sandbox.home, "cp-home");
         const explicitPath = NodePath.join(sandbox.home, "project");
         const platform = yield* HostProcessPlatform;
         const workingDirectory = yield* HostProcessWorkingDirectory;
@@ -285,19 +285,19 @@ describe("cplane app", () => {
       Effect.gen(function* () {
         const flagHome = NodePath.join(sandbox.home, "flag-home");
         const cplaneHome = NodePath.join(sandbox.home, "cplane-home");
-        const t3Home = NodePath.join(sandbox.home, "t3-home");
+        const legacyEnvHome = NodePath.join(sandbox.home, "legacy-home");
         const flagDesktop = yield* fakeDesktop({ baseDir: flagHome });
         const cplaneDesktop = yield* fakeDesktop({ baseDir: cplaneHome });
-        const t3Desktop = yield* fakeDesktop({ baseDir: t3Home });
-        const env = { CPLANE_HOME: cplaneHome, T3CODE_HOME: t3Home };
+        const legacyDesktop = yield* fakeDesktop({ baseDir: legacyEnvHome });
+        const env = { CPLANE_HOME: cplaneHome, T3CODE_HOME: legacyEnvHome };
 
         yield* runCli(["app", "--base-dir", flagHome], env);
         yield* runCli(["app"], env);
-        yield* runCli(["app"], { CPLANE_HOME: "  ", T3CODE_HOME: t3Home });
+        yield* runCli(["app"], { CPLANE_HOME: "  ", T3CODE_HOME: legacyEnvHome });
 
         expect(flagDesktop.received).toHaveLength(1);
         expect(cplaneDesktop.received).toHaveLength(1);
-        expect(t3Desktop.received).toHaveLength(1);
+        expect(legacyDesktop.received).toHaveLength(1);
       }).pipe(Effect.scoped),
     ),
   );

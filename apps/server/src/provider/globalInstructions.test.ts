@@ -270,7 +270,7 @@ describe("manageGlobalInstructions", () => {
   effectIt.effect("reads an absent file as empty and round-trips a write", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-global-instructions-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-global-instructions-" });
       const path = globalInstructionsPath(stateDir);
 
       const empty = yield* manageGlobalInstructions(stateDir, { action: "read" });

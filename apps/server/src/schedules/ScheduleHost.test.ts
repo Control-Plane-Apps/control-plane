@@ -32,7 +32,7 @@ const WRITTEN_AT = "2026-09-28T12:00:00.000Z";
 const DAILY = "0 13 * * *";
 
 const test = <A, E>(name: string, body: Effect.Effect<A, E, ScheduleEngineServices>) =>
-  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("t3-schedule-host-"))));
+  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("cp-schedule-host-"))));
 
 /** An OS backend that reports its entry installed, and never touches the OS. */
 const installedOsBackend = (problems: ReadonlyArray<ScheduleHostProblem> = []) =>

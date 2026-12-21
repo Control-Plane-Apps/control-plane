@@ -27,7 +27,7 @@ const engineLayer = it.layer(
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
-    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-lineage-" })),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-lineage-" })),
     Layer.provideMerge(NodeServices.layer),
   ),
 );

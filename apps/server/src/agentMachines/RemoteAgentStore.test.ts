@@ -76,7 +76,7 @@ const withStore = <A, E>(
 const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-agent-store-test-" });
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-remote-agent-store-test-" });
   const stateDir = yield* ServerConfig.ServerConfig.pipe(
     Effect.map((config) => config.stateDir),
     Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
@@ -389,7 +389,7 @@ it.live(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-remote-agent-store-pool-",
+          prefix: "cp-remote-agent-store-pool-",
         });
         // The registry and the reads behind subscribeShell, subscribeThread and the
         // thread GET share the server's one SQLite connection, as in production.

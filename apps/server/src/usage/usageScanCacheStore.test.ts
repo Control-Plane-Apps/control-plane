@@ -12,7 +12,7 @@ import type { UsageRecord } from "./usageTranscripts.ts";
 const tempDirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
-  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-store-test-"));
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-usage-store-test-"));
   tempDirs.push(dir);
   return dir;
 }

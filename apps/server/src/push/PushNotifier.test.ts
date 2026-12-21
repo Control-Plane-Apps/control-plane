@@ -69,7 +69,7 @@ const TestLayer = Layer.mergeAll(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-push-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-push-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

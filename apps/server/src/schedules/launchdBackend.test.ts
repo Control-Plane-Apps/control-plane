@@ -191,7 +191,7 @@ const withBackend = <A, E>(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launchd-backend-" });
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-launchd-backend-" });
     const agentsDir = path.join(home, "Library", "LaunchAgents");
     const plistPath = path.join(agentsDir, `${LABEL}.plist`);
     const logPath = path.join(home, "Library", "Logs", `${LABEL}.log`);

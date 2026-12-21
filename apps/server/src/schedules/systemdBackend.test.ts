@@ -162,7 +162,7 @@ const withBackend = <A, E>(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-systemd-backend-" });
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-systemd-backend-" });
     const systemd = makeSystemd();
     const backend = yield* makeSystemdBackend.pipe(
       Effect.provideService(ProcessRunner, systemd.runner),

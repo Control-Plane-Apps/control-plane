@@ -54,7 +54,7 @@ import { symlinksSupported } from "@cp/shared/testing/symlinks";
 
 // Test-local service tag so the rest of the file can keep using `yield* OpenCodeAdapter`.
 class OpenCodeAdapter extends Context.Service<OpenCodeAdapter, OpenCodeAdapterShape>()(
-  "t3/provider/Layers/OpenCodeAdapter.test/OpenCodeAdapter",
+  "cp/provider/Layers/OpenCodeAdapter.test/OpenCodeAdapter",
 ) {}
 
 const asThreadId = (value: string): ThreadId => ThreadId.make(value);
@@ -7033,7 +7033,7 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
 
         // A symlinked cwd (the macOS `/tmp` → `/private/tmp` shape) resolves to
         // the directory it points at, so the two spellings compare equal.
-        const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-opencode-dir-" });
+        const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-opencode-dir-" });
         const real = path.join(base, "real");
         const link = path.join(base, "link");
         yield* fileSystem.makeDirectory(real);

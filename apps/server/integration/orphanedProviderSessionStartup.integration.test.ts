@@ -361,7 +361,7 @@ it.effect(
     }).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3-orphaned-provider-session-startup-",
+          prefix: "cp-orphaned-provider-session-startup-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
@@ -481,7 +481,7 @@ it.effect.each(["opt-in desktop restart", "marked remote update"] as const)(
       );
     }).pipe(
       Effect.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-restart-newer-turn-" }).pipe(
+        ServerConfig.layerTest(process.cwd(), { prefix: "cp-restart-newer-turn-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

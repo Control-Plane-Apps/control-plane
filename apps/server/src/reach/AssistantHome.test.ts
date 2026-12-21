@@ -202,7 +202,7 @@ const EngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-assistant-home-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-assistant-home-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

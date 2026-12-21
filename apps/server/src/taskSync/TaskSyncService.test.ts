@@ -65,7 +65,7 @@ const testLayer = TaskSync.layer.pipe(
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
       Layer.provideMerge(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-sync-service-" }),
+        ServerConfig.layerTest(process.cwd(), { prefix: "cp-task-sync-service-" }),
       ),
       Layer.provideMerge(NodeServices.layer),
     ),

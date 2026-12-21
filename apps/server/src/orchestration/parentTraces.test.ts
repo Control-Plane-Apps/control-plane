@@ -87,7 +87,7 @@ const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-completion-reactor-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   );

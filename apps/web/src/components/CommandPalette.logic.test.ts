@@ -75,24 +75,24 @@ describe("buildCommandPaletteProjectMetadata", () => {
       projects: [
         {
           environmentId: localEnvironmentId,
-          title: "T3 Code",
-          workspaceRoot: "/Users/theo/Projects/t3code",
+          title: "Control Plane",
+          workspaceRoot: "/Users/theo/Projects/cp",
         },
         {
           environmentId: remoteEnvironmentId,
-          title: "t3code",
-          workspaceRoot: "/srv/t3code",
+          title: "cp",
+          workspaceRoot: "/srv/cp",
         },
       ],
       locationByEnvironmentId: locations,
     });
 
     expect(metadata.searchTerms).toEqual([
-      "T3 Code",
-      "/Users/theo/Projects/t3code",
+      "Control Plane",
+      "/Users/theo/Projects/cp",
       "Local",
-      "t3code",
-      "/srv/t3code",
+      "cp",
+      "/srv/cp",
       "Build box",
     ]);
     expect(metadata.environmentLabels).toEqual(["Local", "Build box"]);
@@ -104,8 +104,8 @@ describe("buildCommandPaletteProjectMetadata", () => {
       projectSearchItems: [
         {
           kind: "action",
-          value: "project:t3code",
-          title: "T3 Code",
+          value: "project:cp",
+          title: "Control Plane",
           searchTerms: metadata.searchTerms,
           icon: null,
           run: async () => undefined,
@@ -121,13 +121,13 @@ describe("buildCommandPaletteProjectMetadata", () => {
       projects: [
         {
           environmentId: remoteEnvironmentId,
-          title: "T3 Code",
-          workspaceRoot: "/srv/t3code",
+          title: "Control Plane",
+          workspaceRoot: "/srv/cp",
         },
         {
           environmentId: remoteEnvironmentId,
-          title: "T3 Code worktree",
-          workspaceRoot: "/srv/t3code-feature",
+          title: "Control Plane worktree",
+          workspaceRoot: "/srv/cp-feature",
         },
       ],
       locationByEnvironmentId: locations,
@@ -142,13 +142,13 @@ describe("buildCommandPaletteProjectMetadata", () => {
       projects: [
         {
           environmentId: remoteEnvironmentId,
-          title: "T3 Code",
-          workspaceRoot: "/srv/t3code",
+          title: "Control Plane",
+          workspaceRoot: "/srv/cp",
         },
         {
           environmentId: secondRemoteEnvironmentId,
-          title: "T3 Code mirror",
-          workspaceRoot: "/srv/mirror/t3code",
+          title: "Control Plane mirror",
+          workspaceRoot: "/srv/mirror/cp",
         },
       ],
       locationByEnvironmentId: new Map([
@@ -165,8 +165,8 @@ describe("buildCommandPaletteProjectMetadata", () => {
       projects: [
         {
           environmentId: remoteEnvironmentId,
-          title: "T3 Code",
-          workspaceRoot: "/srv/t3code",
+          title: "Control Plane",
+          workspaceRoot: "/srv/cp",
         },
       ],
       locationByEnvironmentId: new Map(),
@@ -599,7 +599,7 @@ describe("buildThreadActionItems", () => {
   it("keeps message excerpts searchable without replacing thread metadata", () => {
     const [item] = buildThreadActionItems({
       threads: [makeThread({ branch: "feat/search" })],
-      projectTitleById: new Map([[PROJECT_ID, "T3 Code"]]),
+      projectTitleById: new Map([[PROJECT_ID, "Control Plane"]]),
       sortOrder: "updated_at",
       icon: null,
       getContentMatch: () => ({
@@ -616,7 +616,7 @@ describe("buildThreadActionItems", () => {
       snippet: "The relay reconnect is now bounded.",
       query: "reconnect",
     });
-    expect(item?.description).toBe("T3 Code · #feat/search");
+    expect(item?.description).toBe("Control Plane · #feat/search");
   });
 
   it("surfaces threads when the query is their ID, without outranking title matches", () => {
@@ -632,7 +632,7 @@ describe("buildThreadActionItems", () => {
     });
     const items = buildThreadActionItems({
       threads: [idThread, titleThread],
-      projectTitleById: new Map([[PROJECT_ID, "T3 Code"]]),
+      projectTitleById: new Map([[PROJECT_ID, "Control Plane"]]),
       sortOrder: "updated_at",
       icon: null,
       runThread: async (_thread) => undefined,
@@ -656,7 +656,7 @@ describe("buildThreadActionItems", () => {
   it("prefers renderDescription when provided", () => {
     const [item] = buildThreadActionItems({
       threads: [makeThread({ branch: "feat/search", worktreePath: "/tmp/wt" })],
-      projectTitleById: new Map([[PROJECT_ID, "T3 Code"]]),
+      projectTitleById: new Map([[PROJECT_ID, "Control Plane"]]),
       sortOrder: "updated_at",
       icon: null,
       renderDescription: (thread, { projectTitle }) =>
@@ -664,7 +664,7 @@ describe("buildThreadActionItems", () => {
       runThread: async (_thread) => undefined,
     });
 
-    expect(item?.description).toBe("T3 Code:feat/search:wt");
+    expect(item?.description).toBe("Control Plane:feat/search:wt");
   });
 
   it("filters archived threads out of thread search items", () => {

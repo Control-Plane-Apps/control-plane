@@ -359,7 +359,7 @@ const harness = (input: HarnessInput = {}) => {
           }),
       }),
     ),
-    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-machines-" })),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-machines-" })),
     Layer.provideMerge(NodeServices.layer),
   );
   const run = <A, E>(
