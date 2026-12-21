@@ -12,7 +12,6 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
-  matchesAgentEstimate,
   CommandId,
   MessageId,
   ProjectId,
@@ -1081,11 +1080,6 @@ const make = Effect.gen(function* () {
       if (Option.isSome(existing)) {
         if ((input.manager === true) !== (existing.value.manager === true))
           return yield* new RemoteAgentError({ detail: "Retry with the original agent role." });
-        const original = existing.value.estimate;
-        if (input.estimate && !matchesAgentEstimate(original, input.estimate))
-          return yield* new RemoteAgentError({
-            detail: "Retry with the original workload estimate.",
-          });
         const caller = yield* captureCaller(existing.value);
         if (caller) {
           yield* caller.recheck;
@@ -2408,11 +2402,6 @@ const make = Effect.gen(function* () {
               )
                 return yield* placementChanged();
               const latest = current.value;
-              const expected = input.estimate ?? record.estimate;
-              if (expected && !matchesAgentEstimate(latest.estimate, expected))
-                return yield* new RemoteAgentError({
-                  detail: "Retry with the original workload estimate.",
-                });
               if (!caller) {
                 if (latest.creatorPlacement) return yield* placementChanged();
                 const creator = yield* store

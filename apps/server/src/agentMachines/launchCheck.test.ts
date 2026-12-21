@@ -55,12 +55,13 @@ describe("decideLaunch", () => {
     });
   });
 
-  it("compares the estimate with available memory minus the cushion", () => {
-    assert.isTrue(decideLaunch(office, "Office-1", 11 * GiB).ok);
-    assert.deepStrictEqual(decideLaunch(office, "Office-1", 12 * GiB), {
+  it("decides only from live consumption, with no per-task estimate", () => {
+    // Any spare memory beyond the cushion admits; exactly the cushion refuses.
+    assert.isTrue(decideLaunch({ ...office, availableBytes: 8 * GiB + MiB }, "Office-1").ok);
+    assert.deepStrictEqual(decideLaunch({ ...office, availableBytes: 8 * GiB }, "Office-1"), {
       ok: false,
       kind: "linux",
-      reason: "Not enough memory on Office-1 (host): 20 GB available, 8 GB cushion, 12 GB estimate",
+      reason: "Not enough memory on Office-1 (host): 8 GB available, 8 GB cushion",
     });
   });
 
@@ -73,7 +74,7 @@ describe("decideLaunch", () => {
 
   it("admits Office-2 when the 12 GB service slice binds instead of subtracting the host cushion", () => {
     // Office-2: ~31.2 GiB RAM (7.8 GB host cushion), 29.7 GB MemAvailable,
-    // 12 GB MemoryMax, 3.4 GB MemoryCurrent (8.6 GB cgroup headroom), 0.5 GB estimate.
+    // 12 GB MemoryMax, 3.4 GB MemoryCurrent (8.6 GB cgroup headroom).
     const office2Base: HostMemory = {
       kind: "linux",
       totalBytes: 31.2 * GiB,
@@ -83,19 +84,18 @@ describe("decideLaunch", () => {
       swapBytesPerSecond: 0,
     };
     const margin = cgroupMarginBytes(12 * GiB);
-    assert.deepStrictEqual(decideLaunch(office2Base, "Office-2", 0.5 * GiB), {
+    assert.deepStrictEqual(decideLaunch(office2Base, "Office-2"), {
       ok: true,
       kind: "linux",
       spareBytes: 8.6 * GiB - margin,
     });
 
     // At 21:07 UTC, cgroup headroom was 2.3 GB on the same host (previously
-    // refused because 2.3 GB - 7.8 GB host cushion <= 0.5 GB estimate).
+    // refused because 2.3 GB - 7.8 GB host cushion was below zero).
     assert.deepStrictEqual(
       decideLaunch(
         { ...office2Base, cgroup: { limitBytes: 12 * GiB, headroomBytes: 2.3 * GiB } },
         "Office-2",
-        0.5 * GiB,
       ),
       {
         ok: true,
@@ -111,28 +111,27 @@ describe("decideLaunch", () => {
         kind: "linux",
         totalBytes: 31.2 * GiB,
         availableBytes: 29.7 * GiB,
-        cgroup: { limitBytes: 12 * GiB, headroomBytes: 0.9 * GiB },
+        cgroup: { limitBytes: 12 * GiB, headroomBytes: 0.5 * GiB },
         pressure: "normal",
         swapBytesPerSecond: 0,
       },
       "Office-2",
-      0.5 * GiB,
     );
     assert.deepStrictEqual(decision, {
       ok: false,
       kind: "linux",
       reason:
-        "Not enough memory on Office-2 (service limit): 0.9 GB available below 12 GB memory.max, 0.6 GB margin, 0.5 GB estimate",
+        "Not enough memory on Office-2 (service limit): 0.5 GB available below 12 GB memory.max, 0.6 GB margin",
     });
 
-    const withoutEstimate = decideLaunch(
+    const small = decideLaunch(
       {
         ...office,
         cgroup: { limitBytes: 4 * GiB, headroomBytes: 0.4 * GiB },
       },
       "Office-2",
     );
-    assert.deepStrictEqual(withoutEstimate, {
+    assert.deepStrictEqual(small, {
       ok: false,
       kind: "linux",
       reason:
@@ -145,19 +144,18 @@ describe("decideLaunch", () => {
       {
         kind: "linux",
         totalBytes: 31.2 * GiB,
-        availableBytes: 8 * GiB,
+        availableBytes: 7.5 * GiB,
         cgroup: { limitBytes: 12 * GiB, headroomBytes: 8.6 * GiB },
         pressure: "normal",
         swapBytesPerSecond: 0,
       },
       "Office-2",
-      0.5 * GiB,
     );
     assert.deepStrictEqual(decision, {
       ok: false,
       kind: "linux",
       reason:
-        "Not enough memory on Office-2 (host): 8 GB available, 7.8 GB cushion, 0.5 GB estimate",
+        "Not enough memory on Office-2 (host): 7.5 GB available, 7.8 GB cushion",
     });
   });
 
@@ -331,12 +329,12 @@ describe("readers", () => {
       path in files ? Promise.resolve(files[path]!) : Promise.reject(new Error(path));
     const sample = () => readLinux(read, makeSwapSampler({ sleep: () => Promise.resolve() }));
     const quiet = await sample();
-    assert.isTrue(decideLaunch(quiet, "Office-1", GiB).ok);
+    assert.isTrue(decideLaunch(quiet, "Office-1").ok);
     assert.strictEqual(quiet.pressureDetail, `${service} PSI some 0%, full 0%`);
 
     files[leaf] = "some avg10=99";
     const partial = await sample();
-    assert.isFalse(decideLaunch(partial, "Office-1", GiB).ok);
+    assert.isFalse(decideLaunch(partial, "Office-1").ok);
     assert.include(partial.pressureDetail, "full unknown");
     files[leaf] = "full avg10=11";
     assert.equal((await sample()).pressure, "critical");
@@ -379,7 +377,6 @@ describe("readers", () => {
         const check = launchCheck({
           label: "Office-2",
           env: {},
-          estimateBytes: 0.5 * GiB,
           read: () => readLinux(read, makeSwapSampler({ interval: 1 })),
         });
 
@@ -390,7 +387,7 @@ describe("readers", () => {
           spareBytes: memoryMax - memoryCurrent - cgroupMarginBytes(memoryMax),
         });
 
-        // 2.3 GB cgroup headroom (9.7 GB current) still admits a 0.5 GB estimate.
+        // 2.3 GB cgroup headroom (9.7 GB current) still admits.
         memoryCurrent = Math.round(9.7 * GiB);
         assert.deepStrictEqual(yield* check, {
           ok: true,
@@ -430,7 +427,6 @@ describe("readers", () => {
         const check = launchCheck({
           label: "Office-1",
           env,
-          estimateBytes: GiB / 2,
           read: () => readLinux(read, makeSwapSampler({ interval: 1 })),
         });
 
@@ -707,7 +703,7 @@ for (const [path, value] of [
       advance();
       const recovered = await host();
       assert.equal(recovered.linuxMarginBytes, 8 * GiB);
-      assert.isFalse(decideLaunch(recovered, "Linux", 512 * MiB).ok);
+      assert.isFalse(decideLaunch(recovered, "Linux").ok);
     },
   );
 }

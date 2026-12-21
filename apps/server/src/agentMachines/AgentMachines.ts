@@ -577,7 +577,7 @@ const make = Effect.gen(function* () {
             capacity: null,
           } satisfies PlacementCandidate;
         const ready = yield* homeReadiness;
-        const decision = yield* inspect(project.id, project.estimate);
+        const decision = yield* inspect(project.id);
         return {
           id: LOCAL_AGENT_MACHINE,
           label: descriptor.label,

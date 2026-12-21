@@ -1,7 +1,3 @@
-import type { AgentWorkloadEstimate } from "@t3tools/contracts";
-
-const MiB = 1024 ** 2;
-
 // Keep the cold cushion until we have several distinct, recent observations.
 // A burst can increase it immediately. Quiet periods release the extra margin
 // once the burst leaves the window. Concurrent reads do not count as elapsed time.
@@ -25,29 +21,4 @@ export function makeLinuxMargin() {
     }
     return Math.min(cold, Math.floor(cold / 2) + 2 * drop);
   };
-}
-
-// Each observation is growth during one turn, never total resident usage.
-// Keep a bounded recent high water mark per workload. A partial observation
-// can raise a prediction but cannot displace the caller's estimate.
-export function makeWorkloadHistory() {
-  const history = new Map<string, number[]>();
-  const observe = (workload: string, growth: number) => {
-    if (!Number.isSafeInteger(growth) || growth <= 0) return;
-    const peaks = history.get(workload) ?? [];
-    peaks.push(growth);
-    if (peaks.length > 16) peaks.shift();
-    history.delete(workload);
-    history.set(workload, peaks);
-    if (history.size > 128) {
-      const oldest = history.keys().next().value;
-      if (oldest !== undefined) history.delete(oldest);
-    }
-  };
-  const estimate = (request?: AgentWorkloadEstimate) => {
-    const peaks = request ? history.get(request.workload) : undefined;
-    const predicted = peaks ? Math.ceil(Math.max(...peaks) * 1.25) : 0;
-    return Math.max(request?.bytes ?? 512 * MiB, predicted);
-  };
-  return { observe, estimate };
 }

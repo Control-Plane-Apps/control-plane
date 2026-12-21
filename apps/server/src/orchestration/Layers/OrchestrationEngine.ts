@@ -648,16 +648,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               );
               if (destination && (!destination.agent || destination.active)) continue;
             }
-            const phaseEstimate =
-              phaseTurn &&
-              command.type === "thread.turn.start" &&
-              command.message.source?.kind === "agent"
-                ? command.message.source.backlog?.nextPhase
-                : undefined;
-            launchDecisions.set(
-              thread.id,
-              yield* admission.launch(thread.id, envelope.agentEstimate, phaseEstimate),
-            );
+            launchDecisions.set(thread.id, yield* admission.launch(thread.id));
             break;
           }
         }

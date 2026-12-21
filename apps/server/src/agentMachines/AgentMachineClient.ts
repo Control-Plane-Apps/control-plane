@@ -13,7 +13,6 @@ import { CLAUDE_PLAN_PEER_PATH, type ClaudePlanAssignment } from "../claudePlans
 import {
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
-  matchesAgentEstimate,
   AuthAccessTokenType,
   AuthEnvironmentBootstrapTokenType,
   AuthOrchestrationOperateScope,
@@ -335,11 +334,8 @@ export const fetchPeerReadiness = (
           ...(linkedRequestId ? { linkedRequestId } : {}),
         },
       });
-      if (estimate && !matchesAgentEstimate(result.estimate, estimate))
-        return yield* new PeerError({
-          kind: "incompatible",
-          detail: "Update Control Plane on the linked machine to support workload estimates.",
-        });
+      // The estimate is forwarded for peers on 0.0.135 and earlier. Whether a peer
+      // echoes it no longer matters: only live consumption decides placement.
       return result;
     }),
     READINESS_TIMEOUT,

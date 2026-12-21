@@ -630,6 +630,14 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
             architecture: Schema.optionalKey(Schema.String),
             execution: Schema.optionalKey(AgentExecutionCapabilities),
             machine: Schema.optionalKey(Schema.String),
+            // Damped ranking readings. Optional both ways: older homes drop it.
+            load: Schema.optionalKey(
+              Schema.Struct({
+                cpuBusy: Schema.optionalKey(Schema.Number),
+                ioSome: Schema.optionalKey(Schema.Number),
+                diskFreeGiB: Schema.optionalKey(Schema.Number),
+              }),
+            ),
           }),
         ),
         capacityReason: Schema.optionalKey(Schema.String),

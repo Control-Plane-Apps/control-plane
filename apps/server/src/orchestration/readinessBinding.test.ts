@@ -324,7 +324,7 @@ it.effect("decodes an older peer without deriving a binding from its capacity de
   }).pipe(Effect.provideService(HttpClient.HttpClient, client));
 });
 
-it.effect("carries the workload estimate through readiness for every capacity probe", () =>
+it.effect("checks live capacity on every readiness probe without passing the estimate", () =>
   Effect.gen(function* () {
     const { web, linked, setPrincipal, inspections } = yield* makePeer();
     const client = HttpClient.make((request, url) =>
@@ -354,9 +354,9 @@ it.effect("carries the workload estimate through readiness for every capacity pr
     setPrincipal({ ...linked, subject: UNTAGGED_LINK_SUBJECT });
     yield* probe("gpt-5.4");
     expect(inspections).toEqual([
-      { project: peerProject.id, estimate },
-      { project: peerProject.id, estimate },
-      { project: peerProject.id, estimate },
+      { project: peerProject.id, estimate: undefined },
+      { project: peerProject.id, estimate: undefined },
+      { project: peerProject.id, estimate: undefined },
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

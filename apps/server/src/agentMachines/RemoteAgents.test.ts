@@ -936,10 +936,11 @@ describe("RemoteAgents.reserve and start", () => {
             const remote = yield* RemoteAgents;
             const store = yield* RemoteAgentStore;
             yield* store.put(Option.getOrThrow(result.pending));
-            const conflict = yield* Effect.flip(
-              remote.reserve(createInput({ estimate: { ...estimate, bytes: 1 } })),
+            // Estimates never decide capacity, so a different one is not a conflict.
+            const changed = yield* remote.reserve(
+              createInput({ estimate: { ...estimate, bytes: 1 } }),
             );
-            expect(conflict.detail).toContain("original workload estimate");
+            expect(changed.existed).toBe(true);
             const again = yield* remote.reserve(createInput());
             expect(again.record.estimate).toEqual(estimate);
             expect(again.existed).toBe(true);
