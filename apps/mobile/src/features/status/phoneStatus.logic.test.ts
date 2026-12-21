@@ -1,0 +1,136 @@
+import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import {
+  decisionDeckAttempt,
+  phoneLineLabel,
+  phoneStatusPageKey,
+  phoneBoard,
+  phoneLine,
+  selectedAnswers,
+} from "./phoneStatus.logic";
+
+const at = "2026-11-01T10:00:00.000Z";
+const later = "2026-11-01T11:00:00.000Z";
+function status(id: string, extra: Partial<ProjectStatus> = {}): ProjectStatus {
+  return { id, title: id, summary: "Started", updatedAt: at, state: "working", ...extra };
+}
+const first: ProjectStatusDecision = {
+  openedAt: at,
+  question: "Continue?",
+  answer: "Yes",
+  recommendation: "Continue.",
+};
+const second: ProjectStatusDecision = {
+  openedAt: later,
+  rank: "deploy",
+  question: "Stop?",
+  answer: "Stop",
+  recommendation: "Stop.",
+};
+
+describe("phone Status", () => {
+  it("keeps shipped and scheduled rows out, ranks questions and keeps finished rows last", () => {
+    const board = phoneBoard([
+      status("finished", { state: "done", nextDeploy: true }),
+      status("scheduled", { scheduleId: "s" }),
+      status("gone", { dismissedAt: at }),
+      status("new"),
+      status("stuck", { kind: "waiting" }),
+      status("legacy", { state: "needs-you", decision: first }),
+      status("progress", {
+        outcomes: [
+          { label: "Ready", complete: true },
+          { label: "Verified", complete: false },
+        ],
+      }),
+      status("urgent", { state: "needs-you", questions: [first, second] }),
+    ]);
+    expect(board.map((l) => l.status.id)).toEqual([
+      "urgent",
+      "legacy",
+      "stuck",
+      "progress",
+      "new",
+      "finished",
+    ]);
+    expect(board[0]?.questions).toEqual([second, first]);
+    expect(board[3]?.progress).toBe(0.5);
+    expect(board.filter((l) => l.next).map((l) => l.status.id)).toEqual(["finished"]);
+  });
+  it("keeps the oldest tie first and omits stale, unpicked and blank answers", () => {
+    const questions = phoneLine(
+      status("x", { state: "needs-you", questions: [{ ...second, rank: "normal" }, first] }),
+    ).questions;
+    expect(questions[0]).toBe(first);
+    expect(
+      selectedAnswers(questions, {
+        [at]: "recommended",
+        [later]: { custom: "  " },
+        old: "recommended",
+      }),
+    ).toEqual([{ openedAt: at, response: "Yes" }]);
+    expect(
+      selectedAnswers(questions, { [later]: { custom: "  Wait  " }, [at]: "recommended" }),
+    ).toEqual([
+      { openedAt: at, response: "Yes" },
+      { openedAt: later, response: "Wait" },
+    ]);
+  });
+  it("keeps a pick on its question across reordering and drops it on a rewrite", () => {
+    const picks = { [later]: { custom: "Later" } };
+    const changed = { ...second, openedAt: "2026-11-01T11:01:00.000Z", question: "Try again?" };
+    expect(selectedAnswers([second, first], picks)).toEqual(
+      selectedAnswers([first, second], picks),
+    );
+    expect(selectedAnswers([first, changed], picks)).toEqual([]);
+  });
+  it("separates legacy actions from questions and does not light up a held answer", () => {
+    expect(phoneLine(status("action", { state: "needs-you" })).stage).toBe("stuck");
+    expect(
+      phoneLine(status("held", { state: "needs-you", decision: { ...first, heldAt: later } }))
+        .questions,
+    ).toEqual([]);
+  });
+  it("shows only unanswered questions and restores history after the last answer", () => {
+    const answered = { ...first, answeredAt: later };
+    expect(
+      phoneLine(status("x", { state: "needs-you", questions: [answered, second] })).questions,
+    ).toEqual([second]);
+    expect(phoneLine(status("x", { state: "needs-you", decision: answered })).stage).toBe(
+      "working",
+    );
+  });
+});
+
+describe("Status composer ownership", () => {
+  it("suppresses the automatic deck through Hide but allows a new question", () => {
+    const reading = decisionDeckAttempt(null, "question-1", true);
+    expect(reading.open).toBe(false);
+    expect(decisionDeckAttempt(reading.attempted, "question-1", false).open).toBe(false);
+    expect(decisionDeckAttempt(reading.attempted, "question-2", false).open).toBe(true);
+  });
+  it("keeps both draft types across a deploy move without leaking to another line", () => {
+    const before = phoneLine(status("one", { state: "needs-you", questions: [first, second] }));
+    const moved = phoneLine({ ...before.status, nextDeploy: true, updatedAt: later });
+    const key = phoneStatusPageKey("thread", before, false);
+    expect(phoneStatusPageKey("thread", moved, true)).toBe(key);
+    expect(phoneStatusPageKey("thread", phoneLine({ ...moved.status, id: "two" }), true)).not.toBe(
+      key,
+    );
+    expect(phoneStatusPageKey("other", moved, true)).not.toBe(key);
+    const picks = { [at]: { custom: "Later" }, [later]: "recommended" } as const;
+    expect(selectedAnswers(moved.questions, picks)).toEqual([
+      { openedAt: later, response: "Stop" },
+      { openedAt: at, response: "Later" },
+    ]);
+  });
+  it("announces the stage when the same line changes state", () => {
+    const line = status("build");
+    expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Stuck");
+    expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
+      "build, Needs you",
+    );
+    expect(phoneLineLabel(phoneLine({ ...line, state: "done" }))).toBe("build, Done");
+  });
+});
