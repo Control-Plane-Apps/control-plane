@@ -224,6 +224,142 @@ const make = Effect.gen(function* () {
       cause: new Error("Unverified follow-up"),
     });
 
+  const instructionLimit = 32;
+  const instructionDenied = (reason: string) => {
+    const detail = reason + " Nothing was sent. Check delivery receipts before continuing.";
+    return new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  };
+
+  // A report can prompt several independent instructions. Bound that fan-out even
+  // across reports and restarts. Only an adopted human request resets the window.
+  const claimInstruction = Effect.fn("ThreadsToolkit.claimInstruction")(function* (
+    sender: ThreadId,
+    target: ThreadId,
+    active: TurnId,
+    parent: MessageId,
+    text: string,
+  ) {
+    if (!sql) return yield* instructionDenied("Cannot verify the coordinator request.");
+    const digest = (parts: readonly unknown[]) =>
+      encodeManagedSendKey(parts).pipe(
+        Effect.flatMap((key) => crypto.digest("SHA-256", new TextEncoder().encode(key))),
+        Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
+        Effect.orDie,
+      );
+    const key = yield* digest([sender, target, active, text.trim()]);
+    // Concurrent distinct sends can observe the same next slot. Re-read only
+    // after a confirmed collision, never after an uncertain dispatch.
+    const exhausted = () =>
+      instructionDenied(
+        `The coordinator reached ${instructionLimit} instructions to this agent. A new user message to the coordinator resets this limit.`,
+      );
+    for (let attempt = 0; attempt < instructionLimit; attempt++) {
+      const [window] = yield* toSendFailure(sql<{
+        reset: string | null;
+        serial: number;
+        used: number;
+        duplicate: number;
+        refusedAnswer: string | null;
+      }>`
+      WITH current_turn AS (
+        SELECT t.row_id FROM projection_thread_sessions s
+        JOIN projection_turns t ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id
+        WHERE s.thread_id=${sender} AND s.active_turn_id=${active} AND t.state='running'
+      ), boundary AS (
+        SELECT m.message_id FROM projection_thread_messages m
+        WHERE m.thread_id=${sender} AND m.role='user'
+          AND (json_extract(m.source_json,'$.kind')='remote-user' OR
+            (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
+              (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
+                OR m.message_id GLOB 'cp-status:*:question:*')))
+          AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=m.thread_id
+            AND t.turn_id IS NOT NULL AND t.row_id <= (SELECT row_id FROM current_turn)
+            AND (t.pending_message_id=m.message_id OR EXISTS (
+              SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=t.thread_id
+                AND a.turn_id=t.turn_id AND a.kind='provider.user-steer.accepted'
+                AND json_extract(a.payload_json,'$.requestId')=m.message_id)))
+        ORDER BY m.rowid DESC LIMIT 1
+      )
+      SELECT (SELECT message_id FROM boundary) AS reset,
+        count(*) AS serial,
+        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.reset') IS (SELECT message_id FROM boundary)) AS used,
+        max(CASE WHEN refused.command_id IS NOT NULL AND json_extract(payload_json,'$.key')=${key}
+          AND json_extract(payload_json,'$.parent')=${parent} THEN (
+            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
+            WHERE a.activity_id=refused.command_id AND a.kind='agent-instruction.refused'
+          ) END) AS refusedAnswer,
+        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.key')=${key}) AS duplicate
+      FROM projection_thread_activities LEFT JOIN orchestration_command_receipts refused
+        ON refused.command_id='cp-instruction-refused:' || activity_id AND refused.status='accepted'
+      WHERE thread_id=${sender} AND kind='agent-instruction.claim'
+        AND json_extract(payload_json,'$.target')=${target}
+      HAVING EXISTS (SELECT 1 FROM current_turn)`);
+      if (!window) return yield* instructionDenied("The coordinator turn is no longer active.");
+      if (window.duplicate)
+        return yield* instructionDenied("This instruction was already claimed for this request.");
+      if (window.used >= instructionLimit) return yield* exhausted();
+      // Contenders for the same slot share a command receipt. Only the winner
+      // may deliver, even if the process exits before the receiver acknowledges.
+      const id = EventId.make(yield* randomUuid);
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      const slot = yield* digest([sender, target, window.reset, window.serial]);
+      const receipt = yield* toSendFailure(
+        engine.dispatch({
+          type: "thread.activity.append",
+          threadId: sender,
+          commandId: CommandId.make("cp-instruction:" + slot),
+          activity: {
+            id,
+            kind: "agent-instruction.claim",
+            tone: "info",
+            summary: "Reserved a coordinator instruction",
+            payload: { target, parent, reset: window.reset, key },
+            turnId: active,
+            createdAt,
+          },
+          createdAt,
+        }),
+      );
+      const event = Option.getOrUndefined(
+        yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
+      );
+      if (
+        event?.type !== "thread.activity-appended" ||
+        event.commandId !== "cp-instruction:" + slot
+      )
+        return yield* instructionDenied("Cannot verify the delivery slot.");
+      if (event.payload.activity.id === id)
+        return { key: id, turnId: active, refusedAnswer: window.refusedAnswer };
+    }
+    return yield* exhausted();
+  });
+
+  const releaseRefused = (
+    sender: ThreadId,
+    reservation: { key: EventId; turnId: TurnId },
+    revisionOf?: TurnId,
+  ) =>
+    Effect.gen(function* () {
+      const id = "cp-instruction-refused:" + reservation.key;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* toSendFailure(
+        engine.dispatch({
+          type: "thread.activity.append",
+          threadId: sender,
+          commandId: CommandId.make(id),
+          createdAt,
+          activity: {
+            id: EventId.make(id),
+            kind: "agent-instruction.refused",
+            tone: "info",
+            summary: "Instruction refused before delivery",
+            payload: { claim: reservation.key, ...(revisionOf ? { revisionOf } : {}) },
+            turnId: reservation.turnId,
+            createdAt,
+          },
+        }),
+      );
+    });
   // Follow the adopted message, never a newer queued message or transcript
   // text. An unprompted continuation inherits the last prompted turn.
   const resolveReply = Effect.fn("ThreadsToolkit.replyRoute")(function* (
@@ -231,6 +367,7 @@ const make = Effect.gen(function* () {
     target: ThreadId,
     title: string,
     {
+      coordinatorInstruction,
       managedRequest,
       placedCoordinator,
       content,
@@ -240,6 +377,7 @@ const make = Effect.gen(function* () {
       intent,
       explicit,
     }: {
+      coordinatorInstruction?: string | undefined;
       placedCoordinator?: ThreadId;
       managedRequest?: "local" | RemoteAgentRecord | undefined;
       content?: boolean;
@@ -328,6 +466,142 @@ const make = Effect.gen(function* () {
       }
     }
     if (trigger && isProgressQuestion(trigger.text)) return yield* followUpDenied();
+    let reservation: { key: EventId; turnId: TurnId; refusedAnswer: string | null } | undefined;
+    if (
+      !active &&
+      turnId &&
+      coordinatorInstruction !== undefined &&
+      sql &&
+      (yield* toSendFailure(sql`
+      SELECT 1 FROM projection_thread_activities WHERE thread_id=${sender.id} AND turn_id=${turnId}
+        AND kind='agent-instruction.claim' LIMIT 1`)).length
+    )
+      return yield* instructionDenied("The coordinator turn has ended.");
+    // Only a delivered push can authorize an independent instruction. Old
+    // unbound reports retain the existing verified reply rules below.
+    const deliveredPush =
+      push && messageId && sql && coordinatorInstruction !== undefined
+        ? (yield* toSendFailure(sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id=${messageId}
+        AND aggregate_id=${sender.id} AND aggregate_kind='thread' AND status='accepted'`)).length >
+          0
+        : false;
+    if (
+      active &&
+      messageId &&
+      coordinatorInstruction !== undefined &&
+      !intent &&
+      !explicit &&
+      (!push || deliveredPush) &&
+      (trigger?.source ||
+        !["cp-send:", "agent-message:", "cp-agent-message:", "cp-remote-send:"].some((prefix) =>
+          messageId.startsWith(prefix),
+        ) ||
+        isTaskHandoffDeliveryId(messageId, sender.id))
+    ) {
+      if (
+        trigger?.threadId !== sender.id ||
+        trigger.role !== "user" ||
+        sender.hasPendingApprovals ||
+        sender.hasPendingUserInput ||
+        sender.archivedAt ||
+        sender.settledAt ||
+        (push &&
+          (trigger.source?.kind !== "agent" ||
+            !trigger.source.threadId ||
+            !trigger.source.replyPath ||
+            trigger.source.replyPath.at(-1) !== trigger.source.threadId ||
+            !messageId.startsWith(agentPushId(trigger.source.threadId, "")))) ||
+        (trigger.source?.kind === "agent" &&
+          trigger.source.replyPath &&
+          trigger.source.replyPath.at(-1) !== trigger.source.threadId) ||
+        isProgressQuestion(trigger.text)
+      )
+        return yield* instructionDenied("Cannot verify an active, unblocked coordinator request.");
+      // The first answer must still prove the live exchange. A later instruction
+      // can queue only after that answer was confirmed, never on a lost ack.
+      const question =
+        trigger.source?.kind === "agent" &&
+        trigger.source.threadId === target &&
+        trigger.source.clarificationOf;
+      const [prior] =
+        question && sql
+          ? yield* toSendFailure(sql`
+        SELECT 1 FROM projection_thread_activities WHERE thread_id=${sender.id}
+          AND kind='agent-instruction.claim' AND NOT EXISTS (
+            SELECT 1 FROM orchestration_command_receipts WHERE command_id='cp-instruction-refused:' || activity_id AND status='accepted')
+          AND json_extract(payload_json,'$.parent')=${messageId}
+          AND json_extract(payload_json,'$.target')=${target} LIMIT 1`)
+          : [];
+      // A peer claim alone is not an answer. Its event ID also identifies
+      // the delivery, so unrelated answers with identical wording do not match.
+      const [localAnswer] =
+        question && sql && managedRequest === "local"
+          ? yield* toSendFailure(sql<{ actual: string | null; event: string }>`
+          SELECT e.event_type AS event,m.text AS actual FROM orchestration_command_receipts r
+          JOIN orchestration_events e ON e.sequence=r.result_sequence
+          LEFT JOIN projection_thread_messages m ON m.thread_id=${target}
+            AND m.message_id=${agentPeerMessageId(target, sender.id, "")} || json_extract(e.payload_json,'$.activity.id')
+          WHERE r.command_id=${answerClaim(target, messageId)} AND r.status='accepted' AND r.aggregate_id=${sender.id}`)
+          : [];
+      const [confirmed] =
+        question && sql && managedRequest !== "local"
+          ? yield* toSendFailure(sql`SELECT 1 FROM orchestration_command_receipts
+            WHERE command_id=${"cp-confirmed:" + answerClaim(target, messageId)}
+            AND aggregate_id=${sender.id} AND status='accepted'`)
+          : [];
+      const flight =
+        managedRequest && managedRequest !== "local" ? managedRequest.inFlight : undefined;
+      const remoteAnswer = flight?.answers?.find((answer) => answer.question === messageId);
+      const answered =
+        question &&
+        (localAnswer
+          ? localAnswer.event !== "thread.activity-appended" || localAnswer.actual !== null
+          : confirmed || flight?.answeredPeerMessageId === messageId);
+      if (question && (prior || localAnswer) && !answered)
+        return yield* instructionDenied(
+          "This question already has a claim. Verify its answer before sending more instructions.",
+        );
+      if (question && answered && !prior) {
+        const actual =
+          localAnswer?.actual ??
+          (managedRequest && managedRequest !== "local"
+            ? managedRequest.peerReceipts?.find(
+                (receipt) => receipt.messageId === remoteAnswer?.messageId,
+              )?.text
+            : undefined);
+        if (
+          !actual ||
+          actual.endsWith("\n\n" + coordinatorInstruction) ||
+          actual.endsWith("Answer to " + messageId + ":\n" + coordinatorInstruction)
+        )
+          return yield* instructionDenied(
+            "This answer was already claimed. Verify delivery before continuing.",
+          );
+      }
+      reservation = yield* claimInstruction(
+        sender.id,
+        target,
+        active,
+        messageId,
+        coordinatorInstruction,
+      );
+      if ((!question || answered) && !(push && trigger.source?.threadId === target))
+        return {
+          instruction: reservation,
+          parent: messageId,
+          route: {
+            replyPath:
+              trigger.source?.kind === "agent" && !trigger.source.scheduleId
+                ? [
+                    ...otherEdges,
+                    ...(trigger.source.replyPath ??
+                      (trigger.source.threadId ? [trigger.source.threadId] : [])),
+                    sender.id,
+                  ]
+                : [sender.id],
+          },
+        };
+    }
     const source = trigger?.source;
     if (
       !explicit &&
@@ -472,6 +746,7 @@ const make = Effect.gen(function* () {
     ) {
       const askingTurn = directTarget.session?.activeTurnId ?? null;
       return {
+        reservation,
         answer: {
           sender: sender.id,
           target,
@@ -512,10 +787,13 @@ const make = Effect.gen(function* () {
           request?.threadId === target &&
           request.source?.kind === "agent" &&
           request.source.threadId === sender.id &&
-          request.source.replyTo === sender.id &&
-          (yield* claimReply(sender.id, target, active, { question: messageId }))
-        )
-          return { route: { replyPath } };
+          request.source.replyTo === sender.id
+        ) {
+          const peerAnswerId = yield* claimReply(sender.id, target, active, {
+            question: messageId,
+          });
+          if (peerAnswerId) return { peerAnswerId, route: { replyPath } };
+        }
       }
       if (peer.kind === "remote") {
         const request = peer.record.inFlight;
@@ -554,11 +832,16 @@ const make = Effect.gen(function* () {
           );
           if (claim)
             return {
+              reservation,
               claim: { id: claim, turnId: active },
               route: { replyPath, requiredAnswer: { assignment, question: messageId } },
             };
         }
       }
+    }
+    if (reservation && !childResult) {
+      yield* releaseRefused(sender.id, reservation);
+      return yield* instructionDenied("Cannot verify the outstanding manager question.");
     }
     if (valid && (!repeated || clarifying) && !childResult) {
       const parent =
@@ -571,6 +854,7 @@ const make = Effect.gen(function* () {
     if (
       valid &&
       childResult &&
+      !reservation &&
       !content &&
       turnId &&
       managedRequest &&
@@ -706,14 +990,25 @@ const make = Effect.gen(function* () {
       }
       if (
         completed &&
-        (yield* claimReply(sender.id, target, active, { editTurn: completed, resume: true }))
+        // The original revision remains consumed. Only an identical, newly
+        // reserved retry of a proven refusal can reuse that verified answer.
+        (reservation?.refusedAnswer === completed ||
+          (!reservation?.refusedAnswer &&
+            (yield* claimReply(sender.id, target, active, { editTurn: completed, resume: true }))))
       )
         return {
           completedAnswer: true,
+          reservation,
           parent: messageId,
           route: { replyPath, revisionOf: completed },
         };
     }
+    if (reservation?.refusedAnswer) {
+      yield* releaseRefused(sender.id, reservation);
+      return yield* followUpDenied();
+    }
+    if (reservation && valid && childResult)
+      return { instruction: reservation, parent: messageId, route: { replyPath } };
     if (content) return yield* followUpDenied();
     // One durable, non-waking explanation per offending edge and triggering
     // turn. Retrying with a new tool-call id cannot extend that same cycle.
@@ -916,8 +1211,7 @@ const make = Effect.gen(function* () {
       if (handoff && input.followUp) return yield* followUpDenied();
       if (handoff) return handoff;
     }
-    // An answer to a linked manager is a peer steer on the existing
-    // assignment. Both tools must compete for the same question receipt.
+    // Both tools compete for the same guarded manager question receipt.
     const scope = peerScopeOf(sender, project);
     const manager =
       scope?.coordinatorId === sender.id &&
@@ -927,6 +1221,14 @@ const make = Effect.gen(function* () {
       !sender.settledAt;
     const target = { kind: "remote", record } as const;
     const reply = yield* resolveReply(sender, ThreadId.make(record.threadId), record.title, {
+      coordinatorInstruction:
+        sql &&
+        scope?.coordinatorId === sender.id &&
+        project &&
+        !isAssistantChannel(project, sender) &&
+        record.creatorThreadId === sender.id
+          ? input.message
+          : undefined,
       managedRequest: record,
       content: !!input.followUp && !isContinuation(input.message),
       explicit: !!input.followUp,
@@ -943,8 +1245,14 @@ const make = Effect.gen(function* () {
     const { queued } = yield* remote
       .send(record, {
         ...reply.route,
+        ...(reply.instruction
+          ? {
+              coordinatorInstruction: reply.instruction.turnId,
+              receiptId: "instruction-" + reply.instruction.key,
+            }
+          : {}),
         assignmentContext: input.assignmentContext,
-        ...(reply.completedAnswer
+        ...(reply.completedAnswer && !reply.reservation
           ? {
               peer: true,
               receiptId: reply.parent,
@@ -956,7 +1264,19 @@ const make = Effect.gen(function* () {
         replyTo: sender.id,
         runtimeMode: record.runtimeMode,
       })
-      .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })));
+      .pipe(
+        Effect.tapError((error) => {
+          const held = reply.instruction ?? reply.reservation;
+          return held && (error.turnRefused || error.capacityDeferred)
+            ? releaseRefused(
+                sender.id,
+                held,
+                reply.completedAnswer ? reply.route.revisionOf : undefined,
+              )
+            : Effect.void;
+        }),
+        Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+      );
     return { threadId: ThreadId.make(record.threadId), threadTitle: record.title, queued };
   });
 
@@ -1295,8 +1615,11 @@ const make = Effect.gen(function* () {
           sender: { id: sender.id, title: sender.title },
           replyTo: sender.id,
           runtimeMode: record.runtimeMode,
-          peer: true,
-          peerMessageLimits: scope.project.assistant?.peerMessageLimits,
+          // Only cp_thread_send supplies an already claimed manager answer.
+          // The guarded reply uses a normal assignment id on old receivers too.
+          ...(claimed
+            ? {}
+            : { peer: true, peerMessageLimits: scope.project.assistant?.peerMessageLimits }),
           // Only a caller identity keys duplicates. A generated id would make an
           // identical retry look like a new handoff, so those match by text.
           ...(record.manager && reply.completedAnswer ? { receiptId: reply.parent } : {}),
@@ -1305,8 +1628,15 @@ const make = Effect.gen(function* () {
           // Only a matched rejected turn receipt or a cached pre-dispatch
           // refusal proves nonacceptance. Never reopen on transport failure.
           Effect.tapError((error) => {
-            if (!("claim" in reply) || !error.turnRefused) return Effect.void;
-            const id = `cp-clarification-refused:${reply.claim.id}`;
+            if (
+              !("claim" in reply) ||
+              !(error.turnRefused || (reply.reservation && error.capacityDeferred))
+            )
+              return Effect.void;
+            // The same receipt releases both claims, including across a restart.
+            const id = reply.reservation
+              ? "cp-instruction-refused:" + reply.reservation.key
+              : `cp-clarification-refused:${reply.claim.id}`;
             return toSendFailure(
               engine.dispatch({
                 type: "thread.activity.append",
@@ -1327,6 +1657,28 @@ const make = Effect.gen(function* () {
           }),
           Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
         );
+      if (claimed?.reservation && !queued && !duplicate) {
+        // Completion clears the linked assignment. Keep the acknowledgement
+        // with the coordinator question so later instructions survive that change.
+        const id = "cp-confirmed:" + answerClaim(toId, claimed.route.requiredAnswer.question);
+        yield* toSendFailure(
+          engine.dispatch({
+            type: "thread.activity.append",
+            threadId: sender.id,
+            commandId: CommandId.make(id),
+            createdAt,
+            activity: {
+              id: EventId.make(id),
+              kind: "agent-reply.clarification-confirmed",
+              tone: "info",
+              summary: "Linked manager received the answer",
+              payload: { target: toId, ...claimed.route.requiredAnswer },
+              turnId: claimed.claim.turnId,
+              createdAt,
+            },
+          }),
+        );
+      }
       const coordinatorNotified =
         shouldNotify && !duplicate
           ? yield* notifyCoordinator(
@@ -1403,7 +1755,11 @@ const make = Effect.gen(function* () {
       .getPendingTurnStartByThreadId({ threadId: recipient.id })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
     const idle = isDeliveryIdle(recipient.session, Option.getOrNull(pendingStart), createdAt);
-    const id = agentPeerMessageId(recipient.id, sender.id, yield* randomUuid);
+    const id = agentPeerMessageId(
+      recipient.id,
+      sender.id,
+      reply.peerAnswerId ?? (yield* randomUuid),
+    );
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
@@ -1913,7 +2269,42 @@ const make = Effect.gen(function* () {
           );
           return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
         }
+        let coordinatorInstruction: string | undefined;
+        if (
+          sql &&
+          project &&
+          route?.replyTo === sender.value.id &&
+          workerId === null &&
+          agentManagerRole(project, sender.value) === "coordinator" &&
+          !isAssistantChannel(project, sender.value) &&
+          !input.followUp &&
+          input.message !== resumeAssignment
+        ) {
+          const creator = yield* toSendFailure(lineage.creatorOf(target.id));
+          if (creator !== sender.value.id)
+            return yield* instructionDenied("Cannot verify the agent creator.");
+          if (target.settledAt || target.archivedAt)
+            return yield* instructionDenied("The agent is settled or archived.");
+          if (
+            target.session?.status === "stopped" ||
+            target.session?.status === "interrupted" ||
+            target.latestTurn?.state === "interrupted"
+          )
+            return yield* instructionDenied("The agent was stopped or interrupted.");
+          if (target.hasPendingApprovals || target.hasPendingUserInput)
+            return yield* instructionDenied("The agent awaits approval or user input.");
+          if (yield* placementHomeOf(target))
+            return yield* instructionDenied("Agent handoff is held on another machine.");
+          // Empty shells must bind their original creation receipt below.
+          if (
+            sender.value.session?.activeTurnId ||
+            target.latestUserMessageAt !== null ||
+            target.latestTurn != null
+          )
+            coordinatorInstruction = text;
+        }
         const reply = yield* resolveReply(sender.value, target.id, target.title, {
+          coordinatorInstruction,
           managedRequest: route?.replyTo === sender.value.id ? "local" : undefined,
           content: !!input.followUp && !isContinuation(input.message),
           outgoing: input.message,
@@ -2010,28 +2401,35 @@ const make = Effect.gen(function* () {
         const commandId = CommandId.make(
           binding
             ? binding.startCommandId
-            : parent
-              ? "cp-managed-send:" +
-                (yield* crypto
-                  .digest(
-                    "SHA-256",
-                    new TextEncoder().encode(
-                      yield* encodeManagedSendKey([
-                        sender.value.id,
-                        parent,
-                        target.id,
-                        workerId,
-                        text,
-                      ]).pipe(Effect.orDie),
-                    ),
-                  )
-                  .pipe(
-                    Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
-                    Effect.orDie,
-                  ))
-              : queued
-                ? id
-                : yield* mintId("mcp-thread-send", target.id),
+            : reply.instruction
+              ? "cp-managed-send:instruction-" + reply.instruction.key
+              : parent
+                ? "cp-managed-send:" +
+                  (yield* crypto
+                    .digest(
+                      "SHA-256",
+                      new TextEncoder().encode(
+                        yield* encodeManagedSendKey([
+                          sender.value.id,
+                          parent,
+                          target.id,
+                          workerId,
+                          text,
+                          // A rejected local command can have a permanent receipt.
+                          // Only a proven refusal permits a new delivery ID.
+                          ...(reply.completedAnswer && reply.reservation?.refusedAnswer
+                            ? [reply.reservation.key]
+                            : []),
+                        ]).pipe(Effect.orDie),
+                      ),
+                    )
+                    .pipe(
+                      Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
+                      Effect.orDie,
+                    ))
+                : queued
+                  ? id
+                  : yield* mintId("mcp-thread-send", target.id),
         );
         // Keep the parent receipt stable across busy/idle retries. Only new
         // queued sends opt in to the parent-scoped delivery lookup.
@@ -2043,26 +2441,41 @@ const make = Effect.gen(function* () {
           source,
         };
         const receipt = yield* toSendFailure(
-          engine.dispatch(
-            queued
-              ? {
-                  type: "thread.message.user.append",
-                  commandId,
-                  threadId: target.id,
-                  message,
-                  createdAt,
-                }
-              : {
-                  type: "thread.turn.start",
-                  commandId,
-                  threadId: target.id,
-                  message: { ...message, role: "user" },
-                  runtimeMode: target.runtimeMode,
-                  interactionMode: target.interactionMode,
-                  createdAt,
-                },
-            { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
-          ),
+          engine
+            .dispatch(
+              queued
+                ? {
+                    type: "thread.message.user.append",
+                    commandId,
+                    threadId: target.id,
+                    message,
+                    createdAt,
+                  }
+                : {
+                    type: "thread.turn.start",
+                    commandId,
+                    threadId: target.id,
+                    message: { ...message, role: "user" },
+                    runtimeMode: target.runtimeMode,
+                    interactionMode: target.interactionMode,
+                    createdAt,
+                  },
+              { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
+            )
+            .pipe(
+              Effect.tapError((error) => {
+                const held = reply.instruction ?? reply.reservation;
+                return held &&
+                  (error._tag === "AgentCapacityDeferred" ||
+                    error._tag === "OrchestrationCommandInvariantError")
+                  ? releaseRefused(
+                      sender.value.id,
+                      held,
+                      reply.completedAnswer ? reply.route.revisionOf : undefined,
+                    )
+                  : Effect.void;
+              }),
+            ),
         );
         if (binding) {
           const delivered = yield* toSendFailure(

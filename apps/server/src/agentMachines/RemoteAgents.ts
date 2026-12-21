@@ -1,3 +1,4 @@
+import { instructionBlock } from "../orchestration/coordinatorInstruction.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
  * The MCP handlers call this for any agent the registry knows; the bridge
@@ -431,6 +432,8 @@ export interface RemoteAgentsShape {
       readonly runtimeMode: RuntimeMode;
       /** From an agent that does not manage this one (`cp_agent_message`); its result still goes back to it. */
       readonly peer?: boolean;
+      /** Home-only guard. The receiver sees a regular managed request. */
+      readonly coordinatorInstruction?: TurnId;
       /** A placed manager may only follow up with its own one-off child. */
       readonly managedOneOff?: boolean;
       readonly peerMessageLimits?: PeerMessageLimits | undefined;
@@ -653,7 +656,8 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
-      readonly adoptedDecisionId?: string;
+      readonly onDispatch?: () => void;
+      readonly adoptedQueueId?: string;
       readonly managed?: ManagedBinding | undefined;
       readonly recheckCaller?: Effect.Effect<void, RemoteAgentError> | undefined;
       readonly beforeFirstTurn?: Effect.Effect<void, RemoteAgentError> | undefined;
@@ -815,13 +819,21 @@ const make = Effect.gen(function* () {
       }
       const baselineTurnId =
         queued?.baselineTurnId === undefined ? observedTurn : queued.baselineTurnId;
-      // startQueued only admits an attempted decision after the peer
+      const instruction = queued?.messageId.startsWith(
+        REMOTE_SEND_PREFIX + current.threadId + ":instruction-",
+      );
+      // startQueued only admits an attempted delivery after the peer
       // proves adoption. Apply the normal acknowledgement without resending.
-      const adopted = input.adoptedDecisionId !== undefined;
+      const adopted = input.adoptedQueueId !== undefined;
       if (
         adopted !==
-          !!(queued?.decision && queued.baselineTurnId !== undefined && !queued.decisionPrepared) ||
-        (adopted && input.adoptedDecisionId !== input.messageId)
+          !!(
+            queued &&
+            (queued.decision || instruction) &&
+            queued.baselineTurnId !== undefined &&
+            !queued.decisionPrepared
+          ) ||
+        (adopted && input.adoptedQueueId !== input.messageId)
       )
         return yield* placementChanged();
       if (queued?.decision) {
@@ -838,7 +850,7 @@ const make = Effect.gen(function* () {
         )
           return;
       }
-      if (queued && queued.baselineTurnId === undefined) {
+      if (!instruction && queued && queued.baselineTurnId === undefined) {
         const saved = yield* store
           .update(record.threadId, (latest) => {
             if (
@@ -976,6 +988,31 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(storeFailed));
         if (!claimed) return;
       }
+      // A baseline is a durable attempt barrier. Write it only after the final
+      // caller and destination checks, immediately before handing off to dispatch.
+      if (instruction && !adopted) {
+        let reserved = false;
+        yield* store
+          .update(record.threadId, (latest) => {
+            const head = latest.queuedSends[0];
+            if (
+              !sameManagedState(latest, current) ||
+              !isActivePlacement(latest) ||
+              latest.inFlight ||
+              head?.messageId !== input.messageId ||
+              head.baselineTurnId !== undefined
+            )
+              return latest;
+            reserved = true;
+            return {
+              ...latest,
+              queuedSends: [{ ...head, baselineTurnId }, ...latest.queuedSends.slice(1)],
+            };
+          })
+          .pipe(Effect.mapError(storeFailed));
+        if (!reserved) return yield* placementChanged();
+      }
+      if (!adopted) input.onDispatch?.();
       if (!adopted)
         yield* send(
           {
@@ -1022,7 +1059,7 @@ const make = Effect.gen(function* () {
           input.origin === "create" ? input.bundledCreate : undefined,
         ).pipe(
           Effect.tapError((error) => {
-            if (queued?.decision && error.capacityDeferred) {
+            if (queued && (queued.decision || instruction) && error.capacityDeferred) {
               // Explicit deferral proves no effect. A lost response keeps the
               // baseline and requires reconciliation instead of a second send.
               return store
@@ -2290,6 +2327,7 @@ const make = Effect.gen(function* () {
   const sendMessage = (
     record: RemoteAgentRecord,
     input: Parameters<RemoteAgentsShape["send"]>[1],
+    onDispatch: () => void,
     caller?: {
       readonly original: RemoteAgentRecord;
       readonly recheck: Effect.Effect<void, RemoteAgentError>;
@@ -2299,6 +2337,19 @@ const make = Effect.gen(function* () {
       const stored = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
+      const refused = (reason: string) =>
+        new RemoteAgentError({ detail: reason + " Nothing was sent.", turnRefused: true });
+      if (input.coordinatorInstruction) {
+        if (!stored || !samePlacement(stored, record) || stored.creatorThreadId !== input.sender.id)
+          return yield* refused("Linked agent ownership or placement changed.");
+        if (stored.waitId) return yield* refused(onHold(stored).detail);
+        if (!isActivePlacement(stored))
+          return yield* refused(
+            stored.stoppingAt || stored.inFlight?.suppressed
+              ? "A Stop is pending."
+              : "The linked agent is inactive or on hold.",
+          );
+      }
       if (caller) yield* caller.recheck;
       const managed = caller ? managedBinding(record, caller.original) : undefined;
       if (
@@ -2377,6 +2428,18 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if ((managed || (input.requiredAnswer && latest.manager)) && !livePlacement(shell, latest))
         return yield* placementChanged();
+      if (input.coordinatorInstruction) {
+        if (!livePlacement(shell, latest)) return yield* refused("Linked agent placement changed.");
+        if (
+          view.settledAt ||
+          view.session?.status === "stopped" ||
+          view.session?.status === "interrupted" ||
+          view.latestTurn?.state === "interrupted"
+        )
+          return yield* refused("The linked agent is stopped or settled.");
+        if (view.hasPendingApprovals || view.hasPendingUserInput)
+          return yield* refused("The linked agent awaits approval or user input.");
+      }
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
@@ -2385,6 +2448,7 @@ const make = Effect.gen(function* () {
       let answerTurnId: TurnId | undefined;
       let unverified = "The assignment is no longer the active running turn.";
       if (
+        !input.coordinatorInstruction &&
         request &&
         !request.suppressed &&
         !request.noResult &&
@@ -2596,6 +2660,29 @@ const make = Effect.gen(function* () {
           return { queued, messageId };
         }
       }
+      // Peer reads can outlive the coordinator or its adopted question.
+      // Recheck immediately before dispatch, including after a workspace probe.
+      const question = input.requiredAnswer?.question;
+      const recheckCaller =
+        input.coordinatorInstruction || (latest.manager && question)
+          ? Effect.gen(function* () {
+              const [owner] = yield* sql`
+          SELECT 1 FROM projection_projects p
+          JOIN projection_threads t ON t.project_id=p.project_id
+          JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+          JOIN projection_turns turn ON turn.thread_id=t.thread_id AND turn.turn_id=s.active_turn_id
+          WHERE p.project_id=${latest.homeProjectId} AND p.deleted_at IS NULL
+            AND json_extract(p.assistant_json,'$.coordinatorThreadId')=t.thread_id
+            AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+            AND t.thread_id=${latest.creatorThreadId} AND t.thread_id=${input.sender.id}
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.settled_at IS NULL
+            AND t.pending_approval_count=0 AND t.pending_user_input_count=0
+            AND s.status='running' AND turn.state='running' AND (${input.coordinatorInstruction ?? null} IS NULL OR s.active_turn_id=${input.coordinatorInstruction ?? null})
+            AND (${question ?? null} IS NULL OR turn.pending_message_id=${question ?? null})
+        `.pipe(Effect.mapError(placementChanged));
+              if (!owner) return yield* placementChanged();
+            })
+          : caller?.recheck;
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
       if (
@@ -2605,6 +2692,7 @@ const make = Effect.gen(function* () {
           (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {
+        if (input.coordinatorInstruction && recheckCaller) yield* recheckCaller;
         if (managed) yield* verifyManagedSend(latest, input.sender.id, managed);
         if (caller) yield* caller.recheck;
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
@@ -2612,10 +2700,17 @@ const make = Effect.gen(function* () {
           .update(record.threadId, (current) => {
             if (input.revisionOf && !currentRevision(current, latest)) return current;
             if (
+              input.coordinatorInstruction &&
+              (!samePlacement(current, latest) || !isActivePlacement(current))
+            )
+              return current;
+            if (
               managed &&
               (!sameManagedState(current, latest) || !canManage(current, input.sender.id, managed))
             )
               return current;
+            // A failed registry write may have committed the queue entry.
+            onDispatch();
             return {
               ...current,
               queuedSends: enqueueDecision(current, {
@@ -2641,29 +2736,8 @@ const make = Effect.gen(function* () {
           return yield* placementChanged();
         return { queued: true };
       }
-      // Peer reads can outlive the coordinator or its adopted question.
-      // Recheck immediately before dispatch, including after a workspace probe.
-      const question = input.requiredAnswer?.question;
-      const recheckCaller =
-        latest.manager && question
-          ? Effect.gen(function* () {
-              const [owner] = yield* sql`
-          SELECT 1 FROM projection_projects p
-          JOIN projection_threads t ON t.project_id=p.project_id
-          JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
-          JOIN projection_turns turn ON turn.thread_id=t.thread_id AND turn.turn_id=s.active_turn_id
-          WHERE p.project_id=${latest.homeProjectId} AND p.deleted_at IS NULL
-            AND json_extract(p.assistant_json,'$.coordinatorThreadId')=t.thread_id
-            AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
-            AND t.thread_id=${latest.creatorThreadId} AND t.thread_id=${input.sender.id}
-            AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.settled_at IS NULL
-            AND t.pending_approval_count=0 AND t.pending_user_input_count=0
-            AND s.status='running' AND turn.state='running' AND turn.pending_message_id=${question}
-        `.pipe(Effect.mapError(placementChanged));
-              if (!owner) return yield* placementChanged();
-            })
-          : caller?.recheck;
       yield* startRequest(latest, {
+        onDispatch,
         managed,
         recheckCaller,
         origin: input.peer ? "peer" : "follow-up",
@@ -2734,9 +2808,49 @@ const make = Effect.gen(function* () {
             next.managedPeerProjectId !== undefined
       )
         return yield* placementChanged();
-      if (next.decision) {
+      const prefix = REMOTE_SEND_PREFIX + current.threadId + ":instruction-";
+      const instruction = next.messageId.startsWith(prefix);
+      const recheck = Effect.gen(function* () {
         if (
-          !isActiveManager(current, next.sender?.id ?? "") ||
+          !isActivePlacement(current) ||
+          current.creatorThreadId !== next.replyTo ||
+          next.sender?.id !== next.replyTo
+        )
+          return yield* new RemoteAgentError({
+            detail: "Agent ownership changed or the agent is on hold. Nothing was sent.",
+          });
+        const fresh = yield* machines
+          .shell(current.machineId, { fresh: true })
+          .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
+        const live = livePlacement(fresh, current);
+        if (
+          !live ||
+          live.settledAt ||
+          live.session?.status === "stopped" ||
+          live.session?.status === "interrupted" ||
+          live.latestTurn?.state === "interrupted"
+        )
+          return yield* new RemoteAgentError({
+            detail: "The linked agent is unavailable, settled or stopped. Nothing was sent.",
+          });
+        if (isThreadBusy(live))
+          return yield* new RemoteAgentError({
+            detail: "The linked agent is busy or awaits approval or user input. Nothing was sent.",
+          });
+        const reason = yield* instructionBlock(
+          sql,
+          next.messageId.slice(prefix.length),
+          next.replyTo,
+          current.threadId,
+          true,
+          current.homeProjectId,
+        ).pipe(Effect.mapError(storeFailed));
+        if (reason) return yield* new RemoteAgentError({ detail: reason + " Nothing was sent." });
+      });
+      if (instruction) yield* recheck;
+      if (next.decision || instruction) {
+        if (
+          (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||
           current.creatorThreadId !== next.replyTo ||
           view.session?.status === "stopped" ||
           ("settledAt" in view && view.settledAt != null)
@@ -2808,6 +2922,7 @@ const make = Effect.gen(function* () {
           ) {
             // Keep the attempt as a barrier for dependent work. Only an
             // unrelated immediate peer may advance, through normal admission.
+            if (instruction) return;
             const peer = current.queuedSends[1];
             if (peer && independentPeer(current, next, peer)) {
               yield* store
@@ -2832,10 +2947,11 @@ const make = Effect.gen(function* () {
           }
         }
         if (
-          current.deliveredDecision === next.decision.answer ||
-          !(yield* currentDecision(sql, current, next, next.decision).pipe(
-            Effect.mapError(storeFailed),
-          ))
+          next.decision &&
+          (current.deliveredDecision === next.decision.answer ||
+            !(yield* currentDecision(sql, current, next, next.decision).pipe(
+              Effect.mapError(storeFailed),
+            )))
         ) {
           yield* store
             .update(current.threadId, (latest) =>
@@ -2850,8 +2966,11 @@ const make = Effect.gen(function* () {
       const createdAt = yield* nowIso;
       yield* startRequest(current, {
         origin: "queue",
-        ...(next.decision && next.baselineTurnId !== undefined && !next.decisionPrepared
-          ? { adoptedDecisionId: next.messageId }
+        recheckCaller: instruction ? recheck : undefined,
+        ...((next.decision || instruction) &&
+        next.baselineTurnId !== undefined &&
+        !next.decisionPrepared
+          ? { adoptedQueueId: next.messageId }
           : {}),
         managed,
         peerMessageLimits: next.peerMessageLimits
@@ -3072,15 +3191,32 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(record.threadId, reassign(record, managerId, options)),
       ),
     send: (record, input) =>
-      write(
-        record.homeProjectId,
-        Effect.gen(function* () {
-          const caller = yield* captureCaller(record);
-          if ((input.managedOneOff === true) !== (caller !== undefined))
-            return yield* placementChanged();
-          return yield* withRemoteAgentLock(record.threadId, sendMessage(record, input, caller));
-        }),
-      ),
+      Effect.suspend(() => {
+        let dispatched = false;
+        const markDispatched = () => {
+          dispatched = true;
+        };
+        return write(
+          record.homeProjectId,
+          Effect.gen(function* () {
+            const caller = yield* captureCaller(record);
+            if ((input.managedOneOff === true) !== (caller !== undefined))
+              return yield* placementChanged();
+            return yield* withRemoteAgentLock(
+              record.threadId,
+              sendMessage(record, input, markDispatched, caller),
+            );
+          }),
+        ).pipe(
+          Effect.mapError((error) =>
+            !dispatched &&
+            (input.coordinatorInstruction ||
+              (record.manager && input.requiredAnswer && !input.peer))
+              ? new RemoteAgentError({ detail: error.detail, turnRefused: true })
+              : error,
+          ),
+        );
+      }),
     startQueued: (record, view, shell) =>
       write(
         record.homeProjectId,
