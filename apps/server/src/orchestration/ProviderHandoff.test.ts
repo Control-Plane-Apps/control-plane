@@ -18,12 +18,14 @@ describe("formatProviderHandoff", () => {
         user(
           "> Replying to update [reply:agent:pulse:1:date:team]\n> Running\n\nStop and replay the queue",
         ),
+        { ...assistant("Clarification response"), id: "clarification:question" },
       ],
       fromLabel: "Codex",
       maxChars: 12_000,
     });
     expect(result).toContain("Continue checking the release");
     expect(result).not.toContain("Stop and replay");
+    expect(result).not.toContain("Clarification response");
   });
 
   it("renders the conversation oldest first, skipping thinking and system notes", () => {

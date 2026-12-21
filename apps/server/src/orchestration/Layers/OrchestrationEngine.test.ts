@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import {
   ClientThreadTurnStartCommand,
   ThreadTurnStartCommand,
+  pulseReplyId,
   quoteReplyText,
   ApprovalRequestId,
   EnvironmentId,
@@ -2801,7 +2802,7 @@ describe("OrchestrationEngine", () => {
     const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
     const createdAt = now();
     const projectId = asProjectId("pulse-project");
-    const threadId = ThreadId.make("pulse-owner");
+    const threadId = ThreadId.make("pulse-owner/".repeat(20));
     const other = ThreadId.make("other-thread");
     try {
       await dispatch({
@@ -2859,7 +2860,7 @@ describe("OrchestrationEngine", () => {
       });
       const text = quoteReplyText(
         {
-          messageId: `agent:pulse:1:${createdAt}:${encodeURIComponent(threadId)}`,
+          messageId: pulseReplyId(1, createdAt, threadId),
           label: "coordinator update 1 (clarification only, no approval or replay)",
           text: item.text,
         },

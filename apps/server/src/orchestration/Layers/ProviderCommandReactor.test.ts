@@ -32,6 +32,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  pulseReplyId,
+  quoteReplyText,
   ModelSelection,
   ProviderRuntimeEvent,
   ProviderSession,
@@ -4743,6 +4745,60 @@ describe("ProviderCommandReactor", () => {
     );
     await dispatchUserTurn(harness, { id: "steer", text: "Use the first option" });
     await submitted.promise;
+    // A clarification while the normal steer is in flight must not reach the
+    // provider or take ownership of the pending steer receipt.
+    const projectId = asProjectId("project-1");
+    const item = {
+      id: "agent:pulse",
+      statusId: "agent:pulse",
+      projectId,
+      kind: "progress",
+      text: "Checks running.",
+      updatedAt: createdAt,
+    };
+    try {
+      await harness.runEffect(
+        harness.engine.dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("set-owner"),
+          assistant: { coordinatorThreadId: threadId },
+        }),
+      );
+      await harness.runEffect(
+        harness.engine.dispatch({
+          type: "thread.quiet.publish",
+          threadId,
+          createdAt,
+          commandId: CommandId.make("publish-update"),
+          quietThread: {
+            revision: 1,
+            updatedAt: createdAt,
+            items: [item],
+            decisions: [],
+            history: [],
+            activity: [],
+            alertIds: [],
+            readRevision: 0,
+            activeCount: 1,
+          },
+        }),
+      );
+      await dispatchUserTurn(harness, {
+        id: "clarify",
+        text: quoteReplyText(
+          {
+            messageId: pulseReplyId(1, createdAt, threadId),
+            label: "coordinator update 1",
+            text: item.text,
+          },
+          "yes 1",
+        ),
+      });
+    } catch (error) {
+      accepted.resolve();
+      throw error;
+    }
     const receipts = async () =>
       (await harness.readModel()).threads
         .find((t) => t.id === threadId)
@@ -4750,6 +4806,8 @@ describe("ProviderCommandReactor", () => {
     expect(await receipts()).toEqual([]);
     accepted.resolve();
     await harness.runEffect(delivered);
+    await harness.drain();
+    expect(harness.sendTurn).toHaveBeenCalledTimes(2);
     expect(await receipts()).toMatchObject([
       { turnId, payload: { requestId: "user-message-steer" } },
     ]);

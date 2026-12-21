@@ -1,7 +1,13 @@
-import { parseQuoteReply, type QuietThreadState } from "@t3tools/contracts";
+import { parseQuoteReply, pulseReplyId, type QuietThreadState } from "@t3tools/contracts";
 
 export function isProgressQuestion(text: string) {
   return parseQuoteReply(text)?.messageId.startsWith("agent:pulse:") === true;
+}
+
+export function isProgressExchange(message: { role: string; id?: string; text: string }) {
+  return message.role === "user"
+    ? isProgressQuestion(message.text)
+    : message.role === "assistant" && message.id?.startsWith("clarification:") === true;
 }
 
 // Use only the selected publication and the owner's current published facts.
@@ -13,8 +19,7 @@ export function publishedAnswer(state: QuietThreadState, text: string, threadId:
     version.items.some(
       (item) =>
         item.id === "agent:pulse" &&
-        reply.messageId ===
-          `agent:pulse:${version.revision}:${item.updatedAt}:${encodeURIComponent(threadId)}`,
+        reply.messageId === pulseReplyId(version.revision, item.updatedAt, threadId),
     ),
   );
   if (!publication) return undefined;

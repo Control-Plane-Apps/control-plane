@@ -1,4 +1,4 @@
-import { isProgressQuestion } from "./progressClarification.ts";
+import { isProgressExchange } from "./progressClarification.ts";
 import {
   NonNegativeInt,
   PROVIDER_DISPLAY_NAMES,
@@ -111,14 +111,16 @@ export function providerHandoffBudget(messageText: string | undefined): number {
  */
 export function formatProviderHandoff(input: {
   readonly messages: ReadonlyArray<
-    Pick<OrchestrationMessage, "role" | "text" | "attachments" | "context">
+    Pick<OrchestrationMessage, "role" | "text" | "attachments" | "context"> & {
+      readonly id?: string;
+    }
   >;
   readonly fromLabel: string;
   readonly maxChars: number;
 }): string | undefined {
   const sections = input.messages.flatMap((message) => {
     if (message.role !== "user" && message.role !== "assistant") return [];
-    if (message.role === "user" && isProgressQuestion(message.text)) return [];
+    if (isProgressExchange(message)) return [];
     const text = (
       message.role === "user"
         ? projectComposerContextForProvider({

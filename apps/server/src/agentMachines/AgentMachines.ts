@@ -1,4 +1,4 @@
-import { isProgressQuestion } from "../orchestration/progressClarification.ts";
+import { isProgressExchange } from "../orchestration/progressClarification.ts";
 import { ServerConfig } from "../config.ts";
 import { reconcileClaudePlans } from "../claudePlans/reconcile.ts";
 /**
@@ -1859,8 +1859,8 @@ const make = Effect.gen(function* () {
         const transcript = source.messages
           .filter(
             (message) =>
-              (message.role === "user" && !isProgressQuestion(message.text)) ||
-              message.role === "assistant",
+              (message.role === "user" || message.role === "assistant") &&
+              !isProgressExchange(message),
           )
           .reduce(
             (recent, message) =>
