@@ -14,6 +14,12 @@ const expectedDesktopBridgeApis = [
 ];
 const clerkPasskeysGlobal = "__clerk_internal_electron_passkeys";
 const preloadExecutionTimeoutMs = 1_000;
+// The preload branches on process.platform (macOS adds window-control and UI
+// update hooks), so run it once per packaged platform regardless of the host.
+const preloadPlatforms = ["darwin", "linux", "win32"];
+// Packaged windows load the app over the custom protocol, which enables the
+// macOS UI update bridge when a UI public key is baked into the build.
+const sandboxPageUrl = "t3code://app/index.html?__uiTicket=verify-preload-bundle";
 const desktopPackage = JSON.parse(
   NodeFS.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 );
@@ -62,6 +68,7 @@ const createSandboxModules = (exposedGlobals) => {
     invoke: () => Promise.resolve(undefined),
     on: () => undefined,
     removeListener: () => undefined,
+    send: () => undefined,
     sendSync: () => undefined,
   };
   const electron = {
@@ -69,6 +76,12 @@ const createSandboxModules = (exposedGlobals) => {
       exposeInMainWorld: (name, api) => exposedGlobals.set(name, api),
     },
     ipcRenderer,
+    webFrame: {
+      getZoomFactor: () => 1,
+      setZoomFactor: () => undefined,
+      getZoomLevel: () => 0,
+      setZoomLevel: () => undefined,
+    },
     webUtils: {
       getPathForFile: () => "",
     },
@@ -87,11 +100,45 @@ const createSandboxModules = (exposedGlobals) => {
   ]);
 };
 
-const executeBundle = (source, sandboxModules) => {
+// Models the DOM globals a sandboxed, context-isolated preload sees: its own
+// isolated window with event listeners, location and a document element.
+// Listener errors surface synchronously so a broken handler fails verification.
+const createSandboxWindow = () => {
+  const listeners = new Map();
+  const styleProperties = new Map();
+  const location = new URL(sandboxPageUrl);
+  const window = {
+    addEventListener: (type, listener) => {
+      if (typeof listener !== "function") return;
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(listener);
+    },
+    removeEventListener: (type, listener) => {
+      listeners.get(type)?.delete(listener);
+    },
+    dispatchEvent: (event) => {
+      // Copy first: a listener may remove itself while the event is dispatched.
+      for (const listener of Array.from(listeners.get(event.type) ?? [])) listener(event);
+      return true;
+    },
+    location,
+    document: {
+      documentElement: {
+        style: {
+          setProperty: (name, value) => styleProperties.set(name, String(value)),
+          removeProperty: (name) => styleProperties.delete(name),
+          getPropertyValue: (name) => styleProperties.get(name) ?? "",
+        },
+      },
+    },
+  };
+  return window;
+};
+
+const executeBundle = (source, sandboxModules, platform) => {
   const sandboxProcess = {
     contextIsolated: true,
-    // oxlint-disable-next-line t3code/no-global-process-runtime -- This standalone CI verifier supplies the preload's host platform without loading Effect.
-    platform: process.platform,
+    platform,
     versions: { electron: electronVersion },
   };
   const requireSandboxModule = (moduleName) => {
@@ -102,24 +149,77 @@ const executeBundle = (source, sandboxModules) => {
     }
     return sandboxModules.get(moduleName);
   };
+  const sandboxWindow = createSandboxWindow();
 
   NodeVM.runInNewContext(
     source,
     {
       process: sandboxProcess,
       require: requireSandboxModule,
+      // Chromium web platform globals a preload can use. Node-only globals such
+      // as Buffer and __dirname stay absent.
+      AbortController,
+      TextDecoder,
+      TextEncoder,
+      URL,
+      URLSearchParams,
+      atob,
+      btoa,
+      clearInterval: () => undefined,
+      clearTimeout: () => undefined,
+      console,
+      queueMicrotask,
+      // Timers never fire here, so a preload interval cannot keep packaging alive.
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      structuredClone,
+      window: sandboxWindow,
+      document: sandboxWindow.document,
+      location: sandboxWindow.location,
     },
     {
       filename: "desktop-preload.cjs",
       timeout: preloadExecutionTimeoutMs,
     },
   );
+
+  // Run the page lifecycle listeners the preload registered, as the renderer would.
+  sandboxWindow.dispatchEvent({ type: "DOMContentLoaded" });
+  sandboxWindow.dispatchEvent({ type: "resize" });
+};
+
+const verifyExecutionOnPlatform = (source, platform) => {
+  const exposedGlobals = new Map();
+  const sandboxModules = createSandboxModules(exposedGlobals);
+  try {
+    executeBundle(source, sandboxModules, platform);
+  } catch (error) {
+    throw new Error(
+      `Desktop preload bundle failed in the ${platform} sandbox: ${
+        // Errors thrown inside the VM come from another realm, so instanceof Error fails.
+        typeof error?.message === "string" ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
+  }
+
+  const desktopBridge = exposedGlobals.get("desktopBridge");
+  const missingApis = expectedDesktopBridgeApis.filter(
+    (api) => typeof desktopBridge?.[api] !== "function",
+  );
+  if (!exposedGlobals.has("desktopBridge")) missingApis.unshift("desktopBridge exposure");
+  if (!exposedGlobals.has(clerkPasskeysGlobal)) missingApis.push(`${clerkPasskeysGlobal} exposure`);
+
+  if (missingApis.length > 0) {
+    throw new Error(
+      `Desktop preload bundle is missing executable APIs on ${platform}: ${missingApis.join(", ")}`,
+    );
+  }
 };
 
 export const verifyPreloadBundle = (source) => {
   const runtimeImports = inspectBundle(source);
-  const exposedGlobals = new Map();
-  const sandboxModules = createSandboxModules(exposedGlobals);
+  const sandboxModules = createSandboxModules(new Map());
   const unsupportedImports = [...new Set(runtimeImports)]
     .filter((moduleName) => !sandboxModules.has(moduleName))
     .toSorted();
@@ -130,18 +230,7 @@ export const verifyPreloadBundle = (source) => {
     );
   }
 
-  executeBundle(source, sandboxModules);
-
-  const desktopBridge = exposedGlobals.get("desktopBridge");
-  const missingApis = expectedDesktopBridgeApis.filter(
-    (api) => typeof desktopBridge?.[api] !== "function",
-  );
-  if (!exposedGlobals.has("desktopBridge")) missingApis.unshift("desktopBridge exposure");
-  if (!exposedGlobals.has(clerkPasskeysGlobal)) missingApis.push(`${clerkPasskeysGlobal} exposure`);
-
-  if (missingApis.length > 0) {
-    throw new Error(`Desktop preload bundle is missing executable APIs: ${missingApis.join(", ")}`);
-  }
+  for (const platform of preloadPlatforms) verifyExecutionOnPlatform(source, platform);
 };
 
 if (process.argv[1] && NodeURL.pathToFileURL(process.argv[1]).href === import.meta.url) {
