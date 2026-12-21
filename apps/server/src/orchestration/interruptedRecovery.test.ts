@@ -366,11 +366,14 @@ for (const scenario of [
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(ProjectionProjectRepositoryLive),
-      Effect.provide(ServerSettings.layerTest()),
-      Effect.provide(RemoteAgentsLocalOnly),
-      Effect.provide(EngineLayer),
-      Effect.provide(MemoryRemoteAgentStore),
+      Effect.provide(
+        ProjectionProjectRepositoryLive.pipe(
+          Layer.provideMerge(ServerSettings.layerTest()),
+          Layer.provideMerge(RemoteAgentsLocalOnly),
+          Layer.provideMerge(EngineLayer),
+          Layer.provideMerge(MemoryRemoteAgentStore),
+        ),
+      ),
     ),
   );
 }
