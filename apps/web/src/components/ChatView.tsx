@@ -240,7 +240,7 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
-import { quietOwner } from "@cp/contracts";
+import { coordinatorAlerts, quietOwner } from "@cp/contracts";
 import { quietUpdates, assistantUpdateState } from "./quiet/quietUpdates";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
 import { useQuietClock, useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
@@ -3644,10 +3644,22 @@ export default function ChatView(props: ChatViewProps) {
         : timelineMessages.filter((message) => !assistantHiddenMessageIds.has(message.id)),
     [assistantHiddenMessageIds, timelineMessages],
   );
-  const quiet = quietState(
-    assistantRole,
-    activeThreadShell?.quietThread,
-    activeServerThread?.quietThread,
+  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
+  const quiet = useMemo(
+    () =>
+      quietState(
+        assistantRole,
+        activeThreadShell?.quietThread,
+        activeServerThread?.quietThread,
+        quietAssistant ? undefined : channelMessages,
+      ),
+    [
+      assistantRole,
+      activeThreadShell?.quietThread,
+      activeServerThread?.quietThread,
+      quietAssistant,
+      channelMessages,
+    ],
   );
   const { revision: draftRevision, switchRevision } = useQuietDraft(
     activeThreadKey,
@@ -3656,7 +3668,6 @@ export default function ChatView(props: ChatViewProps) {
   );
   const retryQuietAnswer = useQuietRetry(activeThreadRef);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
-  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
     () => quietTimeline(quiet, channelMessages, workLogEntries, quietAssistant),
     [quiet, channelMessages, workLogEntries, quietAssistant],
@@ -3664,7 +3675,8 @@ export default function ChatView(props: ChatViewProps) {
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
   const updateState = useMemo(() => {
-    if (!quiet || !quietAssistant) return quiet;
+    if (!quiet) return;
+    if (!quietAssistant) return coordinatorAlerts(quiet);
     return assistantUpdateState(quiet);
   }, [quiet, quietAssistant]);
   const updates = useMemo(() => (updateState ? quietUpdates(updateState) : []), [updateState]);
@@ -11033,6 +11045,7 @@ export default function ChatView(props: ChatViewProps) {
                     !paintOnlyDisplayedTimeline && updateState && activeThreadRef && activeThreadKey
                       ? {
                           state: updateState,
+                          foldReceipts: !quietAssistant,
                           reply: quietAssistant
                             ? undefined
                             : (selection) => {
@@ -11043,7 +11056,9 @@ export default function ChatView(props: ChatViewProps) {
                                 composerRef.current?.focusAtEnd();
                               },
                           latestSnapshot: updates.at(-1)?.snapshot,
-                          conversation: composerHasUnsentContent || (isWorking && !quietWorking),
+                          conversation:
+                            quietAssistant &&
+                            (composerHasUnsentContent || (isWorking && !quietWorking)),
                           reading: markReadingQuiet,
                           onRead: markQuietRead,
                           ownerAction: (item) => {

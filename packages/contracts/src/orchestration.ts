@@ -1,4 +1,4 @@
-import { QuietThreadState } from "./quietThread.ts";
+import { QuietThreadState, QuietEvidence } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -730,6 +730,7 @@ export const OrchestrationMessageSource = Schema.Union([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const OrchestrationMessage = Schema.Struct({
+  quietEvidence: Schema.optionalKey(QuietEvidence),
   quiet: Schema.optionalKey(Schema.Boolean),
   id: MessageId,
   role: OrchestrationMessageRole,

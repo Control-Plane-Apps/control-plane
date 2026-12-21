@@ -1,8 +1,13 @@
+import { statusTrigger, statusWrite } from "./statusModel.ts";
+import { makeStatusUpdating } from "./statusUpdates.ts";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
+  isThreadAlert,
+  coordinatorAlerts,
+  type OrchestrationEvent,
   pulseReplyId,
   quoteReplyText,
   quoteReplyForProvider,
@@ -19,6 +24,7 @@ import {
 import { expect, it } from "@effect/vitest";
 import {
   answerReceipts,
+  automaticStatusId,
   assistantBoards,
   assistantCorrections,
   holdAssistantAnswers,
@@ -263,7 +269,7 @@ it("uses the production adapter to group routine questions but surface blockers 
     const engine = new QuietThreadEngine(db, () => now);
     const sync = (id: string, decision = question as NonNullable<ProjectStatus["decision"]>) => {
       const source = board("one", { ...row, decision });
-      const status = quietStatus([source], true, new Set(), new Set(), new Map(), now);
+      const status = quietStatus([source], true, new Set(), new Set(), new Map());
       return engine.sync(id, {
         ...status,
         assistantRoutes: new Set([
@@ -402,4 +408,125 @@ it("binds a clarification to the seen update without answering or withdrawing a 
     decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("a") },
   };
   expect(correctedAnswers(quoteReplyText(ref, "stop all"), [answered])).toEqual([]);
+});
+
+it("keeps a busy board live without publishing agent turns, deploy counts or silence as chat", () => {
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  let now = Date.parse(at);
+  const engine = new QuietThreadEngine(db, () => now);
+  const updating = makeStatusUpdating();
+  const statuses: ProjectStatus[] = [];
+  try {
+    for (const [index, status] of ["ready", "error", "running"].entries()) {
+      const id = "sample-" + index;
+      const trigger = statusTrigger({
+        type: "thread.session-set",
+        metadata: {},
+        payload: { session: { threadId: id, status } },
+      } as OrchestrationEvent);
+      const line: ProjectStatus = {
+        id,
+        title: id,
+        state: "working",
+        kind: "in-progress",
+        summary: "Checking",
+        updatedAt: at,
+      };
+      if (trigger) {
+        const end = updating.begin("site", id);
+        expect(updating.has("site", id)).toBe(true);
+        const summary = status === "ready" ? "Reviewing results" : "Retrying the check";
+        const write = statusWrite(line, {
+          id,
+          title: id,
+          statusKind: "in-progress",
+          summary,
+          update: summary,
+        });
+        expect(write?.change).toMatchObject({ id, summary });
+        statuses.push({ ...line, summary });
+        end();
+      } else statuses.push(line);
+    }
+    expect(statuses.map((s) => s.summary)).toEqual([
+      "Reviewing results",
+      "Retrying the check",
+      "Checking",
+    ]);
+    for (const elapsed of [0, 20_000, 120_000, 300_001, 600_001]) {
+      now = Date.parse(at) + elapsed;
+      const snapshot = quietStatus([{ ...first, statuses }], false, new Set(), new Set());
+      const state = engine.sync("owner", {
+        ...snapshot,
+        items: snapshot.items.filter(isThreadAlert),
+        agents: [],
+        progress: null,
+        immediateQuestions: true,
+        activeCount: 1,
+      });
+      expect(state).toMatchObject({ revision: 0, items: [], history: [], alertIds: [] });
+      expect(state.progress).toBeUndefined();
+      expect(engine.nextDeadline()).toBeNull();
+    }
+    const urgent = quietStatus([first], false, new Set(), new Set());
+    expect(
+      engine.sync("owner", { ...urgent, immediateQuestions: true }).decisions[0]?.question,
+    ).toBe(question.question);
+  } finally {
+    db.close();
+  }
+});
+
+it("requires a single assignment and keeps disconnected workers out of the timeline", () => {
+  const worker = ThreadId.make("worker");
+  const active: ProjectStatus = {
+    id: "one",
+    title: "One",
+    summary: "Working",
+    state: "working",
+    kind: "in-progress",
+    updatedAt: at,
+    agents: [worker],
+    remoteAgents: [
+      {
+        threadId: worker,
+        machineId: EnvironmentId.make("remote"),
+        machineLabel: "Remote",
+        title: "Worker",
+        state: "open",
+        phase: "stale",
+        createdAt: at,
+        lastActivityAt: at,
+        unreachableSince: at,
+        endedAt: null,
+      },
+    ],
+  };
+  expect(automaticStatusId([active], worker)).toBe("one");
+  expect(automaticStatusId([active, { ...active, id: "two" }], worker)).toBeUndefined();
+  expect(automaticStatusId([{ ...row, agents: [worker] }, active], worker)).toBeUndefined();
+  const result = quietStatus([board("remote", active)], false, new Set(), new Set());
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  try {
+    const engine = new QuietThreadEngine(db, () => Date.parse(at) + 600_000);
+    expect(
+      engine.sync("owner", { ...result, items: result.items.filter(isThreadAlert) }),
+    ).toMatchObject({ revision: 0, items: [], alertIds: [] });
+    expect(engine.nextDeadline()).toBeNull();
+    const delay = {
+      id: "checkpoint:one",
+      statusId: "one",
+      projectId: "site",
+      kind: "delayed",
+      text: "Contact lost",
+      updatedAt: at,
+    };
+    const risk = { ...delay, id: "risk", kind: "risk" };
+    const current = { ...engine.read("owner")!, items: [delay, risk] };
+    const filtered = coordinatorAlerts({ ...current, history: [current] });
+    expect(filtered.items).toEqual([risk]);
+    expect(filtered.history[0]?.items).toEqual([risk]);
+  } finally {
+    db.close();
+  }
 });

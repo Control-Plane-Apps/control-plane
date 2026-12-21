@@ -184,8 +184,15 @@ const CONTROL_PLANE_TOOL_PREFIX = new RegExp(
 );
 const CONTROL_PLANE_SERVER_NAME = new RegExp(`^${CONTROL_PLANE_SERVER}$`, "i");
 
-// Durable coordination receipts can arrive without a provider turn. Keep
-// delivery failures, holds and unknown activity kinds on the main timeline.
+// Failure ownership comes from the activity category, never from its summary.
+export function isCoordinatorWork(kind: string | undefined, tone: string) {
+  if (tone === "approval" || !kind) return false;
+  return (
+    /^(?:tool|task|agent|agent-results|agent-send|subagent|reasoning|thinking)\./.test(kind) ||
+    isCoordinationReceipt(kind, tone)
+  );
+}
+
 export function isCoordinationReceipt(kind: string | undefined, tone: string) {
   return (
     tone === "info" &&
