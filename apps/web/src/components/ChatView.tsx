@@ -1,4 +1,8 @@
-import { isPulseReply, pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import {
+  groupedReplyLabel,
+  isPulseReply,
+  pulseReply,
+} from "@t3tools/client-runtime/state/coordinatorPulse";
 import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
@@ -4949,12 +4953,13 @@ export default function ChatView(props: ChatViewProps) {
           "Coordinator",
         )
       : quoteReplyDraft !== null
-        ? composerReplyLabel(
+        ? (groupedReplyLabel(quoteReplyDraft) ??
+          composerReplyLabel(
             isPulseReply(quoteReplyDraft)
               ? quoteReplyDraft.text
               : activeThread?.title || quoteReplyDraft.text,
             quoteReplyDraft.displayLabel,
-          )
+          ))
         : null;
   const composerReplyBar =
     replyLabel !== null ? (

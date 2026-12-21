@@ -319,7 +319,15 @@ export class ComposerDraftPersistenceError extends Schema.TaggedError<ComposerDr
   }
 }
 
+const ProgressQuote = Schema.Struct({
+  messageId: Schema.String,
+  text: Schema.String,
+  label: Schema.String,
+  displayLabel: Schema.String,
+});
+
 export interface ComposerDraft {
+  readonly progressQuote?: typeof ProgressQuote.Type | undefined;
   readonly quietRevision?: number | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
@@ -396,6 +404,7 @@ const PersistedComposerContextSchema = Schema.Struct({
 });
 
 const ComposerDraftSchema = Schema.Struct({
+  progressQuote: Schema.optional(ProgressQuote),
   quietRevision: Schema.optional(Schema.Number),
   text: Schema.String,
   context: Schema.optional(PersistedComposerContextSchema),
@@ -586,6 +595,7 @@ export function isComposerDraftEmpty(draft: ComposerDraft): boolean {
 // else in it is still empty and gets dropped like any other.
 function isEmptyDraft(draft: ComposerDraft): boolean {
   return (
+    !draft.progressQuote &&
     draft.text.length === 0 &&
     draft.attachments.length === 0 &&
     draft.modelSelection === undefined &&
@@ -1298,6 +1308,13 @@ export function setStickyComposerModelSelection(modelSelection: ModelSelection):
   schedulePersistComposerState();
 }
 
+export function setProgressQuote(key: string, progressQuote: ComposerDraft["progressQuote"]) {
+  updateComposerDrafts((current) => {
+    if (current[key]?.progressQuote === progressQuote) return current;
+    return withComposerDraft(current, key, { ...normalizeDraft(current[key]), progressQuote });
+  });
+}
+
 export function switchQuietDraft(draftKey: string, revision: number) {
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
@@ -1592,6 +1609,7 @@ export function clearComposerDraftContentState(
   const {
     importedShareIds: _importedShareIds,
     quietRevision: _quietRevision,
+    progressQuote: _progressQuote,
     context: _context,
     modelSelection,
     modelSelectionBaseline,

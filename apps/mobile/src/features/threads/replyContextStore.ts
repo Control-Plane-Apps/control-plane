@@ -1,3 +1,9 @@
+import { isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import {
+  getComposerDraftSnapshot,
+  setProgressQuote,
+  useComposerDraft,
+} from "../../state/use-composer-drafts";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -11,6 +17,7 @@ export type ReplyContext =
 const contexts = Atom.make<Readonly<Record<string, ReplyContext>>>({}).pipe(Atom.keepAlive);
 
 function setReplyContext(key: string, context: ReplyContext) {
+  setProgressQuote(key, undefined);
   appAtomRegistry.set(contexts, { ...appAtomRegistry.get(contexts), [key]: context });
 }
 
@@ -19,10 +26,16 @@ export function setStatusReplyTag(key: string, tag: StatusReplyTag) {
 }
 
 export function setQuoteReply(key: string, quote: QuoteReplyDraft) {
+  if (isPulseReply(quote)) {
+    clearReplyContext(key);
+    setProgressQuote(key, quote);
+    return;
+  }
   setReplyContext(key, { kind: "quote", quote });
 }
 
 export function clearReplyContext(key: string) {
+  setProgressQuote(key, undefined);
   const current = appAtomRegistry.get(contexts);
   if (!(key in current)) return;
   const { [key]: _removed, ...rest } = current;
@@ -30,9 +43,11 @@ export function clearReplyContext(key: string) {
 }
 
 export function readReplyContext(key: string) {
-  return appAtomRegistry.get(contexts)[key] ?? null;
+  const quote = getComposerDraftSnapshot(key).progressQuote;
+  return appAtomRegistry.get(contexts)[key] ?? (quote ? { kind: "quote" as const, quote } : null);
 }
 
 export function useReplyContext(key: string) {
-  return useAtomValue(contexts)[key] ?? null;
+  const quote = useComposerDraft(key).progressQuote;
+  return useAtomValue(contexts)[key] ?? (quote ? { kind: "quote" as const, quote } : null);
 }

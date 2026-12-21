@@ -562,3 +562,29 @@ it("drops old watchdog and clipped progress without hiding the decision", () => 
     expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
   }
 });
+
+it("keeps the original progress timestamp when a later snapshot only adds a decision", () => {
+  const item = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "one",
+    kind: "progress",
+    updatedAt: at,
+    text: "• Checks passed. Review is next.\n• Signing waits for a certificate.",
+  };
+  const next = "2026-12-22T04:00:00Z";
+  const updates = quietUpdates({
+    ...state,
+    revision: 3,
+    updatedAt: next,
+    history: [{ revision: 2, updatedAt: at, items: [item], decisions: [] }],
+    items: [{ ...item, updatedAt: next }],
+    decisions: [{ ...question, openedAt: next }],
+  });
+  expect(
+    updates.map((row) => [row.createdAt, row.snapshot.items.length, row.snapshot.decisions.length]),
+  ).toEqual([
+    [at, 1, 0],
+    [next, 0, 1],
+  ]);
+});

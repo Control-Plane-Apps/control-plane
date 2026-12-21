@@ -76,7 +76,11 @@ import { dispatchingQueuedMessageIdAtom, useThreadOutboxMessages } from "./use-t
 import { threadEnvironment } from "./threads";
 
 import { composeReplyText } from "../features/threads/quoteReply.logic";
-import { clearReplyContext, readReplyContext } from "../features/threads/replyContextStore";
+import {
+  clearReplyContext,
+  readReplyContext,
+  setQuoteReply,
+} from "../features/threads/replyContextStore";
 import { useAtomCommand } from "./use-atom-command";
 import {
   composerAttachmentUploadBlockReason,
@@ -478,6 +482,8 @@ export function useThreadComposerState() {
         // append: the merge path slots existing attachments first and truncates
         // at the send limit, which would silently drop this message's images if
         // the user attached new ones while the write was in flight.
+        if (quote && isPulseReply(quote) && !readReplyContext(threadKey))
+          setQuoteReply(threadKey, quote);
         void mergeComposerDraftContent(threadKey, {
           text,
           quietRevision: draft.quietRevision,

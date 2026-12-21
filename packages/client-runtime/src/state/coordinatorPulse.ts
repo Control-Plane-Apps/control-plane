@@ -61,3 +61,18 @@ export function pulseReply({ item, revision }: PulseSelection, threadId: string)
 export function isPulseReply(quote: { messageId: string } | null) {
   return quote?.messageId.startsWith("agent:pulse:") ?? false;
 }
+
+// Only strip list markers for display. The reply quotes the original publication.
+export function progressBullets(text: string) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^(?:•|-|\*)\s+/, ""))
+    .filter(Boolean);
+}
+
+export function groupedReplyLabel(quote: { messageId: string; text: string }) {
+  const revision = /^agent:pulse:(\d+):/.exec(quote.messageId)?.[1];
+  if (!revision) return;
+  const count = progressBullets(quote.text).length;
+  return count > 1 ? `Coordinator update ${revision} · ${count} items` : undefined;
+}

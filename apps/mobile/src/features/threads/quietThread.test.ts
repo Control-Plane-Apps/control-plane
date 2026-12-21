@@ -532,6 +532,7 @@ it("keeps a replayed pulse between messages without hiding an open decision", ()
     revision: 3,
     updatedAt: "2026-12-19T20:04:00.000Z",
     history: [progress, first, progress],
+    items: [{ ...pulse, updatedAt: "2026-12-19T20:04:00.000Z" }],
   });
   const { updates, before } = quietMobileHistory(current, [reply], []);
   expect(before.get("reply")).toBeUndefined();

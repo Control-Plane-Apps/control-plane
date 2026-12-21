@@ -1,6 +1,7 @@
 import { setQuoteReply } from "./replyContextStore";
 import {
   isCoordinatorPulse,
+  progressBullets,
   pulseReply,
   type PulseSelection,
 } from "@t3tools/client-runtime/state/coordinatorPulse";
@@ -299,9 +300,14 @@ function QuietUpdateRow({
   if (reply)
     return (
       <View className="py-2">
-        <Text selectable className="text-[15px] leading-[21px]">
-          {reply.item.text}
-        </Text>
+        {progressBullets(reply.item.text).map((line) => (
+          <View key={line} className="mb-1 flex-row gap-2">
+            <Text className="text-[15px] leading-[21px] text-foreground-muted">•</Text>
+            <Text selectable className="flex-1 text-[15px] leading-[21px]">
+              {line}
+            </Text>
+          </View>
+        ))}
         <View className="flex-row items-center gap-3">
           <Text className="text-[13px] text-foreground-muted">{timestamp(update.createdAt)}</Text>
           <Pressable

@@ -1,4 +1,4 @@
-import { pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { groupedReplyLabel, pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { parseQuoteReply, parseStatusReply } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { useStatusReplyStore } from "../status/statusReplyStore";
@@ -36,17 +36,18 @@ it("keeps a clarification tied to the selected update until sent or removed", ()
     statusId: "agent:pulse",
     kind: "progress",
     projectId: "p",
-    text: "Desktop checks passed. Mobile checks are running.",
+    text: "• Desktop checks passed. Review starts next.\n• Mobile checks are blocked on signing.",
     updatedAt: "2026-12-21T20:00:00Z",
   };
   const draft = pulseReply({ item, revision: 4 }, "owner/1");
+  expect(groupedReplyLabel(draft)).toBe("Coordinator update 4 · 2 items");
   setComposerReply("env:owner/1", { kind: "quote", draft });
   item.text = "Mobile checks passed.";
   const question = "Yes to 1?";
   const sent = applyQuoteReply(question, readQuoteReplyDraft("env:owner/1"));
   expect(parseQuoteReply(sent)).toMatchObject({
     messageId: "agent:pulse:4:2026-12-21T20:00:00Z:owner%2F1",
-    text: "Desktop checks passed. Mobile checks are running.",
+    text: "• Desktop checks passed. Review starts next.\n• Mobile checks are blocked on signing.",
     body: question,
   });
   expect(parseStatusReply(sent)).toBeNull();
