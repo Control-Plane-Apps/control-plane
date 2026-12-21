@@ -1,3 +1,6 @@
+import * as Legacy from "./status139.fixture.ts";
+import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
+import { TestClock } from "effect/testing";
 import {
   AssistantNeedsYouReplyResult,
   CommandId,
@@ -404,6 +407,86 @@ describe("ReachHost", () => {
             lost: [{ threadId: "gone-coord", messageId: "cp-send:gone-coord:x" }],
           },
         });
+      }),
+    ),
+  );
+
+  it.effect("round trips new work through the 0.0.139 client and linked server", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        const outcomes = ["Ready", "Tested", "In the build"].map((label) => ({
+          label,
+          complete: false,
+        }));
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            id: "work",
+            title: "Work",
+            summary: "Ready",
+            nextDeploy: true,
+            outcomes,
+          },
+        });
+        const update = "The download is ready to try. Next we will check that it opens offline.";
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actor: "status-model",
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            id: "work",
+            update,
+            outcomes: outcomes.map((o, i) => ({ ...o, complete: i === 0 })),
+          },
+        });
+        const listed = yield* call("status.list", { projectId: ACME }, Legacy.StatusListResult);
+        expect(listed).toMatchObject({
+          ok: true,
+          value: { statuses: [{ id: "work", summary: "Ready" }] },
+        });
+        if (!listed.ok) return;
+        expect(listed.value.statuses[0]).not.toHaveProperty("outcomes");
+        const input = Legacy.decodeWrite({
+          id: "work",
+          kind: "in-progress",
+          summary: "Checked",
+        });
+        const result = yield* call(
+          "status.set",
+          { projectId: ACME, note: false, input },
+          Legacy.StatusSetResult,
+        );
+        expect(result).toMatchObject({ ok: true, value: { status: { summary: "Checked" } } });
+        const row = Option.getOrThrow(
+          yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+        );
+        const status = row.assistant?.statuses?.[0];
+        expect(status).toMatchObject({
+          nextDeploy: true,
+          outcomes: [{ complete: true }, { complete: false }, { complete: false }],
+        });
+        expect(Legacy.decodeStatus(status)).toMatchObject({
+          summary: "Checked",
+        });
+        expect(JSON.stringify(row.assistant)).not.toContain(update);
+        const history = yield* readStatusUpdates(yield* SqlClient.SqlClient, {
+          projectId: ACME,
+          statusId: "work",
+        });
+        expect(history.updates).toEqual([
+          { text: "Checked", actor: "assistant", at: AT },
+          { text: update, actor: "status-model", at: AT },
+          { text: "Ready", actor: "coordinator", at: AT },
+        ]);
       }),
     ),
   );

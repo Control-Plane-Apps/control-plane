@@ -36,6 +36,7 @@ import {
 import {
   ProjectStatus,
   ProjectStatusChange,
+  ProjectStatusUpdate,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
   StatusRemoteAgent,
@@ -2292,7 +2293,8 @@ const ProjectStatusSetCommand = Schema.Struct({
   type: Schema.Literal("project.status.set"),
   commandId: CommandId,
   projectId: ProjectId,
-  actorThreadId: ThreadId,
+  actorThreadId: Schema.optionalKey(ThreadId),
+  actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
   change: ProjectStatusChange,
@@ -2628,6 +2630,7 @@ export const ProjectStatusUpdatedPayload = Schema.Struct({
   projectId: ProjectId,
   statusId: ProjectStatusId,
   status: Schema.NullOr(ProjectStatus),
+  update: Schema.optionalKey(ProjectStatusUpdate),
 });
 
 /** One task written or removed (`task: null`). */

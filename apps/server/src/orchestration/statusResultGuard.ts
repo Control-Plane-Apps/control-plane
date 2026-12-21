@@ -88,6 +88,7 @@ export const statusAssignmentAtWrite = Effect.fnUntraced(function* (
   const { actorThreadId, projectId, change } = command;
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   if (
+    !actorThreadId ||
     command.remoteActor ||
     board?.coordinatorThreadId !== actorThreadId ||
     board.scope === "global" ||
@@ -157,7 +158,8 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   lineage: AgentLineageShape,
   peer: Pick<AgentMachinesShape, "thread" | "shell"> | undefined,
 ) {
-  if (command.remoteActor) return true;
+  if (command.remoteActor || command.actor === "status-model") return true;
+  if (!command.actorThreadId) return false;
   const { actorThreadId, projectId, change } = command;
   const latestStart = (threadId: string) => sql<{ messageId: string; sequence: number }>`
     SELECT json_extract(payload_json, '$.messageId') AS messageId, sequence

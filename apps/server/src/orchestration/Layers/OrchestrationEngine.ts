@@ -1497,6 +1497,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     commandType: statusCommand.type,
                     detail: "The Status caller or linked placement changed before dispatch.",
                   });
+                  if (!statusCommand.actorThreadId) return yield* changed;
                   const actor = commandReadModelStore.getThread(statusCommand.actorThreadId);
                   if (statusCommand.remoteActor) {
                     const collision = yield* sql`SELECT 1 FROM projection_threads

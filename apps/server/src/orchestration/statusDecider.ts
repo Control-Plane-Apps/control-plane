@@ -29,6 +29,7 @@ import {
   type RemoteAgentRecord,
   type ProjectStatus,
   type ProjectStatusDecision,
+  type ProjectStatusUpdate,
   isAutoAcceptArmed,
   isStatusNeedingUser,
   isStatusBoardVisible,
@@ -77,6 +78,8 @@ function optionalText(value: string | undefined, stored: string | undefined): st
 
 function hasDecisionFields(change: UpsertChange): boolean {
   return (
+    change.questions !== undefined ||
+    change.rank !== undefined ||
     change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
@@ -96,6 +99,7 @@ function nextDecision(
   // An empty "why" only clears; it never opens or reshapes a decision.
   const setsWhy = change.why !== undefined && change.why.trim().length > 0;
   const touchesDecision =
+    change.rank !== undefined ||
     change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
@@ -158,6 +162,7 @@ function nextDecision(
     return {
       decision: {
         ...rest,
+        ...(change.rank ? { rank: change.rank } : {}),
         ...(blocking ? { blocking } : {}),
         ...(why !== undefined ? { why } : {}),
       },
@@ -176,6 +181,7 @@ function nextDecision(
     decision: {
       question,
       recommendation,
+      ...(change.rank ? { rank: change.rank } : {}),
       answer,
       ...(secondAnswer ? { secondAnswer } : {}),
       ...(why !== undefined ? { why } : {}),
@@ -272,7 +278,35 @@ export function applyStatusUpsert(input: {
     agents = unique.length > 0 ? (unique as ThreadId[]) : undefined;
   }
 
-  const explicit = change.statusKind;
+  const outcomes = change.outcomes ?? stored?.outcomes;
+  const nextDeploy = change.nextDeploy ?? stored?.nextDeploy;
+  if (
+    outcomes &&
+    (outcomes.length < 3 ||
+      outcomes.length > 6 ||
+      new Set(outcomes.map((o) => o.label)).size !== outcomes.length ||
+      outcomes.some((o) => !o.label.trim() || o.label.length > PROJECT_STATUS_TITLE_MAX))
+  ) {
+    return "Use three to six distinct outcomes with short labels.";
+  }
+  if (
+    nextDeploy &&
+    outcomes &&
+    (outcomes.at(-2)?.label !== "Tested" || outcomes.at(-1)?.label !== "In the build")
+  )
+    return "Next deploy outcomes must end with Tested and In the build.";
+  if (
+    change.update !== undefined &&
+    (!change.update.trim() ||
+      change.update.length > PROJECT_STATUS_DETAIL_MAX ||
+      [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(change.update)].length > 2)
+  )
+    return "An update needs one or two sentences of at most 600 characters total.";
+  const explicit =
+    change.statusKind ??
+    (stored && !change.state && !change.clearDecision && !hasDecisionFields(change)
+      ? statusKindOf(stored)
+      : undefined);
   const priorKind = stored && statusKindOf(stored);
   if (explicit && explicit !== "decide" && hasDecisionFields(change)) {
     return "Questions, recommendations and deadlines belong on a decide row.";
@@ -281,8 +315,49 @@ export function applyStatusUpsert(input: {
     return "action and url belong on a your-move row.";
   if (explicit !== "waiting" && change.waitingOn !== undefined)
     return "waitingOn belongs on a waiting row.";
-  const decided =
-    explicit && explicit !== "decide"
+  let questions = stored?.questions;
+  if (change.questions) {
+    const { questions: incoming, ...single } = change;
+    if (!incoming.length || hasDecisionFields(single) || change.clearDecision)
+      return "Send a nonempty question list without single decision fields.";
+    const prior = questions ?? (stored?.decision ? [stored.decision] : []);
+    let version = prior.reduce<string | undefined>(
+      (v, q) => (!v || q.openedAt > v ? q.openedAt : v),
+      undefined,
+    );
+    const batch: ProjectStatusDecision[] = [];
+    for (const item of incoming) {
+      if (
+        batch.some((q) => q.question === item.question) ||
+        !item.question.trim() ||
+        !item.answer.trim() ||
+        !item.recommendation.trim() ||
+        item.question.length > PROJECT_STATUS_QUESTION_MAX ||
+        item.answer.length > PROJECT_STATUS_ANSWER_MAX ||
+        item.recommendation.length > PROJECT_STATUS_LINE_MAX
+      )
+        return "Each question needs distinct wording, a recommendation and a short answer.";
+      const saved = prior.find(
+        (q) =>
+          q.question === item.question &&
+          q.recommendation === item.recommendation &&
+          q.answer === item.answer,
+      );
+      if (saved) batch.push({ ...saved, ...item });
+      else {
+        version = nextStatusVersion(version, now);
+        batch.push({ ...item, openedAt: version });
+      }
+    }
+    questions = batch;
+  } else if (change.clearDecision || (explicit && explicit !== "decide")) {
+    questions = undefined;
+  } else if (questions && hasDecisionFields(change) && !change.confirmAnswer) {
+    return "Edit the question list together.";
+  }
+  const decided = change.questions
+    ? { decision: currentQuestion(questions!) }
+    : explicit && explicit !== "decide"
       ? { decision: undefined }
       : nextDecision(change, stored?.decision, now);
   if (typeof decided === "string") return decided;
@@ -296,6 +371,7 @@ export function applyStatusUpsert(input: {
       return "Review the current answer before confirming receipt.";
     decision = { ...decision, confirmedAt: decision.confirmedAt ?? now };
   }
+
   const requested = change.state ?? stored?.state ?? "working";
   // A question always waits on the user; clearing one moves the row on unless told otherwise.
   const legacyState =
@@ -355,6 +431,9 @@ export function applyStatusUpsert(input: {
       : undefined;
   const pinned = change.pinned ?? stored?.pinned;
   const next: ProjectStatus = {
+    ...(questions ? { questions } : {}),
+    ...(nextDeploy !== undefined ? { nextDeploy } : {}),
+    ...(outcomes ? { outcomes } : {}),
     kind,
     kindSince,
     ...(scheduleId !== undefined ? { scheduleId } : {}),
@@ -384,7 +463,27 @@ export function applyStatusUpsert(input: {
   ) {
     return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams on its visible board. Mark finished work done first.`;
   }
-  return next;
+  return syncQuestion(next);
+}
+
+function currentQuestion(questions: readonly ProjectStatusDecision[]) {
+  const priority = { deploy: 0, irreversible: 1, normal: 2 };
+  return (
+    questions
+      .filter((q) => !q.answeredAt)
+      .sort(
+        (a, b) =>
+          priority[a.rank ?? "normal"] - priority[b.rank ?? "normal"] ||
+          Date.parse(a.openedAt) - Date.parse(b.openedAt),
+      )[0] ?? questions.at(-1)
+  );
+}
+
+function syncQuestion(status: ProjectStatus): ProjectStatus {
+  const { questions, decision } = status;
+  if (!questions || !decision) return status;
+  const updated = questions.map((q) => (q.openedAt === decision.openedAt ? decision : q));
+  return { ...status, questions: updated, decision: currentQuestion(updated) };
 }
 
 function statusEvent(
@@ -396,6 +495,7 @@ function statusEvent(
     | StatusActionCommand,
   statusId: string,
   status: ProjectStatus | null,
+  update?: ProjectStatusUpdate,
 ) {
   return Effect.map(
     withEventBase({
@@ -407,7 +507,12 @@ function statusEvent(
     (base): PlannedOrchestrationEvent => ({
       ...base,
       type: "project.status-updated" as const,
-      payload: { projectId: command.projectId, statusId, status },
+      payload: {
+        projectId: command.projectId,
+        statusId,
+        status: status && syncQuestion(status),
+        ...(update ? { update } : {}),
+      },
     }),
   );
 }
@@ -469,13 +574,15 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     actor.deletedAt === null &&
     actor.archivedAt === null &&
     actor.settledAt == null;
-  const owner = local && agentManagerRole(project, actor) === "coordinator";
+  const model = command.actor === "status-model";
+  const owner = !model && local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
   if (!owner) {
     // Check the current row before removal or a change of kind can discard it.
     if (
+      stored?.questions?.length ||
       stored?.decision !== undefined ||
       stored?.kind === "decide" ||
       requestsStatusDecision(change)
@@ -488,10 +595,39 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     const assistant =
       local && actorProject?.deletedAt === null && isAssistantChannel(actorProject, actor);
     const remoteAssistant =
-      command.remoteActor?.threadId === command.actorThreadId &&
+      command.remoteActor !== undefined &&
+      command.remoteActor.threadId === command.actorThreadId &&
       actor === undefined &&
       project.assistant.scope !== "global";
-    if (!assistant && !remoteAssistant) {
+    if (model) {
+      const allowed = new Set([
+        "kind",
+        "id",
+        "title",
+        "summary",
+        "update",
+        "statusKind",
+        "waitingOn",
+        "signal",
+        "outcomes",
+      ]);
+      if (
+        command.actorThreadId !== undefined ||
+        command.remoteActor ||
+        change.kind !== "upsert" ||
+        Object.keys(change).some((key) => !allowed.has(key)) ||
+        change.statusKind === "your-move" ||
+        (stored && statusKindOf(stored) === "your-move") ||
+        (change.outcomes &&
+          (!stored?.outcomes ||
+            change.outcomes.length !== stored.outcomes.length ||
+            change.outcomes.some((o, i) => o.label !== stored.outcomes?.[i]?.label)))
+      )
+        return yield* invariant(
+          command.type,
+          "The status model can only update work and existing progress.",
+        );
+    } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
         command.type,
         "Only the Project's coordinator or the user's Assistant can write Status.",
@@ -513,7 +649,19 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     now: command.createdAt,
   });
   if (typeof next === "string") return yield* invariant(command.type, next);
-  return yield* statusEvent(command, change.id, next);
+  const text = change.update ?? (change.summary !== stored?.summary ? change.summary : undefined);
+  return yield* statusEvent(
+    command,
+    change.id,
+    next,
+    text
+      ? {
+          text,
+          at: command.createdAt,
+          actor: model ? "status-model" : owner ? "coordinator" : "assistant",
+        }
+      : undefined,
+  );
 });
 
 /**
@@ -669,6 +817,8 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   readModel: OrchestrationReadModel,
   input: {
     readonly hold?: boolean;
+    /** A single user message can answer a subset of the displayed versions. */
+    readonly answers?: readonly { openedAt: string; response: string }[];
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly text: string;
@@ -720,7 +870,49 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   // An id-tagged reply answers only the question version the user saw: a reply
   // started before the question existed, or to an earlier wording, does not.
   if (reply.statusId !== undefined && reply.revision !== Date.parse(decision.openedAt)) return [];
-  const { heldAt: _held, confirmedAt: _confirmed, autoAccept: _optIn, ...unheld } = decision;
+  const answer = (question: ProjectStatusDecision, body: string): ProjectStatusDecision => {
+    const { heldAt: _held, confirmedAt: _confirmed, autoAccept: _optIn, ...unheld } = question;
+    if (input.hold) return { ...unheld, heldAt: input.createdAt, answerMessageId: input.messageId };
+    return {
+      ...unheld,
+      ...(status.questions && body.trim() ? { response: body.trim() } : {}),
+      answeredAt: input.createdAt,
+      answerMessageId: input.messageId,
+      ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
+      answeredWith:
+        reply.statusId !== undefined && isStatusRecommendationBody(body, question)
+          ? "recommendation"
+          : "reply",
+    };
+  };
+  let updated: ProjectStatus;
+  if (input.answers) {
+    const answers = new Map(input.answers.map((a) => [a.openedAt, a.response.trim()]));
+    if (
+      !status.questions ||
+      !reply.statusId ||
+      input.hold ||
+      !answers.size ||
+      answers.size !== input.answers.length ||
+      input.answers.some(
+        (a) =>
+          !a.response.trim() ||
+          !status.questions?.some((q) => q.openedAt === a.openedAt && !q.answeredAt),
+      )
+    ) {
+      return yield* invariant(
+        "thread.turn.start",
+        "Review the current questions before answering.",
+      );
+    }
+    const questions = status.questions.map((q) => {
+      const body = answers.get(q.openedAt);
+      return body ? answer(q, body) : q;
+    });
+    updated = { ...status, questions, decision: currentQuestion(questions) };
+  } else {
+    updated = syncQuestion({ ...status, decision: answer(decision, reply.body) });
+  }
   const base = yield* withEventBase({
     aggregateKind: "project",
     aggregateId: project.id,
@@ -734,23 +926,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       payload: {
         projectId: project.id,
         statusId: status.id,
-        status: {
-          ...status,
-          decision: input.hold
-            ? { ...unheld, heldAt: input.createdAt, answerMessageId: input.messageId }
-            : {
-                ...unheld,
-                answeredAt: input.createdAt,
-                answerMessageId: input.messageId,
-                ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
-                // The one-tap answer (or a notification's) sends exactly this body;
-                // anything else is the user's own words.
-                answeredWith:
-                  reply.statusId !== undefined && isStatusRecommendationBody(reply.body, decision)
-                    ? ("recommendation" as const)
-                    : ("reply" as const),
-              },
-        },
+        status: updated,
       },
     },
   ];
@@ -774,7 +950,7 @@ export function withoutLapsedOptIns(
       return status;
     }
     const { autoAccept: _lapsed, ...rest } = decision;
-    return { ...status, decision: rest };
+    return syncQuestion({ ...status, decision: rest });
   });
 }
 

@@ -89,6 +89,18 @@ const kindFields = {
 export const ProjectStatusDeadlineOutcome = Schema.Literals(["reminded", "accepted"]);
 export type ProjectStatusDeadlineOutcome = typeof ProjectStatusDeadlineOutcome.Type;
 
+export const ProjectStatusRank = Schema.Literals(["deploy", "irreversible", "normal"]);
+export const ProjectStatusOutcome = Schema.Struct({
+  label: TrimmedNonEmptyString,
+  complete: Schema.Boolean,
+});
+export const ProjectStatusUpdate = Schema.Struct({
+  text: TrimmedNonEmptyString,
+  at: IsoDateTime,
+  actor: Schema.Literals(["coordinator", "assistant", "status-model"]),
+});
+export type ProjectStatusUpdate = typeof ProjectStatusUpdate.Type;
+
 /**
  * A question for the user on the workstream it blocks. `openedAt` names this
  * version: any change to the question, recommendation, answer label or
@@ -96,6 +108,8 @@ export type ProjectStatusDeadlineOutcome = typeof ProjectStatusDeadlineOutcome.T
  * deadline handling.
  */
 export const ProjectStatusDecision = Schema.Struct({
+  rank: Schema.optionalKey(ProjectStatusRank),
+  response: Schema.optionalKey(TrimmedNonEmptyString),
   question: TrimmedNonEmptyString,
   /** The full recommended action; what "go with the recommendation" sends. */
   recommendation: TrimmedNonEmptyString,
@@ -183,6 +197,9 @@ export function statusRemoteAgentLabel(
 
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
+  nextDeploy: Schema.optionalKey(Schema.Boolean),
+  outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+  questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   kindSince: Schema.optional(IsoDateTime),
   id: ProjectStatusId,
@@ -254,6 +271,20 @@ export const ProjectStatusChange = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("upsert"),
     statusKind: Schema.optional(ProjectStatusKind),
+    update: Schema.optionalKey(TrimmedNonEmptyString),
+    nextDeploy: Schema.optionalKey(Schema.Boolean),
+    outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+    questions: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          question: TrimmedNonEmptyString,
+          recommendation: TrimmedNonEmptyString,
+          answer: TrimmedNonEmptyString,
+          rank: Schema.optionalKey(ProjectStatusRank),
+        }),
+      ),
+    ),
+    rank: Schema.optionalKey(ProjectStatusRank),
     scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     action: Schema.optional(TrimmedNonEmptyString),
     url: Schema.optional(Schema.String),
