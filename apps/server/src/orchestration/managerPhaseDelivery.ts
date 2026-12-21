@@ -1,4 +1,4 @@
-import type { OrchestrationEvent, ProviderRuntimeEvent } from "@t3tools/contracts";
+import type { OrchestrationEvent, ProviderRuntimeEvent } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentPushId, MANAGER_PHASE_PREFIX } from "./agentProtocol.ts";

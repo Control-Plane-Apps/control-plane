@@ -11,7 +11,7 @@ import {
   clarificationDestinationMatches,
   quoteReplyText,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   activeWorkers,
   agentProgress,

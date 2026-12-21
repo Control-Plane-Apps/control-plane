@@ -1,16 +1,16 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/runtime";
+import { summarizeSchedules } from "@cp/client-runtime/state/schedules";
 import {
   isArchivedAssistant,
   isGlobalAssistant,
   type ProjectIconOverride,
   type ProjectMarkId,
-} from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { createModelSelection } from "@cp/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import { lazy, Suspense, useRef, useState } from "react";
 

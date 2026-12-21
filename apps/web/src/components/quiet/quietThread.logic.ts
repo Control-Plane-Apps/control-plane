@@ -8,14 +8,14 @@ import {
   quietLine,
   quietFold,
   quietIntervals,
-} from "@t3tools/contracts";
-import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
+} from "@cp/contracts";
+import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@cp/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
 import {
   isControlPlaneCoordinationCall,
   isCoordinationReceipt,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 
 // Messages, sends, agent starts, status and memory calls are routine coordination
 // in any turn, including one a person steered. Failures, approvals and cards with

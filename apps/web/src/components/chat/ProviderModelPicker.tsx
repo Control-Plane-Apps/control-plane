@@ -4,7 +4,7 @@ import {
   type ProviderInstanceId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { VariantProps } from "class-variance-authority";
 import { Badge } from "../ui/badge";

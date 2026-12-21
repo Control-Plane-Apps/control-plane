@@ -10,8 +10,8 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createStaticNavigation } from "@react-navigation/native";
 
-import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/threads";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@cp/client-runtime/state/threads";
+import { EnvironmentId, ThreadId } from "@cp/contracts";
 import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
@@ -43,7 +43,7 @@ import {
   LAUNCH_SPLASH_CAP_MS,
   type InitialLaunch,
 } from "./lib/initialLaunchIntent";
-import { shouldHandleAppLink } from "./lib/appLinking";
+import { mobilePrefixes, shouldHandleAppLink } from "./lib/appLinking";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
 
@@ -70,7 +70,7 @@ void SplashScreen.preventAutoHideAsync().catch(() => {
 restoreDemoMode();
 
 const appLinking = {
-  prefixes: [Linking.createURL("/"), "t3code://", "t3code-dev://", "t3code-preview://"],
+  prefixes: [Linking.createURL("/"), ...mobilePrefixes],
   // Keep the compact thread list available beneath a directly opened thread.
   config: { initialRouteName: "Home" },
   filter: shouldHandleAppLink,

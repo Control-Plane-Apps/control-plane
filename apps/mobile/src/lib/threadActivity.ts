@@ -1,16 +1,16 @@
 import * as Option from "effect/Option";
-import { foldUserInputActivities } from "@t3tools/client-runtime/work-log/user-input";
+import { foldUserInputActivities } from "@cp/client-runtime/work-log/user-input";
 import * as Schema from "effect/Schema";
 import {
   requestKindFromRequestType,
   type PendingApproval,
-} from "@t3tools/client-runtime/pending-requests";
+} from "@cp/client-runtime/pending-requests";
 import {
   ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
   ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
   UserInputAttachmentAnswerPayload,
   isToolLifecycleItemType,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type {
   OrchestrationLatestTurn,
   OrchestrationThread,
@@ -18,8 +18,8 @@ import type {
   ToolLifecycleItemType,
   TurnId,
   UserInputQuestion,
-} from "@t3tools/contracts";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+} from "@cp/contracts";
+import { formatDuration } from "@cp/shared/orchestrationTiming";
 import {
   commandDetailRepeatsCommand,
   extractCommandOutputText,
@@ -39,14 +39,14 @@ import {
   type ToolGroupSummaryKind,
   type WorkEntryToolPresentation,
   type WorkLogToolLifecycleStatus,
-} from "@t3tools/client-runtime/work-log/presentation";
-import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
-import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
+} from "@cp/client-runtime/work-log/presentation";
+import { extractToolActivityPresentation } from "@cp/client-runtime/work-log/tool-presentation";
+import { commandProgramName } from "@cp/client-runtime/work-log/command-label";
 
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
-export type { PendingApproval, PendingUserInput } from "@t3tools/client-runtime/pending-requests";
+export type { PendingApproval, PendingUserInput } from "@cp/client-runtime/pending-requests";
 
 export interface PendingUserInputDraftAnswer {
   readonly selectedOptionValues?: ReadonlyArray<string>;
@@ -101,9 +101,9 @@ export interface WorkLogEntry {
   changedFiles?: ReadonlyArray<string>;
   tone: "thinking" | "tool" | "info" | "error";
   toolTitle?: string;
-  toolSurface?: import("@t3tools/contracts").ToolActivitySurface;
-  toolIcon?: import("@t3tools/contracts").ToolActivityIcon;
-  toolSource?: import("@t3tools/contracts").ToolActivitySource;
+  toolSurface?: import("@cp/contracts").ToolActivitySurface;
+  toolIcon?: import("@cp/contracts").ToolActivityIcon;
+  toolSource?: import("@cp/contracts").ToolActivitySource;
   itemType?: ToolLifecycleItemType;
   requestKind?: PendingApproval["requestKind"];
   toolLifecycleStatus?: WorkLogToolLifecycleStatus;

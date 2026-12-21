@@ -5,7 +5,7 @@ import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import {
   AgentMachinesResult,
@@ -16,7 +16,7 @@ import {
   ProviderInstanceId,
   TurnId,
   type OrchestrationProjectShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -359,7 +359,7 @@ const harness = (input: HarnessInput = {}) => {
           }),
       }),
     ),
-    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-machines-" })),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-machines-" })),
     Layer.provideMerge(NodeServices.layer),
   );
   const run = <A, E>(

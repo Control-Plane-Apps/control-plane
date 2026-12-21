@@ -1,4 +1,4 @@
-import { RemoteManagerIdentity, ThreadId } from "@t3tools/contracts";
+import { RemoteManagerIdentity, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";

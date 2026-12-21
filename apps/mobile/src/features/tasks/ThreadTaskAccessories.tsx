@@ -3,8 +3,8 @@ import {
   formatTaskHome,
   formatTaskTime,
   taskForThread,
-} from "@t3tools/client-runtime/state/projects";
-import type { ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import type { ThreadId } from "@cp/contracts";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";

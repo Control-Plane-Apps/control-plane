@@ -10,7 +10,7 @@ import {
   isStatusBoardVisible,
   isStatusMessageId,
   statusKindOf,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

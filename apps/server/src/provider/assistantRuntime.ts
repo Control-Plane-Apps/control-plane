@@ -10,7 +10,7 @@ import {
   type OrchestrationThreadShell,
   type RemoteManagerIdentity,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 

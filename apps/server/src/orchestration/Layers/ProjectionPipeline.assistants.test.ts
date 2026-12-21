@@ -1,4 +1,4 @@
-import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -30,7 +30,7 @@ const engineLayer = it.layer(
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-projection-pipeline-assistants-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-projection-pipeline-assistants-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   ),

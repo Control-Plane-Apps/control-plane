@@ -1,10 +1,10 @@
 import { isIPhone } from "../../lib/isIPhone";
 import { useNavigation } from "@react-navigation/native";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { useProjectThreadPartition } from "../home/useProjectThreadPartition";
-import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import { isGlobalAssistant, THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
-import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import type { EnvironmentThreadSearchMatch } from "@cp/client-runtime/state/thread-search";
+import { isGlobalAssistant, THREAD_JUMP_KEYBINDING_COMMANDS } from "@cp/contracts";
+import { threadPullRequestSearchTerms } from "@cp/shared/threadPullRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,

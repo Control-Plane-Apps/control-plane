@@ -1,6 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
-import { quietAssignmentState } from "@t3tools/contracts";
+import { quietAssignmentState } from "@cp/contracts";
 import type {
   QuietProgress,
   QuietActivity,
@@ -8,7 +8,7 @@ import type {
   QuietRevision,
   QuietSummaryItem,
   QuietThreadState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   coordinatorPulse,
   PULSE_ID,

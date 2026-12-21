@@ -1,9 +1,9 @@
-import type { FleetMachineResources } from "@t3tools/contracts";
+import type { FleetMachineResources } from "@cp/contracts";
 import {
   fleetMachineRows,
   hasFleetAttention,
   DISK_FREE_LOW_BYTES,
-} from "@t3tools/shared/fleetResources";
+} from "@cp/shared/fleetResources";
 import { describe, it, expect } from "vite-plus/test";
 import { machineRow } from "./machineRows";
 

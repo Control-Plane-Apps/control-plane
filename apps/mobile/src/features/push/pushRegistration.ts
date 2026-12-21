@@ -4,7 +4,7 @@ import {
   type PushApsEnvironment,
   type PushDeviceRegistration,
   type PushNotificationLevel,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { SavedRemoteConnection } from "../../lib/connection";
 

@@ -1,4 +1,4 @@
-import { groupedReplyLabel, isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { groupedReplyLabel, isPulseReply } from "@cp/client-runtime/state/coordinatorPulse";
 import { useIsFocused } from "@react-navigation/native";
 import {
   composerReplyLabel,
@@ -6,7 +6,7 @@ import {
   type ProjectStatus,
   type QuietAnswerReceipt,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { createContext, use, useCallback, useMemo, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";

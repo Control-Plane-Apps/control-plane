@@ -10,10 +10,10 @@ import {
   REMOTE_CAPABLE_EDITOR_IDS,
   SystemSettingsPaneSchema,
   type DesktopEnvironmentBootstrap,
-} from "@t3tools/contracts";
-import { WORKSPACE_IMAGE_PREVIEW_EXTENSIONS } from "@t3tools/shared/filePreview";
-import { resolveEditorCommand } from "@t3tools/shared/editor";
-import * as HostProcess from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { WORKSPACE_IMAGE_PREVIEW_EXTENSIONS } from "@cp/shared/filePreview";
+import { resolveEditorCommand } from "@cp/shared/editor";
+import * as HostProcess from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

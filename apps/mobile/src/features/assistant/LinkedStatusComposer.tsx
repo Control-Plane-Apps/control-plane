@@ -1,4 +1,4 @@
-import { composerReplyLabel } from "@t3tools/contracts";
+import { composerReplyLabel } from "@cp/contracts";
 import { useRef, useState } from "react";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
 import { AppTextInput } from "../../components/AppText";

@@ -1,4 +1,4 @@
-import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -27,7 +27,7 @@ const engineLayer = it.layer(
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
-    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-lineage-" })),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-lineage-" })),
     Layer.provideMerge(NodeServices.layer),
   ),
 );

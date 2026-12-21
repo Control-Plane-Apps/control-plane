@@ -1,4 +1,4 @@
-import { normalizeSearchQuery, scoreQueryMatch } from "@t3tools/shared/searchRanking";
+import { normalizeSearchQuery, scoreQueryMatch } from "@cp/shared/searchRanking";
 
 /**
  * What the model picker search reads: the model's own names only. Provider,

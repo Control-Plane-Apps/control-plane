@@ -15,7 +15,7 @@ import {
   type AssistantSettings,
   type OrchestrationCommand,
   type Task,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -215,7 +215,7 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-tools-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-task-tools-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

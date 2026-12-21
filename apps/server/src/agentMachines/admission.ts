@@ -1,5 +1,5 @@
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { AgentExecutionCapabilities, AgentWorkloadEstimate } from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
+import { AgentExecutionCapabilities, AgentWorkloadEstimate } from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -42,7 +42,7 @@ export type Offer = {
  * Smoothed ranking readings. On Linux `cpuBusy` is the CPU busy share and
  * `ioSome` the I/O wait percent from /proc/stat; on a Mac `cpuBusy` is the 5
  * minute load average per core. `headroomGiB` is smoothed spare memory,
- * `diskFreeGiB` free space under the T3 home. Each field may be missing; a
+ * `diskFreeGiB` free space under the Control Plane home. Each field may be missing; a
  * missing field counts as neutral.
  */
 export type OfferLoad = {
@@ -73,12 +73,12 @@ const decodeCreationMetadata = Schema.decodeUnknownEffect(
 /** Tests replace the load reading. */
 export const OfferLoadReader = Context.Reference<
   ((platform: NodeJS.Platform) => Promise<OfferLoad>) | undefined
->("t3/agentMachines/OfferLoadReader", { defaultValue: () => undefined });
+>("cp/agentMachines/OfferLoadReader", { defaultValue: () => undefined });
 
 /** Tests replace the host reading. */
 export const HostMemoryReader = Context.Reference<
   ((platform: NodeJS.Platform) => Promise<HostMemory>) | undefined
->("t3/agentMachines/HostMemoryReader", { defaultValue: () => undefined });
+>("cp/agentMachines/HostMemoryReader", { defaultValue: () => undefined });
 
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;

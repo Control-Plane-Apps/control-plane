@@ -1,9 +1,11 @@
-# Updating T3 Code
+# Updating Control Plane
 
 The app you use and the server running your agents can be on different machines.
 When a server is behind your web or desktop app, an update notice appears in the
 conversation and **Settings → Connections**. Update the machine named in that
 notice.
+
+For the signed Control Plane Mac app, check for updates in **Settings → General**.
 
 ## Before you update
 
@@ -15,7 +17,7 @@ resumes supported active threads after an update, crash, or machine restart.
 Turn it off to leave interrupted threads stopped. Changes are saved to connected environments that support this setting;
 update older servers first. If a supported environment was offline or has a
 different value, use **Apply to all** in Settings after it connects.
-T3 Code must start again on that machine;
+Control Plane must start again on that machine;
 the setting does not enable automatic startup. Terminal commands may still be
 interrupted, and threads without saved provider resume state need a new message.
 If you previously enabled continuation for updates, enable this setting once
@@ -31,7 +33,7 @@ The offered action depends on how the server runs:
 | **Update the desktop app** | Update the desktop app on the machine running the server, then reopen it if needed.                                                                                                             |
 | **Copy update command**    | Stop the command-line server on its host and relaunch with the copied command, keeping your usual startup options.                                                                              |
 
-On the host, run:
+For an upstream T3 Code CLI installation, run the following on the host:
 
 ```sh
 t3 update <client-version>

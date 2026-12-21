@@ -1,6 +1,6 @@
-import { EnvironmentId, type AssistantNeedsYouResult } from "@t3tools/contracts";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { EnvironmentId, type AssistantNeedsYouResult } from "@cp/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { act } from "react";
 import * as Cause from "effect/Cause";
 import { RegistryContext } from "@effect/atom-react";
@@ -124,7 +124,7 @@ import {
   SidebarAssistantsSection,
   useSidebarAssistants,
 } from "../sidebar/SidebarAssistantsSection";
-import { assistantSummaryUnreachableLine } from "@t3tools/client-runtime/state/assistantSummary";
+import { assistantSummaryUnreachableLine } from "@cp/client-runtime/state/assistantSummary";
 import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
 
 /** What the Summary reads from the shared state: one row per decision and its stale flags. */

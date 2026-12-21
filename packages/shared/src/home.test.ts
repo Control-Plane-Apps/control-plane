@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
@@ -40,7 +41,7 @@ const movedRecord = (state: "complete" | "rolled-back", from: string) =>
 /** A throwaway user home directory. Nothing here ever looks at the real one. */
 const makeUserHome = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-home-test-" });
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-home-test-" });
   const at = (...segments: ReadonlyArray<string>) => NodePath.join(home, ...segments);
   const mkdir = (...segments: ReadonlyArray<string>) =>
     fs.makeDirectory(at(...segments), { recursive: true });
@@ -102,35 +103,124 @@ it.layer(NodeServices.layer)("resolveHome", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("ranks --home-dir over CPLANE_HOME over T3CODE_HOME and ignores blank values", () =>
-    Effect.gen(function* () {
-      const { home } = yield* makeUserHome;
-      const resolve = (input: {
-        readonly homeDir?: string;
-        readonly CPLANE_HOME?: string;
-        readonly T3CODE_HOME?: string;
-      }) =>
-        resolveHome({
-          homeDirectory: home,
-          homeDir: input.homeDir,
-          env: { CPLANE_HOME: input.CPLANE_HOME, T3CODE_HOME: input.T3CODE_HOME },
-        }).pipe(Effect.map(({ baseDir, explicit }) => ({ baseDir, explicit })));
-      const all = { homeDir: "/flag", CPLANE_HOME: "/cplane", T3CODE_HOME: "/t3" };
+  it.effect(
+    "ranks --home-dir over CPLANE_HOME over CP_HOME over T3CODE_HOME and ignores blank values",
+    () =>
+      Effect.gen(function* () {
+        const { home } = yield* makeUserHome;
+        const resolve = (input: {
+          readonly homeDir?: string;
+          readonly CP_HOME?: string;
+          readonly CPLANE_HOME?: string;
+          readonly T3CODE_HOME?: string;
+        }) =>
+          resolveHome({
+            homeDirectory: home,
+            homeDir: input.homeDir,
+            env: {
+              CP_HOME: input.CP_HOME,
+              CPLANE_HOME: input.CPLANE_HOME,
+              T3CODE_HOME: input.T3CODE_HOME,
+            },
+          }).pipe(Effect.map(({ baseDir, explicit }) => ({ baseDir, explicit })));
+        const all = {
+          homeDir: "/flag",
+          CP_HOME: "/cp",
+          CPLANE_HOME: "/cplane",
+          T3CODE_HOME: "/t3",
+        };
 
-      assert.deepEqual(yield* resolve(all), { baseDir: "/flag", explicit: true });
-      assert.deepEqual(yield* resolve({ ...all, homeDir: "  " }), {
-        baseDir: "/cplane",
-        explicit: true,
-      });
-      assert.deepEqual(yield* resolve({ ...all, homeDir: "", CPLANE_HOME: " " }), {
-        baseDir: "/t3",
-        explicit: true,
-      });
-      assert.deepEqual(yield* resolve({ T3CODE_HOME: " /t3 " }), {
-        baseDir: "/t3",
-        explicit: true,
-      });
+        assert.deepEqual(yield* resolve(all), { baseDir: "/flag", explicit: true });
+        assert.deepEqual(yield* resolve({ ...all, homeDir: "  " }), {
+          baseDir: "/cplane",
+          explicit: true,
+        });
+        assert.deepEqual(yield* resolve({ ...all, homeDir: "", CPLANE_HOME: " " }), {
+          baseDir: "/cp",
+          explicit: true,
+        });
+        assert.deepEqual(yield* resolve({ CP_HOME: " ", T3CODE_HOME: " /t3 " }), {
+          baseDir: "/t3",
+          explicit: true,
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves foreign .cp alone and stops on distinct owned homes", () =>
+    Effect.gen(function* () {
+      const { home, at, mkdir, writeRecord } = yield* makeUserHome;
+      const implicit = { homeDirectory: home, env: {} };
+      const explicit = { homeDirectory: home, env: { CP_HOME: "~/.cp" } };
+      const sync = (input: typeof implicit) =>
+        resolveHomeSync({ ...input, join: NodePath.join }, diskProbe);
+      yield* mkdir(".cp", "userdata");
+      const marker = at(".cp", "userdata", "cplane-owner");
+      for (const contents of [
+        "{}",
+        "invalid",
+        encodeJson({ app: "other", version: "1", at: "today" }),
+      ]) {
+        NodeFS.writeFileSync(marker, contents);
+        assert.equal((yield* resolveHome(implicit)).baseDir, at(".t3"));
+        assert.throws(() => sync(explicit), /ownership/);
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(resolveHome(explicit))));
+        assert.equal(NodeFS.readFileSync(marker, "utf8"), contents);
+      }
+      NodeFS.unlinkSync(marker);
+      yield* writeOwnerMarker(at(".cp", "userdata"), "1");
+      assert.equal(sync(explicit).baseDir, "~/.cp");
+      assert.deepEqual(yield* resolveHome(explicit), sync(explicit));
+      assert.throws(() => sync(implicit), /Conflicting/);
+      assert.equal((yield* resolveHome({ ...implicit, variant: "dev" })).baseDir, at(".t3"));
+      yield* writeRecord(movedRecord("complete", at(".t3")));
+      assert.throws(() => sync(implicit), /Conflicting/);
+      assert.isFalse(NodeFS.existsSync(at(".t3")));
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "rejects dangling .cp overrides and linked ownership markers",
+    () =>
+      Effect.gen(function* () {
+        const { home, at, mkdir } = yield* makeUserHome;
+        const input = { homeDirectory: home, env: { CP_HOME: at(".cp") }, join: NodePath.join };
+        const sync = () => resolveHomeSync(input, diskProbe);
+        NodeFS.symlinkSync(at("missing"), at(".cp"));
+        assert.throws(sync, /dangling/);
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(resolveHome(input))));
+        NodeFS.unlinkSync(at(".cp"));
+        yield* mkdir(".cp", "userdata");
+        yield* mkdir("other");
+        yield* writeOwnerMarker(at("other"), "1");
+        NodeFS.symlinkSync(at("other", "cplane-owner"), at(".cp", "userdata", "cplane-owner"));
+        assert.throws(sync, /ownership/);
+        NodeFS.symlinkSync(at(".cp"), at(".t3"));
+        assert.throws(() => resolveHomeSync({ ...input, env: {} }, diskProbe), /ownership/);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "keeps a pinned alias of owned .cp and refuses dangling home and userdata links",
+    () =>
+      Effect.gen(function* () {
+        const { home, at, mkdir } = yield* makeUserHome;
+        const input = { homeDirectory: home, env: {} };
+        const sync = () => resolveHomeSync({ ...input, join: NodePath.join }, diskProbe);
+        for (const dir of [".t3", ".cplane"]) {
+          NodeFS.symlinkSync(at("missing"), at(dir));
+          assert.throws(sync, /dangling/);
+          NodeFS.unlinkSync(at(dir));
+          yield* mkdir(dir);
+          NodeFS.symlinkSync(at("missing"), at(dir, "userdata"));
+          assert.throws(sync, /dangling/);
+          NodeFS.unlinkSync(at(dir, "userdata"));
+        }
+        yield* mkdir(".cp", "userdata");
+        yield* writeOwnerMarker(at(".cp", "userdata"), "1");
+        NodeFS.symlinkSync(at(".cp", "userdata"), at(".t3", "userdata"));
+        assert.equal(sync().baseDir, at(".t3"));
+        assert.deepEqual(yield* resolveHome(input), sync());
+      }).pipe(Effect.scoped),
   );
 
   it.effect("uses an explicit home as given even when ~/.cplane exists", () =>

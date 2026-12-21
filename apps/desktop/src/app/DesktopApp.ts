@@ -5,9 +5,9 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import { writeOwnerMarker } from "@t3tools/shared/home";
-import * as NetService from "@t3tools/shared/Net";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import { writeOwnerMarker } from "@cp/shared/home";
+import * as NetService from "@cp/shared/Net";
 import * as Crypto from "effect/Crypto";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -311,7 +311,10 @@ const startup = Effect.gen(function* () {
     preReadyElectronOptions.linuxPasswordStoreCommandLine !== null;
   const linuxElectronOptions =
     environment.platform === "linux" && !hasCommandLinePasswordStore
-      ? DesktopPreReadyPlatform.resolveEarlyLinuxElectronOptionsFromProcess()
+      ? DesktopPreReadyPlatform.resolveEarlyLinuxElectronOptionsFromProcess(
+          undefined,
+          environment.desktopSettingsPath,
+        )
       : preReadyElectronOptions.linux;
   if (linuxElectronOptions !== null && !hasCommandLinePasswordStore) {
     if (

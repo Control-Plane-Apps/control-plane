@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 export const uncertainSubmissions = new Map<string, ThreadId>();
 type UiTarget = string | { recover: string };
 declare global {

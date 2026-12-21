@@ -1,11 +1,11 @@
-import { MAX_SCRIPT_ID_LENGTH } from "@t3tools/contracts";
+import { MAX_SCRIPT_ID_LENGTH } from "@cp/contracts";
 import { shortcutLabelForCommand } from "./keybindings";
 import { describe, expect, it } from "vite-plus/test";
 import {
   projectScriptCwd,
   projectScriptRuntimeEnv,
   setupProjectScript,
-} from "@t3tools/shared/projectScripts";
+} from "@cp/shared/projectScripts";
 
 import {
   buildProjectScript,
@@ -137,7 +137,9 @@ describe("projectScripts helpers", () => {
     });
 
     expect(env).toMatchObject({
+      CP_PROJECT_ROOT: "/repo",
       T3CODE_PROJECT_ROOT: "/repo",
+      CP_WORKTREE_PATH: "/repo/worktree-a",
       T3CODE_WORKTREE_PATH: "/repo/worktree-a",
     });
   });

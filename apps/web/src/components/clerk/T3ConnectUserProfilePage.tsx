@@ -1,10 +1,10 @@
-import { findErrorTraceId } from "@t3tools/client-runtime/errors";
+import { findErrorTraceId } from "@cp/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
-import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentId } from "@cp/contracts";
+import type { RelayClientEnvironmentRecord } from "@cp/contracts/relay";
 import { ServerIcon } from "~/icons";
 import { useRef, useState } from "react";
 
@@ -166,7 +166,7 @@ export function T3ConnectUserProfilePage() {
     const cause = squashAtomCommandFailure(result);
     const message = cause instanceof Error ? cause.message : "Could not deregister the server.";
     const traceId = findErrorTraceId(cause);
-    console.error("[t3-connect] Could not deregister environment", {
+    console.error("[cp-connect] Could not deregister environment", {
       environmentId: environment.environmentId,
       message,
       traceId,

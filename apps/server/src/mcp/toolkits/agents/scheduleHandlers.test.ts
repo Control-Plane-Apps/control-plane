@@ -13,7 +13,7 @@ import {
   type ProjectAssistant,
   type ProjectScheduleInput,
   type ProjectScheduleRun,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -79,7 +79,7 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-schedule-tools-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-schedule-tools-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

@@ -9,7 +9,7 @@ import {
   type LimitPoolMember,
   type LimitPoolWindow,
   remainingPercent,
-} from "@t3tools/shared/usageLimits";
+} from "@cp/shared/usageLimits";
 import { AlertTriangleIcon, TicketIcon } from "~/icons";
 import { type ReactNode, useState } from "react";
 

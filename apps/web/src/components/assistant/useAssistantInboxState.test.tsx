@@ -1,4 +1,4 @@
-import type { AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
+import type { AssistantPing } from "@cp/client-runtime/state/assistant-home";
 import { act, useCallback, useLayoutEffect, useState } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";

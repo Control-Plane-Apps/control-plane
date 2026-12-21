@@ -33,8 +33,8 @@ import {
   type HostResourcesSnapshot,
   type OrchestrationShellSnapshot,
   type OrchestrationThreadDetailSnapshot,
-} from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+} from "@cp/contracts";
+import { resolveRemotePairingTarget } from "@cp/shared/remote";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

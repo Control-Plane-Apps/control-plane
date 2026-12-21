@@ -1,4 +1,4 @@
-import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@cp/contracts";
 import { useSyncExternalStore } from "react";
 
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";

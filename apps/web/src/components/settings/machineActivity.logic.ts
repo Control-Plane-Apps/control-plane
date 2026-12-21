@@ -1,4 +1,4 @@
-import type { AgentMachineStatus, AgentPlacementSettings } from "@t3tools/contracts";
+import type { AgentMachineStatus, AgentPlacementSettings } from "@cp/contracts";
 
 const MACHINE_ACTIVITY_MAX_AGE_MS = 60_000;
 

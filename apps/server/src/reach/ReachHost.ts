@@ -22,7 +22,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationShellSnapshot,
   type ReachRemoteActor,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

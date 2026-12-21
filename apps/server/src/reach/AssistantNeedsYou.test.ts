@@ -9,7 +9,7 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type ProjectStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -128,7 +128,7 @@ const TestLayer = ReachHostDependencies.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-host-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-host-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

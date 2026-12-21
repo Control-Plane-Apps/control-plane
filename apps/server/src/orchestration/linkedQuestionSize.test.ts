@@ -19,7 +19,7 @@ import {
   ThreadId,
   TurnId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -69,7 +69,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(RepositoryIdentityResolver.layer),
 );
 const Database = SqlitePersistenceMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-size-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-linked-size-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

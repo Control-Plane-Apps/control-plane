@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -61,7 +61,7 @@ describe("resolving the backend in this test run", () => {
         );
       }).pipe(
         Effect.provide(
-          serverConfigLayerTest(process.cwd(), { prefix: "t3-schedule-backend-" }).pipe(
+          serverConfigLayerTest(process.cwd(), { prefix: "cp-schedule-backend-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
         ),

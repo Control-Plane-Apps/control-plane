@@ -1,4 +1,4 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   groupSummaryWaiting,
   SUMMARY_SECTION_LIMIT,
@@ -13,7 +13,7 @@ import {
   summaryPageParent,
   summaryPullRequests,
   type SummaryPage,
-} from "@t3tools/client-runtime/state/projectSummary";
+} from "@cp/client-runtime/state/projectSummary";
 import {
   statusKindOf,
   statusKindSince,
@@ -21,7 +21,7 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import { ChevronLeftIcon } from "~/icons";

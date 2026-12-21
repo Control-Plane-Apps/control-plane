@@ -1,24 +1,24 @@
 import { SidebarFinishedDot, SidebarWorkingDot } from "./SidebarWorkingDot";
 import { useShallow } from "zustand/react/shallow";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import type { EnvironmentPresentation } from "@cp/client-runtime/connection";
 import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+} from "@cp/client-runtime/environment";
 import {
   sectionAssistantAgents,
   type AssistantAgentSections,
   type AssistantEntry,
-} from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/assistants";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type {
   EnvironmentId,
   ScopedProjectRef,
   ScopedThreadRef,
   ServerConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { ChevronRightIcon, PlusIcon } from "~/icons";
@@ -45,7 +45,7 @@ import {
 import {
   resolveSidebarTitleState,
   rollupSidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import { useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import { ProjectMark } from "../ProjectMark";
 import { animateSidebarLayoutChanges, type SidebarSection } from "../Sidebar.logic";

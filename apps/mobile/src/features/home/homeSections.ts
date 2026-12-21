@@ -4,26 +4,26 @@ import {
   rollupAssistantsStatus,
   rollupThreadGroupStatus,
   type SidebarRollupStatus,
-} from "@t3tools/client-runtime/state/assistant-lists";
+} from "@cp/client-runtime/state/assistant-lists";
 import {
   countRunningAgents,
   sectionAssistantAgents,
   type AssistantAgentSections,
   type AssistantPartition,
-} from "@t3tools/client-runtime/state/assistants";
-import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/assistants";
+import { hasScheduleAttention } from "@cp/client-runtime/state/schedules";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   resolveSidebarTitleState,
   rollupSidebarTitleState,
   type SidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
-import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
-import { getThreadSortTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import type { EnvironmentId, ServerConfig, SidebarProjectGroupingMode } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/thread-status";
+import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
+import { getThreadSortTimestamp } from "@cp/client-runtime/state/thread-sort";
+import type { EnvironmentId, ServerConfig, SidebarProjectGroupingMode } from "@cp/contracts";
 
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";

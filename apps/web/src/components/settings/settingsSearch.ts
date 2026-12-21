@@ -1,9 +1,9 @@
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
-import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@t3tools/contracts";
-import type { EnvironmentId } from "@t3tools/contracts";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@cp/contracts";
+import type { EnvironmentId } from "@cp/contracts";
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
+import { DEFAULT_KEYBINDINGS } from "@cp/shared/keybindings";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import {
   validateSettingsScopeSearch,
@@ -762,7 +762,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-actions",
     title: "Actions",
     to: "/settings/projects",
-    searchTerms: ["project commands scripts setup run dev server checkout worktree t3.json import"],
+    searchTerms: [
+      "project commands scripts setup run dev server checkout worktree cp.json t3.json import",
+    ],
   },
   {
     id: "environment-icon",

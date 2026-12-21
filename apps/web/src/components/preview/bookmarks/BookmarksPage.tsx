@@ -2,18 +2,18 @@ import type {
   BrowserBookmarkImportSource,
   BrowserBookmarkNode,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   bookmarkChildren,
   bookmarkDisplayTitle,
   isBookmarkFolder,
   listBrowserBookmarkFolders,
   searchBrowserBookmarks,
-} from "@t3tools/shared/browserBookmarks";
+} from "@cp/shared/browserBookmarks";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { useCallback, useState } from "react";
 
 import { openUrlInPreview } from "~/browser/openFileInPreview";

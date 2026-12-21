@@ -1,4 +1,4 @@
-import { assistantDecisionLabel } from "@t3tools/client-runtime/state/assistant-home";
+import { assistantDecisionLabel } from "@cp/client-runtime/state/assistant-home";
 import type { ReactNode } from "react";
 
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";

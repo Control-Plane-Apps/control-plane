@@ -2,7 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as NodePath from "node:path";
 import type { Transport } from "../release-adapter.ts";
 import type { Reply, Request, Scope } from "../release-job.ts";

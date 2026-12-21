@@ -1,4 +1,4 @@
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   isLinkTokenScopes,
   linkSubjectHolder,
@@ -21,7 +21,7 @@ import {
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
   MAX_PEER_MESSAGES,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Effect from "effect/Effect";

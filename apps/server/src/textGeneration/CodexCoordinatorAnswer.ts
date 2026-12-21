@@ -1,6 +1,6 @@
-import { type CodexSettings, TextGenerationError } from "@t3tools/contracts";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { type CodexSettings, TextGenerationError } from "@cp/contracts";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

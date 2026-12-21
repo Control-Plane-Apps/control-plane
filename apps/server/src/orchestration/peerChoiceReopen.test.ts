@@ -10,7 +10,7 @@ import {
   ThreadId,
   TurnId,
   type ProviderSession,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Option from "effect/Option";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

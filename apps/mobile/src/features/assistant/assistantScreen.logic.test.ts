@@ -1,7 +1,7 @@
 import {
   selectAssistantDecisions,
   type AssistantAskCard,
-} from "@t3tools/client-runtime/state/assistant-home";
+} from "@cp/client-runtime/state/assistant-home";
 import {
   EnvironmentId,
   IsoDateTime,
@@ -12,7 +12,7 @@ import {
   type AssistantNeedsYouEntry,
   type AssistantStatusBoard,
   type ProjectStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

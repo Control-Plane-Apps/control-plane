@@ -1,15 +1,15 @@
 import {
   pulseSourceKeys,
   visibleCoordinatorItem,
-} from "@t3tools/client-runtime/state/coordinatorPulse";
-import { quietAssignmentState, quietAssistantState } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/coordinatorPulse";
+import { quietAssignmentState, quietAssistantState } from "@cp/contracts";
 import type {
   QuietProgress,
   QuietDecision,
   QuietRevision,
   QuietSummaryItem,
   QuietThreadState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export type QuietSnapshot = QuietRevision & { currentHoldIds?: ReadonlySet<string> };
 

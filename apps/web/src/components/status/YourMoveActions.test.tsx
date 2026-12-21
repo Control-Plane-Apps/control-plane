@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";

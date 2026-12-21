@@ -45,7 +45,7 @@ import {
   type TaskLinks,
   type TaskPatch,
   type TaskRecurrence,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";

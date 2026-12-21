@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { HostProcessHomeDirectory, HostProcessUserId } from "@t3tools/shared/hostProcess";
+import { HostProcessHomeDirectory, HostProcessUserId } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -191,7 +191,7 @@ const withBackend = <A, E>(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launchd-backend-" });
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-launchd-backend-" });
     const agentsDir = path.join(home, "Library", "LaunchAgents");
     const plistPath = path.join(agentsDir, `${LABEL}.plist`);
     const logPath = path.join(home, "Library", "Logs", `${LABEL}.log`);

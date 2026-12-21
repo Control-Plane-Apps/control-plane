@@ -1,4 +1,4 @@
-import { type ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { type ProviderInstanceId, type ServerProvider } from "@cp/contracts";
 import { memo } from "react";
 import { InfoIcon, XIcon } from "~/icons";
 import { cn } from "~/lib/utils";

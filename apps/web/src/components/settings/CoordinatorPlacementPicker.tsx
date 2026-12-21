@@ -4,7 +4,7 @@ import {
   type CoordinatorMoveInput,
   type CoordinatorMoveProgress,
   type CoordinatorMoveStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDownIcon } from "~/icons";
 import { cn, randomUUID } from "~/lib/utils";

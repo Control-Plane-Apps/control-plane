@@ -1,3 +1,9 @@
+import {
+  preferenceKey,
+  readPreference,
+  removePreference,
+  writePreference,
+} from "../preferenceStorage";
 import * as Schema from "effect/Schema";
 import * as Record from "effect/Record";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
@@ -34,7 +40,7 @@ const getStorage = (): Storage =>
 
 const read = (key: string) => {
   try {
-    return getStorage().getItem(key);
+    return readPreference(getStorage(), key);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "read", storageKey: key, cause });
   }
@@ -64,7 +70,7 @@ export const getLocalStorageItem = <T, E>(key: string, schema: Schema.Codec<T, E
 export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) => {
   const valueToSet = encode(key, schema, value);
   try {
-    getStorage().setItem(key, valueToSet);
+    writePreference(getStorage(), key, valueToSet);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "write", storageKey: key, cause });
   }
@@ -72,13 +78,13 @@ export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.
 
 export const removeLocalStorageItem = (key: string) => {
   try {
-    getStorage().removeItem(key);
+    removePreference(getStorage(), key);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "remove", storageKey: key, cause });
   }
 };
 
-const LOCAL_STORAGE_CHANGE_EVENT = "t3code:local_storage_change";
+const LOCAL_STORAGE_CHANGE_EVENT = "control-plane:local_storage_change";
 
 interface LocalStorageChangeDetail {
   key: string;
@@ -114,7 +120,7 @@ export function useLocalStorage<T, E>(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       const handleStorageChange = (event: StorageEvent) => {
-        if (event.key === key) {
+        if (event.key === null || event.key === key || event.key === preferenceKey(key)) {
           onStoreChange();
         }
       };

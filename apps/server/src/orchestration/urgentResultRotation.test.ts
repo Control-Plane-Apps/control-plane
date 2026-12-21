@@ -11,7 +11,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -66,7 +66,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(RepositoryIdentityResolver.layer),
 );
 const Database = SqlitePersistenceMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-urgent-rotation-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-urgent-rotation-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

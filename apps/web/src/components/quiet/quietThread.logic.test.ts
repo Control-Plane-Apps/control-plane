@@ -7,7 +7,7 @@ import {
   type QuietDecision,
   type QuietThreadState,
   type AssistantNeedsYouEntry,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
 import { quietTimeline, quietState, matchDecision } from "./quietThread.logic";

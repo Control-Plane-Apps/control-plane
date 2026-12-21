@@ -11,8 +11,8 @@ import {
   PreviewTabId,
   ThreadId,
   TrimmedNonEmptyString,
-} from "@t3tools/contracts";
-import { previewFailureReason } from "@t3tools/shared/previewFailureReason";
+} from "@cp/contracts";
+import { previewFailureReason } from "@cp/shared/previewFailureReason";
 import * as Schema from "effect/Schema";
 
 export interface PreviewAutomationOperationContext {

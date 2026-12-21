@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { CplaneOwnerMarker } from "@t3tools/shared/home";
+import { CplaneOwnerMarker } from "@cp/shared/home";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -16,7 +16,7 @@ it.layer(NodeServices.layer)("markDefaultHomeOwner", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-marker-" });
+      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-owner-marker-" });
       const stateDir = path.join(homeDirectory, ".t3", "userdata");
       const otherStateDir = path.join(homeDirectory, "elsewhere", "userdata");
       yield* fs.makeDirectory(stateDir, { recursive: true });

@@ -6,7 +6,7 @@ import {
   ScheduleUnavailableError,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -48,7 +48,7 @@ const withTimersAsleep = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   );
 
 const test = <A, E>(name: string, body: Effect.Effect<A, E, ScheduleEngineServices>) =>
-  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("t3-schedule-runner-"))));
+  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("cp-schedule-runner-"))));
 
 const makeRunnerFixture = (zone = "UTC") =>
   Effect.gen(function* () {
@@ -115,7 +115,7 @@ describe("ScheduleRunner fires", () => {
             receipts: yield* fixture.receipts("cp-schedule"),
             runs: yield* fixture.runsOf(PROJECT),
           };
-        }).pipe(Effect.provide(makeScheduleEngineLayer(`t3-move-schedule-${role}-`)));
+        }).pipe(Effect.provide(makeScheduleEngineLayer(`cp-move-schedule-${role}-`)));
       const source = yield* runEnvironment("source");
       const destination = yield* runEnvironment("destination");
       assert.deepStrictEqual(source, { messages: [], receipts: [], runs: {} });

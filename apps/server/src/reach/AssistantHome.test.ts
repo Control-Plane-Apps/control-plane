@@ -11,7 +11,7 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -202,7 +202,7 @@ const EngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-assistant-home-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-assistant-home-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

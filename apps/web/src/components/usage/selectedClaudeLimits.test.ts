@@ -4,12 +4,12 @@ import {
   ProviderInstanceId,
   type ClaudePlanState,
   type ServerProvider,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   claudePlanLimitAccounts,
   collectLimitAccounts,
   collectLimitPools,
-} from "@t3tools/shared/usageLimits";
+} from "@cp/shared/usageLimits";
 import { expect, it } from "vite-plus/test";
 
 import { selectedClaudeLimitAccounts } from "./providerQuota";

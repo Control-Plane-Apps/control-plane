@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import { useMemo } from "react";
 
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";

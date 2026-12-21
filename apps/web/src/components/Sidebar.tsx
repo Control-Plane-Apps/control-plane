@@ -4,13 +4,13 @@ import {
   resolveSidebarTitleState,
   SIDEBAR_TITLE_LABEL,
   rollupSidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import "./sidebar/workbenchSidebar.css";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { SidebarAssistantRow } from "./assistant/SidebarAssistantRow";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useAtomValue } from "@effect/atom-react";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { replaceComposerContextReferences } from "@cp/shared/composerContextReferences";
 import {
   DndContext,
   closestCorners,
@@ -31,25 +31,25 @@ import {
   canSnooze,
   effectiveSnoozed,
   threadWokeAt,
-} from "@t3tools/client-runtime/state/thread-settled";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/thread-settled";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
 import {
   parseScopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
   scopedThreadKey,
-} from "@t3tools/client-runtime/environment";
+} from "@cp/client-runtime/environment";
 import {
   isArchivedAssistant,
   assistantThreadRole,
   type ProjectIconOverride,
   type ScopedThreadRef,
   type ThreadId,
-} from "@t3tools/contracts";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+} from "@cp/contracts";
+import type { TimestampFormat } from "@cp/contracts/settings";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
@@ -95,7 +95,7 @@ import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { isElectron } from "../env";
 import {
   resolveShortcutCommand,
@@ -162,7 +162,7 @@ import {
 } from "../threadRoutes";
 import { formatRelativeTimeLabel, parseTimestampDate } from "../timestampFormat";
 import type { SidebarThreadSummary } from "../types";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { cn } from "~/lib/utils";
 import { buildThreadActionMenuItems, resolveThreadActionMenuAgent } from "./threadActionMenu.logic";
 import {

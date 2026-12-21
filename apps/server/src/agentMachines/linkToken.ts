@@ -11,7 +11,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Duration from "effect/Duration";
 
 /** Path a holder posts its current token to for a fresh one. */
@@ -78,7 +78,7 @@ export const linkTokenSubject = (holderEnvironmentId: string): string =>
 const LINK_SUBJECT_PREFIX = "agent-machine:";
 /**
  * Subject of a link token minted for "a machine" before the holder is known:
- * a machine link created in Settings or with `t3 pair --machine-link`, and
+ * a machine link created in Settings or with `cplane pair --machine-link`, and
  * links from 0.0.91 tagged by migration 59. Its first renewal names the holder.
  */
 export const UNTAGGED_LINK_SUBJECT = "agent-machine-link";

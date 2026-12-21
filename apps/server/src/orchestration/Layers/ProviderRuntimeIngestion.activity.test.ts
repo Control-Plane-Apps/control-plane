@@ -5,7 +5,7 @@ import {
   RuntimeTaskId,
   ThreadId,
   type ProviderRuntimeEvent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";

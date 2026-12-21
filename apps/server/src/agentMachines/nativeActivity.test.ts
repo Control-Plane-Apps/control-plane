@@ -6,7 +6,7 @@ import {
   TurnId,
   type OrchestrationLatestTurn,
   type OrchestrationShellSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { buildNativeActivity } from "./nativeActivity.ts";
 import { makePeerThread, peerProject, TEST_NOW } from "./testFixtures.ts";

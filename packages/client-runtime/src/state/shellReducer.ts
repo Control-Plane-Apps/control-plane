@@ -1,4 +1,4 @@
-import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@t3tools/contracts";
+import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@cp/contracts";
 
 function upsertById<T extends { readonly id: string }>(
   items: ReadonlyArray<T>,

@@ -11,8 +11,8 @@ import {
   ProviderInstanceId,
   ServerSettingsError,
   TerminalProviderInstanceNotFoundError,
-} from "@t3tools/contracts";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Data from "effect/Data";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -265,7 +265,7 @@ const createManager = (
   Effect.flatMap(Effect.service(FileSystem.FileSystem), (fs) =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-terminal-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-terminal-" });
       const logsDir = join(baseDir, "userdata", "logs", "terminals");
       const ptyAdapter = options.ptyAdapter ?? new FakePtyAdapter();
 
@@ -1937,6 +1937,11 @@ it.layer(
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: {
           PORT: "5173",
+          CP_PORT: "3773",
+          CP_UNRELATED: "keep",
+          CP_HOME: "/inherited",
+          CPLANE_HOME: "/inherited",
+          T3CODE_HOME: "/inherited",
           T3CODE_PORT: "3773",
           VITE_DEV_SERVER_URL: "http://localhost:5173",
           TEST_TERMINAL_KEEP: "keep-me",
@@ -1948,6 +1953,11 @@ it.layer(
       if (!spawnInput) return;
 
       expect(spawnInput.env.PORT).toBeUndefined();
+      expect(spawnInput.env.CP_PORT).toBeUndefined();
+      expect(spawnInput.env.CP_UNRELATED).toBe("keep");
+      expect(spawnInput.env.CP_HOME).toBeUndefined();
+      expect(spawnInput.env.CPLANE_HOME).toBeUndefined();
+      expect(spawnInput.env.T3CODE_HOME).toBeUndefined();
       expect(spawnInput.env.T3CODE_PORT).toBeUndefined();
       expect(spawnInput.env.VITE_DEV_SERVER_URL).toBeUndefined();
       // Arbitrary host env vars must pass through — terminals inherit the
@@ -2046,6 +2056,9 @@ it.layer(
       yield* manager.open(
         openInput({
           env: {
+            CP_HOME: "/explicit",
+            CPLANE_HOME: "/explicit",
+            T3CODE_HOME: "/explicit",
             T3CODE_PROJECT_ROOT: "/repo",
             T3CODE_WORKTREE_PATH: "/repo/worktree-a",
             CUSTOM_FLAG: "1",
@@ -2058,6 +2071,9 @@ it.layer(
       expect(spawnInput).toBeDefined();
       if (!spawnInput) return;
 
+      assert.equal(spawnInput.env.CP_HOME, "/explicit");
+      assert.equal(spawnInput.env.CPLANE_HOME, "/explicit");
+      assert.equal(spawnInput.env.T3CODE_HOME, "/explicit");
       assert.equal(spawnInput.env.T3CODE_PROJECT_ROOT, "/repo");
       assert.equal(spawnInput.env.T3CODE_WORKTREE_PATH, "/repo/worktree-a");
       assert.equal(spawnInput.env.CUSTOM_FLAG, "1");
@@ -2381,7 +2397,7 @@ it.layer(
           Layer.provide(ServerSecretStore.layer),
           Layer.provide(SqlitePersistenceMemory),
           Layer.provide(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3code-terminal-provider-restart-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "cp-terminal-provider-restart-" }),
           ),
         ),
       ),

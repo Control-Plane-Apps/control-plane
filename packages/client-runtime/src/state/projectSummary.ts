@@ -8,7 +8,7 @@ import {
   type ThreadPullRequestLink,
   type AssistantNeedsYouEntry,
   type AssistantStatusBoard,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { selectAssistantDecisions } from "./assistantHome.ts";
 

@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 
+import { legacyRuntimeEnv, runtimeChildPatch } from "@cp/shared/runtimeEnv";
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NetService from "@t3tools/shared/Net";
-import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@t3tools/shared/devHome";
-import { resolveHome } from "@t3tools/shared/home";
+import * as NetService from "@cp/shared/Net";
+import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@cp/shared/devHome";
+import { resolveHome } from "@cp/shared/home";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessWorkingDirectory,
-} from "@t3tools/shared/hostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+} from "@cp/shared/hostProcess";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -76,15 +78,15 @@ export function isProxiableBindHost(host: string): boolean {
 const MODE_ARGS = {
   dev: [
     "run",
-    "--filter=@t3tools/contracts",
-    "--filter=@t3tools/web",
+    "--filter=@cp/contracts",
+    "--filter=@cp/web",
     "--filter=t3",
     "--parallel",
     "dev",
   ],
   "dev:server": ["run", "--filter=t3", "dev"],
-  "dev:web": ["run", "--filter=@t3tools/web", "dev"],
-  "dev:desktop": ["run", "--filter=@t3tools/desktop", "dev"],
+  "dev:web": ["run", "--filter=@cp/web", "dev"],
+  "dev:desktop": ["run", "--filter=@cp/desktop", "dev"],
 } as const satisfies Record<string, ReadonlyArray<string>>;
 
 type DevMode = keyof typeof MODE_ARGS;
@@ -203,29 +205,11 @@ export const DevRunnerError = Schema.Union([
 export type DevRunnerError = typeof DevRunnerError.Type;
 export const isDevRunnerError = Schema.is(DevRunnerError);
 
-const optionalStringConfig = (name: string): Config.Config<string | undefined> =>
-  Config.String(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalBooleanConfig = (name: string): Config.Config<boolean | undefined> =>
-  Config.Boolean(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalPortConfig = (name: string): Config.Config<number | undefined> =>
-  Config.Port(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalIntegerConfig = (name: string): Config.Config<number | undefined> =>
-  Config.Int(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
+const optionalRuntimeConfig = <A>(config: Config.Config<A>) =>
+  config.pipe(Config.option, Config.map(Option.getOrUndefined));
 const OffsetConfig = Config.all({
-  portOffset: optionalIntegerConfig("T3CODE_PORT_OFFSET"),
-  devInstance: optionalStringConfig("T3CODE_DEV_INSTANCE"),
+  portOffset: optionalRuntimeConfig(runtimeConfig("PORT_OFFSET", Config.Int)),
+  devInstance: optionalRuntimeConfig(runtimeConfig("DEV_INSTANCE", Config.String)),
 });
 
 export function resolveOffset(config: {
@@ -317,7 +301,7 @@ export function createDevRunnerEnv({
     const isDesktopMode = mode === "dev:desktop";
 
     const output: NodeJS.ProcessEnv = {
-      ...baseEnv,
+      ...legacyRuntimeEnv(baseEnv),
       PORT: String(webPort),
       VITE_DEV_SERVER_URL:
         devUrl?.toString() ??
@@ -332,12 +316,15 @@ export function createDevRunnerEnv({
     // The child gets the chosen home as T3CODE_HOME only. An inherited
     // CPLANE_HOME would outrank it there and put dev state on a real home.
     delete output.CPLANE_HOME;
+    delete output.CP_HOME;
 
     // A dev-runner server is never launcher-managed. When the shell that runs
     // this script was itself spawned by the machine's managed t3 service (an
-    // agent working inside T3 Code), these leak through and the child server
+    // agent working inside Control Plane), these leak through and the child server
     // fails startup with "The service launcher started a different t3 version"
     // (serviceLauncherClient.ts resolveStartup).
+    delete output.CP_SERVICE_LAUNCHER_CONTEXT;
+    delete output.CP_BOOT_SERVICE_UNIT;
     delete output.T3_SERVICE_LAUNCHER_CONTEXT;
     delete output.T3_BOOT_SERVICE_UNIT;
     // Dev renders the schedule entry to disk and never installs it with the
@@ -400,7 +387,7 @@ export function createDevRunnerEnv({
       // Serve the already-built web client from disk. Vite's bundled graph is a
       // multi-GB watcher that makes the Electron window feel frozen; UI work
       // rebuilds via desktop's `t3#build` dependency. T3CODE_DESKTOP_STATIC_RENDERER=0
-      // plus a separately started `vp run --filter=@t3tools/web dev` restores HMR.
+      // plus a separately started `vp run --filter=@cp/web dev` restores HMR.
       if (output.T3CODE_DESKTOP_STATIC_RENDERER === undefined) {
         output.T3CODE_DESKTOP_STATIC_RENDERER = "1";
       }
@@ -441,7 +428,7 @@ export function createDevRunnerEnv({
       delete output.T3CODE_DESKTOP_WS_URL;
     }
 
-    return output;
+    return { ...output, ...runtimeChildPatch(output) };
   });
 }
 
@@ -707,23 +694,24 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
     const hostEnvironment = yield* HostProcessEnvironment;
     // A dev server started inside a worktree defaults to that worktree's own
     // (gitignored) `.cplane` if it exists, else `.t3`. See
-    // @t3tools/shared/devHome for why this must outrank an ambient home
+    // @cp/shared/devHome for why this must outrank an ambient home
     // variable. `--home-dir` still wins.
     const worktreeHome = yield* resolveWorktreeT3Home(yield* HostProcessWorkingDirectory);
     // Trim before choosing: `--home-dir ""` is not a selection, and treating it
     // as one would skip the worktree default and land on the shared home —
     // exactly the outcome this precedence exists to prevent.
-    const resolvedT3Home =
+    const resolvedHome =
       (input.t3Home?.trim() || undefined) ??
       worktreeHome ??
       (hostEnvironment.CPLANE_HOME?.trim() || undefined) ??
+      (hostEnvironment.CP_HOME?.trim() || undefined) ??
       (hostEnvironment.T3CODE_HOME?.trim() || undefined);
     const env = yield* createDevRunnerEnv({
       mode: input.mode,
       baseEnv: hostEnvironment,
       serverOffset,
       webOffset,
-      t3Home: resolvedT3Home,
+      t3Home: resolvedHome,
       browser: input.browser,
       autoBootstrapProjectFromCwd: input.autoBootstrapProjectFromCwd,
       logWebSocketEvents: input.logWebSocketEvents,
@@ -838,7 +826,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
           // The app is reached from the tailnet origin. Vite already allows
           // *.ts.net hosts; the backend needs the origin for credentialed
           // requests that bypass the proxy (desktop renderer, direct calls).
-          env.T3CODE_DEV_ALLOWED_ORIGINS = [
+          env.CP_DEV_ALLOWED_ORIGINS = env.T3CODE_DEV_ALLOWED_ORIGINS = [
             env.T3CODE_DEV_ALLOWED_ORIGINS,
             new URL(shared.url).origin,
           ]
@@ -856,7 +844,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
           // a few chunk requests. Only defaulted, so T3CODE_BUNDLED_DEV=0
           // still opts a --share run back out.
           if (env.T3CODE_BUNDLED_DEV === undefined) {
-            env.T3CODE_BUNDLED_DEV = "1";
+            env.CP_BUNDLED_DEV = env.T3CODE_BUNDLED_DEV = "1";
           }
           yield* Effect.logInfo(`[dev-runner] shared on tailnet: ${shared.url}`);
         }
@@ -922,7 +910,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   t3Home: Flag.String("home-dir").pipe(
     Flag.withDescription(
-      "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME). Inside a git worktree this defaults to that worktree's own .t3 (or an existing .cplane) so dev state stays off the shared home.",
+      "Explicit Control Plane data directory. Runtime state is stored under userdata. This overrides CPLANE_HOME, CP_HOME and T3CODE_HOME. Inside a git worktree this defaults to that worktree's own .t3 (or an existing .cplane) so dev state stays off the shared home.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -935,21 +923,23 @@ const devRunnerCli = Command.make("dev-runner", {
     Flag.withDescription(
       "Auto-bootstrap toggle (equivalent to T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD).",
     ),
-    Flag.withFallbackConfig(optionalBooleanConfig("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD")),
+    Flag.withFallbackConfig(
+      optionalRuntimeConfig(runtimeConfig("AUTO_BOOTSTRAP_PROJECT_FROM_CWD", Config.Boolean)),
+    ),
   ),
   logWebSocketEvents: Flag.Boolean("log-websocket-events").pipe(
     Flag.withDescription("WebSocket event logging toggle (equivalent to T3CODE_LOG_WS_EVENTS)."),
     Flag.withAlias("log-ws-events"),
-    Flag.withFallbackConfig(optionalBooleanConfig("T3CODE_LOG_WS_EVENTS")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("LOG_WS_EVENTS", Config.Boolean))),
   ),
   host: Flag.String("host").pipe(
     Flag.withDescription("Server host/interface override (forwards to T3CODE_HOST)."),
-    Flag.withFallbackConfig(optionalStringConfig("T3CODE_HOST")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("HOST", Config.String))),
   ),
   port: Flag.Int("port").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
     Flag.withDescription("Server port override (forwards to T3CODE_PORT)."),
-    Flag.withFallbackConfig(optionalPortConfig("T3CODE_PORT")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("PORT", Config.Port))),
   ),
   devUrl: Flag.String("dev-url").pipe(
     Flag.withSchema(Schema.URLFromString),

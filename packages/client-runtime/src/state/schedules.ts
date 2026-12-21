@@ -12,14 +12,14 @@ import {
   type ScheduleHostStatus,
   type SchedulesRunResult,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   describeCadence,
   newScheduleId,
   nextScheduleRuns,
   validateScheduleCron,
   wallClockAt,
-} from "@t3tools/shared/schedules";
+} from "@cp/shared/schedules";
 import * as Cron from "effect/Cron";
 import * as Result from "effect/Result";
 

@@ -34,7 +34,7 @@ import * as ProviderService from "./provider/Services/ProviderService.ts";
 import * as ProviderSessionDirectory from "./provider/Services/ProviderSessionDirectory.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
-import * as RelayClient from "@t3tools/shared/relayClient";
+import * as RelayClient from "@cp/shared/relayClient";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
@@ -65,8 +65,8 @@ import {
   AuthSessionId,
   AuthOrchestrationOperateScope,
   ORCHESTRATION_WS_METHODS,
-} from "@t3tools/contracts";
-import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessEnvironment } from "@cp/shared/hostProcess";
 import { Effect, Layer, Queue } from "effect";
 import { HttpRouter, HttpServerRequest, HttpClient } from "effect/unstable/http";
 import * as Socket from "effect/unstable/socket/Socket";

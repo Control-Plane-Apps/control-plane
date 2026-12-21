@@ -1,4 +1,4 @@
-import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@cp/contracts";
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 export { setStatusReplyTag } from "../threads/replyContextStore";

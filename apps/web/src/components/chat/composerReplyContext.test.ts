@@ -1,5 +1,5 @@
-import { groupedReplyLabel, pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
-import { parseQuoteReply, parseStatusReply } from "@t3tools/contracts";
+import { groupedReplyLabel, pulseReply } from "@cp/client-runtime/state/coordinatorPulse";
+import { parseQuoteReply, parseStatusReply } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { useStatusReplyStore } from "../status/statusReplyStore";
 import { clearComposerReply, setComposerReply } from "./composerReplyContext";

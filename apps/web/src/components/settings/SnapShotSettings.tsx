@@ -6,7 +6,7 @@ import {
   type DesktopSnapShotState,
   type DesktopSnapShotSetupAction,
   type SnapShotShortcut,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { ChevronDownIcon, PlayIcon } from "~/icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 

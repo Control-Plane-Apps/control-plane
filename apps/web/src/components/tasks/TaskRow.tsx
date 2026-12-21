@@ -1,6 +1,6 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   formatTaskHome,
   formatTaskRecurrence,
@@ -10,7 +10,7 @@ import {
   isTaskOverdue,
   resolveTaskAssignedProject,
   type TaskAgentState,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   EnvironmentId,
   projectSourceLabel,
@@ -18,7 +18,7 @@ import {
   isProposedTask,
   type Task,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   CalendarIcon,

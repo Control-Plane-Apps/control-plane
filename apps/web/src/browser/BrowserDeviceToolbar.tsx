@@ -5,8 +5,8 @@ import {
   PREVIEW_VIEWPORT_MAX_DIMENSION,
   PREVIEW_VIEWPORT_MIN_DIMENSION,
   type PreviewViewportSetting,
-} from "@t3tools/contracts";
-import { PREVIEW_VIEWPORT_PRESETS, resolvePreviewViewport } from "@t3tools/shared/previewViewport";
+} from "@cp/contracts";
+import { PREVIEW_VIEWPORT_PRESETS, resolvePreviewViewport } from "@cp/shared/previewViewport";
 import { Link2, Unlink2, X } from "~/icons";
 import { useState } from "react";
 

@@ -6,7 +6,7 @@
  *
  * @module Reach
  */
-import type { OrchestrationShellSnapshot } from "@t3tools/contracts";
+import type { OrchestrationShellSnapshot } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -139,7 +139,7 @@ export const unlinkedReach: ReachShape = {
 };
 
 /** A reference, so code and tests that never link a machine need not provide it. */
-export const Reach = Context.Reference<ReachShape>("t3/reach/Reach", {
+export const Reach = Context.Reference<ReachShape>("cp/reach/Reach", {
   defaultValue: () => unlinkedReach,
 });
 

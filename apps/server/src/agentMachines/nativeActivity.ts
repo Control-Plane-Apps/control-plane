@@ -1,4 +1,4 @@
-import type { OrchestrationShellSnapshot } from "@t3tools/contracts";
+import type { OrchestrationShellSnapshot } from "@cp/contracts";
 
 import type { HomeProject } from "./AgentMachines.ts";
 import { matchPeerProject } from "./projectMatch.ts";

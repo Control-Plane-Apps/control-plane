@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { WaitingAgent } from "@t3tools/contracts";
+import type { WaitingAgent } from "@cp/contracts";
 import { WaitingAgentsSettings } from "./WaitingAgentsSettings";
 
 const agent: WaitingAgent = {

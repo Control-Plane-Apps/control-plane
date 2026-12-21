@@ -4,7 +4,7 @@ import {
   ThreadId,
   TurnId,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { resolveThreadNoticeCopy } from "./threadNoticeCopy";
 

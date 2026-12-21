@@ -18,7 +18,7 @@ export const AgentCgroupUsage = Schema.Struct({
 });
 export type AgentCgroupUsage = typeof AgentCgroupUsage.Type;
 
-/** Whole-host capacity, independent of T3's process diagnostics. */
+/** Whole-host capacity, independent of Control Plane's process diagnostics. */
 export const HostResourcesSnapshot = Schema.Struct({
   limitingFactor: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   memoryHeadroomBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),

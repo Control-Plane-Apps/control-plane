@@ -1,4 +1,4 @@
-import type { ProjectStatus } from "@t3tools/contracts";
+import type { ProjectStatus } from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";

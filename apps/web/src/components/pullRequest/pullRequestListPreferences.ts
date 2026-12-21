@@ -1,3 +1,4 @@
+import { readPreference, writePreference } from "../../preferenceStorage";
 import * as Schema from "effect/Schema";
 
 import {
@@ -6,7 +7,7 @@ import {
   PullRequestInvolvement,
   PullRequestListFilters,
   PullRequestListState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export const PullRequestListSort = Schema.Literals([
   "ready",
@@ -94,9 +95,8 @@ export function readPullRequestListPreferences(
   storage?: PreferenceStorage,
 ): PullRequestListPreferences {
   try {
-    const raw = resolvePreferenceStorage(storage)?.getItem(
-      PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY,
-    );
+    const target = resolvePreferenceStorage(storage);
+    const raw = target && readPreference(target, PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY);
     if (!raw) return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
     const decoded = decodePullRequestListPreferences(JSON.parse(raw));
     return decoded._tag === "Some"
@@ -112,10 +112,9 @@ export function writePullRequestListPreferences(
   storage?: PreferenceStorage,
 ): void {
   try {
-    resolvePreferenceStorage(storage)?.setItem(
-      PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY,
-      JSON.stringify(preferences),
-    );
+    const target = resolvePreferenceStorage(storage);
+    if (!target) return;
+    writePreference(target, PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY, JSON.stringify(preferences));
   } catch {
     // Storage can be full or denied; the URL remains the source of truth for this visit.
   }

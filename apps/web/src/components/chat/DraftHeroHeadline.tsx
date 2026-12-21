@@ -1,9 +1,9 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
 import type { DraftId } from "~/composerDraftStore";
 import { useComposerDraftStore } from "~/composerDraftStore";
-import type { ScopedProjectRef } from "@t3tools/contracts";
-import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { ScopedProjectRef } from "@cp/contracts";
+import { scopedProjectKey, scopeProjectRef } from "@cp/client-runtime/environment";
 import { ChevronDownIcon, FolderPlusIcon } from "~/icons";
 import { useCallback, useMemo } from "react";
 
@@ -29,7 +29,7 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 
 interface DraftHeroHeadlineProps {
   readonly draftId: DraftId | null;

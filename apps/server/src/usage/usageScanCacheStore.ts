@@ -27,7 +27,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeStringDecoder from "node:string_decoder";
 
-import type { UsageProviderKind } from "@t3tools/contracts";
+import type { UsageProviderKind } from "@cp/contracts";
 import { isMany, none, type Many } from "stream-chain/defs.js";
 import { Assembler } from "stream-json/core/assembler.js";
 import * as StreamJson from "stream-json/core/parser.js";

@@ -7,7 +7,7 @@ import {
   type ProjectStatus,
   type ThreadId,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { assignmentEvidence } from "./assignmentReceipts.ts";
 import {

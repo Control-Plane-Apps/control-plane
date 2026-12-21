@@ -14,7 +14,7 @@ import {
   isStatusMessageId,
   isAgentPushMessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AgentMachines } from "../../agentMachines/AgentMachines.ts";
 import {
   linkedResultInput,
@@ -52,14 +52,14 @@ import {
   type ProviderSession,
   type RuntimeMode,
   type TurnId,
-} from "@t3tools/contracts";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+} from "@cp/contracts";
+import { assistantCitationsToPlainText } from "@cp/shared/assistantCitations";
+import { projectComposerContextForProvider } from "@cp/shared/composerContextReferences";
 import {
   isTemporaryWorktreeBranch,
   stripWorktreeBranchPrefix,
   WORKTREE_BRANCH_PREFIX,
-} from "@t3tools/shared/git";
+} from "@cp/shared/git";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
@@ -77,7 +77,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 
 import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
@@ -136,7 +136,7 @@ import {
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);

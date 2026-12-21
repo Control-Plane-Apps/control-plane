@@ -1,4 +1,4 @@
-import { desktopProfileDirs, selectDesktopProfileDir } from "@t3tools/shared/home";
+import { desktopProfileDirs, selectDesktopProfileDir } from "@cp/shared/home";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -46,7 +46,7 @@ export class DesktopAppIdentity extends Context.Service<
     readonly configure: Effect.Effect<void>;
     readonly refreshMacBundleRegistration: Effect.Effect<void>;
   }
->()("@t3tools/desktop/app/DesktopAppIdentity") {}
+>()("@cp/desktop/app/DesktopAppIdentity") {}
 
 const normalizeCommitHash = (value: string): Option.Option<string> => {
   const trimmed = value.trim();

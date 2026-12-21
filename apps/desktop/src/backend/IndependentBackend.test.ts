@@ -20,7 +20,7 @@ import {
   serveControl,
   writerPresent,
   acquireWriter,
-} from "@t3tools/shared/independentService";
+} from "@cp/shared/independentService";
 import {
   connectIndependent,
   discoverOwner,
@@ -332,3 +332,26 @@ it.skipIf(process.platform !== "darwin")(
   },
   25000,
 );
+
+it("shares the writer across home aliases and rejects separate userdata links", async () => {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-alias-"));
+  const home = NodePath.join(dir, "home");
+  const alias = NodePath.join(dir, "alias");
+  const other = NodePath.join(dir, "other");
+  try {
+    await NodeFSP.mkdir(NodePath.join(home, "userdata"), { recursive: true });
+    await NodeFSP.symlink(home, alias, "junction");
+    await NodeFSP.mkdir(other);
+    await NodeFSP.symlink(NodePath.join(home, "userdata"), NodePath.join(other, "userdata"), "junction");
+    const writer = acquireWriter(serviceRoot(home))!;
+    try {
+      assert.isUndefined(acquireWriter(serviceRoot(alias)));
+      assert.throws(() => serviceRoot(other), /single home/);
+    } finally {
+      writer.close();
+    }
+    assert.isFalse(writerPresent(serviceRoot(alias)));
+  } finally {
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  }
+});

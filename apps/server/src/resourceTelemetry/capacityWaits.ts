@@ -1,4 +1,4 @@
-import type { AgentCapacityWait } from "@t3tools/contracts";
+import type { AgentCapacityWait } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 

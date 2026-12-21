@@ -1,27 +1,27 @@
 import {
   rollupAssistantsStatus,
   type SidebarRollupStatus,
-} from "@t3tools/client-runtime/state/assistant-lists";
-import { resolveAssistantThreadChrome } from "@t3tools/client-runtime/state/assistant-thread-view";
+} from "@cp/client-runtime/state/assistant-lists";
+import { resolveAssistantThreadChrome } from "@cp/client-runtime/state/assistant-thread-view";
 import {
   countRunningAgents,
   sectionAssistantAgents,
   searchableAssistantAgents,
   type AssistantEntry,
   type AssistantPartition,
-} from "@t3tools/client-runtime/state/assistants";
-import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/assistants";
+import { hasScheduleAttention } from "@cp/client-runtime/state/schedules";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   assistantThreadRole,
   projectSourceLabel,
   type EnvironmentId,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
 

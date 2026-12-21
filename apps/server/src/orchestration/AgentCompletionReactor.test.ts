@@ -22,7 +22,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -105,7 +105,7 @@ const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-completion-reactor-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-completion-reactor-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   );

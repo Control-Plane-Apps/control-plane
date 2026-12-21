@@ -10,7 +10,7 @@ import {
   taskPeriodFor,
   type Task,
   type TaskHome,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   formatTaskHome,

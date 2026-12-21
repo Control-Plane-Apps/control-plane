@@ -1,5 +1,5 @@
-import type { DiscoveredLocalServer, ProjectId, ProjectScript } from "@t3tools/contracts";
-import { isLoopbackHost } from "@t3tools/shared/preview";
+import type { DiscoveredLocalServer, ProjectId, ProjectScript } from "@cp/contracts";
+import { isLoopbackHost } from "@cp/shared/preview";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";
 

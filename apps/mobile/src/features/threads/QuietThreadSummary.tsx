@@ -4,16 +4,16 @@ import {
   progressBullets,
   pulseReply,
   type PulseSelection,
-} from "@t3tools/client-runtime/state/coordinatorPulse";
+} from "@cp/client-runtime/state/coordinatorPulse";
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { SymbolView } from "../../components/AppSymbol";
-import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
+import { summaryAgeShort } from "@cp/client-runtime/state/projectSummary";
 import { useQuietClock } from "./useQuietRead";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { useProjects, useThreadShells } from "../../state/entities";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
 import {
   quietAssistantState,
@@ -28,7 +28,7 @@ import {
   quietVisibleItemLabel,
   quietStopList,
   quietProgressLine,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type {
   OrchestrationThread,
   QuietActivity,
@@ -36,7 +36,7 @@ import type {
   QuietRevision,
   QuietSummaryItem,
   QuietThreadState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useRef, useLayoutEffect, type Ref, useMemo, useState, type ReactNode } from "react";
 import { AccessibilityInfo, Alert, Linking, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";

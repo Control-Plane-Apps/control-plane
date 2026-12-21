@@ -1,4 +1,4 @@
-import type { ProjectId, ProjectScript, ServerSettings } from "@t3tools/contracts";
+import type { ProjectId, ProjectScript, ServerSettings } from "@cp/contracts";
 
 type ProjectScriptSettings = Pick<
   ServerSettings,
@@ -59,13 +59,15 @@ export function projectScriptRuntimeEnv(
   input: ProjectScriptRuntimeEnvInput,
 ): Record<string, string> {
   const env: Record<string, string> = {
-    T3CODE_PROJECT_ROOT: input.project.cwd,
+    ...input.extraEnv,
   };
-  if (input.worktreePath) {
-    env.T3CODE_WORKTREE_PATH = input.worktreePath;
-  }
-  if (input.extraEnv) {
-    return { ...env, ...input.extraEnv };
+  const root = env.CP_PROJECT_ROOT ?? env.T3CODE_PROJECT_ROOT ?? input.project.cwd;
+  env.CP_PROJECT_ROOT = root;
+  env.T3CODE_PROJECT_ROOT = root;
+  const worktree = env.CP_WORKTREE_PATH ?? env.T3CODE_WORKTREE_PATH ?? input.worktreePath;
+  if (worktree !== undefined && worktree !== null) {
+    env.CP_WORKTREE_PATH = worktree;
+    env.T3CODE_WORKTREE_PATH = worktree;
   }
   return env;
 }

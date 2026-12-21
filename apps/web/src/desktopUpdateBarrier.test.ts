@@ -1,6 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import { createSendGuard, refreshIdle, uncertainSubmissions } from "./desktopUiRefresh";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@cp/contracts";
 import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 
 function pendingWork() {

@@ -17,8 +17,8 @@ import {
   type OrchestrationThreadShell,
   type RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
-import { projectThreadAwareness } from "@t3tools/shared/agentAwareness";
+} from "@cp/contracts";
+import { projectThreadAwareness } from "@cp/shared/agentAwareness";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";

@@ -1,4 +1,4 @@
-import type { EnvironmentId, SidebarProjectGroupingMode } from "@t3tools/contracts";
+import type { EnvironmentId, SidebarProjectGroupingMode } from "@cp/contracts";
 import {
   createContext,
   createElement,

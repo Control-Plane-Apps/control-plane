@@ -1,5 +1,5 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@cp/contracts";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 const { add } = vi.hoisted(() => ({

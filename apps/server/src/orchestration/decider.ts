@@ -1,5 +1,5 @@
 import { isProgressQuestion } from "./progressClarification.ts";
-import { clarificationDestinationMatches, quietRetryCommand } from "@t3tools/contracts";
+import { clarificationDestinationMatches, quietRetryCommand } from "@cp/contracts";
 import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
@@ -24,14 +24,14 @@ import {
   type ThreadPullRequestKey,
   type ThreadPullRequestLink,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   legacyLinkedPullRequestOf,
   legacyThreadPullRequestKey,
   normalizeThreadPullRequestKey,
   threadPullRequestKeysEqual,
-} from "@t3tools/shared/threadPullRequests";
-import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
+} from "@cp/shared/threadPullRequests";
+import { compareDateTimeStrings } from "@cp/shared/dateTime";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -39,7 +39,7 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import type * as PlatformError from "effect/PlatformError";
-import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import { pinOrderKeyBetween } from "@cp/shared/pinOrderKey";
 
 import {
   OrchestrationCommandInvariantError,

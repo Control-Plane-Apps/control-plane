@@ -11,7 +11,7 @@ import {
   ProviderRuntimeEvent,
   ProviderSession,
   ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   pulseReplyId,
   quoteReplyText,
@@ -23,7 +23,7 @@ import {
   ProjectId,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -230,7 +230,7 @@ function runGit(cwd: string, args: ReadonlyArray<string>) {
 }
 
 function createGitRepository() {
-  const cwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-checkpoint-handler-"));
+  const cwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-checkpoint-handler-"));
   runGit(cwd, ["init", "--initial-branch=main"]);
   runGit(cwd, ["config", "user.email", "test@example.com"]);
   runGit(cwd, ["config", "user.name", "Test User"]);
@@ -348,7 +348,7 @@ describe("CheckpointReactor", () => {
     );
 
     const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
-      prefix: "t3-checkpoint-reactor-test-",
+      prefix: "cp-checkpoint-reactor-test-",
     });
     const pullRequestRefreshes: number[] = [];
     const refreshAfterTurn = () => Effect.sync(() => void pullRequestRefreshes.push(1));
@@ -1239,8 +1239,8 @@ describe("CheckpointReactor", () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/feature",
-      localStatusRefName: "t3code/feature",
+      threadBranch: "cp/feature",
+      localStatusRefName: "cp/feature",
       pullRequestRefreshCalls,
     });
 
@@ -1266,8 +1266,8 @@ describe("CheckpointReactor", () => {
       const harness = yield* Effect.promise(() =>
         createHarness({
           seedFilesystemCheckpoints: false,
-          threadBranch: "t3code/feature",
-          localStatusRefName: "t3code/feature",
+          threadBranch: "cp/feature",
+          localStatusRefName: "cp/feature",
           pullRequestRefresh: Deferred.succeed(lookupStarted, undefined).pipe(
             Effect.andThen(Deferred.await(finishLookup)),
           ),
@@ -1306,8 +1306,8 @@ describe("CheckpointReactor", () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
-      localStatusRefName: "t3code/renamed-by-agent",
+      threadBranch: "cp/original-branch",
+      localStatusRefName: "cp/renamed-by-agent",
       pullRequestRefreshCalls,
     });
 
@@ -1353,8 +1353,8 @@ describe("CheckpointReactor", () => {
   it("adopts a drifted checkout as the thread branch on a dedicated worktree", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
-      localStatusRefName: "t3code/renamed-by-agent",
+      threadBranch: "cp/original-branch",
+      localStatusRefName: "cp/renamed-by-agent",
     });
 
     harness.provider.emit({
@@ -1373,12 +1373,12 @@ describe("CheckpointReactor", () => {
       (event) =>
         event.type === "thread.meta-updated" &&
         (event as unknown as { payload: { branch?: string } }).payload.branch ===
-          "t3code/renamed-by-agent",
+          "cp/renamed-by-agent",
     );
 
     const snapshot = await harness.readModel();
     const thread = snapshot.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.branch).toBe("t3code/renamed-by-agent");
+    expect(thread?.branch).toBe("cp/renamed-by-agent");
   });
 
   it("follows a checkout from a saved placeholder branch and refreshes its pull request", async () => {
@@ -1409,14 +1409,14 @@ describe("CheckpointReactor", () => {
     expect(pullRequestRefreshCalls).toEqual([harness.cwd]);
   });
 
-  it.each(["t3code/original-branch", "t3code/fd9cbe0e"])(
+  it.each(["cp/original-branch", "t3code/fd9cbe0e"])(
     "does not adopt a drifted checkout from %s when the worktree is shared by another thread",
     async (threadBranch) => {
       const pullRequestRefreshCalls: string[] = [];
       const harness = await createHarness({
         seedFilesystemCheckpoints: false,
         threadBranch,
-        localStatusRefName: "t3code/renamed-by-agent",
+        localStatusRefName: "cp/renamed-by-agent",
         secondThreadSharingWorktree: true,
         pullRequestRefreshCalls,
       });
@@ -1443,7 +1443,7 @@ describe("CheckpointReactor", () => {
   it("does not adopt a temporary placeholder checkout as the thread branch", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
+      threadBranch: "cp/original-branch",
       localStatusRefName: "t3code/0a1b2c3d",
     });
 
@@ -1461,15 +1461,15 @@ describe("CheckpointReactor", () => {
 
     const snapshot = await harness.readModel();
     const thread = snapshot.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.branch).toBe("t3code/original-branch");
+    expect(thread?.branch).toBe("cp/original-branch");
   });
 
   it("ignores auxiliary thread turn completion while primary turn is active", async () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/feature",
-      localStatusRefName: "t3code/feature",
+      threadBranch: "cp/feature",
+      localStatusRefName: "cp/feature",
       pullRequestRefreshCalls,
     });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -2006,7 +2006,7 @@ describe("CheckpointReactor", () => {
 
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = NodeFS.mkdtempSync(
-      NodePath.join(NodeOS.tmpdir(), "t3-checkpoint-runtime-non-repo-"),
+      NodePath.join(NodeOS.tmpdir(), "cp-checkpoint-runtime-non-repo-"),
     );
     tempDirs.push(nonRepositorySessionCwd);
 

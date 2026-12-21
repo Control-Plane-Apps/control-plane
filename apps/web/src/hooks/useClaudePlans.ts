@@ -5,12 +5,12 @@ import {
   claudePlanSwitchInput,
   getClaudePlans,
   setClaudePlan,
-} from "@t3tools/client-runtime/claude-plans";
+} from "@cp/client-runtime/claude-plans";
 import {
   createRuntimeCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   ClaudeSettings,
   ProviderInstanceId,
@@ -19,7 +19,7 @@ import {
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   type SetClaudePlanInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";

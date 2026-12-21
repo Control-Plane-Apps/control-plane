@@ -14,8 +14,8 @@ import {
   type PullRequestSummary,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
-import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+} from "@cp/contracts";
+import { applyServerSettingsPatch } from "@cp/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -2031,7 +2031,7 @@ describe("storage cleanup", () => {
               Effect.gen(function* () {
                 const fs = yield* FileSystem.FileSystem;
                 // Cleanup rejects symlinked roots. macOS can alias the system temp directory.
-                const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-storage-cleanup-" });
+                const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-storage-cleanup-" });
                 return ServerConfig.layerTest(process.cwd(), yield* fs.realPath(dir));
               }),
             ).pipe(Layer.provideMerge(NodeServices.layer)),

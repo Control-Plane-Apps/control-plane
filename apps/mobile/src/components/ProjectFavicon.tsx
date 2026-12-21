@@ -10,12 +10,12 @@ import {
   type EnvironmentId,
   type ProjectIconOverride,
   type ProjectSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   getProjectFaviconCacheKey,
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
-} from "@t3tools/shared/projectFavicon";
+} from "@cp/shared/projectFavicon";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import { projectFaviconUrlAtom } from "../state/assets";

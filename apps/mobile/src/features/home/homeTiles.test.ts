@@ -1,7 +1,7 @@
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildHomeProjectTiles } from "./homeTiles";

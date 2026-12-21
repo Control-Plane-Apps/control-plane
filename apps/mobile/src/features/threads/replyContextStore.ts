@@ -1,4 +1,4 @@
-import { isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { isPulseReply } from "@cp/client-runtime/state/coordinatorPulse";
 import {
   getComposerDraftSnapshot,
   setProgressQuote,

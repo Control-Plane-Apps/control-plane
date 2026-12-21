@@ -1,4 +1,4 @@
-import type { FleetMachineResources, FleetResourcesSnapshot } from "@t3tools/contracts";
+import type { FleetMachineResources, FleetResourcesSnapshot } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

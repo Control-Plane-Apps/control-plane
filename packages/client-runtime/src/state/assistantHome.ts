@@ -22,7 +22,7 @@ import {
   sortProjectStatuses,
   statusKindOf,
   assistantAskTitle,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 import type { EnvironmentProject } from "./models.ts";

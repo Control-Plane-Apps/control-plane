@@ -1,6 +1,6 @@
 "use client";
 
-import type { PreviewViewportSetting } from "@t3tools/contracts";
+import type { PreviewViewportSetting } from "@cp/contracts";
 import type { ReactNode } from "react";
 
 import { BrowserDeviceToolbar } from "~/browser/BrowserDeviceToolbar";

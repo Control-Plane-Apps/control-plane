@@ -4,6 +4,7 @@
 // working across server versions, so it stays on Node built-ins with no Effect
 // runtime: it is the one part of the executable that cannot depend on the
 // rest of it being loadable.
+import { runtimeChildPatch } from "@cp/shared/runtimeEnv";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -437,6 +438,7 @@ export class Launcher {
   async #startTrial(pending: PendingServiceUpdate, recovering = false): Promise<void> {
     // The previous child is dead here, so all three SQLite files are quiescent.
     try {
+      verifyServiceDatabasePath(this.#baseDir, pending.dbPath);
       if (!recovering) await backupDatabaseOnce(this.#baseDir, pending);
       await verifyTrial(databaseBackupDir(this.#baseDir, pending.id), pending);
     } catch {
@@ -475,12 +477,14 @@ export class Launcher {
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
       env: {
         ...process.env,
+        ...runtimeChildPatch(process.env),
         // The server awaits file reads, DNS and crypto on libuv's pool (4 threads by
         // default). Peer polls and registry writes queue there, so size it up front:
         // the pool is created while modules load, before the server could set it.
         ...(process.env.UV_THREADPOOL_SIZE === undefined
           ? { UV_THREADPOOL_SIZE: "16", [LAUNCHER_THREAD_POOL_ENV]: "1" }
           : {}),
+        CP_SERVICE_LAUNCHER_CONTEXT: JSON.stringify(context),
         [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context),
       },
       stdio: ["inherit", "inherit", "inherit", "ipc"],
@@ -557,8 +561,10 @@ export class Launcher {
       await reject("Remote updates must select a newer server version.");
       return;
     }
-    if (!NodePath.isAbsolute(message.dbPath)) {
-      await reject("The requested database path is not absolute.");
+    try {
+      verifyServiceDatabasePath(this.#baseDir, message.dbPath);
+    } catch {
+      await reject("The requested database does not belong to this service.");
       return;
     }
     const [previous, target] = await Promise.all([
@@ -715,6 +721,20 @@ export class Launcher {
   }
 }
 
+// Never rewrite a sealed update's database path. Its spelling is part of
+// the evidence, but its directory must still belong to this service.
+export function verifyServiceDatabasePath(baseDir: string, dbPath: string): void {
+  const expected = NodePath.join(baseDir, "userdata");
+  if (
+    !NodePath.isAbsolute(dbPath) ||
+    NodePath.basename(dbPath) !== "state.sqlite" ||
+    NodeFS.realpathSync(NodePath.dirname(dbPath)) !== NodeFS.realpathSync(expected) ||
+    !NodeFS.lstatSync(dbPath).isFile()
+  ) {
+    throw new Error("Pending database does not belong to the installed service home.");
+  }
+}
+
 export async function main(): Promise<void> {
   const baseDir = process.env.T3CODE_HOME?.trim();
   if (baseDir === undefined || baseDir === "") {
@@ -722,5 +742,6 @@ export async function main(): Promise<void> {
   }
   const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
   const state = await readServiceState(statePath);
+  if (state.update?.status === "pending") verifyServiceDatabasePath(baseDir, state.update.dbPath);
   await new Launcher(baseDir, state).run();
 }

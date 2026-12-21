@@ -22,7 +22,7 @@ import {
   type AgentMachinesInput,
   type AgentMachinesResult,
   WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";

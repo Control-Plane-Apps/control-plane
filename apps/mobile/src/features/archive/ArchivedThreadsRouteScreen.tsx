@@ -1,5 +1,5 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import type { EnvironmentId } from "@cp/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";

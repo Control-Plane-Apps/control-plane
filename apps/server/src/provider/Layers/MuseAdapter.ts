@@ -35,8 +35,8 @@ import {
   type ThreadTokenUsageSnapshot,
   TurnId,
   type TurnTokenUsage,
-} from "@t3tools/contracts";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -123,7 +123,7 @@ interface MuseTurn {
   /** Turns Muse started on its own while this one ran, which this turn shows. */
   readonly joined: Set<string>;
   readonly items: Map<string, MuseItem>;
-  /** Items whose lifecycle started in T3, and how much of their text was streamed. */
+  /** Items whose lifecycle started in Control Plane, and how much of their text was streamed. */
   readonly streamed: Map<string, number>;
   readonly started: Set<string>;
   interruptRequested: boolean;
@@ -526,7 +526,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       yield* setSessionState(ctx, "running");
       if (native.type === "approval") {
         // Muse does not give workflow children the session's allowAll mode, so in full
-        // access T3 approves for them.
+        // access Control Plane approves for them.
         if (native.value.subagentOrigin !== undefined && ctx.runtimeMode === "full-access") {
           yield* decideApproval(ctx, requestId, entry, "accept").pipe(Effect.ignore);
           return;
@@ -567,7 +567,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       });
     });
 
-  /** Sends T3's decision for a pending approval to Muse. */
+  /** Sends Control Plane's decision for a pending approval to Muse. */
   const decideApproval = (
     ctx: MuseSessionContext,
     requestId: ApprovalRequestId,
@@ -638,7 +638,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           const requestId = ApprovalRequestId.make(`${isApproval ? "approval" : "question"}:${id}`);
           const entry = ctx.pending.get(requestId);
           if (!entry) return;
-          // An approval settled outside T3 still shows Muse's own decision.
+          // An approval settled outside Control Plane still shows Muse's own decision.
           const decision =
             entry.decided ??
             (isApproval && typeof params.decision === "string"

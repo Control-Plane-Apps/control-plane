@@ -1,5 +1,5 @@
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
-import { EnvironmentId } from "@t3tools/contracts";
+import type { ExecutionEnvironmentDescriptor } from "@cp/contracts";
+import { EnvironmentId } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
@@ -38,7 +38,7 @@ const TestLayer = Layer.mergeAll(
     } as ExecutionEnvironmentDescriptor),
   }),
 ).pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-client-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-client-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

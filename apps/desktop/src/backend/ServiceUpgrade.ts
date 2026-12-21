@@ -4,7 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import type { ServiceStatus } from "@t3tools/shared/independentService";
+import type { ServiceStatus } from "@cp/shared/independentService";
 
 declare const __CPLANE_SERVICE_UPGRADE_PUBLIC_KEY__: string;
 

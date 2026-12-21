@@ -1,4 +1,4 @@
-import type { ProjectAssistant } from "@t3tools/contracts";
+import type { ProjectAssistant } from "@cp/contracts";
 
 type WorkspaceMode = "local" | "worktree";
 

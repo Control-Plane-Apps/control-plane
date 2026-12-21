@@ -1,4 +1,4 @@
-import type { TaskSyncStatus } from "@t3tools/contracts";
+import type { TaskSyncStatus } from "@cp/contracts";
 import { Link } from "@tanstack/react-router";
 import { CloudIcon, CloudOffIcon, LaptopIcon, RefreshCwIcon } from "~/icons";
 

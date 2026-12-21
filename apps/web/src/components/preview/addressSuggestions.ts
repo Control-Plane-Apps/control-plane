@@ -1,9 +1,9 @@
-import type { BrowserSearchEngine } from "@t3tools/contracts";
+import type { BrowserSearchEngine } from "@cp/contracts";
 import {
   type BrowserAddressTarget,
   browserSearchEngineLabel,
   resolveBrowserAddress,
-} from "@t3tools/shared/browserAddress";
+} from "@cp/shared/browserAddress";
 
 export interface AddressSuggestionPage {
   readonly url: string;

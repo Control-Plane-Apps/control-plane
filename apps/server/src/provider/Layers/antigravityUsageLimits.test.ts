@@ -324,7 +324,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
           return Effect.die("unexpected HTTP call");
         });
         const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-apikey-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-apikey-" });
 
         const apiKeyReader = makeAntigravityUsageLimitsReader({
           profileDirectory: dir,
@@ -357,7 +357,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
           return Effect.die("unexpected HTTP call");
         });
         const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-missing-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-missing-" });
         const reader = makeAntigravityUsageLimitsReader({
           profileDirectory: dir,
           authMethod: "oauth-personal",
@@ -377,7 +377,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-cache-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-cache-" });
         const tokenPath = resolveAntigravityTokenPath(dir);
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(
@@ -517,7 +517,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-grant-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-grant-" });
         const tokenPath = resolveAntigravityTokenPath(dir);
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(

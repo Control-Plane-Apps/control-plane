@@ -37,12 +37,12 @@ import {
   type ProviderSession,
   type ServerSettings as ServerSettingsValue,
   quoteReplyForProvider,
-} from "@t3tools/contracts";
-import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { causeErrorTag } from "@t3tools/shared/observability";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { expandAssistantCitationsForProvider } from "@cp/shared/assistantCitations";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import { causeErrorTag } from "@cp/shared/observability";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

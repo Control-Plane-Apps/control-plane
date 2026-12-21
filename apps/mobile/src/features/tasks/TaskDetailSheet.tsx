@@ -1,6 +1,6 @@
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   formatTaskHome,
   formatTaskRecurrence,
@@ -9,7 +9,7 @@ import {
   taskAgentState,
   type TaskAgentState,
   type TaskLifecycleProject,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   findGlobalAssistantProject,
   projectSourceLabel,
@@ -19,7 +19,7 @@ import {
   type ProjectStatus,
   type Task,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useMemo, useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

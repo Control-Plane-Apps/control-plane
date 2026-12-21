@@ -6,7 +6,7 @@ import {
   ThreadId,
   TaskId,
   type ClientOrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";

@@ -1,10 +1,10 @@
 import { isIPhone } from "../../lib/isIPhone";
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/shell";
+import type { EnvironmentId } from "@cp/contracts";
 import { LegendList } from "@legendapp/list/react-native";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
 import { useCallback, useMemo, useRef, useState } from "react";

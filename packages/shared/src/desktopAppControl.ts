@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - local desktop and CLI socket identity.
+import { desktopHomeIdentity } from "./homeMigration.ts";
+import * as NodePath from "node:path";
 import { sha256 } from "@noble/hashes/sha2";
 
 export interface DesktopAppControlAddress {
@@ -13,17 +16,23 @@ function shortHash(value: string): string {
 
 /**
  * Returns the local-only socket address shared by the desktop shell and CLI.
- * The state directory is hashed so custom T3 homes cannot exceed Unix socket
+ * The state directory is hashed so custom Control Plane homes cannot exceed Unix socket
  * path limits.
  */
 export function resolveDesktopAppControlAddress(input: {
   readonly stateDir: string;
+  readonly explicitHome?: boolean;
   readonly platform: NodeJS.Platform;
   readonly tempDir: string;
   readonly userId: number | undefined;
   readonly joinPath: (...segments: readonly string[]) => string;
 }): DesktopAppControlAddress {
-  const stateHash = shortHash(input.stateDir);
+  // Older clients hash the selected spelling. Only implicit homes follow the default aliases.
+  const identity =
+    !input.explicitHome && NodePath.basename(input.stateDir) === "userdata"
+      ? NodePath.join(desktopHomeIdentity(NodePath.dirname(input.stateDir)), "userdata")
+      : input.stateDir;
+  const stateHash = shortHash(identity);
   if (input.platform === "win32") {
     return {
       address: `\\\\.\\pipe\\t3code-app-${stateHash}`,
@@ -31,8 +40,7 @@ export function resolveDesktopAppControlAddress(input: {
     };
   }
 
-  const userKey =
-    input.userId === undefined ? shortHash(input.stateDir).slice(0, 12) : input.userId;
+  const userKey = input.userId === undefined ? stateHash.slice(0, 12) : input.userId;
   const directory = input.joinPath(input.tempDir, `t3code-${userKey}`);
   return {
     address: input.joinPath(directory, `${stateHash}.sock`),

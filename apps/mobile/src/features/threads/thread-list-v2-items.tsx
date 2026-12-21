@@ -2,8 +2,8 @@ import {
   type SidebarTitleState,
   SIDEBAR_TITLE_LABEL,
   resolveSidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/thread-status";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
 import { StatusDot } from "../../components/FoundationSurfaces";
@@ -15,11 +15,11 @@ import type { ThreadMoveDestination } from "./threadOrder";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import type { EnvironmentMachineKind } from "@t3tools/contracts";
-import { canSnooze, resolveSnoozePresets } from "@t3tools/client-runtime/state/thread-settled";
-import { resolveSettledThreadTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+} from "@cp/client-runtime/state/shell";
+import type { EnvironmentThreadSearchMatch } from "@cp/client-runtime/state/thread-search";
+import type { EnvironmentMachineKind } from "@cp/contracts";
+import { canSnooze, resolveSnoozePresets } from "@cp/client-runtime/state/thread-settled";
+import { resolveSettledThreadTimestamp } from "@cp/client-runtime/state/thread-sort";
 import type { MenuAction } from "@react-native-menu/menu";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { Alert, Platform, Pressable, useWindowDimensions, View } from "react-native";

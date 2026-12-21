@@ -10,7 +10,7 @@ import {
   MIN_INTERFACE_FONT_SIZE,
   MIN_PANEL_ANIMATION_DURATION_MS,
   MIN_TERMINAL_FONT_SIZE,
-} from "@t3tools/contracts/settings";
+} from "@cp/contracts/settings";
 import * as Schema from "effect/Schema";
 import { useTheme } from "../../hooks/useTheme";
 import { useLocalStorage } from "../../hooks/useLocalStorage";

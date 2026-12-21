@@ -37,40 +37,40 @@ import {
   type OrchestrationMessageContext,
   type ThreadId,
   type TurnId,
-} from "@t3tools/contracts";
-import { changeRequestUrlFor } from "@t3tools/shared/changeRequestUrl";
-import { renderAssistantCitationsAsText } from "@t3tools/shared/assistantCitations";
-import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
+} from "@cp/contracts";
+import { changeRequestUrlFor } from "@cp/shared/changeRequestUrl";
+import { renderAssistantCitationsAsText } from "@cp/shared/assistantCitations";
+import { encodeComposerContextFragment } from "@cp/shared/composerContextClipboard";
 import {
   parseComposerContextHref,
   collectComposerContextReferences,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
+} from "@cp/shared/composerContextReferences";
 import { ComposerContextSheet } from "../../components/ComposerContextSheet";
 import { writeComposerContextClipboard } from "../../lib/composerContextClipboard";
 import {
   codexArtifactTemplatePresentationLabel,
   type CodexArtifactTemplate,
-} from "@t3tools/client-runtime/codex-artifact-templates";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/codex-artifact-templates";
+import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
+import { formatAttachmentSize } from "@cp/client-runtime/state/attachments";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
 import {
   classifyMarkdownImageSource,
   markdownImageSourceFragment,
-} from "@t3tools/client-runtime/markdown-images";
-import { resolveViewedImageAsset } from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/markdown-images";
+import { resolveViewedImageAsset } from "@cp/client-runtime/work-log/presentation";
 import {
   resolveAgentMessagePresentation,
   type AgentMessagePresentation,
-} from "@t3tools/client-runtime/state/assistant-thread-view";
+} from "@cp/client-runtime/state/assistant-thread-view";
 import {
   renderCodexFileCitationsAsMarkdown,
   splitCodexArtifactTemplateMarkdown,
-} from "@t3tools/client-runtime/codex-markdown-directives";
-import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
-import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+} from "@cp/client-runtime/codex-markdown-directives";
+import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@cp/shared/chatList";
+import { imageMimeType } from "@cp/shared/image";
+import { videoMimeType } from "@cp/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { WORK_LOG_GLYPH_SIZE, WORK_LOG_GLYPH_STROKE } from "./workLogGlyphs";
@@ -134,7 +134,7 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import { hasWideMarkdownBlock } from "../../lib/wideMarkdownBlocks";
-import { faviconUrlForOrigin } from "@t3tools/shared/favicon";
+import { faviconUrlForOrigin } from "@cp/shared/favicon";
 import {
   hasNativeSelectableMarkdownText,
   SelectableMarkdownText,
@@ -182,15 +182,15 @@ import {
   resolveNativeMarkdownTypography,
 } from "../../lib/appearancePreferences";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { markdownFileIconSource } from "@t3tools/mobile-markdown-text/file-icons";
+import { markdownFileIconSource } from "@cp/mobile-markdown-text/file-icons";
 import { PierreEntryIcon } from "../../components/PierreEntryIcon";
-import { markdownLinkIconSource } from "@t3tools/mobile-markdown-text/link-icons";
+import { markdownLinkIconSource } from "@cp/mobile-markdown-text/link-icons";
 import {
   normalizeNativeMarkdownUrl,
   resolveMarkdownInlineCodePresentation,
   resolveMarkdownLinkIcon,
   resolveMarkdownLinkPresentation,
-} from "@t3tools/mobile-markdown-text/links";
+} from "@cp/mobile-markdown-text/links";
 import {
   deriveThreadFeedPresentation,
   deriveUnsettledTurnId,

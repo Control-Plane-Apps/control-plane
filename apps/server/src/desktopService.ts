@@ -4,7 +4,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
-import { acquireWriter, serviceRoot, serveControl } from "@t3tools/shared/independentService";
+import { acquireWriter, serviceRoot, serveControl } from "@cp/shared/independentService";
 import type { ServerConfig } from "./config.ts";
 
 import { serviceDrain } from "./serviceDrain.ts";

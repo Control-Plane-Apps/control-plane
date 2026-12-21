@@ -16,7 +16,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AgentCreateLockLive, PlacedManagerRpcLive } from "../../../reach/placedManagerHost.ts";
 import { PlacedManagerRpc } from "../../../reach/placedManagerProtocol.ts";
 import { ServerEnvironment } from "../../../environment/ServerEnvironment.ts";
@@ -73,7 +73,7 @@ const Engine = OrchestrationEngineLive.pipe(
 );
 const TestEngine = Engine.pipe(
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-status-tools-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-status-tools-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 let commandCounter = 0;

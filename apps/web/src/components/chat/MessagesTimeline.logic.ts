@@ -1,11 +1,11 @@
-import type { SessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
+import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import type { QuietUpdate } from "../quiet/quietUpdates";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
-export { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import { worktreeSetupAgentStarted } from "@cp/client-runtime/worktree-setup";
+export { worktreeSetupAgentStarted } from "@cp/client-runtime/worktree-setup";
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
-import { renderCodexDirectivesForCopy } from "@t3tools/client-runtime/codex-markdown-directives";
-import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
+import { renderCodexDirectivesForCopy } from "@cp/client-runtime/codex-markdown-directives";
+import { commandProgramName } from "@cp/client-runtime/work-log/command-label";
 import {
   liveActivityToolStatus,
   normalizeCompactToolLabel,
@@ -17,11 +17,11 @@ import {
   toolGroupSummaryKind,
   type ToolGroupSummaryKind,
   type WorkEntryToolPresentation,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 export {
   normalizeCompactToolLabel,
   toolGroupAction,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 import {
   formatDuration,
   inferCheckpointTurnCountByTurnId,
@@ -40,7 +40,7 @@ import {
   type OrchestrationLatestTurn,
   type TurnId,
   type WorktreeSetupSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 
 const TIMELINE_MINIMAP_ITEM_SPACING = 8;

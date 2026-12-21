@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import type { EnvironmentId, ProviderInteractionMode, RuntimeMode } from "@cp/contracts";
 import { ChevronRightIcon, ComposerOptionsIcon } from "~/icons";
 import {
   createContext,

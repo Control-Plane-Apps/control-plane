@@ -15,7 +15,7 @@ import type {
   ProviderOptionSelection,
   RuntimeMode,
   ServerProvider,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   CommandId,
   isGlobalAssistant,
@@ -24,15 +24,16 @@ import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   MessageId,
+  CP_PROJECT_FILE_NAME,
   T3_PROJECT_FILE_NAME,
   ThreadId,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
+import { projectConfigRead, resolveProjectConfig } from "@cp/shared/t3ProjectFile";
 import {
   isDefaultThreadEnvModeSettled,
   resolveDefaultThreadEnvMode,
-} from "@t3tools/shared/threadEnvMode";
+} from "@cp/shared/threadEnvMode";
 import * as Arr from "effect/Array";
 import { pipe } from "effect/Function";
 
@@ -91,9 +92,9 @@ import {
   setPendingConnectionError,
   useSavedRemoteConnections,
 } from "../../state/use-remote-environment-registry";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { type VcsRef } from "@t3tools/client-runtime/state/vcs";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { type VcsRef } from "@cp/client-runtime/state/vcs";
 import {
   buildHomeProjectScopes,
   sortHomeProjectScopes,
@@ -479,7 +480,15 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const attachments = selectedProjectDraft.attachments;
   // Default mode until the user picks one explicitly — same resolution web
   // uses for new draft threads: per-project setting, then the repo's
-  // checked-in t3.json, then the server's configured default.
+  // checked-in project config, then the server's configured default.
+  const cpProjectFileQuery = useEnvironmentQuery(
+    selectedProject !== null && selectedProject.workspaceRoot !== ""
+      ? projectEnvironment.readFile({
+          environmentId: selectedProject.environmentId,
+          input: { cwd: selectedProject.workspaceRoot, relativePath: CP_PROJECT_FILE_NAME },
+        })
+      : null,
+  );
   const t3ProjectFileQuery = useEnvironmentQuery(
     selectedProject !== null && selectedProject.workspaceRoot !== ""
       ? projectEnvironment.readFile({
@@ -488,11 +497,18 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         })
       : null,
   );
-  const t3ProjectFileData = t3ProjectFileQuery.data as ProjectReadFileResult | null;
-  const t3ProjectFileDefaultMode = useMemo(() => {
-    if (t3ProjectFileData === null || t3ProjectFileData.truncated) return null;
-    return parseT3ProjectFile(t3ProjectFileData.contents)?.defaultThreadEnvMode ?? null;
-  }, [t3ProjectFileData]);
+  const preferredConfig = projectConfigRead(
+    cpProjectFileQuery.data as ProjectReadFileResult | null,
+    cpProjectFileQuery.failure,
+  );
+  const legacyConfig = projectConfigRead(
+    t3ProjectFileQuery.data as ProjectReadFileResult | null,
+    t3ProjectFileQuery.failure,
+  );
+  const t3ProjectFileDefaultMode = useMemo(
+    () => resolveProjectConfig(preferredConfig, legacyConfig).file?.defaultThreadEnvMode ?? null,
+    [preferredConfig, legacyConfig],
+  );
   // Environment settings with the project's overrides applied; the
   // aggregate's own legacy fields still count until the server folds them.
   const projectSettings = useMemo(
@@ -515,11 +531,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   });
   // While unsettled the resolved default is provisional. Nothing may write
   // it into the draft during that window (the auto-branch effect does), or
-  // the frozen interim value beats the t3.json default once it loads.
+  // the frozen interim value beats the project config default once it loads.
   const defaultWorkspaceModeSettled = isDefaultThreadEnvModeSettled({
     explicitMode: selectedProjectDraft.workspaceSelection?.mode,
     projectSetting: projectThreadEnvMode,
-    projectFilePending: t3ProjectFileQuery.isPending,
+    projectFilePending:
+      cpProjectFileQuery.isPending || (preferredConfig === null && t3ProjectFileQuery.isPending),
   });
   const displayedWorkspaceSelection = resolveProjectDraftWorkspaceSelection({
     project: selectedProject,

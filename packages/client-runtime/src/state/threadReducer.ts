@@ -12,10 +12,10 @@ import type {
   OrchestrationThreadActivity,
   ThreadPullRequestLink,
   TurnId,
-} from "@t3tools/contracts";
-import { threadPullRequestKeysEqual } from "@t3tools/shared/threadPullRequests";
-import { isHiddenMessage, isImportedAgentSessionMessageId } from "@t3tools/contracts";
-import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
+} from "@cp/contracts";
+import { threadPullRequestKeysEqual } from "@cp/shared/threadPullRequests";
+import { isHiddenMessage, isImportedAgentSessionMessageId } from "@cp/contracts";
+import { compareDateTimeStrings } from "@cp/shared/dateTime";
 
 export type ThreadDetailReducerResult =
   | { readonly kind: "updated"; readonly thread: OrchestrationThread }

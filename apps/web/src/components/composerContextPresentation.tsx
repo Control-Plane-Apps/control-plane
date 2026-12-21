@@ -1,8 +1,8 @@
 import ChatMarkdown from "./ChatMarkdown";
 import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
-import type { PreviewAnnotationPayload } from "@t3tools/contracts";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
-import { videoMimeType } from "@t3tools/shared/video";
+import type { PreviewAnnotationPayload } from "@cp/contracts";
+import { formatAttachmentSize } from "@cp/client-runtime/state/attachments";
+import { videoMimeType } from "@cp/shared/video";
 import { MessageCircleIcon, MousePointerClickIcon } from "~/icons";
 import { createContext, type MouseEvent, type ReactElement, type ReactNode, use } from "react";
 

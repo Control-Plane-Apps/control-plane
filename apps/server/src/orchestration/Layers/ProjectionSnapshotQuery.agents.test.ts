@@ -8,7 +8,7 @@ import {
   ThreadId,
   TurnId,
   type OrchestrationAgentMessageSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -44,7 +44,7 @@ const engineLayer = it.layer(
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-projection-snapshot-agents-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-projection-snapshot-agents-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   ),

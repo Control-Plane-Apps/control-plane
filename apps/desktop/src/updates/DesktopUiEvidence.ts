@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { contact, serviceRoot } from "@t3tools/shared/independentService";
+import { contact, serviceRoot } from "@cp/shared/independentService";
 import type { IpcMainEvent, WebContents } from "electron";
 import type { DesktopUiConfig } from "./DesktopUiSignature.ts";
 import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";

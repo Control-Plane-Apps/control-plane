@@ -7,7 +7,7 @@ import {
   type ProviderInstanceId,
   type ServerSettings,
   type SetClaudePlanInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";

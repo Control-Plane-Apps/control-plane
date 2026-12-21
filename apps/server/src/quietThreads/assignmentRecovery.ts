@@ -5,7 +5,7 @@ import {
   type ThreadId,
   type TurnId,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";

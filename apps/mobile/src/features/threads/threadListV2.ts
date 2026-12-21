@@ -1,20 +1,20 @@
-import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import { threadPullRequestSearchTerms } from "@cp/shared/threadPullRequests";
 import {
   effectiveSnoozed,
   hasQueuedTurnStart,
   QUEUED_TURN_START_GRACE_MS,
   resolveSnoozePresets,
   snoozeWakeLabel,
-} from "@t3tools/client-runtime/state/thread-settled";
-import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/thread-settled";
+import type { SnoozePreset } from "@cp/client-runtime/state/thread-settled";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { threadSearchMatchKey } from "@cp/client-runtime/state/thread-search";
 import {
   sortActiveThreadsByOrderKey,
   resolveSettledThreadTimestamp,
   sortPinnedThreadsByOrderKey,
-} from "@t3tools/client-runtime/state/thread-sort";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/thread-sort";
+import type { EnvironmentId, ProjectId } from "@cp/contracts";
 
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 
@@ -34,7 +34,7 @@ export { snoozeWakeLabel };
  * (approval), "in motion" (working), and "broken" (failed). Ready is the
  * unlabeled resting state.
  */
-export type { SidebarThreadStatus as ThreadListV2Status } from "@t3tools/client-runtime/state/thread-status";
+export type { SidebarThreadStatus as ThreadListV2Status } from "@cp/client-runtime/state/thread-status";
 export type ThreadListV2SwipeAction =
   | "archive"
   | "settle"
@@ -123,7 +123,7 @@ export function resolveThreadListV2SnoozeGateExpiryMs(
 export const THREAD_LIST_V2_SETTLED_INITIAL_COUNT = 10;
 export const THREAD_LIST_V2_SETTLED_PAGE_COUNT = 25;
 
-export { resolveSidebarThreadStatus as resolveThreadListV2Status } from "@t3tools/client-runtime/state/thread-status";
+export { resolveSidebarThreadStatus as resolveThreadListV2Status } from "@cp/client-runtime/state/thread-status";
 
 /** NaN-safe Date.parse for sort comparators: a malformed timestamp must not
     poison the whole ordering, so it sinks to the epoch instead. */

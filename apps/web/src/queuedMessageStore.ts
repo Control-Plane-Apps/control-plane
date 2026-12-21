@@ -1,6 +1,6 @@
 import { refreshIdle } from "./desktopUiRefresh";
 import { pendingDraftWork } from "./components/chat/pendingDraftWork";
-import type { PreviewAnnotationPayload } from "@t3tools/contracts";
+import type { PreviewAnnotationPayload } from "@cp/contracts";
 import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 import { create } from "zustand";
 

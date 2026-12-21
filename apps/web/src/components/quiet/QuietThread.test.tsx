@@ -1,6 +1,6 @@
 import { quietUpdates } from "./quietUpdates";
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "./AnswerReceipt";
-import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
+import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@cp/contracts";
 import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";

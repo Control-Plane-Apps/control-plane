@@ -1,5 +1,5 @@
-import type { SessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
 
 /**
  * What the floating pill says. Connection, syncing, and session activity share one

@@ -1,4 +1,4 @@
-import { parseQuoteReply, pulseReplyId, type QuietThreadState } from "@t3tools/contracts";
+import { parseQuoteReply, pulseReplyId, type QuietThreadState } from "@cp/contracts";
 
 export function isProgressQuestion(text: string) {
   return parseQuoteReply(text)?.messageId.startsWith("agent:pulse:") === true;

@@ -1,4 +1,4 @@
-import type { OrchestrationThreadShell, RemoteManagerIdentity } from "@t3tools/contracts";
+import type { OrchestrationThreadShell, RemoteManagerIdentity } from "@cp/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

@@ -3,7 +3,7 @@ import {
   AgentIntegration,
   ModelSelection,
   ProjectMoveBundle,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 import { WorkerRoute } from "./projectMoveAgentRoutes.ts";

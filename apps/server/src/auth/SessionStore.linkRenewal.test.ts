@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,7 +23,7 @@ const layer = SessionStore.layer.pipe(
       getEnvironmentId: Effect.succeed(EnvironmentId.make("issuer")),
     }),
   ),
-  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-link-renewal-test-" })),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-link-renewal-test-" })),
 );
 
 const issueLink = (

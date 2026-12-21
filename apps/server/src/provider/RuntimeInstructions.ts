@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 
 import { MCP_SERVER_NAME } from "../mcp/McpProviderSession.ts";
 import { readAssistantRuntime, renderInstructionsFile } from "./assistantRuntime.ts";
@@ -35,7 +35,7 @@ export function buildRuntimeInstructions(runtime: {
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
-  /** The T3 thread; its stored Project role block, if any, is appended. */
+  /** The Control Plane thread; its stored Project role block, if any, is appended. */
   readonly threadId?: ThreadId | undefined;
   /** Overrides the harness default: the full block, or the short pointer to its files. */
   readonly projectForm?: "inline" | "pointer" | undefined;

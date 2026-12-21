@@ -8,7 +8,7 @@ This is our spin on [T3 Code](https://github.com/pingdotgg/t3code). It is not an
 
 Signed Mac builds are on [Releases](https://github.com/Control-Plane-Apps/control-plane/releases). Packaged apps check those releases for updates from Settings → General. Official installers, mobile, docs, and the rest of the project live in [pingdotgg/t3code](https://github.com/pingdotgg/t3code).
 
-This flavor of T3 includes:
+Control Plane includes the following features.
 
 - A much cleaner interface
 - A Cursor-style sidebar
@@ -38,7 +38,7 @@ vp i
 vp run dev:desktop --home-dir "$PWD/.t3"
 ```
 
-`--home-dir` keeps this checkout out of an installed T3 Code. The `[dev-runner]` line should print `baseDir=.../.t3`.
+`--home-dir` keeps this checkout out of an installed copy of Control Plane. The `[dev-runner]` line should print `baseDir=.../.t3`.
 
 Server and web only:
 

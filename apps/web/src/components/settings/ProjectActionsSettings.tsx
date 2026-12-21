@@ -1,9 +1,9 @@
-import { EnvironmentId, type T3ProjectFileScript } from "@t3tools/contracts";
+import { EnvironmentId, type T3ProjectFileScript } from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+} from "@cp/client-runtime/state/runtime";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@cp/shared/keybindings";
 import { ChevronDownIcon, PlusIcon } from "~/icons";
 import { useCallback, useMemo, useState } from "react";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
@@ -158,7 +158,7 @@ export function ProjectActionsSettings() {
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-72">
                   <MenuGroup>
-                    <MenuGroupLabel>Import from t3.json</MenuGroupLabel>
+                    <MenuGroupLabel>Import from {t3File.fileName}</MenuGroupLabel>
                     <p className="px-2 pb-2 text-pretty text-sm text-muted-foreground">
                       Add actions declared by this checkout without editing them first.
                     </p>
@@ -206,10 +206,24 @@ export function ProjectActionsSettings() {
           onEdit={(script) => setRequest(editorRequestForScript(script, keybindings))}
         />
       )}
+      {t3File.hasConflict ? (
+        <SettingsRow
+          title="Both project files exist"
+          description="Control Plane uses cp.json and ignores t3.json. Older versions may still use t3.json."
+          className="text-warning"
+        />
+      ) : null}
+      {t3File.status === "unreadable" ? (
+        <SettingsRow
+          title={`Could not read ${t3File.fileName}`}
+          description="Project file actions are unavailable. Check your connection and file permissions."
+          className="text-warning"
+        />
+      ) : null}
       {t3File.status === "invalid" ? (
         <SettingsRow
-          title="t3.json is invalid"
-          description="A t3.json exists in this checkout but fails to parse, so every action and icon it declares is ignored. Check the JSON syntax and icon values."
+          title={`${t3File.fileName} is invalid`}
+          description="Control Plane could not parse the project file, so every action and icon it declares is ignored. Check the JSON syntax and icon values."
           className="text-warning"
         />
       ) : null}

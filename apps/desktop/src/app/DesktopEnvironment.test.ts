@@ -41,6 +41,21 @@ const makeEnvironment = (
   DesktopEnvironment.DesktopEnvironment.pipe(Effect.provide(makeEnvironmentLayer(overrides, env)));
 
 describe("DesktopEnvironment", () => {
+  it.effect("keeps the pre-ready home when the environment changes", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        {
+          preparedHome: { baseDir: "/home/test/.cp", explicit: false, warnings: [] },
+        },
+        { CP_HOME: "/other" },
+      );
+      assert.equal(
+        environment.desktopSettingsPath,
+        "/home/test/.cp/userdata/desktop-settings.json",
+      );
+    }),
+  );
+
   it.effect("derives state paths and development identity inside Effect", () =>
     Effect.gen(function* () {
       const environment = yield* makeEnvironment(
@@ -187,7 +202,7 @@ describe("DesktopEnvironment", () => {
   it.effect("follows CPLANE_HOME and an existing ~/.cplane, keeping dev state in ~/.t3", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-home-" });
+      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-desktop-home-" });
       yield* fs.makeDirectory(`${homeDirectory}/.cplane/userdata`, { recursive: true });
 
       const production = yield* makeEnvironment({ homeDirectory });

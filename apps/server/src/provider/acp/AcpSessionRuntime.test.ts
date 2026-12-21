@@ -25,9 +25,9 @@ for (const wait of ["serialization permit", "request logger"] as const) {
         const dispatched = yield* Deferred.make<void>();
         let started = 0;
         const runtime = yield* AcpSessionRuntime.make({
-          spawn: { command: "node", args: [mockAgent], env: { T3_ACP_CRASH_PROMPT: "1" } },
+          spawn: { command: "node", args: [mockAgent], env: { CP_ACP_CRASH_PROMPT: "1" } },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "cp-test", version: "0.0.0" },
           authMethodId: "test",
           cancelBehavior: "wait-for-prompt",
           requestLogger: (event) =>
@@ -82,10 +82,10 @@ for (const boundary of ["final guard", "in flight"] as const) {
         spawn: {
           command: "node",
           args: [mockAgent],
-          env: { T3_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1", T3_ACP_CRASH_PROMPT: "1" },
+          env: { CP_ACP_COMPLETE_FIRST_PROMPT_ON_CANCEL: "1", CP_ACP_CRASH_PROMPT: "1" },
         },
         cwd: process.cwd(),
-        clientInfo: { name: "t3-test", version: "0.0.0" },
+        clientInfo: { name: "cp-test", version: "0.0.0" },
         authMethodId: "test",
         cancelBehavior: "wait-for-prompt",
         requestLogger: (event) =>

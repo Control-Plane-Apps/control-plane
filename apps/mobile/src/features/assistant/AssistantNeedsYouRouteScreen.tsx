@@ -6,9 +6,9 @@ import {
   assistantSummaryUnreachableLine,
   assistantSummaryYourMove,
   type AssistantSummarySectionId,
-} from "@t3tools/client-runtime/state/assistantSummary";
-import { summaryAgeShort, summaryWorking } from "@t3tools/client-runtime/state/projectSummary";
-import { EnvironmentId, statusKindSince, type Task } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/assistantSummary";
+import { summaryAgeShort, summaryWorking } from "@cp/client-runtime/state/projectSummary";
+import { EnvironmentId, statusKindSince, type Task } from "@cp/contracts";
 import { useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

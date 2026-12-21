@@ -1,4 +1,4 @@
-import { PROJECT_MARK_IDS, type ProjectMarkId } from "@t3tools/contracts";
+import { PROJECT_MARK_IDS, type ProjectMarkId } from "@cp/contracts";
 
 import { ProjectMark } from "./ProjectMark";
 

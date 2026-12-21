@@ -5,7 +5,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import { desktopAssets } from "./lib/fork-publication.ts";
 import { serviceBuildKey, serviceHandoff } from "./lib/release-service-upgrade.ts";
 import { checkInputs } from "./lib/release-command-transport.ts";

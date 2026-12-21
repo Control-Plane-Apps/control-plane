@@ -3,7 +3,7 @@ import {
   resolveProjectMark,
   type ProjectMarkId,
   type ProjectSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { Image } from "expo-image";
 
 import { AssistantMark } from "../features/assistant/AssistantMark";

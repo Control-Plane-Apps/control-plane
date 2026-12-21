@@ -1,7 +1,7 @@
 import type { Dispatch, ReactElement, SetStateAction } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { ProjectId, ThreadId, type EnvironmentId } from "@t3tools/contracts";
-import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
+import { ProjectId, ThreadId, type EnvironmentId } from "@cp/contracts";
+import { PROJECT_FAVICON_FALLBACK_MARKER } from "@cp/shared/projectFavicon";
 
 const testState = vi.hoisted(() => ({
   faviconUrl: "https://environment.test/api/assets/token-a/v1-20-favicon.svg",

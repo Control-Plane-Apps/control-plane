@@ -1,4 +1,4 @@
-import { findBookmarkByUrl, normalizeBookmarkUrl } from "@t3tools/shared/browserBookmarks";
+import { findBookmarkByUrl, normalizeBookmarkUrl } from "@cp/shared/browserBookmarks";
 
 import { bookmarkPage, useBrowserBookmarksLoaded } from "~/browser/browserBookmarksStore";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";

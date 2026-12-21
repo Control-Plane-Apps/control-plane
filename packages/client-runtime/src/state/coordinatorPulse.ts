@@ -1,4 +1,4 @@
-import { pulseReplyId, type QuietRevision, type QuietSummaryItem } from "@t3tools/contracts";
+import { pulseReplyId, type QuietRevision, type QuietSummaryItem } from "@cp/contracts";
 
 export function isCoordinatorPulse(item: QuietSummaryItem | undefined) {
   return item?.id === "agent:pulse";

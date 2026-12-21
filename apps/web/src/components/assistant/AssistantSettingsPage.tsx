@@ -1,4 +1,4 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
 import {
   ASSISTANT_BRIEF_PROMPT,
   ASSISTANT_BRIEF_SCHEDULE_ID,
@@ -11,7 +11,7 @@ import {
   type AssistantSettings,
   type AssistantSettingsPatch,
   DEFAULT_SERVER_SETTINGS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ClockIcon } from "~/icons";
 import { useMemo } from "react";

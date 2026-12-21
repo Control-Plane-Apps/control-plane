@@ -3,7 +3,7 @@ import {
   pulseSourceKeys,
   type PulseSelection,
   visibleCoordinatorItem,
-} from "@t3tools/client-runtime/state/coordinatorPulse";
+} from "@cp/client-runtime/state/coordinatorPulse";
 import {
   deriveWorkLogEntries,
   workEntryRowLabel,
@@ -17,18 +17,18 @@ import {
   quietMessageGroups,
   quietRevisionText,
   quietVersions,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type {
   OrchestrationThread,
   QuietActivity,
   QuietDecision,
   QuietThreadState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
 import {
   isControlPlaneCoordinationCall,
   isCoordinationReceipt,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 
 type Activity = OrchestrationThread["activities"][number];
 const toolActivity = (e: Activity) =>

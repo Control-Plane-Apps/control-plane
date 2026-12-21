@@ -32,7 +32,7 @@ import {
 import { useNativePaste } from "../../lib/useNativePaste";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { mobilePreferencesAtom } from "../../state/preferences";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { NewTaskFlowProvider, useNewTaskFlow } from "../threads/new-task-flow-provider";

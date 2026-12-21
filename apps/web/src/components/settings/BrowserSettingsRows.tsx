@@ -33,9 +33,9 @@ import {
   type BrowserImportSource,
   type PreviewAppearancePreference,
   type PreviewViewportSetting,
-} from "@t3tools/contracts";
-import { browserSearchEngineLabel } from "@t3tools/shared/browserAddress";
-import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
+} from "@cp/contracts";
+import { browserSearchEngineLabel } from "@cp/shared/browserAddress";
+import { PREVIEW_VIEWPORT_PRESETS } from "@cp/shared/previewViewport";
 import { MoreVertical } from "~/icons";
 import { useCallback, useRef, useState } from "react";
 

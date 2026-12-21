@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Native service ownership uses OS processes and filesystem locks.
 import { approvedUpgrade, type UpgradeSource } from "./ServiceUpgrade.ts";
-import { desktopServiceHealth } from "@t3tools/shared/desktopServiceHealth";
+import { desktopServiceHealth } from "@cp/shared/desktopServiceHealth";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
@@ -18,7 +18,7 @@ import {
   writerPresent,
   type BackendIdentity,
   type ServiceStatus,
-} from "@t3tools/shared/independentService";
+} from "@cp/shared/independentService";
 import type { DesktopBackendStartConfig } from "./DesktopBackendManager.ts";
 import { stageIndependentRuntime } from "./IndependentRuntime.ts";
 

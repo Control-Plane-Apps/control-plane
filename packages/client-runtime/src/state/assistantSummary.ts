@@ -1,4 +1,4 @@
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 
 import { todayTasks } from "./taskViews.ts";
 

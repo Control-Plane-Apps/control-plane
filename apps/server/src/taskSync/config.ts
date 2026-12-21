@@ -5,7 +5,7 @@
  * server reads the same names from its environment. Without both, Task Sync
  * reports `unavailable` and tasks stay local.
  */
-import type { TaskSyncConfig } from "@t3tools/shared/taskSync/cloudClient";
+import type { TaskSyncConfig } from "@cp/shared/taskSync/cloudClient";
 
 export type { TaskSyncConfig };
 

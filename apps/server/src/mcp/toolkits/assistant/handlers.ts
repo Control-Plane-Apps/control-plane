@@ -33,7 +33,7 @@ import {
   type OrchestrationShellSnapshot,
   type OrchestrationThreadShell,
   sortProjectStatuses,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";

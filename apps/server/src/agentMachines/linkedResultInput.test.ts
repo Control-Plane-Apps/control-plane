@@ -1,4 +1,4 @@
-import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS as limit } from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS as limit } from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
 import { linkedResultInput } from "./linkedQuestions.ts";
 

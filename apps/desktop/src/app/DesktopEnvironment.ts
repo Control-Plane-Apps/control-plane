@@ -3,7 +3,7 @@ import type {
   DesktopAppStageLabel,
   DesktopRuntimeArch,
   DesktopRuntimeInfo,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,10 +17,11 @@ import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { syncHomeProbe } from "./DesktopHomeProbe.ts";
 import { resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
-import { logHomeWarnings, resolveHomeSync } from "@t3tools/shared/home";
-import type { OtlpProtocol } from "@t3tools/shared/observability";
+import { type HomeResolution, logHomeWarnings, resolveHomeSync } from "@cp/shared/home";
+import type { OtlpProtocol } from "@cp/shared/observability";
 
 export interface MakeDesktopEnvironmentInput {
+  readonly preparedHome?: HomeResolution;
   readonly dirname: string;
   readonly homeDirectory: string;
   readonly platform: NodeJS.Platform;
@@ -47,6 +48,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly homeDirectory: string;
     readonly appDataDirectory: string;
     readonly baseDir: string;
+    readonly explicitHome: boolean;
     readonly stateDir: string;
     readonly desktopSettingsPath: string;
     readonly clientSettingsPath: string;
@@ -90,7 +92,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly resolvePickFolderDefaultPath: (rawOptions: unknown) => Option.Option<string>;
     readonly resolveResourcePathCandidates: (fileName: string) => readonly string[];
   }
->()("@t3tools/desktop/app/DesktopEnvironment") {}
+>()("@cp/desktop/app/DesktopEnvironment") {}
 
 const APP_BASE_NAME = "Control Plane";
 
@@ -167,18 +169,17 @@ const make = Effect.fn("desktop.environment.make")(function* (
         ? path.join(homeDirectory, "Library", "Application Support")
         : Option.getOrElse(config.xdgConfigHome, () => path.join(homeDirectory, ".config"));
   // Synchronous: the Clerk bridge needs `stateDir` before Electron's `ready`.
-  const home = resolveHomeSync(
-    {
-      homeDirectory,
-      join: path.join,
-      env: {
-        CPLANE_HOME: Option.getOrUndefined(config.cplaneHome),
-        T3CODE_HOME: Option.getOrUndefined(config.t3Home),
-      },
-      variant: isDevelopment ? "dev" : "userdata",
+  const options = {
+    homeDirectory,
+    join: path.join,
+    env: {
+      CP_HOME: Option.getOrUndefined(config.cpHome),
+      CPLANE_HOME: Option.getOrUndefined(config.cplaneHome),
+      T3CODE_HOME: Option.getOrUndefined(config.t3Home),
     },
-    syncHomeProbe,
-  );
+    variant: isDevelopment ? "dev" : "userdata",
+  } as const;
+  const home = input.preparedHome ?? resolveHomeSync(options, syncHomeProbe);
   yield* logHomeWarnings(home.warnings);
   const baseDir = home.baseDir;
   const rootDir = path.resolve(input.dirname, "../../..");
@@ -212,6 +213,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     homeDirectory,
     appDataDirectory,
     baseDir,
+    explicitHome: home.explicit,
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
     clientSettingsPath: path.join(stateDir, "client-settings.json"),

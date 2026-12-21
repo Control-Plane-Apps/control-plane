@@ -8,7 +8,13 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 export const serviceProtocol = 1;
-export const serviceRoot = (home: string) => NodePath.join(home, "desktop-service");
+export function serviceRoot(home: string) {
+  // Whole-home aliases share the lock and socket. A separately linked userdata
+  // could give the same database two independent writers and approval roots.
+  if (NodeFS.lstatSync(NodePath.join(home, "userdata"), { throwIfNoEntry: false })?.isSymbolicLink())
+    throw Error("Desktop service requires a single home for userdata and writer ownership");
+  return NodePath.join(home, "desktop-service");
+}
 export function privateRoot(root: string) {
   NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
   const stat = NodeFS.lstatSync(root);

@@ -8,13 +8,13 @@ import {
   OrchestrationEvent,
   ProjectId,
   ThreadId,
-} from "@t3tools/contracts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+} from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -122,7 +122,7 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
           }),
       }),
     ),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-phase-consumer-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-phase-consumer-" })),
     Layer.provide(NodeServices.layer),
   );
 

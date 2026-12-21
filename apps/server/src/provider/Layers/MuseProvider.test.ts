@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { MuseSettings } from "@t3tools/contracts";
+import { MuseSettings } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -77,7 +77,7 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
       expect(snapshot.installed).toBe(false);
       expect(snapshot.status).toBe("error");
       expect(snapshot.message).toContain("muse login");
-      expect(snapshot.message).toContain("this T3 server host");
+      expect(snapshot.message).toContain("this Control Plane server host");
     }),
   );
 

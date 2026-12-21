@@ -1,6 +1,6 @@
-import type { AssistantAgentSections } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { AssistantAgentSections } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
+import { EnvironmentId, ProjectId, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -1,7 +1,7 @@
-import type { EnvironmentId, ProjectId, ProjectScript } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ProjectScript } from "@cp/contracts";
 import { useEffect, useMemo, useState } from "react";
 
-import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
+import { resolveProjectScripts } from "@cp/shared/projectScripts";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { useDiscoveredPortsState } from "~/portDiscoveryState";

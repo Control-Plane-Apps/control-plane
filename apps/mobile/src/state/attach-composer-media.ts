@@ -1,4 +1,4 @@
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@cp/contracts";
 import { appAtomRegistry } from "./atom-registry";
 import { pickComposerMedia, type ComposerMediaSource } from "../lib/composerImages";
 import {

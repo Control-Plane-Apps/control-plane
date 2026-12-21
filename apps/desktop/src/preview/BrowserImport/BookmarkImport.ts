@@ -5,7 +5,7 @@
  *
  * @module BookmarkImport
  */
-import type { BrowserBookmarkImportInput, BrowserBookmarkImportSource } from "@t3tools/contracts";
+import type { BrowserBookmarkImportInput, BrowserBookmarkImportSource } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";

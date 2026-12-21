@@ -1,4 +1,4 @@
-import type { OrchestrationThreadShell, ThreadId } from "@t3tools/contracts";
+import type { OrchestrationThreadShell, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentDeliveryStartId, capacityWaitId } from "./agentProtocol.ts";

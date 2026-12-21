@@ -1,6 +1,5 @@
 /**
- * T3ProjectFileLoader - Effect service that loads the checked-in `t3.json`
- * project file from a workspace root.
+ * T3ProjectFileLoader - Effect service that loads the checked-in project config from a workspace root.
  *
  * Loading is best-effort: a missing file resolves to `Option.none`, and
  * unreadable or invalid files are logged and treated as absent so callers
@@ -16,8 +15,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { T3_PROJECT_FILE_NAME, type T3ProjectFile } from "@t3tools/contracts";
-import { T3ProjectFileFromJson } from "@t3tools/shared/t3ProjectFile";
+import { CP_PROJECT_FILE_NAME, T3_PROJECT_FILE_NAME, type T3ProjectFile } from "@cp/contracts";
+import { T3ProjectFileFromJson } from "@cp/shared/t3ProjectFile";
 
 const decodeT3ProjectFileJson = Schema.decodeEffect(T3ProjectFileFromJson);
 
@@ -31,16 +30,16 @@ export class T3ProjectFileLoadError extends Schema.TaggedError<T3ProjectFileLoad
   },
 ) {
   override get message(): string {
-    return `Failed to ${this.operation} ${T3_PROJECT_FILE_NAME} at ${this.filePath}.`;
+    return `Failed to ${this.operation} project config at ${this.filePath}.`;
   }
 }
 
-/** Service tag for t3.json project file loading. */
+/** Service tag for project file loading. */
 export class T3ProjectFileLoader extends Context.Service<
   T3ProjectFileLoader,
   {
     /**
-     * Load and decode `t3.json` at the workspace root.
+     * Load and decode project config at the workspace root.
      *
      * Never fails: missing, unreadable, or invalid files resolve to
      * `Option.none` (invalid files are logged as warnings).
@@ -66,7 +65,21 @@ export const make = Effect.gen(function* () {
 
   const load: T3ProjectFileLoader["Service"]["load"] = Effect.fn("T3ProjectFileLoader.load")(
     function* (workspaceRoot) {
-      const filePath = path.join(workspaceRoot, T3_PROJECT_FILE_NAME);
+      const preferred = path.join(workspaceRoot, CP_PROJECT_FILE_NAME);
+      const legacy = path.join(workspaceRoot, T3_PROJECT_FILE_NAME);
+      // A failed probe must not activate scripts from a different config.
+      const hasPreferred = yield* fileSystem
+        .exists(preferred)
+        .pipe(Effect.orElseSucceed(() => true));
+      const filePath = hasPreferred ? preferred : legacy;
+      if (
+        hasPreferred &&
+        (yield* fileSystem.exists(legacy).pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        yield* Effect.logWarning("Both project files exist. Using cp.json and ignoring t3.json.", {
+          workspaceRoot,
+        });
+      }
       const raw = yield* fileSystem.readFileString(filePath).pipe(
         Effect.map(Option.some),
         Effect.catchTags({

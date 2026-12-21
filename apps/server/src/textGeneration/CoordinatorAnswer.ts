@@ -1,4 +1,4 @@
-import { type ModelSelection, TextGenerationError } from "@t3tools/contracts";
+import { type ModelSelection, TextGenerationError } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { TextGeneration } from "./TextGeneration.ts";

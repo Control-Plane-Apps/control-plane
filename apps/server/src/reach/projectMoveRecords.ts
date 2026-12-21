@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - incremental digest of the portable history.
 import * as NodeCrypto from "node:crypto";
-import { HistoricalOrchestrationEvent, ProjectMoveBundle, ProjectId } from "@t3tools/contracts";
+import { HistoricalOrchestrationEvent, ProjectMoveBundle, ProjectId } from "@cp/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

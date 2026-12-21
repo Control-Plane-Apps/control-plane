@@ -1,4 +1,4 @@
-import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
+import { normalizeGitRemoteUrl } from "@cp/shared/git";
 
 // Do not propagate alternate URLs, local paths, credentials or ambiguous ports.
 // Require a complete hosted owner/path, with no relative path segments.

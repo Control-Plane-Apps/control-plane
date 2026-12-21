@@ -1,6 +1,6 @@
 import { isProgressExchange } from "../orchestration/progressClarification.ts";
-import { quoteReplyForProvider, type ChatAttachment } from "@t3tools/contracts";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
+import { quoteReplyForProvider, type ChatAttachment } from "@cp/contracts";
+import { assistantCitationsToPlainText } from "@cp/shared/assistantCitations";
 
 export type ThreadTitleMessage = {
   readonly id?: string;

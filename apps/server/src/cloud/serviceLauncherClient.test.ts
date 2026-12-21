@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
+import { HostProcessEnvironment } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
@@ -48,6 +48,18 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
     Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
     Effect.provideService(HostProcessEnvironment, host.env),
   );
+
+it.effect("rejects invalid CP context instead of reviving the legacy launcher", () =>
+  Effect.gen(function* () {
+    const host = new FakeLauncherProcess({
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
+      childVersion: "1.1.0",
+    });
+    host.env.CP_SERVICE_LAUNCHER_CONTEXT = "invalid";
+    expect((yield* Effect.flip(makeClient(host, "1.1.0"))).operation).toBe("decode-context");
+  }),
+);
 
 for (const protocol of [3, 4]) {
   it.effect(

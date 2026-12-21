@@ -31,7 +31,7 @@ import {
   REMOTE_AGENT_OUTAGE_GRACE_MS,
   type ModelSelection,
   type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeCrypto from "node:crypto";
 import { decidePeerBudget, type PeerBudgetDecision } from "../orchestration/agentPeers.ts";
 import * as Context from "effect/Context";

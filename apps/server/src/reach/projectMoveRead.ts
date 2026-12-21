@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - incremental hashing keeps large projections out of memory.
 import * as NodeCrypto from "node:crypto";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";

@@ -3,11 +3,11 @@ import type {
   ProjectScript,
   ResolvedKeybindingsConfig,
   EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { ChevronDownIcon, DownloadIcon, SettingsIcon } from "~/icons";
 import { useCallback, useMemo, useState } from "react";
 
@@ -23,7 +23,7 @@ import {
   type ProjectScriptEditorRequest,
 } from "./projectScriptEditor";
 import { Button } from "./ui/button";
-import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
+import { useT3ProjectFileState } from "~/hooks/useT3ProjectFileScripts";
 import {
   Menu,
   MenuGroup,
@@ -69,7 +69,7 @@ export default function ProjectScriptsControl({
   onUpdateScript,
   onDeleteScript,
 }: ProjectScriptsControlProps) {
-  const fileScripts = useT3ProjectFileScripts(environmentId, workspaceRoot);
+  const { scripts: fileScripts, fileName } = useT3ProjectFileState(environmentId, workspaceRoot);
   const [menuOpen, setMenuOpen] = useState(false);
   const [editorRequest, setEditorRequest] = useState<ProjectScriptEditorRequest | null>(null);
 
@@ -134,7 +134,7 @@ export default function ProjectScriptsControl({
     <>
       {primaryScript && <MenuSeparator />}
       <MenuGroup>
-        <MenuGroupLabel>From t3.json</MenuGroupLabel>
+        <MenuGroupLabel>From {fileName}</MenuGroupLabel>
         {importableScripts.map((fileScript) => (
           <MenuItem
             key={`${fileScript.name} ${fileScript.command}`}

@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, it } from "@effect/vitest";
-import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import { OrchestrationDispatchCommandError } from "@cp/contracts";
 import { Cause, Data, Effect, Fiber, Option, Schema } from "effect";
 import { ServiceDrain } from "./serviceDrain.ts";
 

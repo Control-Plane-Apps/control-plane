@@ -1,9 +1,9 @@
-import type { BrowserBookmarkNode, ScopedThreadRef } from "@t3tools/contracts";
+import type { BrowserBookmarkNode, ScopedThreadRef } from "@cp/contracts";
 import {
   bookmarkChildren,
   bookmarkDisplayTitle,
   isBookmarkFolder,
-} from "@t3tools/shared/browserBookmarks";
+} from "@cp/shared/browserBookmarks";
 import { useState } from "react";
 
 import { useBrowserBookmarksLoaded } from "~/browser/browserBookmarksStore";

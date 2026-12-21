@@ -2,7 +2,7 @@ import {
   parseStatusReply,
   type RemoteAgentRecord,
   type RemoteAgentQueuedSend,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Effect from "effect/Effect";
 

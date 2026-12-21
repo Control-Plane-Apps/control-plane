@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
 import { useNavigate } from "@tanstack/react-router";
 import { useEnvironment } from "../../state/environments";
 import { useThreadShell } from "../../state/entities";
@@ -6,7 +6,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
   type StatusRemoteAgent,
@@ -16,7 +16,7 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { type ReactNode, useState, useEffect } from "react";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";

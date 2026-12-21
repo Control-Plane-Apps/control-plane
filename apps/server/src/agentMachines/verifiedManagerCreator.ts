@@ -1,4 +1,4 @@
-import type { RemoteAgentRecord } from "@t3tools/contracts";
+import type { RemoteAgentRecord } from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";

@@ -9,8 +9,8 @@ import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
-import type { AgentIntegration, AgentProjectReadiness, ServerProvider } from "@t3tools/contracts";
+} from "@cp/shared/hostProcess";
+import type { AgentIntegration, AgentProjectReadiness, ServerProvider } from "@cp/contracts";
 
 type ReadinessProject = {
   readonly workspaceRoot: string;

@@ -1,7 +1,7 @@
-import { BearerConnectionTarget, RelayConnectionTarget } from "@t3tools/client-runtime/connection";
-import { setManagedRelaySession } from "@t3tools/client-runtime/relay";
-import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/connections";
-import { EnvironmentId } from "@t3tools/contracts";
+import { BearerConnectionTarget, RelayConnectionTarget } from "@cp/client-runtime/connection";
+import { setManagedRelaySession } from "@cp/client-runtime/relay";
+import type { EnvironmentCatalogState } from "@cp/client-runtime/state/connections";
+import { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";

@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@cp/contracts";
 import { act, useState } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
@@ -39,8 +39,8 @@ vi.mock("../settings/useMemoryInbox", () => ({
     return { state, busyId: null, refresh: vi.fn(), keep: vi.fn(), drop: vi.fn() };
   },
 }));
-vi.mock("@t3tools/client-runtime/state/assistant-home", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@t3tools/client-runtime/state/assistant-home")>()),
+vi.mock("@cp/client-runtime/state/assistant-home", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@cp/client-runtime/state/assistant-home")>()),
   askAnswerMessageIds: () => new Set(),
   collectAskCards: () => [],
   collectPings: () => [],

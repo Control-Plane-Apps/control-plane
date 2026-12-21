@@ -16,7 +16,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -39,7 +39,7 @@ import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { projectRemoteAgent } from "./statusPlacements.ts";
-import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@t3tools/contracts";
+import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contracts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
 import {

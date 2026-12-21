@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { OrchestrationShellStreamItem, OrchestrationThreadShell } from "@t3tools/contracts";
+import type { OrchestrationShellStreamItem, OrchestrationThreadShell } from "@cp/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";

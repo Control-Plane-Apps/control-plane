@@ -14,8 +14,8 @@
  *
  * @module scheduleBackend
  */
-import type { ProjectScheduler } from "@t3tools/contracts";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import type { ProjectScheduler } from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 
 import { ServerConfig } from "../config.ts";

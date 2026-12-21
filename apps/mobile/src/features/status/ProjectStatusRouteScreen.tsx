@@ -2,7 +2,7 @@ import { Platform, Pressable, ScrollView, useWindowDimensions, View } from "reac
 import { LinkedBoard } from "../assistant/AssistantBoardSections";
 import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
 import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
-import { projectSourceLabel } from "@t3tools/contracts";
+import { projectSourceLabel } from "@cp/contracts";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   runOnJS,
@@ -11,14 +11,14 @@ import Animated, {
   withSpring,
 } from "react-native-reanimated";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { EnvironmentId, ProjectId, type ThreadId } from "@cp/contracts";
 import {
   summaryPageBackLabel,
   summaryPageParent,
   type SummaryPage,
-} from "@t3tools/client-runtime/state/projectSummary";
+} from "@cp/client-runtime/state/projectSummary";
 import { useCallback, useState } from "react";
 
 import { useSafeAreaInsets } from "react-native-safe-area-context";

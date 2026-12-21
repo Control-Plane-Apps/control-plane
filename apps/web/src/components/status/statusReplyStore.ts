@@ -5,7 +5,7 @@ import {
   parseStatusReply,
   statusReplyText,
   type ProjectStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 

@@ -6,7 +6,7 @@ import { localClaudePlans } from "./claudePlans/localRpc.ts";
 import {
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
-} from "@t3tools/shared/usageLimits";
+} from "@cp/shared/usageLimits";
 import { withGitWorkspaceWriter, withWorkspaceWriter } from "./reach/projectWorkspaceWriter.ts";
 import { ensureAssistant } from "./assistant/ensureAssistant.ts";
 import * as Cause from "effect/Cause";
@@ -96,8 +96,8 @@ import {
   AgentMachinesError,
   AssistantEnsureError,
   MAX_PEER_MESSAGES,
-} from "@t3tools/contracts";
-import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+} from "@cp/contracts";
+import { resolveServerBackgroundActivitySettings } from "@cp/shared/backgroundActivitySettings";
 import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
@@ -220,7 +220,7 @@ import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import * as RelayClient from "@t3tools/shared/relayClient";
+import * as RelayClient from "@cp/shared/relayClient";
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
 const isOrchestrationGetWorkflowScriptError = Schema.is(OrchestrationGetWorkflowScriptError);
 
@@ -1635,7 +1635,7 @@ const makeWsRpcLayer = (
                         threadId,
                         "submodules",
                         "skipped",
-                        "disabled in t3.json",
+                        "disabled in project config",
                       ),
                     onSubmoduleLine: (line) => {
                       const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
@@ -3478,6 +3478,12 @@ const makeWsRpcLayer = (
               Effect.mapError(
                 (cause) =>
                   new ProjectReadFileError({
+                    targetMissing:
+                      cause._tag === "WorkspaceFileSystemOperationError" &&
+                      cause.operation === "realpath-target" &&
+                      cause.cause instanceof Error &&
+                      "code" in cause.cause &&
+                      cause.cause.code === "ENOENT",
                     ...input,
                     ...projectFileFailureContext(cause),
                     cause,

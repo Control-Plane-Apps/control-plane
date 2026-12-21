@@ -2,8 +2,8 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   mapRemoteEnvironmentError,
-} from "@t3tools/client-runtime/connection";
-import { RemoteEnvironmentAuthUndeclaredStatusError } from "@t3tools/client-runtime/rpc";
+} from "@cp/client-runtime/connection";
+import { RemoteEnvironmentAuthUndeclaredStatusError } from "@cp/client-runtime/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -45,12 +45,43 @@ describe("extractPairingUrlFromQrPayload", () => {
     ).toBe("https://remote.example.com/pair#token=pairing-token");
   });
 
-  it("unwraps mobile deep links that carry an encoded pairing url", () => {
+  it.each([
+    "controlplane",
+    "controlplane-dev",
+    "controlplane-preview",
+    "t3code",
+    "t3code-dev",
+    "t3code-preview",
+  ])("unwraps %s pairing links", (scheme) => {
     expect(
       extractPairingUrlFromQrPayload(
-        "t3code://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token",
+        scheme +
+          "://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token",
       ),
     ).toBe("https://remote.example.com/pair#token=pairing-token");
+  });
+
+  it.each([
+    "t3code://",
+    "controlplane-dev:///pair",
+    "controlplane-dev://connections/new",
+    "controlplane-preview:///connections/new",
+    "t3code-dev://connections/new",
+  ])("accepts %s QR wrappers", (prefix) => {
+    expect(extractPairingUrlFromQrPayload(prefix + "?pairingUrl=https%3A%2F%2Fexample.com")).toBe(
+      "https://example.com",
+    );
+  });
+
+  it.each([
+    "controlplane://pair/other?pairingUrl=x",
+    "controlplane://pair?pairingUrl=%20",
+    "controlplane-beta://pair?pairingUrl=x",
+    "https://pair?pairingUrl=x",
+    "controlplane://tasks?pairingUrl=x",
+    "bad url",
+  ])("leaves unrecognized payloads for input validation: %s", (payload) => {
+    expect(extractPairingUrlFromQrPayload(payload)).toBe(payload);
   });
 
   it("rejects empty qr payloads", () => {

@@ -10,7 +10,7 @@ import "vite-plus/test/config";
 import { defineConfig, type Connect, type Plugin } from "vite-plus";
 import pkg from "./package.json" with { type: "json" };
 
-import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
+import { DEV_PROXIED_PATH_PREFIXES } from "@cp/shared/devProxy";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
@@ -26,7 +26,8 @@ Object.assign(process.env, repoEnv);
 // pins the client to localhost and breaks every non-localhost origin — the
 // exact failure single-origin mode exists to prevent, and an invisible one
 // since the page still loads.
-const isSingleOriginDev = process.env.T3CODE_SINGLE_ORIGIN_DEV === "1";
+const isSingleOriginDev =
+  (process.env.CP_SINGLE_ORIGIN_DEV ?? process.env.T3CODE_SINGLE_ORIGIN_DEV) === "1";
 
 const port = Number(process.env.PORT ?? 5733);
 const explicitHost = process.env.HOST?.trim();
@@ -55,14 +56,18 @@ const configuredHostedAppUrl = (() => {
   }
   return undefined;
 })();
-const sourcemapEnv = process.env.T3CODE_WEB_SOURCEMAP?.trim().toLowerCase();
+const sourcemapEnv = (process.env.CP_WEB_SOURCEMAP ?? process.env.T3CODE_WEB_SOURCEMAP)
+  ?.trim()
+  .toLowerCase();
 
 // Vite 8.1's experimental bundled dev mode: serves rolldown-bundled chunks in
 // dev for much faster startup/reload on large module graphs, with HMR served
 // as hot patches. Opt-in while experimental: T3CODE_BUNDLED_DEV=1 pnpm dev:web
 // The dev runner defaults this on for --share runs (remote browsers pay a
 // round trip per import level in unbundled dev); T3CODE_BUNDLED_DEV=0 opts out.
-const bundledDevEnv = process.env.T3CODE_BUNDLED_DEV?.trim().toLowerCase();
+const bundledDevEnv = (process.env.CP_BUNDLED_DEV ?? process.env.T3CODE_BUNDLED_DEV)
+  ?.trim()
+  .toLowerCase();
 const bundledDev = bundledDevEnv === "1" || bundledDevEnv === "true";
 
 const buildSourcemap: boolean | "hidden" =
@@ -77,7 +82,7 @@ const unitTestProject = {
   test: {
     name: "unit",
     alias: {
-      "@t3tools/client-runtime/testing/s4-journey": NodeURL.fileURLToPath(
+      "@cp/client-runtime/testing/s4-journey": NodeURL.fileURLToPath(
         new URL("../../packages/client-runtime/src/testing/s4Journey.ts", import.meta.url),
       ),
     },
@@ -125,7 +130,10 @@ function resolveDevProxyTarget(
   }
 }
 
-const devProxyTarget = resolveDevProxyTarget(process.env.T3CODE_PORT, configuredWsUrl);
+const devProxyTarget = resolveDevProxyTarget(
+  process.env.CP_PORT ?? process.env.T3CODE_PORT,
+  configuredWsUrl,
+);
 
 // Vite's dev server sends JS uncompressed. On localhost that is free; over a
 // shared origin (tailnet, LAN) it is the whole cold-start: bundled dev serves
@@ -135,7 +143,7 @@ const devProxyTarget = resolveDevProxyTarget(process.env.T3CODE_PORT, configured
 // (quality 11) would trade the transfer stall for an equally long encode stall.
 function devCompressionPlugin(): Plugin {
   return {
-    name: "t3code:dev-compression",
+    name: "control-plane:dev-compression",
     apply: "serve",
     configureServer(server) {
       // compression() is typed against Express's req/res, which extend the
@@ -153,7 +161,11 @@ function devCompressionPlugin(): Plugin {
 // a dev server over Tailscale/LAN. Tailnet names are safe to allow wholesale:
 // the DNS is controlled by tailscale, so they can't be rebound by an attacker.
 // Anything else (ngrok, a LAN IP alias) goes through the env var.
-const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
+const configuredAllowedHosts = (
+  process.env.CP_DEV_ALLOWED_HOSTS ??
+  process.env.T3CODE_DEV_ALLOWED_HOSTS ??
+  ""
+)
   .split(",")
   .map((entry) => entry.trim())
   .filter((entry) => entry.length > 0);

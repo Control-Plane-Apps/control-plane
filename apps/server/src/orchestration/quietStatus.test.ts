@@ -15,7 +15,7 @@ import {
   type AssistantStatusBoard,
   type ProjectStatus,
   type QuietThreadState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
 import {
   answerReceipts,

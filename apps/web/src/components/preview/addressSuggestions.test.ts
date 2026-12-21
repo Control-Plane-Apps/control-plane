@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveBrowserAddress } from "@t3tools/shared/browserAddress";
+import { resolveBrowserAddress } from "@cp/shared/browserAddress";
 
 import { buildAddressSuggestions, splitMatch } from "./addressSuggestions";
 import { appendAskText, splitCompletion, withSearchSuggestions } from "./addressSuggestions";

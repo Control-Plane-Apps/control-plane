@@ -3,7 +3,7 @@ import {
   statusKindOf,
   type ProjectStatus,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { AgentProgressRow } from "./agentProgress.ts";
 
 export const NUDGE_INTERVAL_MS = 2 * 60_000;

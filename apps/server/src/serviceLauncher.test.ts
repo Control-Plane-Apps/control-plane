@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  verifyServiceDatabasePath,
   backupDatabaseOnce,
   Launcher,
   readServiceState,
@@ -32,6 +33,25 @@ function prepareDatabase(file: string) {
     db.close();
   }
 }
+
+it.effect("accepts sealed paths through an alias but rejects a distinct archived database", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    for (const name of [".t3", ".cplane"]) {
+      yield* fs.makeDirectory(path.join(root, name, "userdata"), { recursive: true });
+      yield* fs.writeFileString(path.join(root, name, "userdata/state.sqlite"), name);
+    }
+    const cp = path.join(root, ".cp");
+    yield* fs.symlink(path.join(root, ".cplane"), cp);
+    verifyServiceDatabasePath(cp, path.join(root, ".cplane/userdata/state.sqlite"));
+    assert.throws(
+      () => verifyServiceDatabasePath(cp, path.join(root, ".t3/userdata/state.sqlite")),
+      /does not belong/,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it("accepts only exact semantic versions", () => {
   for (const version of ["0.0.0", "1.2.3", "1.2.3-alpha.1", "1.2.3-0", "1.2.3+001"]) {
@@ -143,7 +163,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-test-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-test-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const state = {
         protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -159,7 +179,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-restart-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-restart-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const restartPending = path.join(root, "runtime", SERVICE_RESTART_PENDING_FILE);
       yield* writeFakeRuntime(
@@ -203,7 +223,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-stop-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-stop-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       yield* writeFakeRuntime(
         fs,
@@ -235,7 +255,8 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped();
-      const dbPath = path.join(root, "state.sqlite");
+      yield* fs.makeDirectory(path.join(root, "userdata"));
+      const dbPath = path.join(root, "userdata", "state.sqlite");
       prepareDatabase(dbPath);
       const db = new NodeSqlite.DatabaseSync(dbPath);
       try {
@@ -306,7 +327,8 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
         const runtime = path.join(root, "runtime");
-        prepareDatabase(path.join(root, "state.sqlite"));
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        prepareDatabase(path.join(root, "userdata", "state.sqlite"));
         yield* writeFakeRuntime(
           fs,
           path,
@@ -317,7 +339,7 @@ const path = require("node:path");
 const runtime = path.resolve(__dirname, "../..");
 const target = path.join(runtime, "versions", "2.0.0", "t3");
 const original = fs.readFileSync(target);
-const request = () => process.send({type: "request-update", targetVersion: "2.0.0", dbPath: path.resolve(runtime, "../state.sqlite")});
+const request = () => process.send({type: "request-update", targetVersion: "2.0.0", dbPath: path.resolve(runtime, "../userdata/state.sqlite")});
 const watcher = fs.watch(runtime, (_, name) => {
   if (name !== "service-state.json") return;
   watcher.close();
@@ -339,6 +361,7 @@ request();
           path,
           path.join(runtime, "versions", "2.0.0"),
           `
+if (process.env.CP_SERVICE_LAUNCHER_CONTEXT !== process.env.T3_SERVICE_LAUNCHER_CONTEXT) process.exit(3);
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 process.on("message", message => { if (message.type === "committed") process.exit(0); });
 process.send({type:"prepared",updateId:context.update.id});
@@ -364,13 +387,23 @@ process.send({type:"prepared",updateId:context.update.id});
     15_000,
   );
 
-  for (const failure of ["replaced return bundle", "unsupported target reader"]) {
+  for (const failure of [
+    "replaced return bundle",
+    "unsupported target reader",
+    "foreign database",
+  ]) {
     it.effect(`refuses handoff for ${failure} while the original child is still serving`, () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
-        const dbPath = path.join(root, "state.sqlite");
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        const dbPath = path.join(
+          root,
+          failure === "foreign database" ? "other" : "userdata",
+          "state.sqlite",
+        );
+        if (failure === "foreign database") yield* fs.makeDirectory(path.dirname(dbPath));
         prepareDatabase(dbPath);
         const db = new NodeSqlite.DatabaseSync(dbPath);
         try {
@@ -419,7 +452,8 @@ process.send({ type: "request-update", targetVersion: "2.0.0", dbPath: ${encoded
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
-        const dbPath = path.join(root, "state.sqlite");
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        const dbPath = path.join(root, "userdata", "state.sqlite");
         prepareDatabase(dbPath);
         // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
         const encoded = JSON.stringify(dbPath);
@@ -494,7 +528,7 @@ else if (context.childVersion === "3.0.0") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-flow-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-flow-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
@@ -554,7 +588,7 @@ if (context.update?.status === "pending") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-rollback-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-rollback-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
@@ -609,7 +643,7 @@ if (context.update?.status === "pending") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-db-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-service-launcher-db-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });

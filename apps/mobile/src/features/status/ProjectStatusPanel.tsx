@@ -1,4 +1,4 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   answeredLabel,
   statusKindSince,
@@ -6,7 +6,7 @@ import {
   statusStallMinutesOf,
   type StatusStall,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Pressable, ScrollView, View, type ScrollViewProps } from "react-native";
 

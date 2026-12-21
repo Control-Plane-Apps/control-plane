@@ -3,7 +3,7 @@ import {
   type QuietActivity,
   type QuietSummaryItem,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { linkedAgentRows, type AgentProgressRow } from "./agentProgress.ts";
 

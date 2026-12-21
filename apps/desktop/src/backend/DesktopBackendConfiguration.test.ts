@@ -1,3 +1,4 @@
+import { prepareStartupHome } from "@cp/shared/homeMigration";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -52,6 +53,7 @@ const serverExposureLayer = Layer.succeed(DesktopServerExposure.DesktopServerExp
 function makeEnvironmentLayer(
   baseDir: string,
   options?: {
+    readonly preparedHome?: ReturnType<typeof prepareStartupHome> | undefined;
     readonly appPath?: string;
     readonly dirname?: string;
     readonly isPackaged?: boolean;
@@ -63,6 +65,7 @@ function makeEnvironmentLayer(
   },
 ) {
   return DesktopEnvironment.layer({
+    ...(options?.preparedHome ? { preparedHome: options.preparedHome } : {}),
     dirname: options?.dirname ?? "/repo/apps/desktop/src",
     homeDirectory: baseDir,
     platform: options?.platform ?? "darwin",
@@ -105,11 +108,13 @@ const withHarness = <A, E, R>(
     | FileSystem.FileSystem
     | DesktopBackendConfiguration.DesktopBackendConfiguration
   >,
+  relativeHome?: string,
+  development = false,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "t3-desktop-backend-config-test-",
+      prefix: "cp-desktop-backend-config-test-",
     });
 
     return yield* effect.pipe(
@@ -119,7 +124,18 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(DesktopWslEnvironment.layerTest()),
           Layer.provideMerge(DesktopWslServerTree.layerTest()),
-          Layer.provideMerge(makeEnvironmentLayer(baseDir)),
+          Layer.provideMerge(
+            makeEnvironmentLayer(baseDir, {
+              ...(development ? { isPackaged: false, devServerUrl: "http://localhost:5173" } : {}),
+              preparedHome: relativeHome
+                ? prepareStartupHome({
+                    homeDirectory: baseDir,
+                    env: { CP_HOME: relativeHome },
+                    version: "test",
+                  })
+                : undefined,
+            }),
+          ),
         ),
       ),
     );
@@ -156,7 +172,7 @@ const withPackagedWslHarness = <A, E, R>(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "t3-desktop-backend-config-test-",
+      prefix: "cp-desktop-backend-config-test-",
     });
     const archivePath = path.join(baseDir, "wsl-runtime.tar.gz");
     const hashPath = `${archivePath}.sha256`;
@@ -218,6 +234,44 @@ const withPackagedWslHarness = <A, E, R>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 describe("DesktopBackendConfiguration", () => {
+  it.effect("keeps a relative home anchored to the packaged desktop launch directory", () =>
+    withHarness(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const child = yield* configuration.resolvePrimary;
+        const inherited = { CP_HOME: "relative", ...child.env };
+        const expected = path.resolve("relative");
+        assert.notEqual(path.resolve(child.cwd, "relative"), expected);
+        assert.equal(child.bootstrap.t3Home, expected);
+        assert.isUndefined(inherited.CP_HOME);
+        assert.equal(environment.stateDir, path.join(expected, "userdata"));
+      }),
+      "relative",
+    ),
+  );
+
+  it.effect("keeps explicit relative dev homes on userdata across a cwd change", () =>
+    withHarness(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const child = yield* configuration.resolvePrimary;
+        const expected = path.resolve("relative");
+        assert.notEqual(path.resolve(child.cwd, "relative"), expected);
+        assert.equal(child.env.CP_HOME, expected);
+        assert.equal(child.bootstrap.t3Home, expected);
+        assert.equal(environment.stateDir, path.join(expected, "userdata"));
+        assert.isUndefined(child.env.CPLANE_HOME);
+        assert.isUndefined(child.env.T3CODE_HOME);
+      }),
+      "relative",
+      true,
+    ),
+  );
+
   it.effect("resolvePrimary produces a stable scoped bootstrap token", () =>
     withHarness(
       Effect.gen(function* () {
@@ -237,6 +291,9 @@ describe("DesktopBackendConfiguration", () => {
         assert.isUndefined(first.env.CPLANE_INDEPENDENT_AGENT_SERVICE);
         assert.equal(first.bootstrap.desktopTelemetryFd, 4);
         assert.equal(first.bootstrap.desktopTelemetryControlFd, 5);
+        assert.isUndefined(first.env.CP_PORT);
+        assert.isUndefined(first.env.CP_MODE);
+        assert.isUndefined(first.env.CP_DESKTOP_LAN_HOST);
         assert.isUndefined(first.env.T3CODE_PORT);
         assert.isUndefined(first.env.T3CODE_MODE);
         assert.isUndefined(first.env.T3CODE_DESKTOP_LAN_HOST);
@@ -246,6 +303,10 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(first.bootstrap.port, 4888);
         assert.equal(first.bootstrap.host, "0.0.0.0");
         assert.equal(first.bootstrap.t3Home, environment.baseDir);
+        for (const key of ["CP_HOME", "CPLANE_HOME", "T3CODE_HOME"]) {
+          assert.isTrue(Object.hasOwn(first.env, key));
+          assert.isUndefined(first.env[key]);
+        }
         assert.equal(first.bootstrap.tailscaleServeEnabled, true);
         assert.equal(first.bootstrap.tailscaleServePort, 8443);
         assert.match(first.bootstrap.desktopBootstrapToken, /^[0-9a-f]{48}$/i);
@@ -259,7 +320,7 @@ describe("DesktopBackendConfiguration", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const resourcesPath = path.join(baseDir, "resources");
 
@@ -318,7 +379,7 @@ describe("DesktopBackendConfiguration", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const entryPath = path.join(baseDir, "apps/server/dist/bin.mjs");
       yield* fileSystem.makeDirectory(path.dirname(entryPath), { recursive: true });
@@ -636,14 +697,14 @@ describe("DesktopBackendConfiguration", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-backend-config-test-",
+          prefix: "cp-desktop-backend-config-test-",
         });
         const entryPath = path.join(baseDir, "apps/server/dist/bin.mjs");
         yield* fileSystem.makeDirectory(path.dirname(entryPath), { recursive: true });
         yield* fileSystem.writeFileString(entryPath, "");
 
         const nodePath = "/home/test user's/.nvm/versions/node/v22.0.0/bin/node";
-        const linuxAppRoot = "/tmp/t3 code's launch";
+        const linuxAppRoot = "/tmp/cp code's launch";
         const linuxEntryPath = `${linuxAppRoot}/apps/server/dist/bin.mjs`;
         const resolvedPath = "/home/test user/bin:/opt/test's tools/bin:/usr/bin:/bin";
         const devServerUrl = "http://127.0.0.1:5733/dev%20assets/?label=hello%20world";
@@ -763,7 +824,7 @@ describe("DesktopBackendConfiguration", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const settingsPath = path.join(baseDir, "userdata", "settings.json");
       const cause = PlatformError.systemError({
@@ -822,7 +883,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -852,7 +913,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const primary = (options: Parameters<typeof makeEnvironmentLayer>[1]) =>
         Effect.gen(function* () {
@@ -899,7 +960,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       const previousWslEnv = process.env.WSLENV;
@@ -939,7 +1000,7 @@ describe("DesktopBackendConfiguration", () => {
           // already declared, so it isn't forwarded twice.
           assert.equal(
             config.env.WSLENV,
-            "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
+            "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL:CP_OTLP_PROTOCOL",
           );
         }).pipe(
           Effect.provide(
@@ -974,7 +1035,7 @@ describe("DesktopBackendConfiguration", () => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-backend-config-test-",
+          prefix: "cp-desktop-backend-config-test-",
         });
 
         yield* Effect.gen(function* () {
@@ -1014,7 +1075,7 @@ describe("DesktopBackendConfiguration", () => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-backend-config-test-",
+          prefix: "cp-desktop-backend-config-test-",
         });
 
         yield* Effect.gen(function* () {
@@ -1055,7 +1116,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1091,7 +1152,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1124,7 +1185,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1166,7 +1227,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1199,7 +1260,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1232,7 +1293,7 @@ describe("DesktopBackendConfiguration", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const resourcesPath = path.join(baseDir, "resources");
       const dirname = `${resourcesPath}/app.asar/apps/desktop/dist-electron`;
@@ -1281,7 +1342,7 @@ describe("DesktopBackendConfiguration", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
       const dirname = path.join(baseDir, "apps/desktop/src");
       const releaseMonitorPath = path.join(
@@ -1335,7 +1396,7 @@ describe("DesktopBackendConfiguration", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-desktop-backend-config-test-",
+        prefix: "cp-desktop-backend-config-test-",
       });
 
       yield* Effect.gen(function* () {
@@ -1391,7 +1452,7 @@ describe("DesktopBackendConfiguration", () => {
             ),
           ),
         ),
-        Layer.provideMerge(makeEnvironmentLayer("/tmp/t3-wsl-isavailable", { platform: "win32" })),
+        Layer.provideMerge(makeEnvironmentLayer("/tmp/cp-wsl-isavailable", { platform: "win32" })),
         Layer.provide(NodeServices.layer),
       ),
     );

@@ -1,14 +1,30 @@
-# Install T3 Code
+# Install Control Plane
 
-T3 Code runs coding agents on your computer and lets you control them from its
+Control Plane runs coding agents on your computer and lets you control them from its
 desktop, web, or mobile app. Set up the machine where the agents will work first.
+
+Download the signed Mac app from [Control Plane releases](https://github.com/Control-Plane-Apps/control-plane/releases)
+or [run from source](../../README.md#run-from-source). The CLI installers, package manager commands,
+and mobile store links below are for upstream T3 Code.
 
 ## Requirements
 
 You need an installed, authenticated provider before starting a thread. You can
-launch T3 Code and configure providers afterwards.
+launch Control Plane and configure providers afterwards.
 
 ## Command line
+
+The Control Plane server package provides both `cplane` and the existing `t3`
+command. Run `cplane --help` if the package is on your PATH. From a built
+checkout, use `node apps/server/dist/bin.mjs --help` instead.
+
+To select a separate data directory, use `--base-dir` on the server or set
+`CPLANE_HOME`, `CP_HOME` or `T3CODE_HOME`, in that order of precedence.
+Runtime state lives in the selected directory's `userdata` folder.
+On compatible installations, `~/.cp` points to the same data as the old home.
+Keep the existing directories and links in place for older clients.
+
+### Upstream T3 Code CLI
 
 ```bash
 curl -fsSL https://t3.codes/install.sh | sh
@@ -55,7 +71,7 @@ update it with `git pull` and a rebuild.
 
 ## Desktop app
 
-Download a release from [GitHub Releases](https://github.com/pingdotgg/t3code/releases),
+Download an upstream T3 Code release from [GitHub Releases](https://github.com/pingdotgg/t3code/releases),
 or use a package manager:
 
 | Platform           | Install                         |
@@ -68,20 +84,20 @@ or use a package manager:
 ### Windows Subsystem for Linux
 
 Choose a WSL distro in **Settings → Connections** to run agents and workspaces
-there. Install the provider CLIs inside that distro. T3 Code installs its own
+there. Install the provider CLIs inside that distro. The upstream app installs its own
 server runtime there automatically; the first launch after an app update can
 take longer.
 
-### Open a workspace from a terminal
+### Open a Control Plane workspace from a terminal
 
 With the desktop app already running on the same machine:
 
 ```bash
-t3 app
+cplane app
 ```
 
 This opens a new thread for the current directory, adding the workspace if needed.
-Pass a path, such as `t3 app ../my-project`, to open another directory. It requires
+Pass a path, such as `cplane app ../my-project`, to open another directory. It requires
 the desktop app, so a standalone server or an SSH session is not enough. If the
 command cannot reach the app, start or update the desktop app and try again.
 
@@ -113,15 +129,15 @@ computer.
 | Cursor      | Install [Cursor CLI](https://cursor.com/cli), then run `agent login`.                        |
 | Grok Build  | Install [Grok Build CLI](https://x.ai/cli), then run `grok login`.                           |
 | OpenCode    | Install [OpenCode](https://opencode.ai), then run `opencode auth login`.                     |
-| Antigravity | Install and sign in with Google from T3 Code's provider settings.                            |
+| Antigravity | Install and sign in with Google from Control Plane's provider settings.                            |
 
-Provider CLIs must be on the server's `PATH`. If T3 Code cannot find one, set its
+Provider CLIs must be on the server's `PATH`. If Control Plane cannot find one, set its
 **Binary path** in provider settings, especially when using a version manager.
 Cursor's executable is `cursor-agent`, although its login command is
 `agent login`. Antigravity can use its managed runtime without a `PATH` entry.
 
 When a provider CLI is behind its latest release, its provider settings show the
-available version. **Update** appears only when T3 Code can tell which installer
+available version. **Update** appears only when Control Plane can tell which installer
 owns the CLI (its own update command, Homebrew, or a global npm, pnpm, bun, or
 Vite+ install) and your account can write to that install. Otherwise the settings
 say why and give a command to copy and run in Terminal; a CLI installed by your
@@ -132,7 +148,7 @@ the npm release by a few hours.
 
 Add another provider instance for a separate account or configuration. Each
 instance can have its own environment variables, such as API keys or a custom
-base URL. Mark secret values as sensitive; after saving, T3 Code does not display
+base URL. Mark secret values as sensitive; after saving, Control Plane does not display
 their original values.
 
 For provider-specific setup and accounts, see [Codex](./providers-codex.md),
@@ -145,4 +161,4 @@ For provider-specific setup and accounts, see [Codex](./providers-codex.md),
 - [Permission modes](./permission-modes.md): choose when agents ask before acting.
 - [Remote access](./remote-access.md): connect from another device.
 - [Running in the background](./background-service.md): keep a Linux or macOS host available.
-- [Updating T3 Code](./updating.md): update the app and connected servers.
+- [Updating Control Plane](./updating.md): update the app and connected servers.
