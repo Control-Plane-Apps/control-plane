@@ -1,6 +1,7 @@
 import { contact, serviceProtocol, type ServiceStatus } from "./independentService.ts";
 
 const validityMs = 2500;
+const maxRediscoveries = 60;
 
 // The renderer needs a synchronous compatibility decision. Only a response to
 // this attachment's challenge can extend the deadline, measured from send time.
@@ -8,6 +9,7 @@ export function desktopServiceHealth(
   root: string,
   owner: ServiceStatus & { lease: string },
   request = contact,
+  replace?: (owner: ServiceStatus, signal: AbortSignal) => Promise<void>,
 ) {
   // A Mac may suspend its monotonic clock during sleep.
   let fresh = () => false;
@@ -15,6 +17,20 @@ export function desktopServiceHealth(
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: AbortController | undefined;
+
+  let failures = 0;
+  async function rediscover(attempt: number, signal: AbortSignal) {
+    if (stopped || attempt !== sequence) return;
+    try {
+      const next = await request(root, "status", "", serviceProtocol, signal);
+      if (!signal.aborted && next.ready && next.generation !== owner.generation) {
+        await replace?.(next, signal);
+      }
+    } catch {
+      // A missing writer or an occupied lease is never permission to start one.
+    }
+    if (!stopped && attempt === sequence) await check();
+  }
 
   async function check(watch = false): Promise<boolean> {
     if (stopped) return false;
@@ -41,7 +57,14 @@ export function desktopServiceHealth(
       status.pid === owner.pid &&
       status.port === owner.port;
     fresh = healthy ? timely : () => false;
-    timer = setTimeout(() => void check(healthy), healthy ? 0 : 1000);
+    failures = healthy ? 0 : failures + 1;
+    // Exhaustion leaves the desktop unavailable until an explicit start.
+    if (replace && failures > maxRediscoveries) return false;
+    const signal = pending.signal;
+    timer =
+      !healthy && replace
+        ? setTimeout(() => void rediscover(attempt, signal), 1000)
+        : setTimeout(() => void check(healthy), healthy ? 0 : 1000);
     timer.unref();
     return healthy;
   }
