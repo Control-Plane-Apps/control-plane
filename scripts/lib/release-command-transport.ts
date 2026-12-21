@@ -23,6 +23,7 @@ export function measureInputs(config: NonNullable<Scope["supervisor"]>, cwd = pr
       HostProcessArchitecture.defaultValue(),
     ]),
   );
+  if (config.serviceUpgrade !== undefined) hash.update(JSON.stringify(config.serviceUpgrade));
   const buffer = Buffer.allocUnsafe(256 * 1024);
   for (const path of [process.execPath, config.command, ...config.inputs]) {
     if (!NodePath.isAbsolute(path) || !NodeFS.statSync(path).isFile())

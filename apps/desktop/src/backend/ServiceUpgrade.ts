@@ -54,8 +54,15 @@ export async function approvedUpgrade(
     const signature = await readPrivate(file + ".sig");
     if (!NodeCrypto.verify(null, raw, key, signature)) return;
     const ticket = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
-    const { from, to, runtimeId, expiresAt, sourceHash, targetHash } = ticket;
+    const { from, to, runtimeId, expiresAt, sourceHash, targetHash, job, host, scopeSha256 } =
+      ticket;
     if (
+      typeof job !== "string" ||
+      !NodePath.isAbsolute(job) ||
+      typeof host !== "string" ||
+      !/^[a-zA-Z0-9_-]+$/.test(host) ||
+      typeof scopeSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(scopeSha256) ||
       ticket.action !== "upgrade-desktop-service" ||
       ticket.generation !== owner.generation ||
       ticket.appId !== owner.appId ||
@@ -79,11 +86,22 @@ export async function approvedUpgrade(
       !/^[a-f0-9]{40}$/.test(targetHash)
     )
       return;
+    const source = NodePath.join(job, "service-upgrades", host, "upgrade.json");
     const permitted = async () => {
       try {
         return (
           (await readPrivate(file)).equals(raw) &&
           (await readPrivate(file + ".sig")).equals(signature) &&
+          (await readPrivate(source)).equals(raw) &&
+          (await readPrivate(source + ".sig")).equals(signature) &&
+          NodeCrypto.createHash("sha256")
+            .update(
+              JSON.stringify(
+                JSON.parse(await NodeFSP.readFile(NodePath.join(job, "scope.json"), "utf8")),
+              ),
+            )
+            .digest("hex") === scopeSha256 &&
+          (await unblocked(job)) &&
           (await unblocked(root)) &&
           Date.now() < expiresAt
         );

@@ -208,6 +208,7 @@ export async function connectIndependent(
       const restore = async () => {
         if (writerPresent(root)) throw Error("Rollback blocked by a new owner");
         await previous.verify(rollback, "source");
+        if (!(await previous.permitted())) throw Error("Rollback authorization revoked");
         const restored = await launchStaged(config, { root, version: previous.version }, rollback);
         checkIdentity(expected, restored);
         if (restored.version !== previous.version) throw Error("Unverified rollback owner");

@@ -39,7 +39,13 @@ it("requires a pinned approval for the exact live service and rechecks Stop and 
       executablePath: "/Applications/Fixture.app/Contents/MacOS/Fixture",
       entryPath: "/Applications/Fixture.app/Contents/Resources/app.asar/apps/server/dist/bin.mjs",
     };
+    const source = NodePath.join(baseDir, "service-upgrades", "fixture", "upgrade.json");
+    await NodeFSP.mkdir(NodePath.dirname(source), { recursive: true, mode: 0o700 });
+    await NodeFSP.writeFile(NodePath.join(baseDir, "scope.json"), "{}");
     const ticket = {
+      job: baseDir,
+      host: "fixture",
+      scopeSha256: NodeCrypto.createHash("sha256").update("{}").digest("hex"),
       action: "upgrade-desktop-service",
       generation: owner.generation,
       appId: owner.appId,
@@ -56,6 +62,10 @@ it("requires a pinned approval for the exact live service and rechecks Stop and 
     const file = NodePath.join(root, "upgrade.json");
     const write = async (changes: Record<string, unknown> = {}) => {
       const raw = Buffer.from(JSON.stringify({ ...ticket, ...changes }));
+      await NodeFSP.writeFile(source, raw, { mode: 0o600 });
+      await NodeFSP.writeFile(source + ".sig", NodeCrypto.sign(null, raw, privateKey), {
+        mode: 0o600,
+      });
       await NodeFSP.writeFile(file, raw, { mode: 0o600 });
       await NodeFSP.writeFile(file + ".sig", NodeCrypto.sign(null, raw, privateKey), {
         mode: 0o600,
@@ -87,12 +97,19 @@ it("requires a pinned approval for the exact live service and rechecks Stop and 
       NodePath.join(await NodeFSP.realpath(bundle), "Contents/MacOS/Fixture"),
     );
     expect(await approved?.permitted()).toBe(true);
-    for (const flag of ["STOP", "HOLD"]) {
-      await NodeFSP.writeFile(NodePath.join(root, flag), "");
-      expect(await approved?.permitted()).toBe(false);
-      expect(await read()).toBeUndefined();
-      await NodeFSP.unlink(NodePath.join(root, flag));
-    }
+    for (const directory of [root, baseDir])
+      for (const flag of ["STOP", "HOLD"]) {
+        await NodeFSP.writeFile(NodePath.join(directory, flag), "");
+        expect(await approved?.permitted()).toBe(false);
+        expect(await read()).toBeUndefined();
+        await NodeFSP.unlink(NodePath.join(directory, flag));
+      }
+    await NodeFSP.writeFile(NodePath.join(baseDir, "scope.json"), '{"changed":true}');
+    expect(await approved?.permitted()).toBe(false);
+    await NodeFSP.writeFile(NodePath.join(baseDir, "scope.json"), "{}");
+    await NodeFSP.unlink(source);
+    expect(await approved?.permitted()).toBe(false);
+    await write();
     await NodeFSP.appendFile(file, " ");
     expect(await approved?.permitted()).toBe(false);
     expect(await read()).toBeUndefined();

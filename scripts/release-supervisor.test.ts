@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
+import { serviceBuildKey } from "./lib/release-service-upgrade.ts";
 import { measureInputs } from "./lib/release-command-transport.ts";
 import { proofBytes, verifyProof } from "./lib/release-proof.ts";
 import type { Request, Scope } from "./release-job.ts";
@@ -46,7 +47,11 @@ switch(method){
 case "sample":value={state:"admit",sampledAt:Date.now(),expiresAt:Date.now()+5000,available:{bytes:90,millicores:90}};break;
 case "checks":value={status:"done",evidence:"fixture",checks:{accepted:true,base:request.scope.base,testedTree:request.scope.testedTree,tests:"passed",typecheck:"passed",lint:"passed",comparison:"matched"}};break;
 case "sign":value=require("node:crypto").sign(null,Buffer.from(args[0],"base64"),fs.readFileSync(home+"/test.pem")).toString("base64");break;
-case "held":value=true;break;
+case "held":value=!fs.existsSync(home+"/owner");break;
+case "serviceStatus":value=JSON.parse(fs.readFileSync(home+"/owner"));break;
+case "launch":value=true;break;
+case "status":value={running:request.scope.version};break;
+case "session":value={reconnected:true,shellVersion:request.scope.version,serviceVersion:request.scope.version,serviceGeneration:fs.readFileSync(home+"/generation","utf8"),serviceAppId:"fixture",delivered:["queued-once"]};break;
 default:process.exit(1)
 }
 process.stdout.write(JSON.stringify(value));`,
@@ -63,8 +68,37 @@ process.stdout.write(JSON.stringify(value));`,
         hosts: { local: helper },
       },
     };
+    const service = NodeCrypto.generateKeyPairSync("ed25519");
+    const root = at("service");
+    NodeFS.mkdirSync(root, { mode: 0o700 });
+    const target = {
+      root,
+      generation: "live",
+      appId: "fixture",
+      from: "0.0.138",
+      audit: "reviewed",
+    };
+    const config = {
+      ...supervisor,
+      serviceUpgrade: {
+        publicKey: service.publicKey.export({ type: "spki", format: "pem" }).toString(),
+        hosts: { local: target },
+      },
+    };
     const scope: Scope = {
-      supervisor,
+      supervisor: config,
+      hosts: [
+        {
+          host: "local",
+          platform: "darwin",
+          arch: "arm64",
+          runtime: "node",
+          nativeModules: "fixture",
+          systemLibraries: "fixture",
+          role: "mini",
+          installed: "0.0.139",
+        },
+      ],
       approval: "fixture",
       recovery: "test",
       destinations: ["local"],
@@ -78,7 +112,7 @@ process.stdout.write(JSON.stringify(value));`,
       independent: {
         approvedAtMs: 1,
         publicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
-        inputsSha256: measureInputs(supervisor, cwd),
+        inputsSha256: measureInputs(config, cwd),
       },
       peaks: Object.fromEntries(
         ["checks", "install"].map((p) => [p, { bytes: 1, millicores: 1 }]),
@@ -122,16 +156,84 @@ process.stdout.write(JSON.stringify(value));`,
     request.acquisition = "two";
     expect(call("acquire", "capacity").status).toBe("done");
     expect(() => call("run", "stop", ["local", "attempt", "old"])).toThrow("blocked");
+    expect(serviceBuildKey({ ...scope, supervisor })).toBe("");
+    expect(serviceBuildKey(scope)).toBe(config.serviceUpgrade.publicKey.trim());
+    expect(() =>
+      serviceBuildKey({
+        ...scope,
+        supervisor: {
+          ...config,
+          serviceUpgrade: { ...config.serviceUpgrade, publicKey: scope.independent!.publicKey },
+        },
+      }),
+    ).toThrow("dedicated");
+    expect(measureInputs(supervisor, cwd)).not.toBe(scope.independent!.inputsSha256);
+    const hashes = {
+      sourceHash: "a".repeat(40),
+      targetHash: "b".repeat(40),
+      runtimeId: "1".repeat(24),
+    };
+    const owner = { ...target, ...hashes, host: "local", enabled: true, version: target.from };
+    const update = (changes: Record<string, unknown>) =>
+      NodeFS.writeFileSync(at("owner"), JSON.stringify({ ...owner, ...changes }));
+    const ticket = Buffer.from(
+      JSON.stringify({
+        ...hashes,
+        from: target.from,
+        to: scope.version,
+        appId: target.appId,
+        generation: target.generation,
+        audit: target.audit,
+        host: "local",
+        job: home,
+        scopeSha256: NodeCrypto.createHash("sha256").update(JSON.stringify(scope)).digest("hex"),
+        action: "upgrade-desktop-service",
+        approval: scope.approval,
+        reversible: true,
+        expiresAt: Date.now() + 60000,
+      }),
+    );
+    const file = at("service-upgrades/local/upgrade.json");
+    NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+    NodeFS.writeFileSync(file, ticket, { mode: 0o600 });
+    const launch = () => call("run", "launch", ["local", "attempt", scope.version]);
+    update({});
+    NodeFS.writeFileSync(file + ".sig", NodeCrypto.sign(null, ticket, keys.privateKey), {
+      mode: 0o600,
+    });
+    expect(launch).toThrow("Invalid service signature");
+    const signatureBytes = NodeCrypto.sign(null, ticket, service.privateKey);
+    NodeFS.writeFileSync(file + ".sig", signatureBytes);
+    for (const change of [
+      { generation: "stale" },
+      { enabled: false },
+      { targetHash: "c".repeat(40) },
+    ]) {
+      update(change);
+      expect(launch).toThrow("active owner");
+    }
+    update({});
+    NodeFS.writeFileSync(at("service/HOLD"), "");
+    expect(launch).toThrow("Service held");
+    NodeFS.unlinkSync(at("service/HOLD"));
+    expect(NodeFS.existsSync(at("service/upgrade.json"))).toBe(false);
+    expect(launch()).toBe(true);
+    NodeFS.writeFileSync(at("generation"), "live");
+    expect(call("run", "session", ["local", "attempt"])).toMatchObject({
+      reconnected: false,
+      delivered: ["queued-once"],
+    });
+    NodeFS.writeFileSync(at("generation"), "replacement");
+    expect(call("run", "session", ["local", "attempt"]).reconnected).toBe(true);
+    expect(NodeFS.readFileSync(at("service/upgrade.json"))).toEqual(ticket);
+    expect(NodeFS.readFileSync(at("service/upgrade.json.sig"))).toEqual(signatureBytes);
+    expect(NodeFS.statSync(at("service/upgrade.json")).mode & 0o777).toBe(0o600);
     NodeFS.writeFileSync(at("STOP"), "");
     expect(() => call("run", "launch", ["local", "attempt", "old"])).toThrow("authority changed");
     expect(call("release", "capacity").status).toBe("done");
-    expect(NodeFS.readFileSync(at("events"), "utf8").trim().split("\n")).toEqual([
-      "sample",
-      "checks",
-      "sign",
-      "sample",
-      "held",
-    ]);
+    const events = NodeFS.readFileSync(at("events"), "utf8").trim().split("\n");
+    expect(events.filter((x) => x === "launch")).toHaveLength(1);
+    expect(events.slice(0, 5)).toEqual(["sample", "checks", "sign", "sample", "held"]);
   } finally {
     NodeFS.rmSync(home, { recursive: true, force: true });
   }

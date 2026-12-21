@@ -53,6 +53,7 @@ export interface Scope {
   supervisor?: {
     command: string;
     inputs: string[];
+    serviceUpgrade?: import("./lib/release-service-upgrade.ts").ServicePolicy;
     operations?: {
       ledger: string;
       sample: string;

@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { desktopAssets } from "./lib/fork-publication.ts";
+import { serviceBuildKey, serviceHandoff } from "./lib/release-service-upgrade.ts";
 import { checkInputs } from "./lib/release-command-transport.ts";
 import { releaseBlocker } from "./lib/release-distribution-job.ts";
 import { proofBytes, verifyProof } from "./lib/release-proof.ts";
@@ -33,6 +34,7 @@ async function macBuild(request: Request, guard: () => void): Promise<Reply> {
     ],
     {
       encoding: "utf8",
+      env: { ...process.env, CPLANE_SERVICE_UPGRADE_PUBLIC_KEY: serviceBuildKey(scope) },
       maxBuffer: 64 * 1024 * 1024,
       timeout: 3500000,
       stdio: ["ignore", "pipe", "pipe"],
@@ -226,6 +228,43 @@ async function execute({ request, method, args }: Message) {
   ) {
     if (phase !== "install" || invoke(endpoint, "held", args.slice(0, 2)) !== false)
       throw Error("Host operation blocked");
+  }
+  if (
+    (method === "stop" && args[2] !== scope.version) ||
+    (method === "launch" && args[2] === scope.version)
+  ) {
+    serviceHandoff(
+      scope,
+      directory,
+      host,
+      () => invoke(endpoint, "serviceStatus", args.slice(0, 2)),
+      () => {
+        if (invoke(endpoint, "held", args.slice(0, 2)) !== false)
+          throw Error("Host operation blocked");
+        guard();
+      },
+      method === "launch",
+    );
+  }
+  const policy = config.serviceUpgrade;
+  if (method === "session" && policy && Object.hasOwn(policy.hosts, host)) {
+    const session = invoke<Record<string, unknown>>(endpoint, method, args);
+    const target = policy.hosts[host]!;
+    // Keep the observed queue even on an unsuccessful upgrade. Recovery must
+    // never turn an already delivered command back into pending work.
+    const observed = invoke<{ running: string | null }>(endpoint, "status", args);
+    const next = session.shellVersion === scope.version;
+    if (
+      observed.running !== session.shellVersion ||
+      (!next && session.shellVersion !== scope.hosts?.find((h) => h.host === host)?.installed) ||
+      session.serviceAppId !== target.appId ||
+      session.serviceVersion !== (next ? scope.version : target.from) ||
+      typeof session.serviceGeneration !== "string" ||
+      !session.serviceGeneration.trim() ||
+      (next && session.serviceGeneration === target.generation)
+    )
+      return { ...session, reconnected: false };
+    return session;
   }
   return invoke(endpoint, method, args);
 }
