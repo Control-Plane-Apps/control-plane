@@ -21,13 +21,15 @@ function shortHash(value: string): string {
  */
 export function resolveDesktopAppControlAddress(input: {
   readonly stateDir: string;
+  readonly explicitHome?: boolean;
   readonly platform: NodeJS.Platform;
   readonly tempDir: string;
   readonly userId: number | undefined;
   readonly joinPath: (...segments: readonly string[]) => string;
 }): DesktopAppControlAddress {
+  // Older clients hash the selected spelling. Only implicit homes follow the default aliases.
   const identity =
-    NodePath.basename(input.stateDir) === "userdata"
+    !input.explicitHome && NodePath.basename(input.stateDir) === "userdata"
       ? NodePath.join(desktopHomeIdentity(NodePath.dirname(input.stateDir)), "userdata")
       : input.stateDir;
   const stateHash = shortHash(identity);

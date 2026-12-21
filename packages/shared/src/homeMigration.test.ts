@@ -164,6 +164,25 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
       }
     });
   }
+  it("hashes the explicit legacy spelling even when the default resolves through an alias", () => {
+    using f = fixture();
+    f.own(".t3");
+    f.prepare();
+    for (const name of [".t3", ".cplane", ".cp"]) {
+      const home = prepareStartupHome({ ...f.input, env: { T3CODE_HOME: f.at(name) } });
+      const stateDir = f.at(name, "userdata");
+      const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 24);
+      const { address } = resolveDesktopAppControlAddress({
+        stateDir: NodePath.join(home.baseDir, "userdata"),
+        explicitHome: home.explicit,
+        platform: "linux",
+        tempDir: f.at(),
+        userId: 123,
+        joinPath: NodePath.join,
+      });
+      assert.equal(address, f.at("t3code-123", `${hash}.sock`));
+    }
+  });
   it("shares IPC and exclusive locks with an old writer after an interrupted first link", () => {
     using f = fixture();
     f.own(".cp-home-ABC123");

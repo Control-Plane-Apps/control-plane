@@ -109,6 +109,7 @@ const withHarness = <A, E, R>(
     | DesktopBackendConfiguration.DesktopBackendConfiguration
   >,
   relativeHome?: string,
+  development = false,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -125,6 +126,7 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(DesktopWslServerTree.layerTest()),
           Layer.provideMerge(
             makeEnvironmentLayer(baseDir, {
+              ...(development ? { isPackaged: false, devServerUrl: "http://localhost:5173" } : {}),
               preparedHome: relativeHome
                 ? prepareStartupHome({
                     homeDirectory: baseDir,
@@ -247,6 +249,26 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(environment.stateDir, path.join(expected, "userdata"));
       }),
       "relative",
+    ),
+  );
+
+  it.effect("keeps explicit relative dev homes on userdata across a cwd change", () =>
+    withHarness(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const child = yield* configuration.resolvePrimary;
+        const expected = path.resolve("relative");
+        assert.notEqual(path.resolve(child.cwd, "relative"), expected);
+        assert.equal(child.env.CP_HOME, expected);
+        assert.equal(child.bootstrap.t3Home, expected);
+        assert.equal(environment.stateDir, path.join(expected, "userdata"));
+        assert.isUndefined(child.env.CPLANE_HOME);
+        assert.isUndefined(child.env.T3CODE_HOME);
+      }),
+      "relative",
+      true,
     ),
   );
 

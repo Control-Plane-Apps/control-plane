@@ -206,6 +206,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   const resolveAddress = (baseDir: string, stateSubdirectory: "userdata" | "dev") =>
     resolveDesktopAppControlAddress({
       stateDir: path.join(baseDir, stateSubdirectory),
+      explicitHome: home.explicit,
       platform: hostPlatform,
       tempDir: NodeOS.tmpdir(),
       userId,

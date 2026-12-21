@@ -542,8 +542,10 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       env: {
         ...runtimeChildPatch(process.env),
         ...backendChildEnvPatch(),
-        // The packaged child starts in a different cwd. Bootstrap owns the resolved home.
-        CP_HOME: undefined,
+        // Bootstrap homes are implicit. An explicit dev home must keep userdata
+        // instead of dev, using the absolute path resolved before changing cwd.
+        CP_HOME:
+          environment.isDevelopment && environment.explicitHome ? environment.baseDir : undefined,
         CPLANE_HOME: undefined,
         T3CODE_HOME: undefined,
         ELECTRON_RUN_AS_NODE: "1",

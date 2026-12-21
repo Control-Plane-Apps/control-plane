@@ -280,6 +280,24 @@ describe("cplane app", () => {
     ),
   );
 
+  it.effect("keeps reaching an explicit legacy desktop after alias publication", () =>
+    withSandbox((sandbox) =>
+      Effect.gen(function* () {
+        const baseDir = NodePath.join(sandbox.home, ".t3");
+        yield* Effect.promise(() =>
+          NodeFSP.mkdir(NodePath.join(baseDir, "userdata"), { recursive: true }),
+        );
+        const desktop = yield* fakeDesktop({ baseDir });
+        yield* Effect.promise(() =>
+          NodeFSP.symlink(baseDir, NodePath.join(sandbox.home, ".cplane"), "junction"),
+        );
+        yield* runCli(["app"], { T3CODE_HOME: baseDir });
+        yield* runCli(["app", "--base-dir", baseDir]);
+        expect(desktop.received).toHaveLength(2);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
   it.effect("ranks --base-dir over CPLANE_HOME over T3CODE_HOME", () =>
     withSandbox((sandbox) =>
       Effect.gen(function* () {
