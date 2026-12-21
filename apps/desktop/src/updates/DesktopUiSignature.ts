@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import type * as PlatformError from "effect/PlatformError";
 import { openUiLoader, uiFiles, type UiFiles } from "./DesktopUiLoader.ts";
 
 declare const __T3CODE_DESKTOP_UI_PUBLIC_KEY__: string;
@@ -13,13 +14,20 @@ interface Manifest {
   files: { path: string; size: number; sha256: string }[];
 }
 
+// readlink reports EINVAL for an entry that exists but is not a link, on
+// Linux, macOS and Windows alike.
+const isNotLink = (error: PlatformError.PlatformError) =>
+  error.reason._tag !== "BadArgument" &&
+  (error.reason.cause as { code?: unknown } | undefined)?.code === "EINVAL";
+
 // FileSystem.stat follows links. A path that readLink accepts is a link, so
-// report it as one, as lstat would, and never trust what it points at.
+// report it as one, as lstat would, and never trust what it points at. Any
+// other readLink failure rejects, like a failed lstat, so the bundle is refused.
 async function entryType({ fs }: UiFiles, target: string): Promise<FileSystem.File.Type> {
   const linked = await Effect.runPromise(
     fs.readLink(target).pipe(
       Effect.as(true),
-      Effect.catch(() => Effect.succeed(false)),
+      Effect.catch((error) => (isNotLink(error) ? Effect.succeed(false) : Effect.fail(error))),
     ),
   );
   return linked ? "SymbolicLink" : (await Effect.runPromise(fs.stat(target))).type;

@@ -5,6 +5,7 @@ import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import { openSignedUi } from "./DesktopUiSignature.ts";
 import type { WebContents } from "electron";
@@ -373,6 +374,31 @@ it.effect("accepts only intact compatible bundles signed by the shell's pinned k
       yield* fs.remove(path.join(client, "chunk.js"));
       yield* write(path.join(client, "chunk.js"), "boot()");
       expect((yield* awaitP(loader?.candidate()))?.revision).toBe(revision);
+      // Only readlink's "not a link" answer (EINVAL) lets an entry count as a
+      // plain file or directory. Any other failure refuses the bundle.
+      const readLinkFails = (code: string, _tag: "PermissionDenied" | "Unknown") =>
+        openSignedUi({ root, version }, pin).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readLink: (target) =>
+              Effect.fail(
+                PlatformError.systemError({
+                  _tag,
+                  module: "FileSystem",
+                  method: "readLink",
+                  pathOrDescriptor: target,
+                  cause: Object.assign(new Error(code), { code }),
+                }),
+              ),
+          }),
+        );
+      expect(
+        (yield* awaitP((yield* readLinkFails("EINVAL", "Unknown"))?.candidate()))?.revision,
+      ).toBe(revision);
+      expect(
+        yield* awaitP((yield* readLinkFails("EACCES", "PermissionDenied"))?.candidate()),
+      ).toBeNull();
+      expect(yield* awaitP((yield* readLinkFails("EIO", "Unknown"))?.candidate())).toBeNull();
       yield* fs.rename(client, outside + "-client");
       yield* fs.symlink(outside + "-client", client);
       expect(yield* awaitP(loader?.candidate())).toBeNull();
