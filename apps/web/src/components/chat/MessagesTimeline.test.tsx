@@ -2534,3 +2534,117 @@ describe("MessagesTimeline", () => {
     }
   });
 });
+
+describe("coordinator interactions fold", () => {
+  it("keeps routine calls under the Coordinated row and holds its open state as rows arrive", async () => {
+    const { quietTimeline } = await import("../quiet/quietThread.logic");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const time = (minute: number) => new Date(Date.parse(MESSAGE_CREATED_AT) + minute * 60000);
+    const turnId = TurnId.make("steered");
+    const message = (id: string, role: "user" | "assistant", minute: number, text: string) => ({
+      id: MessageId.make(id),
+      role,
+      text,
+      turnId,
+      createdAt: time(minute).toISOString(),
+      updatedAt: time(minute).toISOString(),
+      streaming: false,
+    });
+    const call = (id: string, minute: number, tool: string, detail: string) => ({
+      id,
+      createdAt: time(minute).toISOString(),
+      label: "cplane · " + tool,
+      detail,
+      tone: "tool" as const,
+      itemType: "mcp_tool_call" as const,
+      toolData: { server: "cplane", tool },
+      toolLifecycleStatus: "completed" as const,
+      turnId,
+    });
+    const state = {
+      revision: 1,
+      updatedAt: time(0).toISOString(),
+      decisions: [],
+      items: [],
+      alertIds: [],
+      readRevision: 0,
+      history: [],
+      activeCount: 0,
+      activity: [
+        {
+          id: "r1",
+          at: time(4).toISOString(),
+          source: "Worker",
+          action: "Reported",
+          result: "Done",
+          threadId: "worker",
+        },
+      ],
+    };
+    const messages = [
+      message("ask", "user", 0, "Ship the preview batch"),
+      message("next", "user", 10, "Thanks"),
+    ];
+    const entriesFor = (work: ReturnType<typeof call>[]) => {
+      const view = quietTimeline(state, messages, work);
+      return [
+        ...view.messages.map((m) => ({
+          id: m.id,
+          kind: "message" as const,
+          createdAt: m.createdAt,
+          message: m,
+        })),
+        ...view.work.map((entry) => ({
+          id: entry.id,
+          kind: "work" as const,
+          createdAt: entry.createdAt,
+          entry,
+        })),
+      ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    };
+    const work = [
+      call("s1", 1, "cp_status_set", "Pay at closing"),
+      call("m1", 2, "cp_agent_message", "Preview batch: locked report"),
+    ];
+    let renderer: ReactTestRenderer | undefined;
+    const text = () => JSON.stringify(renderer!.toJSON());
+    const fold = () =>
+      renderer!.root.find(
+        (node) => node.type === "button" && node.props["aria-expanded"] !== undefined,
+      );
+    try {
+      await act(() => {
+        renderer = create(
+          <MessagesTimeline {...buildProps()} timelineEntries={entriesFor(work)} />,
+        );
+      });
+      expect(text()).toContain("Coordinated 1 agent");
+      expect(text()).not.toContain("Pay at closing");
+      await act(() => fold().props.onClick());
+      expect(text().indexOf("Pay at closing")).toBeLessThan(
+        text().indexOf("Preview batch: locked report"),
+      );
+      // A live call arriving in the same interval joins the open fold.
+      await act(() => {
+        renderer!.update(
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={entriesFor([
+              ...work,
+              call("s2", 5, "cp_status_set", "Team roles and scheduling permissions"),
+            ])}
+          />,
+        );
+      });
+      expect(fold().props["aria-expanded"]).toBe(true);
+      expect(text().match(/"aria-label":"Team roles and scheduling permissions"/g)).toHaveLength(1);
+      await act(() => fold().props.onClick());
+      expect(text()).not.toContain("Team roles and scheduling permissions");
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+});

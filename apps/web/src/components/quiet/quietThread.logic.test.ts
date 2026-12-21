@@ -315,3 +315,140 @@ it("keeps Assistant history scoped and preserves a new hold after an empty revis
     "On hold",
   ]);
 });
+
+describe("coordinator interactions in a steered turn", () => {
+  const time = (minute: number) => new Date(Date.parse(at) + minute * 60000).toISOString();
+  const call = (
+    id: string,
+    minute: number,
+    tool: string,
+    extra: Partial<WorkLogEntry> = {},
+  ): WorkLogEntry => ({
+    id,
+    createdAt: time(minute),
+    label: "cplane · " + tool,
+    tone: "tool",
+    itemType: "mcp_tool_call",
+    toolData: { server: "cplane", tool, arguments: {} },
+    toolLifecycleStatus: "completed",
+    turnId: TurnId.make(minute < 30 ? "steered" : "later"),
+    ...extra,
+  });
+  const ask = { ...message("ask", "user", "steered"), createdAt: time(0) };
+  const answer = { ...message("answer", "assistant", "steered"), createdAt: time(20) };
+  const next = { ...message("next", "user", "later"), createdAt: time(30) };
+  const reply = { ...message("reply", "assistant", "later"), createdAt: time(50) };
+  const report = (id: string, minute: number, threadId: string) => ({
+    id,
+    at: time(minute),
+    source: "Worker " + threadId,
+    action: "Reported",
+    result: "Done",
+    threadId,
+  });
+  const snapshot: QuietThreadState = {
+    ...state,
+    activeCount: 0,
+    activity: [report("r1", 5, "a"), report("r2", 10, "b"), report("r3", 35, "c")],
+  };
+  // Seven routine calls, then the next direct send, then four more, as in Nick's thread.
+  const before = [
+    call("s1", 1, "cp_status_set"),
+    call("m1", 2, "cp_agent_message"),
+    call("c1", 3, "cp_agent_create"),
+    call("t1", 4, "cp_thread_send"),
+    call("mem", 6, "memory_record"),
+    call("l1", 7, "cp_agent_list"),
+    call("s2", 8, "cp_status_set"),
+  ];
+  const after = [
+    call("s3", 31, "cp_status_set"),
+    call("m2", 32, "cp_agent_message"),
+    call("t2", 33, "cp_thread_send"),
+    call("mem2", 34, "memory_record"),
+  ];
+  const kept = [
+    {
+      id: "bash",
+      createdAt: time(9),
+      label: "Ran ls",
+      tone: "tool",
+      turnId: TurnId.make("steered"),
+    } satisfies WorkLogEntry,
+    call("broken", 9, "cp_agent_message", { tone: "error" }),
+    call("propose", 9, "cp_task_propose"),
+    call("browse", 9, "preview_click"),
+  ];
+  const messages = [ask, answer, next, reply];
+  const work = [...before, ...kept, ...after];
+  const folds = (view: { work: readonly WorkLogEntry[] }) =>
+    view.work.filter((e) => e.quietReceipt?.entries);
+  const ids = (entries: readonly WorkLogEntry[] | undefined) =>
+    (entries ?? []).map((e) => e.id.replace(/^quiet:event:/, ""));
+
+  it("folds routine calls in order and keeps messages, failures and hands-on work visible", () => {
+    const view = quietTimeline(snapshot, messages, work);
+    expect(view.messages).toBe(messages);
+    expect(plain(view).map((e) => e.id)).toEqual(["bash", "broken", "propose", "browse"]);
+    const [first, last] = folds(view);
+    expect(ids(first!.quietReceipt!.entries)).toEqual([
+      "s1",
+      "m1",
+      "c1",
+      "t1",
+      "r1",
+      "mem",
+      "l1",
+      "s2",
+      "r2",
+    ]);
+    expect(first!.id).toBe("quiet:before:next");
+    expect(first!.label).toBe("Coordinated 2 agents for 5m");
+    expect(ids(last!.quietReceipt!.entries)).toEqual(["s3", "m2", "t2", "mem2", "r3"]);
+    expect(last!.label).toBe("Coordinated 1 agent");
+    // Every routine call appears exactly once, and only inside a fold.
+    const folded = folds(view).flatMap((e) => e.quietReceipt!.entries!);
+    expect(new Set(folded.map((e) => e.id)).size).toBe(folded.length);
+  });
+
+  it("keeps a live call in the active tail without counting another fold's agents", () => {
+    const running = call("wait", 3, "cp_thread_send", { toolLifecycleStatus: "inProgress" });
+    const view = quietTimeline({ ...snapshot, activeCount: 1 }, messages, [...work, running]);
+    const tail = view.work.find((e) => e.id === "quiet:tail")!;
+    expect(tail.quietReceipt?.active).toBe(true);
+    expect(ids(tail.quietReceipt!.entries)).toContain("wait");
+    expect(ids(folds(view)[0]!.quietReceipt!.entries)).not.toContain("wait");
+    // The running call started at minute 3; r1 and r2 still belong to the earlier fold only.
+    expect(folds(view)[0]!.label).toBe("Coordinated 2 agents for 5m");
+    const finished = quietTimeline(snapshot, messages, [
+      ...work,
+      { ...running, toolLifecycleStatus: "completed" },
+    ]);
+    expect(ids(folds(finished)[0]!.quietReceipt!.entries)).toContain("wait");
+    expect(finished.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.active).toBe(false);
+  });
+
+  it("rebuilds the same folds after reload and keeps their ids when earlier turns load", () => {
+    const view = quietTimeline(snapshot, messages, work);
+    expect(
+      quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(work))
+        .work,
+    ).toEqual(view.work);
+    // Only the later half of the first group is loaded before Load earlier turns.
+    const page = quietTimeline(
+      snapshot,
+      [answer, next, reply],
+      work.filter((e) => e.createdAt >= time(6)),
+    );
+    expect(folds(page).map((e) => e.id)).toEqual(folds(view).map((e) => e.id));
+    expect(plain(page).some((e) => e.id.startsWith("s") || e.id.startsWith("m"))).toBe(false);
+    expect(ids(folds(page)[0]!.quietReceipt!.entries)).toEqual(
+      expect.arrayContaining(["mem", "l1", "s2"]),
+    );
+  });
+
+  it("leaves the global Assistant's own calls untouched", () => {
+    const view = quietTimeline(snapshot, messages, work, true);
+    expect(view.work.map((e) => e.id)).toEqual(work.map((e) => e.id));
+  });
+});
