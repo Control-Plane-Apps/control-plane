@@ -66,6 +66,8 @@ function matches(proof: unknown, expected: string) {
 }
 const controlPath = (root: string) => NodePath.join(root, "service.sock");
 
+export class ServiceLeaseLost extends Error {}
+
 export async function contact(
   root: string,
   operation: Operation = "status",
@@ -101,6 +103,8 @@ export async function contact(
         res.on("end", () => {
           if (!matches(res.headers["x-proof"], mac(key, nonce + ":" + body)))
             return reject(Error("Service authentication failed"));
+          if (operation === "status" && lease && res.statusCode === 403)
+            return reject(new ServiceLeaseLost("Desktop service lease superseded"));
           if (res.statusCode !== 200)
             return reject(Error("Incompatible or unavailable desktop service"));
           try {

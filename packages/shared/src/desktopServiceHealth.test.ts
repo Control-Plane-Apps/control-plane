@@ -3,7 +3,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it, vi } from "vite-plus/test";
 import { desktopServiceHealth } from "./desktopServiceHealth.ts";
-import { contact, serveControl, type ServiceStatus } from "./independentService.ts";
+import {
+  ServiceLeaseLost,
+  contact,
+  serveControl,
+  type ServiceStatus,
+} from "./independentService.ts";
 
 const identity = {
   host: "127.0.0.1",
@@ -102,6 +107,7 @@ it.skipIf(process.platform === "win32")(
         const watching = health.check(true);
         const next = await contact(root, "attach");
         expect(next.lease).not.toBe(first.lease);
+        await expect(contact(root, "status", first.lease)).rejects.toBeInstanceOf(ServiceLeaseLost);
         await expect(contact(root, "reattach", next.generation)).rejects.toThrow();
         expect((await contact(root, "status", next.lease)).ready).toBe(true);
         expect(await watching).toBe(false);
@@ -170,6 +176,65 @@ it("backs off after 60 probes and never replays an ambiguous lease claim", async
       "replacement",
     ]);
     expect(vi.getTimerCount()).toBe(0);
+    expect(health.version()).toBeNull();
+  } finally {
+    health.stop();
+    vi.useRealTimers();
+  }
+});
+
+for (const reason of ["detach", "revoked", "replacement"]) {
+  it("rejects a late successful lease retry after " + reason, async () => {
+    vi.useFakeTimers();
+    const late = Promise.withResolvers<ServiceStatus>();
+    const request = vi
+      .fn<typeof contact>()
+      .mockRejectedValueOnce(Error("transient"))
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValue(owner);
+    const recovered = vi.fn();
+    const health = desktopServiceHealth("fixture", owner, request, undefined, recovered);
+    try {
+      expect(await health.check()).toBe(false);
+      const retry = health.check();
+      if (reason === "detach") health.stop();
+      else {
+        if (reason === "revoked") request.mockRejectedValueOnce(new ServiceLeaseLost());
+        else request.mockResolvedValueOnce({ ...owner, generation: "other" });
+        expect(await health.check()).toBe(false);
+      }
+      late.resolve(owner);
+      expect(await retry).toBe(false);
+      expect(await health.check()).toBe(false);
+      expect(health.version()).toBeNull();
+      expect(recovered).not.toHaveBeenCalled();
+    } finally {
+      health.stop();
+      vi.useRealTimers();
+    }
+  });
+}
+
+it("does not infer an attachment from public health after a lost claim reply", async () => {
+  vi.useFakeTimers();
+  const replacement = { ...owner, generation: "new", version: "1.2.4" };
+  const request = vi
+    .fn<typeof contact>()
+    .mockRejectedValueOnce(Error("gone"))
+    .mockResolvedValue(replacement);
+  const claim = vi.fn(async () => {
+    throw Error("reply lost");
+  });
+  const recovered = vi.fn();
+  const health = desktopServiceHealth("fixture", owner, request, claim, recovered);
+  try {
+    await health.check();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(
+      request.mock.calls.slice(1).every(([, op, lease]) => op === "status" && lease === ""),
+    ).toBe(true);
+    expect(recovered).not.toHaveBeenCalled();
     expect(health.version()).toBeNull();
   } finally {
     health.stop();
