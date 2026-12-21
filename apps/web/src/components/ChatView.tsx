@@ -1,3 +1,4 @@
+import { isPulseReply, pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
@@ -4939,7 +4940,9 @@ export default function ChatView(props: ChatViewProps) {
         )
       : quoteReplyDraft !== null
         ? composerReplyLabel(
-            activeThread?.title || quoteReplyDraft.text,
+            isPulseReply(quoteReplyDraft)
+              ? quoteReplyDraft.text
+              : activeThread?.title || quoteReplyDraft.text,
             quoteReplyDraft.displayLabel,
           )
         : null;
@@ -7862,6 +7865,10 @@ export default function ChatView(props: ChatViewProps) {
     queuedMessage?: QueuedComposerMessage,
   ) => {
     e?.preventDefault();
+    const clarifying =
+      !queuedMessage &&
+      !directAnnotation &&
+      isPulseReply(readQuoteReplyDraft(activeThreadKey ?? null));
     // Some Projects are reachable only through the Assistant's home server.
     // Its RPC adds the coordinator reference and queues at the remote thread.
     const relayTag = activeThreadKey
@@ -7933,6 +7940,7 @@ export default function ChatView(props: ChatViewProps) {
       !directAnnotation &&
       !queuedMessage &&
       !composerHasNonPromptContent &&
+      !clarifying &&
       isUsageLimitsCommand(promptRef.current)
     ) {
       if (openUsageLimits()) {
@@ -8006,7 +8014,7 @@ export default function ChatView(props: ChatViewProps) {
     if (activePendingProgress) {
       // A queued message waits until the question is answered; it must not
       // be submitted as the answer.
-      if (directAnnotation || queuedMessage) {
+      if (directAnnotation || queuedMessage || clarifying) {
         notifyDirectAnnotationAttached();
         return;
       }
@@ -8020,7 +8028,8 @@ export default function ChatView(props: ChatViewProps) {
       notifyDirectAnnotationAttached();
       return;
     }
-    const multipleModelSelections = queuedMessage ? null : sendCtx.multipleModelSelections;
+    const multipleModelSelections =
+      queuedMessage || clarifying ? null : sendCtx.multipleModelSelections;
     // A queued message is sent later with the composer's single model, so a
     // multiple-model start cannot wait in the queue.
     if (queueUntilReconnected && multipleModelSelections !== null) {
@@ -8128,7 +8137,7 @@ export default function ChatView(props: ChatViewProps) {
       composerReviewComments.length === 0
         ? parseCodexFeedbackCommand(trimmed)
         : null;
-    if (feedbackCommand && !queuedMessage && multipleModelSelections === null) {
+    if (feedbackCommand && !clarifying && !queuedMessage && multipleModelSelections === null) {
       if (queueUntilReconnected) {
         rejectWhileReconnecting();
         return;
@@ -8221,6 +8230,7 @@ export default function ChatView(props: ChatViewProps) {
       !queuedMessage &&
       sendInteractionModeEnabled &&
       showPlanFollowUpPrompt &&
+      !clarifying &&
       activeProposedPlan &&
       composerImages.length === 0 &&
       composerFiles.length === 0
@@ -8301,7 +8311,12 @@ export default function ChatView(props: ChatViewProps) {
       composerReviewComments.length === 0
         ? parseStandaloneComposerSlashCommand(trimmed)
         : null;
-    if (standaloneSlashCommand && !queuedMessage && multipleModelSelections === null) {
+    if (
+      standaloneSlashCommand &&
+      !clarifying &&
+      !queuedMessage &&
+      multipleModelSelections === null
+    ) {
       handleInteractionModeChange(standaloneSlashCommand);
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
@@ -10823,6 +10838,15 @@ export default function ChatView(props: ChatViewProps) {
                     !paintOnlyDisplayedTimeline && updateState && activeThreadRef && activeThreadKey
                       ? {
                           state: updateState,
+                          reply: quietAssistant
+                            ? undefined
+                            : (selection) => {
+                                setComposerReply(activeThreadKey, {
+                                  kind: "quote",
+                                  draft: pulseReply(selection, activeThreadRef.threadId),
+                                });
+                                composerRef.current?.focusAtEnd();
+                              },
                           latestSnapshot: updates.at(-1)?.snapshot,
                           conversation: composerHasUnsentContent || (isWorking && !quietWorking),
                           reading: markReadingQuiet,

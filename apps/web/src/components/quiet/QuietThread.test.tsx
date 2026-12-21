@@ -316,7 +316,8 @@ it("shows a pulse once alongside decisions during a conversation after reconnect
   expect(openDecision).toHaveBeenCalledWith(first, current.decisions);
 });
 
-it("expands and collapses each pulse independently after replay", async () => {
+it("replies to the selected publication after replay without exposing activity details", async () => {
+  const reply = vi.fn();
   const revision = (n: number) => {
     const updatedAt = `2026-12-19T21:0${n}:00Z`;
     return {
@@ -353,6 +354,7 @@ it("expands and collapses each pulse independently after replay", async () => {
         {quietUpdates(current).map(({ snapshot, id }) => (
           <QuietThread
             key={id}
+            reply={reply}
             state={current}
             snapshot={snapshot}
             conversation
@@ -362,20 +364,11 @@ it("expands and collapses each pulse independently after replay", async () => {
       </>,
     );
   });
-  const toggle = async (n: number) => {
-    const button = renderer.root.findByProps({ "aria-label": "Details for Update " + n });
+  expect(reply).not.toHaveBeenCalled();
+  expect(JSON.stringify(renderer.toJSON())).not.toMatch(/Detail [12]|Show details|Hide details/);
+  for (const n of [2, 1]) {
+    const button = renderer.root.findByProps({ "aria-label": "Reply to update " + n });
     await act(() => button.props.onClick());
-  };
-  const details = () =>
-    renderer.root
-      .findAllByType("span")
-      .flatMap((s) => s.children)
-      .filter((c) => typeof c === "string" && c.startsWith("Detail "));
-  expect(details()).toEqual([]);
-  await toggle(2);
-  expect(details()).toEqual(["Detail 2"]);
-  await toggle(1);
-  expect(details()).toEqual(["Detail 1", "Detail 2"]);
-  await toggle(2);
-  expect(details()).toEqual(["Detail 1"]);
+    expect(reply).toHaveBeenLastCalledWith({ item: revision(n).items[0], revision: n });
+  }
 });

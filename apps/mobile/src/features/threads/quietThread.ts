@@ -1,6 +1,6 @@
 import {
   isCoordinatorPulse,
-  pulseDetail,
+  type PulseSelection,
   visibleCoordinatorItem,
 } from "@t3tools/client-runtime/state/coordinatorPulse";
 import {
@@ -258,6 +258,7 @@ export function quietMobileUpdates(state: QuietThreadState) {
     createdAt: string;
     line: NonNullable<ReturnType<typeof quietLine>>;
     detail: string;
+    reply?: PulseSelection;
     decisions: readonly QuietDecision[];
   }[] = [];
   let previous: string | undefined;
@@ -299,7 +300,7 @@ export function quietMobileUpdates(state: QuietThreadState) {
   const seen = new Set<string>();
   for (const version of snapshots) {
     for (const item of version.items) {
-      if (!isCoordinatorPulse(item)) continue;
+      if (!isCoordinatorPulse(item) || !visible(item)) continue;
       const id = "quiet:" + item.id + ":" + item.updatedAt;
       if (seen.has(id)) continue;
       seen.add(id);
@@ -311,8 +312,14 @@ export function quietMobileUpdates(state: QuietThreadState) {
       });
       if (!line) continue;
       line.unread = false;
-      const detail = pulseDetail(state.activity, version.revision, item);
-      rows.push({ id, createdAt: item.updatedAt, line, detail: detail ?? "", decisions: [] });
+      rows.push({
+        id,
+        createdAt: item.updatedAt,
+        line,
+        detail: "",
+        reply: { item, revision: version.revision },
+        decisions: [],
+      });
     }
   }
   return rows.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));

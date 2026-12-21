@@ -539,11 +539,12 @@ it("keeps a replayed pulse between messages without hiding an open decision", ()
   expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question, pulse.text]);
   expect(rows[0]?.decisions).toEqual([decision]);
   expect(rows[1]?.decisions).toEqual([]);
-  expect(rows[1]?.detail).toBe(detail.result);
+  expect(rows[1]?.detail).toBe("");
+  expect(rows[1]?.reply).toEqual({ item: pulse, revision: 2 });
   expect(updates.tail).toEqual([]);
 });
 
-it("matches both pulse disclosures by publication revision after replay", () => {
+it("keeps reply targets bound to the original publication after replay", () => {
   const revision = (n: number) => {
     const updatedAt = `2026-12-19T21:0${n}:00Z`;
     return {
@@ -577,11 +578,11 @@ it("matches both pulse disclosures by publication revision after replay", () => 
   expect(
     quietMobileHistory(current, [], []).updates.tail.map((row) => [
       row.line.visibleText,
-      row.detail,
+      row.reply?.revision,
     ]),
   ).toEqual([
-    ["Update 1", "Detail 1"],
-    ["Update 2", "Detail 2"],
+    ["Update 1", 1],
+    ["Update 2", 2],
   ]);
 });
 
