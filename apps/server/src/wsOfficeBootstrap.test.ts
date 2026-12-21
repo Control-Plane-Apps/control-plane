@@ -5,6 +5,7 @@ import * as NodeVM from "node:vm";
 import { assert, it } from "@effect/vitest";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import { Cause, Data, Effect, Fiber, Option, Schema } from "effect";
+import { ServiceDrain } from "./serviceDrain.ts";
 
 // The bootstrap is private to the per-connection RPC layer. Run its declarations
 // with disposable dependencies so no transport, Git process or provider starts.
@@ -24,9 +25,11 @@ class GitStepError extends Data.TaggedError("GitStepError")<{ message: string }>
 
 function scenario(failure?: "fetch" | "checkout") {
   const events: string[] = [];
+  const drain = new ServiceDrain(async () => true);
   const projectId = "office-project";
   const gitStep = (step: "fetch" | "checkout") =>
     Effect.gen(function* () {
+      assert.equal(yield* Effect.promise(() => drain.drain()), "blocked");
       events.push(step);
       if (failure === step)
         return yield* Effect.fail(new GitStepError({ message: step + " refused" }));
@@ -34,6 +37,7 @@ function scenario(failure?: "fetch" | "checkout") {
     });
   const noop = () => Effect.void;
   const bindings = {
+    serviceDrain: () => drain,
     Cause,
     Effect,
     Fiber,
@@ -92,15 +96,16 @@ function scenario(failure?: "fetch" | "checkout") {
       },
     },
   });
-  return { result, events };
+  return { result, events, drain };
 }
 
 it.effect("refuses a fetch before persisting the thread or dispatching a turn", () =>
   Effect.gen(function* () {
-    const { result, events } = scenario("fetch");
+    const { result, events, drain } = scenario("fetch");
     const error = yield* Effect.flip(result);
     assert.equal(error.message, "fetch refused");
     assert.equal(error.bootstrapThreadDisposition, "not-created");
+    assert.equal(yield* Effect.promise(() => drain.drain()), "drained");
     assert.deepEqual(events, ["fetch"]);
   }),
 );
@@ -115,18 +120,20 @@ const checkoutEvents = [
 
 it.effect("deletes the persisted thread on checkout failure without starting a turn", () =>
   Effect.gen(function* () {
-    const { result, events } = scenario("checkout");
+    const { result, events, drain } = scenario("checkout");
     const error = yield* Effect.flip(result);
     assert.equal(error.message, "checkout refused");
     assert.equal(error.bootstrapThreadDisposition, "deleted");
+    assert.equal(yield* Effect.promise(() => drain.drain()), "drained");
     assert.deepEqual(events, [...checkoutEvents, "thread.delete"]);
   }),
 );
 
 it.effect("dispatches exactly one turn after the checkout succeeds", () =>
   Effect.gen(function* () {
-    const { result, events } = scenario();
+    const { result, events, drain } = scenario();
     const receipt = yield* result;
+    assert.equal(yield* Effect.promise(() => drain.drain()), "drained");
     assert.deepEqual(events, [...checkoutEvents, "thread.meta.update", "thread.turn.start"]);
     assert.equal(receipt.sequence, events.length);
   }),
