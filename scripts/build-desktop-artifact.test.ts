@@ -2033,16 +2033,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             artifacts: [dmg, blockmap, zip, manifest],
             verbose: false,
           }).pipe(
-            Effect.provide(spawner),
             Effect.provide(
-              ConfigProvider.layer(
-                ConfigProvider.fromEnv({
-                  env: {
-                    APPLE_ID: "dev@example.com",
-                    APPLE_PASSWORD: "app-specific",
-                    APPLE_TEAM_ID: "Q8JPDQXD6H",
-                  },
-                }),
+              Layer.mergeAll(
+                spawner,
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: {
+                      APPLE_ID: "dev@example.com",
+                      APPLE_PASSWORD: "app-specific",
+                      APPLE_TEAM_ID: "Q8JPDQXD6H",
+                    },
+                  }),
+                ),
               ),
             ),
           );
@@ -2129,16 +2131,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               artifacts: [dmg],
               verbose: false,
             }).pipe(
-              Effect.provide(spawner),
               Effect.provide(
-                ConfigProvider.layer(
-                  ConfigProvider.fromEnv({
-                    env: {
-                      APPLE_API_KEY: apiKey,
-                      APPLE_API_KEY_ID: "TESTKEY123",
-                      APPLE_API_ISSUER: "issuer-uuid",
-                    },
-                  }),
+                Layer.mergeAll(
+                  spawner,
+                  ConfigProvider.layer(
+                    ConfigProvider.fromEnv({
+                      env: {
+                        APPLE_API_KEY: apiKey,
+                        APPLE_API_KEY_ID: "TESTKEY123",
+                        APPLE_API_ISSUER: "issuer-uuid",
+                      },
+                    }),
+                  ),
                 ),
               ),
             );

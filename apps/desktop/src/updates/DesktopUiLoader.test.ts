@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import { openSignedUi } from "./DesktopUiSignature.ts";
 import type { WebContents } from "electron";
@@ -21,6 +22,7 @@ afterEach(() => {
 const withFiles = <A, E>(
   effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
 ) => effect.pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+const toJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const awaitP = <A>(value: A | Promise<A>) => Effect.promise(() => Promise.resolve(value));
 const write = Effect.fn(function* (file: string, text: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -51,7 +53,7 @@ const fixture = Effect.fn(function* () {
     }
     const ui = { directory, revision, sequence, files };
     bundles.set(revision, ui);
-    yield* write(path.join(root, "candidate.json"), JSON.stringify({ revision }));
+    yield* write(path.join(root, "candidate.json"), toJson({ revision }));
     return ui;
   });
   return { open, stage, bundles, path };
@@ -340,7 +342,7 @@ it.effect("accepts only intact compatible bundles signed by the shell's pinned k
           sha256: NodeCrypto.createHash("sha256").update(text).digest("hex"),
         });
       }
-      const manifest = JSON.stringify({
+      const manifest = toJson({
         channel: "stable",
         revision,
         sequence: 1,
@@ -348,7 +350,7 @@ it.effect("accepts only intact compatible bundles signed by the shell's pinned k
         files,
       });
       yield* write(path.join(bundle, "manifest.json"), manifest);
-      yield* write(path.join(root, "candidate.json"), JSON.stringify({ revision }));
+      yield* write(path.join(root, "candidate.json"), toJson({ revision }));
       const loader = yield* openSignedUi({ root, version }, pin);
       expect(yield* awaitP(loader?.candidate())).toBeNull();
       yield* write(

@@ -2,12 +2,11 @@ import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
 import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
-import type { openUiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
+import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 // A responsive renderer can still be stuck waiting for authentication.
 const TRIAL_MOUNT_LIMIT_MS = 150_000;
 
-type Loader = Awaited<ReturnType<typeof openUiLoader>>;
 type Cancel = () => void;
 const none: Cancel = () => undefined;
 
@@ -31,7 +30,7 @@ function after(ms: number, callback: () => void): Cancel {
   };
 }
 
-export function createUiWindows(loader: Loader) {
+export function createUiWindows(loader: UiLoader) {
   const tickets = new Map<string, string>();
 
   function attach(contents: WebContents, home: string) {
