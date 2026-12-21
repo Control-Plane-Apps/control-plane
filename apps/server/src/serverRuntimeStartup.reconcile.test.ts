@@ -76,13 +76,17 @@ const makeProviderService = (liveThreadIds: ReadonlyArray<ThreadId> = []) =>
     streamEvents: Stream.empty,
   }) satisfies ProviderService.ProviderService["Service"];
 
-const queryWithThreads = (threads: ReadonlyArray<ReturnType<typeof makeThread>>) =>
+const queryWithThreads = (
+  threads: ReadonlyArray<ReturnType<typeof makeThread>>,
+  snapshotSequence = 0,
+) =>
   ({
     getUserInputActivity: () => Effect.die("unused"),
-    getCommandReadModel: () => Effect.succeed({ threads, snapshotSequence: 0 } as never),
+    getCommandReadModel: () => Effect.succeed({ threads, snapshotSequence } as never),
   }) as unknown as ProjectionSnapshotQuery.ProjectionSnapshotQuery["Service"];
 
 const reconcileWithSql = (input: {
+  readonly snapshotSequence?: number;
   readonly threads: ReadonlyArray<ReturnType<typeof makeThread>>;
   readonly continueAfterRestart?: boolean;
   readonly liveThreadIds?: ReadonlyArray<ThreadId>;
@@ -93,7 +97,7 @@ const reconcileWithSql = (input: {
   ServerRuntimeStartup.reconcileProviderSessions.pipe(
     Effect.provideService(
       ProjectionSnapshotQuery.ProjectionSnapshotQuery,
-      queryWithThreads(input.threads),
+      queryWithThreads(input.threads, input.snapshotSequence),
     ),
     Effect.provideService(
       ProviderService.ProviderService,
@@ -1030,6 +1034,7 @@ for (const scenario of [
   "lost response",
   "receipt before cleanup",
   "stop before dispatch",
+  "persisted stop before claim",
 ] as const) {
   it.effect("restart attempt: " + scenario, () =>
     Effect.gen(function* () {
@@ -1050,6 +1055,7 @@ for (const scenario of [
         runtimePayload: { activeTurnId: previous },
       };
       const run = reconcileWithSql({
+        snapshotSequence: scenario === "persisted stop before claim" ? 1 : 0,
         threads: [thread],
         continueAfterRestart: true,
         providerService: {
@@ -1090,8 +1096,15 @@ for (const scenario of [
             return { sequence: 1 };
           }),
       });
-      if (scenario === "stop before dispatch") {
-        yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at) VALUES (${thread.id},'stopped',${updatedAt})`;
+      if (scenario === "stop before dispatch" || scenario === "persisted stop before claim") {
+        // This fixture bypasses engine preparation so the atomic claim has
+        // to reject an already-projected Stop independently.
+        if (scenario === "persisted stop before claim") {
+          yield* sql`INSERT INTO orchestration_events
+            (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            VALUES (1,'stop','thread',${thread.id},1,'thread.session-stop-requested',${updatedAt},'client','{}','{}')`;
+        } else
+          yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at) VALUES (${thread.id},'stopped',${updatedAt})`;
         yield* Deferred.succeed(release, undefined);
         yield* run;
         yield* Fiber.await(yield* Deferred.await(recovering));

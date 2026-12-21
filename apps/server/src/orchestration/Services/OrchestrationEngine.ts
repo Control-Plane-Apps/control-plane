@@ -120,6 +120,7 @@ export interface OrchestrationEngineShape {
       readonly canceledPushSequence?: number;
       /** Local startup only. Persist the directory marker inside the session write transaction. */
       readonly restartPreparation?: {
+        readonly previousTurnId?: string;
         readonly snapshotSequence: number;
         readonly status: string;
         readonly activeTurnId: string | null;
