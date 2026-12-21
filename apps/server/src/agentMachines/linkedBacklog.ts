@@ -359,7 +359,8 @@ export function linkedBacklog(
         // A refusal before the create is a capacity wait, not a reconciliation:
         // the route is clear and the next wake re-plans from fresh readings.
         Effect.catchIf(
-          (error) => error.createRefused === true,
+          (error): error is RemoteAgentError =>
+            error instanceof RemoteAgentError && error.createRefused === true,
           (error) =>
             phases
               .block(id, `Waiting for fresh eligible linked capacity: ${error.detail}`)

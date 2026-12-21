@@ -119,9 +119,9 @@ const makePeer = (
       Layer.provide(
         Layer.mock(AgentAdmission)({
           environmentId: EnvironmentId.make("peer"),
-          inspect: (project, estimate) =>
+          inspect: (project) =>
             Effect.sync(() => {
-              inspections.push({ project, estimate });
+              inspections.push({ project });
               return options.admit?.() ?? { reason: "capacity controller unavailable" };
             }),
         }),
@@ -377,14 +377,14 @@ it.effect("checks live capacity on every readiness probe without passing the est
     setPrincipal({ ...linked, subject: UNTAGGED_LINK_SUBJECT });
     yield* probe("gpt-5.4");
     expect(inspections).toEqual([
-      { project: peerProject.id, estimate: undefined },
-      { project: peerProject.id, estimate: undefined },
-      { project: peerProject.id, estimate: undefined },
+      { project: peerProject.id },
+      { project: peerProject.id },
+      { project: peerProject.id },
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("launches a create and its first turn on one check, serialized per machine", () =>
+it.live("launches a create and its first turn on one check, serialized per machine", () =>
   Effect.gen(function* () {
     let refusal: string | null = "Not enough memory on Office-1";
     const existing = new Set<string>();
@@ -476,9 +476,9 @@ it.effect("launches a create and its first turn on one check, serialized per mac
     blockFirst = yield* Deferred.make<void>();
     const gate = blockFirst;
     const a = yield* post(launchFor("two")).pipe(Effect.forkChild);
-    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    yield* Effect.sleep("20 millis");
     const b = yield* post(launchFor("three")).pipe(Effect.forkChild);
-    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    yield* Effect.sleep("20 millis");
     expect(inspections).toHaveLength(3);
     blockFirst = null;
     yield* Deferred.succeed(gate, undefined);

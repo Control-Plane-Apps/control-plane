@@ -372,6 +372,7 @@ const harness = (input: HarnessInput = {}) => {
       | RemoteAgentStore
       | ServerSettings.ServerSettingsService
       | ServerSecretStore.ServerSecretStore
+      | Path.Path
     >,
   ) => effect.pipe(Effect.provide(layer));
   return { peer, run };

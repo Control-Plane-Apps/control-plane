@@ -2120,7 +2120,9 @@ describe("Stalled rows", () => {
           const manager = ThreadId.make("lead");
           const workers = [ThreadId.make("worker-a"), ThreadId.make("worker-b")];
           const session = (threadId: ThreadId, minutes: number, running: boolean) => {
-            const at = new Date(Date.parse(NOW) + minutes * MINUTE).toISOString();
+            const at = DateTime.formatIso(
+              DateTime.add(DateTime.makeUnsafe(NOW), { milliseconds: minutes * MINUTE }),
+            );
             return dispatch({
               type: "thread.session.set",
               commandId: nextCommandId(),

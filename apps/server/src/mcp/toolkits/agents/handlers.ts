@@ -1000,13 +1000,17 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       routed.note === undefined ? result : { ...result, placement: routed.note },
                   })),
                   Effect.catchTag("RemoteAgentError", (error) =>
-                    error.createRefused && automatic && !refused.has(routed.machineId)
-                      ? Effect.succeed({ refusedBy: routed, detail: error.detail })
-                      : error.stage === "create" && routed.fallbackAllowed
-                        ? createLocal(
+                    Effect.gen(function* () {
+                      if (error.createRefused && automatic && !refused.has(routed.machineId))
+                        return { refusedBy: routed, detail: error.detail };
+                      if (error.stage === "create" && routed.fallbackAllowed)
+                        return {
+                          result: yield* createLocal(
                             `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
-                          ).pipe(Effect.map((result) => ({ result })))
-                        : Effect.fail(toolFailed(error)),
+                          ),
+                        };
+                      return yield* Effect.fail(toolFailed(error));
+                    }),
                   ),
                 );
                 if ("result" in outcome) return outcome.result;
