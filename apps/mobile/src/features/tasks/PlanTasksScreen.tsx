@@ -1002,8 +1002,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   }
 
   // Phone: the list runs under the header and range chips. PhoneTopBand keeps
-  // the page color solid to the middle of the chips (the Tasks-Today board's
-  // band) and fades the list out below them; no opaque header, no line.
+  // the page color opaque behind the chips (the Tasks-Today board's band) and
+  // eases the list out below them; no opaque header, no line.
   const chipsMiddle = chromeHeight - CHIPS_PADDING_BOTTOM - CHIPS_HEIGHT / 2;
   const bandHeaderHeight = selecting
     ? chromeHeight
