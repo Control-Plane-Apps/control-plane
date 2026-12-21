@@ -2110,6 +2110,82 @@ describe("Stalled rows", () => {
     ),
   );
 
+  it.effect(
+    "keeps a relinked row alive while the manager's workers run, then closes it for good",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          const manager = ThreadId.make("lead");
+          const workers = [ThreadId.make("worker-a"), ThreadId.make("worker-b")];
+          const session = (threadId: ThreadId, minutes: number, running: boolean) => {
+            const at = new Date(Date.parse(NOW) + minutes * MINUTE).toISOString();
+            return dispatch({
+              type: "thread.session.set",
+              commandId: nextCommandId(),
+              threadId,
+              session: {
+                threadId,
+                status: running ? "running" : "ready",
+                providerName: "codex",
+                runtimeMode: "full-access",
+                activeTurnId: running ? TurnId.make(`turn-${threadId}`) : null,
+                lastError: null,
+                updatedAt: at,
+              },
+              createdAt: at,
+            });
+          };
+          yield* createThread(manager, PROJECT_ID, "manager: lead", COORDINATOR);
+          for (const worker of workers) yield* createThread(worker, PROJECT_ID, worker, manager);
+          yield* tools.set(COORDINATOR, { ...PDF_ROW, agents: [manager] });
+
+          // The manager's accepted follow-up starts both workers, then the manager goes idle.
+          yield* at(1);
+          yield* session(manager, 1, true);
+          for (const worker of workers) yield* session(worker, 1, true);
+          yield* at(2);
+          yield* session(manager, 2, false);
+          yield* at(40);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+          expect((yield* tools.list(COORDINATOR)).stalled ?? []).toEqual([]);
+
+          // The coordinator links the workers that are actually running.
+          const relinked = yield* tools.set(COORDINATOR, {
+            kind: "in-progress",
+            id: "pdf",
+            summary: "Workers verify the export.",
+            agents: [manager, ...workers],
+          });
+          expect(relinked.warning).toBeUndefined();
+          expect(statusOf(yield* readMarker(PROJECT_ID), "pdf").agents).toEqual([
+            manager,
+            ...workers,
+          ]);
+          yield* at(90);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+
+          // Workers finish and the coordinator records the completion.
+          yield* at(95);
+          for (const worker of workers) yield* session(worker, 95, false);
+          const done = yield* tools.set(COORDINATOR, {
+            kind: "done",
+            id: "pdf",
+            state: "done",
+            summary: "Export verified.",
+          });
+          expect(done.warning).toBeUndefined();
+          yield* at(600);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+          expect(statusOf(yield* readMarker(PROJECT_ID), "pdf").state).toBe("done");
+        }),
+      ),
+  );
+
   it.effect("starts a new clock when the row is updated, and nudges again only after it", () =>
     withSeededEngine(
       Effect.gen(function* () {
