@@ -881,6 +881,9 @@ const make = Effect.gen(function* () {
           ),
         );
       }
+      // A bundled send creates the thread too, and nothing is committed before it.
+      // The record reads above yield, so the caller is checked last.
+      if (input.bundledCreate && input.recheckCaller) yield* input.recheckCaller;
       yield* send(
         {
           type: "thread.turn.start",

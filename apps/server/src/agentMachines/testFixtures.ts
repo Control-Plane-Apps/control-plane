@@ -282,7 +282,29 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         } as OrchestrationThreadDetailSnapshot);
       }),
     );
-  const dispatchApi: AgentMachinesShape["dispatch"] = (_machine, command) =>
+  const record = (command: PeerCommand) => {
+    commands.push(command);
+    if (command.type === "thread.create") {
+      threads.set(
+        command.threadId,
+        makePeerThread(command.threadId, {
+          projectId: command.projectId,
+          createdAt: command.createdAt,
+          title: command.title,
+          runtimeMode: command.runtimeMode,
+          modelSelection: command.modelSelection,
+        }),
+      );
+    }
+  };
+  // A bundled create lands with its first turn, as one command on the peer.
+  const dispatchApi: AgentMachinesShape["dispatch"] = (
+    _machine,
+    command,
+    _estimate,
+    _manager,
+    bundledCreate,
+  ) =>
     guard(
       command.type === "thread.turn.start" && options.refuseTurn?.(command.message.messageId)
         ? Effect.fail(
@@ -291,19 +313,8 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         : failOn.has(command.type)
           ? Effect.fail(new PeerError({ kind: "unreachable", detail: `${command.type} failed` }))
           : Effect.sync(() => {
-              commands.push(command);
-              if (command.type === "thread.create") {
-                threads.set(
-                  command.threadId,
-                  makePeerThread(command.threadId, {
-                    projectId: command.projectId,
-                    createdAt: command.createdAt,
-                    title: command.title,
-                    runtimeMode: command.runtimeMode,
-                    modelSelection: command.modelSelection,
-                  }),
-                );
-              }
+              if (bundledCreate) record(bundledCreate);
+              record(command);
             }),
     );
 
