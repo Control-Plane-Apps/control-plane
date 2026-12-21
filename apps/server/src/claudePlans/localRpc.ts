@@ -10,9 +10,12 @@ import {
   type SetClaudePlanInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { claudeAccountIdentity, probeClaudeAccounts } from "./accounts.ts";
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
+
+const isClaudePlanError = Schema.is(ClaudePlanError);
 
 export const localClaudePlans = Effect.fn("localClaudePlans")(
   function* (
@@ -100,7 +103,7 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
     return { ...result, state: { ...result.state, machines } };
   },
   Effect.mapError((error) =>
-    error instanceof ClaudePlanError
+    isClaudePlanError(error)
       ? error
       : new ClaudePlanError({
           message:
