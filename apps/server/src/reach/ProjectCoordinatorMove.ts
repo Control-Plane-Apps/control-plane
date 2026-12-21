@@ -171,7 +171,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   const archiveServices = Context.make(FileSystem.FileSystem, yield* FileSystem.FileSystem).pipe(
     Context.add(Path.Path, yield* Path.Path),
   );
-  const io = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+  // Other requirements, such as the Scope that owns a new archive, stay with the caller.
+  const io = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.provideContext(effect, archiveServices);
   const archiveAt = (binding: readonly string[]) => io(archivePath(root, binding));
   const captureArchive = (id: string, path: string) =>
