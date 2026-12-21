@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./runtimeConfig": "./src/runtimeConfig.ts",
+    "./runtimeEnv": "./src/runtimeEnv.ts",
     "./claudeArtifact": {
       "types": "./src/claudeArtifact.ts",
       "import": "./src/claudeArtifact.ts"

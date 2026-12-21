@@ -4,6 +4,7 @@
 // working across server versions, so it stays on Node built-ins with no Effect
 // runtime: it is the one part of the executable that cannot depend on the
 // rest of it being loadable.
+import { runtimeChildPatch } from "@t3tools/shared/runtimeEnv";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -475,12 +476,14 @@ export class Launcher {
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
       env: {
         ...process.env,
+        ...runtimeChildPatch(process.env),
         // The server awaits file reads, DNS and crypto on libuv's pool (4 threads by
         // default). Peer polls and registry writes queue there, so size it up front:
         // the pool is created while modules load, before the server could set it.
         ...(process.env.UV_THREADPOOL_SIZE === undefined
           ? { UV_THREADPOOL_SIZE: "16", [LAUNCHER_THREAD_POOL_ENV]: "1" }
           : {}),
+        CP_SERVICE_LAUNCHER_CONTEXT: JSON.stringify(context),
         [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context),
       },
       stdio: ["inherit", "inherit", "inherit", "ipc"],

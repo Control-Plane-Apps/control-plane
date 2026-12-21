@@ -1,3 +1,4 @@
+import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
 import { OtlpHeadersFromString, OtlpProtocol } from "@t3tools/shared/observability";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -11,22 +12,20 @@ const trimNonEmptyOption = (value: string): Option.Option<string> => {
 const trimmedString = (name: string) =>
   Config.String(name).pipe(Config.option, Config.map(Option.flatMap(trimNonEmptyOption)));
 
-const optionalBoolean = (name: string) =>
-  Config.Boolean(name).pipe(Config.option, Config.map(Option.getOrElse(() => false)));
-
-const commaSeparatedStrings = (name: string) =>
-  trimmedString(name).pipe(
-    Config.map(
-      Option.match({
-        onNone: () => [],
-        onSome: (value) =>
-          value
-            .split(",")
-            .map((entry) => entry.trim())
-            .filter((entry) => entry.length > 0),
-      }),
-    ),
-  );
+const commaSeparatedStrings = runtimeConfig("DESKTOP_HTTPS_ENDPOINTS", Config.String).pipe(
+  Config.option,
+  Config.map(Option.flatMap(trimNonEmptyOption)),
+  Config.map(
+    Option.match({
+      onNone: () => [],
+      onSome: (value) =>
+        value
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0),
+    }),
+  ),
+);
 
 const compactEnv = (env: Readonly<Record<string, string | undefined>>): Record<string, string> =>
   Object.fromEntries(
@@ -41,26 +40,44 @@ export const DesktopConfig = Config.all({
   t3Home: trimmedString("T3CODE_HOME"),
   devServerUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option),
   appUserModelIdOverride: trimmedString("T3CODE_DESKTOP_APP_USER_MODEL_ID"),
-  devRemoteT3ServerEntryPath: trimmedString("T3CODE_DEV_REMOTE_T3_SERVER_ENTRY_PATH"),
-  configuredBackendPort: Config.Port("T3CODE_PORT").pipe(Config.option),
-  commitHashOverride: trimmedString("T3CODE_COMMIT_HASH"),
-  desktopLanHostOverride: trimmedString("T3CODE_DESKTOP_LAN_HOST"),
-  desktopHttpsEndpointUrls: commaSeparatedStrings("T3CODE_DESKTOP_HTTPS_ENDPOINTS"),
-  otlpTracesUrl: trimmedString("T3CODE_OTLP_TRACES_URL"),
-  otlpExportIntervalMs: Config.Int("T3CODE_OTLP_EXPORT_INTERVAL_MS").pipe(
+  devRemoteT3ServerEntryPath: runtimeConfig("DEV_REMOTE_T3_SERVER_ENTRY_PATH", Config.String).pipe(
+    Config.option,
+    Config.map(Option.flatMap(trimNonEmptyOption)),
+  ),
+  configuredBackendPort: runtimeConfig("PORT", Config.Port).pipe(Config.option),
+  commitHashOverride: runtimeConfig("COMMIT_HASH", Config.String).pipe(
+    Config.option,
+    Config.map(Option.flatMap(trimNonEmptyOption)),
+  ),
+  desktopLanHostOverride: runtimeConfig("DESKTOP_LAN_HOST", Config.String).pipe(
+    Config.option,
+    Config.map(Option.flatMap(trimNonEmptyOption)),
+  ),
+  desktopHttpsEndpointUrls: commaSeparatedStrings,
+  otlpTracesUrl: runtimeConfig("OTLP_TRACES_URL", Config.String).pipe(
+    Config.option,
+    Config.map(Option.flatMap(trimNonEmptyOption)),
+  ),
+  otlpExportIntervalMs: runtimeConfig("OTLP_EXPORT_INTERVAL_MS", Config.Int).pipe(
     Config.withDefault(10_000),
   ),
   otlpHeaders: Config.schema(OtlpHeadersFromString, "T3CODE_OTLP_HEADERS").pipe(Config.option),
-  otlpProtocol: Config.schema(OtlpProtocol, "T3CODE_OTLP_PROTOCOL").pipe(
+  otlpProtocol: runtimeConfig("OTLP_PROTOCOL", (name) => Config.schema(OtlpProtocol, name)).pipe(
     Config.withDefault("http/json"),
   ),
   appImagePath: trimmedString("APPIMAGE"),
-  disableAutoUpdate: optionalBoolean("T3CODE_DISABLE_AUTO_UPDATE"),
-  mockUpdates: optionalBoolean("T3CODE_DESKTOP_MOCK_UPDATES"),
-  mockUpdateServerPort: Config.Port("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(
+  disableAutoUpdate: runtimeConfig("DISABLE_AUTO_UPDATE", Config.Boolean).pipe(
+    Config.withDefault(false),
+  ),
+  mockUpdates: runtimeConfig("DESKTOP_MOCK_UPDATES", Config.Boolean).pipe(
+    Config.withDefault(false),
+  ),
+  mockUpdateServerPort: runtimeConfig("DESKTOP_MOCK_UPDATE_SERVER_PORT", Config.Port).pipe(
     Config.withDefault(3000),
   ),
-  staticRenderer: optionalBoolean("T3CODE_DESKTOP_STATIC_RENDERER"),
+  staticRenderer: runtimeConfig("DESKTOP_STATIC_RENDERER", Config.Boolean).pipe(
+    Config.withDefault(false),
+  ),
 });
 
 export const layerTest = (env: Readonly<Record<string, string | undefined>>) =>

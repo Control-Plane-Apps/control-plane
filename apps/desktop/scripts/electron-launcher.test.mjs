@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -30,14 +31,20 @@ describe("electron development launcher", () => {
       environmentScript,
       "if [ -z \"${VITE_DEV_SERVER_URL:-}\" ]; then export VITE_DEV_SERVER_URL='http://127.0.0.1:8526'; fi",
     );
-    assert.include(
-      environmentScript,
-      "if [ -z \"${T3CODE_OTLP_PROTOCOL:-}\" ]; then export T3CODE_OTLP_PROTOCOL='http/protobuf'; fi",
-    );
-    assert.include(
-      environmentScript,
-      "if [ -z \"${T3CODE_DESKTOP_STATIC_RENDERER:-}\" ]; then export T3CODE_DESKTOP_STATIC_RENDERER='1'; fi",
-    );
+    if (NodeFS.existsSync("/bin/sh")) {
+      const run = (env) =>
+        NodeChildProcess.execFileSync(
+          "/bin/sh",
+          [
+            "-c",
+            environmentScript +
+              'printf "%s" "$CP_PORT/$T3CODE_PORT/$CP_OTLP_PROTOCOL/$T3CODE_DESKTOP_STATIC_RENDERER"',
+          ],
+          { env, encoding: "utf8" },
+        );
+      assert.equal(run({ T3CODE_PORT: "9999" }), "9999/9999/http/protobuf/1");
+      assert.equal(run({ CP_PORT: "8888", T3CODE_PORT: "9999" }), "8888/8888/http/protobuf/1");
+    }
     assert.notInclude(environmentScript, "\nexport VITE_DEV_SERVER_URL=");
   });
 

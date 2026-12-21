@@ -1,3 +1,4 @@
+import { runtimeChildPatch } from "@t3tools/shared/runtimeEnv";
 import * as NodeOS from "node:os";
 
 import { HOME_ENV_NAMES } from "@t3tools/shared/home";
@@ -97,6 +98,7 @@ const WSL_FORWARDED_ENV_NAMES = [
   "ANTHROPIC_API_KEY",
   "T3CODE_OTLP_HEADERS",
   "T3CODE_OTLP_PROTOCOL",
+  "CP_OTLP_PROTOCOL",
 ] as const;
 
 const WSL_SERVER_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -107,7 +109,12 @@ const nodeBinDirOf = (nodePath: string): string => {
 };
 
 const backendChildEnvPatch = (): Record<string, string | undefined> =>
-  Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
+  Object.fromEntries(
+    DESKTOP_BACKEND_ENV_NAMES.flatMap((name) => [
+      [name, undefined],
+      [name.replace("T3CODE_", "CP_"), undefined],
+    ]),
+  );
 
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
@@ -533,6 +540,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       entryPath: environment.backendEntryPath,
       cwd: environment.backendCwd,
       env: {
+        ...runtimeChildPatch(process.env),
         ...backendChildEnvPatch(),
         ELECTRON_RUN_AS_NODE: "1",
         // Same libuv pool size as the service launcher gives the server, which
@@ -678,8 +686,9 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
   const forwardedEnv: Record<string, string> = {};
   const forwardedEnvNames: string[] = [];
+  const runtimeEnv = runtimeChildPatch(process.env);
   for (const name of WSL_FORWARDED_ENV_NAMES) {
-    const value = process.env[name];
+    const value = runtimeEnv[name] ?? process.env[name];
     if (value !== undefined && value.length > 0) {
       forwardedEnv[name] = value;
       forwardedEnvNames.push(name);

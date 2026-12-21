@@ -12,7 +12,9 @@ import { waitForResources } from "./wait-for-resources.mjs";
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL?.trim();
 const staticRenderer = ["1", "true"].includes(
-  (process.env.T3CODE_DESKTOP_STATIC_RENDERER ?? "").trim().toLowerCase(),
+  (process.env.CP_DESKTOP_STATIC_RENDERER ?? process.env.T3CODE_DESKTOP_STATIC_RENDERER ?? "")
+    .trim()
+    .toLowerCase(),
 );
 if (!devServerUrl && !staticRenderer) {
   throw new Error("VITE_DEV_SERVER_URL is required for desktop development.");
@@ -50,7 +52,9 @@ const watchedDirectories = [
 const forcedShutdownTimeoutMs = 1_500;
 const restartDebounceMs = 120;
 const childTreeGracePeriodMs = 1_200;
-const remoteDebuggingPort = process.env.T3CODE_DESKTOP_REMOTE_DEBUGGING_PORT?.trim();
+const remoteDebuggingPort = (
+  process.env.CP_DESKTOP_REMOTE_DEBUGGING_PORT ?? process.env.T3CODE_DESKTOP_REMOTE_DEBUGGING_PORT
+)?.trim();
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone dev script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -80,6 +84,7 @@ delete childEnv.ELECTRON_RUN_AS_NODE;
 const devProtocolClient = resolveDevProtocolClient();
 if (devProtocolClient) {
   childEnv.T3CODE_DESKTOP_APP_USER_MODEL_ID = devProtocolClient.appBundleId;
+  childEnv.CP_DESKTOP_PROTOCOL_REGISTRATION_MANAGED = "1";
   childEnv.T3CODE_DESKTOP_PROTOCOL_REGISTRATION_MANAGED = "1";
 }
 
