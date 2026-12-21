@@ -2030,6 +2030,8 @@ const make = Effect.gen(function* () {
   });
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
   const pathService = yield* Effect.serviceOption(Path.Path);
+  if (Option.isSome(serverConfig) && Option.isNone(pathService))
+    yield* Effect.logWarning("Claude plan sync is off: the Path service was not provided.");
 
   return {
     manage,
