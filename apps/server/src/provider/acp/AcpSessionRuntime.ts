@@ -231,6 +231,12 @@ export class AcpSessionRuntime extends Context.Service<
     /** Latest mode state observed from session setup and `session/update` notifications. */
     readonly getModeState: Effect.Effect<AcpSessionModeState | undefined>;
     /** Latest configuration options observed from session setup and configuration writes. */
+    /** Force a native write even on a cache hit. The response is valid until the next config change. */
+    readonly verifyAssignedModel?: (
+      sessionId: string,
+      model: string,
+      effort?: string,
+    ) => Effect.Effect<Effect.Effect<boolean>, EffectAcpErrors.AcpError>;
     readonly getConfigOptions: Effect.Effect<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>;
     /**
      * Sends a prompt turn to the active session. `options.dispatched` settles once the
@@ -242,6 +248,8 @@ export class AcpSessionRuntime extends Context.Service<
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
       options?: {
         readonly dispatched?: Deferred.Deferred<void>;
+        /** Publish assigned turn admission only after the last guard, before native output. */
+        readonly onDispatch?: Effect.Effect<void>;
         /** Reusable authority check after permit acquisition and immediately before sending. */
         readonly checkDispatch?: Effect.Effect<void, EffectAcpErrors.AcpError>;
       },
@@ -524,6 +532,7 @@ export const make = (
 
     const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
 
+    let configRevision = 0;
     const processSessionUpdate = (notification: EffectAcpSchema.SessionNotification) =>
       handleSessionUpdate({
         queue: eventQueue,
@@ -590,6 +599,7 @@ export const make = (
           ) {
             return;
           }
+          if (notification.update.sessionUpdate === "config_option_update") configRevision++;
           yield* processSessionUpdate(notification);
         }),
       ),
@@ -693,6 +703,7 @@ export const make = (
     const setConfigOption = (
       configId: string,
       value: string | boolean,
+      force = false,
     ): Effect.Effect<EffectAcpSchema.SetSessionConfigOptionResponse, EffectAcpErrors.AcpError> =>
       validateConfigOptionValue(configId, value).pipe(
         Effect.flatMap(() => getStartedState),
@@ -700,7 +711,7 @@ export const make = (
           Ref.get(configOptionsRef).pipe(
             Effect.flatMap((configOptions) => {
               const existing = findSessionConfigOption(configOptions, configId);
-              if (existing && configOptionCurrentValueMatches(existing, value)) {
+              if (!force && existing && configOptionCurrentValueMatches(existing, value)) {
                 return Effect.succeed({
                   configOptions,
                 } satisfies EffectAcpSchema.SetSessionConfigOptionResponse);
@@ -1031,6 +1042,48 @@ export const make = (
       drainEvents,
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: Ref.get(configOptionsRef),
+      verifyAssignedModel: (sessionId, model, effort) =>
+        Effect.gen(function* () {
+          const started = yield* getStartedState;
+          if (started.sessionId !== sessionId) return Effect.succeed(false);
+          const configId = started.modelConfigId ?? "model";
+          const revision = configRevision;
+          const response = yield* setConfigOption(configId, model, true);
+          const matches = response.configOptions.filter(
+            (option) => option.id === configId || option.category === "model",
+          );
+          if (effort !== undefined) {
+            const reasoning = response.configOptions.filter(
+              (option) => option.category === "thought_level" || option.id === "reasoning",
+            );
+            if (
+              reasoning.length !== 1 ||
+              reasoning[0]?.type !== "select" ||
+              reasoning[0].currentValue !== effort
+            )
+              return Effect.succeed(false);
+          }
+          const current = matches[0];
+          if (
+            matches.length !== 1 ||
+            current?.id !== configId ||
+            current.type !== "select" ||
+            current.currentValue !== model
+          )
+            return Effect.succeed(false);
+          // Ref identity fences even a switch away and back to the same value.
+          return Effect.gen(function* () {
+            const state = yield* Ref.get(startStateRef);
+            return (
+              state._tag === "Started" &&
+              state.result === started &&
+              configRevision === revision &&
+              Option.isNone(yield* Ref.get(terminationErrorRef)) &&
+              (yield* Ref.get(configOptionsRef)) === response.configOptions &&
+              current.currentValue === model
+            );
+          });
+        }),
       prompt: (payload, promptOptions?) =>
         promptSerializationSemaphore.withPermit(
           Effect.acquireUseRelease(
@@ -1055,6 +1108,7 @@ export const make = (
                     ? Effect.gen(function* () {
                         yield* checkDispatch;
                         if (cancellation.requested) return { stopReason: "cancelled" } as const;
+                        if (promptOptions?.onDispatch) yield* promptOptions.onDispatch;
                         yield* Ref.set(assistantUpdatesOpenRef, true);
                         if (promptOptions?.dispatched) {
                           yield* Deferred.succeed(promptOptions.dispatched, undefined);

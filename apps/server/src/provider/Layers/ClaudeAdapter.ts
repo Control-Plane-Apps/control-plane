@@ -105,6 +105,7 @@ import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "../Drivers/Cla
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
+  bindClaudeAssignmentModel,
   type ClaudeModelCatalog,
   getClaudeCatalogModelCapabilities,
   isClaudeCatalogUltracodeEffort,
@@ -253,7 +254,6 @@ function encodeJsonStringForDiagnostics(input: unknown): string | undefined {
   return Exit.isSuccess(result) ? result.value : undefined;
 }
 
-const assignedOpus = "claude-opus-5-6";
 const firstParty = Schema.is(
   Schema.Struct({ account: Schema.Struct({ apiProvider: Schema.Literal("firstParty") }) }),
 );
@@ -475,7 +475,9 @@ interface ClaudeSessionContext {
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly sends: Semaphore.Semaphore;
   readonly querySessionId: string | undefined;
+  readonly expectedModel: ReturnType<typeof bindClaudeAssignmentModel> | undefined;
   pinned: boolean;
+  conflictingModel?: string;
   dispatchGeneration: number;
   cancelPending?: (() => void) | undefined;
   readonly query: ClaudeQueryRuntime;
@@ -3610,6 +3612,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       (!turn.assigned.confirmed || !context.pinned || message.session_id !== context.querySessionId)
     ) {
       const reason =
+        (context.conflictingModel ? `Claude reported ${context.conflictingModel}. ` : "") +
         "Claude did not confirm the assigned model and session after dispatch. Delivery may have occurred.";
       yield* emitRuntimeError(context, reason);
       yield* completeTurn(context, "failed", reason, message);
@@ -4292,14 +4295,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // Only main-loop assistant output proves the actual turn model. Usage
     // aggregates may include tools and subagents using unrelated models.
     const assigned = context.turnState?.assigned;
+    const acceptsReport = (model: string | undefined) => {
+      if (context.expectedModel?.acceptsReport(model)) return true;
+      if (context.pinned && model) context.conflictingModel ??= model;
+      return false;
+    };
     if (
       message.type === "system" &&
       (message.subtype === "model_refusal_fallback" ||
-        (message.subtype === "init" && message.model !== assignedOpus))
+        (message.subtype === "init" && !acceptsReport(message.model)))
     )
       context.pinned = false;
     if (message.type === "assistant" && !message.parent_tool_use_id) {
-      if (message.message.model !== assignedOpus || message.session_id !== context.querySessionId) {
+      if (!acceptsReport(message.message.model) || message.session_id !== context.querySessionId) {
         context.pinned = false;
       } else if (assigned) assigned.confirmed = true;
     }
@@ -5075,9 +5083,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : undefined;
       const caps = getClaudeCatalogModelCapabilities(modelCatalog, modelSelection?.model);
       const descriptors = getProviderOptionDescriptors({ caps });
-      const apiModelId = modelSelection
-        ? resolveClaudeCatalogApiModelId(modelCatalog, modelSelection)
+      const expectedModel = modelSelection
+        ? bindClaudeAssignmentModel(modelCatalog, modelSelection)
         : undefined;
+      const apiModelId = expectedModel?.apiModelId;
       const initialContextWindow = selectedClaudeContextWindow(modelCatalog, modelSelection);
       const rawEffort = getModelSelectionStringOptionValue(modelSelection, "effort");
       const effort =
@@ -5332,8 +5341,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         sends: Semaphore.makeUnsafe(1),
         dispatchGeneration: 0,
         querySessionId: sessionId,
+        expectedModel,
         pinned:
-          apiModelId === assignedOpus &&
+          !!apiModelId &&
           !!sessionId &&
           !queryOptions.fallbackModel &&
           !Object.keys(extraArgs).some((key) =>
@@ -5453,8 +5463,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   // context. Never transfer readback between generations or across switches.
   const confirmedModel = Effect.fn("claude.confirmedModel")(function* (threadId: ThreadId) {
     const context = sessions.get(threadId);
+    if (context?.conflictingModel) return yield* refused(context.conflictingModel);
     if (!context || !context.pinned || !context.query.getContextUsage) return undefined;
-    const { query, querySessionId, turnState, dispatchGeneration } = context;
+    const { query, querySessionId, turnState, dispatchGeneration, expectedModel } = context;
+    if (!expectedModel) return undefined;
     const isCurrent = () =>
       sessions.get(threadId) === context &&
       context.query === query &&
@@ -5467,7 +5479,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.session.providerInstanceId === boundInstanceId &&
       context.session.threadId === threadId &&
       context.resumeSessionId === querySessionId &&
-      context.currentApiModelId === assignedOpus;
+      context.currentApiModelId === expectedModel.apiModelId;
     if (!isCurrent()) return undefined;
     const model = yield* Effect.tryPromise(async () => {
       if (!firstParty(await query.initializationResult()) || !isCurrent()) return undefined;
@@ -5476,17 +5488,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.timeout("10 seconds"),
       Effect.catch(() => Effect.succeed(undefined)),
     );
-    return model === assignedOpus && isCurrent()
-      ? { model, isCurrent, instanceId: boundInstanceId }
-      : undefined;
+    if (!model || !isCurrent()) return undefined;
+    if (!expectedModel.acceptsReport(model)) return yield* refused(model);
+    return {
+      model: expectedModel.slug,
+      acceptsSelection: expectedModel.acceptsSelection,
+      isCurrent,
+      instanceId: boundInstanceId,
+    };
   });
 
-  const refused = () =>
+  const refused = (reported?: string) =>
     new ProviderAdapterValidationError({
       provider: PROVIDER,
       operation: "sendTurn",
       modelRefusedBeforeSend: true,
-      issue: "Claude could not verify the assigned model, session or ownership. No work was sent.",
+      issue:
+        (reported ? `Claude reported ${reported}. ` : "") +
+        "Claude could not verify the assigned model, session or ownership. No work was sent.",
     });
 
   const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(
@@ -5522,13 +5541,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return yield* refused();
     if (
       requiredModel !== undefined &&
-      (requiredModel !== assignedOpus ||
+      (!context.expectedModel?.acceptsSelection(requiredModel) ||
         !context.pinned ||
         (input.modelSelection &&
           (input.modelSelection.instanceId !== boundInstanceId ||
-            input.modelSelection.model !== assignedOpus)))
+            !context.expectedModel.acceptsSelection(input.modelSelection.model))))
     )
-      return yield* refused();
+      return yield* refused(context.conflictingModel);
     const modelCatalog = yield* modelCatalogEffect;
     const selectedModel =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
@@ -5540,7 +5559,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (modelSelection) {
       if (
         (requiredModel || context.turnState?.assigned) &&
-        resolveClaudeCatalogApiModelId(modelCatalog, modelSelection) !== assignedOpus
+        resolveClaudeCatalogApiModelId(modelCatalog, modelSelection) !==
+          context.expectedModel?.apiModelId
       )
         return yield* refused();
       context.startInput = { ...context.startInput, modelSelection };
@@ -5688,6 +5708,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const delivered = Promise.withResolvers<void>();
       let pending = true;
       let committed = false;
+      let refusal: ProviderAdapterValidationError | undefined;
       const cancel = () => {
         pending = false;
         ready.resolve();
@@ -5737,7 +5758,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }).pipe(
         Effect.raceFirst(Effect.promise(() => delivered.promise)),
         Effect.timeout("30 seconds"),
-        Effect.catch(() => Effect.void),
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            if (error._tag === "ProviderAdapterValidationError") refusal = error;
+          }),
+        ),
         Effect.ensuring(
           Effect.sync(() => {
             cancel();
@@ -5746,7 +5771,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ),
       );
       // A timeout racing a completed handoff must never produce a refusal.
-      if (!committed) return yield* refused();
+      if (!committed) return yield* refusal ?? refused();
     } else {
       context.dispatchGeneration++;
       start?.();

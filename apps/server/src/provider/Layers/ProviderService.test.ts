@@ -175,6 +175,8 @@ function makeFakeCodexAdapter(
   const sendTurn = vi.fn(
     (
       input: ProviderSendTurnInput,
+      _beforeDispatch?: Effect.Effect<boolean>,
+      _requiredModel?: string,
     ): Effect.Effect<ProviderTurnStartResult, ProviderAdapterError> => {
       if (!sessions.has(input.threadId)) {
         return Effect.fail(
@@ -1227,12 +1229,51 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
   );
 });
 
+for (const [name, reason] of [
+  ["grok", "setup only"],
+  ["opencode", "in the prompt"],
+  ["muse", "saved model metadata"],
+  ["antigravity", "could not verify"],
+  ["cursor", "could not verify"],
+] as const) {
+  const driver = ProviderDriverKind.make(name);
+  const fake = makeFakeCodexAdapter(driver);
+  const registry = makeAdapterRegistryMock({
+    [driver]: { ...fake.adapter, confirmedModel: () => Effect.succeed("requested") },
+  });
+  makeProviderServiceLayer({ registry }).layer(`unverified ${name} assignments`, (it) => {
+    it.effect("refuses even a matching model echo without dispatch proof", () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("unverified-" + name);
+        yield* provider.startSession(threadId, {
+          provider: driver,
+          providerInstanceId: ProviderInstanceId.make(name),
+          threadId,
+          cwd: fixtureCwd("unverified"),
+          runtimeMode: "full-access",
+        });
+        const failure = yield* Effect.flip(
+          provider.sendTurn({ threadId, input: "work" }, { requiredModel: "requested" }),
+        );
+        assert.instanceOf(failure, ProviderValidationError);
+        assert.equal(failure.modelRefusedBeforeSend, true);
+        assert.include(failure.message, reason);
+        assert.equal(fake.sendTurn.mock.calls.length, 0);
+      }),
+    );
+  });
+}
+
 const antigravityDriver = ProviderDriverKind.make("antigravity");
 const replacementAntigravity = makeFakeCodexAdapter(antigravityDriver);
 const originalAntigravityInstanceId = ProviderInstanceId.make("antigravity-personal");
 const replacementAntigravityInstanceId = ProviderInstanceId.make("antigravity");
 const antigravityRegistry = makeAdapterRegistryMock({
-  [antigravityDriver]: replacementAntigravity.adapter,
+  [antigravityDriver]: {
+    ...replacementAntigravity.adapter,
+    verifiesAssignedModelAtDispatch: replacementAntigravityInstanceId,
+  },
 });
 let originalAntigravityInstanceAvailable = true;
 const antigravityInstanceRouting = makeProviderServiceLayer({
@@ -1254,6 +1295,40 @@ const antigravityInstanceRouting = makeProviderServiceLayer({
   },
 });
 antigravityInstanceRouting.layer("ProviderServiceLive instance-owned conversations", (it) => {
+  it.effect("passes the exact assignment model only to the verifying Antigravity instance", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("neon-assignment");
+      const instanceId = replacementAntigravityInstanceId;
+      yield* provider.startSession(threadId, {
+        provider: antigravityDriver,
+        providerInstanceId: instanceId,
+        threadId,
+        cwd: fixtureCwd("neon"),
+        runtimeMode: "full-access",
+      });
+      const requiredModel = "gemini-4-neon-high";
+      replacementAntigravity.sendTurn.mockClear();
+      const failure = yield* Effect.flip(
+        provider.sendTurn(
+          { threadId, input: "work", modelSelection: { instanceId, model: "gemini-4-neon-low" } },
+          { requiredModel },
+        ),
+      );
+      assert.instanceOf(failure, ProviderValidationError);
+      assert.equal(failure.modelRefusedBeforeSend, true);
+      assert.equal(replacementAntigravity.sendTurn.mock.calls.length, 0);
+      yield* provider.sendTurn(
+        { threadId, input: "work", modelSelection: { instanceId, model: requiredModel } },
+        { requiredModel },
+      );
+      assert.equal(replacementAntigravity.sendTurn.mock.calls.length, 1);
+      assert.deepStrictEqual(replacementAntigravity.sendTurn.mock.calls[0]?.slice(1), [
+        undefined,
+        requiredModel,
+      ]);
+    }),
+  );
   it.effect(
     "does not replace a native conversation with another instance or a removed-instance fallback",
     () =>

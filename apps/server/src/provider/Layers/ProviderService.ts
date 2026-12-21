@@ -1862,7 +1862,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 "Approved phase stopped or ownership changed before delivery.",
               );
             let beforeDispatch = guard?.phaseAuthorized;
-            if (guard?.expectedTurnId && routed.adapter.provider === "claudeAgent") {
+            // A clarification can wait behind its original turn in the adapter queue.
+            // Recheck ownership when the adapter admits it and again before dispatch.
+            if (
+              guard?.expectedTurnId &&
+              (routed.adapter.provider === "claudeAgent" ||
+                routed.adapter.provider === "antigravity" ||
+                routed.adapter.provider === "cursor")
+            ) {
               beforeDispatch = Effect.gen(function* () {
                 if (guard.phaseAuthorized && !(yield* guard.phaseAuthorized)) return false;
                 return (yield* routed.adapter.listSessions()).some(
@@ -1873,12 +1880,40 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 );
               });
             }
+            const mapAssignmentError = (error: ProviderAdapterError) =>
+              error._tag === "ProviderAdapterValidationError" && error.modelRefusedBeforeSend
+                ? new ProviderValidationError({
+                    operation: "ProviderService.sendTurn",
+                    modelRefusedBeforeSend: true,
+                    issue: error.issue,
+                  })
+                : error;
             if (guard?.requiredModel !== undefined) {
               const required = guard.requiredModel;
-              const confirmation = yield* (
-                routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
-              );
+              const driver = routed.adapter.provider;
+              const acp = driver === "antigravity" || driver === "cursor";
+              const unavailable =
+                driver === "grok"
+                  ? "reports its model at setup only and returns no active model or effort after session/set_model"
+                  : driver === "opencode"
+                    ? "selects the model in the prompt and has no pre-dispatch model readback"
+                    : driver === "muse"
+                      ? "reports saved model metadata without confirming the active model and effort"
+                      : undefined;
+              const verifiesAtDispatch =
+                acp && routed.adapter.verifiesAssignedModelAtDispatch === routed.instanceId;
+              const confirmation =
+                acp || unavailable
+                  ? undefined
+                  : yield* (
+                      routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
+                    ).pipe(Effect.mapError(mapAssignmentError));
               const actual = typeof confirmation === "string" ? confirmation : confirmation?.model;
+              const acceptsSelection =
+                driver === "claudeAgent" && typeof confirmation === "object"
+                  ? confirmation.acceptsSelection
+                  : undefined;
+              const matchesRequired = acceptsSelection?.(required) ?? actual === required;
               if (typeof confirmation === "object") {
                 const authorized = beforeDispatch;
                 beforeDispatch = Effect.gen(function* () {
@@ -1887,33 +1922,27 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 });
               }
               if (
-                !actual ||
+                (!verifiesAtDispatch && (!actual || !matchesRequired)) ||
                 (routed.adapter.provider === "claudeAgent" && typeof confirmation !== "object") ||
                 (typeof confirmation === "object" &&
                   confirmation.instanceId !== routed.instanceId) ||
-                actual !== required ||
                 (input.modelSelection &&
                   (input.modelSelection.instanceId !== routed.instanceId ||
-                    input.modelSelection.model !== required))
+                    !(
+                      acceptsSelection?.(input.modelSelection.model) ??
+                      input.modelSelection.model === required
+                    )))
               )
                 return yield* new ProviderValidationError({
                   modelRefusedBeforeSend: true,
                   operation: "ProviderService.sendTurn",
-                  issue: `Assignment requires ${required}. ${routed.adapter.provider} ${actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model"}. No work was sent.`,
+                  issue: `Assignment requires ${required}. ${routed.adapter.provider} ${unavailable ?? (actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model")}. No work was sent.`,
                 });
             }
             const turn = yield* guard?.requiredModel !== undefined
-              ? routed.adapter.sendTurn(input, beforeDispatch, guard.requiredModel).pipe(
-                  Effect.mapError((error) =>
-                    error._tag === "ProviderAdapterValidationError" && error.modelRefusedBeforeSend
-                      ? new ProviderValidationError({
-                          operation: "ProviderService.sendTurn",
-                          modelRefusedBeforeSend: true,
-                          issue: error.issue,
-                        })
-                      : error,
-                  ),
-                )
+              ? routed.adapter
+                  .sendTurn(input, beforeDispatch, guard.requiredModel)
+                  .pipe(Effect.mapError(mapAssignmentError))
               : beforeDispatch
                 ? routed.adapter.sendTurn(input, beforeDispatch)
                 : routed.adapter.sendTurn(input);

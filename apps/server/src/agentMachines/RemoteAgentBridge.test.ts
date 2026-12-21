@@ -1978,6 +1978,8 @@ describe("RemoteAgentBridge delivery", () => {
   for (const scenario of [
     "Office-1",
     "Office-2",
+    "Office-Neon",
+    "0.0.139",
     "stale",
     "sender",
     "duplicate",
@@ -1992,7 +1994,8 @@ describe("RemoteAgentBridge delivery", () => {
     it.effect(`checks assigned refusal before resolving a starting peer: ${scenario}`, () =>
       Effect.gen(function* () {
         const h = harness();
-        const requiredModel = "claude-opus-5-6";
+        const neon = scenario === "Office-Neon" || scenario === "0.0.139";
+        const requiredModel = neon ? "gemini-4-neon-high" : "claude-opus-5-6";
         const id = request().messageId;
         const accepted = scenario.startsWith("Office");
         const queuedSends =
@@ -2023,7 +2026,7 @@ describe("RemoteAgentBridge delivery", () => {
                 session: {
                   threadId: ThreadId.make("remote-1"),
                   status: scenario === "error" ? "error" : "starting",
-                  providerName: "claudeAgent",
+                  providerName: neon ? "antigravity" : "claudeAgent",
                   runtimeMode: "approval-required",
                   activeTurnId: null,
                   lastError: null,
@@ -2037,7 +2040,9 @@ describe("RemoteAgentBridge delivery", () => {
               payload: {
                 requestId: scenario === "stale" ? "older" : id,
                 ...(scenario === "uncertain" ? { resultDelivery: "uncertain" } : {}),
-                refusedBeforeSend: scenario !== "ambiguous" && scenario !== "error",
+                ...(scenario === "0.0.139"
+                  ? {}
+                  : { refusedBeforeSend: scenario !== "ambiguous" && scenario !== "error" }),
                 detail: "No model proof",
               },
             };

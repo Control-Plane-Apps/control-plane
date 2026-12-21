@@ -179,6 +179,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
 }
 
 function makeHarness(config?: {
+  readonly catalog?: ClaudeAdapterLiveOptions["modelCatalog"];
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: ClaudeAdapterLiveOptions["nativeEventLogger"];
   readonly cwd?: string;
@@ -203,7 +204,7 @@ function makeHarness(config?: {
     ...(config?.environment ? { environment: config.environment } : {}),
     ...(config?.instanceId ? { instanceId: config.instanceId } : {}),
     ...(config?.scopedLimitNames ? { scopedLimitNames: config.scopedLimitNames } : {}),
-    modelCatalog: Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
+    modelCatalog: config?.catalog ?? Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
     ...(config?.getSessionMessages ? { getSessionMessages: config.getSessionMessages } : {}),
     ...(config?.forkSession ? { forkSession: config.forkSession } : {}),
     createQuery: (input) => {
@@ -385,6 +386,27 @@ const sendCompletedClaudeTurn = (
   });
 
 describe("ClaudeAdapterLive", () => {
+  it("keeps concrete model IDs out of assignment verification", () => {
+    const concreteId =
+      /["'`](?:claude-(?:opus|sonnet|haiku|fable)|gpt|gemini|grok|composer|muse)[-.]?\d/i;
+    for (const file of [
+      "ClaudeAdapter",
+      "AntigravityAdapter",
+      "CursorAdapter",
+      "GrokAdapter",
+      "MuseAdapter",
+      "OpenCodeAdapter",
+      "CodexAdapter",
+      "CodexSessionRuntime",
+      "ProviderService",
+      "../ClaudeModelCatalog",
+      "../acp/AcpSessionRuntime",
+    ]) {
+      const source = NodeFS.readFileSync(new URL(`./${file}.ts`, import.meta.url), "utf8");
+      assert.notMatch(source, concreteId, file);
+    }
+  });
+
   const opus = "claude-opus-5-6";
   const assignedSession = {
     threadId: THREAD_ID,
@@ -394,14 +416,75 @@ describe("ClaudeAdapterLive", () => {
   };
   const assignedPrompt = { threadId: THREAD_ID, input: "assignment", attachments: [] };
 
-  it.effect.each(["Office-1", "Office-2", "late refusal"] as const)(
-    "routes pinned Opus through ProviderService and the Claude SDK iterator: %s",
-    (scenario) => {
-      const harness = makeHarness();
+  const future = "claude-opus-9-9";
+  const dated = "claude-haiku-4-5-20251001";
+  const unknownDate = "claude-haiku-4-5-20991231";
+  const assignmentCatalog = Effect.succeed({
+    models: [
+      ...["claude-sonnet-5-5", "claude-haiku-4-5", future].map((slug) => ({
+        model: {
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: { optionDescriptors: [] },
+          aliases: slug === future ? ["future"] : slug === "claude-haiku-4-5" ? [dated] : [],
+        },
+        runtime: {},
+        compatibility: {},
+      })),
+      {
+        model: {
+          slug: "claude-opus-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "contextWindow",
+                label: "Context",
+                type: "select" as const,
+                options: [{ id: "1m", label: "Large", isDefault: true }],
+              },
+            ],
+          },
+        },
+        runtime: { modelSuffixes: { contextWindow: { "1m": "[1m]" } } },
+        compatibility: {},
+      },
+    ],
+  });
+  it.effect.each(
+    (
+      [
+        ["Office-1", opus, opus, opus],
+        ["Office-2", opus, opus, opus],
+        ["sonnet", "claude-sonnet-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5"],
+        ["dated", "claude-haiku-4-5", dated, "claude-haiku-4-5"],
+        ["future alias", "future", future, future],
+        ["large context", "claude-opus-5", "claude-opus-5", "claude-opus-5[1m]"],
+        ["unknown date", "claude-haiku-4-5", unknownDate, "claude-haiku-4-5"],
+        ["unknown date echo", unknownDate, unknownDate, unknownDate],
+        ["late refusal", "claude-haiku-4-5", dated, "claude-haiku-4-5"],
+        ["suffix mismatch", future, future + "[1m]", future],
+      ] as const
+    ).map(([scenario, requiredModel, reported, apiId]) => ({
+      scenario,
+      requiredModel,
+      reported,
+      apiId,
+    })),
+  )(
+    "routes pinned models through ProviderService and the Claude SDK iterator: $scenario",
+    ({ scenario, requiredModel, reported, apiId }) => {
+      const harness = makeHarness({ catalog: assignmentCatalog });
+      const modelSelection = createModelSelection(
+        assignedSession.modelSelection.instanceId,
+        requiredModel,
+      );
       let reads = 0;
       harness.query.initializationResult = async () => ({ account: { apiProvider: "firstParty" } });
       harness.query.getContextUsage = async () => ({
-        model: ++reads === 3 && scenario === "late refusal" ? "other" : opus,
+        model: ++reads === 3 && scenario === "late refusal" ? unknownDate : reported,
       });
       const registry = Layer.effect(
         ProviderAdapterRegistry,
@@ -427,22 +510,30 @@ describe("ClaudeAdapterLive", () => {
         const instance = assignedSession.modelSelection.instanceId;
         yield* provider.startSession(threadId, {
           ...assignedSession,
+          modelSelection,
           threadId,
           providerInstanceId: instance,
-          ...(scenario === "Office-2"
+          ...(scenario === "Office-2" || scenario === "future alias"
             ? { resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID } }
             : {}),
         });
         const query = harness.getLastCreateQueryInput()!;
+        assert.equal(query.options.model, apiId);
         const first = readFirstPromptMessage(query);
         const send = provider.sendTurn(
-          { ...assignedPrompt, threadId, modelSelection: assignedSession.modelSelection },
-          { requiredModel: opus, phaseAuthorized: Effect.succeed(true) },
+          { ...assignedPrompt, threadId, modelSelection },
+          { requiredModel, phaseAuthorized: Effect.succeed(true) },
         );
-        if (scenario === "late refusal") {
+        if (
+          scenario === "late refusal" ||
+          scenario === "unknown date" ||
+          scenario === "unknown date echo" ||
+          scenario === "suffix mismatch"
+        ) {
           const failure = yield* Effect.flip(send);
           assert.instanceOf(failure, ProviderValidationError);
           assert.equal(failure.modelRefusedBeforeSend, true);
+          assert.include(failure.issue, scenario === "late refusal" ? unknownDate : reported);
           yield* provider.sendTurn({ ...assignedPrompt, threadId, input: "ordinary" });
           assert.deepEqual((yield* Effect.promise(() => first))?.message.content, [
             { type: "text", text: "ordinary" },
@@ -454,14 +545,16 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(String(message?.uuid), String(turn.turnId));
         assert.equal(
           message?.session_id,
-          scenario === "Office-2" ? CLAUDE_ORIGINAL_SESSION_ID : query.options.sessionId,
+          scenario === "Office-2" || scenario === "future alias"
+            ? CLAUDE_ORIGINAL_SESSION_ID
+            : query.options.sessionId,
         );
         assert.equal(reads, 3);
         // A clarification has an independent target even if the model matches.
         const answer = readFirstPromptText(query);
         const steered = yield* provider.sendTurn(
           { ...assignedPrompt, threadId, input: "answer" },
-          { expectedTurnId: turn.turnId, requiredModel: opus },
+          { expectedTurnId: turn.turnId, requiredModel },
         );
         assert.equal(steered.turnId, turn.turnId);
         assert.equal(yield* Effect.promise(() => answer), "answer");
@@ -469,88 +562,104 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
-  it.effect.each(["match", "wrong model", "wrong session", "missing"] as const)(
-    "checks assigned Claude output after SDK handoff: %s",
-    (scenario) => {
-      const harness = makeHarness();
-      return Effect.gen(function* () {
-        const adapter = yield* ClaudeAdapter;
-        const events = yield* Stream.takeUntil(
-          adapter.streamEvents,
-          (event) => event.type === "turn.completed",
-        ).pipe(Stream.runCollect, Effect.forkChild);
-        harness.query.initializationResult = async () => ({
-          account: { apiProvider: "firstParty" },
-        });
-        harness.query.getContextUsage = async ({ detail }) => {
-          assert.equal(detail, "summary");
-          return { model: opus };
-        };
-        yield* adapter.startSession(assignedSession);
-        const query = harness.getLastCreateQueryInput()!;
-        assert.equal(query.options.model, opus);
-        assert.equal(query.options.fallbackModel, undefined);
-        const session = query.options.sessionId;
-        assert.ok(session);
-        const confirmation = yield* adapter.confirmedModel!(THREAD_ID);
-        assert.ok(typeof confirmation === "object");
-        assert.equal(confirmation.model, opus);
-        const iterator = query.prompt[Symbol.asyncIterator]();
-        const first = iterator.next();
-        const turn = yield* adapter.sendTurn(
-          assignedPrompt,
-          Effect.sync(confirmation.isCurrent),
-          opus,
-        );
-        const sent = yield* Effect.promise(() => first);
-        assert.equal(sent.value.session_id, session);
-        assert.equal(sent.value.uuid, turn.turnId);
-        const next = iterator.next();
-        const steer = yield* adapter.sendTurn(
-          { ...assignedPrompt, input: "steer" },
-          Effect.succeed(true),
-          opus,
-        );
-        assert.equal(steer.turnId, turn.turnId);
-        assert.equal((yield* Effect.promise(() => next)).value.session_id, session);
-        if (scenario !== "missing")
-          harness.query.emit({
-            type: "assistant",
-            session_id: scenario === "wrong session" ? "other" : session,
-            uuid: "response",
-            parent_tool_use_id: null,
-            message: {
-              id: "answer",
-              model: scenario === "wrong model" ? "other" : opus,
-              content: [{ type: "text", text: "answer" }],
-            },
-          } as unknown as SDKMessage);
+  it.effect.each([
+    "match",
+    "future",
+    "known date",
+    "wrong model",
+    "wrong session",
+    "missing",
+  ] as const)("checks assigned Claude output after SDK handoff: %s", (scenario) => {
+    const harness = makeHarness({ catalog: assignmentCatalog });
+    const selected =
+      scenario === "future" ? future : scenario === "known date" ? "claude-haiku-4-5" : opus;
+    const valid = scenario === "match" || scenario === "future" || scenario === "known date";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events = yield* Stream.takeUntil(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runCollect, Effect.forkChild);
+      harness.query.initializationResult = async () => ({
+        account: { apiProvider: "firstParty" },
+      });
+      harness.query.getContextUsage = async ({ detail }) => {
+        assert.equal(detail, "summary");
+        return { model: selected };
+      };
+      yield* adapter.startSession({
+        ...assignedSession,
+        modelSelection: createModelSelection(assignedSession.modelSelection.instanceId, selected),
+      });
+      const query = harness.getLastCreateQueryInput()!;
+      assert.equal(query.options.model, selected);
+      assert.equal(query.options.fallbackModel, undefined);
+      const session = query.options.sessionId;
+      assert.ok(session);
+      const confirmation = yield* adapter.confirmedModel!(THREAD_ID);
+      assert.ok(typeof confirmation === "object");
+      assert.equal(confirmation.model, selected);
+      const iterator = query.prompt[Symbol.asyncIterator]();
+      const first = iterator.next();
+      const turn = yield* adapter.sendTurn(
+        assignedPrompt,
+        Effect.sync(confirmation.isCurrent),
+        selected,
+      );
+      const sent = yield* Effect.promise(() => first);
+      assert.equal(sent.value.session_id, session);
+      assert.equal(sent.value.uuid, turn.turnId);
+      const next = iterator.next();
+      const steer = yield* adapter.sendTurn(
+        { ...assignedPrompt, input: "steer" },
+        Effect.succeed(true),
+        selected,
+      );
+      assert.equal(steer.turnId, turn.turnId);
+      assert.equal((yield* Effect.promise(() => next)).value.session_id, session);
+      if (scenario !== "missing")
         harness.query.emit({
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          session_id: session,
-          uuid: "end",
+          type: "assistant",
+          session_id: scenario === "wrong session" ? "other" : session,
+          uuid: "response",
+          parent_tool_use_id: null,
+          message: {
+            id: "answer",
+            model:
+              scenario === "wrong model"
+                ? unknownDate
+                : scenario === "known date"
+                  ? dated
+                  : selected,
+            content: [{ type: "text", text: "answer" }],
+          },
         } as unknown as SDKMessage);
-        const all = Array.from(yield* Fiber.join(events));
-        assert.equal(all.filter((event) => event.type === "turn.started").length, 1);
-        const end = all.find((event) => event.type === "turn.completed");
-        assert.equal(end?.payload.state, scenario === "match" ? "completed" : "failed");
-        const cursor = (yield* adapter.listSessions())[0]?.resumeCursor as {
-          resume?: string;
-          resumeSessionAt?: string;
-        };
-        assert.equal(cursor.resume, session);
-        assert.equal(cursor.resumeSessionAt, scenario === "match" ? "response" : undefined);
-        assert.isFalse(
-          all.some(
-            (event) => event.type === "thread.started" && event.payload.providerThreadId === "other",
-          ),
-        );
-        assert.equal(confirmation.isCurrent(), false);
-      }).pipe(Effect.provide(harness.layer));
-    },
-  );
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: session,
+        uuid: "end",
+      } as unknown as SDKMessage);
+      const all = Array.from(yield* Fiber.join(events));
+      assert.equal(all.filter((event) => event.type === "turn.started").length, 1);
+      const end = all.find((event) => event.type === "turn.completed");
+      assert.equal(end?.payload.state, valid ? "completed" : "failed");
+      if (scenario === "wrong model") assert.include(end?.payload.errorMessage ?? "", unknownDate);
+      const cursor = (yield* adapter.listSessions())[0]?.resumeCursor as {
+        resume?: string;
+        resumeSessionAt?: string;
+      };
+      assert.equal(cursor.resume, session);
+      assert.equal(cursor.resumeSessionAt, valid ? "response" : undefined);
+      assert.isFalse(
+        all.some(
+          (event) => event.type === "thread.started" && event.payload.providerThreadId === "other",
+        ),
+      );
+      assert.equal(confirmation.isCurrent(), false);
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect.each([
     "unknown provider",
@@ -8942,73 +9051,76 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
-  it.effect("does not retain raw SDK payloads in readThread turns across multi-turn sessions", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: ProviderDriverKind.make("claudeAgent"),
-        runtimeMode: "full-access",
-      });
-
-      const largePayload = "A".repeat(40_000);
-      for (let index = 0; index < 3; index += 1) {
-        const completedFiber = yield* Stream.runHead(
-          Stream.filter(adapter.streamEvents, (event) => event.type === "turn.completed"),
-        ).pipe(Effect.forkChild);
-
-        yield* adapter.sendTurn({
-          threadId: session.threadId,
-          input: `turn-${index}`,
-          attachments: [],
+  it.effect(
+    "does not retain raw SDK payloads in readThread turns across multi-turn sessions",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
         });
 
-        harness.query.emit({
-          type: "user",
-          session_id: "sdk-session-mem",
-          uuid: `user-msg-${index}`,
-          message: { role: "user", content: largePayload },
-        } as unknown as SDKMessage);
+        const largePayload = "A".repeat(40_000);
+        for (let index = 0; index < 3; index += 1) {
+          const completedFiber = yield* Stream.runHead(
+            Stream.filter(adapter.streamEvents, (event) => event.type === "turn.completed"),
+          ).pipe(Effect.forkChild);
 
-        harness.query.emit({
-          type: "assistant",
-          session_id: "sdk-session-mem",
-          uuid: `assistant-msg-${index}`,
-          parent_tool_use_id: null,
-          message: {
-            id: `msg-${index}`,
-            type: "message",
-            role: "assistant",
-            model: "claude-sonnet-4-5",
-            content: [{ type: "text", text: largePayload }],
-            stop_reason: "end_turn",
-            stop_sequence: null,
-            usage: {},
-          },
-        } as unknown as SDKMessage);
+          yield* adapter.sendTurn({
+            threadId: session.threadId,
+            input: `turn-${index}`,
+            attachments: [],
+          });
 
-        harness.query.emit({
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          errors: [],
-          session_id: "sdk-session-mem",
-          uuid: `result-${index}`,
-        } as unknown as SDKMessage);
+          harness.query.emit({
+            type: "user",
+            session_id: "sdk-session-mem",
+            uuid: `user-msg-${index}`,
+            message: { role: "user", content: largePayload },
+          } as unknown as SDKMessage);
 
-        yield* Fiber.join(completedFiber);
-      }
+          harness.query.emit({
+            type: "assistant",
+            session_id: "sdk-session-mem",
+            uuid: `assistant-msg-${index}`,
+            parent_tool_use_id: null,
+            message: {
+              id: `msg-${index}`,
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-5",
+              content: [{ type: "text", text: largePayload }],
+              stop_reason: "end_turn",
+              stop_sequence: null,
+              usage: {},
+            },
+          } as unknown as SDKMessage);
 
-      const snapshot = yield* adapter.readThread(session.threadId);
-      assert.equal(snapshot.turns.length, 3);
-      assert.deepEqual(
-        snapshot.turns.map((turn) => turn.items),
-        [[], [], []],
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: "sdk-session-mem",
+            uuid: `result-${index}`,
+          } as unknown as SDKMessage);
+
+          yield* Fiber.join(completedFiber);
+        }
+
+        const snapshot = yield* adapter.readThread(session.threadId);
+        assert.equal(snapshot.turns.length, 3);
+        assert.deepEqual(
+          snapshot.turns.map((turn) => turn.items),
+          [[], [], []],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
       );
-    }).pipe(
-      Effect.provideService(Random.Random, makeDeterministicRandomService()),
-      Effect.provide(harness.layer),
-    );
-  });
+    },
+  );
 });

@@ -1410,6 +1410,104 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     }),
   );
 
+  it.effect("refuses an assigned Cursor prompt stopped during final authorization", () =>
+    Effect.gen(function* () {
+      const model = "gpt-9.9";
+      const adapter = yield* CursorAdapter;
+      const settings = yield* ServerSettingsService;
+      const threadId = ThreadId.make("cursor-verified");
+      const cwd = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cursor-assignment-")),
+      );
+      const log = NodePath.join(cwd, "requests.ndjson");
+      const binaryPath = yield* Effect.promise(() =>
+        makeProbeWrapper(log, NodePath.join(cwd, "argv.txt"), { CP_ACP_FUTURE_CURSOR: "1" }),
+      );
+      yield* settings.updateSettings({ providers: { cursor: { binaryPath } } });
+      const modelSelection = createModelSelection(ProviderInstanceId.make("cursor"), model, [
+        { id: "reasoning", value: "high" },
+      ]);
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access", modelSelection });
+      const input = { threadId, input: "assigned", modelSelection };
+      const checking = yield* Deferred.make<void>();
+      let checks = 0;
+      const authorize = Effect.gen(function* () {
+        // The adapter and ACP permit checks precede the final request check.
+        if (++checks < 3) return true;
+        yield* Deferred.succeed(checking, undefined);
+        return yield* Effect.never;
+      });
+      const sending = yield* adapter
+        .sendTurn(input, authorize, model)
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(checking);
+      yield* adapter.interruptTurn(threadId);
+      const outcome = yield* Fiber.join(sending);
+      const requests = yield* Effect.promise(() => readJsonLines(log));
+      assert.lengthOf(
+        requests.filter((entry) => entry.method === "session/prompt"),
+        0,
+      );
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure")
+        assert.include(outcome.failure, { modelRefusedBeforeSend: true });
+      assert.isEmpty((yield* adapter.readThread(threadId)).turns);
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+
+  it.effect.each(["gpt-5.4", "gpt-9.9"])(
+    "checks assigned Cursor effort and authority at native dispatch for %s",
+    (model) =>
+      Effect.gen(function* () {
+        const adapter = yield* CursorAdapter;
+        const settings = yield* ServerSettingsService;
+        const threadId = ThreadId.make("cursor-verified");
+        const cwd = yield* Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cursor-assignment-")),
+        );
+        const log = NodePath.join(cwd, "requests.ndjson");
+        const binaryPath = yield* Effect.promise(() =>
+          makeProbeWrapper(log, NodePath.join(cwd, "argv.txt"), { CP_ACP_FUTURE_CURSOR: "1" }),
+        );
+        yield* settings.updateSettings({ providers: { cursor: { binaryPath } } });
+        const modelSelection = createModelSelection(ProviderInstanceId.make("cursor"), model, [
+          { id: "reasoning", value: "high" },
+        ]);
+        yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access", modelSelection });
+        const input = { threadId, input: "assigned", modelSelection };
+        let checks = 0;
+        const stopped = yield* Effect.flip(
+          adapter.sendTurn(
+            input,
+            Effect.sync(() => ++checks < 3),
+            model,
+          ),
+        );
+        assert.match(stopped.message, /authority/);
+        const wrong = yield* Effect.flip(
+          adapter.sendTurn(
+            {
+              ...input,
+              modelSelection: {
+                ...modelSelection,
+                options: [{ id: "reasoning", value: "unknown" }],
+              },
+            },
+            Effect.succeed(true),
+            model,
+          ),
+        );
+        assert.match(wrong.message, /effort/);
+        yield* adapter.sendTurn(input, Effect.succeed(true), model);
+        yield* adapter.stopSession(threadId);
+        const requests = yield* Effect.promise(() => readJsonLines(log));
+        assert.lengthOf(
+          requests.filter((entry) => entry.method === "session/prompt"),
+          1,
+        );
+      }),
+  );
   it.effect("switches model in-session via session/set_config_option", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;

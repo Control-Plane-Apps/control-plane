@@ -1,4 +1,5 @@
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   ApprovalRequestId,
   EventId,
   ProviderDriverKind,
@@ -102,6 +103,7 @@ type Runtime = Pick<
   | "handleWriteTextFile"
   | "start"
   | "setMode"
+  | "verifyAssignedModel"
   | "setModel"
   | "getConfigOptions"
   | "getEvents"
@@ -251,6 +253,7 @@ interface SessionContext {
       >
     | undefined;
   generation: number;
+  interrupts: number;
   stopped: boolean;
   closed: boolean;
   /**
@@ -956,7 +959,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 scope: sessionScope,
                 runtime,
                 promptLock: yield* Semaphore.make(1),
-                stopLock: yield* (options.makeStopLock ?? Semaphore.make(1)),
+                stopLock: yield* options.makeStopLock ?? Semaphore.make(1),
                 commandLock: yield* Semaphore.make(1),
                 approvals: new Map(),
                 questions: new Map(),
@@ -968,6 +971,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 promptFiber: undefined,
                 projectBlockSent: false,
                 generation: 0,
+                interrupts: 0,
                 stopped: false,
                 closed: false,
                 disconnected: false,
@@ -1060,7 +1064,18 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     );
 
   const traceTurn = Effect.fn("AntigravityAdapter.runTurn");
-  const runTurn: Adapter["sendTurn"] = traceTurn(function* (input, beforeDispatch) {
+  const runTurn: Adapter["sendTurn"] = traceTurn(function* (input, beforeDispatch, requiredModel) {
+    const refused = (reason: string) =>
+      new ProviderAdapterValidationError({
+        provider: PROVIDER,
+        operation: "sendTurn",
+        modelRefusedBeforeSend: true,
+        issue: `Assignment requires ${requiredModel}. Antigravity ${reason}. No work was sent.`,
+      });
+    const owner = sessions.get(input.threadId);
+    const generation = owner?.generation;
+    const interrupts = owner?.interrupts;
+    let modelRefusal: ProviderAdapterValidationError | undefined;
     const requireAuthorization = (allowed: boolean) =>
       allowed
         ? Effect.void
@@ -1072,6 +1087,21 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             }),
           );
     if (beforeDispatch) yield* requireAuthorization(yield* beforeDispatch);
+    if (
+      requiredModel !== undefined &&
+      (!owner ||
+        owner.stopped ||
+        owner !== sessions.get(input.threadId) ||
+        owner.generation !== generation ||
+        owner.session.providerInstanceId !== options.instanceId ||
+        requiredModel === ANTIGRAVITY_DEFAULT_MODEL ||
+        !requiredModel.trim() ||
+        (input.modelSelection &&
+          (input.modelSelection.model !== requiredModel ||
+            input.modelSelection.instanceId !== options.instanceId ||
+            input.modelSelection.options?.length)))
+    )
+      return yield* refused("cannot verify this session or selection");
     const context = yield* requireSession(input.threadId);
     if (input.modelSelection && input.modelSelection.instanceId !== options.instanceId) {
       return yield* new ProviderAdapterValidationError({
@@ -1090,6 +1120,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       Effect.mapError((cause) => mapAntigravityError(input.threadId, "session/prompt", cause)),
     );
     let intent: TurnIntent | undefined;
+    let admitted = requiredModel === undefined;
     // The caller holds promptLock while it changes or settles the active turn.
     const finishTurn = (turn: TurnIntent, payload: TurnCompletedPayload) =>
       Effect.gen(function* () {
@@ -1116,6 +1147,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             ? { lastError: payload.errorMessage }
             : { lastError: undefined }),
         };
+        if (!admitted) return;
         yield* emit({
           type: "turn.completed",
           ...(yield* stamp),
@@ -1129,6 +1161,13 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     return yield* Effect.gen(function* () {
       const launch = yield* context.promptLock.withPermit(
         Effect.gen(function* () {
+          if (
+            requiredModel !== undefined &&
+            (sessions.get(input.threadId) !== context ||
+              context.stopped ||
+              context.generation !== generation)
+          )
+            return yield* refused("session changed");
           yield* requireSession(input.threadId);
           const requestedModel = input.modelSelection?.model ?? context.session.model;
           const configOptions = yield* context.runtime.getConfigOptions;
@@ -1138,6 +1177,14 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             defaultModel: yield* options.defaultModel ?? Effect.succeed(undefined),
           });
           const availableModels = antigravityModelOptions(configOptions);
+          if (
+            requiredModel !== undefined &&
+            (model !== requiredModel ||
+              requestedModel !== requiredModel ||
+              !availableModels.some((option) => option.value === requiredModel) ||
+              !context.runtime.verifyAssignedModel)
+          )
+            return yield* refused("cannot select the exact model");
           if (model && !availableModels.some((option) => option.value === model)) {
             return yield* EffectAcpErrors.AcpRequestError.invalidParams(
               `Antigravity model '${model}' is unavailable for this Google account. Select an available model.`,
@@ -1148,27 +1195,36 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           const turn: TurnIntent = { turnId, generation: ++context.generation, settled: false };
           intent = turn;
           context.activeTurnId = turnId;
-          if (!steering) {
-            yield* emit({
-              type: "turn.started",
-              ...(yield* stamp),
-              provider: PROVIDER,
-              threadId: input.threadId,
-              turnId,
-              payload: model ? { model } : {},
-            });
-          }
+          const started = emit({
+            type: "turn.started",
+            ...(yield* stamp),
+            provider: PROVIDER,
+            threadId: input.threadId,
+            turnId,
+            payload: model ? { model } : {},
+          });
+          if (!steering && admitted) yield* started;
           if (context.promptFiber) {
             // Guard only: the turn queue keeps a second prompt from starting
             // while one runs. Never cancel it to make room, let it finish.
             yield* Fiber.await(context.promptFiber);
           }
-          yield* applyAntigravityAcpModelSelection({
-            runtime: context.runtime,
-            model,
-            mapError: (cause) => cause,
-          });
+          if (requiredModel === undefined)
+            yield* applyAntigravityAcpModelSelection({
+              runtime: context.runtime,
+              model,
+              mapError: (cause) => cause,
+            });
           yield* context.runtime.setMode(antigravityPermissionMode(context.session.runtimeMode));
+          const verify = context.runtime.verifyAssignedModel;
+          const evidence =
+            requiredModel !== undefined && verify
+              ? yield* verify(context.nativeSessionId, requiredModel).pipe(
+                  Effect.mapError(() => refused("could not read the active model from ACP")),
+                )
+              : undefined;
+          if (requiredModel !== undefined && (!evidence || !(yield* evidence)))
+            return yield* refused("did not confirm the exact active model");
           context.session = {
             ...context.session,
             status: "running",
@@ -1177,13 +1233,14 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             updatedAt: yield* nowIso,
           };
           const dispatched = yield* Deferred.make<void>();
-          const pending = beforeDispatch
+          const authority = beforeDispatch ?? (evidence ? Effect.succeed(true) : undefined);
+          const pending = authority
             ? { interrupt: yield* Deferred.make<void>(), dispatched }
             : undefined;
           if (pending) context.pendingDispatch = pending;
           const authorize =
-            beforeDispatch && pending
-              ? Effect.raceFirst(beforeDispatch, Deferred.await(pending.interrupt)).pipe(
+            authority && pending
+              ? Effect.raceFirst(authority, Deferred.await(pending.interrupt)).pipe(
                   Effect.flatMap((allowed) =>
                     requireAuthorization(
                       allowed === true &&
@@ -1213,9 +1270,39 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               },
               {
                 dispatched,
+                ...(evidence
+                  ? {
+                      onDispatch: Effect.gen(function* () {
+                        admitted = true;
+                        if (!steering) yield* started;
+                      }),
+                    }
+                  : {}),
                 ...(authorize
                   ? {
                       checkDispatch: authorize.pipe(
+                        Effect.andThen(
+                          Effect.gen(function* () {
+                            if (
+                              evidence &&
+                              (!(yield* evidence) ||
+                                sessions.get(input.threadId) !== context ||
+                                context.interrupts !== interrupts ||
+                                context.generation !== turn.generation ||
+                                context.activeTurnId !== turnId ||
+                                context.stopped ||
+                                context.closed ||
+                                context.disconnected)
+                            ) {
+                              modelRefusal = refused("lost active session model confirmation");
+                              return yield* new ProviderAdapterRequestError({
+                                provider: PROVIDER,
+                                method: "session/prompt",
+                                detail: modelRefusal.issue,
+                              });
+                            }
+                          }),
+                        ),
                         Effect.mapError((error) =>
                           EffectAcpErrors.AcpRequestError.invalidRequest(error.detail),
                         ),
@@ -1250,6 +1337,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               }),
             ),
           );
+          if (requiredModel !== undefined && !(yield* Deferred.isDone(dispatched)))
+            return yield* refused("was stopped before dispatch");
           if (yield* Deferred.isDone(dispatched)) context.projectBlockSent = true;
           return { turn, fiber };
         }),
@@ -1282,8 +1371,12 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           ? (options.onAuthRequired ?? Effect.void)
           : Effect.void,
       ),
-      Effect.mapError((cause) =>
-        isAcpError(cause) ? mapAntigravityError(input.threadId, "session/prompt", cause) : cause,
+      Effect.mapError(
+        (cause) =>
+          modelRefusal ??
+          (isAcpError(cause)
+            ? mapAntigravityError(input.threadId, "session/prompt", cause)
+            : cause),
       ),
       Effect.tapError((cause) =>
         Effect.suspend(() =>
@@ -1314,13 +1407,39 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   // A message during a running turn waits for that turn to settle, then starts
   // its own. Cancelling to steer lost the turn's work whenever Antigravity was
   // slow to confirm the cancel (the process was then stopped).
-  const sendTurn: Adapter["sendTurn"] = (input, beforeDispatch) =>
-    withTurnQueue(input.threadId, runTurn(input, beforeDispatch));
+  const sendTurn: Adapter["sendTurn"] = (input, beforeDispatch, requiredModel) => {
+    const owner = sessions.get(input.threadId);
+    const generation = owner?.generation;
+    const interrupts = owner?.interrupts;
+    return withTurnQueue(
+      input.threadId,
+      Effect.suspend(() => {
+        if (
+          requiredModel !== undefined &&
+          (!owner ||
+            sessions.get(input.threadId) !== owner ||
+            owner.interrupts !== interrupts ||
+            owner.generation !== generation)
+        )
+          return Effect.fail(
+            new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "sendTurn",
+              modelRefusedBeforeSend: true,
+              issue:
+                "Antigravity session changed while waiting for assignment delivery. No work was sent.",
+            }),
+          );
+        return runTurn(input, beforeDispatch, requiredModel);
+      }),
+    );
+  };
 
   const interruptTurn: Adapter["interruptTurn"] = (threadId) =>
     Effect.gen(function* () {
       const context = yield* requireSession(threadId);
       // The send owns promptLock until dispatch. Wake its guard before waiting for that lock.
+      context.interrupts++;
       const pending = context.pendingDispatch;
       const generation = context.generation;
       if (pending) yield* Deferred.succeed(pending.interrupt, undefined);
@@ -1425,6 +1544,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
 
   return {
     provider: PROVIDER,
+    verifiesAssignedModelAtDispatch: options.instanceId,
     capabilities: { sessionModelSwitch: "in-session", supportsConversationRollback: false },
     compaction: { type: "slash-command", command: "/compact" },
     startSession,

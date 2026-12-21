@@ -131,6 +131,9 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly listSessions: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
 
+  /** This instance verifies the assignment inside its serialized sendTurn, through native dispatch. */
+  readonly verifiesAssignedModelAtDispatch?: ProviderInstanceId;
+
   /** Only a live provider acknowledgement qualifies. Never echo the requested selection. */
   readonly confirmedModel?: (threadId: ThreadId) => Effect.Effect<
     | string
@@ -138,8 +141,10 @@ export interface ProviderAdapterShape<TError> {
         readonly model: string;
         readonly instanceId: ProviderInstanceId;
         readonly isCurrent: () => boolean;
+        readonly acceptsSelection?: (value: string) => boolean;
       }
-    | undefined
+    | undefined,
+    TError
   >;
 
   /**

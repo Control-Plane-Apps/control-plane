@@ -160,12 +160,14 @@ function configOptions(): ReadonlyArray<AcpSchema.SessionConfigOption> {
           { value: "default", name: "Auto" },
           { value: "composer-2", name: "Composer 2" },
           { value: "gpt-5.4", name: "GPT-5.4" },
+          ...(process.env.CP_ACP_FUTURE_CURSOR ? [{ value: "gpt-9.9", name: "Future" }] : []),
           { value: "claude-opus-4-6", name: "Opus 4.6" },
         ],
       },
     ];
 
     switch (currentModelId) {
+      case "gpt-9.9":
       case "gpt-5.4":
         return [
           ...baseOptions,
@@ -296,6 +298,13 @@ function availableModels(): ReadonlyArray<{
 }
 
 const antigravityModels = [
+  ...(process.env.CP_ACP_NEON_FIXTURE
+    ? [
+        { modelId: "gemini-4-neon-high", name: "Neon High" },
+        { modelId: "gemini-4-neon-low", name: "Neon Low" },
+        { modelId: "gemini-9-neon-high", name: "Future Neon" },
+      ]
+    : []),
   { modelId: "gemini-test-low", name: "Gemini Test Low" },
   { modelId: "gemini-test-high", name: "Gemini Test High" },
 ] satisfies ReadonlyArray<AcpSchema.ModelInfo>;
@@ -569,7 +578,9 @@ const program = Effect.gen(function* () {
         currentModeId = request.value;
       }
       if (request.configId === "model" && typeof request.value === "string") {
-        currentModelId = request.value;
+        currentModelId =
+          process.env.CP_ACP_NEON_FIXTURE === "mismatch" ? "gemini-4-neon-low" : request.value;
+        if (process.env.CP_ACP_NEON_FIXTURE === "missing") return { configOptions: [] };
       }
       if (request.configId === "reasoning" && typeof request.value === "string") {
         currentReasoning = request.value;

@@ -40,6 +40,7 @@ const makeThread = (
   activeTurnId: TurnId | null = null,
   archivedAt: string | null = null,
   deletedAt: string | null = null,
+  providerName: "codex" | "antigravity" = "codex",
 ) => ({
   id: ThreadId.make(id),
   createdAt: updatedAt,
@@ -49,8 +50,8 @@ const makeThread = (
   session: {
     threadId: ThreadId.make(id),
     status,
-    providerName: "codex" as const,
-    providerInstanceId,
+    providerName,
+    providerInstanceId: ProviderInstanceId.make(providerName),
     runtimeMode: "full-access" as const,
     activeTurnId,
     lastError: null,
@@ -1031,6 +1032,7 @@ it.effect("settles failed opt-in recovery without retrying the provider turn", (
 
 for (const scenario of [
   "assigned restart",
+  "assigned Neon restart",
   "broken assignment lineage",
   "concurrent",
   "lost response",
@@ -1042,21 +1044,33 @@ for (const scenario of [
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const previous = TurnId.make("previous");
-      const thread = makeThread("restart", "running", previous);
+      const neon = scenario === "assigned Neon restart";
+      const thread = makeThread(
+        "restart",
+        "running",
+        previous,
+        null,
+        null,
+        neon ? "antigravity" : "codex",
+      );
       const recovering = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
       const attempted = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const cleared = yield* Deferred.make<void>();
       let sends = 0;
+      const requiredModel = neon ? "gemini-4-neon-high" : "claude-opus-5-6";
       let binding: ProviderSessionDirectory.ProviderRuntimeBinding = {
         threadId: thread.id,
-        provider: ProviderDriverKind.make("codex"),
-        providerInstanceId,
+        provider: ProviderDriverKind.make(thread.session.providerName),
+        providerInstanceId: thread.session.providerInstanceId,
         status: "running",
-        resumeCursor: { threadId: thread.id },
+        resumeCursor: neon
+          ? { schemaVersion: 1, sessionId: "native-neon" }
+          : { threadId: thread.id },
         runtimePayload: { activeTurnId: previous },
       };
-      const assigned = scenario === "assigned restart" || scenario === "broken assignment lineage";
+      const assigned =
+        neon || scenario === "assigned restart" || scenario === "broken assignment lineage";
       if (assigned) {
         yield* sql`INSERT INTO projection_threads
           (thread_id,project_id,title,model_selection_json,runtime_mode,created_at,updated_at)
@@ -1064,7 +1078,7 @@ for (const scenario of [
         yield* sql`INSERT INTO projection_thread_messages
           (message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
           VALUES ('cp-agent-message:work',${thread.id},'user','work',0,${updatedAt},${updatedAt},
-            '{"kind":"agent","requiredModel":"claude-opus-5-6"}')`;
+            json_object('kind','agent','requiredModel',${requiredModel}))`;
         yield* sql`INSERT INTO projection_turns
           (thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
           VALUES (${thread.id},'root','cp-agent-message:work','interrupted',${updatedAt},'[]'),
@@ -1074,7 +1088,7 @@ for (const scenario of [
           VALUES (1,'start','thread',${thread.id},1,'thread.turn-start-requested',${updatedAt},
             'client','{"messageId":"cp-agent-message:work"}','{}')`;
         yield* sql`INSERT INTO provider_restart_attempts VALUES (${thread.id},${updatedAt},'root')`;
-        if (scenario === "assigned restart")
+        if (neon || scenario === "assigned restart")
           yield* sql`INSERT INTO provider_restart_lineage VALUES (${thread.id},${updatedAt},'root',${previous})`;
       }
       let guard: Parameters<ProviderService.ProviderService["Service"]["sendTurn"]>[1];
@@ -1088,11 +1102,12 @@ for (const scenario of [
             Effect.withFiber((fiber) => Deferred.succeed(recovering, fiber)).pipe(
               Effect.as({
                 sessionModelSwitch: "in-session" as const,
-                promptlessTurnContinuation: true,
+                promptlessTurnContinuation: !neon,
               }),
             ),
           sendTurn: (input, options) =>
             Effect.gen(function* () {
+              if (neon) assert.isTrue(Boolean(input.input) && !input.continuation);
               guard = options;
               sends++;
               yield* Deferred.succeed(attempted, undefined);
@@ -1124,9 +1139,9 @@ for (const scenario of [
       if (assigned) {
         yield* run;
         const fiber = yield* Deferred.await(recovering);
-        if (scenario === "assigned restart") {
+        if (neon || scenario === "assigned restart") {
           yield* Deferred.await(attempted);
-          assert.equal(guard?.requiredModel, "claude-opus-5-6");
+          assert.equal(guard?.requiredModel, requiredModel);
           assert.ok(guard?.phaseAuthorized);
           assert.isTrue(yield* guard.phaseAuthorized);
           yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id=${thread.id}`;

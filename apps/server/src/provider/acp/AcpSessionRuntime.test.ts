@@ -138,3 +138,35 @@ for (const boundary of ["final guard", "in flight"] as const) {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 }
+
+it.effect.each(["exact", "mismatch", "missing"] as const)(
+  "uses fresh native Neon model state on %s readback",
+  (scenario) =>
+    Effect.gen(function* () {
+      const runtime = yield* AcpSessionRuntime.make({
+        spawn: {
+          command: process.execPath,
+          args: [mockAgent],
+          env: { CP_ACP_ANTIGRAVITY: "1", CP_ACP_NEON_FIXTURE: scenario },
+          extendEnv: false,
+        },
+        cwd: process.cwd(),
+        clientInfo: { name: "cp-test", version: "0.0.0" },
+        authMethodId: "oauth-personal",
+      });
+      const { sessionId } = yield* runtime.start();
+      const verify = runtime.verifyAssignedModel;
+      if (!verify) return yield* Effect.die("Missing assigned model verification");
+      const high = "gemini-4-neon-high";
+      expect(yield* yield* verify("other-session", high)).toBe(false);
+      const proof = yield* verify(sessionId, high);
+      expect(yield* proof).toBe(scenario === "exact");
+      if (scenario === "exact") {
+        const low = yield* verify(sessionId, "gemini-4-neon-low");
+        expect(yield* low).toBe(true);
+        expect(yield* proof).toBe(false);
+        expect(yield* yield* verify(sessionId, high)).toBe(true);
+        expect(yield* proof).toBe(false);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
