@@ -1,5 +1,6 @@
 import {
   isCoordinatorPulse,
+  pulseSourceKeys,
   type PulseSelection,
   visibleCoordinatorItem,
 } from "@t3tools/client-runtime/state/coordinatorPulse";
@@ -302,10 +303,13 @@ export function quietMobileUpdates(state: QuietThreadState) {
   for (const version of snapshots) {
     for (const item of version.items) {
       if (!isCoordinatorPulse(item) || !visible(item)) continue;
-      const id = "quiet:" + item.id + ":" + item.updatedAt;
-      if (seen.has(id) || item.text === lastPublication) continue;
-      seen.add(id);
-      lastPublication = item.text;
+      const publication = JSON.stringify([item.projectId, item.text, pulseSourceKeys(item)]);
+      const event = item.updatedAt + publication;
+      if (seen.has(event)) continue;
+      seen.add(event);
+      if (publication === lastPublication) continue;
+      lastPublication = publication;
+      const id = "quiet:" + item.id + ":" + version.revision;
       const line = quietLine({
         ...state,
         items: [item],

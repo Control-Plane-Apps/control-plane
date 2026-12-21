@@ -1,4 +1,7 @@
-import { visibleCoordinatorItem } from "@t3tools/client-runtime/state/coordinatorPulse";
+import {
+  pulseSourceKeys,
+  visibleCoordinatorItem,
+} from "@t3tools/client-runtime/state/coordinatorPulse";
 import { quietAssignmentState, quietAssistantState } from "@t3tools/contracts";
 import type {
   QuietProgress,
@@ -31,6 +34,7 @@ export function itemValue(item: QuietSummaryItem) {
     item.waitingOn,
     item.url,
     item.answerMessageId,
+    pulseSourceKeys(item),
   ]);
 }
 

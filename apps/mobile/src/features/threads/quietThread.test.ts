@@ -706,3 +706,41 @@ it("folds an earlier board hold into its bullet without losing same-time overflo
   );
   expect(view.updates.tail).toHaveLength(2);
 });
+
+it("keeps identical progress from different sources replyable after reload", () => {
+  const publication = (revision: number, id: string, statusId: string, updatedAt = at) => ({
+    revision,
+    updatedAt,
+    decisions: [],
+    items: [
+      {
+        id: "agent:pulse",
+        statusId: "agent:pulse",
+        projectId: "p",
+        kind: "progress",
+        updatedAt,
+        text: "• Checks passed. Review is next.",
+        pulseSources: [{ id, statusId }],
+      },
+    ],
+  });
+  const first = publication(1, "runner", "web");
+  const second = publication(2, "runner", "mobile");
+  const third = publication(3, "reviewer", "mobile", "2026-12-20T00:00:00Z");
+  const duplicate = publication(4, "reviewer", "mobile", "2026-12-20T00:01:00Z");
+  const current = {
+    ...state,
+    ...duplicate,
+    history: [first, second, second, third],
+    activity: [],
+    activeCount: 0,
+  };
+  for (const snapshot of [current, structuredClone(current)]) {
+    const rows = quietMobileHistory(snapshot, [], []).updates.tail;
+    const selections = rows.map((row) => row.reply);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(3);
+    expect(selections).toEqual(
+      [first, second, third].map((row) => ({ revision: row.revision, item: row.items[0] })),
+    );
+  }
+});
