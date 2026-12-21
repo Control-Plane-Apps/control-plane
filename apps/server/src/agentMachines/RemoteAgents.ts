@@ -979,6 +979,11 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(storeFailed));
         return;
       }
+      // Direct sends have a single opaque suffix. Queued peer, reply and child
+      // deliveries share the prefix but carry additional route segments.
+      const prefix = REMOTE_SEND_PREFIX + record.threadId + ":";
+      const direct =
+        input.messageId.startsWith(prefix) && /^[^:]+$/.test(input.messageId.slice(prefix.length));
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -1006,6 +1011,24 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(current.manager && {
+              statusFollowUp:
+                (input.origin === "follow-up" || input.origin === "queue") &&
+                isActiveManager(current, input.sender.id) &&
+                current.firstMessageAccepted &&
+                current.firstMessageId &&
+                current.firstMessageId === record.firstMessageId &&
+                input.replyTo === input.sender.id &&
+                !input.noResult &&
+                direct
+                  ? {
+                      assignment: current.firstMessageId,
+                      requestId: input.messageId,
+                      coordinator: input.sender.id,
+                      ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                    }
+                  : null,
+            }),
             ...(queued?.capacityDeferred && { recoveredRequestId: input.messageId }),
             ...(!isRemotePeerRequestId(input.messageId)
               ? {
@@ -1669,6 +1692,7 @@ const make = Effect.gen(function* () {
         .update(record.threadId, (current) => ({
           ...current,
           stoppingAt: current.stoppingAt ?? createdAt,
+          ...(current.manager && { statusFollowUp: null }),
         }))
         .pipe(Effect.mapError(storeFailed));
       const key = `${record.threadId}:${record.stoppingAt ?? createdAt}`;
