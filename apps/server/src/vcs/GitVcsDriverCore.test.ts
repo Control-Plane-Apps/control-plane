@@ -2382,7 +2382,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
-    it.effect("honors the t3.json worktreeSubmodules setting", () =>
+    it.effect("honors worktreeSubmodules in legacy and preferred project files", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const pathService = yield* Path.Path;
@@ -2424,8 +2424,9 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           fileMode: "recursive" | "top-level" | "none",
           branch: string,
         ) {
-          yield* writeTextFile(cwd, "t3.json", `{ "worktreeSubmodules": "${fileMode}" }`);
-          yield* git(cwd, ["add", "t3.json"]);
+          const configName = fileMode === "none" ? "cp.json" : "t3.json";
+          yield* writeTextFile(cwd, configName, `{ "worktreeSubmodules": "${fileMode}" }`);
+          yield* git(cwd, ["add", configName]);
           yield* git(cwd, ["commit", "-m", `submodules: ${fileMode}`]);
           const worktreePath = pathService.join(worktreesDir, branch);
           const disabled = yield* Ref.make(false);

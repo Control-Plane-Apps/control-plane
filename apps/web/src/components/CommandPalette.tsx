@@ -2166,6 +2166,7 @@ function OpenCommandPaletteDialog(props: {
         "grouping",
         "checkout",
         "remove",
+        "cp.json",
         "t3.json",
       ],
       title: "Workspace settings",

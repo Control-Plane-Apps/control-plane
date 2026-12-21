@@ -4,6 +4,9 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { ProjectScriptIcon } from "./orchestration.ts";
 
+/** Preferred name for new Control Plane workspaces. */
+export const CP_PROJECT_FILE_NAME = "cp.json";
+
 /** File name of the checked-in T3 project file, resolved at the workspace root. */
 export const T3_PROJECT_FILE_NAME = "t3.json";
 

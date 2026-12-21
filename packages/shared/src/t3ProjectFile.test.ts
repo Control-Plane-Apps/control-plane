@@ -4,8 +4,22 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildT3ProjectFileJsonSchema,
   parseT3ProjectFile,
+  resolveProjectConfig,
   T3ProjectFileFromJson,
 } from "./t3ProjectFile.ts";
+
+it("resolves a single client config before parsing, including truncated or malformed reads", () => {
+  const legacy = { contents: '{"defaultThreadEnvMode":"worktree"}', truncated: false };
+  const preferred = { contents: "{}", truncated: false };
+  expect(resolveProjectConfig(null, legacy).file?.defaultThreadEnvMode).toBe("worktree");
+  expect(resolveProjectConfig(preferred, legacy)).toEqual({
+    fileName: "cp.json",
+    hasConflict: true,
+    file: {},
+  });
+  expect(resolveProjectConfig({ ...preferred, truncated: true }, legacy).file).toBeNull();
+  expect(resolveProjectConfig({ ...preferred, contents: "{" }, legacy).file).toBeNull();
+});
 
 const decodeJson = Schema.decodeUnknownSync(T3ProjectFileFromJson);
 

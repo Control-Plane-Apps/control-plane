@@ -249,6 +249,25 @@ it.layer(TestLayer, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
   });
 
   describe("writeFile", () => {
+    it.effect("edits only the explicitly selected project config", () =>
+      Effect.gen(function* () {
+        const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        for (const relativePath of ["t3.json", "cp.json", "t3.json"]) {
+          yield* workspace.writeFile({
+            cwd,
+            relativePath,
+            contents: JSON.stringify({ iconPath: relativePath }),
+          });
+        }
+        for (const relativePath of ["cp.json", "t3.json"]) {
+          expect((yield* workspace.readFile({ cwd, relativePath })).contents).toBe(
+            JSON.stringify({ iconPath: relativePath }),
+          );
+        }
+      }),
+    );
+
     it.effect("writes files relative to the workspace root", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
