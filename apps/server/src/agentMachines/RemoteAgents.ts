@@ -340,6 +340,13 @@ export interface RemoteAgentsShape {
     shell?: OrchestrationShellSnapshot,
     verifyEmpty?: boolean,
   ) => Effect.Effect<RemoteAgentRecord | null, RemoteAgentError>;
+  /**
+   * Counts an automatic start toward `machineId` until `effect` ends, so
+   * concurrent plans spread instead of all ranking the same machine first.
+   */
+  readonly launching: (
+    machineId: string,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
   /** Records in a Project whose id or title matches `ref`. */
@@ -1056,6 +1063,20 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(storeFailed));
     });
 
+  // In-flight automatic starts by destination. Released when the start ends, never by time.
+  const starting = new Map<string, number>();
+  const launching: RemoteAgentsShape["launching"] = (machineId) => (effect) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => starting.set(machineId, (starting.get(machineId) ?? 0) + 1)),
+      () => effect,
+      () =>
+        Effect.sync(() => {
+          const left = (starting.get(machineId) ?? 1) - 1;
+          if (left > 0) starting.set(machineId, left);
+          else starting.delete(machineId);
+        }),
+    );
+
   const plan: RemoteAgentsShape["plan"] = ({ project, requested }) =>
     Effect.gen(function* () {
       const inputs = yield* machines
@@ -1065,6 +1086,7 @@ const make = Effect.gen(function* () {
         settings: inputs.settings,
         manager: project.manager === true,
         candidates: inputs.candidates,
+        starting,
       };
       const decision = placeAgent({ ...selection, requested });
       const waiting =
@@ -2407,6 +2429,7 @@ const make = Effect.gen(function* () {
 
   return {
     plan,
+    launching,
     recoverStart,
     homeLabel: machines.homeLabel,
     reserve: (input) => write(input.home.project.id, reserve(input)),

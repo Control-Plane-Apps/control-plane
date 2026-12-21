@@ -968,7 +968,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
             });
 
           const routed = yield* route;
-          if (routed.kind === "local") return yield* createLocal(routed.note);
+          if (routed.kind === "local")
+            return yield* createLocal(routed.note).pipe(remote.launching(LOCAL_AGENT_MACHINE));
           if (routed.kind === "remote-retry") {
             const record = yield* remote.get(threadId);
             if (Option.isNone(record))
@@ -981,6 +982,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             );
           }
           return yield* createRemote(routed).pipe(
+            remote.launching(routed.machineId),
             Effect.map((result) =>
               routed.note === undefined ? result : { ...result, placement: routed.note },
             ),

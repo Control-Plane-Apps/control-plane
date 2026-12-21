@@ -86,6 +86,7 @@ export const localOnlyRemoteAgents = {
       allowLocalFallback: true,
       localOnly: true,
     }),
+  launching: () => (effect) => effect,
   homeLabel: Effect.succeed("This Mac"),
   get: () => Effect.succeed(Option.none()),
   find: () => Effect.succeed([]),

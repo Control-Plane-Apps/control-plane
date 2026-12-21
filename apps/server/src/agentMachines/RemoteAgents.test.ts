@@ -2898,3 +2898,57 @@ describe("remote lifecycle identity", () => {
     }),
   );
 });
+
+describe("RemoteAgents.launching", () => {
+  const offer = (environmentId: string, headroom: number) => ({
+    execution: { worker: true, manager: true, standing: true },
+    machine: "Office",
+    environmentId,
+    expiresAt: 100,
+    headroom,
+  });
+  const inputs = {
+    settings: {
+      mode: "balanced" as const,
+      singleMachineId: null,
+      localPreference: 50,
+      allowLocalFallback: true,
+      machines: {
+        mini: { label: "Mac Mini", baseUrl: "http://mini", enabled: true, preference: 50 },
+      },
+    },
+    localOnly: false,
+    candidates: [
+      { id: "local", label: "This Mac", ineligibleReason: null, capacity: offer("home", 28) },
+      { id: "mini", label: "Mac Mini", ineligibleReason: null, capacity: offer("mini", 30) },
+    ],
+    peerProjectIds: new Map([["mini", "peer-project"]]),
+  };
+  const project = { id: "project-1", title: "Acme", workspaceRoot: "/work/acme" };
+
+  it.effect("spreads concurrent plans and releases a failed start", () => {
+    const { peer, run } = harness();
+    Object.assign(peer.service, { placementInputs: () => Effect.succeed(inputs) });
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const choose = remote
+          .plan({ project, requested: undefined })
+          .pipe(
+            Effect.map((plan) => (plan.decision.kind === "placed" ? plan.decision.machineId : "")),
+          );
+        expect(yield* choose).toBe("mini");
+        const during = yield* choose.pipe(remote.launching("mini"));
+        expect(during).toBe("local");
+        // An explicit machine is unaffected by starts in flight.
+        const named = yield* remote
+          .plan({ project, requested: "mini" })
+          .pipe(remote.launching("mini"), remote.launching("mini"));
+        expect(named.decision).toMatchObject({ machineId: "mini" });
+        // A refused or failed start releases its count with no timer.
+        yield* Effect.fail("refused").pipe(remote.launching("mini"), Effect.ignore);
+        expect(yield* choose).toBe("mini");
+      }),
+    );
+  });
+});

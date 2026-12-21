@@ -56,7 +56,10 @@ const finite = (value: number | undefined) =>
  * readings are already averaged over minutes, so a momentary spike moves the
  * score little. Missing or invalid readings are neutral.
  */
-export function placementScore(offer: { headroom: number; load?: OfferLoad } | null): {
+export function placementScore(
+  offer: { headroom: number; load?: OfferLoad } | null,
+  starting = 0,
+): {
   readonly lowDisk: boolean;
   readonly score: number;
 } {
@@ -66,7 +69,10 @@ export function placementScore(offer: { headroom: number; load?: OfferLoad } | n
   const disk = finite(offer.load?.diskFreeGiB);
   return {
     lowDisk: disk !== undefined && disk < LOW_DISK_GIB,
-    score: Math.max(offer.headroom, 0) * (1 - cpu / 2) * (1 - io / 2),
+    // Starts still in flight from this machine are not yet in any reading.
+    // Splitting the score keeps simultaneous starts from all picking one machine.
+    score:
+      (Math.max(offer.headroom, 0) * (1 - cpu / 2) * (1 - io / 2)) / (1 + Math.max(starting, 0)),
   };
 }
 
@@ -118,6 +124,8 @@ export function placeAgent(input: {
   readonly manager?: boolean;
   readonly requested: string | undefined;
   readonly candidates: ReadonlyArray<PlacementCandidate>;
+  /** Automatic starts this machine has in flight, by candidate id. Ranking only. */
+  readonly starting?: ReadonlyMap<string, number>;
 }): PlacementDecision {
   const { settings, requested } = input;
   const candidates = input.candidates.map((candidate) => {
@@ -262,7 +270,10 @@ export function placeAgent(input: {
   });
   const best = automatic
     .filter((candidate) => candidate.ineligibleReason === null)
-    .map((candidate) => ({ candidate, rank: placementScore(candidate.capacity) }))
+    .map((candidate) => ({
+      candidate,
+      rank: placementScore(candidate.capacity, input.starting?.get(candidate.id)),
+    }))
     .sort(
       ({ candidate: a, rank: ra }, { candidate: b, rank: rb }) =>
         Number(ra.lowDisk) - Number(rb.lowDisk) ||
