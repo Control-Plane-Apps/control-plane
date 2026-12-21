@@ -179,7 +179,7 @@ describe("home project scopes", () => {
       provider: "github",
       owner: "t3tools",
       name: "t3code",
-      displayName: "T3 Code",
+      displayName: "Control Plane",
       rootPath: "/workspaces/t3code",
     };
     const projects = [
