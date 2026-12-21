@@ -1366,6 +1366,14 @@ describe("OrchestrationEngine", () => {
     "wrong incarnation",
     "unrelated turn",
     "ambiguous start",
+    "accepted steer",
+    "accepted steer then Stop",
+    "legacy accepted steer",
+    "legacy accepted steer then Stop",
+    "pending steer",
+    "wrong steer request",
+    "wrong steer turn",
+    "newer pending steer",
   ] as const)("committed Stop across SQLite restarts: %s", async (scenario) => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "restart-stop-"));
     const db = NodePath.join(dir, "state.sqlite");
@@ -1526,7 +1534,46 @@ describe("OrchestrationEngine", () => {
           }),
         );
       await session("continued", asTurnId("resumed-second"));
-      if (scenario === "intervening stop")
+      if (scenario.includes("steer")) {
+        const steer = (id: string) =>
+          system.run(
+            system.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("start-" + id),
+              threadId,
+              createdAt,
+              message: {
+                role: "user",
+                messageId: asMessageId(id),
+                text: "Clarify " + id,
+                attachments: [],
+              },
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+            }),
+          );
+        await steer("steer");
+        if (scenario !== "pending steer")
+          await system.run(
+            system.engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("server:user-steer:receipt"),
+              threadId,
+              createdAt,
+              activity: {
+                id: EventId.make("ack"),
+                kind: "provider.user-steer.accepted",
+                tone: "info",
+                summary: "User message delivered to the active turn",
+                createdAt,
+                turnId: asTurnId(scenario === "wrong steer turn" ? "second" : "resumed-second"),
+                payload: { requestId: scenario === "wrong steer request" ? "other" : "steer" },
+              },
+            }),
+          );
+        if (scenario === "newer pending steer") await steer("newer");
+      }
+      if (scenario === "intervening stop" || scenario.endsWith("then Stop"))
         await system.run(
           system.engine.dispatch({
             type: "thread.session.stop",
@@ -1542,6 +1589,17 @@ describe("OrchestrationEngine", () => {
             yield* sql`SELECT pending_message_id FROM projection_turns
           WHERE thread_id=${threadId} AND turn_id='resumed-second'`,
           ).toEqual([{ pending_message_id: null }]);
+          if (scenario.includes("accepted steer")) {
+            expect(
+              yield* sql`SELECT 1 FROM projection_turns WHERE thread_id=${threadId}
+              AND turn_id IS NULL AND state='pending'`,
+            ).toEqual([]);
+            // Simulate an already projected receipt from a version that did not consume it.
+            if (scenario.startsWith("legacy"))
+              yield* sql`INSERT INTO projection_turns
+              (thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+              VALUES (${threadId},'steer','pending',${createdAt},'[]')`;
+          }
           if (scenario === "missing attempt") yield* sql`DELETE FROM provider_restart_attempts`;
           if (scenario === "missing proof") yield* sql`DELETE FROM provider_restart_lineage`;
           if (scenario === "wrong incarnation")
@@ -1556,11 +1614,33 @@ describe("OrchestrationEngine", () => {
       await system.dispose();
       system = await createOrchestrationSystem(db);
       await recover("resumed-second");
-      const expected = scenario === "authorized" ? ["second", "resumed-second"] : ["second"];
+      const expected =
+        scenario === "authorized" || scenario.endsWith("accepted steer")
+          ? ["second", "resumed-second"]
+          : ["second"];
       expect(sends).toEqual(expected);
       expect(preparations).toEqual(expected);
       await recover("resumed-second");
       expect(sends).toEqual(expected);
+      if (scenario.includes("steer")) {
+        const accepted = scenario.includes("accepted steer");
+        const pending = await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`;
+          }),
+        );
+        expect(pending).toEqual(
+          accepted
+            ? []
+            : [{ pending_message_id: scenario === "newer pending steer" ? "newer" : "steer" }],
+        );
+        const current = Option.getOrThrow(await system.readThread(threadId));
+        if (scenario.endsWith("then Stop")) expect(current.session?.status).toBe("stopped");
+        if (!accepted) expect(current.session?.activeTurnId).toBe("resumed-second");
+        expect(current.messages.filter((m) => m.id === "steer")).toHaveLength(1);
+      }
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

@@ -1467,6 +1467,37 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.activity-appended": {
+          // Steering reuses the running turn, so no turn.started will consume this request.
+          const { activity, threadId } = event.payload;
+          if (activity.kind === "provider.user-steer.accepted") {
+            if (!activity.turnId || !event.commandId?.startsWith("server:user-steer:")) return;
+            const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
+              threadId,
+            });
+            if (
+              Option.isNone(pending) ||
+              pending.value.messageId !== extractActivityRequestId(activity.payload)
+            )
+              return;
+            const session = yield* projectionThreadSessionRepository.getByThreadId({ threadId });
+            if (
+              Option.isNone(session) ||
+              session.value.status !== "running" ||
+              session.value.activeTurnId !== activity.turnId
+            )
+              return;
+            const message = yield* projectionThreadMessageRepository.getByMessageId({
+              messageId: pending.value.messageId,
+            });
+            if (
+              Option.isSome(message) &&
+              message.value.threadId === threadId &&
+              message.value.role === "user" &&
+              message.value.source?.kind !== "agent"
+            )
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({ threadId });
+            return;
+          }
           if (event.payload.activity.kind === "context-compaction") {
             const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
               event.payload,

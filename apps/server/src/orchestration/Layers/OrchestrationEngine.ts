@@ -913,7 +913,26 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     AND (${restartAllowedByStop(sql, command.threadId, restart.activeTurnId ?? restart.previousTurnId ?? null)})
                       = ${command.session.status === "stopped" ? 0 : 1}
                     AND NOT EXISTS (SELECT 1 FROM projection_turns newer
-                      WHERE newer.thread_id=s.thread_id AND newer.turn_id IS NULL AND newer.state='pending')
+                      WHERE newer.thread_id=s.thread_id AND newer.turn_id IS NULL AND newer.state='pending'
+                        AND NOT EXISTS (
+                          SELECT 1 FROM projection_turns active
+                          JOIN projection_thread_messages m ON m.thread_id=active.thread_id
+                            AND m.message_id=newer.pending_message_id AND m.role='user'
+                            AND json_extract(m.source_json,'$.kind') IS NOT 'agent'
+                          JOIN orchestration_events ack ON ack.aggregate_kind='thread'
+                            AND ack.stream_id=active.thread_id AND ack.event_type='thread.activity-appended'
+                            AND ack.command_id GLOB 'server:user-steer:*'
+                            AND json_extract(ack.payload_json,'$.activity.kind')='provider.user-steer.accepted'
+                            AND json_extract(ack.payload_json,'$.activity.turnId')=active.turn_id
+                            AND json_extract(ack.payload_json,'$.activity.payload.requestId')=m.message_id
+                          WHERE active.thread_id=s.thread_id AND active.turn_id=s.active_turn_id
+                            AND active.state='running' AND active.row_id<newer.row_id
+                            AND ack.sequence<=${restart.snapshotSequence}
+                            AND ack.sequence>(SELECT max(req.sequence) FROM orchestration_events req
+                              WHERE req.aggregate_kind='thread' AND req.stream_id=s.thread_id
+                                AND req.event_type='thread.turn-start-requested'
+                                AND json_extract(req.payload_json,'$.messageId')=m.message_id)
+                        ))
                     AND s.active_turn_id IS ${restart.activeTurnId} AND s.updated_at=${restart.updatedAt}
                     AND t.created_at=${restart.createdAt} AND t.deleted_at IS NULL AND t.archived_at IS NULL
                     AND t.pending_approval_count=0 AND t.pending_user_input_count=0
@@ -927,6 +946,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     lastSequence: dispatchStartSequence,
                     stagedReadModel: null,
                   } as const;
+                // Same-turn steering has an acceptance receipt instead of turn.started.
+                // Under this writer lock every remaining pending row passed the exact
+                // receipt check above. Never let a resumed turn adopt the steer as its root.
+                yield* sql`DELETE FROM projection_turns WHERE thread_id=${command.threadId}
+                  AND turn_id IS NULL AND state='pending'`;
                 yield* restart.persist;
               }
               const firstAgentTurn =
