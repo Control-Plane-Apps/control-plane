@@ -22,6 +22,7 @@ import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/Pro
 import type { PlacedAgentContextInput } from "../provider/placedAgentContext.ts";
 
 type Requirements = NonNullable<OrchestrationAgentMessageSource["backlog"]>;
+const isRemoteAgentError = Schema.is(RemoteAgentError);
 export function selectLinkedHost(
   inputs: PlacementInputs,
   allowed: readonly string[],
@@ -360,7 +361,7 @@ export function linkedBacklog(
         // the route is clear and the next wake re-plans from fresh readings.
         Effect.catchIf(
           (error): error is RemoteAgentError =>
-            error instanceof RemoteAgentError && error.createRefused === true,
+            isRemoteAgentError(error) && error.createRefused === true,
           (error) =>
             phases
               .block(id, `Waiting for fresh eligible linked capacity: ${error.detail}`)
