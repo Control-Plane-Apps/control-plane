@@ -813,9 +813,10 @@ describe("EventNdjsonLogger", () => {
         assert.equal(NodeFS.existsSync(activePath), true);
 
         // Age thread-1 and thread-2 beyond maxAgeMs, then write thread-3 so thread-1 is evicted by LRU.
-        const staleDate = new Date(1_800_000_000_000 - 1_000);
-        NodeFS.utimesSync(oldestPath, staleDate, staleDate);
-        NodeFS.utimesSync(activePath, staleDate, staleDate);
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(oldestPath, staleSeconds, staleSeconds);
+        NodeFS.utimesSync(activePath, staleSeconds, staleSeconds);
 
         yield* TestClock.adjust("20 millis");
         yield* logger.write({ id: "t3-initial" }, ThreadId.make("thread-3"));
@@ -848,8 +849,9 @@ describe("EventNdjsonLogger", () => {
 
         yield* logger.write({ id: "idle-write" }, ThreadId.make("idle-thread"));
         assert.equal(NodeFS.existsSync(idlePath), true);
-        const staleDate = new Date(1_800_000_000_000 - 1_000);
-        NodeFS.utimesSync(idlePath, staleDate, staleDate);
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(idlePath, staleSeconds, staleSeconds);
 
         // Before sinkIdleTtlMs expires, the sink protects the thread log from retention.
         yield* TestClock.adjust("20 millis");
@@ -888,8 +890,9 @@ describe("EventNdjsonLogger", () => {
         yield* store.closeThread(closedThreadId);
         assert.equal(NodeFS.existsSync(closedPath), true);
 
-        const staleDate = new Date(1_800_000_000_000 - 1_000);
-        NodeFS.utimesSync(closedPath, staleDate, staleDate);
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(closedPath, staleSeconds, staleSeconds);
         yield* TestClock.adjust("20 millis");
         yield* logger.write({ id: "retention-trigger" }, ThreadId.make("other-thread"));
         assert.equal(NodeFS.existsSync(closedPath), false);

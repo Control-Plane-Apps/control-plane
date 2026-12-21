@@ -7,6 +7,7 @@ import {
   ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -127,6 +128,8 @@ function makeReadModel(
     })),
   };
 }
+
+const isoAt = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 describe("ProviderSessionReaper", () => {
   let runtime: ManagedRuntime.ManagedRuntime<
@@ -540,7 +543,7 @@ describe("ProviderSessionReaper", () => {
 
     // Protected sessions have older timestamps than every idle session so they
     // would be evicted first if protection failed.
-    const veryOldIso = new Date(baseMs - 10 * 60 * 1000).toISOString();
+    const veryOldIso = isoAt(baseMs - 10 * 60 * 1000);
     const harness = await createHarness({
       useDefaultReaperOptions: true,
       readModel: makeReadModel([
@@ -555,9 +558,7 @@ describe("ProviderSessionReaper", () => {
             lastError: null,
             // Give idle-0 a fresher session.updatedAt than idle-3 so LRU uses
             // max(binding.lastSeenAt, session.updatedAt).
-            updatedAt: new Date(
-              baseMs - (index === 0 ? 30_000 : (9 - index) * 60_000),
-            ).toISOString(),
+            updatedAt: isoAt(baseMs - (index === 0 ? 30_000 : (9 - index) * 60_000)),
           },
         })),
         {
@@ -626,7 +627,7 @@ describe("ProviderSessionReaper", () => {
           adapterKey: "claudeAgent",
           runtimeMode: "full-access",
           status: "running",
-          lastSeenAt: new Date(baseMs - (9 - index) * 60_000).toISOString(),
+          lastSeenAt: isoAt(baseMs - (9 - index) * 60_000),
           resumeCursor: { opaque: `resume-${index}` },
           runtimePayload: null,
         }),
@@ -689,7 +690,7 @@ describe("ProviderSessionReaper", () => {
             runtimeMode: "full-access",
             activeTurnId: null,
             lastError: null,
-            updatedAt: new Date(baseMs - 20_000).toISOString(),
+            updatedAt: isoAt(baseMs - 20_000),
           },
         },
         ...freshIds.map((id, index) => ({
@@ -701,7 +702,7 @@ describe("ProviderSessionReaper", () => {
             runtimeMode: "full-access" as const,
             activeTurnId: null,
             lastError: null,
-            updatedAt: new Date(baseMs - (2 - index) * 1_000).toISOString(),
+            updatedAt: isoAt(baseMs - (2 - index) * 1_000),
           },
         })),
       ]),
@@ -718,7 +719,7 @@ describe("ProviderSessionReaper", () => {
         adapterKey: "claudeAgent",
         runtimeMode: "full-access",
         status: "running",
-        lastSeenAt: new Date(baseMs - 20_000).toISOString(),
+        lastSeenAt: isoAt(baseMs - 20_000),
         resumeCursor: { opaque: "resume-expired" },
         runtimePayload: null,
       }),
@@ -732,7 +733,7 @@ describe("ProviderSessionReaper", () => {
           adapterKey: "claudeAgent",
           runtimeMode: "full-access",
           status: "running",
-          lastSeenAt: new Date(baseMs - (2 - index) * 1_000).toISOString(),
+          lastSeenAt: isoAt(baseMs - (2 - index) * 1_000),
           resumeCursor: { opaque: `resume-fresh-${index}` },
           runtimePayload: null,
         }),
