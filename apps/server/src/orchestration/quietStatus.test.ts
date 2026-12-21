@@ -1,11 +1,12 @@
 import { statusTrigger, statusWrite } from "./statusModel.ts";
 import { makeStatusUpdating } from "./statusUpdates.ts";
-import { isThreadAlert } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
+  isThreadAlert,
+  type OrchestrationEvent,
   pulseReplyId,
   quoteReplyText,
   quoteReplyForProvider,
