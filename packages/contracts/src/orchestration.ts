@@ -642,6 +642,15 @@ export const ManagerBacklogRequirements = Schema.Struct({
 
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
+// Descriptive references only. Only the administrative approval path issues grants.
+export const AssignmentContext = Schema.Struct({
+  criteria: Schema.Array(TrimmedNonEmptyString),
+  dependencies: Schema.Array(TrimmedNonEmptyString),
+  approvalRefs: Schema.Array(TrimmedNonEmptyString),
+  nextAction: TrimmedNonEmptyString,
+});
+export type AssignmentContext = typeof AssignmentContext.Type;
+
 const ClientAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
@@ -695,6 +704,10 @@ const ClientAgentMessageSource = Schema.Struct({
   /** The Project schedule that sent this prompt; `threadTitle` is its name. */
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   backlog: Schema.optionalKey(ManagerBacklogRequirements),
+  requiredModel: Schema.optionalKey(TrimmedNonEmptyString),
+  assignmentContext: Schema.optionalKey(AssignmentContext),
+  assignmentVersion: Schema.optionalKey(PositiveInt),
+  assignmentFollowUp: Schema.optionalKey(Schema.Literal(true)),
 });
 export const OrchestrationAgentMessageSource = Schema.Struct({
   ...ClientAgentMessageSource.fields,
@@ -1171,6 +1184,7 @@ export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
 export const OrchestrationShellSnapshot = Schema.Struct({
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
+  projectRequiredModel: Schema.optionalKey(Schema.Boolean),
   /** Servers advertising custom limits without this field accept at most 100 total. */
   projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),
   snapshotSequence: NonNegativeInt,
@@ -1699,7 +1713,23 @@ export const LinkedWorkerGrant = Schema.Struct({
   title: TrimmedNonEmptyString,
   alternateDestinationIds: Schema.Array(TrimmedNonEmptyString),
 });
+export const ManagerPhaseScope = Schema.Struct({
+  version: PositiveInt,
+  criteria: Schema.Array(TrimmedNonEmptyString).check(Schema.isMinLength(1)),
+  nextAction: TrimmedNonEmptyString,
+  requestedModel: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export const ManagerPhaseReceipt = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  scopeVersion: PositiveInt,
+  revision: NonNegativeInt,
+  state: Schema.Literals(["accepted", "working", "blocked", "verified"]),
+  evidence: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+});
+export type ManagerPhaseReceipt = typeof ManagerPhaseReceipt.Type;
+
 export const ManagerPhaseApproval = Schema.Struct({
+  scope: Schema.optionalKey(ManagerPhaseScope),
   projectId: ProjectId,
   assignmentId: TrimmedNonEmptyString,
   phaseId: TrimmedNonEmptyString,

@@ -54,6 +54,7 @@ export const HANDOFF_ACTIVITY_KINDS = [
 
 const LIVE_PINNED_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
   ...HANDOFF_ACTIVITY_KINDS,
+  "agent.assignment.receipt",
   "provider.turn.start.failed",
 ]);
 

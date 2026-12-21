@@ -87,6 +87,7 @@ export interface ProviderAdapterShape<TError> {
   readonly sendTurn: (
     input: ProviderSendTurnInput,
     beforeDispatch?: Effect.Effect<boolean>,
+    requiredModel?: string,
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /** Omitted when this adapter does not support manual context compaction. */
@@ -128,6 +129,9 @@ export interface ProviderAdapterShape<TError> {
    * List currently active provider sessions for this adapter.
    */
   readonly listSessions: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
+
+  /** Only a live provider acknowledgement qualifies. Never echo the requested selection. */
+  readonly confirmedModel?: (threadId: ThreadId) => Effect.Effect<string | undefined>;
 
   /**
    * Check whether this adapter owns an active session id.

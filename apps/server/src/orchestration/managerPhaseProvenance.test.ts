@@ -1,3 +1,4 @@
+import migrateReceipts from "../persistence/Migrations/080_ManagerPhaseReceipts.ts";
 import { assert, it } from "@effect/vitest";
 import { OrchestrationEvent } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -29,6 +30,7 @@ const secondClaim: PhaseClaim = {
 const fixture = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
+  yield* migrateReceipts;
   yield* sql`CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,event_id,aggregate_kind,stream_id,event_type,command_id,payload_json,metadata_json)`;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id)`;
   yield* sql`CREATE TABLE projection_threads(thread_id,project_id)`;
@@ -132,11 +134,11 @@ it.effect("persists claim 2 after a not-delivered first claim with only one nati
         {
           attempt: 2,
           attempt_sequence: 3,
-          trigger_sequence: 2,
-          trigger_delivery: "delayed",
-          // An injected original label cannot establish a live provider adoption.
-          adopted_sequence: 5,
-          adopted_delivery: "replay",
+          trigger_sequence: null,
+          trigger_delivery: null,
+          // Injected labels cannot establish a live provider adoption.
+          adopted_sequence: null,
+          adopted_delivery: null,
         },
       ],
     );
@@ -163,7 +165,7 @@ it.effect(
       yield* adopt(7, { delivery: "unknown" });
       assert.deepEqual(
         yield* sql`SELECT attempt,trigger_sequence,trigger_delivery,adopted_delivery FROM manager_phases`,
-        [{ attempt: null, trigger_sequence: 4, trigger_delivery: null, adopted_delivery: null }],
+        [{ attempt: null, trigger_sequence: null, trigger_delivery: null, adopted_delivery: null }],
       );
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );
@@ -204,7 +206,7 @@ it.effect("does not promote a held or stopped result or replay a receipted reque
   }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );
 
-it.effect("keeps the first receipt for a request and rejects ambiguous adoptions", () =>
+it.effect("ignores unbound stale and replayed results and rejects ambiguous adoptions", () =>
   Effect.gen(function* () {
     const { sql, result, start, adopt } = yield* fixture;
     yield* result(2, { delivery: "stale" });
@@ -216,7 +218,7 @@ it.effect("keeps the first receipt for a request and rejects ambiguous adoptions
     yield* adopt(5, { delivery: "original" });
     assert.deepEqual(
       yield* sql`SELECT trigger_sequence,trigger_delivery,adopted_sequence FROM manager_phases`,
-      [{ trigger_sequence: 2, trigger_delivery: "stale", adopted_sequence: null }],
+      [{ trigger_sequence: null, trigger_delivery: null, adopted_sequence: null }],
     );
   }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
 );

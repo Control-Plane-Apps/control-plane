@@ -114,6 +114,7 @@ import {
 import { canReplaceThreadTitle, DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
 import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
+  AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
   MANAGER_PHASE_PREFIX,
   agentPushId,
@@ -2203,6 +2204,34 @@ const make = Effect.gen(function* () {
 
     // Reuse the lazy check at each delivery boundary, including commands
     // handled without a normal provider turn.
+    let requiredModel = message.source?.kind === "agent" ? message.source.requiredModel : undefined;
+    // A local continuation may carry only the sender. Recover an explicit
+    // creation requirement from the original message even after compaction.
+    if (message.source?.kind === "agent" && hasOtherUserMessages && !requiredModel) {
+      const [first] = yield* sql<{
+        model: string | null;
+      }>`SELECT json_extract(source_json,'$.requiredModel') AS model
+        FROM projection_thread_messages WHERE thread_id=${thread.id} AND role='user'
+          AND message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"} AND json_extract(source_json,'$.kind')='agent'
+        ORDER BY created_at, message_id LIMIT 1`;
+      requiredModel = first?.model ?? undefined;
+    }
+    if (event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)) {
+      const [mismatch] = yield* sql`SELECT 1 FROM manager_phases
+        WHERE request_id=${event.payload.messageId}
+        AND json_extract(scope_json,'$.requestedModel') IS NOT NULL
+        AND json_extract(scope_json,'$.requestedModel') IS NOT ${requiredModel ?? null}`;
+      if (mismatch)
+        return yield* appendTurnStartFailure(
+          "Assignment blocked",
+          "The delivered model requirement differs from the approved scope.",
+        );
+    }
+    if (requiredModel !== undefined && message.text.trimStart().startsWith("/"))
+      return yield* appendTurnStartFailure(
+        "Assignment blocked",
+        "Cannot verify a required model for a native command.",
+      );
     const phaseAuthorized = event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)
       ? managerPhases(sql).canDeliver(event.payload.messageId, thread.projectId, thread.id)
       : undefined;
@@ -2672,9 +2701,10 @@ const make = Effect.gen(function* () {
           }
         }
         if (linked) resultDelivery = "uncertain";
-        return yield* phaseAuthorized
+        return yield* phaseAuthorized || requiredModel !== undefined
           ? providerService.sendTurn(input, {
-              phaseAuthorized,
+              ...(requiredModel !== undefined ? { requiredModel } : {}),
+              ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
             })
           : answerTurnId
