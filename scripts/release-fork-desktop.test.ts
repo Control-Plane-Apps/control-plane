@@ -210,7 +210,9 @@ case "$2" in list) echo '[]';; create) exit 42;; *) exit 99;; esac
     expect(run("--release-version", version).status).toBe(1);
     expect(NodeFS.existsSync(events)).toBe(false);
     expect(run(...args).status).toBe(1);
-    expect(run(...args).stderr).toContain("Uncertain or missing remote outcome: create");
+    const retry = run(...args);
+    expect(retry.status).toBe(1);
+    expect(retry.stdout + retry.stderr).toContain("Uncertain or missing remote outcome: create");
     expect(NodeFS.readFileSync(events, "utf8").match(/^create$/gm)).toHaveLength(1);
   } finally {
     NodeFS.rmSync(home, { recursive: true, force: true });
