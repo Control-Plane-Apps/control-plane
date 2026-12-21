@@ -137,7 +137,7 @@ export function verifySource(scope: Scope) {
 class ReleaseWait extends Error {}
 
 async function waitForRelease(reason: string) {
-  console.error("Release waiting", reason);
+  process.stderr.write(`Release waiting ${reason}\n`);
   await NodeTimersPromises.setTimeout(5000);
 }
 

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Standalone release tooling.
+import * as DateTime from "effect/DateTime";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import {
@@ -154,7 +155,7 @@ export async function distributionJob(
         ...row,
         state: "healthy",
         installed: receipt.installed,
-        lastCheck: Date.now(),
+        lastCheck: DateTime.toEpochMillis(DateTime.nowUnsafe()),
         evidence: receipt.evidence,
         blocker: "",
         next: "done",

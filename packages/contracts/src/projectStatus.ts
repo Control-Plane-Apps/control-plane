@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
@@ -164,7 +165,10 @@ export function statusRemoteAgentOfflineAt(agent: StatusRemoteAgent): number | n
   return since === null ? null : Date.parse(since) + REMOTE_AGENT_OUTAGE_GRACE_MS;
 }
 
-export function statusRemoteAgentLabel(agent: StatusRemoteAgent, nowMs = Date.now()): string {
+export function statusRemoteAgentLabel(
+  agent: StatusRemoteAgent,
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+): string {
   const offlineAt = statusRemoteAgentOfflineAt(agent);
   const state =
     offlineAt !== null && nowMs >= offlineAt

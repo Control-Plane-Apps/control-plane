@@ -4,7 +4,7 @@ import {
   type ClaudePlanState,
   type ServerConfig,
 } from "@t3tools/contracts";
-import { expect, it, vi } from "vitest";
+import { expect, it, vi } from "vite-plus/test";
 import { makeDemoServerConfig } from "../demo/demoFixtures";
 import {
   claudePlanMachinesLine,

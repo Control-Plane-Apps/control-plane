@@ -322,6 +322,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   it.effect("defaults GitHub desktop publish config to the fork repo", () =>
     Effect.gen(function* () {
       const [owner, repo] = FORK_DESKTOP_UPDATE_REPOSITORY.split("/");
+      assert.ok(owner && repo);
       const latestConfig = yield* resolveGitHubPublishConfig("latest").pipe(
         Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
       );

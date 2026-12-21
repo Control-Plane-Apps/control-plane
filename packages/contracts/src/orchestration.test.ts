@@ -395,7 +395,7 @@ it.effect("decodes an agent message source on persisted messages and turn starts
     assert.deepStrictEqual(message.source, {
       kind: "agent",
       threadTitle: "Coordinator",
-      threadId: "sender-1",
+      threadId: ThreadId.make("sender-1"),
     });
 
     const command = yield* decodeThreadTurnStartCommand({
@@ -414,7 +414,7 @@ it.effect("decodes an agent message source on persisted messages and turn starts
     assert.deepStrictEqual(command.message.source, {
       kind: "agent",
       threadTitle: "Coordinator",
-      threadId: "sender-1",
+      threadId: ThreadId.make("sender-1"),
     });
   }),
 );

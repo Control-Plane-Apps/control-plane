@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Disposable release fixtures.
+import * as DateTime from "effect/DateTime";
 import { it, expect } from "@effect/vitest";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
@@ -180,8 +181,8 @@ it("fences delayed releases and retired acquisitions", async () => {
   using f = fixture();
   const capacity = releaseCapacity(f.at("ledger"), async () => ({
     state: "admit",
-    sampledAt: Date.now(),
-    expiresAt: Date.now() + 5000,
+    sampledAt: DateTime.toEpochMillis(DateTime.nowUnsafe()),
+    expiresAt: DateTime.toEpochMillis(DateTime.nowUnsafe()) + 5000,
     available: { bytes: 100, millicores: 100 },
   }));
   const call = (acquisition: string, action: Request["action"]) =>

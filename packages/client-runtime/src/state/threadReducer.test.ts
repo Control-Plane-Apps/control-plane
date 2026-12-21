@@ -1709,8 +1709,6 @@ describe("applyThreadDetailEvent", () => {
           threadId: ThreadId.make("thread-1"),
           status: "running",
           providerName: "codex",
-          providerSessionId: null,
-          providerThreadId: null,
           runtimeMode: "full-access",
           activeTurnId: turnId,
           lastError: null,

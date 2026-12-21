@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Temporary synthetic profiles.
+import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -16,8 +17,8 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
     capacity: releaseCapacity(at("claims.sqlite"), async ({ workload }) => {
       NodeFS.appendFileSync(at("workloads"), phase + "=" + workload + "\n");
       return {
-        sampledAt: Date.now(),
-        expiresAt: Date.now() + 5000,
+        sampledAt: DateTime.toEpochMillis(DateTime.nowUnsafe()),
+        expiresAt: DateTime.toEpochMillis(DateTime.nowUnsafe()) + 5000,
         state: exists("pressure") ? "hold" : "admit",
         available: {
           bytes: workload === "release:upload" ? 2 ** 30 : 6 * 2 ** 30,

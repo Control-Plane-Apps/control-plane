@@ -22,6 +22,7 @@ import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { cn } from "../../lib/utils";
 import { Switch } from "../ui/switch";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import {
   canToggleAutoAccept,
@@ -112,10 +113,9 @@ function AgentLabel({
       <span className="truncate">{label}</span>
     </>
   );
-  return onOpen ? (
+  const element = onOpen ? (
     <button
       type="button"
-      title={description}
       aria-label={description}
       className={cn(
         classes,
@@ -126,9 +126,14 @@ function AgentLabel({
       {content}
     </button>
   ) : (
-    <span title={description} className={classes}>
-      {content}
-    </span>
+    <span className={classes}>{content}</span>
+  );
+  if (!description) return element;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={element} />
+      <TooltipPopup>{description}</TooltipPopup>
+    </Tooltip>
   );
 }
 

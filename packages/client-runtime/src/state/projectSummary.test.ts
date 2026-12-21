@@ -3,6 +3,7 @@ import type {
   ProjectStatus,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -368,6 +369,7 @@ describe("decisions across Projects", () => {
 
 describe("Summary item pages", () => {
   const NOW = Date.parse(AT);
+  const isoAt = (epochMillis: number) => DateTime.formatIso(DateTime.makeUnsafe(epochMillis));
   const DAY = 24 * 60 * 60 * 1000;
 
   it("opens a lone waiting item directly and a shared reason as a group", () => {
@@ -412,17 +414,17 @@ describe("Summary item pages", () => {
   });
 
   it("asks for an update after 3 days without news, never on finished work", () => {
-    const old = new Date(NOW - 3 * DAY).toISOString();
+    const old = isoAt(NOW - 3 * DAY);
     expect(summaryAsksForUpdate(status("a", { updatedAt: old }), NOW)).toBe(true);
     expect(summaryAsksForUpdate(status("b", { updatedAt: AT }), NOW)).toBe(false);
     expect(summaryAsksForUpdate(status("c", { kind: "done", updatedAt: old }), NOW)).toBe(false);
   });
 
   it("formats ages short for rows and long for what an item waits on", () => {
-    expect(summaryAgeShort(new Date(NOW - 12 * 60_000).toISOString(), NOW)).toBe("12m");
-    expect(summaryAgeShort(new Date(NOW - 2 * DAY).toISOString(), NOW)).toBe("2d");
-    expect(summaryAgeLong(new Date(NOW - 2 * DAY).toISOString(), NOW)).toBe("2 days");
-    expect(summaryAgeLong(new Date(NOW - 60 * 60_000).toISOString(), NOW)).toBe("1 hour");
+    expect(summaryAgeShort(isoAt(NOW - 12 * 60_000), NOW)).toBe("12m");
+    expect(summaryAgeShort(isoAt(NOW - 2 * DAY), NOW)).toBe("2d");
+    expect(summaryAgeLong(isoAt(NOW - 2 * DAY), NOW)).toBe("2 days");
+    expect(summaryAgeLong(isoAt(NOW - 60 * 60_000), NOW)).toBe("1 hour");
     expect(summaryAgeShort(null, NOW)).toBe("");
   });
 

@@ -113,7 +113,7 @@ export function createHomeListHeaderItems(input: {
             ? [{ type: "action" as const, label: "View Settled", onPress: input.onOpenSettled }]
             : []),
           {
-            type: "action",
+            type: "action" as const,
             label: "Settings",
             onPress: input.onOpenSettings,
           },

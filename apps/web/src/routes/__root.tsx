@@ -62,6 +62,7 @@ import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { shellEnvironment } from "../state/shell";
 import { useAtomValue } from "@effect/atom-react";
+import * as Schema from "effect/Schema";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
 import {
@@ -304,11 +305,13 @@ function HostedStaticEnvironmentBootstrap() {
   return null;
 }
 
+const isPrimaryEnvironmentRequestError = Schema.is(PrimaryEnvironmentRequestError);
+
 function RootRouteErrorView({ error }: ErrorComponentProps) {
   useEffect(() => {
     // A committed backend error page waits for retry. The next auth attempt
     // rearms the mount deadline when it settles, even if React then fails.
-    if (error instanceof PrimaryEnvironmentRequestError) {
+    if (isPrimaryEnvironmentRequestError(error)) {
       window.desktopUiUpdates?.waitingForAuth?.(true);
     }
   }, [error]);

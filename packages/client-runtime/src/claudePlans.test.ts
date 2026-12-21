@@ -1,5 +1,5 @@
 import { EnvironmentId, ProviderInstanceId, type ClaudePlanState } from "@t3tools/contracts";
-import { expect, it } from "vitest";
+import { expect, it } from "vite-plus/test";
 import { optimisticClaudePlan } from "./claudePlans.ts";
 
 it("optimistically changes only the selected role at the displayed revision", () => {
