@@ -244,3 +244,50 @@ it.effect(
       });
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("allows only attributed history on open questions and legacy user actions", () =>
+  Effect.gen(function* () {
+    const action: ProjectStatus = {
+      id: row.id,
+      title: row.title,
+      summary: "Sign in",
+      state: "needs-you",
+      action: "Sign in",
+      url: "https://example.org",
+      updatedAt: now,
+    };
+    for (const stored of [create(), action]) {
+      const write = {
+        type: "project.status.set",
+        commandId,
+        projectId,
+        actor: "status-model",
+        expectedRevision: stored.updatedAt,
+        createdAt: "2026-12-21T00:05:00.000Z",
+        change: { kind: "upsert", id: stored.id, update: "The next check is ready." },
+      } as const;
+      const event = yield* decideStatusSet(model([stored]), write);
+      if (!("payload" in event) || !("statusId" in event.payload) || !("status" in event.payload))
+        throw new Error("Missing history event");
+      expect(event.payload.status).toEqual(stored);
+      expect(event.payload).toMatchObject({
+        update: { actor: "status-model", text: write.change.update, at: write.createdAt },
+      });
+      for (const change of [
+        { statusKind: "in-progress" as const },
+        { title: "Renamed" },
+        { action: "Changed" },
+        { url: "https://example.com" },
+        { summary: "Edited" },
+        { clearDecision: true },
+        { update: "One. Two. Three." },
+      ]) {
+        yield* Effect.flip(
+          decideStatusSet(model([stored]), { ...write, change: { ...write.change, ...change } }),
+        );
+      }
+      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, expectedRevision: null }));
+      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, actorThreadId: threadId }));
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

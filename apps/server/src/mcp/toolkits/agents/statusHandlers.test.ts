@@ -582,20 +582,20 @@ describe("the Assistant's access to every Project's board", () => {
         }
         expect(yield* readMarker(PROJECT_ID)).toEqual(before);
         yield* tools.set(COORDINATOR, { id: PAYOUTS.id, kind: "queued" });
-        const moved = yield* tools.set(ASSISTANT, {
-          projectId: PROJECT_ID,
+        const action = {
           id: PAYOUTS.id,
           kind: "your-move",
           action: "Sign in",
           agents: [PDF],
-        });
+        } as const;
+        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, ...action }).pipe(Effect.flip);
+        const moved = yield* tools.set(COORDINATOR, action);
         expect(moved.status).toMatchObject({ kind: "your-move", agents: [PDF] });
-        yield* tools.set(ASSISTANT_CHANNEL, {
-          projectId: PROJECT_ID,
-          id: PAYOUTS.id,
-          kind: "done",
-          remove: true,
-        });
+        const removal = { id: PAYOUTS.id, kind: "done", remove: true } as const;
+        yield* tools
+          .set(ASSISTANT_CHANNEL, { projectId: PROJECT_ID, ...removal })
+          .pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, removal);
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
       }),
     ),

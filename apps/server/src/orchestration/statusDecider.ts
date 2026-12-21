@@ -76,6 +76,14 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
+function validStatusUpdate(text: string): boolean {
+  return (
+    text.trim().length > 0 &&
+    text.length <= PROJECT_STATUS_DETAIL_MAX &&
+    [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(text)].length <= 2
+  );
+}
+
 function hasDecisionFields(change: UpsertChange): boolean {
   return (
     change.questions !== undefined ||
@@ -296,12 +304,7 @@ export function applyStatusUpsert(input: {
     (outcomes.at(-2)?.label !== "Tested" || outcomes.at(-1)?.label !== "In the build")
   )
     return "Next deploy outcomes must end with Tested and In the build.";
-  if (
-    change.update !== undefined &&
-    (!change.update.trim() ||
-      change.update.length > PROJECT_STATUS_DETAIL_MAX ||
-      [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(change.update)].length > 2)
-  )
+  if (change.update !== undefined && !validStatusUpdate(change.update))
     return "An update needs one or two sentences of at most 600 characters total.";
   const explicit =
     change.statusKind ??
@@ -532,7 +535,7 @@ function statusEvent(
       payload: {
         projectId: command.projectId,
         statusId,
-        status: status && syncQuestion(status),
+        status: update?.actor === "status-model" ? status : status && syncQuestion(status),
         ...(update ? { update } : {}),
       },
     }),
@@ -605,6 +608,28 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
   if (!owner) {
+    // A history entry must not advance the revision or change an outstanding request.
+    const action = stored && statusKindOf(stored) === "your-move";
+    if (
+      model &&
+      stored &&
+      (action ||
+        stored.questions?.some((q) => !q.answeredAt) ||
+        (stored.decision && !stored.decision.answeredAt)) &&
+      command.actorThreadId === undefined &&
+      command.remoteActor === undefined &&
+      command.expectedRevision === stored.updatedAt &&
+      change.kind === "upsert" &&
+      change.update !== undefined &&
+      validStatusUpdate(change.update) &&
+      Object.keys(change).every((key) => key === "kind" || key === "id" || key === "update")
+    ) {
+      return yield* statusEvent(command, stored.id, stored, {
+        actor: "status-model",
+        at: command.createdAt,
+        text: change.update,
+      });
+    }
     // Check the current row before removal or a change of kind can discard it.
     if (
       stored?.questions?.some((question) => !question.answeredAt) ||
@@ -623,6 +648,19 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       return yield* invariant(
         command.type,
         "Only the owning Project coordinator can set deployment membership or outcomes.",
+      );
+    }
+    if (
+      action ||
+      (change.kind === "upsert" &&
+        (change.statusKind === "your-move" ||
+          change.state === "needs-you" ||
+          change.action !== undefined ||
+          change.url !== undefined))
+    ) {
+      return yield* invariant(
+        command.type,
+        "Only the owning Project coordinator can change a user action.",
       );
     }
     const actorProject = local
@@ -654,8 +692,6 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
         command.remoteActor ||
         change.kind !== "upsert" ||
         Object.keys(change).some((key) => !allowed.has(key)) ||
-        change.statusKind === "your-move" ||
-        (stored && statusKindOf(stored) === "your-move") ||
         (change.outcomes &&
           (!stored?.outcomes ||
             change.outcomes.length !== stored.outcomes.length ||

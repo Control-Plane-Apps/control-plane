@@ -746,6 +746,17 @@ describe("ReachHost", () => {
             return project.assistant!.statuses![0]!;
           });
           const row = yield* read;
+          const update = "The review finished.";
+          yield* dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actor: "status-model",
+            expectedRevision: row.updatedAt,
+            createdAt: AT,
+            change: { kind: "upsert", id: "ship", update },
+          });
+          expect(yield* read).toEqual(row);
           const answers = row
             .questions!.slice(0, 2)
             .map(({ openedAt }) => ({ openedAt, response: "Yes" }));
@@ -776,7 +787,7 @@ describe("ReachHost", () => {
           expect((yield* read).nextDeploy).toBe(true);
           expect(yield* call("status.history", target, Schema.Unknown)).toMatchObject({
             ok: true,
-            value: { updates: [{ text: "Waiting" }] },
+            value: { updates: [{ text: update, actor: "status-model" }, { text: "Waiting" }] },
           });
         }),
       ),
