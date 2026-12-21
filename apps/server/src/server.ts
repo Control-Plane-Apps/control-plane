@@ -1,13 +1,10 @@
+import * as StatusModelReactor from "./orchestration/StatusModelReactor.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeHttp from "node:http";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentHttpApi,
-  ProviderDriverKind,
-  type RepositoryIdentity,
-} from "@cp/contracts";
+import { EnvironmentHttpApi, ProviderDriverKind, type RepositoryIdentity } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -274,7 +271,7 @@ const PlatformServicesLive = NodeServices.layer;
 
 const BaseReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(OrchestrationReactorLive),
-  Layer.provideMerge(QuietThreadReactor.layer),
+  Layer.provideMerge(Layer.merge(QuietThreadReactor.layer, StatusModelReactor.layer)),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),

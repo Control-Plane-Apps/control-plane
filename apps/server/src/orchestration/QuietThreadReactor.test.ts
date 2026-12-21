@@ -4,7 +4,12 @@ import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contract
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { makeQuietChecks } from "./QuietThreadReactor.ts";
+import { TestClock } from "effect/testing";
+import { MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
+import * as recovery from "./interruptedRecoveryFixture.ts";
+import { layer, QuietThreadReactor, makeQuietChecks } from "./QuietThreadReactor.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
@@ -132,3 +137,56 @@ it.effect("rechecks unavailable ownership at five minutes and every two minutes 
     expect(yield* sql`SELECT * FROM projection_thread_messages`).toHaveLength(0);
   }).pipe(Effect.provide(BaseEngineLayer)),
 );
+
+for (const scenario of ["provider", "human Stop"] as const) {
+  it.effect("runs silent assignment recovery from the registered timer after " + scenario, () =>
+    Effect.gen(function* () {
+      const start = Date.parse(recovery.NOW);
+      yield* TestClock.setTime(start);
+      const { sql } = yield* recovery.fixture(scenario);
+      // Independent queued work proves that the completion queue is still connected.
+      yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,runtime_mode,interaction_mode,created_at,updated_at,pinned_at)
+        VALUES ('manager',${recovery.PROJECT},'Manager','{"provider":"codex","model":"gpt-5"}','full-access','default',${NOW},${NOW},${NOW})`;
+      yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,source_json)
+        VALUES ('queued-request',${recovery.PROJECT},'manager',${recovery.COORDINATOR},'build','review','decision','local','Review','[]', (SELECT max(sequence) FROM orchestration_events),'{"kind":"agent","threadId":"coordinator","threadTitle":"Coordinator","replyTo":"coordinator"}')`;
+      yield* sql`UPDATE manager_phases SET receipt_state='queued' WHERE request_id='queued-request'`;
+      yield* sql`UPDATE manager_phase_receipts SET recorded_at=${NOW} WHERE request_id='queued-request'`;
+      const posts = sql`SELECT message_id,text FROM projection_thread_messages WHERE thread_id=${recovery.COORDINATOR}`;
+      const before = yield* posts;
+      const starts = sql`SELECT 1 FROM orchestration_events WHERE command_id=${recovery.recoveryId} AND event_type='thread.turn-start-requested'`;
+      const wakes: ProjectId[] = [];
+      // Offset startup so the five-minute threshold falls between ticks.
+      yield* TestClock.adjust("1 second");
+      yield* Effect.gen(function* () {
+        const launch = yield* QuietThreadReactor;
+        yield* launch;
+        yield* TestClock.adjust("299 seconds");
+        expect(yield* starts).toHaveLength(0);
+        expect(wakes).toEqual([]);
+        yield* TestClock.adjust("1 second");
+        expect(wakes).toEqual([recovery.PROJECT]);
+        expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);
+        yield* sql`UPDATE manager_phases SET hold='Review pending' WHERE request_id='queued-request'`;
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);
+        expect(wakes).toEqual([recovery.PROJECT]);
+        expect(yield* posts).toEqual(before);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(AgentCompletionReactor, {
+          start: () => Effect.void,
+          drain: Effect.void,
+          enqueueProject: (id) =>
+            Effect.sync(() => {
+              wakes.push(id);
+            }),
+        }),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(recovery.EngineLayer, ServerSettings.layerTest(), MemoryRemoteAgentStore),
+      ),
+    ),
+  );
+}
