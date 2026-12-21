@@ -472,3 +472,36 @@ describe("open decisions in the coordinator feed", () => {
     expect(answerable(rows)).toEqual([]);
   });
 });
+
+describe("coordinator interactions in a steered turn", () => {
+  const steered = TurnId.make("steered");
+  const call = (id: string, tool: string, extra: Partial<OrchestrationThreadActivity> = {}) =>
+    ({
+      ...event,
+      id: EventId.make(id),
+      summary: "cplane · " + tool,
+      tone: "tool",
+      turnId: steered,
+      payload: { itemType: "mcp_tool_call", data: { item: { server: "cplane", tool } } },
+      ...extra,
+    }) as OrchestrationThreadActivity;
+  const quiet = { ...state, activity: [], activeCount: 0 };
+  const ask = { ...message("ask", "user"), turnId: steered };
+  const activities = [
+    call("send", "cp_agent_message"),
+    call("status", "cp_status_set"),
+    call("broken", "cp_agent_message", { tone: "error" }),
+    call("browse", "preview_click"),
+  ];
+
+  it("folds routine calls into the history and leaves the rest in the conversation", () => {
+    const view = quietConversation({ messages: [ask], activities }, quiet);
+    expect(view.activities.map((a) => a.id)).toEqual(["broken", "browse"]);
+    const history = quietMobileHistory(quiet, [ask], activities);
+    expect(history.tail.map((e) => e.id)).toEqual(["command:send", "command:status"]);
+    // The Assistant keeps its own calls inline.
+    expect(quietConversation({ messages: [ask], activities }, quiet, true).activities).toEqual(
+      activities,
+    );
+  });
+});

@@ -18,6 +18,28 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
+import { isControlPlaneCoordinationCall } from "@t3tools/client-runtime/work-log/presentation";
+
+type Activity = OrchestrationThread["activities"][number];
+const toolActivity = (e: Activity) =>
+  e.tone !== "approval" &&
+  e.tone !== "error" &&
+  /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind);
+
+// Messages, sends, agent starts, status and memory calls are routine coordination
+// in any turn, including one a person steered.
+function routine(e: Activity) {
+  if (!toolActivity(e)) return false;
+  const payload = e.payload as Record<string, unknown> | null;
+  const data = payload?.data as Record<string, unknown> | undefined;
+  const title = payload?.title;
+  return isControlPlaneCoordinationCall({
+    label: e.summary,
+    ...(typeof title === "string" ? { toolTitle: title } : {}),
+    toolData: typeof data?.toolName === "string" ? data : data?.item,
+    itemType: typeof payload?.itemType === "string" ? payload.itemType : undefined,
+  });
+}
 
 export function quietStateFor(
   coordinatorId: string | undefined,
@@ -43,12 +65,10 @@ export function quietConversation(
   });
   return {
     messages: visible,
-    activities: detail.activities.filter(
-      (event) =>
-        (!assistant && (event.tone === "approval" || event.tone === "error")) ||
-        !event.turnId ||
-        !turns.has(event.turnId) ||
-        (!assistant && !/^(tool|task)\.(started|updated|completed|progress)$/.test(event.kind)),
+    activities: detail.activities.filter((event) =>
+      !event.turnId || !turns.has(event.turnId)
+        ? assistant || !routine(event)
+        : !assistant && !toolActivity(event),
     ),
   };
 }
@@ -104,12 +124,7 @@ export function quietMobileHistory(
   const { visible, automated, hidden } = quietMessageGroups({ quietThread: state, messages });
   const commands = deriveWorkLogEntries(
     activities.filter(
-      (e) =>
-        e.turnId &&
-        automated.has(e.turnId) &&
-        e.tone !== "approval" &&
-        e.tone !== "error" &&
-        /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind),
+      (e) => routine(e) || (e.turnId && automated.has(e.turnId) && toolActivity(e)),
     ),
   );
   const events: QuietActivity[] = state.activity.filter((e) => e.action !== "Direct steer");

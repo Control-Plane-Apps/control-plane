@@ -5,6 +5,7 @@ import { ThreadId } from "@t3tools/contracts";
 import {
   commandDetailRepeatsCommand,
   extractCommandOutputText,
+  isControlPlaneCoordinationCall,
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
   singleEntryUsesSummaryLabel,
@@ -1075,5 +1076,29 @@ describe("Icons board row labels (screenshot pass 5)", () => {
     expect(workEntryRowToolIcon({ label: "Slack", tone: "tool", toolIcon: favicon })).toEqual(
       favicon,
     );
+  });
+});
+
+describe("isControlPlaneCoordinationCall", () => {
+  it("matches Control Plane coordination calls from every provider shape", () => {
+    const yes = [
+      { label: "x", toolData: { server: "cplane", tool: "cp_agent_message" } },
+      { label: "x", toolData: { toolName: "mcp__cplane__cp_status_set" } },
+      { label: "cplane · memory_record" },
+      { label: "x", toolTitle: "cplane_cp_thread_send" },
+      { label: "t3-code.t3_thread_read", itemType: "mcp_tool_call" },
+    ];
+    for (const entry of yes) expect(isControlPlaneCoordinationCall(entry)).toBe(true);
+  });
+  it("leaves hands-on tools, task proposals and other servers visible", () => {
+    const no = [
+      { label: "x", toolData: { server: "cplane", tool: "preview_click" } },
+      { label: "x", toolData: { server: "cplane", tool: "link_pull_request" } },
+      { label: "x", toolData: { server: "cplane", tool: "cp_task_propose" } },
+      { label: "x", toolData: { server: "notes", tool: "memory_record" } },
+      { label: "memory_record" },
+      { label: "cplane · cp_agent_list", itemType: "command_execution" },
+    ];
+    for (const entry of no) expect(isControlPlaneCoordinationCall(entry)).toBe(false);
   });
 });

@@ -174,19 +174,55 @@ export interface WorkEntryToolPresentation {
   readonly linkThreadId?: ThreadId;
 }
 
+// `t3-code` and `t3_thread_send` predate the rename to `cplane` and
+// `cp_thread_send`; they stay matched so stored transcripts keep their labels.
+// A bare `_` separator is OpenCode's `<server>_<tool>` form.
+const CONTROL_PLANE_SERVER = "(?:cplane|t3-code|t3_code|t3code)";
+const CONTROL_PLANE_TOOL_PREFIX = new RegExp(
+  `^(?:mcp__${CONTROL_PLANE_SERVER}__|${CONTROL_PLANE_SERVER}(?:[.:/_]|\\s*·\\s*))`,
+  "i",
+);
+const CONTROL_PLANE_SERVER_NAME = new RegExp(`^${CONTROL_PLANE_SERVER}$`, "i");
+
+/**
+ * True for Control Plane's own coordination calls: messaging, starting and
+ * reading agents, status, tasks, schedules and memory. A coordinator folds
+ * these into its "Coordinated" summary. Browser, device and pull request
+ * tools are hands-on work, and a task proposal has its own card, so they stay
+ * visible. Requires the Control Plane server
+ * in the call, so another server's `memory_*` tool never matches.
+ */
+export function isControlPlaneCoordinationCall(
+  entry: Pick<WorkLogPresentationEntry, "label" | "toolTitle" | "toolData"> & {
+    readonly itemType?: string | undefined;
+  },
+) {
+  if (entry.itemType !== undefined && entry.itemType !== "mcp_tool_call") return false;
+  const data = asRecord(entry.toolData);
+  const names = [data?.toolName, entry.toolTitle, entry.label].flatMap((value) => {
+    if (typeof value !== "string") return [];
+    const label = normalizeCompactToolLabel(value);
+    const name = label.replace(CONTROL_PLANE_TOOL_PREFIX, "");
+    return name === label ? [] : [name];
+  });
+  if (
+    typeof data?.server === "string" &&
+    typeof data.tool === "string" &&
+    CONTROL_PLANE_SERVER_NAME.test(data.server)
+  )
+    names.push(data.tool);
+  return names.some(
+    (name) => /^(?:cp_|memory_|t3_thread_)/.test(name) && name !== "cp_task_propose",
+  );
+}
+
 function resolveT3McpToolPresentation(
   value: string | undefined,
   status: string | undefined,
   data?: unknown,
 ): WorkEntryToolPresentation | null {
   if (!value) return null;
-  // `t3-code` and `t3_thread_send` predate the rename to `cplane` and
-  // `cp_thread_send`; they stay matched so stored transcripts keep their labels.
-  // A bare `_` separator is OpenCode's `<server>_<tool>` form.
-  const name = normalizeCompactToolLabel(value).replace(
-    /^(?:mcp__(?:cplane|t3-code|t3_code|t3code)__|(?:cplane|t3-code|t3_code|t3code)(?:[.:/_]|\s*·\s*))/i,
-    "",
-  );
+  const name = normalizeCompactToolLabel(value).replace(CONTROL_PLANE_TOOL_PREFIX, "");
   if (!Object.hasOwn(T3_MCP_TOOL_LABELS, name)) return null;
 
   const [action, running, completed, detail] = T3_MCP_TOOL_LABELS[name]!;

@@ -11,6 +11,19 @@ import {
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
+import { isControlPlaneCoordinationCall } from "@t3tools/client-runtime/work-log/presentation";
+
+// Messages, sends, agent starts, status and memory calls are routine coordination
+// in any turn, including one a person steered. Failures, approvals and cards with
+// their own actions stay visible.
+const routine = (e: WorkLogEntry) =>
+  e.tone !== "error" &&
+  !e.sourceActivityKind?.startsWith("approval.") &&
+  !e.taskProposal &&
+  !e.questionAnswer &&
+  !e.assistantCard &&
+  !e.agentSpawn &&
+  isControlPlaneCoordinationCall(e);
 
 export function quietState(
   role: string | null,
@@ -31,11 +44,10 @@ export function quietTimeline(
 ) {
   const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
   if (!state) return { messages, work, hidden, automated };
-  const normal = work.filter(
-    (e) =>
-      !e.turnId ||
-      !automated.has(e.turnId) ||
-      (!assistant && (e.tone === "error" || e.sourceActivityKind?.startsWith("approval."))),
+  const normal = work.filter((e) =>
+    !e.turnId || !automated.has(e.turnId)
+      ? assistant || !routine(e)
+      : !assistant && (e.tone === "error" || e.sourceActivityKind?.startsWith("approval.")),
   );
   if (assistant)
     return {
@@ -96,10 +108,11 @@ export function quietTimeline(
   const rows = [
     ...work.filter(
       (e) =>
-        e.turnId &&
-        automated.has(e.turnId) &&
-        e.tone !== "error" &&
-        !e.sourceActivityKind?.startsWith("approval."),
+        routine(e) ||
+        (e.turnId &&
+          automated.has(e.turnId) &&
+          e.tone !== "error" &&
+          !e.sourceActivityKind?.startsWith("approval.")),
     ),
     ...receipts,
   ]
@@ -111,12 +124,10 @@ export function quietTimeline(
     (e) => e.toolLifecycleStatus === "inProgress",
   );
   const fold = (id: string, entries: readonly WorkLogEntry[], active: boolean): WorkLogEntry => {
-    const events = state.activity.filter(
-      (e) =>
-        e.action !== "Direct steer" &&
-        e.at >= entries[0]!.createdAt &&
-        e.at <= entries.at(-1)!.createdAt,
-    );
+    // Count only this fold's own events: a running call joins the tail whatever
+    // its time, so a time window could count another fold's agents again.
+    const own = new Set(entries.map((e) => e.id));
+    const events = state.activity.filter((e) => own.has("quiet:event:" + e.id));
     return {
       id,
       createdAt: entries[0]!.createdAt,
