@@ -2,6 +2,15 @@ import { assert, it } from "@effect/vitest";
 import { createSendGuard, refreshIdle, uncertainSubmissions } from "./desktopUiRefresh";
 import { ThreadId } from "@t3tools/contracts";
 import { makeUpdateBarrier } from "./desktopUpdateBarrier";
+
+function pendingWork() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
 it("refuses installation across unmounts, uploads and queued messages", async () => {
   let queued = true;
   const barrier = makeUpdateBarrier(() => queued || !refreshIdle());
@@ -16,7 +25,7 @@ it("refuses installation across unmounts, uploads and queued messages", async ()
   ref.current = true;
   assert.equal(barrier.reserve(3), "busy");
   ref.current = false;
-  const upload = Promise.withResolvers<void>();
+  const upload = pendingWork();
   const sending = barrier.send(() => upload.promise);
   assert.equal(barrier.reserve(4), "busy");
   upload.resolve();
@@ -37,7 +46,7 @@ it("refuses installation across unmounts, uploads and queued messages", async ()
 it("Send wins a reservation until final commit, including a fast completed send", async () => {
   const barrier = makeUpdateBarrier(() => false);
   let sends = 0;
-  const work = Promise.withResolvers<void>();
+  const work = pendingWork();
   assert.isTrue(barrier.reserve(1));
   const sending = barrier.send(async () => {
     sends++;

@@ -66,6 +66,7 @@ it("resumes a single accepted refresh and waits for the live stream in the repla
   const queue = useQueuedMessageStore.getState();
   source.desktopUiReceipts.observeThread(key, detail("partial"));
   const dispose = watch();
+  if (!dispose) throw new Error("Expected the desktop update watcher to start");
   await vi.advanceTimersByTimeAsync(0);
   const send = source.createSendGuard();
   const entry = queue.enqueue(key, {
@@ -181,6 +182,7 @@ it("checkpoints edits before recovery even when thread restoration is stalled", 
   expect(refreshIdle()).toBe(false);
   pendingDraftWork.begin("another");
   const dispose = watchDesktopUi(false);
+  if (!dispose) throw new Error("Expected the desktop update watcher to start");
   await vi.advanceTimersByTimeAsync(15_000);
   expect(activate).not.toHaveBeenCalled();
   useComposerDraftStore.getState().setPrompt(ref, "offline edit");

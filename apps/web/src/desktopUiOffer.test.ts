@@ -41,6 +41,7 @@ it("offers staged updates promptly, polls after pending sends and withdraws stal
     },
   });
   const dispose = watchDesktopUi();
+  if (!dispose) throw new Error("Expected the desktop update watcher to start");
   await vi.advanceTimersByTimeAsync(0);
   expect(add).not.toHaveBeenCalled();
   revision = "first";
