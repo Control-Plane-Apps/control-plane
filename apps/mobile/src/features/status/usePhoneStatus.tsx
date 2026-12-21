@@ -3,7 +3,7 @@ import { Keyboard } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { setStatusReplyTag } from "../threads/replyContextStore";
 import { statusReplyTagFor } from "./projectStatus.logic";
-import { phoneBoard } from "./phoneStatus.logic";
+import { phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
 import { PhoneStatusCard } from "./PhoneStatusCard";
 import { StatusToggle } from "./PhoneStatusIcons";
 import { usePhoneStatusActions } from "./usePhoneStatusActions";
@@ -37,6 +37,7 @@ export function usePhoneStatus(
     [change, key, line, open],
   );
   return {
+    open,
     onChange: open ? onChange : change,
     placeholder: open ? (line ? "Ask about this" : "Send a message") : undefined,
     button: available ? (
@@ -54,7 +55,7 @@ export function usePhoneStatus(
     ) : null,
     card: open ? (
       <PhoneStatusCard
-        key={JSON.stringify([key, line?.status.id, next])}
+        key={phoneStatusPageKey(key, line, next)}
         lines={lines}
         line={line}
         next={next}

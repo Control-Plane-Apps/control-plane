@@ -8,6 +8,7 @@ import {
 import { useIsFocused } from "@react-navigation/native";
 import { AppText as Text } from "../../components/AppText";
 import { switchQuietDraft } from "../../state/use-composer-drafts";
+import { decisionDeckAttempt } from "../status/phoneStatus.logic";
 import { usePhoneStatus } from "../status/usePhoneStatus";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { setStatusReplyTag } from "./replyContextStore";
@@ -927,8 +928,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     )
       return;
     const key = JSON.stringify([selectedThreadKey, question.target.id, question.target.version]);
-    if (attempted.current === key) return;
-    attempted.current = key;
+    const attempt = decisionDeckAttempt(attempted.current, key, statusCard.open);
+    attempted.current = attempt.attempted;
+    if (!attempt.open) return;
     if (
       !question.blocked() &&
       endFollowEnabled &&
@@ -942,6 +944,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       question.open();
   }, [
     question,
+    statusCard.open,
     focusedThread,
     showContent,
     contentPresentationKind,

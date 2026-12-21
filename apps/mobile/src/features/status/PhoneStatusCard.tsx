@@ -9,7 +9,7 @@ import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
-import { selectedAnswers, type PhoneLine, type Picks } from "./phoneStatus.logic";
+import { phoneLineLabel, selectedAnswers, type PhoneLine, type Picks } from "./phoneStatus.logic";
 
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
@@ -306,6 +306,7 @@ export function PhoneStatusCard({
               accessibilityRole="button"
               hitSlop={5}
               style={{ ...row, gap: 5, marginLeft: -3, flexShrink: 1 }}
+              accessibilityLabel={`Back to ${deploy(next)}`}
               onPress={() => select(next)}
             >
               <Chevron back />
@@ -340,7 +341,12 @@ export function PhoneStatusCard({
             <View style={{ flex: 1 }} />
           </>
         )}
-        <Pressable accessibilityRole="button" hitSlop={5} onPress={hide}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Hide Status"
+          hitSlop={5}
+          onPress={hide}
+        >
           <Text style={header}>Hide</Text>
         </Pressable>
       </View>
@@ -364,7 +370,12 @@ export function PhoneStatusCard({
         >
           {line ? (
             <View style={{ borderTopWidth: 1, borderColor: c.rule, paddingTop: 14 }}>
-              <View style={{ ...row, gap: 12 }}>
+              <View
+                accessible
+                accessibilityRole="header"
+                accessibilityLabel={phoneLineLabel(line)}
+                style={{ ...row, gap: 12 }}
+              >
                 <LineIcon line={line} />
                 <Text
                   style={{ flex: 1, fontSize: 17, lineHeight: 22, fontWeight: "600", color: c.ink }}
@@ -384,6 +395,7 @@ export function PhoneStatusCard({
               .map((l) => (
                 <Pressable
                   key={l.status.id}
+                  accessibilityLabel={phoneLineLabel(l)}
                   accessibilityRole="button"
                   onPress={() => select(next, l.status.id)}
                   style={{ ...row, minHeight: 49, gap: 12, borderTopWidth: 1, borderColor: c.rule }}
@@ -460,7 +472,7 @@ export function PhoneStatusCard({
       {menu && line ? (
         <>
           <Pressable
-            accessibilityLabel="Hide"
+            accessibilityLabel="Hide Move deploy"
             style={{ position: "absolute", inset: 0 }}
             onPress={() => setMenu(false)}
           />

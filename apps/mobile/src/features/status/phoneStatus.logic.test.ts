@@ -1,6 +1,13 @@
 import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { phoneBoard, phoneLine, selectedAnswers } from "./phoneStatus.logic";
+import {
+  decisionDeckAttempt,
+  phoneLineLabel,
+  phoneStatusPageKey,
+  phoneBoard,
+  phoneLine,
+  selectedAnswers,
+} from "./phoneStatus.logic";
 
 const at = "2026-11-01T10:00:00.000Z";
 const later = "2026-11-01T11:00:00.000Z";
@@ -92,5 +99,38 @@ describe("phone Status", () => {
     expect(phoneLine(status("x", { state: "needs-you", decision: answered })).stage).toBe(
       "working",
     );
+  });
+});
+
+describe("Status composer ownership", () => {
+  it("suppresses the automatic deck through Hide but allows a new question", () => {
+    const reading = decisionDeckAttempt(null, "question-1", true);
+    expect(reading.open).toBe(false);
+    expect(decisionDeckAttempt(reading.attempted, "question-1", false).open).toBe(false);
+    expect(decisionDeckAttempt(reading.attempted, "question-2", false).open).toBe(true);
+  });
+  it("keeps both draft types across a deploy move without leaking to another line", () => {
+    const before = phoneLine(status("one", { state: "needs-you", questions: [first, second] }));
+    const moved = phoneLine({ ...before.status, nextDeploy: true, updatedAt: later });
+    const key = phoneStatusPageKey("thread", before, false);
+    expect(phoneStatusPageKey("thread", moved, true)).toBe(key);
+    expect(phoneStatusPageKey("thread", phoneLine({ ...moved.status, id: "two" }), true)).not.toBe(
+      key,
+    );
+    expect(phoneStatusPageKey("other", moved, true)).not.toBe(key);
+    const picks = { [at]: { custom: "Later" }, [later]: "recommended" } as const;
+    expect(selectedAnswers(moved.questions, picks)).toEqual([
+      { openedAt: later, response: "Stop" },
+      { openedAt: at, response: "Later" },
+    ]);
+  });
+  it("announces the stage when the same line changes state", () => {
+    const line = status("build");
+    expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Stuck");
+    expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
+      "build, Needs you",
+    );
+    expect(phoneLineLabel(phoneLine({ ...line, state: "done" }))).toBe("build, Done");
   });
 });

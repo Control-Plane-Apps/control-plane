@@ -37,6 +37,24 @@ export function phoneLine(status: ProjectStatus) {
 }
 export type PhoneLine = ReturnType<typeof phoneLine>;
 
+const stageLabels = { question: "Needs you", stuck: "Stuck", working: "On track", done: "Done" };
+
+export function phoneLineLabel(line: PhoneLine) {
+  return `${line.status.title}, ${stageLabels[line.stage]}`;
+}
+
+// Only the list changes identity on a tab switch. A move must keep the line's
+// local drafts, which are already scoped to question versions by openedAt.
+export function phoneStatusPageKey(thread: string, line: PhoneLine | undefined, next: boolean) {
+  return JSON.stringify([thread, line?.status.id ?? next]);
+}
+
+// Consume the automatic opening once, including when the user is already
+// reading Status. Hiding the card must not launch the same question.
+export function decisionDeckAttempt(previous: string | null, key: string, statusOpen: boolean) {
+  return { attempted: key, open: previous !== key && !statusOpen };
+}
+
 const order = { question: 0, stuck: 1, working: 2, done: 3 };
 export function phoneBoard(statuses: readonly ProjectStatus[]) {
   return statuses
