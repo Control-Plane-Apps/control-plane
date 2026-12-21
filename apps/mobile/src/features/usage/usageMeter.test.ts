@@ -197,6 +197,23 @@ describe("accountsSections", () => {
       );
     expect(rows("work")).toEqual(["Claude Work"]);
     expect(rows("personal")).toEqual(["Claude Personal"]);
+    expect(rows("work")).toEqual(["Claude Work"]);
+    // The picker still offers the plan not in use, and the out card can suggest it.
+    const claude = buildUsageMeter([], plans("work"))[0]!;
+    expect(claude.accounts.map((entry) => entry.planAccountId)).toEqual(["work", "personal"]);
+  });
+
+  it("ignores every host Claude read once two plans are known", () => {
+    const meter = buildUsageMeter(
+      [
+        account("claudeAgent", "host-no-email", [window("session", 1)]),
+        account("claudeAgent", "host-other", [window("session", 2)], "Someone else"),
+      ],
+      plans("personal"),
+    );
+    expect(accountsSections(meter).flatMap((section) => section.rows.map((r) => r.label))).toEqual([
+      "Claude Personal",
+    ]);
   });
 
   it("keeps Codex accounts read-only until the server can select them (E3)", () => {

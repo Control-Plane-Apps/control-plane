@@ -22,7 +22,10 @@ import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
-import { activePlanAccountId, hideInactivePlanAccounts } from "../claude-plans/mobileClaudePlans";
+import {
+  activePlanAccountId,
+  selectedClaudeLimitAccounts,
+} from "../claude-plans/mobileClaudePlans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
 import { ResetCredits } from "./UsageLimitsSection";
 import { useProviderColors } from "./usageProviders";
@@ -44,10 +47,10 @@ function usePlanLimitAccounts(
   presentations: Parameters<typeof collectLimitAccounts>[0],
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
 ) {
-  const { state } = useMobileClaudePlans();
-  return hideInactivePlanAccounts(
+  const { state, accounts } = useMobileClaudePlans();
+  return selectedClaudeLimitAccounts(
     collectLimitAccounts(presentations, planLimitAccounts(state, selectedEnvironmentIds)),
-    state,
+    { supported: accounts.length >= 2, state },
   );
 }
 
