@@ -16,6 +16,7 @@ export function useStatusColors() {
     working: dark ? t["--color-info-accent"] : "#3b82f6",
     done: dark ? t["--color-success-accent"] : "#16a34a",
     stuck: t["--color-danger-border"],
+    link: t["--color-link"],
     paper: t["--color-card"],
     rule: t["--color-border-subtle"],
     border: t["--color-composer-border"],

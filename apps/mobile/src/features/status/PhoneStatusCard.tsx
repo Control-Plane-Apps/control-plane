@@ -76,7 +76,7 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
               void Linking.openURL(status.url!).catch(() => Alert.alert("Could not open the link"))
             }
           >
-            <Text style={{ ...body, color: c.ink, textDecorationLine: "underline" }}>
+            <Text style={{ ...body, color: c.link, textDecorationLine: "underline" }}>
               {status.action}
             </Text>
           </Pressable>
