@@ -233,7 +233,7 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
-import { QuietThread } from "./quiet/QuietThread";
+import { quietUpdates } from "./quiet/quietUpdates";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
 import { useQuietRead } from "./quiet/useQuietRead";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
@@ -3638,9 +3638,8 @@ export default function ChatView(props: ChatViewProps) {
   );
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
-  const hasQuietFooter =
-    quiet &&
-    (quiet.activeCount || quiet.items.length || quiet.history.length || quiet.decisions.length);
+  const updates = useMemo(() => (quiet ? quietUpdates(quiet) : []), [quiet]);
+  const hasQuietUpdates = updates.length > 0;
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -3663,7 +3662,7 @@ export default function ChatView(props: ChatViewProps) {
     quietView.work,
   ]);
   const displayedTimeline = resolveThreadSwitchTimeline({
-    loading: !hasQuietFooter && timelineEntries.length === 0 && threadSyncPhase !== null,
+    loading: !hasQuietUpdates && timelineEntries.length === 0 && threadSyncPhase !== null,
     activeThreadKey,
     nextEntries: timelineEntries,
     rememberedForActive: peekRememberedThreadTimeline<typeof timelineEntries>(activeThreadKey),
@@ -10700,12 +10699,12 @@ export default function ChatView(props: ChatViewProps) {
                 }}
               />
             </div>
-            {!hasQuietFooter && (globalAssistantChrome?.inbox ?? null)}
+            {!hasQuietUpdates && (globalAssistantChrome?.inbox ?? null)}
             {/* Messages Wrapper */}
             <div
               className={cn(
                 "relative flex min-h-0 flex-1 flex-col bg-(--surface)",
-                !hasQuietFooter && globalAssistantChrome?.inbox ? "hidden" : null,
+                !hasQuietUpdates && globalAssistantChrome?.inbox ? "hidden" : null,
               )}
             >
               {/* Messages — LegendList handles virtualization and scrolling internally */}
@@ -10734,34 +10733,29 @@ export default function ChatView(props: ChatViewProps) {
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
                   threadTitle={heldTimelineShell?.title ?? activeThread.title}
-                  quietFooter={
-                    !paintOnlyDisplayedTimeline &&
-                    hasQuietFooter &&
-                    quiet &&
-                    activeThreadRef &&
-                    activeThreadKey ? (
-                      <QuietThread
-                        key={activeThreadKey}
-                        state={quiet}
-                        draftRevision={draftRevision}
-                        onRead={markQuietRead}
-                        conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
-                        projectName={
-                          globalAssistantChrome
+                  quietUpdates={paintOnlyDisplayedTimeline ? undefined : updates}
+                  quietProps={
+                    !paintOnlyDisplayedTimeline && quiet && activeThreadRef && activeThreadKey
+                      ? {
+                          state: quiet,
+                          latestSnapshot: updates.at(-1)?.snapshot,
+                          draftRevision,
+                          onRead: markQuietRead,
+                          conversation: composerHasUnsentContent || (isWorking && !quietWorking),
+                          projectName: globalAssistantChrome
                             ? (id) =>
                                 allProjects.find(
                                   (project) =>
                                     project.id === id &&
                                     project.environmentId === activeThreadRef.environmentId,
                                 )?.title ?? "Project"
-                            : undefined
+                            : undefined,
+                          openDecision: (target, order) => {
+                            requestDecision({ threadKey: activeThreadKey, target, order });
+                            useRightPanelStore.getState().open(activeThreadRef, "status");
+                          },
                         }
-                        openDecision={(target, order) => {
-                          requestDecision({ threadKey: activeThreadKey, target, order });
-                          useRightPanelStore.getState().open(activeThreadRef, "status");
-                        }}
-                      />
-                    ) : null
+                      : undefined
                   }
                   timelineEntries={displayedTimeline.entries}
                   latestTurn={paintOnlyDisplayedTimeline ? null : activeLatestTurn}
@@ -10850,7 +10844,7 @@ export default function ChatView(props: ChatViewProps) {
               {/* Loading lines fill the chat until a thread with nothing cached loads. */}
               {threadSyncPhase !== null &&
               !activeEnvironmentUnavailable &&
-              !hasQuietFooter &&
+              !hasQuietUpdates &&
               displayedTimeline.entries.length === 0 ? (
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
                   <ThreadLoadingLines phase={threadSyncPhase} />

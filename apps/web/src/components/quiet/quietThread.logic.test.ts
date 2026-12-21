@@ -1,3 +1,4 @@
+import { insertQuietUpdates, quietUpdates } from "./quietUpdates";
 import { describe, expect, it } from "vite-plus/test";
 import {
   MessageId,
@@ -186,4 +187,73 @@ describe("quiet coordinator timeline", () => {
       matchDecision([entry("one", { openedAt: "2026-12-19T22:01:00.000Z" })], question),
     ).toBeUndefined();
   });
+});
+
+it.each(["Assistant", "Coordinator"])("interleaves %s changes once after reload", (role) => {
+  const time = (minute: number) => new Date(Date.parse(at) + minute * 60000).toISOString();
+  const hold = {
+    id: "site",
+    statusId: "site",
+    projectId: "one",
+    kind: "hold",
+    text: "Preview batch",
+    updatedAt: time(1),
+    ...(role === "Assistant"
+      ? { environmentId: "remote", coordinatorThreadId: "coordinator", projectTitle: "Project" }
+      : {}),
+  };
+  const first = { ...state, items: [hold, hold], updatedAt: time(2) };
+  const repeated = {
+    ...first,
+    revision: 2,
+    updatedAt: time(4),
+    items: [{ ...hold, updatedAt: time(4) }],
+  };
+  const resolved = {
+    ...repeated,
+    revision: 3,
+    updatedAt: time(6),
+    decisions: [],
+    items:
+      role === "Assistant" ? [] : [{ ...hold, kind: "done", text: "Complete", updatedAt: time(5) }],
+    history: [first, first, repeated],
+  };
+  const updates = quietUpdates(structuredClone(resolved));
+  expect(updates.map((row) => row.createdAt)).toEqual(
+    role === "Assistant" ? [at, time(1)] : [at, time(1), time(5)],
+  );
+  expect(
+    updates.flatMap((row) => row.snapshot.items).filter((item) => item.kind === "hold"),
+  ).toEqual([hold]);
+  const rows = [3, 7].map((minute) => ({ createdAt: time(minute), id: "message" + minute }));
+  expect(insertQuietUpdates(rows, updates).map((row) => row.id)).toEqual([
+    updates[0]!.id,
+    updates[1]!.id,
+    "message3",
+    ...(updates[2] ? [updates[2].id] : []),
+    "message7",
+  ]);
+});
+
+it("ignores replayed holds across an empty revision but keeps a new occurrence", () => {
+  const hold = {
+    id: "x",
+    projectId: "p",
+    statusId: "x",
+    kind: "hold",
+    text: "Preview",
+    updatedAt: at,
+  };
+  const initial = { ...state, decisions: [], items: [hold] };
+  const empty = { ...initial, revision: 2, items: [] };
+  const replay = { ...initial, revision: 3 };
+  const next = {
+    ...initial,
+    revision: 5,
+    history: [initial, empty, replay, { ...empty, revision: 4 }],
+  };
+  expect(quietUpdates(next)).toHaveLength(1);
+  expect(
+    quietUpdates({ ...next, items: [{ ...hold, updatedAt: "2026-12-20T01:00:00Z" }] }),
+  ).toHaveLength(2);
 });

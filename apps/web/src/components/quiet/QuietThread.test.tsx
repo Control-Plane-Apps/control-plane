@@ -139,3 +139,27 @@ it("keeps routine progress compact while typing, but shows a hold immediately", 
   await act(() => renderer.update(view("hold")));
   expect(renderer.root.findAllByType("article")).toHaveLength(1);
 });
+
+it("uses live decision order for older updates and retires closed actions", async () => {
+  const openDecision = vi.fn();
+  const snapshot = { ...state, decisions: [second] };
+  const view = (decisions: QuietDecision[]) => (
+    <QuietThread
+      state={{ ...state, revision: 2, decisions, history: [snapshot] }}
+      snapshot={snapshot}
+      conversation={false}
+      openDecision={openDecision}
+    />
+  );
+  await act(() => {
+    renderer = create(view([first, second]));
+  });
+  await act(() => renderer.root.findByType("li").findByType("button").props.onClick());
+  expect(openDecision).toHaveBeenCalledWith(second, [first, second]);
+  await act(() => renderer.update(view([first])));
+  expect(renderer.root.findByType("li").findAllByType("button")).toHaveLength(0);
+  const history = renderer.root.findByType("button");
+  await act(() => history.props.onClick());
+  expect(renderer.root.findAllByType("details")).toHaveLength(1);
+  expect(history.props["aria-expanded"]).toBe(true);
+});
