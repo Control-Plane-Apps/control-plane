@@ -2818,6 +2818,14 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
         const ordinary = yield* query.getThreadDetailSnapshot(threadW, { turnLimit: 2 });
         assert.isTrue(Option.isSome(ordinary));
         if (Option.isSome(ordinary)) assert.isFalse("agentTurns" in (ordinary.value.page ?? {}));
+        const decisionRequest = "cp-remote-send:" + threadW + ":decision";
+        const probe = query
+          .getThreadDetailSnapshot(threadW, { turnLimit: 2, agentTurns: true, decisionRequest })
+          .pipe(Effect.map(Option.getOrThrow));
+        assert.equal((yield* probe).page?.uncommittedDecision, decisionRequest);
+        yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+          VALUES(${decisionRequest},'thread',${threadW},'2026-01-01',1,'accepted')`;
+        assert.isUndefined((yield* probe).page?.uncommittedDecision);
         const linked = yield* query.getThreadDetailSnapshot(threadW, {
           turnLimit: 2,
           agentTurns: true,

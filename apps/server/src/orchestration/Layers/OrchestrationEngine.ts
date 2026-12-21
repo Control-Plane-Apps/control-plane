@@ -145,6 +145,9 @@ interface CommandEnvelope {
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
+  restartPreparation: NonNullable<
+    Parameters<OrchestrationEngineShape["dispatch"]>[1]
+  >["restartPreparation"];
   origin: OrchestrationClientOrigin | undefined;
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   startedAtMs: number;
@@ -900,6 +903,27 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              const restart = envelope.restartPreparation;
+              if (restart && command.type === "thread.session.set") {
+                yield* sql`UPDATE orchestration_command_receipts SET status=status WHERE 0`;
+                const [owned] = yield* sql`SELECT 1 FROM projection_thread_sessions s
+                  JOIN projection_threads t ON t.thread_id=s.thread_id
+                  WHERE s.thread_id=${command.threadId} AND s.status=${restart.status}
+                    AND s.active_turn_id IS ${restart.activeTurnId} AND s.updated_at=${restart.updatedAt}
+                    AND t.created_at=${restart.createdAt} AND t.deleted_at IS NULL AND t.archived_at IS NULL
+                    AND t.pending_approval_count=0 AND t.pending_user_input_count=0
+                    AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                      AND stream_id=${command.threadId} AND sequence>${restart.snapshotSequence}
+                      AND event_type IN ('thread.session-stop-requested','thread.session-set','thread.turn-start-requested'))`;
+                if (!owned)
+                  return {
+                    committedEvents: [],
+                    attachmentCleanups: [],
+                    lastSequence: dispatchStartSequence,
+                    stagedReadModel: null,
+                  } as const;
+                yield* restart.persist;
+              }
               const firstAgentTurn =
                 command.type === "thread.turn.start" &&
                 command.message.messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX);
@@ -1814,6 +1838,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           origin: options?.origin,
           additionalAgentResults: options?.additionalAgentResults ?? [],
           canceledPushSequence: options?.canceledPushSequence,
+          restartPreparation: options?.restartPreparation,
           movePermit,
           result,
           startedAtMs,

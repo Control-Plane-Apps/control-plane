@@ -4369,10 +4369,23 @@ pending_approval_requests AS (
                 ...(state === "running" ? { guardedAnswer: true as const } : {}),
               });
             }
+          // Absence from a bounded message window proves nothing. Consult the
+          // same durable command log that deduplicates a concurrent dispatch.
+          const id = window.decisionRequest;
+          const absent =
+            window.agentTurns &&
+            id?.startsWith("cp-remote-send:" + threadId + ":") &&
+            (yield* sql`SELECT 1
+              WHERE NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${id})
+              AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE command_id=${id})
+              AND NOT EXISTS (SELECT 1 FROM projection_thread_messages WHERE message_id=${id})`.pipe(
+              Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.decisionReceipt")),
+            )).length > 0;
           return Option.some<ThreadDetailTxResult>({
             snapshotSequence,
             core: core.value,
             page: {
+              ...(absent && id ? { uncommittedDecision: id } : {}),
               ...(agentTurns ? { agentTurns } : {}),
               beforeCursor:
                 hasMore && oldest !== undefined

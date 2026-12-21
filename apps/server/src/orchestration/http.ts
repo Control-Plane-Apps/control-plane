@@ -475,6 +475,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
                 ? undefined
                 : {
                     turnLimit: args.payload.turnLimit,
+                    ...(args.payload.decisionRequest
+                      ? { decisionRequest: args.payload.decisionRequest }
+                      : {}),
                     ...(args.payload.agentTurns === "true" ? { agentTurns: true } : {}),
                     ...(args.payload.beforeCursor !== undefined
                       ? { beforeCursor: args.payload.beforeCursor }

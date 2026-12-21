@@ -1,3 +1,4 @@
+import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
 import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
 import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
 import { drainEnabled, installDrain, linkedQueueIdle, persistedIdle } from "./serviceDrain.ts";
@@ -513,7 +514,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
   const liveThreadIds = new Set(
     (yield* providerService.listSessions()).map((session) => session.threadId),
   );
-  const { threads } = yield* query.getCommandReadModel();
+  const { threads, snapshotSequence } = yield* query.getCommandReadModel();
   // Provider startup can report ready before the continuation is submitted.
   // Find those markers in one read rather than querying every idle thread.
   const preparedThreadIds = new Set(
@@ -680,31 +681,60 @@ export const reconcileProviderSessions = Effect.gen(function* () {
         continue;
       }
       const prepared = yield* Effect.gen(function* () {
-        yield* directory.upsert({
-          ...binding.value,
-          status: "starting",
-          runtimePayload: {
-            ...readRuntimePayload(binding.value.runtimePayload),
-            // Keep recovery durable if this process also exits before sending.
-            [SERVER_UPDATE_CONTINUATION_KEY]: session.activeTurnId ?? continuationTurnId,
-            continueAfterServerUpdatePrepared: true,
-            activeTurnId: null,
-          },
-        });
-        const resumedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* orchestrationEngine.dispatch({
-          type: "thread.session.set",
-          commandId: CommandId.make(yield* crypto.randomUUIDv4),
-          threadId: thread.id,
-          session: {
-            ...session,
+        let persisted = false;
+        const persist = directory
+          .upsert({
+            ...binding.value,
             status: "starting",
-            activeTurnId: null,
-            lastError: null,
-            updatedAt: resumedAt,
+            runtimePayload: {
+              ...readRuntimePayload(binding.value.runtimePayload),
+              // Keep recovery durable if this process also exits before sending.
+              [SERVER_UPDATE_CONTINUATION_KEY]: session.activeTurnId ?? continuationTurnId,
+              continueAfterServerUpdatePrepared: true,
+              activeTurnId: null,
+            },
+          })
+          .pipe(
+            Effect.mapError(
+              () =>
+                new OrchestrationCommandInvariantError({
+                  commandType: "thread.session.set",
+                  detail: "Failed to persist restart preparation.",
+                }),
+            ),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                persisted = true;
+              }),
+            ),
+          );
+        const resumedAt = DateTime.formatIso(yield* DateTime.now);
+        yield* orchestrationEngine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId: CommandId.make(yield* crypto.randomUUIDv4),
+            threadId: thread.id,
+            session: {
+              ...session,
+              status: "starting",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: resumedAt,
+            },
+            createdAt: resumedAt,
           },
-          createdAt: resumedAt,
-        });
+          {
+            restartPreparation: {
+              snapshotSequence,
+              status: session.status,
+              activeTurnId: session.activeTurnId,
+              updatedAt: session.updatedAt,
+              createdAt: thread.createdAt,
+              persist,
+            },
+          },
+        );
+        return persisted;
       }).pipe(Effect.retry({ times: 1 }), Effect.exit);
       if (Exit.isFailure(prepared)) {
         if (Cause.hasInterrupts(prepared.cause)) {
@@ -718,6 +748,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
         continue;
       }
 
+      if (!prepared.value) continue;
       yield* forkParked(
         Effect.gen(function* () {
           const continuation = Effect.gen(function* () {
@@ -745,6 +776,9 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${thread.id}
                 AND (created_at<>${thread.createdAt} OR archived_at IS NOT NULL OR deleted_at IS NOT NULL
                   OR pending_approval_count>0 OR pending_user_input_count>0))
+              AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+                AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested'))
               ON CONFLICT DO NOTHING RETURNING previous_turn`;
             if (!claim) return false;
             const resumed = yield* providerService.sendTurn({

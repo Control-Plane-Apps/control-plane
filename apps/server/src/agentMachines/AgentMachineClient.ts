@@ -446,6 +446,7 @@ export const fetchPeerThread = (
   threadId: string,
   turnLimit: number,
   beforeCursor?: string,
+  decisionRequest?: string,
 ): Effect.Effect<
   Option.Option<OrchestrationThreadDetailSnapshot>,
   PeerError,
@@ -458,7 +459,12 @@ export const fetchPeerThread = (
         .threadSnapshot({
           headers: bearer(token),
           params: { threadId },
-          payload: { turnLimit, agentTurns: "true", ...(beforeCursor ? { beforeCursor } : {}) },
+          payload: {
+            turnLimit,
+            ...(decisionRequest ? { decisionRequest } : {}),
+            agentTurns: "true",
+            ...(beforeCursor ? { beforeCursor } : {}),
+          },
         } as Parameters<typeof client.orchestration.threadSnapshot>[0])
         .pipe(
           Effect.map(Option.some),
