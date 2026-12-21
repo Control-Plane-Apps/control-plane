@@ -1,9 +1,6 @@
 import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
-import {
-
-  sidebarThreadReadAt,
-} from "@t3tools/client-runtime/state/thread-status";
+import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
 import { useAssistantChatChrome } from "./assistant/useAssistantChatChrome";
 import { useAssistantOverviewStore } from "./assistant/assistantOverviewStore";
@@ -3319,8 +3316,14 @@ export default function ChatView(props: ChatViewProps) {
     threadError,
   });
   const sessionActivity = useMemo(
-    () => sessionActivityLabel(threadActivities, activeThread?.session, activeLatestTurn),
-    [threadActivities, activeThread?.session, activeLatestTurn],
+    () =>
+      sessionActivityLabel(
+        threadActivities,
+        activeThread?.session,
+        activeLatestTurn,
+        latestUserMessageAt,
+      ),
+    [threadActivities, activeThread?.session, activeLatestTurn, latestUserMessageAt],
   );
   // The server records a running worktree setup on the thread for the whole
   // bootstrap window. That record, with no turn yet, is how a reload or another
@@ -10801,7 +10804,8 @@ export default function ChatView(props: ChatViewProps) {
                       }
                     : {})}
                   isWorking={
-                    !paintOnlyDisplayedTimeline && (sessionActivity !== null || (!quietWorking && isWorking))
+                    !paintOnlyDisplayedTimeline &&
+                    (sessionActivity !== null || (!quietWorking && isWorking))
                   }
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
                   sessionActivity={paintOnlyDisplayedTimeline ? null : sessionActivity}

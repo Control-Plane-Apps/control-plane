@@ -519,6 +519,7 @@ export function deriveWorkLogEntries(
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
     if (
+      activity.kind === "session-rotation.started" ||
       activity.kind === "context-compaction.started" ||
       activity.kind === "context-compaction.ended"
     )

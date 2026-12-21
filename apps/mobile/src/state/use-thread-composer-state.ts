@@ -299,8 +299,14 @@ export function useThreadComposerState() {
         selectedThreadDetail?.activities ?? [],
         selectedThread?.session,
         selectedThread?.latestTurn,
+        selectedThreadShell?.latestUserMessageAt,
       ),
-    [selectedThreadDetail?.activities, selectedThread?.session, selectedThread?.latestTurn],
+    [
+      selectedThreadDetail?.activities,
+      selectedThread?.session,
+      selectedThread?.latestTurn,
+      selectedThreadShell?.latestUserMessageAt,
+    ],
   );
 
   const activeWorkStartedAt = useMemo(() => {

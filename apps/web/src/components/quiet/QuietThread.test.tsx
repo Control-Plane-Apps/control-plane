@@ -315,3 +315,67 @@ it("shows a pulse once alongside decisions during a conversation after reconnect
   await act(() => renderer.root.findAllByType("li")[0]!.findByType("button").props.onClick());
   expect(openDecision).toHaveBeenCalledWith(first, current.decisions);
 });
+
+it("expands and collapses each pulse independently after replay", async () => {
+  const revision = (n: number) => {
+    const updatedAt = `2026-12-19T21:0${n}:00Z`;
+    return {
+      ...state,
+      revision: n,
+      updatedAt,
+      decisions: [],
+      items: [
+        {
+          id: "agent:pulse",
+          statusId: "agent:pulse",
+          projectId: "p",
+          kind: "progress",
+          updatedAt,
+          text: "Update " + n,
+        },
+      ],
+    };
+  };
+  const current = {
+    ...revision(2),
+    history: [revision(1), revision(1)],
+    activity: [2, 1, 2].map((n) => ({
+      id: "pulse:t:" + n,
+      source: "Coordinator",
+      action: "Progress update",
+      at: revision(n).updatedAt,
+      result: "Detail " + n,
+    })),
+  };
+  await act(() => {
+    renderer = create(
+      <>
+        {quietUpdates(current).map(({ snapshot, id }) => (
+          <QuietThread
+            key={id}
+            state={current}
+            snapshot={snapshot}
+            conversation
+            openDecision={() => {}}
+          />
+        ))}
+      </>,
+    );
+  });
+  const toggle = async (n: number) => {
+    const button = renderer.root.findByProps({ "aria-label": "Details for Update " + n });
+    await act(() => button.props.onClick());
+  };
+  const details = () =>
+    renderer.root
+      .findAllByType("span")
+      .flatMap((s) => s.children)
+      .filter((c) => typeof c === "string" && c.startsWith("Detail "));
+  expect(details()).toEqual([]);
+  await toggle(2);
+  expect(details()).toEqual(["Detail 2"]);
+  await toggle(1);
+  expect(details()).toEqual(["Detail 1", "Detail 2"]);
+  await toggle(2);
+  expect(details()).toEqual(["Detail 1"]);
+});

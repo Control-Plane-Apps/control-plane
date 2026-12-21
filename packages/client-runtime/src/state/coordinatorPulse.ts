@@ -28,3 +28,17 @@ export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
     !!item.url ||
     !summarized.has(item.kind);
 }
+
+export function pulseDetail(
+  activity: readonly import("@t3tools/contracts").QuietActivity[],
+  revision: number,
+  item: QuietSummaryItem,
+) {
+  if (!isCoordinatorPulse(item)) return;
+  return activity.find(
+    (event) =>
+      event.at === item.updatedAt &&
+      event.id.startsWith("pulse:") &&
+      event.id.endsWith(":" + revision),
+  )?.result;
+}

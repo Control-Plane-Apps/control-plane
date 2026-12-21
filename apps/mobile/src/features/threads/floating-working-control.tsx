@@ -238,13 +238,12 @@ export function FloatingWorkingControl(props: {
   );
 }
 
-function SessionActivityLabel(props: { readonly label: string; readonly onLayout: (event: LayoutChangeEvent) => void }) {
+function SessionActivityLabel(props: {
+  readonly label: string;
+  readonly onLayout: (event: LayoutChangeEvent) => void;
+}) {
   return (
-    <StatusLabelRow
-      accessibilityLabel={props.label}
-      className="gap-1.5"
-      onLayout={props.onLayout}
-    >
+    <StatusLabelRow accessibilityLabel={props.label} className="gap-1.5" onLayout={props.onLayout}>
       <Text className="font-t3-medium text-xs text-foreground">{props.label}</Text>
     </StatusLabelRow>
   );

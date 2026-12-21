@@ -20,7 +20,9 @@ describe("live context compaction", () => {
     expect(sessionActivityLabel([completed, unsequenced], session, latest)).toBeNull();
     expect(sessionActivityLabel([start, start], session, latest)).toBe("Compacting context…");
     expect(sessionActivityLabel([end, start, end, start], session, latest)).toBeNull();
-    expect(sessionActivityLabel([end, { ...start, sequence: 4 }], session, latest)).toBe("Compacting context…");
+    expect(sessionActivityLabel([end, { ...start, sequence: 4 }], session, latest)).toBe(
+      "Compacting context…",
+    );
   });
 
   it("clears the indicator on failure, cancellation, interruption and thread changes", () => {
@@ -47,13 +49,19 @@ describe("live context compaction", () => {
     expect(sessionActivityLabel([manual], starting, null)).toBe("Compacting context…");
     expect(sessionActivityLabel([manual, { ...end, turnId: null }], starting, null)).toBeNull();
     const next = { ...starting, updatedAt: "2026-12-01T13:10:00Z" };
-    expect(sessionActivityLabel([manual], next, null)).toBeNull();
+    expect(sessionActivityLabel([manual], next, null)).toBe("Compacting context…");
+    expect(sessionActivityLabel([manual], next, null, next.updatedAt)).toBeNull();
   });
 });
 
 describe("coordinator session rotation", () => {
   const session = { status: "starting", activeTurnId: null, updatedAt: earlier } as const;
-  const start = { kind: "session-rotation.started", turnId: null, createdAt: later };
+  const start = {
+    kind: "session-rotation.started",
+    payload: { rotationId: "session-rotation:t:10" },
+    turnId: null,
+    createdAt: later,
+  };
   const label = "Rotating coordinator session…";
   const end = { ...start, kind: "session-rotation.completed", createdAt: "2026-12-01T13:05:01Z" };
 
@@ -76,10 +84,18 @@ describe("coordinator session rotation", () => {
     for (const status of ["interrupted", "stopped", "error", "ready", "running"] as const) {
       expect(sessionActivityLabel([start], { ...session, status }, null)).toBeNull();
     }
-    for (const kind of ["session-rotation.failed", "provider.turn.start.failed", "runtime.error"]) {
+    for (const kind of [
+      "session-rotation.cancelled",
+      "session-rotation.failed",
+      "provider.turn.start.failed",
+      "runtime.error",
+    ]) {
       expect(sessionActivityLabel([start, { ...end, kind }], session, null)).toBeNull();
     }
     const next = { ...session, updatedAt: end.createdAt };
-    expect(sessionActivityLabel([start], next, null)).toBeNull();
+    expect(sessionActivityLabel([start], next, null)).toBe(label);
+    expect(sessionActivityLabel([start], next, null, next.updatedAt)).toBeNull();
+    const previous = { ...end, payload: { rotationId: "session-rotation:t:9" } };
+    expect(sessionActivityLabel([start, previous], next, null)).toBe(label);
   });
 });

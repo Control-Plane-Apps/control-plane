@@ -1,5 +1,6 @@
 import {
   isCoordinatorPulse,
+  pulseDetail,
   visibleCoordinatorItem,
 } from "@t3tools/client-runtime/state/coordinatorPulse";
 import {
@@ -287,9 +288,7 @@ export function quietMobileUpdates(state: QuietThreadState) {
       });
       if (!line) continue;
       line.unread = false;
-      const detail = state.activity.find(
-        (event) => event.id.startsWith("pulse:") && event.at === item.updatedAt,
-      )?.result;
+      const detail = pulseDetail(state.activity, version.revision, item);
       rows.push({ id, createdAt: item.updatedAt, line, detail: detail ?? "", decisions: [] });
     }
   }

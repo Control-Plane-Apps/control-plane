@@ -1118,12 +1118,20 @@ describe("liveActivityLabel", () => {
   it("reads Thinking unless setup or compaction owns the live row", () => {
     const base = { settingUp: false, isPreparingWorktree: false, sessionActivity: null };
     expect(liveActivityLabel(base)).toBe("Thinking");
-    expect(liveActivityLabel({ ...base, sessionActivity: "Rotating coordinator session…" })).toBe("Rotating coordinator session…");
-    expect(liveActivityLabel({ ...base, sessionActivity: "Compacting context…" })).toBe("Compacting context…");
-    expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
-    expect(liveActivityLabel({ ...base, isPreparingWorktree: true, sessionActivity: "Compacting context…" })).toBe(
-      "Setting up worktree…",
+    expect(liveActivityLabel({ ...base, sessionActivity: "Rotating coordinator session…" })).toBe(
+      "Rotating coordinator session…",
     );
+    expect(liveActivityLabel({ ...base, sessionActivity: "Compacting context…" })).toBe(
+      "Compacting context…",
+    );
+    expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
+    expect(
+      liveActivityLabel({
+        ...base,
+        isPreparingWorktree: true,
+        sessionActivity: "Compacting context…",
+      }),
+    ).toBe("Setting up worktree…");
   });
 });
 
@@ -2802,7 +2810,10 @@ describe("deriveMessagesTimelineRows", () => {
       supportsConversationRollback: false,
     };
     const rows = deriveMessagesTimelineRows(input);
-    const compacting = deriveMessagesTimelineRows({ ...input, sessionActivity: "Compacting context…" });
+    const compacting = deriveMessagesTimelineRows({
+      ...input,
+      sessionActivity: "Compacting context…",
+    });
     expect(compacting.map((row) => row.kind)).toEqual(["work-live", "thinking"]);
     expect(new Set(compacting.map((row) => row.id)).size).toBe(compacting.length);
 

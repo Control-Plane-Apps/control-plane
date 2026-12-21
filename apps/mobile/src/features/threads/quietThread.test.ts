@@ -542,3 +542,45 @@ it("keeps a replayed pulse between messages without hiding an open decision", ()
   expect(rows[1]?.detail).toBe(detail.result);
   expect(updates.tail).toEqual([]);
 });
+
+it("matches both pulse disclosures by publication revision after replay", () => {
+  const revision = (n: number) => {
+    const updatedAt = `2026-12-19T21:0${n}:00Z`;
+    return {
+      ...state,
+      revision: n,
+      updatedAt,
+      decisions: [],
+      items: [
+        {
+          id: "agent:pulse",
+          statusId: "agent:pulse",
+          projectId: "p",
+          kind: "progress",
+          updatedAt,
+          text: "Update " + n,
+        },
+      ],
+    };
+  };
+  const current = {
+    ...revision(2),
+    history: [revision(1), revision(1)],
+    activity: [2, 1, 2].map((n) => ({
+      id: "pulse:t:" + n,
+      source: "Coordinator",
+      action: "Progress update",
+      at: revision(n).updatedAt,
+      result: "Detail " + n,
+    })),
+  };
+  expect(
+    quietMobileHistory(current, [], []).updates.tail.map((row) => [
+      row.line.visibleText,
+      row.detail,
+    ]),
+  ).toEqual([
+    ["Update 1", "Detail 1"],
+    ["Update 2", "Detail 2"],
+  ]);
+});
