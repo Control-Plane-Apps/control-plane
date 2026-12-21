@@ -12,9 +12,9 @@ import {
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Context from "effect/Context";
-import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -85,7 +85,6 @@ interface Service {
 }
 const refusal = (detail: string) => new AgentMachinesError({ detail });
 
-class MoveArchiveError extends Data.TaggedError("MoveArchiveError")<{ message: string }> {}
 export class ProjectCoordinatorMove extends Context.Reference<Service>(
   "t3/ProjectCoordinatorMove",
   {
@@ -168,31 +167,22 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   // Only the portable history digest participates in cross-machine verification.
   const portable = ({ archive: _archive, ...snapshot }: MoveSnapshot) => snapshot;
   const root = (yield* Path.Path).join(config.stateDir, "project-move-archives");
-  const io = <A>(run: () => Promise<A>) =>
-    Effect.tryPromise({
-      try: run,
-      catch: (cause) =>
-        new MoveArchiveError({
-          message: cause instanceof Error ? cause.message : "Move archive operation failed.",
-        }),
-    });
+  // Archive files use the server's own file system and path services.
+  const archiveServices = Context.make(FileSystem.FileSystem, yield* FileSystem.FileSystem).pipe(
+    Context.add(Path.Path, yield* Path.Path),
+  );
+  const io = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+    Effect.provideContext(effect, archiveServices);
+  const archiveAt = (binding: readonly string[]) => io(archivePath(root, binding));
   const captureArchive = (id: string, path: string) =>
-    Effect.acquireUseRelease(
-      io(() => createMoveArchive(root, path)),
-      (writer) =>
-        Effect.gen(function* () {
-          const snapshot = yield* data.capture(id, (index, text) =>
-            io(() => writer.append(index, text)),
-          );
-          const archive = yield* io(() => writer.finish(snapshot.historyCount));
-          return { ...snapshot, archive };
-        }),
-      (writer) => Effect.promise(() => writer.close()),
-    );
+    Effect.gen(function* () {
+      const writer = yield* io(createMoveArchive(root, path));
+      const snapshot = yield* data.capture(id, writer.append);
+      const archive = yield* writer.finish(snapshot.historyCount);
+      return { ...snapshot, archive };
+    }).pipe(Effect.scoped);
   const reader = (path: string, snapshot: MoveSnapshot) =>
-    io(() => moveArchiveReader(path, snapshot.archive, snapshot.historyCount)).pipe(
-      Effect.map((read) => (index: number) => io(() => read(index))),
-    );
+    io(moveArchiveReader(path, snapshot.archive, snapshot.historyCount));
   const snapshots = yield* ProjectionSnapshotQuery;
   const machines = yield* AgentMachines;
   const reach = yield* Reach;
@@ -489,14 +479,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
         )
           return yield* refusal("Another move owns this Project.");
         const key = [peer, projectId, peerProjectId, moveId];
-        const outbound = archivePath(root, [...key, "return"]);
-        const original = archivePath(root, [...key, "original"]);
+        const outbound = yield* archiveAt([...key, "return"]);
+        const original = yield* archiveAt([...key, "original"]);
         if (input.action === "download") {
           if (!r || (r.phase !== "active" && r.phase !== "returning"))
             return yield* refusal("No authorized return archive.");
           return {
             phase: r.phase,
-            chunk: yield* io(() => readMoveChunk(outbound, input.archive, input.offset)),
+            chunk: yield* io(readMoveChunk(outbound, input.archive, input.offset)),
           };
         }
         if (input.action === "upload") {
@@ -504,8 +494,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             return yield* refusal("No matching transfer in progress.");
           const { incomingArchive } = yield* decodeLocalBackup(r.backup);
           if (!incomingArchive) return yield* refusal("Missing transfer manifest.");
-          const offset = yield* io(() =>
-            incomingMove(root, key, incomingArchive).append(input.chunk),
+          const offset = yield* (yield* io(incomingMove(root, key, incomingArchive))).append(
+            input.chunk,
           );
           return { phase: "preparing", offset };
         }
@@ -611,10 +601,10 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             manifest.bytes !== input.bundle.archive.bytes
           )
             return yield* refusal("The transfer manifest changed.");
-          const incoming = incomingMove(root, key, manifest);
+          const incoming = yield* io(incomingMove(root, key, manifest));
           if (input.action === "prepare")
-            return { phase: "preparing", offset: yield* io(incoming.resume) };
-          const read = yield* reader(yield* io(incoming.verify), input.bundle);
+            return { phase: "preparing", offset: yield* incoming.resume };
+          const read = yield* reader(yield* incoming.verify, input.bundle);
           if (r.phase === "preparing") {
             if (
               !r.backup ||
@@ -972,7 +962,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               const storedBackup =
                 input.operation === "preflight"
                   ? undefined
-                  : yield* captureArchive(id, archivePath(root, [id, moveId, "source"]));
+                  : yield* captureArchive(id, yield* archiveAt([id, moveId, "source"]));
               const backup = storedBackup ? portable(storedBackup) : yield* data.capture(id);
               report({ step: "Checking the destination" });
               const preflight = yield* call({
@@ -1058,12 +1048,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
             const binding = { projectId: r.peer_project_id, peerProjectId: id, moveId: r.move_id };
             const download = (snapshot: MoveSnapshot) =>
               Effect.gen(function* () {
-                const incoming = incomingMove(
-                  root,
-                  [peer.id, id, binding.projectId, binding.moveId, "return"],
-                  snapshot.archive,
+                const incoming = yield* io(
+                  incomingMove(
+                    root,
+                    [peer.id, id, binding.projectId, binding.moveId, "return"],
+                    snapshot.archive,
+                  ),
                 );
-                let offset = yield* io(incoming.resume);
+                let offset = yield* incoming.resume;
                 while (offset < snapshot.archive.bytes) {
                   const response = yield* call({
                     ...binding,
@@ -1074,9 +1066,9 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   const chunk = response.chunk;
                   if (!chunk || chunk.offset !== offset)
                     return yield* refusal("Unexpected return block.");
-                  offset = yield* io(() => incoming.append(chunk));
+                  offset = yield* incoming.append(chunk);
                 }
-                return yield* reader(yield* io(incoming.verify), snapshot);
+                return yield* reader(yield* incoming.verify, snapshot);
               });
             const confirmedDestinationActive = (record: Receipt) =>
               sql.withTransaction(
@@ -1289,7 +1281,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 offset > bundle.archive.bytes
               )
                 return yield* refusal("Destination transfer cursor is invalid.");
-              const path = archivePath(root, [id, binding.moveId, "source"]);
+              const path = yield* archiveAt([id, binding.moveId, "source"]);
               while (offset < bundle.archive.bytes) {
                 report({
                   step: "Transferring archive bytes",
@@ -1297,7 +1289,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   total: bundle.archive.bytes,
                 });
                 const position: number = offset;
-                const chunk = yield* io(() => readMoveChunk(path, bundle.archive, position));
+                const chunk = yield* io(readMoveChunk(path, bundle.archive, position));
                 const ack = yield* call({
                   ...binding,
                   action: "upload",
