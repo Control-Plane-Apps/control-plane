@@ -1,3 +1,4 @@
+import * as Legacy from "./reach/status139.fixture.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -90,6 +91,8 @@ import { Rpc, RpcClient, RpcGroup, RpcSerialization } from "effect/unstable/rpc"
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as Socket from "effect/unstable/socket/Socket";
 import { vi } from "vite-plus/test";
+
+const decodeLegacyBoard = Schema.decodeUnknownSync(Legacy.StatusListResult);
 
 const TEST_EPOCH = DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
 const SUCCESSFUL_GIT_EXECUTION = {
@@ -10552,6 +10555,117 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(first?.kind === "thread-upserted" ? first.thread.id : null, threadId);
       assert.equal(attempts, 2);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("subscribeShell sends projected Status rows only to opted-in clients", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("acme");
+      const now = "2026-12-21T00:00:00.000Z";
+      const statuses = Array.from({ length: 1000 }, (_, i) => ({
+        id: `row-${i}`,
+        title: `Row ${i}`,
+        state: "working" as const,
+        summary: "Started",
+        updatedAt: now,
+        nextDeploy: true,
+      }));
+      const project = {
+        id: projectId,
+        title: "Acme",
+        workspaceRoot: "/tmp/acme",
+        scripts: [],
+        defaultModelSelection: null,
+        createdAt: now,
+        updatedAt: now,
+        assistant: { coordinatorThreadId: ThreadId.make("owner"), statuses },
+      };
+      const changed = { ...statuses[40]!, summary: "Checked" };
+      const next = {
+        ...project,
+        assistant: { ...project.assistant, statuses: statuses.with(40, changed) },
+      };
+      const event: OrchestrationEvent = {
+        sequence: 2,
+        eventId: EventId.make("event-status"),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: now,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.status-updated",
+        payload: { projectId, statusId: changed.id, status: changed },
+      };
+      const liveEvents = yield* PubSub.unbounded<OrchestrationEvent>();
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            streamDomainEvents: Stream.fromPubSub(liveEvents),
+            latestSequence: Effect.succeed(2),
+            readEvents: () => Stream.make(event),
+          },
+          projectionSnapshotQuery: {
+            getShellSnapshot: () =>
+              Effect.succeed({
+                snapshotSequence: 1,
+                projects: [project],
+                threads: [],
+                updatedAt: now,
+              }),
+            getProjectShellById: () => Effect.succeed(Option.some(next)),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const read = (input: { afterSequence?: number; statusDeltas?: boolean }) =>
+        Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeShell](input).pipe(
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            ),
+          ),
+        );
+      const [initial, marker, live] = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+            statusDeltas: true,
+            requestCompletionMarker: true,
+          }).pipe(
+            Stream.tap((item) =>
+              item.kind === "synchronized" ? PubSub.publish(liveEvents, event) : Effect.void,
+            ),
+            Stream.take(3),
+            Stream.runCollect,
+          ),
+        ),
+      );
+      assert.equal(marker?.kind, "synchronized");
+      const legacy = yield* read({ afterSequence: 1 });
+      const patch = yield* read({ afterSequence: 1, statusDeltas: true });
+      assert.deepStrictEqual(live, patch);
+      assert.ok(initial?.kind === "snapshot" && legacy.kind === "project-upserted");
+      for (const board of [initial.snapshot.projects[0], legacy.project]) {
+        const decoded = decodeLegacyBoard({ statuses: board?.assistant?.statuses });
+        assert.equal(decoded.statuses.length, 1000);
+        assert.equal(
+          decoded.statuses[40]?.summary,
+          board === legacy.project ? "Checked" : "Started",
+        );
+      }
+      assert.deepStrictEqual(patch, {
+        kind: "project-status-changed",
+        sequence: 2,
+        baseSequence: 1,
+        projectId,
+        count: 1000,
+        rows: [{ index: 40, status: changed }],
+        removed: [],
+      });
+      const bytes = (item: OrchestrationShellStreamItem) => Buffer.byteLength(JSON.stringify(item));
+      assert.ok(bytes(patch) < bytes(initial) / 100);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
   );
 
   it.effect("subscribeShell coalescing still removes a project after a trailing update", () =>

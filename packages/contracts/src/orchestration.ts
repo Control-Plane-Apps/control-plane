@@ -1213,6 +1213,17 @@ export type OrchestrationShellSnapshot = typeof OrchestrationShellSnapshot.Type;
 
 export const OrchestrationShellStreamEvent = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal("project-status-changed"),
+    sequence: NonNegativeInt,
+    // Last delivered shell cursor. Coalescing legitimately skips event numbers.
+    baseSequence: NonNegativeInt,
+    projectId: ProjectId,
+    rows: Schema.Array(Schema.Struct({ index: NonNegativeInt, status: ProjectStatus })),
+    removed: Schema.Array(ProjectStatusId),
+    removedStatusVersion: Schema.optionalKey(IsoDateTime),
+    count: NonNegativeInt,
+  }),
+  Schema.Struct({
     kind: Schema.Literal("project-upserted"),
     sequence: NonNegativeInt,
     project: OrchestrationProjectShell,
@@ -1283,6 +1294,7 @@ export const OrchestrationSubscribeShellInput = Schema.Struct({
    * snapshot or catch-up replay and before it begins emitting live events.
    */
   requestCompletionMarker: Schema.optionalKey(Schema.Boolean),
+  statusDeltas: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeShellInput = typeof OrchestrationSubscribeShellInput.Type;
 

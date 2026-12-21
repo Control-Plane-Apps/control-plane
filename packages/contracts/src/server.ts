@@ -542,6 +542,7 @@ export const ServerConfig = Schema.Struct({
   settings: ServerSettings,
   /** Whether shell subscriptions can emit an opt-in catch-up completion marker. */
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
+  shellStatusDeltas: Schema.optionalKey(Schema.Boolean),
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
   /** Servers advertising custom limits without this field accept at most 100 total. */
   projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),

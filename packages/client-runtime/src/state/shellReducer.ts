@@ -41,6 +41,44 @@ export function applyShellStreamEvent(
   if (event.sequence <= snapshot.snapshotSequence) return snapshot;
 
   switch (event.kind) {
+    case "project-status-changed": {
+      const project = snapshot.projects.find((entry) => entry.id === event.projectId);
+      if (!project?.assistant || snapshot.snapshotSequence !== event.baseSequence) return snapshot;
+      const {
+        statuses: existing = [],
+        removedStatusVersion: _removed,
+        ...assistant
+      } = project.assistant;
+      const changed = new Set(event.removed);
+      for (const { status } of event.rows) {
+        if (changed.has(status.id)) return snapshot;
+        changed.add(status.id);
+      }
+      // Positions refer to the final projection, including remove/recreate
+      // within one batch. Preserve untouched rows and their relative order.
+      const statuses = existing.filter((row) => !changed.has(row.id));
+      let previous = -1;
+      for (const { index, status } of event.rows) {
+        if (index <= previous || index > statuses.length) return snapshot;
+        statuses.splice(index, 0, status);
+        previous = index;
+      }
+      if (statuses.length !== event.count) return snapshot;
+      return {
+        ...snapshot,
+        snapshotSequence: event.sequence,
+        projects: upsertById(snapshot.projects, {
+          ...project,
+          assistant: {
+            ...assistant,
+            ...(statuses.length ? { statuses } : {}),
+            ...(event.removedStatusVersion
+              ? { removedStatusVersion: event.removedStatusVersion }
+              : {}),
+          },
+        }),
+      };
+    }
     case "project-upserted":
       return {
         ...snapshot,

@@ -89,6 +89,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     error: Option.none(),
   });
   const awaitingCompletion = yield* Ref.make(false);
+  const resetShell = yield* Queue.sliding<void>(1);
+  let needsSnapshot = false;
   // While awaitingCompletion is true (before the server sends the terminal
   // `synchronized` marker), stage catch-up snapshots/events in memory without
   // publishing intermediate SubscriptionRef updates to UI subscribers.
@@ -219,6 +221,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         let sawSynchronized = false;
 
         for (const item of items) {
+          if (needsSnapshot && item.kind !== "snapshot") continue;
+          if (item.kind === "snapshot") needsSnapshot = false;
           if (item.kind === "synchronized") {
             waiting = false;
             sawSynchronized = true;
@@ -235,6 +239,17 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                       ? applyShellStreamEvent(snapshot, item)
                       : snapshot,
                 });
+          // An unapplied newer patch means the local base is missing or
+          // inconsistent. Switch the existing subscription to a fresh snapshot.
+          if (
+            item.kind === "project-status-changed" &&
+            (!nextSnapshot || nextSnapshot.snapshotSequence < item.sequence)
+          ) {
+            needsSnapshot = true;
+            yield* Ref.set(stagedCatchUp, null);
+            yield* Queue.offer(resetShell, undefined);
+            return;
+          }
           if (nextSnapshot === null) continue;
           synchronizedSnapshot ||= item.kind === "snapshot";
           workingSnapshot = Option.some(nextSnapshot);
@@ -296,13 +311,16 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       ORCHESTRATION_WS_METHODS.subscribeShell,
       Effect.fn("EnvironmentShellState.makeSubscribeInput")(function* (session) {
         yield* applyLock.withPermits(1)(flushStagedLocked({ mode: "synchronizing" }));
-        const supportsCompletionMarker = yield* session.initialConfig.pipe(
-          Effect.map((config) => config.shellResumeCompletionMarker === true),
-          Effect.orElseSucceed(() => false),
-        );
+        const config = yield* session.initialConfig.pipe(Effect.orElseSucceed(() => null));
+        const supportsCompletionMarker = config?.shellResumeCompletionMarker === true;
+        const options = {
+          ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
+          ...(config?.shellStatusDeltas ? { statusDeltas: true as const } : {}),
+        };
         yield* Ref.set(awaitingCompletion, supportsCompletionMarker);
         yield* setSynchronizing;
 
+        if (needsSnapshot) return options;
         // Once this process has synchronized the shell, any later session
         // (a reconnect or a foreground resubscribe) resumes from the in-memory
         // cursor. The server replays the gap, or sends a fresh snapshot itself
@@ -339,7 +357,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         // server decides whether a replay is safe, and dropping the cursor would
         // force a second full snapshot over the socket.
         if (Option.isNone(effectiveSnapshot) || effectiveSnapshot.value.snapshotSequence <= 0) {
-          return supportsCompletionMarker ? { requestCompletionMarker: true as const } : {};
+          return options;
         }
         if (!supportsCompletionMarker) {
           // Without a completion marker there is no synchronized signal for a
@@ -352,13 +370,13 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         }
         return {
           afterSequence: effectiveSnapshot.value.snapshotSequence,
-          ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
+          ...options,
         };
       }),
       {
         onExpectedFailure: (cause) => setStreamError(Cause.squash(cause)),
         retryExpectedFailureAfter: expectedFailureRetryDelay,
-        resubscribe: foregroundResubscriptions,
+        resubscribe: Stream.merge(foregroundResubscriptions, Stream.fromQueue(resetShell)),
       },
     ).pipe(Stream.runForEachArray(applyItems)),
   );

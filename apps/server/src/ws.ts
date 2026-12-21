@@ -4,10 +4,7 @@ import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
 import { resolveClaudeHomePath } from "./provider/Drivers/ClaudeHome.ts";
 import { localClaudePlans } from "./claudePlans/localRpc.ts";
-import {
-  sameUsageLimitCommandCoverage,
-  withUsageLimitsCommands,
-} from "@cp/shared/usageLimits";
+import { sameUsageLimitCommandCoverage, withUsageLimitsCommands } from "@cp/shared/usageLimits";
 import { withGitWorkspaceWriter, withWorkspaceWriter } from "./reach/projectWorkspaceWriter.ts";
 import { ensureAssistant } from "./assistant/ensureAssistant.ts";
 import * as Cause from "effect/Cause";
@@ -893,18 +890,17 @@ const makeWsRpcLayer = (
       };
 
       // Shell updates refetch the aggregate. Message and tool bodies are not needed.
-      const toShellEvent = ({
-        type,
-        aggregateKind,
-        aggregateId,
-        sequence,
-      }: OrchestrationEvent) => ({
-        type,
-        aggregateKind,
-        aggregateId,
-        sequence,
+      const toShellEvent = (deltas: boolean) => (event: OrchestrationEvent) => ({
+        type: event.type,
+        aggregateKind: event.aggregateKind,
+        aggregateId: event.aggregateId,
+        sequence: event.sequence,
+        statusIds:
+          deltas && event.type === "project.status-updated"
+            ? new Set([event.payload.statusId])
+            : undefined,
       });
-      type ShellEvent = ReturnType<typeof toShellEvent>;
+      type ShellEvent = ReturnType<ReturnType<typeof toShellEvent>>;
 
       const taskUpsertOrRemove = (
         taskId: string,
@@ -957,7 +953,11 @@ const makeWsRpcLayer = (
           case "project.meta-updated":
           case "project.schedule-run-recorded":
           case "project.status-updated":
-            return projectUpsertOrRemove(ProjectId.make(event.aggregateId), event.sequence);
+            return projectUpsertOrRemove(
+              ProjectId.make(event.aggregateId),
+              event.sequence,
+              event.statusIds,
+            );
           case "project.deleted":
             return Effect.succeed(
               Option.some({
@@ -1015,6 +1015,7 @@ const makeWsRpcLayer = (
       const projectUpsertOrRemove = (
         projectId: ProjectId,
         sequence: number,
+        statusIds: ReadonlySet<string> | undefined,
       ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> =>
         retryShellProjectionRead(
           "project",
@@ -1030,12 +1031,34 @@ const makeWsRpcLayer = (
                     sequence,
                     projectId,
                   }),
-                onSome: (nextProject) =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "project-upserted" as const,
+                onSome: (nextProject) => {
+                  const assistant = nextProject.assistant;
+                  if (!statusIds || !assistant) {
+                    return Option.some<OrchestrationShellStreamEvent>({
+                      kind: "project-upserted",
+                      sequence,
+                      project: nextProject,
+                    });
+                  }
+                  const statuses = assistant.statuses ?? [];
+                  const removed = new Set(statusIds);
+                  const rows = statuses.flatMap((status, index) =>
+                    removed.delete(status.id) ? [{ index, status }] : [],
+                  );
+                  return Option.some<OrchestrationShellStreamEvent>({
+                    kind: "project-status-changed",
                     sequence,
-                    project: nextProject,
-                  }),
+                    projectId,
+                    // Bound to the actual cursor after replay and live filtering.
+                    baseSequence: 0,
+                    rows,
+                    removed: [...removed],
+                    count: statuses.length,
+                    ...(assistant.removedStatusVersion
+                      ? { removedStatusVersion: assistant.removedStatusVersion }
+                      : {}),
+                  });
+                },
               }),
             ),
           ),
@@ -1102,7 +1125,16 @@ const makeWsRpcLayer = (
           }
           const latestByAggregate = new Map<string, ShellEvent>();
           for (const event of events) {
-            latestByAggregate.set(`${event.aggregateKind}:${event.aggregateId}`, event);
+            const key = `${event.aggregateKind}:${event.aggregateId}`;
+            const previous = latestByAggregate.get(key);
+            // A mixed batch must carry the other project fields as well.
+            if (previous && event.statusIds) {
+              const statusIds = previous.statusIds;
+              for (const id of event.statusIds) statusIds?.add(id);
+              latestByAggregate.set(key, { ...event, statusIds });
+            } else {
+              latestByAggregate.set(key, event);
+            }
           }
           const survivors = Array.from(latestByAggregate.values()).sort(
             (left, right) => left.sequence - right.sequence,
@@ -1137,10 +1169,11 @@ const makeWsRpcLayer = (
       // Catch-up replay streams are finite SQLite reads, so batch by chunk size
       // without waiting on a timer window (`batchShellLiveQueue` handles live coalescing).
       const coalesceShellStream = <E, R>(
+        deltas: boolean,
         stream: Stream.Stream<OrchestrationEvent, E, R>,
       ): Stream.Stream<OrchestrationShellStreamEvent, E, R> =>
         stream.pipe(
-          Stream.map(toShellEvent),
+          Stream.map(toShellEvent(deltas)),
           Stream.grouped(SHELL_COALESCE_MAX_CHUNK),
           Stream.mapEffect(coalesceShellEvents),
           Stream.flatMap((items) => Stream.fromIterable(items)),
@@ -2018,6 +2051,7 @@ const makeWsRpcLayer = (
             },
             settings,
             shellResumeCompletionMarker: true,
+            shellStatusDeltas: true,
             projectAgentLimit: true,
             projectPeerMessageLimits: true,
             projectRequiredModel: true,
@@ -2270,7 +2304,7 @@ const makeWsRpcLayer = (
               );
               yield* Effect.forkScoped(
                 orchestrationEngine.streamDomainEvents.pipe(
-                  Stream.map(toShellEvent),
+                  Stream.map(toShellEvent(input.statusDeltas === true)),
                   Stream.runForEach((event) =>
                     liveBudget.retain({ kind: "event" as const, event }, event).pipe(
                       Effect.flatMap((item) => Queue.offer(liveBuffer, item)),
@@ -2338,6 +2372,30 @@ const makeWsRpcLayer = (
                   : bufferedLiveStream,
               );
 
+              // Track only items actually sent, across replay, the marker and
+              // buffered live overlap. Stale duplicates cannot rewind the cursor.
+              const withLiveTail = (
+                initial: Stream.Stream<OrchestrationShellStreamItem, OrchestrationGetSnapshotError>,
+              ) => {
+                const stream = Stream.concat(initial, synchronizedThenLive);
+                if (!input.statusDeltas) return stream;
+                let cursor = input.afterSequence ?? 0;
+                return stream.pipe(
+                  Stream.map((item) => {
+                    if (item.kind === "synchronized") return item;
+                    if (item.kind === "snapshot") {
+                      cursor = item.snapshot.snapshotSequence;
+                      return item;
+                    }
+                    const baseSequence = cursor;
+                    cursor = Math.max(cursor, item.sequence);
+                    return item.kind === "project-status-changed"
+                      ? { ...item, baseSequence }
+                      : item;
+                  }),
+                );
+              };
+
               // When the client already holds a shell snapshot (cached, or loaded
               // over HTTP) it passes that snapshot's sequence, and we resume by
               // replaying shell events after it instead of re-sending the whole
@@ -2362,12 +2420,10 @@ const makeWsRpcLayer = (
                   ))
                 ) {
                   const snapshot = yield* loadSnapshot;
-                  return Stream.concat(
-                    Stream.make({ kind: "snapshot" as const, snapshot }),
-                    synchronizedThenLive,
-                  );
+                  return withLiveTail(Stream.make({ kind: "snapshot" as const, snapshot }));
                 }
                 const catchUpStream = coalesceShellStream(
+                  input.statusDeltas === true,
                   // Replay only through the head captured above. Newer events
                   // are already covered by the live subscription, so this bound
                   // cannot chase a moving event-store head or grow the live
@@ -2382,17 +2438,11 @@ const makeWsRpcLayer = (
                       }),
                   ),
                 );
-                return Stream.concat(catchUpStream, synchronizedThenLive);
+                return withLiveTail(catchUpStream);
               }
 
               const snapshot = yield* loadSnapshot;
-              return Stream.concat(
-                Stream.make({
-                  kind: "snapshot" as const,
-                  snapshot,
-                }),
-                synchronizedThenLive,
-              );
+              return withLiveTail(Stream.make({ kind: "snapshot" as const, snapshot }));
             }),
             { "rpc.aggregate": "orchestration" },
           ),
