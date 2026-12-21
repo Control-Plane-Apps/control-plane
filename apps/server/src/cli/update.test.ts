@@ -28,10 +28,11 @@ it.layer(NodeServices.layer)("t3 update launcher", (it) => {
       }
       yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
       yield* fs.symlink(oldExe, launcher);
+      yield* fs.symlink(root, path.join(root, ".cp"));
 
       const repointed = yield* repointLauncher({
         launchedAs: launcher,
-        versionsDir: path.join(root, "runtime/versions"),
+        versionsDir: path.join(root, ".cp/runtime/versions"),
         targetEntryPath: newExe,
       });
 

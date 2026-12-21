@@ -72,7 +72,12 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
   if (override || input.variant === "dev") {
     // An explicit, absent .cp would bypass the old reader's ownership check
     // and allow startup to initialize a second database.
-    if (override && NodePath.resolve(override.replace(/^~(?=[/\\]|$)/, () => parent)) === cp) {
+    const explicit = override && NodePath.resolve(override.replace(/^~(?=[/\\]|$)/, () => parent));
+    if (
+      explicit &&
+      NodePath.basename(explicit) === ".cp" &&
+      sameHomeDirectory(NodePath.dirname(explicit), parent)
+    ) {
       const target = directory(cp);
       const compatible = prepareControlPlaneHome({
         homeDirectory: parent,
@@ -131,7 +136,7 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
   ) {
     throw new Error("Conflicting .t3 and .cplane homes");
   }
-  let source = record?.state === "rolled-back" ? old : (prior ?? old ?? existing.get(cp));
+  const source = record?.state === "rolled-back" ? old : (prior ?? old ?? existing.get(cp));
   if (!source) {
     if (record) throw new Error("Missing rollback source");
     if (input.mode === "rollback") return read();
@@ -151,7 +156,9 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
       { flag: "wx", mode: 0o600 },
     );
     try {
-      NodeFS.symlinkSync(candidate, previous, "dir");
+      // An old process may already have selected the absent .t3. Claim that
+      // name first so its first mkdir either wins or follows our link.
+      NodeFS.symlinkSync(candidate, legacy, "dir");
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
       NodeFS.unlinkSync(owner);
@@ -159,7 +166,7 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
       NodeFS.rmdirSync(candidate);
       return prepareControlPlaneHome(input);
     }
-    source = candidate;
+    return prepareControlPlaneHome(input);
   }
   const marker = NodePath.join(source, "userdata", "cplane-owner");
   const owner = probe.readFileString(marker);
@@ -180,4 +187,34 @@ export function prepareControlPlaneHome(input: MigrationInput): HomeResolution {
   const choice = read();
   if (directory(choice.baseDir) !== source) throw new Error("Legacy reader selects another home");
   return { ...choice, baseDir: cp };
+}
+
+/** Normalize the selected override once, including desktop environment values. */
+export function prepareStartupHome(input: Omit<MigrationInput, "mode">): HomeResolution {
+  const absolute = (value?: string) => {
+    const path = value?.trim();
+    return path
+      ? NodePath.resolve(path.replace(/^~(?=[/\\]|$)/, () => input.homeDirectory))
+      : undefined;
+  };
+  return prepareControlPlaneHome({
+    ...input,
+    homeDir: absolute(input.homeDir),
+    env: {
+      CPLANE_HOME: absolute(input.env.CPLANE_HOME),
+      CP_HOME: absolute(input.env.CP_HOME),
+      T3CODE_HOME: absolute(input.env.T3CODE_HOME),
+    },
+    mode: "migrate",
+  });
+}
+
+/** Keep missing paths comparable while recognizing existing directory aliases. */
+export function sameHomeDirectory(left: string, right: string): boolean {
+  if (NodePath.resolve(left) === NodePath.resolve(right)) return true;
+  const a = NodeFS.statSync(left, { bigint: true, throwIfNoEntry: false });
+  const b = NodeFS.statSync(right, { bigint: true, throwIfNoEntry: false });
+  return (
+    !!a?.isDirectory() && !!b?.isDirectory() && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
+  );
 }

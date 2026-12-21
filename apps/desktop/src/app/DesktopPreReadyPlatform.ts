@@ -6,6 +6,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import type { HomeResolution } from "@t3tools/shared/home";
 import * as Electron from "electron";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 
@@ -38,17 +39,21 @@ function readCommandLineSwitchValue(
   return value.length > 0 ? value : null;
 }
 
-export const resolveEarlyLinuxElectronOptionsFromProcess =
-  (): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
-    DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
-      env: process.env,
-      homeDirectory: NodeOS.homedir(),
-      joinPath: NodePath.posix.join,
-      readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
-      pathExists: syncHomeProbe.exists,
-      isSymbolicLink: syncHomeProbe.isSymbolicLink,
-      fileIdentity: syncHomeProbe.fileIdentity,
-    });
+export const resolveEarlyLinuxElectronOptionsFromProcess = (
+  preparedHome?: HomeResolution,
+  settingsPath?: string,
+): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
+  DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
+    preparedHome,
+    settingsPath,
+    env: process.env,
+    homeDirectory: NodeOS.homedir(),
+    joinPath: NodePath.posix.join,
+    readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
+    pathExists: syncHomeProbe.exists,
+    isSymbolicLink: syncHomeProbe.isSymbolicLink,
+    fileIdentity: syncHomeProbe.fileIdentity,
+  });
 
 export class DesktopPreReadyElectronOptions extends Context.Service<
   DesktopPreReadyElectronOptions,
@@ -59,14 +64,15 @@ export class DesktopPreReadyElectronOptions extends Context.Service<
 >()("@t3tools/desktop/app/DesktopPreReadyPlatform/DesktopPreReadyElectronOptions") {}
 
 /** @public Service construction is part of the canonical Effect module API. */
-export const make = Effect.gen(function* () {
+const configure = Effect.fnUntraced(function* (preparedHome?: HomeResolution) {
   const platform = yield* HostProcessPlatform;
   return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
     const linuxPasswordStoreCommandLine =
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
         : null;
-    const linux = platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess() : null;
+    const linux =
+      platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess(preparedHome) : null;
     const isDevelopment = DesktopEarlyElectronStartup.isDesktopDevelopmentEnvironment(process.env);
     // GPU and network utilities spawn at ready using whatever userData is set
     // now. Waiting until Clerk/app identity runs leaves those children on
@@ -122,11 +128,14 @@ export const make = Effect.gen(function* () {
 
     return { linux, linuxPasswordStoreCommandLine };
   });
-}).pipe(Effect.withSpan("desktop.electron.configureBeforeReady"));
+}, Effect.withSpan("desktop.electron.configureBeforeReady"));
 
 // Keep Electron's strict pre-ready setup isolated so later runtime layers cannot
 // observe app readiness before scheme privileges and command-line switches exist.
-export const layer = Layer.mergeAll(
-  ElectronProtocol.layerSchemePrivileges,
-  Layer.effect(DesktopPreReadyElectronOptions, make),
-);
+export const make = configure();
+export const layerForHome = (home?: HomeResolution) =>
+  Layer.mergeAll(
+    ElectronProtocol.layerSchemePrivileges,
+    Layer.effect(DesktopPreReadyElectronOptions, configure(home)),
+  );
+export const layer = layerForHome();

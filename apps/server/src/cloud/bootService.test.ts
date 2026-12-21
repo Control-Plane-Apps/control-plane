@@ -651,6 +651,18 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
+  it.effect("restarts through an alias of the installed service home", () =>
+    Effect.gen(function* () {
+      const { service, fs, home, makeService } = yield* makeHarness();
+      const path = yield* Path.Path;
+      yield* service.install();
+      const cp = path.join(home, ".cp");
+      yield* fs.symlink(path.join(home, ".t3"), cp);
+      const alias = yield* makeService(undefined, "1.2.3", cp);
+      expect(yield* alias.restart).toBe(true);
+    }),
+  );
+
   it.effect("restart leaves a service that serves another T3 home alone", () =>
     Effect.gen(function* () {
       const { service, fs, commands, makeService } = yield* makeHarness();

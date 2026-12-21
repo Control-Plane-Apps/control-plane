@@ -5,7 +5,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { assert, describe, it } from "@effect/vitest";
-import { prepareControlPlaneHome } from "./homeMigration.ts";
+import { resolveDesktopAppControlAddress } from "./desktopAppControl.ts";
+import { prepareStartupHome, prepareControlPlaneHome } from "./homeMigration.ts";
 import { symlinksSupported } from "./testing/symlinks.ts";
 
 function fixture() {
@@ -56,6 +57,37 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
       assert.equal(NodeFS.realpathSync(f.at(".cp")), physical);
     });
   }
+  it("shares IPC and exclusive locks with an old writer after an interrupted first link", () => {
+    using f = fixture();
+    f.own(".cp-home-ABC123");
+    f.link(".cp-home-ABC123", ".t3");
+    NodeFS.writeFileSync(f.at(".t3/userdata/lock"), "old", { flag: "wx" });
+    f.prepare();
+    assert.throws(
+      () => NodeFS.writeFileSync(f.at(".cp/userdata/lock"), "new", { flag: "wx" }),
+      /EEXIST/,
+    );
+    const address = (name: string) =>
+      resolveDesktopAppControlAddress({
+        stateDir: f.at(name, "userdata"),
+        platform: "linux",
+        tempDir: f.at(),
+        userId: undefined,
+        joinPath: NodePath.join,
+      }).address;
+    assert.equal(address(".cp"), address(".t3"));
+    assert.equal(address(".cp"), address(".cplane"));
+    assert.notEqual(address(".cp"), address("archive"));
+  });
+  it("expands the winning override without initializing a default home", () => {
+    using f = fixture();
+    assert.equal(
+      prepareStartupHome({ ...f.input, env: { CP_HOME: " ~/custom ", T3CODE_HOME: "other" } })
+        .baseDir,
+      f.at("custom"),
+    );
+    assert.deepEqual(NodeFS.readdirSync(f.at()), []);
+  });
   it("recovers after publication of only the first alias", () => {
     using f = fixture();
     f.own(".t3");
