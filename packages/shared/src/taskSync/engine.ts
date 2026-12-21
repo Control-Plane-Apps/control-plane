@@ -168,6 +168,8 @@ function sameRecurrence(wire: unknown, recurrence: TaskRecurrence): boolean {
 export class TaskSyncEngine {
   private state: TaskSyncPersistedState | null = null;
   private syncing = false;
+  /** Settles when the sync in flight finishes, so a fresh sync can start after it. */
+  private syncSettled: Promise<void> = Promise.resolve();
   private lastError: string | undefined;
   private availability: { available: boolean; checkedAtMs: number } | null = null;
   /** Local pre-launch preview: this install treats Task Sync as available. */
@@ -389,7 +391,7 @@ export class TaskSyncEngine {
   /** Push the outbox, then pull until caught up. Safe to call any time. */
   /** A full sync that starts after any sync already in flight, so its pull is fresh. */
   async syncFresh(): Promise<void> {
-    while (this.syncing) await new Promise((resolve) => setTimeout(resolve, 200));
+    while (this.syncing) await this.syncSettled;
     await this.sync();
   }
 
@@ -405,6 +407,10 @@ export class TaskSyncEngine {
     const state = await this.load();
     if (token === null || state.account === undefined) return;
     this.syncing = true;
+    let settleSync = () => {};
+    this.syncSettled = new Promise((resolve) => {
+      settleSync = resolve;
+    });
     try {
       if (state.initialMergeDone === true) await this.push(token);
       const requeued = await this.pull(token);
@@ -443,6 +449,7 @@ export class TaskSyncEngine {
       }
     } finally {
       this.syncing = false;
+      settleSync();
     }
     if (this.appliedSinceNotify) {
       this.appliedSinceNotify = false;

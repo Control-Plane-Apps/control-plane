@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 
-import * as NodeChildProcess from "node:child_process";
-import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import {
   classifyUpstreamCommitFiles,
@@ -12,7 +16,9 @@ import {
   type UpstreamSyncCommit,
 } from "./lib/upstream-sync-policy.ts";
 
-const REPO_ROOT = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
+export class UpstreamGitError extends Schema.TaggedError<UpstreamGitError>()("UpstreamGitError", {
+  message: Schema.String,
+}) {}
 
 function readFlag(argv: readonly string[], name: string, fallback: string): string {
   const index = argv.indexOf(`--${name}`);
@@ -22,94 +28,113 @@ function readFlag(argv: readonly string[], name: string, fallback: string): stri
   return argv[index + 1] ?? fallback;
 }
 
-function git(args: readonly string[], cwd: string): string {
-  const result = NodeChildProcess.spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-  });
-  if (result.status !== 0) {
-    throw new Error(result.stderr.trim() || `git ${args.join(" ")} failed`);
-  }
-  return result.stdout;
-}
+const collectText = <E>(stream: Stream.Stream<Uint8Array, E>) =>
+  stream.pipe(
+    Stream.decodeText(),
+    Stream.runFold(
+      () => "",
+      (text, chunk) => text + chunk,
+    ),
+  );
 
-export function listUpstreamCommits(
+export const git = Effect.fn("classifyUpstreamSync.git")(function* (
+  args: readonly string[],
+  cwd: string,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const child = yield* spawner.spawn(
+    ChildProcess.make("git", args, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" }),
+  );
+  const [stdout, stderr, exitCode] = yield* Effect.all(
+    [collectText(child.stdout), collectText(child.stderr), child.exitCode],
+    { concurrency: "unbounded" },
+  );
+  if (exitCode !== 0) {
+    return yield* new UpstreamGitError({
+      message: stderr.trim() || `git ${args.join(" ")} failed`,
+    });
+  }
+  return stdout;
+}, Effect.scoped);
+
+export const listUpstreamCommits = Effect.fn("classifyUpstreamSync.listUpstreamCommits")(function* (
   baseRef: string,
   upstreamRef: string,
   cwd: string,
-): UpstreamSyncCommit[] {
-  const log = git(
+) {
+  const log = (yield* git(
     ["log", "--reverse", "--first-parent", "--format=%H\t%s", `${baseRef}..${upstreamRef}`],
     cwd,
-  ).trim();
+  )).trim();
   if (log.length === 0) {
-    return [];
+    return [] as UpstreamSyncCommit[];
   }
   const equivalentCommits = new Set(
-    git(["cherry", baseRef, upstreamRef], cwd)
+    (yield* git(["cherry", baseRef, upstreamRef], cwd))
       .split("\n")
       .filter((line) => line.startsWith("- "))
       .map((line) => line.slice(2).trim()),
   );
-  return log
-    .split("\n")
-    .filter((line) => !equivalentCommits.has(line.split("\t")[0] ?? ""))
-    .map((line) => {
-      const [sha, ...subjectParts] = line.split("\t");
-      // First-parent diffs include changes introduced by merges. Disabling rename
-      // detection retains both paths when a protected UI file moves elsewhere.
-      const files = git(
-        [
-          "diff-tree",
-          "--root",
-          "--first-parent",
-          "-m",
-          "--no-commit-id",
-          "--name-only",
-          "--no-renames",
-          "-z",
-          "-r",
-          sha ?? "",
-        ],
-        cwd,
-      )
-        .split("\0")
-        .filter((filePath) => filePath.length > 0);
-      return {
-        sha: sha ?? "",
-        subject: subjectParts.join("\t"),
-        files,
-        class: classifyUpstreamCommitFiles(files),
-      };
-    });
-}
+  return yield* Effect.forEach(
+    log.split("\n").filter((line) => !equivalentCommits.has(line.split("\t")[0] ?? "")),
+    (line) =>
+      Effect.gen(function* () {
+        const [sha, ...subjectParts] = line.split("\t");
+        // First-parent diffs include changes introduced by merges. Disabling rename
+        // detection retains both paths when a protected UI file moves elsewhere.
+        const files = (yield* git(
+          [
+            "diff-tree",
+            "--root",
+            "--first-parent",
+            "-m",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "-r",
+            sha ?? "",
+          ],
+          cwd,
+        ))
+          .split("\0")
+          .filter((filePath) => filePath.length > 0);
+        return {
+          sha: sha ?? "",
+          subject: subjectParts.join("\t"),
+          files,
+          class: classifyUpstreamCommitFiles(files),
+        } satisfies UpstreamSyncCommit;
+      }),
+  );
+});
 
-function shortSha(ref: string, cwd: string): string {
-  return git(["rev-parse", "--short", ref], cwd).trim();
-}
+const shortSha = (ref: string, cwd: string) =>
+  git(["rev-parse", "--short", ref], cwd).pipe(Effect.map((output) => output.trim()));
 
-if (
-  process.argv[1] &&
-  NodeURL.pathToFileURL(NodePath.resolve(process.argv[1])).href === import.meta.url
-) {
+const renderJsonReport = (report: unknown) => `${JSON.stringify(report, null, 2)}\n`;
+
+const main = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const repoRoot = yield* path.fromFileUrl(new URL("..", import.meta.url));
   const argv = process.argv.slice(2);
   const baseRef = readFlag(argv, "base", "origin/main");
   const upstreamRef = readFlag(argv, "upstream", "upstream/main");
   const json = argv.includes("--json");
-  const commits = listUpstreamCommits(baseRef, upstreamRef, REPO_ROOT);
+  const commits = yield* listUpstreamCommits(baseRef, upstreamRef, repoRoot);
   const classes = commits.map((commit) => commit.class);
   const report = {
     baseRef,
     upstreamRef,
-    compareUrl: `https://github.com/pingdotgg/t3code/compare/${shortSha(baseRef, REPO_ROOT)}...${shortSha(upstreamRef, REPO_ROOT)}`,
+    compareUrl: `https://github.com/pingdotgg/t3code/compare/${yield* shortSha(baseRef, repoRoot)}...${yield* shortSha(upstreamRef, repoRoot)}`,
     recommendation: recommendUpstreamSync(classes),
     counts: countUpstreamSyncClasses(classes),
     commits,
   };
+  const output = json ? renderJsonReport(report) : renderUpstreamSyncReport(report);
+  yield* Effect.sync(() => process.stdout.write(output));
+});
 
-  if (json) {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  } else {
-    process.stdout.write(renderUpstreamSyncReport(report));
-  }
+if (import.meta.main) {
+  main.pipe(Effect.provide(NodeServices.layer), NodeRuntime.runMain);
 }

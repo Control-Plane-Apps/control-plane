@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Disposable release ledger.
+import * as DateTime from "effect/DateTime";
 import { expect, it } from "@effect/vitest";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -39,8 +40,8 @@ for (const dimension of ["bytes", "millicores"] as const) {
       const accounted: Record<string, typeof small> = {};
       const reserve = releaseCapacity(NodePath.join(directory, "claims.sqlite"), async () => ({
         state: "admit",
-        sampledAt: Date.now(),
-        expiresAt: Date.now() + 5000,
+        sampledAt: DateTime.toEpochMillis(DateTime.nowUnsafe()),
+        expiresAt: DateTime.toEpochMillis(DateTime.nowUnsafe()) + 5000,
         available,
         accounted,
       }));

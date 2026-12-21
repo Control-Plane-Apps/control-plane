@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - External release controller.
+import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import type { Transport } from "./release-adapter.ts";
 
@@ -39,9 +40,9 @@ export function releaseCapacity(
       if (action !== "acquire" || prior?.released) throw Error("Invalid or retired acquisition");
       if (prior) return { status: "done", acquisition };
       const claims = db.prepare("SELECT token,bytes,cpu FROM claims WHERE released=0").all();
-      const start = Date.now();
+      const start = DateTime.toEpochMillis(DateTime.nowUnsafe());
       const s = await sample(estimate);
-      const now = Date.now();
+      const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
       let pendingBytes = 0;
       let pendingCpu = 0;
       for (const claim of claims) {

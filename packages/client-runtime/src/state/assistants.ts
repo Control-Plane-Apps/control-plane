@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import {
   assistantSlug,
   isArchivedAssistant,
@@ -112,7 +113,7 @@ export function partitionAssistants(
   projects: readonly EnvironmentProject[],
   threads: readonly EnvironmentThreadShell[],
   primaryEnvironmentId: EnvironmentId | null,
-  nowMs = Date.now(),
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ): AssistantPartition<EnvironmentProject, EnvironmentThreadShell> {
   const workspaceProjects = selectWorkspaceProjects(projects);
   if (workspaceProjects === projects) {

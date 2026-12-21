@@ -131,7 +131,9 @@ export class DesktopWindow extends Context.Service<
     // Zooms the workspace pane in the renderer. Chromium page zoom would
     // scale the sidebar together with the chat; the menu routes here so
     // Cmd+/- never hits a focused preview guest *or* the sidebar chrome.
-    readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
+    readonly zoomMain: (
+      direction: MainWindowZoomDirection,
+    ) => Effect.Effect<void, DesktopWindowError>;
     readonly syncAppearance: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}

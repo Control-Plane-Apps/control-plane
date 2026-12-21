@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Standalone release tooling.
+import * as DateTime from "effect/DateTime";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -135,7 +136,11 @@ async function healthy(
   queue.delivered = [...session.delivered];
   await NodeFSP.appendFile(
     evidence,
-    JSON.stringify({ at: Date.now(), step: "health", data: { observed, session } }) + "\n",
+    JSON.stringify({
+      at: DateTime.toEpochMillis(DateTime.nowUnsafe()),
+      step: "health",
+      data: { observed, session },
+    }) + "\n",
     { flush: true },
   );
   check(observed, t.host, version, version);
@@ -170,10 +175,14 @@ async function switchHost(
 ): Promise<Result> {
   const { installed: old, target: next } = t;
   const record = (step: string, data?: unknown) =>
-    NodeFSP.appendFile(evidence, JSON.stringify({ at: Date.now(), step, data }) + "\n", {
-      flush: true,
-      mode: 0o600,
-    });
+    NodeFSP.appendFile(
+      evidence,
+      JSON.stringify({ at: DateTime.toEpochMillis(DateTime.nowUnsafe()), step, data }) + "\n",
+      {
+        flush: true,
+        mode: 0o600,
+      },
+    );
   const wait = (blocker: string): Result => ({ state: "waiting", blocker, evidence });
   await record("preflight", { host: t.host, old, next, commit: host.commit, sha512: t.sha512 });
   if (host.reversible !== true)

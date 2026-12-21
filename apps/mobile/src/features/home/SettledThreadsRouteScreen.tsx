@@ -181,7 +181,7 @@ export function SettledThreadsRouteScreen() {
               <Text className="text-[15px] tabular-nums text-foreground-muted">{item.count}</Text>
               <View style={{ transform: [{ rotate: item.expanded ? "90deg" : "0deg" }] }}>
                 <SymbolView
-                  name={{ ios: "chevron.right", android: "chevron_right" }}
+                  name="chevron.right"
                   size={13}
                   tintColorClassName="accent-foreground-muted"
                   type="monochrome"

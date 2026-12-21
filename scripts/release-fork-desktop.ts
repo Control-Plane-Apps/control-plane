@@ -63,6 +63,9 @@ export class ForkDesktopReleaseCommandError extends Schema.TaggedError<ForkDeskt
   }
 }
 
+const isForkDesktopReleaseCommandError = Schema.is(ForkDesktopReleaseCommandError);
+const encodeReleaseScope = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 export class ForkDesktopReleaseArtifactError extends Schema.TaggedError<ForkDesktopReleaseArtifactError>()(
   "ForkDesktopReleaseArtifactError",
   {
@@ -132,7 +135,7 @@ const runInheritedCommand = (
         });
       }),
     catch: (cause) =>
-      cause instanceof ForkDesktopReleaseCommandError
+      isForkDesktopReleaseCommandError(cause)
         ? cause
         : new ForkDesktopReleaseCommandError({
             command: [command, ...args].join(" "),
@@ -171,7 +174,7 @@ const readCommandStdout = (command: string, args: readonly string[], cwd: string
         });
       }),
     catch: (cause) =>
-      cause instanceof ForkDesktopReleaseCommandError
+      isForkDesktopReleaseCommandError(cause)
         ? cause
         : new ForkDesktopReleaseCommandError({
             command: [command, ...args].join(" "),
@@ -285,7 +288,7 @@ export const releaseForkDesktopCommand = Command.make(
         const directory = path.join(NodeOS.homedir(), ".control-plane-releases", repo, nextVersion);
         const assets = await desktopAssets(outputDir, nextVersion);
         const scope = { version: nextVersion, commit: targetSha, notes: releaseNotes, assets };
-        await withJournal(directory, JSON.stringify(scope), async (journal) => {
+        await withJournal(directory, encodeReleaseScope(scope), async (journal) => {
           const publication = {
             ...scope,
             directory: outputDir,

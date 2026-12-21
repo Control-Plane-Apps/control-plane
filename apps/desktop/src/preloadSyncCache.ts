@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import type { DesktopBridge } from "@t3tools/contracts";
 
 import * as IpcChannels from "./ipc/channels.ts";
@@ -28,7 +29,7 @@ const cloneBootstraps = (
 ): DesktopLocalEnvironmentBootstrapsResult => entries.map((entry) => ({ ...entry }));
 
 export function createPreloadSyncCache(ipc: PreloadSyncIpc, options: PreloadSyncCacheOptions = {}) {
-  const now = options.now ?? (() => Date.now());
+  const now = options.now ?? (() => DateTime.toEpochMillis(DateTime.nowUnsafe()));
   const readyTtlMs = options.bootstrapsReadyTtlMs ?? DEFAULT_BOOTSTRAPS_READY_TTL_MS;
   const pendingTtlMs = options.bootstrapsPendingTtlMs ?? DEFAULT_BOOTSTRAPS_PENDING_TTL_MS;
 
