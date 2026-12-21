@@ -202,7 +202,7 @@ describe("DesktopEnvironment", () => {
   it.effect("follows CPLANE_HOME and an existing ~/.cplane, keeping dev state in ~/.t3", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-home-" });
+      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-desktop-home-" });
       yield* fs.makeDirectory(`${homeDirectory}/.cplane/userdata`, { recursive: true });
 
       const production = yield* makeEnvironment({ homeDirectory });

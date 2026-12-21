@@ -63,7 +63,7 @@ function mockProcess(exit: number | PlatformError.PlatformError) {
 
 const devServerInput = {
   mode: "dev:server",
-  t3Home: "/tmp/t3code-dev-runner",
+  t3Home: "/tmp/cp-dev-runner",
   browser: undefined,
   autoBootstrapProjectFromCwd: undefined,
   logWebSocketEvents: undefined,
@@ -82,7 +82,7 @@ it.layer(
     // The implicit dev home derives from the user's home; never the real one here.
     Layer.succeed(
       HostProcessHomeDirectory,
-      NodePath.join(NodeOS.tmpdir(), "t3-devrunner-empty-home"),
+      NodePath.join(NodeOS.tmpdir(), "cp-devrunner-empty-home"),
     ),
   ),
 )("dev-runner", (it) => {
@@ -1336,7 +1336,7 @@ it.layer(
     describe("t3 home precedence", () => {
       const makeWorktree = Effect.acquireRelease(
         Effect.sync(() => {
-          const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-devrunner-"));
+          const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-devrunner-"));
           NodeFS.writeFileSync(
             NodePath.join(root, ".git"),
             "gitdir: /elsewhere/.git/worktrees/x\n",

@@ -61,7 +61,7 @@ describe("resolving the backend in this test run", () => {
         );
       }).pipe(
         Effect.provide(
-          serverConfigLayerTest(process.cwd(), { prefix: "t3-schedule-backend-" }).pipe(
+          serverConfigLayerTest(process.cwd(), { prefix: "cp-schedule-backend-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
         ),

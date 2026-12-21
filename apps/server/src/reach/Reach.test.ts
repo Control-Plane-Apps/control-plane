@@ -38,7 +38,7 @@ const TestLayer = Layer.mergeAll(
     } as ExecutionEnvironmentDescriptor),
   }),
 ).pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-client-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-client-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

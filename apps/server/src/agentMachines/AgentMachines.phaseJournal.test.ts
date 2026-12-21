@@ -122,7 +122,7 @@ const machinesLayer = (reader: typeof TurnoverReader.Service) =>
           }),
       }),
     ),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-phase-consumer-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-phase-consumer-" })),
     Layer.provide(NodeServices.layer),
   );
 

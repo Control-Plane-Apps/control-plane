@@ -69,7 +69,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(RepositoryIdentityResolver.layer),
 );
 const Database = SqlitePersistenceMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-exhausted-marker-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-exhausted-marker-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

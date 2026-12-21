@@ -30,7 +30,7 @@ const engineLayer = it.layer(
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-projection-pipeline-assistants-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-projection-pipeline-assistants-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   ),

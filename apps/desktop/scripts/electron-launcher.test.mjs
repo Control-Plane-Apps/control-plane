@@ -141,7 +141,7 @@ describe("electron development launcher", () => {
   });
 
   it("restores execute permissions on an unchanged launcher", () => {
-    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-launcher-"));
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-launcher-"));
     const launcherPath = NodePath.join(directory, "launcher");
     try {
       writeDevelopmentLauncherScript(launcherPath, "/runtime/Electron");
@@ -163,7 +163,7 @@ describe("electron development launcher", () => {
   });
 
   it("invalidates cached macOS icon by content hash even when source mtime is older", () => {
-    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-launcher-icon-"));
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-launcher-icon-"));
     const sourceIconPath = NodePath.join(directory, "source.png");
     const generatedIconPath = NodePath.join(directory, "control-plane-icon.icns");
     const digestPath = NodePath.join(directory, "control-plane-icon.sha256");

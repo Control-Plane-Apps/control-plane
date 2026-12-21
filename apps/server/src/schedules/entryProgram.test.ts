@@ -81,7 +81,7 @@ describe.skipIf(process.platform === "win32")("the guard under /bin/sh", () => {
   const runGuard = (program: ReadonlyArray<string>, hasEntryScript: boolean) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-entry-guard-" });
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-entry-guard-" });
       const marker = `${dir}/cleaned up`;
       const [command, ...args] = entryProgramArguments({
         program,

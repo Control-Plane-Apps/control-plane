@@ -79,7 +79,7 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-schedule-tools-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-schedule-tools-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

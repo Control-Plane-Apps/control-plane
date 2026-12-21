@@ -44,7 +44,7 @@ const withEngineDependencies = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
     Layer.provide(OrchestrationCommandReceiptRepositoryLive),
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
-    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-wait-stop-" })),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-wait-stop-" })),
     Layer.provideMerge(NodeServices.layer),
   );
 

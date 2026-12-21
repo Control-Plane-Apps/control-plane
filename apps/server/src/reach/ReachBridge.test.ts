@@ -66,7 +66,7 @@ const TestLayer = ProjectionThreadMessageRepositoryLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-bridge-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-bridge-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

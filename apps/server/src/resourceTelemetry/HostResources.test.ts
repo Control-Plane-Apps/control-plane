@@ -196,7 +196,7 @@ describe("HostResources service", () => {
     Effect.gen(function* () {
       const hostResources = yield* HostResources.make({
         cpuSampleDelay: "10 millis",
-        diskPath: "/path/that/definitely/does/not/exist/t3-machines-view-test",
+        diskPath: "/path/that/definitely/does/not/exist/cp-machines-view-test",
         readHostMemory: () => Promise.resolve(HEALTHY_LINUX_MEMORY),
       });
       const snapshot = yield* hostResources.read;
@@ -215,7 +215,7 @@ describe("HostResources service", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseTmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-host-res-wt-" });
+      const baseTmp = yield* fs.makeTempDirectoryScoped({ prefix: "cp-host-res-wt-" });
       const config = yield* Effect.service(ServerConfig).pipe(
         Effect.provide(layerTest(baseTmp, baseTmp)),
       );

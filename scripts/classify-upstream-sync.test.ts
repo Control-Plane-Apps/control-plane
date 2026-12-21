@@ -9,7 +9,7 @@ import { git as runGit, listUpstreamCommits } from "./classify-upstream-sync.ts"
 const repository = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-upstream-policy-" });
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "cp-upstream-policy-" });
   const git = (...args: string[]) => runGit(args, cwd).pipe(Effect.map((output) => output.trim()));
   yield* git("init", "--initial-branch=base", "--quiet");
   yield* git("config", "user.name", "Policy Test");
