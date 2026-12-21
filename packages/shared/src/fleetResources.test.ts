@@ -8,6 +8,7 @@ import {
   DISK_FREE_LOW_BYTES,
   isMachineTight,
   nextCapacityExpiry,
+  watchCapacityClock,
   hasFleetAttention,
   formatCpuSummary,
   formatDiskSummary,
@@ -243,4 +244,56 @@ it("schedules only the next connected native expiration between polls", () => {
   expect(nextCapacityExpiry(snapshot, 1000)).toBe(5501);
   expect(nextCapacityExpiry(snapshot, 5501)).toBe(6001);
   expect(nextCapacityExpiry(snapshot, 6001)).toBeNull();
+});
+
+it("hands out a clock snapshot that advances only at each displayed expiry", () => {
+  const host = makeMachine();
+  const native = (sampledAt: number) =>
+    makeMachine({
+      resources: {
+        ...host.resources!,
+        platform: "linux",
+        sampledAt,
+        memoryHeadroomBytes: 0,
+        memoryTight: true,
+      },
+    });
+  const snapshot = { sampledAt: 1000, machines: [native(1000), native(500)] };
+  let clock = 1000;
+  const ticks: number[] = [];
+  let pending: { run: () => void; delayMs: number } | null = null;
+  const watch = () =>
+    watchCapacityClock(
+      snapshot,
+      (now) => ticks.push(now),
+      () => clock,
+      (run, delayMs) => {
+        pending = { run, delayMs };
+        return () => (pending = null);
+      },
+    );
+  watch();
+  const fire = (lateMs = 0) => {
+    const next = pending!;
+    pending = null;
+    clock += next.delayMs + lateMs;
+    next.run();
+  };
+  expect(ticks).toEqual([1000]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(true);
+  fire();
+  expect(ticks).toEqual([1000, 5501]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(true);
+  // A late timer still lands past the last expiry and then stops scheduling.
+  fire(30);
+  expect(ticks).toEqual([1000, 5501, 6031]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(false);
+  expect(pending).toBeNull();
+
+  // Unmounting or a new snapshot cancels the pending expiry.
+  clock = 1000;
+  const cancel = watch();
+  expect(pending).not.toBeNull();
+  cancel();
+  expect(pending).toBeNull();
 });

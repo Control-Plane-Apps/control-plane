@@ -10,24 +10,18 @@ import {
   isMemoryTight,
   isDiskFreeLow,
   hasFleetAttention,
-  nextCapacityExpiry,
   type fleetMachineRows,
 } from "@t3tools/shared/fleetResources";
 
-/** When the earliest displayed native reading expires on the viewer's clock. */
-export function capacityExpiry(snapshot: FleetResourcesSnapshot | null, now = Date.now()) {
-  return nextCapacityExpiry(snapshot, now);
-}
-
-export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now = Date.now()) {
+export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now: number) {
   return hasFleetAttention(snapshot, now);
 }
 
 export function machineRow(
   machine: ReturnType<typeof fleetMachineRows>[number],
-  offline = false,
-  failed = false,
-  now = Date.now(),
+  offline: boolean,
+  failed: boolean,
+  now: number,
 ) {
   const { id, label } = machine;
   const live = "status" in machine ? machine : null;

@@ -33,9 +33,9 @@ describe("iPhone fleet rows", () => {
   it("keeps the connected host first and the same names while filling in readings", () => {
     const rows = fleetMachineRows(null, "Studio", { b: { label: "Beta" }, a: { label: "Alpha" } });
     expect(rows.map((r) => r.label)).toEqual(["Studio", "Alpha", "Beta"]);
-    expect(machineRow(rows[0]!).accessibilityLabel).toBe("Studio, Loading");
+    expect(machineRow(rows[0]!, false, false, 1).accessibilityLabel).toBe("Studio, Loading");
     expect(fleetMachineRows({ sampledAt: 1, machines: [local] }, "", {})).toEqual([local]);
-    expect(machineRow(local).accessibilityLabel).toBe(
+    expect(machineRow(local, false, false, 1).accessibilityLabel).toBe(
       "Studio, CPU 100%, memory 94%, 25 GB free, 1 agent",
     );
     expect(hasFleetAttention({ sampledAt: 1, machines: [local] }, 1)).toBe(false);
@@ -49,10 +49,16 @@ describe("iPhone fleet rows", () => {
     const waiting = { ...local, waitingAgents: 2 };
     for (const machine of [tight, low, waiting])
       expect(hasFleetAttention({ sampledAt: 1, machines: [machine] }, 1)).toBe(true);
-    expect(machineRow(tight)).toMatchObject({ memoryWarning: true, diskWarning: false });
-    expect(machineRow(low)).toMatchObject({ memoryWarning: false, diskWarning: true });
-    expect(machineRow(waiting).detail).toBe("2 waiting");
-    expect(machineRow(waiting).accessibilityLabel).toContain("2 agents waiting");
+    expect(machineRow(tight, false, false, 1)).toMatchObject({
+      memoryWarning: true,
+      diskWarning: false,
+    });
+    expect(machineRow(low, false, false, 1)).toMatchObject({
+      memoryWarning: false,
+      diskWarning: true,
+    });
+    expect(machineRow(waiting, false, false, 1).detail).toBe("2 waiting");
+    expect(machineRow(waiting, false, false, 1).accessibilityLabel).toContain("2 agents waiting");
   });
   it("hides stale numbers for timed out, incompatible and unlinked peers", () => {
     for (const [status, label] of [
@@ -60,42 +66,55 @@ describe("iPhone fleet rows", () => {
       ["needs-relink", "Needs relink"],
       ["incompatible", "Needs update"],
     ] as const) {
-      expect(machineRow({ ...local, status, resourcesStale: true })).toMatchObject({
-        accessibilityLabel: "Studio, " + label,
-        cpu: null,
-        memory: null,
-        disk: "-",
-      });
+      expect(machineRow({ ...local, status, resourcesStale: true }, false, false, 1)).toMatchObject(
+        {
+          accessibilityLabel: "Studio, " + label,
+          cpu: null,
+          memory: null,
+          disk: "-",
+        },
+      );
     }
   });
   it("keeps missing readings distinct from zero on older peers", () => {
     const { diskAvailableBytes: _, ...old } = resources;
     expect(
-      machineRow({ ...local, resources: { ...old, cpuUtilization: null }, runningAgents: null }),
+      machineRow(
+        { ...local, resources: { ...old, cpuUtilization: null }, runningAgents: null },
+        false,
+        false,
+        1,
+      ),
     ).toMatchObject({ cpu: null, memory: 94, disk: "-", detail: "-" });
   });
 });
 
 it("announces measured Linux capacity and missing per-agent counters", () => {
-  const row = machineRow({
-    ...local,
-    resources: {
-      ...resources,
-      platform: "linux",
-      sampledAt: Date.now(),
-      limitingFactor: "CPU",
-      cpuHeadroomMillicores: 0,
+  const row = machineRow(
+    {
+      ...local,
+      resources: {
+        ...resources,
+        platform: "linux",
+        sampledAt: 1000,
+        limitingFactor: "CPU",
+        cpuHeadroomMillicores: 0,
+      },
     },
-  });
+    false,
+    false,
+    1000,
+  );
   expect(row.accessibilityLabel).toContain("Headroom · 0 cores · unknown");
   expect(row.accessibilityLabel).toContain("Agent usage and peaks unknown");
 });
 
 it("does not announce cached capacity as current after a failed poll", () => {
   const row = machineRow(
-    { ...local, resources: { ...resources, sampledAt: Date.now(), limitingFactor: "CPU" } },
+    { ...local, resources: { ...resources, sampledAt: 1000, limitingFactor: "CPU" } },
     false,
     true,
+    1000,
   );
   expect(row.cpu).toBeNull();
   expect(row.accessibilityLabel).toContain("Stale sample");

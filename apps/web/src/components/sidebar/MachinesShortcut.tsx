@@ -4,14 +4,15 @@ import {
   startFleetResourcesPolling,
 } from "@t3tools/client-runtime/state/fleet-resources";
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
-import { useContext, useEffect, useState } from "react";
+import { watchCapacityClock } from "@t3tools/shared/fleetResources";
+import { useContext, useEffect, useLayoutEffect, useState } from "react";
 import { isElectron } from "~/env";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isMacPlatform } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { environmentPresentations } from "~/state/presentation";
 import { serverEnvironment } from "~/state/server";
-import { capacityExpiry, machinesView } from "./machines";
+import { machinesView } from "./machines";
 import { MachinesPopover } from "./MachinesPopover";
 
 export function MachinesShortcut({
@@ -65,16 +66,10 @@ export function MachinesShortcut({
       unsubscribe?.();
     };
   }, [registry, environmentId, open]);
-  const [, refreshExpiry] = useState(0);
-  const expiry = capacityExpiry(snapshot);
-  useEffect(() => {
-    if (expiry === null) return;
-    const timer = setTimeout(
-      () => refreshExpiry((value) => value + 1),
-      Math.max(0, expiry - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [expiry]);
+  // Render from a clock snapshot. The layout effect refreshes it before paint for each new
+  // snapshot, then again only when a displayed reading expires.
+  const [now, setNow] = useState(0);
+  useLayoutEffect(() => watchCapacityClock(snapshot, setNow), [snapshot]);
   const desktopLabel =
     isElectron &&
     (environment.entry.target._tag === "PrimaryConnectionTarget" ||
@@ -89,6 +84,7 @@ export function MachinesShortcut({
     environment.serverConfig?.settings.agentPlacement.machines ?? {},
     desktopLabel,
     failed || environment.connection.phase !== "connected",
+    now,
   );
   return (
     <MachinesPopover

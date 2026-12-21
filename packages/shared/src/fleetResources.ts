@@ -57,6 +57,31 @@ export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now:
   return next;
 }
 
+/**
+ * Reports the viewer's clock now and again each time a displayed reading expires, so clients
+ * can render from a clock snapshot instead of reading the clock during render. Returns a cancel.
+ */
+export function watchCapacityClock(
+  snapshot: FleetResourcesSnapshot | null,
+  onTick: (now: number) => void,
+  clock: () => number = Date.now,
+  schedule: (run: () => void, delayMs: number) => () => void = (run, delayMs) => {
+    const timer = setTimeout(run, delayMs);
+    return () => clearTimeout(timer);
+  },
+) {
+  let cancel: (() => void) | undefined;
+  const tick = () => {
+    const now = clock();
+    onTick(now);
+    const expiry = nextCapacityExpiry(snapshot, now);
+    // At least 1 ms, so a timer that fires early reschedules instead of spinning.
+    cancel = expiry === null ? undefined : schedule(tick, Math.max(1, expiry - now));
+  };
+  tick();
+  return () => cancel?.();
+}
+
 export function isMachineTight(machine: FleetMachineResources, now: number): boolean {
   return (
     machine.status === "connected" &&
