@@ -2940,6 +2940,74 @@ describe("remote lifecycle identity", () => {
 });
 
 describe("RemoteAgents.launching", () => {
+  it.effect("a queued launch plans on the readings left by the launch before it", () => {
+    const { peer, run } = harness();
+    const offer = (environmentId: string, headroom: number) => ({
+      execution: { worker: true, manager: true, standing: true },
+      machine: "Office",
+      environmentId,
+      expiresAt: 100,
+      headroom,
+    });
+    let miniHeadroom = 30;
+    Object.assign(peer.service, {
+      placementInputs: () =>
+        Effect.sync(() => ({
+          settings: {
+            mode: "balanced" as const,
+            singleMachineId: null,
+            localPreference: 50,
+            allowLocalFallback: true,
+            machines: {
+              mini: { label: "Mac Mini", baseUrl: "http://mini", enabled: true, preference: 50 },
+            },
+          },
+          localOnly: false,
+          candidates: [
+            { id: "local", label: "This Mac", ineligibleReason: null, capacity: offer("home", 20) },
+            {
+              id: "mini",
+              label: "Mac Mini",
+              ineligibleReason: null,
+              capacity: offer("mini", miniHeadroom),
+            },
+          ],
+          peerProjectIds: new Map([["mini", "peer-project"]]),
+        })),
+    });
+    const project = { id: "project-1", title: "Acme", workspaceRoot: "/work/acme" };
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const choose = remote
+          .plan({ project, requested: undefined })
+          .pipe(
+            Effect.map((plan) => (plan.decision.kind === "placed" ? plan.decision.machineId : "")),
+          );
+        const firstPlanned = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<void>();
+        const first = yield* remote
+          .launching(
+            Effect.gen(function* () {
+              const picked = yield* choose;
+              yield* Deferred.succeed(firstPlanned, undefined);
+              yield* Deferred.await(releaseFirst);
+              // The accepted start now shows in the destination's reading.
+              miniHeadroom = 2;
+              return picked;
+            }),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(firstPlanned);
+        const second = yield* remote.launching(choose).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseFirst, undefined);
+        expect(yield* Fiber.join(first)).toBe("mini");
+        expect(yield* Fiber.join(second)).toBe("local");
+      }),
+    );
+  });
+
   it.effect("runs one launch decision at a time and releases on refusal", () => {
     const { run } = harness();
     return run(
