@@ -1,3 +1,4 @@
+import { desktopServiceHealth } from "@t3tools/shared/desktopServiceHealth";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
@@ -74,7 +75,9 @@ export async function discoverOwner(root: string, timeout = 60000) {
 export async function verifiedServerVersion(root: string, owner: ServiceStatus | undefined) {
   if (!owner?.ready) return null;
   const current = await contact(root, "status", owner.lease).catch(() => undefined);
-  return current?.ready && current.generation === owner.generation && current.version === owner.version
+  return current?.ready &&
+    current.generation === owner.generation &&
+    current.version === owner.version
     ? current.version
     : null;
 }
@@ -97,8 +100,12 @@ export async function launchStaged(
   launch: ServiceLaunch,
   runtime: Awaited<ReturnType<typeof stageIndependentRuntime>>,
 ) {
-  const { desktopTelemetryFd, desktopTelemetryControlFd, resourceMonitorPath, ...bootstrap } =
-    config.bootstrap;
+  const {
+    desktopTelemetryFd: _data,
+    desktopTelemetryControlFd: _control,
+    resourceMonitorPath,
+    ...bootstrap
+  } = config.bootstrap;
   const child = NodeChildProcess.spawn(
     runtime.executablePath,
     [runtime.entryPath, "--bootstrap-fd", "3"],
@@ -174,7 +181,12 @@ export async function connectIndependent(config: DesktopBackendStartConfig, laun
   // Desktop updates never request a service upgrade by default. An explicitly
   // requested compatible upgrade can retire the old owner only behind its barrier.
   const previous = launch.upgradeFrom;
-  if (previous && previous.version === current.version && current.version !== version && session.lease) {
+  if (
+    previous &&
+    previous.version === current.version &&
+    current.version !== version &&
+    session.lease
+  ) {
     const rollback = await stageIndependentRuntime({ root, ...previous });
     const staged = await stage();
     const retirement = await contact(root, "retire", session.lease);
@@ -216,23 +228,14 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
 ) {
   const mutex = yield* Semaphore.make(1);
   let updating = false;
-  // A replacement owner rotates the private key before it starts listening.
-  // Bind the synchronous protocol check to that exact authenticated generation.
-  let key: NodeFS.Stats | undefined;
-  const keyPath = NodePath.join(launch.root, "key");
-  launch.serverVersion = () => {
-    if (!current || !key) return null;
-    try {
-      const latest = NodeFS.lstatSync(keyPath);
-      return latest.dev === key.dev && latest.ino === key.ino && latest.ctimeMs === key.ctimeMs &&
-        writerPresent(launch.root) ? current.session.version : null;
-    } catch {
-      return null;
-    }
-  };
   let current:
-    | { config: DesktopBackendStartConfig; session: Awaited<ReturnType<typeof connectIndependent>> }
+    | {
+        config: DesktopBackendStartConfig;
+        session: Awaited<ReturnType<typeof connectIndependent>>;
+        health: ReturnType<typeof desktopServiceHealth>;
+      }
     | undefined;
+  launch.serverVersion = () => current?.health.version() ?? null;
   const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
   const start = mutex.withPermits(1)(
     Effect.gen(function* () {
@@ -248,19 +251,26 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
         Effect.provide(ready),
         Effect.orDie,
       );
-      key = NodeFS.lstatSync(keyPath);
-      if (!(yield* Effect.promise(() => verifiedServerVersion(launch.root, session))))
-        return yield* Effect.die(Error("Service changed during startup"));
-      current = { config: attached, session };
+      const health = desktopServiceHealth(launch.root, session);
+      yield* Effect.promise(() => health.check()).pipe(
+        Effect.onInterrupt(() => Effect.sync(health.stop)),
+        Effect.flatMap((valid) => {
+          if (!valid) {
+            health.stop();
+            return Effect.die(Error("Service changed during startup"));
+          }
+          current = { config: attached, session, health };
+          return Effect.void;
+        }),
+      );
       yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
     }),
   );
   const prepareForUpdate = mutex.withPermits(1)(
     Effect.gen(function* () {
       if (!current) return yield* Effect.die(Error("No attached desktop service"));
-      const { session } = current;
-      const status = yield* Effect.promise(() => contact(launch.root, "status", session.lease));
-      if (!status.ready || status.generation !== session.generation)
+      const { health } = current;
+      if (!(yield* Effect.promise(() => health.check())))
         return yield* Effect.die(Error("Cannot update without a verified running service"));
       updating = true;
     }),
@@ -273,6 +283,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
       Effect.gen(function* () {
         const active = current;
         if (!active) return;
+        active.health.stop();
         current = undefined;
         if (!updating && !options?.preserveOwner) {
           // Never signal a PID from disk. Only the most recent attachment's

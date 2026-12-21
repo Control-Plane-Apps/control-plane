@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./desktopServiceHealth": {
+      "types": "./src/desktopServiceHealth.ts",
+      "import": "./src/desktopServiceHealth.ts"
+    },
     "./independentService": {
       "types": "./src/independentService.ts",
       "import": "./src/independentService.ts"
