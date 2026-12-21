@@ -2003,7 +2003,9 @@ describe("RemoteAgentBridge delivery", () => {
             });
             yield* bridge.pollOnce;
             const store = yield* RemoteAgentStore;
-            expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            const saved = Option.getOrThrow(yield* store.get("remote-1"));
+            expect(saved.inFlight).toBeNull();
+            expect(saved.failedStartRequestId).toBe("cp-agent-message:coordinator:r1");
           }),
         );
         expect(h.enqueued).toEqual([HOME_PROJECT]);

@@ -463,6 +463,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              assignmentVersion: 1,
               ...(input.requiredModel ? { requiredModel: input.requiredModel } : {}),
               threadId: caller.id,
               threadTitle: caller.title,

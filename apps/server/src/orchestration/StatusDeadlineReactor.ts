@@ -1,4 +1,4 @@
-import { readHandoffs, recoveryWake, withLinkedOwner } from "./handoffRecovery.ts";
+import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
 import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
@@ -504,14 +504,11 @@ export const make = Effect.gen(function* () {
     lastPaused = paused;
     // Receipt writes and linked settlement need not emit a local domain event.
     const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
-    const handoffs = yield* readHandoffs(sql);
-    const linked = handoffs.some((row) => row.machine)
-      ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null))
-      : [];
+    const linked = yield* linkedOwners.pipe(Effect.orElseSucceed(() => null));
+    const handoffs = yield* currentHandoffs(sql, linked);
 
     for (const row of handoffs) {
-      if (row.machine && !linked) continue;
-      const wake = recoveryWake(withLinkedOwner(row, linked ?? []), nowMs, stallMinutes);
+      const wake = recoveryWake(row, nowMs, stallMinutes);
       if (!wake || nudged.has(wake.id)) continue;
       const entry = {
         projectId: row.project,
@@ -657,6 +654,13 @@ export const make = Effect.gen(function* () {
         return worker.enqueue(false);
       // An agent starting or stopping moves a stall clock; the minute tick
       // picks it up, so frequent turn events never sweep on their own.
+      case "thread.activity-appended":
+        if (
+          event.payload.activity.kind !== "provider.turn.start.failed" &&
+          event.payload.activity.kind !== "agent.assignment.receipt"
+        )
+          return Effect.void;
+        return worker.enqueue(false);
       case "thread.settled":
         dirty = true;
         return worker.enqueue(false);

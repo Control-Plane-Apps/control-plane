@@ -1053,6 +1053,18 @@ const make = Effect.gen(function* () {
             state: "open",
             endedAt: null,
             inFlight: request,
+            ...(direct &&
+            !input.noResult &&
+            input.replyTo === current.creatorThreadId &&
+            input.sender.id === current.creatorThreadId
+              ? {
+                  assignment: {
+                    requestId: input.messageId,
+                    action: input.text,
+                    since: input.createdAt,
+                  },
+                }
+              : {}),
             ...(current.manager && {
               statusFollowUp:
                 (input.origin === "follow-up" || input.origin === "queue") &&
@@ -1201,6 +1213,11 @@ const make = Effect.gen(function* () {
         state: "pending",
         createAttempted: false,
         firstMessageId: input.ids.messageId,
+        assignment: {
+          requestId: input.ids.messageId,
+          action: input.message,
+          since: input.createdAt,
+        },
         ...(input.requestedModel ? { requiredModel: input.requestedModel } : {}),
         ...(input.estimate ? { estimate: input.estimate } : {}),
         endedAt: null,
@@ -1243,7 +1260,10 @@ const make = Effect.gen(function* () {
             !current.handoff &&
             !current.preservedMoveWaitId &&
             (current.firstMessageId === undefined || current.firstMessageId === messageId);
-          if (!pending(record)) return null;
+          const current = Option.getOrNull(
+            yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+          );
+          if (!pending(record) || !current || !pending(current)) return null;
           const shell =
             snapshot ??
             (yield* machines

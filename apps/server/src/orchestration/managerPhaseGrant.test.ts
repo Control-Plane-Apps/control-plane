@@ -1,3 +1,4 @@
+import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
 import { assignmentEvidence, reportAssignment } from "./assignmentReceipts.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
@@ -572,7 +573,7 @@ it.effect("pins a lost linked start across fresh offers, holds, restart and rece
     yield* pass();
     assert.deepStrictEqual(
       yield* sql`SELECT scope_version,receipt_state,receipt_revision FROM manager_phases`,
-      [{ scope_version: 2, receipt_state: "delivered", receipt_revision: 0 }],
+      [{ scope_version: 2, receipt_state: "delivered", receipt_revision: 2 }],
     );
     assert.deepStrictEqual(starts, ["b"]);
     assert.deepStrictEqual(yield* sql`SELECT accepted FROM manager_phases`, [{ accepted: 1 }]);
@@ -1147,6 +1148,13 @@ it.effect("requires owner consent and one exact completed scope before the sende
     assert.isNull(
       yield* phases.approve({ ...grant, phaseId: "replacement", scope: { ...scope, version: 3 } }),
     );
+    assert.isNull(
+      yield* phases.approve({
+        ...grant,
+        phaseId: "different-manager",
+        managerId: ThreadId.make("replacement"),
+      }),
+    );
     const report = {
       requestId,
       scopeVersion: 2,
@@ -1207,7 +1215,12 @@ it.effect(
       const engine = yield* setup;
       const sql = yield* SqlClient.SqlClient;
       const first = agentCreateIds(COORDINATOR, "ordinary").messageId;
-      const source = { kind: "agent" as const, threadId: COORDINATOR, replyTo: COORDINATOR };
+      const source = {
+        kind: "agent" as const,
+        threadId: COORDINATOR,
+        replyTo: COORDINATOR,
+        assignmentVersion: 1,
+      };
       const append = (messageId: string, followUp: boolean) =>
         engine.dispatch({
           type: "thread.message.user.append",
@@ -1245,6 +1258,15 @@ it.effect(
       const [next] = yield* list;
       assert.strictEqual(next?.assignmentId, first);
       assert.strictEqual(next?.requestId, "follow-up");
+      const handoffs = currentHandoffs(sql, [], PROJECT);
+      assert.strictEqual((yield* handoffs)[0]?.request, "follow-up");
+      yield* sql`UPDATE projection_threads SET settled_at=${NOW} WHERE thread_id=${managerId}`;
+      const [settled] = yield* handoffs;
+      assert.ok(
+        settled &&
+          recoveryWake(settled, Date.parse(NOW), 0)?.text.includes("settled before verification"),
+      );
+      yield* sql`UPDATE projection_threads SET settled_at=NULL WHERE thread_id=${managerId}`;
       assert.strictEqual(next?.receiptState, "queued");
       assert.isFalse(yield* record);
       assert.deepStrictEqual(yield* sql`SELECT request_id FROM manager_phases`, []);

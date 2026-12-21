@@ -62,6 +62,15 @@ export const RemoteAgentQueuedSend = Schema.Struct({
 export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 
 export const RemoteAgentRecord = Schema.Struct({
+  assignment: Schema.optionalKey(
+    Schema.Struct({
+      requestId: Schema.String,
+      action: Schema.String,
+      since: Schema.String,
+      outcome: Schema.optionalKey(Schema.Literals(["completed", "failed", "stopped"])),
+    }),
+  ),
+  failedStartRequestId: Schema.optionalKey(Schema.String),
   requiredModel: Schema.optionalKey(Schema.String),
   manager: Schema.optionalKey(Schema.Boolean),
   /** The peer thread's id, derived from the create like a local agent's. */

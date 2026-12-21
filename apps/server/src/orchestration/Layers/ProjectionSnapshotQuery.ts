@@ -1,4 +1,4 @@
-import { handoffStatus, readHandoffs, withLinkedOwner, type Handoff } from "../handoffRecovery.ts";
+import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
 import { QuietThreadState } from "@t3tools/contracts";
 import { makeStatusOwnershipWithOptions, type StatusRecord } from "../statusOwnership.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
@@ -607,18 +607,16 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         row.assistant?.statuses?.some((status) => status.agents?.length),
       );
       const phases = boards.length
-        ? yield* readHandoffs(
+        ? yield* currentHandoffs(
             sql,
+            records,
             boards.length === 1 ? boards[0]?.projectId : undefined,
             true,
           ).pipe(Effect.orElseSucceed(() => [] as Handoff[]))
         : [];
       return {
         placements: Map.groupBy(records, (record) => record.homeProjectId),
-        handoffs: Map.groupBy(
-          phases.map((row) => withLinkedOwner(row, records)),
-          (row) => row.project,
-        ),
+        handoffs: Map.groupBy(phases, (row) => row.project),
       };
     });
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;

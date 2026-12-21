@@ -2008,6 +2008,7 @@ const makeWsRpcLayer = (
             shellResumeCompletionMarker: true,
             projectAgentLimit: true,
             projectPeerMessageLimits: true,
+            projectRequiredModel: true,
             projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
             ...(fileManagerRevealKind === undefined
               ? {}

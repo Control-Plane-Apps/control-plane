@@ -452,6 +452,7 @@ describe("cp_agent_create", () => {
       expect(start.message.text).toBe("Compare plans.");
       expect(start.message.source).toEqual({
         kind: "agent",
+        assignmentVersion: 1,
         threadId: COORDINATOR_ID,
         threadTitle: "Acme",
         replyTo: COORDINATOR_ID,

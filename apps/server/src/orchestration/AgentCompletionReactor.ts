@@ -1,4 +1,4 @@
-import { readHandoffs, recoveryPrefix, recoveryWake, withLinkedOwner } from "./handoffRecovery.ts";
+import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
@@ -908,20 +908,16 @@ export const make = Effect.gen(function* () {
   ) {
     if (delivery.messageId.startsWith(recoveryPrefix)) {
       if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
-      const rows = yield* readHandoffs(sql, project.id);
+
       const minutes = statusStallMinutesOf(
         Option.isSome(settings)
           ? (yield* settings.value.getSettings).statusStallMinutes
           : undefined,
       );
       const now = Date.parse(yield* nowIso);
-      const owners =
-        rows.some((row) => row.machine) && Option.isSome(remoteStore)
-          ? yield* remoteStore.value.listForStatus
-          : [];
-      for (const row of rows) {
-        if (recoveryWake(withLinkedOwner(row, owners), now, minutes)?.id === delivery.messageId)
-          return false;
+      const owners = Option.isSome(remoteStore) ? yield* remoteStore.value.listForStatus : [];
+      for (const row of yield* currentHandoffs(sql, owners, project.id)) {
+        if (recoveryWake(row, now, minutes)?.id === delivery.messageId) return false;
       }
       return true;
     }

@@ -52,16 +52,15 @@ export const recordPhaseEvent = (
       return;
     }
     const bound = delivery ? yield* classifyPhaseDelivery(sql, event, delivery) : undefined;
-    if (delivery && !bound) return;
+    if (!bound) return;
     if (event.type === "thread.session-set") {
       const { session, threadId } = event.payload;
       if (session.status !== "running" || !session.activeTurnId) return;
-      yield* sql`UPDATE manager_phases SET receipt_state=CASE WHEN receipt_state='queued' AND request_id=${bound ?? null}
+      yield* sql`UPDATE manager_phases SET receipt_state=CASE WHEN receipt_state='queued'
         AND stopped IS NULL AND hold IS NULL THEN 'delivered' ELSE receipt_state END,
         adopted_delivery=${phaseDelivery(sql, event)},adopted_at=${session.updatedAt},adopted_turn_id=${session.activeTurnId},adopted_sequence=${event.sequence},
-        blocker=CASE WHEN request_id=${bound ?? null} THEN NULLIF(blocker,'Awaiting manager start proof') ELSE blocker END
-      WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
-        AND (${bound ?? null} IS NULL OR request_id=${bound ?? null}) AND COALESCE(next_worker_id,manager_id)=${threadId} AND accepted=1 AND adopted_at IS NULL
+        blocker=NULLIF(blocker,'Awaiting manager start proof')
+      WHERE request_id=${bound} AND COALESCE(next_worker_id,manager_id)=${threadId} AND accepted=1 AND adopted_at IS NULL
         AND (attempt_sequence IS NULL OR attempt_sequence<${event.sequence})
         AND (SELECT count(*) FROM projection_turns t WHERE t.thread_id=${threadId}
           AND t.pending_message_id=manager_phases.request_id)=1
@@ -85,8 +84,7 @@ export const recordPhaseEvent = (
       trigger_turn_id=v.turn_id,trigger_completed_at=v.completed_at,trigger_sequence=${event.sequence}
     FROM projection_turns v JOIN projection_thread_messages m ON m.thread_id=v.thread_id AND m.message_id=v.pending_message_id
     JOIN projection_threads w ON w.thread_id=v.thread_id
-    WHERE (${bound ?? null} IS NOT NULL OR ${phaseDelivery(sql, event)} IS NOT 'original')
-      AND (${bound ?? null} IS NULL OR q.request_id=${bound ?? null}) AND v.thread_id=${worker} AND v.pending_message_id=${request} AND v.state='completed'
+    WHERE q.request_id=${bound} AND v.thread_id=${worker} AND v.pending_message_id=${request} AND v.state='completed'
       AND v.turn_id IS NOT NULL AND v.completed_at IS NOT NULL AND w.project_id=q.project_id
       AND json_extract(m.source_json,'$.replyTo')=${threadId} AND json_extract(m.source_json,'$.threadId')=${threadId}
       AND q.manager_id=${threadId} AND q.next_worker_id IS NOT NULL AND q.accepted=0
@@ -197,7 +195,8 @@ export function managerPhases(sql: SqlClient.SqlClient) {
         // an outstanding delivery or an unverified writer with a newer version.
         const conflict = yield* sql`SELECT 1 FROM manager_phases
           WHERE project_id=${projectId} AND assignment_id=${assignmentId} AND request_id<>${id}
-            AND (scope_version>${grant.scope?.version ?? 1} OR (scope_version<${grant.scope?.version ?? 1}
+            AND ((scope_version=${grant.scope?.version ?? 1} AND (manager_id<>${managerId} OR coordinator_id<>${coordinatorId}))
+              OR scope_version>${grant.scope?.version ?? 1} OR (scope_version<${grant.scope?.version ?? 1}
               AND receipt_state IS NOT 'verified' AND NOT (stopped IS NOT NULL AND accepted=0 AND linked_sent=0))) LIMIT 1`;
         if (conflict.length) return null;
         yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker,linked_grant,scope_version,scope_json)

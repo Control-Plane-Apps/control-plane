@@ -8,6 +8,9 @@ import {
   type ThreadId,
   type RemoteAgentRecord,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { assignmentEvidence } from "./assignmentReceipts.ts";
+import { agentCreateIds } from "./agentProtocol.ts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 export type Handoff = {
@@ -74,6 +77,8 @@ export const readHandoffs = (
       WHEN q.receipt_state='queued' AND (q.blocker LIKE '%reconcil%' OR q.blocker IN
         ('Linked identity changed or held','Manager or route unavailable','Approved destination unavailable'))
         THEN 'Delivery requires reconciliation'
+      WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.thread_id AND a.kind='provider.turn.start.failed'
+        AND json_extract(a.payload_json,'$.requestId')=q.request_id) THEN 'Provider failed to start'
       WHEN v.state IN ('error','interrupted','failed') THEN 'Owner turn ended without verification'
     END AS reason
     FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
@@ -115,8 +120,76 @@ export function withLinkedOwner(row: Handoff, records: readonly RemoteAgentRecor
     return { ...row, held: 1 };
   if (owner.state === "lost" || owner.state === "settled")
     return { ...row, reason: "Linked owner " + owner.state + " before verification" };
+  if (
+    owner.failedStartRequestId === row.request ||
+    owner.failedStartRequestId === agentCreateIds(row.manager, row.request).messageId
+  )
+    return { ...row, reason: "Provider failed to start" };
   return row;
 }
+
+// All three consumers use the same evidence, including when rechecking a
+// notification after the coordinator was busy. This path never dispatches work.
+export const currentHandoffs = (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[] | null,
+  project?: ProjectId,
+  includeVerified = false,
+) =>
+  Effect.gen(function* () {
+    const phases = yield* readHandoffs(sql, project, includeVerified);
+    const rows = phases
+      .filter((row) => !row.machine || records)
+      .map((row) => withLinkedOwner(row, records ?? []));
+    const homes = yield* sql<{ project: ProjectId; coordinator: ThreadId; held: number }>`
+    SELECT p.project_id AS project,c.thread_id AS coordinator,
+      (c.pending_approval_count>0 OR c.pending_user_input_count>0) AS held
+    FROM projection_projects p JOIN projection_threads c ON c.project_id=p.project_id
+      AND c.thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId')
+    WHERE (${project ?? null} IS NULL OR p.project_id=${project ?? null}) AND p.deleted_at IS NULL
+      AND json_extract(p.assistant_json,'$.scope') IS NOT 'global'
+      AND json_extract(p.assistant_json,'$.archivedAt') IS NULL AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
+      AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.settled_at IS NULL AND c.settled_override IS NOT 'settled'
+      AND NOT EXISTS(SELECT 1 FROM project_move_fences f WHERE f.project_id=p.project_id)`;
+    for (const home of homes) {
+      const ordinary = yield* assignmentEvidence(
+        sql,
+        home.project,
+        home.coordinator,
+        records ?? [],
+        true,
+      );
+      for (const q of ordinary) {
+        if (q.receiptState === "verified" && !includeVerified) continue;
+        const owner = records?.find(
+          (r) => r.homeProjectId === home.project && r.threadId === q.targetId,
+        );
+        const row: Handoff = {
+          project: home.project,
+          coordinator: home.coordinator,
+          manager: q.managerId,
+          target: q.targetId,
+          request: q.requestId,
+          assignment: q.assignmentId,
+          phase: "Assignment",
+          version: q.scopeVersion,
+          revision: q.revision,
+          state: q.receiptState as Handoff["state"],
+          since: q.since,
+          reason: q.reason ?? (q.receiptState === "blocked" ? "Owner reported a blocker" : null),
+          held: home.held || q.hold || q.stopped ? 1 : 0,
+          completed: q.completed,
+          machine: owner?.machineId ?? null,
+          peerProject: owner?.peerProjectId ?? null,
+          created: owner?.createdAt ?? null,
+          evidence: q.evidence,
+          queueBlocker: null,
+        };
+        rows.push(withLinkedOwner(row, records ?? []));
+      }
+    }
+    return rows;
+  });
 
 export const recoveryPrefix = STATUS_MESSAGE_PREFIX + "handoff:";
 
@@ -167,15 +240,20 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
   )
     return status;
   const linked = rows.filter(
-    (row) => status.agents?.includes(row.target) || status.agents?.includes(row.manager),
+    (row) =>
+      status.agents?.includes(row.target) ||
+      (row.manager !== row.coordinator && status.agents?.includes(row.manager)),
   );
   const exact = linked.filter((row) => row.assignment === status.id);
-  const matches = exact.length ? exact : linked.filter((row) => row.state !== "verified");
+  const direct = linked.filter((row) => status.agents?.includes(row.target));
+  const current = direct.length ? direct : linked;
+  const active = current.filter((row) => row.state !== "verified");
+  const matches = exact.length ? exact : active.length ? active : direct;
   if (new Set(matches.map((row) => row.assignment)).size !== 1) return status;
   const phase = matches.find((row) => row.state !== "verified") ?? matches[0];
   if (!phase) return status;
   const verified = phase.state === "verified";
-  const blocker = phase.held ? "Stopped or held" : verified ? null : phase.reason;
+  const blocker = verified ? null : phase.held ? "Stopped or held" : phase.reason;
   const queueDetail = phase.queueBlocker && !phase.held ? phase.queueBlocker : null;
   const label = blocker
     ? "Blocked, " + blocker

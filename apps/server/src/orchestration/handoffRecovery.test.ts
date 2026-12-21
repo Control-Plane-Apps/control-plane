@@ -3,8 +3,11 @@ import { expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId, type ProjectStatus } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { makeRecord } from "../agentMachines/testFixtures.ts";
+import { agentCreateIds } from "./agentProtocol.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
+  currentHandoffs,
   handoffStatus,
   readHandoffs,
   recoveryWake,
@@ -69,6 +72,9 @@ it("keeps delivery separate from consent, activity and verification on the board
   const decision = { ...status, kind: "decide" as const, state: "needs-you" as const };
   expect(handoffStatus(decision, [row])).toBe(decision);
   const unrelated = { ...status, id: "other" };
+  expect(handoffStatus(unrelated, [{ ...row, state: "verified", held: 1 }]).detail).toContain(
+    "Verified",
+  );
   expect(handoffStatus(unrelated, [row, { ...row, assignment: "second" }])).toBe(unrelated);
 });
 
@@ -80,7 +86,7 @@ it("reuses the stall receipt after restart and invalidates it on progress or cha
   expect(recoveryWake({ ...row }, at + 50000, 1)).toEqual(original);
   expect(recoveryWake({ ...row, version: 3 }, at, 1)?.id).not.toBe(original?.id);
   expect(recoveryWake({ ...row, revision: 3 }, at, 1)?.id).not.toBe(original?.id);
-  expect(recoveryWake({ ...row, since: new Date(at).toISOString() }, at, 1)).toBeUndefined();
+  expect(recoveryWake({ ...row, since: "2026-12-21T10:01:00.000Z" }, at, 1)).toBeUndefined();
   expect(recoveryWake(row, at, 0)).toBeUndefined();
   const lost = withLinkedOwner({ ...row, machine: "office" }, []);
   expect(recoveryWake(lost, now, 0)?.text).toContain("Linked owner unavailable");
@@ -99,6 +105,30 @@ it.effect(
         yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,runtime_mode,interaction_mode,created_at,updated_at,pinned_at)
         VALUES (${id},'project',${id},'{"provider":"codex","model":"gpt-5"}','full-access','default',${since},${since},${since})`;
       }
+      const first = agentCreateIds("coordinator", "ordinary").messageId;
+      const record = makeRecord({
+        homeProjectId: project,
+        creatorThreadId: "coordinator",
+        firstMessageId: first,
+        assignment: { requestId: first, action: "Review", since, outcome: "failed" },
+        failedStartRequestId: first,
+        firstMessageAccepted: true,
+        inFlight: null,
+        state: "open",
+      });
+      const [failed] = yield* currentHandoffs(sql, [record], project);
+      expect(failed?.reason).toBe("Provider failed to start");
+      if (!failed) return expect.fail("missing home request");
+      const failedWake = recoveryWake(failed, now, 0);
+      expect(failedWake?.text).toContain("Provider failed to start");
+      expect(recoveryWake(failed, now + 60000, 0)).toEqual(failedWake);
+      const phase = { ...failed, request: "phase" };
+      expect(withLinkedOwner({ ...phase, reason: null }, [record]).reason).toBeNull();
+      expect(
+        withLinkedOwner({ ...phase, reason: null }, [
+          { ...record, failedStartRequestId: agentCreateIds("coordinator", "phase").messageId },
+        ]).reason,
+      ).toBe("Provider failed to start");
       yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence)
       VALUES ('request','project','manager','coordinator','build','review','decision','local','Review','[]',0)`;
       expect(yield* readHandoffs(sql)).toHaveLength(0);

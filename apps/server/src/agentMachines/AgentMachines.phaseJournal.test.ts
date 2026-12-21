@@ -246,7 +246,10 @@ const journal = Effect.gen(function* () {
   });
   expect(
     yield* sql`SELECT trigger_sequence,adopted_sequence FROM manager_phases WHERE request_id=${verify}`,
-  ).toEqual([{ trigger_sequence: 6, adopted_sequence: 8 }]);
+  ).toEqual([{ trigger_sequence: null, adopted_sequence: null }]);
+  // Seed historical diagnostics separately. Unbound events cannot create them.
+  yield* sql`UPDATE manager_phases SET trigger_worker_id=${first},trigger_request_id=${compile},trigger_turn_id='t1',
+    trigger_completed_at=${completed},trigger_sequence=6,adopted_at=${started},adopted_turn_id='t2',adopted_sequence=8 WHERE request_id=${verify}`;
   return { sql, compile, verify };
 });
 

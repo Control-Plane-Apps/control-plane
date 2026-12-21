@@ -553,6 +553,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         : {
             ...current,
             inFlight: null,
+            ...(verdict.startFailure && !request.suppressed && !request.noResult
+              ? { failedStartRequestId: request.messageId }
+              : {}),
+            ...(current.assignment?.requestId === request.messageId
+              ? {
+                  assignment: {
+                    ...current.assignment,
+                    outcome:
+                      request.suppressed || verdict.outcome.kind === "stopped"
+                        ? ("stopped" as const)
+                        : verdict.startFailure || verdict.outcome.kind !== "finished"
+                          ? ("failed" as const)
+                          : ("completed" as const),
+                  },
+                }
+              : {}),
             lastPhase:
               verdict.outcome.kind === "finished"
                 ? remotePhase({ thread: view, reachable: true, requestPending: false })

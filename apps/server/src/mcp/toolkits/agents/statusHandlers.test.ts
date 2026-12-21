@@ -1033,6 +1033,38 @@ describe("StatusDeadlineReactor", () => {
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
 
+  it.effect("wakes home once for a linked start failure without replaying the assignment", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const requestId = "cp-agent-message:" + COORDINATOR + ":lost";
+        const record = makeRecord({
+          homeProjectId: PROJECT_ID,
+          creatorThreadId: COORDINATOR,
+          firstMessageId: requestId,
+          firstMessageAccepted: true,
+          inFlight: null,
+          state: "open",
+          failedStartRequestId: requestId,
+          assignment: { requestId, action: "Review", since: NOW, outcome: "failed" },
+        });
+        yield* store.put(record);
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        const restarted = yield* StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* restarted.sweep;
+        const notices = yield* reminders;
+        expect(notices).toHaveLength(1);
+        expect(notices[0]?.text).toContain("Provider failed to start");
+        expect(notices[0]?.text).toContain(requestId);
+        expect(yield* store.list).toEqual([record]);
+      }),
+    ),
+  );
+
   it.effect("nudges the owning coordinator once per three-day decision version", () =>
     withSeededEngine(
       Effect.gen(function* () {

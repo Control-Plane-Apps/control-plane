@@ -696,6 +696,7 @@ const ClientAgentMessageSource = Schema.Struct({
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   backlog: Schema.optionalKey(ManagerBacklogRequirements),
   requiredModel: Schema.optionalKey(TrimmedNonEmptyString),
+  assignmentVersion: Schema.optionalKey(PositiveInt),
   assignmentFollowUp: Schema.optionalKey(Schema.Literal(true)),
 });
 export const OrchestrationAgentMessageSource = Schema.Struct({
