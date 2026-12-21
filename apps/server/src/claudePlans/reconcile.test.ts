@@ -1,23 +1,35 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { NodeServices } from "@effect/platform-node";
+import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import { expect, it } from "vite-plus/test";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
 import { reconcileClaudePlans } from "./reconcile.ts";
 
-it.each(["assistant", "projects"] as const)(
+const tempStore = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "claude-sync-" });
+  const store = new ClaudePlanChoiceStore(
+    (yield* Path.Path).join(root, "claude-plan-choices.sqlite"),
+  );
+  yield* Effect.addFinalizer(() => Effect.sync(() => store.close()));
+  return { root, store };
+});
+
+it.effect.each(["assistant", "projects"] as const)(
   "catches up the latest %s revision after reconnect and sign-in without sending it back to the owner",
-  async (role) => {
-    const root = await mkdtemp(join(tmpdir(), "claude-sync-"));
-    const home = new ClaudePlanChoiceStore(join(root, "claude-plan-choices.sqlite"));
-    const peer = new ClaudePlanChoiceStore(":memory:");
-    let online = false;
-    let signedIn = false;
-    let deliveries = 0;
-    const sync = (self: string) =>
-      Effect.runPromise(
+  (role) =>
+    Effect.gen(function* () {
+      const { root, store: home } = yield* tempStore;
+      const peer = new ClaudePlanChoiceStore(":memory:");
+      yield* Effect.addFinalizer(() => Effect.sync(() => peer.close()));
+      let online = false;
+      let signedIn = false;
+      let deliveries = 0;
+      const sync = (self: string) =>
         reconcileClaudePlans(root, self, "home", ["home", "mini"], (id, assignment) =>
           Effect.sync(() => {
             deliveries++;
@@ -33,71 +45,57 @@ it.each(["assistant", "projects"] as const)(
             );
             return { status, running: status === "switched" ? 0 : null };
           }),
-        ),
-      );
-    try {
+        );
       peer.receive("home", "claudeAgent", role, 1, "1".repeat(64), "mini-original");
       home.set("home", "claudeAgent", role, 0, "original", "1".repeat(64));
       home.set("home", "claudeAgent", role, 1, "work", "2".repeat(64));
-      await sync("home");
+      yield* sync("home");
       expect(home.receipt("home", "mini", "claudeAgent", role, 2)).toBe("waiting");
       online = true;
-      await sync("home");
+      yield* sync("home");
       expect(home.receipt("home", "mini", "claudeAgent", role, 2)).toBe("needsSignIn");
       expect(peer.get("home", "claudeAgent", role).accountId).toBe("mini-original");
       signedIn = true;
-      await sync("home");
+      yield* sync("home");
       expect(peer.get("home", "claudeAgent", role).accountId).toBe("mini-work");
       expect(home.receipt("home", "mini", "claudeAgent", role, 2)).toBe("switched");
-      await sync("mini");
-      await sync("home");
+      yield* sync("mini");
+      yield* sync("home");
       expect(deliveries).toBe(3);
-    } finally {
-      home.close();
-      peer.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  },
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("delivers to other peers while a peer waits and coalesces overlapping sends", async () => {
-  const root = await mkdtemp(join(tmpdir(), "claude-sync-"));
-  const db = new ClaudePlanChoiceStore(join(root, "claude-plan-choices.sqlite"));
-  const blocked = Promise.withResolvers<void>();
-  const online = Promise.withResolvers<void>();
-  const sent: string[] = [];
-  const inFlight = new Set<string>();
-  const sync = () =>
-    Effect.runPromise(
-      reconcileClaudePlans(
-        root,
-        "home",
-        "home",
-        ["slow", "online"],
-        (peer) =>
-          Effect.promise(async () => {
-            sent.push(peer);
-            if (peer === "slow") await blocked.promise;
-            else online.resolve();
-            return { status: "switched" as const, running: 0 };
-          }),
-        inFlight,
-      ),
+it.effect("delivers to other peers while a peer waits and coalesces overlapping sends", () =>
+  Effect.gen(function* () {
+    const { root, store: db } = yield* tempStore;
+    const blocked = yield* Deferred.make<void>();
+    const online = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(blocked, undefined));
+    const sent: string[] = [];
+    const inFlight = new Set<string>();
+    const sync = reconcileClaudePlans(
+      root,
+      "home",
+      "home",
+      ["slow", "online"],
+      (peer) =>
+        Effect.gen(function* () {
+          sent.push(peer);
+          if (peer === "slow") yield* Deferred.await(blocked);
+          else yield* Deferred.succeed(online, undefined);
+          return { status: "switched" as const, running: 0 };
+        }),
+      inFlight,
     );
-  try {
     db.set("home", "claudeAgent", "projects", 0, "work", "2".repeat(64));
-    const first = sync();
-    await online.promise;
-    await sync();
-    blocked.resolve();
-    await first;
+    const first = yield* Effect.forkChild(sync);
+    yield* Deferred.await(online);
+    yield* sync;
+    yield* Deferred.succeed(blocked, undefined);
+    yield* Fiber.join(first);
     expect(sent.sort()).toEqual(["online", "slow"]);
-  } finally {
-    blocked.resolve();
-    db.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it("recounts only after the receiver has matched the same revision and identity", () => {
   const db = new ClaudePlanChoiceStore(":memory:");
