@@ -75,3 +75,23 @@ export function canWriteStatusCard(
         session.scopes?.includes(AuthOrchestrationOperateScope) === true))
   );
 }
+
+// A 0.0.139 board has exactly one decision per line. Never reinterpret a
+// multi-question row or a stale click as permission to send its first answer.
+export function currentLegacyDecision(shown: ProjectStatus, current: ProjectStatus | undefined) {
+  const decision = current?.decision;
+  if (
+    !current ||
+    !decision ||
+    current.id !== shown.id ||
+    current.dismissedAt ||
+    current.scheduleId ||
+    decision.openedAt !== shown.decision?.openedAt ||
+    decision.answeredAt ||
+    decision.heldAt ||
+    decision.response !== undefined
+  )
+    return false;
+  const questions = openQuestions(current);
+  return questions.length === 1 && questions[0]?.openedAt === decision.openedAt;
+}

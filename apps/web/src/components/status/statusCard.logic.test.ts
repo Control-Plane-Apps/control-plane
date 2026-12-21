@@ -4,7 +4,13 @@ import {
   type ProjectStatusDecision,
 } from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
-import { canWriteStatusCard, cardLines, openQuestions, selectedAnswers } from "./statusCard.logic";
+import {
+  canWriteStatusCard,
+  currentLegacyDecision,
+  cardLines,
+  openQuestions,
+  selectedAnswers,
+} from "./statusCard.logic";
 
 const first = {
   question: "Ship?",
@@ -118,4 +124,21 @@ it("submits the shared legacy button label instead of the recommendation text", 
   expect(selectedAnswers([legacy], { [legacy.openedAt]: { custom: false, text: "" } })).toEqual([
     { openedAt: legacy.openedAt, response: "Go with recommendation" },
   ]);
+});
+
+it("only accepts the single open legacy decision shown at click time", () => {
+  const shown = row("one", { state: "needs-you", decision: first });
+  expect(currentLegacyDecision(shown, { ...shown })).toBe(true);
+  for (const changed of [
+    undefined,
+    { ...shown, id: "other" },
+    { ...shown, decision: second },
+    { ...shown, decision: { ...first, answeredAt: second.openedAt } },
+    { ...shown, dismissedAt: second.openedAt },
+    { ...shown, questions: [first, second] },
+    { ...shown, questions: [second] },
+    { ...shown, questions: [] },
+  ]) {
+    expect(currentLegacyDecision(shown, changed)).toBe(false);
+  }
 });

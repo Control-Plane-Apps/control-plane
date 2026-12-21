@@ -73,7 +73,7 @@ export function DecisionDeck(props: {
   return slot === null ? null : createPortal(card, slot);
 }
 
-function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
+export function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   const { status } = props;
   const decision = status.decision;
   const card = useRef<HTMLElement>(null);

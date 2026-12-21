@@ -29,16 +29,23 @@ function Fixture({
   status = row,
   scope = "a",
   history,
+  legacy,
   send = answer,
 }: {
   status?: ProjectStatus;
   scope?: string;
   history?: CardActions["history"];
+  legacy?: CardActions["legacy"];
   send?: CardActions["answer"] | null;
 }) {
   const { button, card } = useStatusCard(
     [status],
-    { updating: [], ...(send ? { answer: send } : {}), ...(history ? { history } : {}) },
+    {
+      updating: [],
+      ...(legacy ? { legacy } : {}),
+      ...(send ? { answer: send } : {}),
+      ...(history ? { history } : {}),
+    },
     scope,
   );
   return (
@@ -223,6 +230,45 @@ it("keeps drafts across remounts, moves and failed batches and locks duplicate s
       ),
     );
     expect(view.root.findByType("ol").findAllByType("button")[0]!.props.disabled).toBe(false);
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("opens the single decision directly from Status without Summary or a portal slot", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  const status: ProjectStatus = {
+    id: row.id,
+    title: row.title,
+    state: row.state,
+    summary: row.summary,
+    updatedAt: row.updatedAt,
+    decision: { ...first, secondAnswer: "Wait" },
+  };
+  const legacy = { pending: () => false, answer: vi.fn(), other: vi.fn() };
+  let view!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      view = create(<Fixture status={status} send={null} legacy={legacy} />);
+    });
+    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+    const button = (text: string) =>
+      view.root.findAllByType("button").find((b) => b.children.includes(text))!;
+    await act(async () => button("Wait").props.onClick());
+    expect(legacy.answer).toHaveBeenCalledExactlyOnceWith(status, true);
+    await act(async () =>
+      view.update(
+        <Fixture status={status} send={null} legacy={{ ...legacy, pending: () => true }} />,
+      ),
+    );
+    expect(button("Sending...").props.disabled).toBe(true);
+    expect(button("Wait").props.disabled).toBe(true);
+    await act(async () => view.update(<Fixture status={status} send={null} legacy={legacy} />));
+    await act(async () => button("Other").props.onClick());
+    expect(legacy.other).toHaveBeenCalledExactlyOnceWith(status);
+    expect(view.root.findAllByType("section")).toHaveLength(0);
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();

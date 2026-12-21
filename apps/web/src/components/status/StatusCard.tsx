@@ -7,9 +7,15 @@ import {
   type ProjectStatusUpdate,
 } from "@cp/contracts";
 import { cardLines, selectedAnswers, type CardLine, type Choices } from "./statusCard.logic";
+import { DecisionCard } from "./DecisionDeck";
 import "./statusCard.css";
 
 export interface CardActions {
+  legacy?: {
+    pending: (status: ProjectStatus) => boolean;
+    answer: (status: ProjectStatus, second?: boolean) => void;
+    other: (status: ProjectStatus) => void;
+  };
   updating: readonly string[];
   history?: (
     id: string,
@@ -460,6 +466,32 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
       </svg>
     </button>
   ) : null;
+  if (
+    actions.legacy &&
+    line?.questions.length === 1 &&
+    line.row.decision &&
+    line.questions[0]?.openedAt === line.row.decision.openedAt
+  ) {
+    const legacy = actions.legacy;
+    const card = (
+      <div className="pb-2.5">
+        <DecisionCard
+          key={JSON.stringify([scope, line.row.id, line.row.decision.openedAt])}
+          status={line.row}
+          position={1}
+          total={1}
+          sending={legacy.pending(line.row)}
+          onAnswer={legacy.answer}
+          onOther={(row) => {
+            legacy.other(row);
+            hide();
+          }}
+          onClose={hide}
+        />
+      </div>
+    );
+    return { card, button, hide, line: line.row };
+  }
   const card = visible ? (
     <section className="sc-card" aria-label="Status">
       <header>

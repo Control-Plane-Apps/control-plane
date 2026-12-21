@@ -252,6 +252,7 @@ import {
   statusDecisionButtonReplyText,
 } from "@cp/contracts";
 import { requestDecision } from "./quiet/decisionRequest";
+import { currentLegacyDecision } from "./status/statusCard.logic";
 import { useStatusCardActions } from "./status/useStatusCardActions";
 import { useStatusCard } from "./status/StatusCard";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
@@ -4937,12 +4938,37 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadKey, sentStatusRecommendations, enqueueStatusReply],
   );
+  const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
+  const isCurrentDecision = (shown: ProjectStatus) => {
+    if (!activeProjectRef || !activeThreadRef) return false;
+    const board = readProject(activeProjectRef)?.assistant;
+    return (
+      board?.coordinatorThreadId === activeThreadRef.threadId &&
+      currentLegacyDecision(
+        shown,
+        board.statuses?.find((row) => row.id === shown.id),
+      )
+    );
+  };
   const statusActions = useStatusCardActions(
-    statusBoardEnabled && serverConfig?.environment.capabilities.statusCard === true
-      ? activeProjectRef
-      : null,
+    statusBoardEnabled ? activeProjectRef : null,
     activeThreadRef?.threadId,
     isElectron && activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget",
+    serverConfig?.environment.capabilities.statusCard === true,
+    {
+      pending: (status) =>
+        isRecommendationPending({
+          status,
+          queue: queuedMessages,
+          sentKeys: sentStatusRecommendations,
+        }),
+      answer: (status, second) => {
+        if (isCurrentDecision(status)) sendStatusAnswer(status, second);
+      },
+      other: (status) => {
+        if (isCurrentDecision(status)) startStatusReply(status);
+      },
+    },
   );
   const statusCard = useStatusCard(
     projectStatuses,
@@ -7764,7 +7790,6 @@ export default function ChatView(props: ChatViewProps) {
     }
   };
 
-  const queuedMessages = useQueuedMessages(activeThreadKey ?? "");
   // A delivery error and the authoritative echo can arrive in either order.
   // Retire confirmed retries before Stop or Send now can consume them.
   useLayoutEffect(() => {
