@@ -44,6 +44,7 @@ type Session = Effect.Success<ReturnType<StatusProvider["open"]>>;
 type Pool = {
   scope: Scope.Closeable;
   connection: Effect.Effect<StatusProvider, unknown>;
+  identity: ProviderInstance | string;
   account: string;
   refs: number;
 };
@@ -51,17 +52,18 @@ type Entry = {
   pool: Pool;
   instance: ProviderInstance;
   key: string;
+  owner: string;
   session: Session;
   count: number;
   used: number;
 };
 
 export const makeStatusSessions = Effect.gen(function* () {
-  const pools = new Map<ProviderInstance, Pool>();
+  const pools = new Map<ProviderInstance | string, Pool>();
   const sessions = new Map<ProjectId, Entry>();
-  const release = Effect.fnUntraced(function* (instance: ProviderInstance, pool: Pool) {
+  const release = Effect.fnUntraced(function* (pool: Pool) {
     if (--pool.refs === 0) {
-      if (pools.get(instance) === pool) pools.delete(instance);
+      if (pools.get(pool.identity) === pool) pools.delete(pool.identity);
       yield* Scope.close(pool.scope, Exit.void);
     }
   });
@@ -70,7 +72,7 @@ export const makeStatusSessions = Effect.gen(function* () {
     if (!entry) return;
     sessions.delete(id);
     yield* entry.session.close.pipe(Effect.timeout("2 seconds"), Effect.ignoreCause);
-    yield* release(entry.instance, entry.pool);
+    yield* release(entry.pool);
   });
   const reset = Effect.suspend(() =>
     Effect.forEach([...sessions.keys()], forget, { discard: true }),
@@ -86,6 +88,7 @@ export const makeStatusSessions = Effect.gen(function* () {
     key: string,
     input: StatusInput,
     account = key,
+    owner = "",
   ) {
     // These ACP drivers can run provider-local tools without a client request.
     if (instance.driverKind === "grok" || instance.driverKind === "cursor")
@@ -93,31 +96,42 @@ export const makeStatusSessions = Effect.gen(function* () {
     const open = instance.textGeneration.openStatusProvider;
     if (!open) return yield* Effect.fail("No isolated status provider");
     const now = yield* Clock.currentTimeMillis;
+    const config = instance.textGeneration.statusPoolKey;
+    const identity = config === undefined ? instance : JSON.stringify([config, account]);
     let entry = sessions.get(id);
-    if (entry && (entry.instance !== instance || entry.key !== key || now - entry.used >= idleMs)) {
+    if (
+      entry &&
+      (entry.instance !== instance ||
+        entry.owner !== owner ||
+        entry.key !== key ||
+        entry.pool.identity !== identity ||
+        entry.pool.account !== account ||
+        now - entry.used >= idleMs)
+    ) {
       yield* forget(id);
       entry = undefined;
     }
     if (!entry) {
-      let pool = pools.get(instance);
+      let pool = pools.get(identity);
       if (!pool || pool.account !== account) {
         const scope = Scope.makeUnsafe();
-        pool = {
-          scope,
-          connection: yield* Effect.cached(open.pipe(Scope.provide(scope))),
-          refs: 0,
-          account,
-        };
-        pools.set(instance, pool);
+        const connection = yield* Effect.cached(open.pipe(Scope.provide(scope)));
+        // A second project may have installed the pool while building the lazy effect.
+        const shared = pools.get(identity);
+        pool =
+          shared && shared.account === account
+            ? shared
+            : { scope, connection, refs: 0, identity, account };
+        pools.set(identity, pool);
       }
       pool.refs++;
       const acquired = pool;
       const session = yield* pool.connection.pipe(
         Effect.flatMap((p) => p.open(input)),
         Scope.provide(pool.scope),
-        Effect.onError(() => release(instance, acquired)),
+        Effect.onError(() => release(acquired)),
       );
-      entry = { pool, instance, key, session, count: 0, used: now };
+      entry = { pool, instance, key, owner, session, count: 0, used: now };
       sessions.set(id, entry);
     }
     entry.used = now;
@@ -128,5 +142,13 @@ export const makeStatusSessions = Effect.gen(function* () {
   });
   const invalidate = (id: ProjectId, key: string) =>
     sessions.get(id)?.key !== key ? forget(id) : Effect.void;
-  return { generate, forget, reset, expire, invalidate, projects: () => [...sessions.keys()] };
+  return {
+    generate,
+    forget,
+    reset,
+    expire,
+    invalidate,
+    owner: (id: ProjectId) => sessions.get(id)?.owner,
+    projects: () => [...sessions.keys()],
+  };
 });

@@ -99,6 +99,7 @@ export interface ThreadTitleGenerationResult {
 export class TextGeneration extends Context.Service<
   TextGeneration,
   {
+    readonly statusPoolKey?: string | undefined;
     readonly openStatusProvider?: Effect.Effect<
       StatusProvider,
       unknown,

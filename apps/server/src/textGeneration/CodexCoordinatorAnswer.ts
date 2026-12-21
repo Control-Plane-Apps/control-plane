@@ -88,6 +88,30 @@ const isCompleted = Schema.is(
   }),
 );
 
+function isolatable(config: CodexSettings, source: NodeJS.ProcessEnv) {
+  return !(
+    resolveCodexLaunchArgs(config.launchArgs, source) ||
+    source.OPENAI_BASE_URL ||
+    source.CODEX_API_KEY ||
+    source.OPENAI_API_KEY ||
+    !source.HOME
+  );
+}
+
+// Compare only inputs used by the isolated process. Never pool configurations
+// that would fail the launch checks, even if another instance is already open.
+export function codexStatusPoolKey(config: CodexSettings, source: NodeJS.ProcessEnv) {
+  if (!isolatable(config, source)) return undefined;
+  return JSON.stringify([
+    config.binaryPath || "codex",
+    config.homePath,
+    config.shadowHomePath,
+    source.HOME,
+    source.CODEX_HOME,
+    source.PATH,
+  ]);
+}
+
 export const makeCodexConnection = Effect.fnUntraced(function* (
   config: CodexSettings,
   source: NodeJS.ProcessEnv,
@@ -97,13 +121,7 @@ export const makeCodexConnection = Effect.fnUntraced(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   return Effect.gen(function* () {
-    if (
-      resolveCodexLaunchArgs(config.launchArgs, source) ||
-      source.OPENAI_BASE_URL ||
-      source.CODEX_API_KEY ||
-      source.OPENAI_API_KEY ||
-      !source.HOME
-    ) {
+    if (!isolatable(config, source) || !source.HOME) {
       return yield* answerError(
         "Cannot isolate this Codex configuration without changing account.",
       );

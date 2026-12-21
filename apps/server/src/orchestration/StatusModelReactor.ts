@@ -9,6 +9,8 @@ import { makeStatusSessions, statusSelection } from "../textGeneration/StatusSes
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import {
+  localStatusOwner,
+  statusEventGate,
   statusCorrections,
   statusClarifications,
   affectedRows,
@@ -43,8 +45,10 @@ export const layer = Layer.effect(
       const p = Option.getOrUndefined(yield* snapshots.getProjectShellById(id));
       if (!p?.assistant || p.assistant.scope || p.assistant.retiredAt || p.assistant.archivedAt)
         return;
-      if ((yield* sql`SELECT 1 FROM project_move_fences WHERE project_id=${id}`).length) return;
+      const ownerKey = yield* localStatusOwner(sql, id, p.assistant.coordinatorThreadId);
+      if (!ownerKey) return;
       return {
+        ownerKey,
         owner: p.assistant.coordinatorThreadId,
         rows: p.assistant.statuses ?? [],
         agents: p.remoteAgents ?? [],
@@ -70,9 +74,11 @@ export const layer = Layer.effect(
           account: encode([auth, instance.continuationIdentity]),
         };
       });
-      const run = Effect.fnUntraced(function* (id: ProjectId, events: readonly Evidence[]) {
+      const run = Effect.fnUntraced(function* (id: ProjectId, batch: readonly Evidence[]) {
         const current = yield* board(id);
-        if (!current) return;
+        if (!current) return yield* sessions.forget(id);
+        const events = batch.filter((e) => e.ownerKey === current.ownerKey);
+        if (!events.length) return;
         const { instance, selection, key, account } = yield* resolve(id);
         const rows = current.rows.filter((r) => !r.scheduleId && !r.dismissedAt);
         const corrections = yield* readCorrections(id);
@@ -92,31 +98,45 @@ export const layer = Layer.effect(
             latest: latest.get(r.id)?.text,
             clarification: notes.get(id, r.id, corrections.get(r.id)?.command_id),
           })),
-          events,
+          events: events.map(({ ids, from, text, at }) => ({ ids, from, text, at })),
         });
-        const result = yield* sessions.generate(
+        const result = yield* withProjectWriter(
+          sql,
           id,
-          instance,
-          key,
-          {
-            modelSelection: {
-              ...selection,
-              options: [
-                {
-                  id: instance.driverKind === "claudeAgent" ? "effort" : "reasoningEffort",
-                  value: "low",
+          Effect.gen(function* () {
+            if ((yield* localStatusOwner(sql, id, current.owner)) !== current.ownerKey) return;
+            return yield* sessions.generate(
+              id,
+              instance,
+              key,
+              {
+                modelSelection: {
+                  ...selection,
+                  options: [
+                    {
+                      id: instance.driverKind === "claudeAgent" ? "effort" : "reasoningEffort",
+                      value: "low",
+                    },
+                  ],
                 },
-              ],
-            },
-            prompt,
-            instructions: statusInstructions,
-          },
-          account,
+                prompt,
+                instructions: statusInstructions,
+              },
+              account,
+              current.ownerKey,
+            );
+          }),
+          "status",
         );
+        if (
+          result === undefined ||
+          (yield* localStatusOwner(sql, id, current.owner)) !== current.ownerKey
+        )
+          return yield* sessions.forget(id);
+        const after = yield* resolve(id);
+        if (after.instance !== instance || after.key !== key) return yield* sessions.forget(id);
         const { changes } = yield* parseChanges(result);
         if (!changes.length) return;
-        const after = yield* resolve(id);
-        if (after.instance !== instance || after.key !== key) return;
         const touched = new Set<string>();
         for (const change of changes) {
           if (touched.has(change.id)) continue;
@@ -145,7 +165,7 @@ export const layer = Layer.effect(
           const fresh = yield* board(id);
           if (
             !fresh ||
-            fresh.owner !== current.owner ||
+            fresh.ownerKey !== current.ownerKey ||
             fresh.rows.find((r) => r.id === change.id)?.updatedAt !== before?.updatedAt
           )
             continue;
@@ -170,13 +190,25 @@ export const layer = Layer.effect(
         setStatusUpdating,
       );
       const scope = yield* Effect.scope;
+      const accept = statusEventGate(yield* commands.latestSequence);
       const events = yield* commands.subscribeDomainEvents;
       const projects = yield* snapshots
         .getProjectShells()
         .pipe(Effect.catch(() => Effect.succeed([])));
       const changedAgents = remoteStatusChanges(projects);
       const processEvent = Effect.fnUntraced(function* (event: OrchestrationEvent) {
-        if (event.metadata.historyImport) return;
+        if (!accept(event)) return;
+        if (
+          event.type === "project.deleted" ||
+          (event.type === "project.meta-updated" && event.payload.assistant !== undefined)
+        ) {
+          const id = event.payload.projectId;
+          const next = event.type === "project.deleted" ? undefined : yield* board(id);
+          if (!next || (sessions.owner(id) && sessions.owner(id) !== next.ownerKey)) {
+            notes.clear(id);
+            yield* sessions.forget(id);
+          }
+        }
         if (
           event.type === "project.meta-updated" &&
           event.commandId?.startsWith("remote-status:")
@@ -187,6 +219,7 @@ export const layer = Layer.effect(
           for (const agent of changedAgents(id, current.agents)) {
             const ids = affectedRows(current.rows, [agent.threadId], agent.title);
             const work = enqueue(id, {
+              ownerKey: current.ownerKey,
               ids,
               from: agent.threadId,
               text: agent.title + " " + agent.state + " " + agent.phase,
@@ -203,6 +236,12 @@ export const layer = Layer.effect(
         const id = thread.projectId;
         const current = yield* board(id);
         if (!current || (!thread.createdByThreadId && current.owner !== thread.id)) return;
+        if (
+          trigger.agent &&
+          event.type === "thread.message-sent" &&
+          event.payload.messageId.startsWith("cp-push:")
+        )
+          changedAgents(id, current.agents, trigger.agent);
         let text = trigger.text;
         if (trigger.terminal) {
           const turn = thread.latestTurn;
@@ -227,6 +266,7 @@ export const layer = Layer.effect(
             )
               ids.push(row.id);
         const work = enqueue(id, {
+          ownerKey: current.ownerKey,
           ids,
           from: trigger.agent ?? thread.title,
           text: text.slice(-12000),

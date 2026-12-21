@@ -5,6 +5,7 @@ import {
   type ProjectStatus,
   type StatusRemoteAgent,
   type ProjectId,
+  type ThreadId,
   type OrchestrationEvent,
 } from "@cp/contracts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -57,7 +58,37 @@ export function statusWrite(
 export const parseChanges = Schema.decodeUnknownEffect(Schema.fromJsonString(statusOutput), {
   onExcessProperty: "error",
 });
+// A linked checkout may contain agent threads or a retained snapshot. Neither
+// grants authority. Ownership follows the same local marker and move receipt
+// as coordinator migration, even when the other machine is unreachable.
+export const localStatusOwner = (sql: SqlClient.SqlClient, id: ProjectId, owner: ThreadId) =>
+  sql<{ created_at: string; move_id: string | null; phase: string | null }>`
+    SELECT t.created_at, m.move_id, m.phase FROM projection_projects p
+    JOIN projection_threads t ON t.project_id=p.project_id
+    LEFT JOIN project_move_receipts m ON m.rowid=(
+      SELECT rowid FROM project_move_receipts WHERE project_id=p.project_id ORDER BY rowid DESC LIMIT 1)
+    WHERE p.project_id=${id} AND p.deleted_at IS NULL
+      AND json_extract(p.assistant_json,'$.coordinatorThreadId')=${owner}
+      AND json_extract(p.assistant_json,'$.scope') IS NULL
+      AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+      AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
+      AND t.thread_id=${owner} AND t.archived_at IS NULL AND t.deleted_at IS NULL AND t.settled_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM project_move_fences WHERE project_id=p.project_id)
+      AND (m.move_id IS NULL OR m.phase='rolled-back' OR (m.role='target' AND m.phase='active'))
+  `.pipe(
+    Effect.map(([row]) => row && JSON.stringify([owner, row.created_at, row.move_id, row.phase])),
+  );
+
+export function statusEventGate(sequence: number) {
+  return (event: Pick<OrchestrationEvent, "sequence" | "metadata">) => {
+    if (event.sequence <= sequence) return false;
+    sequence = event.sequence;
+    return !event.metadata.historyImport;
+  };
+}
+
 export interface Evidence {
+  readonly ownerKey?: string;
   readonly ids: readonly string[];
   readonly text: string;
   readonly from: string;
@@ -95,6 +126,9 @@ export function statusCorrections(sql: SqlClient.SqlClient) {
 export function statusClarifications() {
   const notes = new Map<ProjectId, Map<string, { command: string; text: string }>>();
   return {
+    clear(project: ProjectId) {
+      notes.delete(project);
+    },
     set(project: ProjectId, id: string, command: string, text?: string | null) {
       if (!text) {
         notes.get(project)?.delete(id);
@@ -162,16 +196,27 @@ export function remoteStatusChanges(
   }[] = [],
 ) {
   const known = new Map<ProjectId, Map<string, string>>();
-  const observe = (id: ProjectId, agents: readonly StatusRemoteAgent[]) => {
+  const offline = (agent: StatusRemoteAgent) =>
+    "offline/" + (agent.lastActivityAt ?? agent.createdAt);
+  const observe = (id: ProjectId, agents: readonly StatusRemoteAgent[], delivered?: string) => {
     const previous = known.get(id);
-    const current = new Map<string, string>();
+    const current = new Map(previous);
     const changes: StatusRemoteAgent[] = [];
     for (const agent of agents) {
+      // The bridge appends the result before publishing its next shell. Consume
+      // only that sender so a simultaneous change on a sibling still wakes us.
+      if (delivered && agent.threadId !== delivered) continue;
+      if (agent.state === "open" && (agent.unreachableSince || agent.phase === "stale")) {
+        if (!current.has(agent.threadId)) current.set(agent.threadId, offline(agent));
+        continue;
+      }
       const phase = agent.state + "/" + agent.phase;
       current.set(agent.threadId, phase);
       if (
+        !delivered &&
         previous &&
         previous.get(agent.threadId) !== phase &&
+        previous.get(agent.threadId) !== offline(agent) &&
         (agent.state === "lost" ||
           agent.state === "settled" ||
           agent.phase === "failed" ||
