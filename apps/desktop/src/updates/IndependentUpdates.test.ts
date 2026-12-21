@@ -74,7 +74,7 @@ for (const automatic of [true, false]) {
   // oxlint-disable-next-line t3code/no-global-process-runtime
   it.effect.skipIf(process.platform === "win32")(
     automatic
-      ? "reattaches to a replacement owner without an explicit restart"
+      ? "retains an acknowledged replacement lease through a failed first health check"
       : "refuses installation after losing a real attachment even if the setting changes",
     () =>
       Effect.scoped(
@@ -113,6 +113,20 @@ for (const automatic of [true, false]) {
           const control = yield* serve("1.2.3");
           control.markReady();
           const reattached = Promise.withResolvers<void>();
+          const failed = Promise.withResolvers<void>();
+          let claimed: string | undefined;
+          let claims = 0;
+          let checks = 0;
+          const request: typeof contact = async (...args) => {
+            if (claimed && args[1] === "status" && args[2] === claimed && ++checks === 1) {
+              failed.resolve();
+              throw Error("Transient failure after acknowledged claim");
+            }
+            if (args[1] === "reattach") claims++;
+            const response = await contact(...args);
+            if (args[1] === "reattach") claimed = response.lease;
+            return response;
+          };
           let readyCount = 0;
           let enabled = true;
           const primary = yield* makeIndependentInstance(
@@ -145,6 +159,7 @@ for (const automatic of [true, false]) {
             },
             { root, version: "1.2.3" },
             Effect.sync(() => enabled),
+            request,
           );
           yield* primary.start;
           const before = yield* Effect.promise(() => contact(root));
@@ -153,7 +168,13 @@ for (const automatic of [true, false]) {
             control.close();
             const replacement = yield* serve("1.2.4");
             replacement.markReady();
+            yield* Effect.promise(() => failed.promise);
+            assert.isFalse((yield* primary.snapshot).ready);
+            assert.isTrue(Option.isNone(yield* primary.currentConfig));
+            assert.equal(readyCount, 1);
             yield* Effect.promise(() => reattached.promise);
+            assert.equal(checks, 2);
+            assert.equal(claims, 1);
             assert.notEqual(
               (yield* Effect.promise(() => contact(root))).generation,
               before.generation,

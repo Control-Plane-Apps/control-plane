@@ -252,6 +252,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   spec: BackendInstanceSpec,
   launch: ServiceLaunch,
   localEnabled: Effect.Effect<boolean> = Effect.succeed(true),
+  request: typeof contact = contact,
 ) {
   const mutex = yield* Semaphore.make(1);
   let updating = false;
@@ -272,7 +273,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   function track(config: DesktopBackendStartConfig, session: Session): Effect.Effect<void> {
     return Effect.gen(function* () {
       const epoch = detach;
-      const health = desktopServiceHealth(launch.root, session, contact, (candidate, signal) =>
+      const health = desktopServiceHealth(launch.root, session, request, (candidate, signal) =>
         Effect.runPromise(
           mutex.withPermits(1)(
             Effect.gen(function* () {
@@ -282,7 +283,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
               const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
               checkIdentity(expected, candidate);
               const next = yield* Effect.promise(() =>
-                contact(launch.root, "reattach", candidate.generation, undefined, signal),
+                request(launch.root, "reattach", candidate.generation, undefined, signal),
               );
               checkIdentity(expected, next);
               if (
