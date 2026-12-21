@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { AgentProgressRow } from "./agentProgress.ts";
 import {
-  hasVerifiedWork,
+  investigationEvidence,
+  nextInvestigation,
+  type InvestigationPhase,
   isNudgeMessageId,
   NUDGE_INTERVAL_MS,
   nudgeDue,
-  nudgeMessageId,
   type CoordinatorTurnState,
 } from "./coordinatorNudge.ts";
 
@@ -35,28 +36,92 @@ const idle: CoordinatorTurnState = {
   lastUpdateAt: null,
 };
 
-describe("hasVerifiedWork", () => {
-  it("counts running agents but never the coordinator's own turn", () => {
-    expect(hasVerifiedWork("c", [row("c", "running")], [])).toBe(false);
-    expect(hasVerifiedWork("c", [row("m", "ready"), row("w", "running")], [])).toBe(true);
-    expect(hasVerifiedWork("c", [row("w", "running", 1)], [])).toBe(false);
-  });
+const phase: InvestigationPhase = {
+  owner: "m",
+  target: "w",
+  request: "original",
+  revision: 3,
+  scopeVersion: 1,
+  receipt: "working",
+  queued: 0,
+  held: 0,
+  stopped: 0,
+  adopted: 1,
+  result: 0,
+  uncertain: 0,
+};
 
-  it("ignores unverified, held and Status-only work", () => {
-    const base = { projectId: "p", title: "x", evidence: "e", at: "2026-12-21T00:00:00.000Z" };
-    expect(
-      hasVerifiedWork(
-        "c",
-        [],
-        [
-          { ...base, id: "a", unverified: true },
-          { ...base, id: "b", reason: "is on hold" },
-          { ...base, id: "status:row" },
-        ],
-      ),
-    ).toBe(false);
-    expect(hasVerifiedWork("c", [], [{ ...base, id: "linked" }])).toBe(true);
-  });
+it("does not investigate its own turn, other projects or a stopped assignment alone", () => {
+  expect(
+    investigationEvidence(
+      "c",
+      "p",
+      [row("c", "running"), { ...row("w", "running"), projectId: "other" }],
+      [],
+      true,
+      [],
+      [{ ...phase, stopped: 1 }],
+    ),
+  ).toBeUndefined();
+});
+
+it("reconciles the original receipt before considering a guarded continuation", () => {
+  const run = { ...row("w", "ready"), coordinator: "m", turnState: "interrupted" };
+  const inspect = (patch: Partial<InvestigationPhase>, agent = run, verified = true) =>
+    investigationEvidence("c", "p", [agent], [], verified, [], [{ ...phase, ...patch }])?.phases[0]
+      ?.check;
+  expect(inspect({})).toContain("confirm idle with owner");
+  expect(inspect({ result: 1, revision: 4 })).toBe("verify result with owner");
+  expect(inspect({ receipt: "blocked" })).toBe("check blocker with owner");
+  expect(inspect({ queued: 1 })).toBe("reconcile queue only");
+  expect(inspect({ uncertain: 1 })).toBe("inspect only");
+  expect(inspect({}, run, false)).toBe("inspect only");
+  expect(inspect({}, { ...run, session: "running" })).toBe("leave running");
+  expect(inspect({}, { ...run, pendingInput: 1 })).toBe("preserve hold");
+  expect(inspect({ held: 1 })).toBeUndefined();
+});
+
+it("keeps linked capacity waits and stale reads distinct from idle evidence", () => {
+  const linked = {
+    threadId: "w",
+    homeProjectId: "p",
+    creatorThreadId: "m",
+    machineId: "office",
+    machineLabel: "Office",
+    peerProjectId: "peer",
+    title: "PRIVATE TITLE",
+    createdAt: "2026-12-21T00:00:00.000Z",
+    runtimeMode: "auto",
+    state: "open",
+    lastPhase: "idle",
+    lastActivityAt: null,
+    endedAt: null,
+    inFlight: null,
+    queuedSends: [
+      {
+        capacityDeferred: true,
+        messageId: "send",
+        replyTo: "m",
+        queuedAt: "2026-12-21T00:00:00.000Z",
+        text: "PRIVATE SEND",
+      },
+    ],
+  } as const;
+  const inspect = (verified: boolean) =>
+    investigationEvidence(
+      "c",
+      "p",
+      [{ ...row("m", "ready"), coordinator: "c" }],
+      [linked],
+      verified,
+      [],
+      [phase],
+    );
+  expect(inspect(true)?.placements[0]).toMatchObject({ queued: ["send"], capacity: true });
+  expect(inspect(true)?.phases[0]?.check).toBe("reconcile queue only");
+  expect(JSON.stringify(inspect(true))).not.toContain("PRIVATE");
+  expect(inspect(false)?.placements[0]).not.toHaveProperty("queued");
+  expect(inspect(false)?.phases[0]?.check).toBe("inspect only");
 });
 
 describe("nudgeDue", () => {
@@ -84,9 +149,15 @@ describe("nudgeDue", () => {
       expect(nudgeDue(state, t0, at)).toBe(false);
   });
 
-  it("uses one message id per coordinator and interval", () => {
-    expect(nudgeMessageId("c", t0)).toBe(nudgeMessageId("c", t0 + NUDGE_INTERVAL_MS - 1));
-    expect(nudgeMessageId("c", t0)).not.toBe(nudgeMessageId("c", t0 + NUDGE_INTERVAL_MS));
-    expect(isNudgeMessageId(nudgeMessageId("c", t0))).toBe(true);
+  it("allows one delayed recheck per observation across restarts", () => {
+    const first = nextInvestigation("c", "key", [], t0)!;
+    expect(isNudgeMessageId(first)).toBe(true);
+    const seen = [{ id: first, at: "1970-01-01T00:20:00.000Z" }];
+    expect(nextInvestigation("c", "key", seen, t0 + 179999)).toBeUndefined();
+    const second = nextInvestigation("c", "key", seen, t0 + 180000)!;
+    expect(second).not.toBe(first);
+    seen.push({ id: second, at: "1970-01-01T00:23:00.000Z" });
+    expect(nextInvestigation("c", "key", seen, t0 + 86400000)).toBeUndefined();
+    expect(nextInvestigation("c", "new", seen, t0 + 86400000)).toBeDefined();
   });
 });

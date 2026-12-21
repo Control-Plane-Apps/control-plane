@@ -80,9 +80,9 @@ it("lists live rows ahead of failures and omits turn endings", () => {
     now,
   );
   expect(items.map((i) => [i.kind, i.text])).toEqual([
-    ["needs-input", "Worker a needs input"],
-    ["progress", "Worker c: 2 of 5 steps done, 3 left. Next: Step 3"],
-    ["failed", "Worker b failed: Provider crashed"],
+    ["needs-input", "An agent needs input. Review the pending request"],
+    ["progress", "2 of 5 steps done. Next: Step 3"],
+    ["failed", "Run failed: Provider crashed"],
   ]);
 });
 
@@ -196,9 +196,9 @@ it("only maps verified linked input and failure signals without a plan", () => {
     new Set(),
   );
   expect(agentProgress(rows, new Set(), now).map((i) => [i.id, i.kind, i.text])).toEqual([
-    ["agent:a", "needs-input", "Linked a needs input"],
-    ["agent:b", "needs-input", "Linked b needs input"],
-    ["agent:d", "failed", "Linked d failed"],
+    ["agent:a", "needs-input", "An agent needs input. Review the pending request"],
+    ["agent:b", "needs-input", "An agent needs input. Review the pending request"],
+    ["agent:d", "failed", "The run failed. Check the provider error before retrying"],
   ]);
 });
 
@@ -283,11 +283,11 @@ it("coalesces changing objectives in one chronological pulse without replaying o
   expect(snapshot.activity[0]).toMatchObject({
     at: iso(now),
     id: "pulse:c:1",
-    result: expect.stringContaining("review"),
+    result: "2 of 5 steps done. Next: Step 3.",
   });
   expect(snapshot.items[0]).toMatchObject({
     id: "agent:pulse",
-    text: "Worker build · Next: Step 3.",
+    text: "2 of 5 steps done. Next: Step 3.",
   });
   db.close();
   engine = start();
@@ -310,14 +310,14 @@ it("checks quiet work once despite heartbeats, then resets on a verified change"
   expect(sync("started").activity).toEqual([]);
   now++;
   expect(engine.due()).toEqual(["c"]);
-  expect(sync("started").items[0]?.text).toContain("reason is unknown");
+  expect(sync("started").items).toEqual([]);
   expect(engine.nextDeadline()).toBeNull();
   now += 300_000;
-  expect(sync("started").activity).toHaveLength(1);
+  expect(sync("started").activity).toEqual([]);
   sync("packaging");
   expect(engine.nextDeadline()).toBe(now + 300_000);
   now += 300_000;
-  expect(sync("packaging").activity).toHaveLength(2);
+  expect(sync("packaging").activity).toEqual([]);
 });
 
 it("finds linked children of idle managers and respects holds, project scope and local evidence", () => {
@@ -333,7 +333,7 @@ it("finds linked children of idle managers and respects holds, project scope and
   const engine = start();
   expect(engine.sync("c", { work }).activity[0]?.result).toContain("is on hold");
   now += 300_000;
-  expect(engine.sync("c", { work }).activity[1]?.result).toContain("reason is unknown");
+  expect(engine.sync("c", { work }).activity).toHaveLength(1);
   expect(engine.sync("c", { work }).alertIds).toEqual([]);
 });
 
@@ -389,11 +389,11 @@ it("checks a quiet linked child on deadline without a local event or a current r
   expect(sync(false).activity).toEqual([]);
   now++;
   expect(engine.due()).toEqual(["c"]);
-  expect(sync(false).activity[0]?.result).toContain("Linked child has no verified update");
+  expect(sync(false).activity).toEqual([]);
   expect(engine.nextDeadline()).toBeNull();
   now += 300_000;
-  expect(sync(false).activity).toHaveLength(1);
-  expect(sync(true).activity).toHaveLength(1);
+  expect(sync(false).activity).toEqual([]);
+  expect(sync(true).activity).toEqual([]);
   expect(engine.nextDeadline()).toBeNull();
 });
 
@@ -426,7 +426,7 @@ it("distinguishes placement waits from stalls and skips recovery already reporte
   expect(work.map((w) => w.id)).toEqual(["pending"]);
   expect(engine.sync("c", { work }).activity).toEqual([]);
   now += 300_000;
-  expect(engine.sync("c", { work }).activity[0]?.result).toContain("is waiting for placement");
+  expect(engine.sync("c", { work }).activity[0]?.result).toContain("Placement is queued");
   expect(engine.nextDeadline()).toBeNull();
 });
 
@@ -439,9 +439,9 @@ it("does not repeat an unknown delay if a later read times out and reconnects", 
   };
   sync(true);
   now += 300_000;
-  expect(sync(true).activity[0]?.result).toContain("reason is unknown");
-  expect(sync(false).activity).toHaveLength(1);
-  expect(sync(true).activity).toHaveLength(1);
+  expect(sync(true).activity).toEqual([]);
+  expect(sync(false).activity).toEqual([]);
+  expect(sync(true).activity).toEqual([]);
 });
 
 it("does not replay a linked failure after an unrelated publication during an outage", () => {
@@ -460,7 +460,7 @@ it("does not replay a linked failure after an unrelated publication during an ou
   expect(engine.nextDeadline()).toBeNull();
 });
 
-it("publishes the latest verified project step once and keeps counts in details", () => {
+it("publishes the latest verified project step once and omits raw titles and counts", () => {
   const manager = {
     ...row("m", {
       title: "Manager: Coordinator updates",
@@ -480,8 +480,8 @@ it("publishes the latest verified project step once and keeps counts in details"
   const engine = start();
   const input = { agents: derive(engine, agents), work };
   const snapshot = engine.sync("c", input);
-  expect(snapshot.items[0]?.text).toBe("Coordinator updates · Testing expandable details.");
-  expect(snapshot.activity[0]?.result).toContain("1 worker");
+  expect(snapshot.items[0]?.text).toBe("Testing expandable details.");
+  expect(snapshot.activity[0]?.result).toBe(snapshot.items[0]?.text);
   expect(engine.sync("c", { ...input, reconnect: true }).revision).toBe(snapshot.revision);
 });
 
@@ -524,7 +524,7 @@ it("uses verified linked work without promoting completed plan steps or quoting 
   const { agents, work } = projectAgents("c", "p", [manager], records, activeWorkers([], records));
   expect(
     coordinatorPulse("c", 1, iso(now), agentProgress(agents, new Set(), now), work)?.item.text,
-  ).toBe("Web navigation · Testing keyboard navigation.");
+  ).toBeUndefined();
   now += 300_000;
   const milestone = {
     ...manager,
@@ -542,7 +542,7 @@ it("uses verified linked work without promoting completed plan steps or quoting 
   };
   expect(
     coordinatorPulse("c", 3, iso(now), agentProgress([failed], new Set(), now), [])?.item.text,
-  ).toBe("Web navigation failed.");
+  ).toBe("The run failed. Check the provider error before retrying.");
 });
 
 it("shows the recorded review step after a turn, then only the explicit Status outcome", () => {
@@ -559,7 +559,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     ],
   });
   const review = engine.sync("c", { agents: derive(engine, [report]), work: [] });
-  expect(review.items[0]?.text).toBe("Report grouping and PDF delivery · Next: Review PDF layout.");
+  expect(review.items[0]?.text).toBe("Next: Review PDF layout.");
   now += 300_000;
   expect(derive(engine, [report])).toEqual([]);
   expect(engine.sync("c", { agents: [], work: [], reconnect: true }).revision).toBe(
@@ -575,7 +575,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     updatedAt: iso(now),
   };
   const verified = engine.sync("c", { items: [outcome], agents: [], work: [] });
-  expect(verified.items[0]?.text).toBe("Report grouping · PDF delivered.");
+  expect(verified.items[0]?.text).toBe("PDF delivered.");
   expect(
     engine.sync("c", { items: [outcome], agents: [], work: [], reconnect: true }).revision,
   ).toBe(verified.revision);
@@ -619,4 +619,25 @@ it("drops old generated finishes on restore without replaying or losing a decisi
   expect(result.decisions).toEqual([choice]);
   expect(result.items).toEqual([]);
   expect(result.history[0]?.items).toEqual([]);
+});
+
+it("keeps the verified version and next action without duplicating a title", () => {
+  const update = coordinatorPulse(
+    "c",
+    4,
+    iso(now),
+    [
+      {
+        id: "release",
+        statusId: "release",
+        projectId: "p",
+        title: "manager: release 0.0.140",
+        text: "0.0.140 passed verification. Signing the Mac build next.",
+        kind: "in-progress",
+        updatedAt: iso(now),
+      },
+    ],
+    [],
+  );
+  expect(update?.item.text).toBe("0.0.140 passed verification. Signing the Mac build next.");
 });

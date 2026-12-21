@@ -3,6 +3,9 @@ import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
+  quoteReplyText,
+  quoteReplyForProvider,
+  clarificationDestinationMatches,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -358,4 +361,40 @@ it("distinguishes the same waiting text in legacy coordinator and Assistant revi
       label + " · Site: Release",
     );
   }
+});
+
+it("binds a clarification to the seen update without answering or withdrawing a decision", () => {
+  const item = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "site",
+    kind: "progress",
+    text: "Check the deployment",
+    updatedAt: at,
+  };
+  const prior = { ...snapshot([first], 7), items: [item] };
+  const current = { ...state, revision: 8, history: [prior] };
+  const ref = {
+    messageId: `agent:pulse:7:${at}:team`,
+    label: "coordinator update 7",
+    text: item.text,
+  };
+  const reply = quoteReplyText(ref, "yes 2");
+  expect(clarificationDestinationMatches(reply, "team", current)).toBe(true);
+  expect(clarificationDestinationMatches(reply, "team-other", current)).toBe(false);
+  expect(
+    clarificationDestinationMatches(
+      quoteReplyText({ ...ref, text: "other" }, "why?"),
+      "team",
+      current,
+    ),
+  ).toBe(false);
+  expect(quoteReplyForProvider(reply)).toContain("Clarification only");
+  expect(numberedChoices(reply, 7, current, undefined)).toBeUndefined();
+  expect(parseNumberedAnswers(reply)).toBeUndefined();
+  const answered = {
+    ...row,
+    decision: { ...question, answeredAt: at, answerMessageId: MessageId.make("a") },
+  };
+  expect(correctedAnswers(quoteReplyText(ref, "stop all"), [answered])).toEqual([]);
 });

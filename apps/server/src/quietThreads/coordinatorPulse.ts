@@ -151,7 +151,10 @@ export function reconcileWork(previous: readonly Watch[], work: readonly PulseWo
     if (old && (row.unverified || old.evidence === row.evidence)) {
       // A read outage is not progress. Keep the original deadline and any
       // explanation already published for this same observation.
-      watch = old.reported ? old : { ...row, evidence: old.evidence, at: old.at, due: old.due };
+      watch =
+        old.reported && !old.unverified
+          ? old
+          : { ...row, evidence: old.evidence, at: old.at, due: old.due };
     } else if (old && old.reason === row.reason && Date.parse(old.at) > at) {
       watch = old;
     } else {
@@ -160,28 +163,26 @@ export function reconcileWork(previous: readonly Watch[], work: readonly PulseWo
     watches.push(watch);
     if (watch.due > now) continue;
     watch.reported = true;
+    // A quiet clock is a reason to investigate privately, never a diagnosis.
+    if (!watch.reason || watch.unverified) continue;
     const id = "agent:quiet:" + watch.id + ":" + watch.at;
-    const title = watch.title.slice(0, 80);
+    const text =
+      watch.reason === "is on hold"
+        ? "Work is on hold. Resolve the hold before resuming."
+        : watch.reason === "is waiting for placement"
+          ? "Placement is queued. The scheduler will recheck capacity."
+          : "The linked machine lost contact. Waiting for it to reconnect.";
     delays.push({
       id,
       statusId: id,
       projectId: watch.projectId,
       kind: "quiet-delay",
       updatedAt: watch.at,
-      text: watch.reason
-        ? title + " " + watch.reason
-        : title + " has no confirmed progress in five minutes. The reason is unknown",
+      text,
     });
   }
   return { watches, delays };
 }
-
-const sentence = (s: string) => {
-  const first = s.trim().split(/(?:[.!?]\s|\n)/, 1)[0] ?? "";
-  return first.length > 155
-    ? first.slice(0, 152).trimEnd() + "…"
-    : first.replace(/[.!?]+$/, "") + ".";
-};
 
 export function coordinatorPulse(
   threadId: string,
@@ -209,17 +210,14 @@ export function coordinatorPulse(
   if (!lead) return;
   // Completion comes only from an explicit Status outcome. Never append
   // a guessed next step from a different assignment in the same burst.
-  const describe = (i: QuietSummaryItem) => {
-    const title = i.title?.replace(/^manager\s*:\s*/i, "");
-    if (i.kind === "done" && title) return title + " · " + (i.text || "Complete");
-    if (i.kind === "review" || i.kind === "your-move") return i.text || title || "";
-    if (i.kind === "progress" && i.id.startsWith("agent:")) {
-      const next = i.text.split(". Next: ")[1];
-      if (next) return i.text.split(": ")[0] + " · Next: " + next;
-    }
-    return i.text || title || "";
-  };
-  const text = lead.kind === "quiet-delay" ? lead.text : sentence(describe(lead));
+  const summary = lead.text.trim().replace(/\s+/g, " ");
+  if (!summary || /^manager\s*:/i.test(summary)) return;
+  // Preserve versions and the next sentence. Leave long source text in its
+  // original Status row instead of publishing a cut-off copy.
+  const sentences = summary.split(/(?<=[.!?])\s+/);
+  const concise = sentences.slice(0, 2).join(" ");
+  if (concise.length > 280) return;
+  const text = /[.!?]$/.test(concise) ? concise : concise + ".";
   const item: QuietSummaryItem = {
     id: PULSE_ID,
     statusId: PULSE_ID,
@@ -233,20 +231,7 @@ export function coordinatorPulse(
     source: "Coordinator",
     action: "Progress update",
     at,
-    result: [
-      ...new Set(
-        rows.map((i) =>
-          i.kind === "reported" && i.workerCount
-            ? i.text + " · " + i.workerCount + (i.workerCount === 1 ? " worker" : " workers")
-            : i.title
-              ? [i.title, i.text].join(" · ")
-              : i.text,
-        ),
-      ),
-    ]
-      .slice(0, 20)
-      .join("\n")
-      .slice(0, 2400),
+    result: text,
   };
   return { item, activity };
 }
