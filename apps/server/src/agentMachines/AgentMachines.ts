@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "../orchestration/progressClarification.ts";
 import { ServerConfig } from "../config.ts";
 import { reconcileClaudePlans } from "../claudePlans/reconcile.ts";
 /**
@@ -1856,7 +1857,11 @@ const make = Effect.gen(function* () {
         const previous = (previousHold?.payload as { transcript?: unknown } | undefined)
           ?.transcript;
         const transcript = source.messages
-          .filter((message) => message.role === "user" || message.role === "assistant")
+          .filter(
+            (message) =>
+              (message.role === "user" && !isProgressQuestion(message.text)) ||
+              message.role === "assistant",
+          )
           .reduce(
             (recent, message) =>
               [recent, `${message.role}: ${message.text.slice(-HANDOFF_TRANSCRIPT_MAX_CHARS)}`]

@@ -1,3 +1,5 @@
+import { hasProgressOrigin } from "../../progressAuthority.ts";
+import { isProgressQuestion } from "../../../orchestration/progressClarification.ts";
 import { assignmentEvidence, reportAssignment } from "../../../orchestration/assignmentReceipts.ts";
 import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
@@ -250,6 +252,8 @@ const make = Effect.gen(function* () {
   ) {
     // An accepted prompt is not an adoption. During the gap neither a
     // previous human turn nor a pending human prompt can reset ancestry.
+    if (sql && (yield* toSendFailure(hasProgressOrigin(sql, sender.id))))
+      return yield* followUpDenied();
     const active = sender.session?.activeTurnId;
     const turnId = active ?? sender.latestTurn?.turnId ?? null;
     const pending = active
@@ -323,6 +327,7 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    if (trigger && isProgressQuestion(trigger.text)) return yield* followUpDenied();
     const source = trigger?.source;
     if (
       !explicit &&

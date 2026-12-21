@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
 import { isNudgeMessageId } from "../../quietThreads/coordinatorNudge.ts";
 import { correctedAnswers } from "../quietStatus.ts";
@@ -36,7 +37,6 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import {
-  parseQuoteReply,
   agentManagerRole,
   isStatusMessageId,
   canManageAgent,
@@ -719,9 +719,29 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 }
               }
               if (
-                (command.type === "thread.turn.start" ||
-                  command.type === "thread.message.user.append") &&
-                parseQuoteReply(command.message.text)?.messageId.startsWith("agent:pulse:")
+                command.type === "thread.turn.start" ||
+                command.type === "thread.message.user.append"
+              ) {
+                const id = command.message.messageId;
+                const [prior] = yield* sql<{ text: string; message_id: string }>`
+                  SELECT message_id, text FROM projection_thread_messages
+                  WHERE message_id IN (${id}, ${"clarification:" + id})
+                  ORDER BY message_id = ${id} LIMIT 1`;
+                if (
+                  id.startsWith("clarification:") ||
+                  (prior &&
+                    (prior.message_id !== id ||
+                      isProgressQuestion(prior.text) ||
+                      isProgressQuestion(command.message.text)))
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "This clarification has already been submitted.",
+                  });
+              }
+              if (
+                command.type === "thread.turn.start" &&
+                isProgressQuestion(command.message.text)
               ) {
                 // The normal receipt path above acknowledges identical submissions.
                 // A second command cannot start another turn for that same message.
@@ -736,7 +756,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   owner.retiredAt ||
                   owner.coordinatorThreadId !== command.threadId ||
                   envelope.managerPhaseApproval ||
-                  (command.type === "thread.turn.start" && command.sourceProposedPlan) ||
+                  command.sourceProposedPlan ||
+                  envelope.managedAnswer ||
+                  envelope.localAgentSender ||
                   (yield* sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
                     AND stream_id=${command.threadId} AND event_type='thread.turn-start-requested'
                     AND json_extract(payload_json,'$.messageId')=${command.message.messageId} LIMIT 1`)

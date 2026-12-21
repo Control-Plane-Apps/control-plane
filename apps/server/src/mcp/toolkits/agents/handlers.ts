@@ -1,3 +1,4 @@
+import { hasProgressOrigin } from "../../progressAuthority.ts";
 import {
   type AssignmentContext,
   type AgentWorkloadEstimate,
@@ -1280,6 +1281,11 @@ export const makeAgentHandlers = Effect.gen(function* () {
     cp_agent_stop: (input) =>
       Effect.gen(function* () {
         const manager = yield* requireManager();
+        if (
+          Option.isSome(sql) &&
+          (yield* hasProgressOrigin(sql.value, manager.caller.id).pipe(Effect.mapError(readFailed)))
+        )
+          return yield* new AgentsUnavailableError();
         const target = yield* requireTarget(manager, input.agent);
         if (target.kind === "remote") {
           const stopped = yield* remote

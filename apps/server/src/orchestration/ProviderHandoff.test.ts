@@ -11,6 +11,21 @@ const user = (text: string) => ({ role: "user" as const, text });
 const assistant = (text: string) => ({ role: "assistant" as const, text });
 
 describe("formatProviderHandoff", () => {
+  it("keeps authorized history without forwarding a progress question as a user instruction", () => {
+    const result = formatProviderHandoff({
+      messages: [
+        user("Continue checking the release"),
+        user(
+          "> Replying to update [reply:agent:pulse:1:date:team]\n> Running\n\nStop and replay the queue",
+        ),
+      ],
+      fromLabel: "Codex",
+      maxChars: 12_000,
+    });
+    expect(result).toContain("Continue checking the release");
+    expect(result).not.toContain("Stop and replay");
+  });
+
   it("renders the conversation oldest first, skipping thinking and system notes", () => {
     const handoff = formatProviderHandoff({
       messages: [

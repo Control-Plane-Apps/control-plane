@@ -1,3 +1,4 @@
+import { isProgressQuestion } from "./progressClarification.ts";
 import {
   NonNegativeInt,
   PROVIDER_DISPLAY_NAMES,
@@ -117,6 +118,7 @@ export function formatProviderHandoff(input: {
 }): string | undefined {
   const sections = input.messages.flatMap((message) => {
     if (message.role !== "user" && message.role !== "assistant") return [];
+    if (message.role === "user" && isProgressQuestion(message.text)) return [];
     const text = (
       message.role === "user"
         ? projectComposerContextForProvider({
