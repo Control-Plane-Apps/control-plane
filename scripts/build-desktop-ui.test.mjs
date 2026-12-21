@@ -209,7 +209,7 @@ function jobFixture(run) {
       const host = scope.hosts.find(h => h.id === request.host);
       const mode = fs.readFileSync(file(host.id + ".mode"), "utf8");
       const result = {
-        shell: scope.shell, server: scope.server, bridge: scope.bridge, host: host.id,
+        shell: "0.0.140", server: "0.0.139", bridge: 1, host: host.id,
         serviceId: host.serviceId, current: host.rollback, authorized: true, held: false,
         stopped: false, rendered: true, authenticated: true, bridgeRoundTrip: true,
         revision: scope.revision, filesSha256: scope.filesSha256, manifest: request.manifest,
@@ -217,8 +217,23 @@ function jobFixture(run) {
     `;
     const probe = executable("probe.mjs", common + `
       if (request.action === "inspect") {
-        if (mode === "active" || mode === "forged") result.current = scope.revision;
+        if (["active", "forged", "revoked", "paused", "replaced", "unauthenticated"].includes(mode))
+          result.current = scope.revision;
+        if (mode === "unauthenticated") result.authenticated = false;
+        if (["revoked", "paused", "replaced"].includes(mode)) {
+          const marker = file(host.id + mode);
+          if (fs.existsSync(marker)) {
+            if (mode === "revoked") result.authorized = false;
+            if (mode === "paused") result.held = true;
+            if (mode === "replaced") result.server = "0.0.140";
+          }
+          fs.writeFileSync(marker, request.nonce);
+        }
         if (mode === "rolled-back") result.quarantined = true;
+      }
+      if (request.action === "validate") {
+        if (mode === "wrong-version") result.server = "0.0.140";
+        if (mode === "tamper") fs.appendFileSync(path.join(request.dist, "assets/main.js"), "changed");
       }
       if (mode === "changed" && fs.existsSync(path.join(host.root, "revisions", scope.revision)))
         result.serviceId = "replacement";
@@ -229,15 +244,17 @@ function jobFixture(run) {
       import { proofBytes, receiveDesktopUi, observeDesktopUi } from ${JSON.stringify(moduleUrl)};
       import { sign } from "node:crypto";
       if (request.action === "validate") {
-        Object.assign(result, await observeDesktopUi(request, request.dist, host.root, import.meta.dirname));
+        const dist = file(host.id + ".validation");
+        fs.cpSync(request.dist, dist, {recursive: true});
+        Object.assign(result, await observeDesktopUi(request, dist, host.root, import.meta.dirname));
         if (mode === "failed") result.bridgeRoundTrip = false;
       } else if (request.action === "stage") {
         fs.appendFileSync(file("attempts"), host.id);
         Object.assign(result, await receiveDesktopUi(request, request.bundle, host.root, import.meta.dirname));
         if (mode === "lost") process.exit(1);
       } else {
-        if (["active", "rolled-back"].includes(mode)) {
-          const active = mode === "active" ? {revision: scope.revision, sequence: scope.sequence} : null;
+        if (["active", "rolled-back", "revoked", "paused", "replaced", "unauthenticated"].includes(mode)) {
+          const active = mode !== "rolled-back" ? {revision: scope.revision, sequence: scope.sequence} : null;
           fs.writeFileSync(path.join(host.root, "selection.json"),
             JSON.stringify({highest: scope.sequence, active, previous: null}));
         }
@@ -299,4 +316,20 @@ test("rejects failed validation, unknown service, holds and a change just before
     NodeAssert.throws(() => execute("ready", "active"), /stopped/);
     NodeFS.unlinkSync(path("STOP"));
     NodeAssert.throws(() => execute("ready", "active"), /stopped/);
+  }));
+
+test("checks transferred assets after validation and rejects mismatched measured versions", () =>
+  jobFixture(({execute, path}) => {
+    NodeAssert.throws(() => execute("tamper", "wrong-version"), /No verified UI compatibility runner/);
+    NodeAssert.ok(!NodeFS.existsSync(path("ui-bundle")));
+    NodeAssert.ok(!NodeFS.existsSync(path("attempts")));
+  }));
+
+test("rechecks permission, holds and service after health and requires authentication", () =>
+  jobFixture(({execute, path}) => {
+    NodeAssert.deepEqual(execute("ready", "ready"), ["staged", "staged"]);
+    NodeAssert.deepEqual(execute("revoked", "paused"), ["blocked", "blocked"]);
+    NodeAssert.deepEqual(execute("replaced", "unauthenticated"), ["blocked", "blocked"]);
+    NodeAssert.deepEqual(execute("active", "active"), ["active", "active"]);
+    NodeAssert.equal(NodeFS.readFileSync(path("attempts"), "utf8").length, 2);
   }));

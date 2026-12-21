@@ -37,6 +37,11 @@ function eligibleRevision(base) {
 
 export function inspect(base, dist, destination) {
   const revision = eligibleRevision(base);
+  return { base, revision, ...measureAssets(revision, dist, destination) };
+}
+
+// The destination checks the transferred dist without needing the source checkout.
+export function measureAssets(revision, dist, destination) {
   const files = [];
   let index;
   function visit(relative) {
@@ -81,7 +86,7 @@ export function inspect(base, dist, destination) {
   ) {
     throw Error("Missing or unpinned UI entry assets");
   }
-  return { base, revision, files, filesSha256: sha256(JSON.stringify(files)) };
+  return { files, filesSha256: sha256(JSON.stringify(files)) };
 }
 
 export function produce(receipt, dist, output, sequence, publicKey, readKey = () => NodeFS.readFileSync(0)) {

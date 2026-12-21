@@ -96,12 +96,19 @@ export async function observeDesktopUi(request, dist, root, directory) {
     !["validate", "inspect"].includes(request.action))
     throw Error("Invalid UI observation");
   guard();
+  const { measureAssets } = await import("../build-desktop-ui.mjs");
+  const verifyAssets = () => {
+    if (measureAssets(scope.revision, dist).filesSha256 !== scope.filesSha256)
+      throw Error("Unapproved compatibility assets");
+  };
+  if (request.action === "validate") verifyAssets();
   const live = await command(host.probe, request.action === "validate" ?
     { ...request, dist: NodePath.resolve(dist) } : request);
   checkLive(scope, host, live);
   guard();
   const { revision, sequence, filesSha256 } = scope;
   if (request.action === "validate") {
+    verifyAssets();
     if (live.revision !== revision || live.filesSha256 !== filesSha256 ||
       live.rendered !== true || live.authenticated !== true || live.bridgeRoundTrip !== true)
       throw Error("UI compatibility failed");
@@ -227,18 +234,20 @@ export async function runDesktopUi(directory, dist, readKey) {
         throw Error("Changed UI bundle");
     };
     await timed("verify", verify);
+    function verifyHealth(host, prior, state) {
+      const active = state.status === "active";
+      if (!prior || (prior === "rolled-back" && active) || state.revision !== revision ||
+        state.manifest !== manifest || state.current !== (active ? revision : host.rollback) ||
+        state.rendered !== true || state.authenticated !== true ||
+        (!active && state.quarantined !== true))
+        throw Error("Unverified UI activation or rollback");
+    }
     async function advance(host) {
       const key = "host:" + host.id;
       const prior = journal.get(key);
       const state = await ask(host, "inspect");
       if (state.status === "active" || state.status === "rolled-back") {
-        const active = state.status === "active";
-        if (!prior || (prior === "rolled-back" && active) || state.revision !== revision || state.manifest !== manifest ||
-          state.current !== (active ? revision : host.rollback) ||
-          state.rendered !== true || state.authenticated !== true ||
-          (!active && state.quarantined !== true))
-          throw Error("Unverified UI activation or rollback");
-        journal.save(key, state.status);
+        verifyHealth(host, prior, state);
         return state.status;
       }
       if (prior) {
@@ -258,7 +267,22 @@ export async function runDesktopUi(directory, dist, readKey) {
       return "staged";
     }
     // Drain every host before the shared journal lock is released.
-    const results = await Promise.allSettled(scope.hosts.map(advance));
+    const observations = await Promise.allSettled(scope.hosts.map(advance));
+    // A slower transfer may outlive a healthy host's permission or service.
+    // Only commit terminal outcomes after a fresh, nonce-bound observation.
+    const results = await Promise.allSettled(observations.map(async (observation, index) => {
+      if (observation.status === "rejected") throw observation.reason;
+      const status = observation.value;
+      if (status !== "active" && status !== "rolled-back") return status;
+      const host = scope.hosts[index];
+      const state = await ask(host, "inspect");
+      if (state.status !== status) throw Error("UI health changed during release");
+      const key = "host:" + host.id;
+      verifyHealth(host, journal.get(key), state);
+      check();
+      journal.save(key, status);
+      return status;
+    }));
     check();
     return results.map((result, index) => ({
       host: scope.hosts[index].id,
