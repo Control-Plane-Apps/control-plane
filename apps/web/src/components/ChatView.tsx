@@ -441,7 +441,7 @@ import { createPageScrollController, type PageScrollKey } from "./chat/pageScrol
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
-import { MessagesTimeline, QuietRows } from "./chat/MessagesTimeline";
+import { MessagesTimeline } from "./chat/MessagesTimeline";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
@@ -3650,13 +3650,12 @@ export default function ChatView(props: ChatViewProps) {
   );
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
+  // Coordinator updates render inline in the timeline. Only the cross-Project
+  // Assistant keeps its outstanding-work list below the conversation.
   const hasQuietFooter =
     quiet &&
-    (quietView.tail.length ||
-      quiet.activeCount ||
-      quiet.items.length ||
-      quiet.history.length ||
-      quiet.decisions.length);
+    quietAssistant &&
+    (quiet.activeCount || quiet.items.length || quiet.history.length || quiet.decisions.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -6030,6 +6029,37 @@ export default function ChatView(props: ChatViewProps) {
   const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
   const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
   const unreadQuietUpdate = quiet && quiet.revision > quiet.readRevision;
+  // A coordinator update is read once its row is on screen: the thread is at
+  // its end, visible and focused. The Assistant's list marks itself read.
+  const quietRevision = quiet?.revision;
+  useEffect(() => {
+    if (
+      !unreadQuietUpdate ||
+      quietAssistant ||
+      scrollCaretVisible ||
+      threadSyncPhase !== null ||
+      quietRevision === undefined
+    )
+      return;
+    const read = () => {
+      if (document.visibilityState === "visible" && document.hasFocus())
+        markQuietRead(quietRevision);
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [
+    unreadQuietUpdate,
+    quietAssistant,
+    scrollCaretVisible,
+    threadSyncPhase,
+    quietRevision,
+    markQuietRead,
+  ]);
   const visibleTimelineMessageCount = visibleTimelineMessages.length;
   useEffect(() => {
     const baseline = scrollCaretBaselineRef.current;
@@ -10842,9 +10872,6 @@ export default function ChatView(props: ChatViewProps) {
                           if (readThreadShell(ref)?.projectId !== project.id) return;
                           return () => openLinkedThread(ref);
                         }}
-                        timeline={quietView}
-                        renderRows={(entries) => <QuietRows entries={entries} />}
-                        conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={
                           quietAssistant
                             ? (id) =>
@@ -10861,6 +10888,14 @@ export default function ChatView(props: ChatViewProps) {
                         }}
                       />
                     ) : null
+                  }
+                  onAnswerQuietDecision={
+                    !paintOnlyDisplayedTimeline && quiet && activeThreadRef && activeThreadKey
+                      ? (target, order) => {
+                          requestDecision({ threadKey: activeThreadKey, target, order });
+                          useRightPanelStore.getState().open(activeThreadRef, "status");
+                        }
+                      : null
                   }
                   timelineEntries={displayedTimeline.entries}
                   latestTurn={paintOnlyDisplayedTimeline ? null : activeLatestTurn}

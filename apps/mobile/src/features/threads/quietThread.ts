@@ -3,7 +3,14 @@ import {
   workEntryRowLabel,
   buildWorkEntryExpandedBody,
 } from "../../lib/threadActivity";
-import { latestQuietState, quietIntervals, quietMessageGroups } from "@t3tools/contracts";
+import {
+  latestQuietState,
+  quietIntervals,
+  quietLine,
+  quietMessageGroups,
+  quietRevisionText,
+  quietVersions,
+} from "@t3tools/contracts";
 import type {
   OrchestrationThread,
   QuietActivity,
@@ -131,7 +138,7 @@ export function quietMobileHistory(
       ...(result ? { result } : {}),
     });
   }
-  return quietIntervals(
+  const work = quietIntervals(
     visible,
     events
       .sort((a, b) => a.at.localeCompare(b.at))
@@ -139,4 +146,84 @@ export function quietMobileHistory(
       .map((e) => ({ ...e, createdAt: e.at })),
     (e) => running.has(e.id),
   );
+  const updates = beforeNextMessage(visible, quietMobileUpdates(state));
+  return {
+    ...work,
+    // Work after the last direct message is live while anything still runs.
+    active: state.activeCount > 0 || work.tail.some((e) => running.has(e.id)),
+    updates: { before: updates.before, tail: updates.tail },
+  };
+}
+
+/**
+ * Places each row before the first visible message (any role) created after
+ * it, so an update published between a direct message and the coordinator's
+ * reply reads above that reply. A message at the same instant stays first, and
+ * rows keep their input order. Rows after the last message form the tail.
+ */
+export function beforeNextMessage<T extends { createdAt: string }>(
+  messages: readonly { id: string; createdAt: string }[],
+  rows: readonly T[],
+) {
+  const before = new Map<string, T[]>();
+  const tail: T[] = [];
+  for (const row of rows) {
+    const next = messages.find((m) => m.createdAt > row.createdAt);
+    if (!next) {
+      tail.push(row);
+      continue;
+    }
+    const group = before.get(next.id) ?? [];
+    group.push(row);
+    before.set(next.id, group);
+  }
+  return { before, tail };
+}
+
+/**
+ * Each coordinator update becomes one row at the time it was published, so
+ * reading history never needs a footer. Unchanged repeats are skipped. The
+ * latest row carries the open decisions so they keep their Answer action.
+ */
+export function quietMobileUpdates(state: QuietThreadState) {
+  const versions = quietVersions(state);
+  const rows: {
+    id: string;
+    createdAt: string;
+    line: NonNullable<ReturnType<typeof quietLine>>;
+    detail: string;
+    decisions: readonly QuietDecision[];
+  }[] = [];
+  let previous: string | undefined;
+  versions.forEach((version, index) => {
+    const line = quietLine(
+      {
+        ...state,
+        ...version,
+        activeCount: 0,
+        readRevision: version.revision - 1,
+        history: versions.slice(0, index),
+      },
+      false,
+      Date.parse(version.updatedAt),
+    );
+    if (!line) return;
+    // Unread shows on the scroll caret only, never as a dot on a row.
+    line.unread = false;
+    const detail = [
+      ...version.decisions.map((d) => d.question + "\n" + d.recommendation),
+      ...version.items.filter((i) => !i.id.startsWith("handoff:")).map((i) => quietRevisionText(i)),
+    ].join("\n\n");
+    const key = line.visibleText + "\n" + detail;
+    if (key === previous) return;
+    previous = key;
+    rows.push({
+      id: "quiet:update:" + version.revision,
+      createdAt: version.updatedAt,
+      line,
+      detail: detail === line.visibleText ? "" : detail,
+      decisions: index === versions.length - 1 ? state.decisions : [],
+    });
+  });
+  return rows;
 }

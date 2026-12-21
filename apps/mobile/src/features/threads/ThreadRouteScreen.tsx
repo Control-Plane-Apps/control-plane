@@ -1,5 +1,5 @@
 import { quietMobileHistory, cardForDecision } from "./quietThread";
-import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
+import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietClock, useQuietRetry } from "./useQuietRead";
 import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
 import { useMinuteNow } from "../../lib/useMinuteNow";
@@ -425,28 +425,29 @@ function ThreadRouteContent(
         : undefined,
     [quiet, selectedThreadDetail, selectedThreadProject?.assistant?.scope],
   );
-  const renderBeforeMessage = useMemo(
-    () =>
-      quietHistory && selectedThreadProject
-        ? (id: string) => {
-            const events = quietHistory.before.get(id);
-            return events ? (
-              <FrozenQuietActivity
-                key={id}
-                project={selectedThreadProject}
-                events={events}
-                messages={selectedThreadDetail?.messages ?? []}
-              />
-            ) : null;
-          }
-        : undefined,
-    [quietHistory, selectedThreadProject, selectedThreadDetail],
-  );
   const readingQuiet = useRef(false);
   const markReadingQuiet = useCallback((open: boolean) => {
     readingQuiet.current = open;
   }, []);
   const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
+  const renderBeforeMessage = useMemo(
+    () =>
+      quiet && quietHistory && selectedThreadProject
+        ? (id: string) => (
+            <QuietInline
+              key={id}
+              at={id}
+              project={selectedThreadProject}
+              history={quietHistory}
+              state={quiet}
+              deck={quietDeck}
+              reading={markReadingQuiet}
+              messages={selectedThreadDetail?.messages ?? []}
+            />
+          )
+        : undefined,
+    [quiet, quietHistory, selectedThreadProject, selectedThreadDetail, quietDeck, markReadingQuiet],
+  );
   const conversing =
     composer.draftMessage.trim().length > 0 ||
     (selectedThread?.session?.status === "running" &&
@@ -1253,7 +1254,18 @@ function ThreadRouteContent(
   const renderFeedFooter = useCallback<NonNullable<ThreadDetailScreenProps["feedFooter"]>>(
     (scrollCaretVisible) => (
       <>
-        {quiet && selectedThreadProject ? (
+        {quiet && selectedThreadProject && quietHistory ? (
+          // Project coordinators keep their history inline, never as a footer.
+          <QuietInline
+            key={routeThreadIdentity}
+            project={selectedThreadProject}
+            history={quietHistory}
+            state={quiet}
+            deck={quietDeck}
+            reading={markReadingQuiet}
+            messages={selectedThreadDetail?.messages ?? []}
+          />
+        ) : quiet && selectedThreadProject?.assistant?.scope === "global" ? (
           <QuietThreadSummary
             key={routeThreadIdentity}
             owner={selectedThreadProject}

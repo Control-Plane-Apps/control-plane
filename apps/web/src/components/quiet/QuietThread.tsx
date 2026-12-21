@@ -4,7 +4,6 @@ import {
   quietAssistantState,
   quietRevisionText,
   quietLine,
-  quietSummary,
   quietVersions,
   quietVisibleItemLabel,
   quietStopList,
@@ -30,7 +29,6 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import { useEffect, useLayoutEffect, type ReactNode, useMemo, useRef, useState } from "react";
-import type { quietTimeline } from "./quietThread.logic";
 
 function timestamp(value: string) {
   const date = new Date(value);
@@ -43,14 +41,11 @@ function timestamp(value: string) {
 
 interface QuietProps {
   state: QuietThreadState;
-  conversation: boolean;
   reading?: ((open: boolean) => void) | undefined;
   scrollCaretVisible?: boolean;
   projectName?: ((id: string) => string) | undefined;
   now?: number;
   ownerAction?: (item: QuietSummaryItem) => (() => void) | undefined;
-  timeline?: ReturnType<typeof quietTimeline>;
-  renderRows?: (entries: ReturnType<typeof quietTimeline>["tail"]) => ReactNode;
   openDecision: (target: QuietDecision, order: readonly QuietDecision[]) => void;
   onRead?: (revision: number) => void;
 }
@@ -517,15 +512,10 @@ function StopList({
   );
 }
 
+/** The cross-Project Assistant's outstanding work. Coordinators render updates inline in the timeline. */
 export function QuietThread(props: QuietProps) {
-  const { onRead, timeline } = props;
-  const assistant = !!props.projectName;
-  const state = useMemo(
-    () => (assistant ? quietAssistantState(props.state) : props.state),
-    [assistant, props.state],
-  );
-  const [open, setOpen] = useState(false);
-  useReading(open, props.reading);
+  const { onRead } = props;
+  const state = useMemo(() => quietAssistantState(props.state), [props.state]);
   const [selected, setSelected] = useState<number>();
   const versions = useMemo(() => quietVersions(state), [state]);
   const snapshot = versions.find((v) => v.revision === selected) ?? state;
@@ -533,14 +523,8 @@ export function QuietThread(props: QuietProps) {
   const latest = snapshot === state;
   const content = useRef<HTMLElement>(null);
   const unread = state.revision > state.readRevision;
-  const line = quietLine(state, assistant, props.now);
-  const start =
-    state.activity.find((e) => e.action !== "Direct steer")?.at ?? versions[0]!.updatedAt;
-  const compact =
-    !assistant &&
-    !open &&
-    (props.conversation || !!(timeline?.lastSend && timeline.lastSend >= start));
-  const hasUpdate = !!line || (!assistant && !!timeline?.tail.length);
+  const line = quietLine(state, true, props.now);
+  const hasUpdate = !!line;
   useEffect(() => {
     const element = content.current;
     if (
@@ -548,7 +532,6 @@ export function QuietThread(props: QuietProps) {
       !onRead ||
       !element ||
       !unread ||
-      compact ||
       !hasUpdate ||
       typeof IntersectionObserver === "undefined"
     )
@@ -570,9 +553,8 @@ export function QuietThread(props: QuietProps) {
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [onRead, unread, compact, hasUpdate, state.revision, props.scrollCaretVisible]);
+  }, [onRead, unread, hasUpdate, state.revision, props.scrollCaretVisible]);
   if (!hasUpdate) return null;
-  const rows = timeline?.tail.filter((e) => latest || e.createdAt <= snapshot.updatedAt) ?? [];
   const pager = versions.length > 1 && (
     <div className="mt-1 -ms-2 flex items-center gap-0.5 text-[13px] text-(--text-3) tabular-nums">
       <button
@@ -603,71 +585,15 @@ export function QuietThread(props: QuietProps) {
       </button>
     </div>
   );
-  const summary = quietSummary(snapshot, line);
-  const summaryDecisions =
-    latest && line?.decision && summary.decisions.length === 1 ? [] : summary.decisions;
   return (
     <section
       ref={content}
       className="mx-auto w-full max-w-(--msg-width) py-3 text-[15px] leading-6 wrap-anywhere text-(--text)"
     >
-      {assistant ? (
-        <StopList {...props} state={state} historical={!latest}>
-          {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
-          {pager}
-        </StopList>
-      ) : (
-        <>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              aria-expanded={open}
-              aria-label={line ? line.text + (line.unread ? ", unread" : "") : undefined}
-              onClick={() => {
-                setOpen(!open);
-                setSelected(undefined);
-              }}
-              className={`flex min-h-7 max-w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--dot-done) items-center gap-2 text-start text-sm ${line?.ink ? "text-(--text)" : "text-(--text-3)"}`}
-            >
-              <LineGlyph line={line} />
-              <span
-                aria-live="polite"
-                className={`${open ? "" : "truncate"} ${line?.icon === "running" ? "text-shimmer" : ""}`}
-              >
-                {line?.visibleText ?? "Coordinated work"}
-              </span>
-              {!props.scrollCaretVisible && line?.unread && (
-                <span
-                  aria-label="Unread"
-                  className="size-1.5 shrink-0 rounded-full bg-(--dot-done)"
-                />
-              )}
-              <LineChevron open={open} />
-            </button>
-            {latest && line?.decision && (
-              <button
-                type="button"
-                className="min-h-7 cursor-pointer text-[13px] font-medium hover:underline"
-                onClick={() => props.openDecision(line.decision!, state.decisions)}
-              >
-                Answer
-              </button>
-            )}
-          </div>
-          {!compact && (summary.items.length > 0 || summaryDecisions.length > 0 || open) && (
-            <article aria-label="Work summary" className={latest ? "mt-2" : "mt-2 text-(--text-2)"}>
-              <Revision
-                snapshot={{ ...summary, decisions: summaryDecisions }}
-                lineTitle={latest ? line?.item?.title : undefined}
-                projectName={undefined}
-                {...(latest ? { openDecision: props.openDecision } : {})}
-              />
-              {open && pager}
-            </article>
-          )}
-          {open && rows.length > 0 && props.renderRows?.(rows)}
-        </>
-      )}
+      <StopList {...props} state={state} historical={!latest}>
+        {!latest && <Revision snapshot={snapshot} projectName={props.projectName} />}
+        {pager}
+      </StopList>
     </section>
   );
 }

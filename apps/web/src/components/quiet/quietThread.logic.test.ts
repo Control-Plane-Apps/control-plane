@@ -9,7 +9,13 @@ import {
 } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
-import { quietTimeline, quietState, matchDecision } from "./quietThread.logic";
+import { quietTimeline, quietState, quietUpdates, matchDecision } from "./quietThread.logic";
+
+// Work since the last direct send folds into one inline row, never a footer.
+const tailOf = (view: { work: readonly WorkLogEntry[] }) =>
+  view.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.entries ?? [];
+const plain = (view: { work: readonly WorkLogEntry[] }) =>
+  view.work.filter((e) => !e.id.startsWith("quiet:"));
 
 const at = "2026-12-19T22:00:00.000Z";
 const question: QuietDecision = {
@@ -98,12 +104,12 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline(quietState("coordinator", state), messages, work);
     expect(view.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
     expect(view.hidden.map((m) => m.id)).toEqual(["request", "routine"]);
-    expect(view.work).toEqual(work.slice(1));
-    expect(view.tail.slice(1).map((e) => e.id)).toEqual([
-      "quiet:event:auto",
-      "quiet:message:request",
-      "quiet:message:routine",
-    ]);
+    expect(plain(view)).toEqual(work.slice(1));
+    expect(
+      tailOf(view)
+        .slice(1)
+        .map((e) => e.id),
+    ).toEqual(["quiet:event:auto", "quiet:message:request", "quiet:message:routine"]);
     expect(messages).toHaveLength(5);
   });
   it("keeps overlapping same-label commands separate and joins only exact reports after reload", () => {
@@ -134,17 +140,16 @@ describe("quiet coordinator timeline", () => {
       ],
     };
     const view = quietTimeline(snapshot, messages, commands);
-    expect(view.tail.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
-    expect([...view.tail, ...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
-    expect(view.tail.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
-    expect(view.tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe(
-      "worker",
-    );
-    expect(view.tail.find((e) => e.id === "quiet:event:unrelated")?.label).toContain(
+    const tail = tailOf(view);
+    expect(tail.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
+    expect([...tail, ...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
+    expect(tail.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
+    expect(tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe("worker");
+    expect(tail.find((e) => e.id === "quiet:event:unrelated")?.label).toContain(
       "Other · Independent · ",
     );
-    expect(quietTimeline(snapshot, messages, commands, true).tail).toEqual([]);
-    expect(view.tail.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
+    expect(tailOf(quietTimeline(snapshot, messages, commands, true))).toEqual([]);
+    expect(tail.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
     expect(
       quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(commands))
         .work,
@@ -153,7 +158,6 @@ describe("quiet coordinator timeline", () => {
   it("never rebuilds Assistant reports or automated commands", () => {
     const result = quietTimeline(state, messages, work, true);
     expect(result.hidden).toEqual([]);
-    expect(result.tail).toEqual([]);
     expect(result.work).toEqual([]);
     expect(result.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
   });
@@ -163,8 +167,56 @@ describe("quiet coordinator timeline", () => {
       [...messages.slice(0, 2), { ...messages[2]!, createdAt: "2026-12-19T22:46:00.000Z" }],
       work,
     );
-    expect(result.work.filter((e) => e.quietReceipt?.entries)).toHaveLength(1);
-    expect(result.tail).toEqual([]);
+    expect(result.work.filter((e) => e.id.startsWith("quiet:before:"))).toHaveLength(1);
+    expect(tailOf(result)).toEqual([]);
+    // Agents still running after the send keep an inline progress row.
+    expect(result.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.active).toBe(true);
+  });
+  it("places each coordinator update inline at its own time, with decisions only on the latest", () => {
+    const item = (kind: string, text: string, updatedAt: string) => ({
+      id: "i",
+      projectId: "p",
+      statusId: "s",
+      updatedAt,
+      text,
+      kind,
+    });
+    const t = (m: number) => "2026-12-19T22:0" + m + ":00.000Z";
+    const revision = (revision: number, kind: string, text: string) => ({
+      revision,
+      updatedAt: t(revision),
+      items: [item(kind, text, t(revision))],
+      decisions: [],
+    });
+    const snapshot: QuietThreadState = {
+      ...state,
+      ...revision(4, "done", "Shipped"),
+      decisions: [question],
+      activeCount: 0,
+      readRevision: 4,
+      // Revision 2 repeats revision 1 and adds no new row.
+      history: [
+        revision(1, "risk", "Review"),
+        revision(2, "risk", "Review"),
+        revision(3, "hold", "Release"),
+      ],
+    };
+    const rows = quietUpdates(snapshot);
+    expect(rows.map((r) => [r.id, r.createdAt])).toEqual([
+      ["quiet:update:1", t(1)],
+      ["quiet:update:3", t(3)],
+      ["quiet:update:4", t(4)],
+    ]);
+    expect(rows.map((r) => r.label)).toEqual(["Review", "Release", "Keep one project?"]);
+    expect(rows.slice(0, 2).every((r) => !r.quietReceipt?.decisions)).toBe(true);
+    expect(rows[2]!.quietReceipt?.decisions).toEqual([question]);
+    expect(rows[2]!.detail).toContain("Shipped");
+    // A reply written after an update stays below it: updates never trail the conversation.
+    const late = { ...message("later", "user", "direct2"), createdAt: t(5) };
+    const view = quietTimeline(snapshot, [...messages, late], []);
+    expect(view.work.at(-1)?.id).toBe("quiet:update:4");
+    expect(view.work.every((e) => e.createdAt <= late.createdAt)).toBe(true);
+    expect(view.work.some((e) => e.id === "quiet:tail")).toBe(false);
   });
   it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
