@@ -52,9 +52,7 @@ describe("Machines popover", () => {
     expect(
       machinesView({ sampledAt: 1, machines: [host] }, "", {}, "This PC", false, 1).rows[0]
         ?.ariaLabel,
-    ).toBe(
-      "This PC (Workstation), CPU 100%, memory 99%, disk -, 25 GB free, 1 agent, Headroom, limit and agent usage unknown",
-    );
+    ).toBe("This PC (Workstation), CPU 100%, memory 99%, disk -, 25 GB free, 1 agent");
     expect(view(host).attention).toBe(false);
   });
   it("warns independently for refusal, disk shortage and waiting", () => {
@@ -158,19 +156,39 @@ describe("Linux capacity", () => {
     });
     expect(alerts(15001, 1).attention).toBe(true);
   });
-  it("shows measured headroom and per-agent peaks without treating unknown as zero", () => {
-    expect(row(11000)?.capacity).toEqual([
-      "Headroom · 1.5 cores · 2.0 GiB",
-      "Limit · Service memory · Updated 1s ago",
-      "Check · CPU 0 cores (peak 1.25 cores) · Memory 512 MiB (peak 1.0 GiB)",
-      "shared · CPU, memory and peaks unknown",
-    ]);
+  it("keeps rows compact: no headroom, limits, timestamps or per-agent lists", () => {
+    const busy = {
+      ...resources,
+      agentUsage: Array.from({ length: 12 }, (_, index) => ({
+        threadId: "agent-" + index,
+        title: "Agent " + index,
+        cpuMillicores: 100,
+        peakCpuMillicores: 200,
+        memoryBytes: gib,
+        peakMemoryBytes: gib,
+      })),
+    };
+    const fresh = machinesView(
+      { sampledAt: 11000, machines: [{ ...host, runningAgents: 12, resources: busy }] },
+      "Local",
+      {},
+      null,
+      false,
+      11000,
+    ).rows[0];
+    expect(fresh).not.toHaveProperty("capacity");
+    expect(fresh?.subtitle).toBe("12 agents");
+    expect(fresh?.ariaLabel).toBe(
+      "Workstation, CPU 100%, memory 99%, disk -, 25 GB free, 12 agents",
+    );
   });
-  it("withholds stale, future and failed samples even with a fresh fleet timestamp", () => {
+  it("marks stale, future and failed samples briefly", () => {
     for (const result of [row(15001), row(9999), row(10000, true)]) {
-      expect(result?.capacity).toEqual(["Stale sample · Headroom and agent usage unknown"]);
-      expect(result?.ariaLabel).not.toContain("Service memory");
+      expect(result?.subtitle).toBe("1 agent · Stale");
+      expect(result?.ariaLabel).toBe(
+        "Workstation, CPU 100%, memory 99%, disk -, 25 GB free, 1 agent, stale",
+      );
     }
-    expect(view({ ...host, resources: null }).rows[0]?.capacity).toEqual(["Capacity unknown"]);
+    expect(row(11000)?.subtitle).toBe("1 agent");
   });
 });
