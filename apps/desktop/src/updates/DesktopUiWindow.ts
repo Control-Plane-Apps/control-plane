@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
-import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
+import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE, UI_STAGED } from "../ipc/channels.ts";
 import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 // A responsive renderer can still be stuck waiting for authentication.
@@ -31,6 +31,7 @@ function after(ms: number, callback: () => void): Cancel {
 }
 
 export function createUiWindows(loader: UiLoader) {
+  const attached = new Set<WebContents>();
   const tickets = new Map<string, string>();
 
   function attach(contents: WebContents, home: string) {
@@ -120,7 +121,7 @@ export function createUiWindows(loader: UiLoader) {
 
     contents.ipc.handle(UI_CHECK, async (event) => {
       if (!trusted(event) || (active && !(rendered && connected))) return null;
-      const candidate = (await loader.candidate()) ?? loader.current();
+      const candidate = (await loader.candidate(offered)) ?? loader.current();
       offered = candidate?.revision === active?.revision ? null : candidate;
       return offered?.revision ?? null;
     });
@@ -169,7 +170,11 @@ export function createUiWindows(loader: UiLoader) {
     contents.on("render-process-gone", () => {
       if (!rendered || !connected) void fail(true);
     });
-    contents.once("destroyed", clear);
+    attached.add(contents);
+    contents.once("destroyed", () => {
+      attached.delete(contents);
+      clear();
+    });
     return () => {
       navigate(loader.current(), recoveryLocation ?? home, !!recoveryLocation);
       recoveryLocation = undefined;
@@ -178,6 +183,15 @@ export function createUiWindows(loader: UiLoader) {
 
   return {
     attach,
+    staged() {
+      for (const contents of attached) {
+        try {
+          if (!contents.isDestroyed()) contents.send(UI_STAGED);
+        } catch {
+          // A window may be reloading. Its next check reads the same pointer.
+        }
+      }
+    },
     async serve(url: URL) {
       const ticket = url.searchParams.get("__uiTicket");
       const asset = /^\/__ui\/([^/]+)\/(.+)$/.exec(url.pathname);

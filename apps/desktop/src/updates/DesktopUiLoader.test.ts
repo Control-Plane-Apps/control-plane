@@ -11,7 +11,7 @@ import type * as Scope from "effect/Scope";
 import { openSignedUi } from "./DesktopUiSignature.ts";
 import type { WebContents } from "electron";
 import { afterEach, describe, expect, vi } from "vite-plus/test";
-import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
+import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE, UI_STAGED } from "../ipc/channels.ts";
 import { openUiLoader, type VerifiedUi } from "./DesktopUiLoader.ts";
 import { createUiWindows } from "./DesktopUiWindow.ts";
 
@@ -100,6 +100,30 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
 }
 
 describe("signed UI selection", () => {
+  it.effect("notifies live windows without activating or trusting the staged pointer", () =>
+    withFiles(
+      Effect.gen(function* () {
+        const { open, stage } = yield* fixture();
+        const loader = yield* open();
+        const windows = createUiWindows(loader);
+        const closed = createWindow(windows);
+        const live = createWindow(windows);
+        closed.close();
+        const ui = yield* stage(1);
+        windows.staged();
+        expect(live.send).toHaveBeenCalledWith(UI_STAGED);
+        expect(closed.send).not.toHaveBeenCalled();
+        expect(live.activate(ui.revision)).toBe(false);
+        expect(yield* awaitP(live.check())).toBe(ui.revision);
+        expect(loader.current()).toBeNull();
+        const quarantine = loader.quarantine(ui);
+        expect(live.activate(ui.revision)).toBe(false);
+        yield* awaitP(quarantine);
+        expect(yield* awaitP(live.check())).toBeNull();
+        live.close();
+      }),
+    ),
+  );
   it.effect("pins windows independently, verifies served bytes and requires both receipts", () =>
     withFiles(
       Effect.gen(function* () {
@@ -361,6 +385,9 @@ it.effect("accepts only intact compatible bundles signed by the shell's pinned k
       expect(
         yield* awaitP((yield* openSignedUi({ root, version: "0.0.127" }, pin))?.candidate()),
       ).toBeNull();
+      expect(yield* openSignedUi({ root, version, serverVersion: null }, pin)).toBeNull();
+      const mismatched = yield* openSignedUi({ root, version, serverVersion: "0.0.125" }, pin);
+      expect(yield* awaitP(mismatched?.candidate())).toBeNull();
       yield* write(path.join(bundle, "manifest.json"), manifest + " ");
       expect(yield* awaitP(loader?.candidate())).toBeNull();
       yield* write(path.join(bundle, "manifest.json"), manifest);

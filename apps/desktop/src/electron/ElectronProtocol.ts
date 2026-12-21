@@ -9,10 +9,11 @@ import * as Mime from "effect/unstable/http/Mime";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as Electron from "electron";
 
-import { openSignedUi } from "../updates/DesktopUiSignature.ts";
+import { openSignedUi, type DesktopUiConfig } from "../updates/DesktopUiSignature.ts";
 import { createUiWindows } from "../updates/DesktopUiWindow.ts";
 
 let uiWindows: ReturnType<typeof createUiWindows> | undefined;
@@ -64,7 +65,7 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
 // The scheme either proxies to a dev server (`targetOrigin`) or serves the
 // built client from disk (`assetDirectory`).
 export type DesktopProtocolRegistrationInput = {
-  readonly ui?: { root: string; version: string };
+  readonly ui?: DesktopUiConfig;
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
 } & ({ readonly targetOrigin: URL } | { readonly assetDirectory: string });
@@ -280,6 +281,8 @@ async function fetchWithTransientRetry(url: string, init: RequestInit): Promise<
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const registered = yield* Ref.make(false);
   const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const runPromise = Effect.runPromiseWith(context);
@@ -326,6 +329,21 @@ export const make = Effect.gen(function* () {
               }),
           }).pipe(Effect.andThen(Ref.set(registered, false)), Effect.orDie),
       );
+      if (loader && config) {
+        // Stage publishes by atomic rename. Watch the directory so replacement
+        // never detaches the listener. Polling covers missed events and errors.
+        yield* fs.makeDirectory(config.root, { recursive: true }).pipe(
+          Effect.andThen(
+            fs.watch(config.root).pipe(
+              Stream.filter((event) => path.basename(event.path) === "candidate.json"),
+              Stream.debounce(100),
+              Stream.runForEach(() => Effect.sync(() => uiWindows?.staged())),
+            ),
+          ),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkScoped,
+        );
+      }
     },
   );
 

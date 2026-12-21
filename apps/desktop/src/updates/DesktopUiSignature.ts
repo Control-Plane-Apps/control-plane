@@ -33,16 +33,25 @@ async function entryType({ fs }: UiFiles, target: string): Promise<FileSystem.Fi
   return linked ? "SymbolicLink" : (await Effect.runPromise(fs.stat(target))).type;
 }
 
+export interface DesktopUiConfig {
+  root: string;
+  version: string;
+  // Omitted only for the bundled backend. Unknown service versions fail closed.
+  serverVersion?: string | null;
+}
+
 export const openSignedUi = Effect.fn("desktop.ui.openSignedUi")(function* (
-  { root, version }: { root: string; version: string },
+  { root, version, serverVersion = version }: DesktopUiConfig,
   publicKey = __T3CODE_DESKTOP_UI_PUBLIC_KEY__,
 ) {
-  if (!publicKey || !/^\d+\.\d+\.\d+$/.test(version)) return null;
+  const release = /^\d+\.\d+\.\d+$/;
+  if (!publicKey || !release.test(version) || !serverVersion || !release.test(serverVersion))
+    return null;
   const key = NodeCrypto.createPublicKey(publicKey);
   if (key.asymmetricKeyType !== "ed25519") return null;
   const files = yield* uiFiles;
   return yield* openUiLoader(root, (revision) =>
-    verifySignedUi(files, key, root, version, revision),
+    verifySignedUi(files, key, root, version, serverVersion, revision),
   );
 });
 
@@ -51,6 +60,7 @@ async function verifySignedUi(
   key: NodeCrypto.KeyObject,
   root: string,
   version: string,
+  serverVersion: string,
   revision: string,
 ) {
   const { fs, path } = files;
@@ -67,14 +77,13 @@ async function verifySignedUi(
   if (!NodeCrypto.verify(null, raw, key, Buffer.from(signature.trim(), "base64")))
     throw Error("Invalid UI signature");
   const manifest: Manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
-  // The supported channel ships the local server inside the desktop shell.
   if (
     manifest.channel !== "stable" ||
     revision !== manifest.revision ||
     !Number.isSafeInteger(manifest.sequence) ||
     manifest.sequence < 1 ||
     !manifest.compatibility.some(
-      (pair) => pair.shell === version && pair.server === version && pair.bridge === 1,
+      (pair) => pair.shell === version && pair.server === serverVersion && pair.bridge === 1,
     )
   ) {
     throw Error("Incompatible UI");

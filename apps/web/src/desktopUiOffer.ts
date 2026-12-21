@@ -1,7 +1,7 @@
 import { captureRefreshDrafts, draftsReadyForRefresh } from "./composerDraftStore";
 import { captureTimelinePositions } from "./components/chat/timelineScrollAnchoring";
 import { toastManager } from "./components/ui/toast";
-import { activateUi, refreshIdle } from "./desktopUiRefresh";
+import { activateUi, readingHistory, refreshIdle } from "./desktopUiRefresh";
 import { useQueuedMessageStore } from "./queuedMessageStore";
 
 function canRefresh() {
@@ -24,9 +24,13 @@ export function watchDesktopUi() {
     checking = true;
     try {
       const revision = await bridge.check();
-      if (disposed || !revision || revision === offered || !refreshIdle() || !canRefresh()) return;
+      if (disposed || revision === offered || !refreshIdle() || !canRefresh()) return;
       offered = revision;
       if (toast !== undefined) toastManager.close(toast);
+      if (!revision) {
+        toast = undefined;
+        return;
+      }
       toast = toastManager.add({
         type: "info",
         title: "A desktop update is ready",
@@ -49,7 +53,9 @@ export function watchDesktopUi() {
               toastManager.add({
                 type: "warning",
                 title: "Refresh deferred",
-                description: "Check pending messages, attachments and available storage.",
+                description: readingHistory()
+                  ? "Clear the selection and scroll to the latest message before refreshing."
+                  : "Check pending messages, attachments and available storage.",
               });
             }
           },
@@ -59,11 +65,13 @@ export function watchDesktopUi() {
       checking = false;
     }
   }
+  const unsubscribe = bridge.onStaged?.(check);
   void check();
   window.addEventListener("focus", check);
-  const timer = window.setInterval(check, 60_000);
+  const timer = window.setInterval(check, 15_000);
   return () => {
     disposed = true;
+    unsubscribe?.();
     window.clearInterval(timer);
     window.removeEventListener("focus", check);
     if (toast !== undefined) toastManager.close(toast);

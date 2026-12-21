@@ -95,11 +95,29 @@ test("signs exact manifest and all staged files for the tested combination", () 
     NodeAssert.deepEqual(NodeFS.readFileSync(NodePath.join(output, "manifest.json")), bytes);
   }));
 
+test("stages an independently versioned service only for the tested tuple", () =>
+  fixture(({ sign, output, pin, revision }) => {
+    sign({ server: "0.0.125" });
+    const root = NodePath.join(NodePath.dirname(output), "desktop-ui");
+    const stage = (...versions) =>
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [NodePath.join(import.meta.dirname, "stage-desktop-ui.mjs"), output, root, "0.0.126", pin, ...versions],
+        { stdio: "pipe", encoding: "utf8" },
+      );
+    NodeAssert.throws(() => stage(), /Invalid UI bundle/);
+    NodeAssert.throws(() => stage("unknown"), /Invalid UI bundle/);
+    NodeAssert.throws(() => stage("0.0.124"), /Invalid UI bundle/);
+    NodeAssert.ok(!NodeFS.existsSync(NodePath.join(root, "candidate.json")));
+    NodeAssert.equal(stage("0.0.125").trim(), revision);
+  }));
+
 test("rejects unknown compatibility, stale evidence, wrong keys and changed bytes", () =>
   fixture(({ sign, output, pin, asset }) => {
     for (const change of [
       { passed: false },
-      { server: "0.0.125" },
+      { server: "unknown" },
+      { server: null },
       { bridge: 2 },
       { revision: "a".repeat(40) },
     ]) {

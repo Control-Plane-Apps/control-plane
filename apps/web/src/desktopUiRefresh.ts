@@ -3,6 +3,7 @@ export const uncertainSubmissions = new Map<string, ThreadId>();
 declare global {
   interface Window {
     desktopUiUpdates?: {
+      onStaged?(check: () => void): () => void;
       check(): Promise<string | null>;
       activate(revision: string): Promise<boolean>;
       waitingForAuth?(waiting: boolean): void;
@@ -134,12 +135,20 @@ export function createUiReceipts(checkpoint: { complete(): void } | null) {
 
 export const desktopUiReceipts = createUiReceipts(restoredUi);
 
+// A newly mounted thread follows the end. Leave a reader's current viewport
+// and selection intact until they return to the latest message.
+export function readingHistory() {
+  return Boolean(
+    document.querySelector("[data-chat-scroll-caret]") || document.getSelection()?.isCollapsed === false,
+  );
+}
+
 export async function activateUi(
   revision: string,
   capture: () => { drafts: string; positions: string } | null,
 ) {
   const bridge = window.desktopUiUpdates;
-  if (!bridge || !refreshIdle()) return false;
+  if (!bridge || !refreshIdle() || readingHistory()) return false;
   let accepted = false;
   let written: string | undefined;
   const body = document.body;
