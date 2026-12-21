@@ -6,7 +6,7 @@
  * database, then confirms the process is actually answering by fetching its
  * public environment descriptor. Inside a linked git worktree the worktree's
  * own home (`.cplane` if it exists, else `.t3`) is checked first (matching
- * dev-runner precedence); otherwise the shared T3 home. `--tailscale`
+ * dev-runner precedence); otherwise the shared Control Plane home. `--tailscale`
  * publishes the server over Tailscale Serve HTTPS and pairs through the
  * tailnet URL instead.
  */
@@ -81,11 +81,11 @@ export class NoRunningServerError extends Schema.TaggedError<NoRunningServerErro
 ) {
   override get message(): string {
     return [
-      "No running T3 Code server found.",
+      "No running Control Plane server found.",
       ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
       hasCloudPublicConfig
-        ? "Start one with `npx t3 serve`, or connect this machine with T3 Connect: `npx t3 connect`."
-        : "Start one with `npx t3 serve`, or `npx t3 serve --tailscale-serve` to reach it over Tailscale.",
+        ? "Start one with `cplane serve` (or `npx t3 serve`), or connect this machine with T3 Connect: `cplane connect`."
+        : "Start one with `cplane serve` (or `npx t3 serve`), or `cplane serve --tailscale-serve` to reach it over Tailscale.",
     ].join("\n");
   }
 }
@@ -115,7 +115,7 @@ export class ServesOtherEnvironmentError extends Schema.TaggedError<ServesOtherE
   { servePort: Schema.Number },
 ) {
   override get message(): string {
-    return `Tailscale Serve on HTTPS port ${String(this.servePort)} already fronts a different T3 Code server. Pass --tailscale-serve-port to publish this one on another port.`;
+    return `Tailscale Serve on HTTPS port ${String(this.servePort)} already fronts a different Control Plane server. Pass --tailscale-serve-port to publish this one on another port.`;
   }
 }
 
@@ -133,7 +133,7 @@ export class ServePortOccupiedError extends Schema.TaggedError<ServePortOccupied
   { servePort: Schema.Number },
 ) {
   override get message(): string {
-    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not a T3 Code server. Pass --tailscale-serve-port to publish this one on another port.`;
+    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not a Control Plane server. Pass --tailscale-serve-port to publish this one on another port.`;
   }
 }
 
@@ -509,7 +509,7 @@ export const pairCommand = Command.make("pair", {
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
   Command.withDescription(
-    "Mint a pairing token for a running T3 Code server and print it as a QR code.",
+    "Mint a pairing token for a running Control Plane server and print it as a QR code.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
