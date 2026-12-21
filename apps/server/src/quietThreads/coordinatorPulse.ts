@@ -158,28 +158,13 @@ export function reconcileWork(previous: readonly Watch[], work: readonly PulseWo
     } else if (old && old.reason === row.reason && Date.parse(old.at) > at) {
       watch = old;
     } else {
-      watch = { ...row, due: row.reason === "is on hold" ? now : (old ? now : at) + CHECK_MS };
+      watch = { ...row, due: row.reason === "is on hold" ? now : at + CHECK_MS };
     }
     watches.push(watch);
     if (watch.due > now) continue;
     watch.reported = true;
-    // A quiet clock is a reason to investigate privately, never a diagnosis.
-    if (!watch.reason || watch.unverified) continue;
-    const id = "agent:quiet:" + watch.id + ":" + watch.at;
-    const text =
-      watch.reason === "is on hold"
-        ? "Work is on hold. Resolve the hold before resuming."
-        : watch.reason === "is waiting for placement"
-          ? "Placement is queued. The scheduler will recheck capacity."
-          : "The linked machine lost contact. Waiting for it to reconnect.";
-    delays.push({
-      id,
-      statusId: id,
-      projectId: watch.projectId,
-      kind: "quiet-delay",
-      updatedAt: watch.at,
-      text,
-    });
+    // Holds and placement state stay private until the owner supplies
+    // a concrete blocker and next action.
   }
   return { watches, delays };
 }
