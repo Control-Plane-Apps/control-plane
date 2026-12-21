@@ -2,6 +2,7 @@ import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   decisionDeckAttempt,
+  legacyQuestion,
   phoneLineLabel,
   phoneStatusPageKey,
   phoneBoard,
@@ -133,4 +134,14 @@ describe("Status composer ownership", () => {
     );
     expect(phoneLineLabel(phoneLine({ ...line, state: "done" }))).toBe("build, Done");
   });
+});
+
+it("routes only the current open single decision to the legacy deck", () => {
+  const open = status("legacy", { state: "needs-you", decision: first });
+  expect(legacyQuestion(phoneLine(open))).toEqual(first);
+  expect(legacyQuestion(phoneLine({ ...open, decision: second }))).toEqual(second);
+  expect(
+    legacyQuestion(phoneLine({ ...open, decision: { ...first, answeredAt: later } })),
+  ).toBeUndefined();
+  expect(legacyQuestion(phoneLine({ ...open, questions: [second] }))).toBeUndefined();
 });

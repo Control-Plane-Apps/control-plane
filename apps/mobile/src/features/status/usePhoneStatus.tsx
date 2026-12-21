@@ -3,10 +3,17 @@ import { Keyboard } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { setStatusReplyTag } from "../threads/replyContextStore";
 import { statusReplyTagFor } from "./projectStatus.logic";
-import { phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
+import { DecisionDeck } from "../assistant/MakeDecisions";
+import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
+import { legacyQuestion, phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
 import { PhoneStatusCard } from "./PhoneStatusCard";
 import { StatusToggle } from "./PhoneStatusIcons";
 import { usePhoneStatusActions } from "./usePhoneStatusActions";
+
+function LegacyDecision({ item, close }: { item: NeedsYouItem; close: () => void }) {
+  const actions = useNeedsYouActions();
+  return <DecisionDeck projectChat items={[item]} actions={actions} onClose={close} />;
+}
 
 type Selection = { key: string; next: boolean; id?: string };
 export function usePhoneStatus(
@@ -24,6 +31,8 @@ export function usePhoneStatus(
   const open = !!available && selected?.key === key;
   const line = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const actions = usePhoneStatusActions(available ? project : null);
+  const decision = actions.legacyHost && legacyQuestion(line);
+  const coordinatorThreadId = project?.assistant?.coordinatorThreadId;
   const next = line?.next ?? selected?.next ?? false;
   const hide = () => setSelected(null);
   const onChange = useCallback(
@@ -53,17 +62,36 @@ export function usePhoneStatus(
         }}
       />
     ) : null,
-    card: open ? (
-      <PhoneStatusCard
-        key={phoneStatusPageKey(key, line, next)}
-        lines={lines}
-        line={line}
-        next={next}
-        select={(next, id) => setSelected({ key, next, id })}
-        hide={hide}
-        actions={actions}
-        maxHeight={maxHeight}
-      />
-    ) : null,
+    card:
+      decision && line && project && coordinatorThreadId && actions.legacyHost ? (
+        <LegacyDecision
+          key={phoneStatusPageKey(key, line, next)}
+          close={hide}
+          item={{
+            project,
+            projectId: project.id,
+            projectTitle: project.title,
+            environmentId: project.environmentId,
+            homeId: project.environmentId,
+            coordinatorThreadId,
+            direct: true,
+            stale: !actions.legacyHost.online,
+            machineLabel: actions.legacyHost.label,
+            canAsk: actions.legacyHost.online,
+            status: { ...line.status, decision },
+          }}
+        />
+      ) : open ? (
+        <PhoneStatusCard
+          key={phoneStatusPageKey(key, line, next)}
+          lines={lines}
+          line={line}
+          next={next}
+          select={(next, id) => setSelected({ key, next, id })}
+          hide={hide}
+          actions={actions}
+          maxHeight={maxHeight}
+        />
+      ) : null,
   };
 }

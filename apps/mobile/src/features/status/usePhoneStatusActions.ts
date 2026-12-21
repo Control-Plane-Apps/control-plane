@@ -18,7 +18,7 @@ function value<A, E>(result: AtomCommandResult<A, E>): A {
 // Coordinator threads belong to the project's environment even when its workers run elsewhere.
 export function usePhoneStatusActions(
   project: AssistantFeedTimeline["project"] | null,
-): PhoneStatusActions {
+): PhoneStatusActions & { legacyHost: { label: string; online: boolean } | null } {
   const { presentation } = useEnvironmentPresentation(project?.environmentId ?? null);
   const host = presentation?.serverConfig?.environment;
   const online = presentation?.connection.phase === "connected";
@@ -64,6 +64,7 @@ export function usePhoneStatusActions(
     [history, supported, target],
   );
   return {
+    legacyHost: host?.capabilities.statusCard === true ? null : { label, online },
     updating,
     history: read,
     async move(status, nextDeploy) {
