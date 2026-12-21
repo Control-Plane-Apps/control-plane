@@ -94,16 +94,24 @@ async function createUiLoader(
   // Exclude failed revisions immediately, even if persistence fails.
   const failedRevisions = new Set<string>();
   let queue = Promise.resolve();
-  function update(change: (current: State) => State) {
+  function update(change: (current: State) => State, accept?: () => boolean) {
     const done = queue.then(async () => {
       const next = change(state);
-      if (next === state) return;
+      if (next === state) {
+        accept?.();
+        return;
+      }
       const temp = statePath + "." + NodeCrypto.randomUUID();
       await Effect.runPromise(
-        fs
-          .writeFileString(temp, JSON.stringify(next), { flag: "wx", mode: 0o600 })
-          .pipe(Effect.andThen(fs.rename(temp, statePath))),
+        fs.writeFileString(temp, JSON.stringify(next), { flag: "wx", mode: 0o600 }),
       );
+      // The queue and the temporary write can both outlive the trial.
+      // Admit the atomic replacement only while its window still owns it.
+      if (accept && !accept()) {
+        await Effect.runPromise(fs.remove(temp));
+        return;
+      }
+      await Effect.runPromise(fs.rename(temp, statePath));
       state = next;
     });
     queue = done.catch(() => undefined);
@@ -173,7 +181,7 @@ async function createUiLoader(
       const ui = revisions.get(revision);
       return ui ? readVerifiedFile(fs, path, ui, name) : null;
     },
-    healthy(ui: VerifiedUi) {
+    healthy(ui: VerifiedUi, accept?: () => boolean) {
       return update((s) => {
         if (
           ui.compatible?.() === false ||
@@ -187,7 +195,7 @@ async function createUiLoader(
           active: selection(ui),
           previous: previous ? selection(previous) : null,
         };
-      });
+      }, accept);
     },
     quarantined(revision: string, sequence: number) {
       return (
