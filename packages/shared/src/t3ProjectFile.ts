@@ -1,7 +1,13 @@
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
-import { T3ProjectFile, T3_PROJECT_FILE_SCHEMA_URL } from "@t3tools/contracts";
+import {
+  type ProjectReadFileResult,
+  CP_PROJECT_FILE_NAME,
+  T3_PROJECT_FILE_NAME,
+  T3ProjectFile,
+  T3_PROJECT_FILE_SCHEMA_URL,
+} from "@t3tools/contracts";
 
 import { fromLenientJson } from "./schemaJson.ts";
 
@@ -10,6 +16,18 @@ import { fromLenientJson } from "./schemaJson.ts";
  * decoded {@link T3ProjectFile}.
  */
 export const T3ProjectFileFromJson = fromLenientJson(T3ProjectFile);
+
+type ConfigRead = Pick<ProjectReadFileResult, "contents" | "truncated">;
+
+/** Choose a single source before decoding so broken or truncated cp.json never revives legacy actions. */
+export function resolveProjectConfig(preferred: ConfigRead | null, legacy: ConfigRead | null) {
+  const data = preferred ?? legacy;
+  return {
+    fileName: preferred || !legacy ? CP_PROJECT_FILE_NAME : T3_PROJECT_FILE_NAME,
+    hasConflict: Boolean(preferred && legacy),
+    file: data && !data.truncated ? parseT3ProjectFile(data.contents) : null,
+  };
+}
 
 const decodeT3ProjectFile = Schema.decodeExit(T3ProjectFileFromJson);
 

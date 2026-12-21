@@ -48,18 +48,23 @@ The Workspace category, shown while a workspace is selected, holds the workspace
 checkouts and removal. On web and desktop, right-click a workspace in the sidebar and choose
 **Remove** for the same action. Actions belong to a workspace: editing them creates the workspace's
 own list on each selected environment, and reset returns to the environment's shared list. A
-workspace's `t3.json` actions can be imported there.
+workspace's `cp.json` actions can be imported there.
+
+Create `cp.json` at the repository root for new workspace settings. Existing `t3.json` files
+still work with the same [schema](https://t3.codes/schema/t3.json). Keep that name while older
+clients still need it. If both files exist, Control Plane uses only `cp.json`, even if invalid.
+Importing actions leaves both files unchanged.
 
 When the selected workspace is a [Project](./projects.md), the category holds Project settings
 instead: name, icon, folder, the default model for new agents, the shared instructions, a
 Schedules row that opens the Project's [schedules](./projects.md#schedules), Archive, Move to
 Tasks and Delete. The model is the Project's override of the environment default.
 
-For the checkout setting, a workspace's `t3.json` preference applies when the workspace has no override.
+For the checkout setting, a workspace's `cp.json` preference applies when the workspace has no override.
 Browser access changes apply when an agent session next starts.
 
 New worktrees initialize git submodules recursively. If that step is slow because the repository
-declares many nested submodules, set `"worktreeSubmodules"` in `t3.json` to `"top-level"` to stop
+declares many nested submodules, set `"worktreeSubmodules"` in `cp.json` to `"top-level"` to stop
 at the ones the repository declares itself, or `"none"` to leave them for a setup script.
 
 ## Storage cleanup

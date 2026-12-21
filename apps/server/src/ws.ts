@@ -1634,7 +1634,7 @@ const makeWsRpcLayer = (
                         threadId,
                         "submodules",
                         "skipped",
-                        "disabled in t3.json",
+                        "disabled in project config",
                       ),
                     onSubmoduleLine: (line) => {
                       const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
