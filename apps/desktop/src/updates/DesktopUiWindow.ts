@@ -1,4 +1,5 @@
 import * as NodeCrypto from "node:crypto";
+import * as Effect from "effect/Effect";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
 import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
 import type { openUiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
@@ -7,6 +8,28 @@ import type { openUiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 const TRIAL_MOUNT_LIMIT_MS = 150_000;
 
 type Loader = Awaited<ReturnType<typeof openUiLoader>>;
+type Cancel = () => void;
+const none: Cancel = () => undefined;
+
+// Runs `callback` after `ms` on an Effect timer. Like clearTimeout, once the
+// returned cancel runs the callback never fires, even if the sleep already ended.
+function after(ms: number, callback: () => void): Cancel {
+  let live = true;
+  const interrupt = Effect.runCallback(
+    Effect.sleep(ms).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          if (live) callback();
+        }),
+      ),
+    ),
+    { onExit: () => undefined },
+  );
+  return () => {
+    live = false;
+    interrupt();
+  };
+}
 
 export function createUiWindows(loader: Loader) {
   const tickets = new Map<string, string>();
@@ -20,39 +43,39 @@ export function createUiWindows(loader: Loader) {
     let connected = false;
     let waiting = false;
     let probe: string | undefined;
-    let trialDeadline: ReturnType<typeof setTimeout> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelTrial = none;
+    let cancelTimer = none;
 
     function trusted(event: IpcMainEvent | IpcMainInvokeEvent) {
       return event.senderFrame === contents.mainFrame && contents.getURL().startsWith(home);
     }
 
     function armRenderDeadline() {
-      timer = setTimeout(() => void fail(), 30_000);
+      cancelTimer = after(30_000, () => void fail());
     }
 
     // The renderer main thread must still service IPC during a backend outage.
     // Probe from the shell so a frozen renderer cannot suspend recovery.
     function monitorAuthWait() {
-      timer = setTimeout(() => {
+      cancelTimer = after(30_000, () => {
         probe = NodeCrypto.randomUUID();
-        timer = setTimeout(() => void fail(), 10_000);
+        cancelTimer = after(10_000, () => void fail());
         try {
           if (!contents.isDestroyed()) contents.send(UI_PROBE, probe);
         } catch {
           // Renderer teardown can race send. Leave the deadline armed.
         }
-      }, 30_000);
+      });
     }
 
     function endWait() {
-      clearTimeout(timer);
+      cancelTimer();
       waiting = false;
       probe = undefined;
     }
 
     function clear() {
-      clearTimeout(trialDeadline);
+      cancelTrial();
       endWait();
       tickets.delete(ticket);
       ticket = "";
@@ -110,22 +133,22 @@ export function createUiWindows(loader: Loader) {
       navigate(trial, location);
       // Only an explicit activation starts this deadline. An outage can also
       // affect the fallback, so never repeat the switch or quarantine on time alone.
-      trialDeadline = setTimeout(() => {
+      cancelTrial = after(TRIAL_MOUNT_LIMIT_MS, () => {
         const verified = loader.current();
         navigate(verified?.revision === trial.revision ? null : verified, location, true);
-      }, TRIAL_MOUNT_LIMIT_MS);
+      });
       return true;
     });
     contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown) => {
       if (!trusted(event) || !active || receipt !== ticket || (rendered && connected)) return;
       if (!rendered && !waiting && phase === "auth-wait") {
-        clearTimeout(timer);
+        cancelTimer();
         waiting = true;
         monitorAuthWait();
         return;
       }
       if (phase === "responsive" && probe && nonce === probe) {
-        clearTimeout(timer);
+        cancelTimer();
         probe = undefined;
         monitorAuthWait();
         return;
@@ -137,7 +160,7 @@ export function createUiWindows(loader: Loader) {
       }
       // A rendered offline window is usable. Only render failure has a deadline.
       if (phase === "rendered") {
-        clearTimeout(trialDeadline);
+        cancelTrial();
         endWait();
         rendered = true;
       }
