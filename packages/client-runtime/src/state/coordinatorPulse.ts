@@ -4,6 +4,12 @@ export function isCoordinatorPulse(item: QuietSummaryItem | undefined) {
   return item?.id === "agent:pulse";
 }
 
+// Each pair identifies the source of the corresponding bullet. Preserve
+// publication order without depending on object field order after reload.
+export function pulseSourceKeys(item: QuietSummaryItem) {
+  return item.pulseSources?.map(({ id, statusId }) => [id, statusId]);
+}
+
 // Pulses carry the first and last sentences of the selected workstream.
 // Match the published bullet, not its timestamp: a long batch can overflow
 // the quote budget, and board rows can predate the publication.
