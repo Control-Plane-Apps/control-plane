@@ -21,7 +21,15 @@ if (
 ) {
   throw new Error("Expected a desktop UI public key in SPKI PEM format");
 }
+const serviceUpgradeKey = repoEnv.CPLANE_SERVICE_UPGRADE_PUBLIC_KEY?.trim() ?? "";
+if (
+  serviceUpgradeKey &&
+  !/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(serviceUpgradeKey)
+) {
+  throw new Error("Expected a desktop service upgrade public key in SPKI PEM format");
+}
 const publicConfigDefine = {
+  __CPLANE_SERVICE_UPGRADE_PUBLIC_KEY__: JSON.stringify(serviceUpgradeKey),
   __T3CODE_DESKTOP_UI_PUBLIC_KEY__: JSON.stringify(uiPublicKey),
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",

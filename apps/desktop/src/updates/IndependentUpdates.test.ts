@@ -1,3 +1,4 @@
+import * as Duration from "effect/Duration";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -90,10 +91,11 @@ it.effect.skipIf(process.platform === "win32")(
           Effect.sync(() => acquireWriter(root)!),
           (db) => Effect.sync(() => db.close()),
         );
+        let grants = 0;
         const control = yield* Effect.acquireRelease(
           Effect.promise(() =>
             serveControl(root, identity, "1.2.3", {
-              credential: () => "fixture",
+              credential: () => "fixture-" + ++grants,
               resume: async () => {},
               drain: async () => "blocked",
               shutdown: () => {},
@@ -134,6 +136,8 @@ it.effect.skipIf(process.platform === "win32")(
           Effect.sync(() => enabled),
         );
         yield* primary.start;
+        const before = yield* Effect.promise(() => contact(root));
+        const first = Option.getOrThrow(yield* primary.currentConfig);
         enabled = false;
         yield* Effect.promise(() => contact(root, "attach"));
         const harness = makeHarness({
@@ -149,6 +153,22 @@ it.effect.skipIf(process.platform === "win32")(
           assert.equal(result.state.errorContext, "install");
           assert.deepEqual(harness.installSteps, ["reserve", "release"]);
           assert.equal(harness.quitAndInstalls(), 0);
+          assert.isFalse((yield* primary.snapshot).ready);
+          assert.isFalse(yield* primary.waitForReady(Duration.zero));
+          assert.isTrue(Option.isNone(yield* primary.currentConfig));
+          enabled = true;
+          yield* Effect.all([primary.start, primary.start], { concurrency: "unbounded" });
+          const after = yield* Effect.promise(() => contact(root));
+          assert.equal(after.generation, before.generation);
+          assert.equal(after.pid, before.pid);
+          assert.equal(grants, 3);
+          assert.isTrue((yield* primary.snapshot).ready);
+          assert.isTrue(yield* primary.waitForReady(Duration.zero));
+          const fresh = Option.getOrThrow(yield* primary.currentConfig);
+          assert.notEqual(
+            first.bootstrap.desktopBootstrapToken,
+            fresh.bootstrap.desktopBootstrapToken,
+          );
         }).pipe(Effect.provide(harness.layer));
       }),
     ).pipe(Effect.provide(ready)),

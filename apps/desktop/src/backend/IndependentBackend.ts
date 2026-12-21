@@ -1,3 +1,4 @@
+import { approvedUpgrade, type UpgradeSource } from "./ServiceUpgrade.ts";
 import { desktopServiceHealth } from "@t3tools/shared/desktopServiceHealth";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -26,11 +27,10 @@ export interface ServiceLaunch {
   version: string;
   // Retirement is stronger than a compatible desktop attachment. Require an
   // audited source and target pair, including storage and writer compatibility.
-  upgradeFrom?: {
-    version: string;
-    executablePath: string;
-    entryPath: string;
-  };
+  upgradeFrom?: (
+    owner: ServiceStatus,
+    config: Pick<DesktopBackendStartConfig, "executablePath" | "entryPath">,
+  ) => Promise<UpgradeSource | undefined>;
 }
 
 export function independentLaunch(env: {
@@ -48,7 +48,11 @@ export function independentLaunch(env: {
     !(NodeFS.existsSync(NodePath.join(root, "key")) && writerPresent(root))
   )
     return;
-  return { root, version: env.appVersion };
+  return {
+    root,
+    version: env.appVersion,
+    upgradeFrom: (owner, config) => approvedUpgrade(root, env.appVersion, owner, config),
+  };
 }
 
 export async function discoverOwner(root: string, timeout = 60000) {
@@ -160,7 +164,11 @@ export async function launchStaged(
   throw Error("Private desktop service did not become ready");
 }
 
-export async function connectIndependent(config: DesktopBackendStartConfig, launch: ServiceLaunch) {
+export async function connectIndependent(
+  config: DesktopBackendStartConfig,
+  launch: ServiceLaunch,
+  recover = false,
+) {
   const { root, version } = launch;
   const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
   let current = await discoverOwner(root);
@@ -173,6 +181,7 @@ export async function connectIndependent(config: DesktopBackendStartConfig, laun
       entryPath: config.entryPath,
     });
   if (!current) {
+    if (recover) throw Error("No authenticated service to reattach");
     current = await launchStaged(config, launch, await stage());
     checkIdentity(expected, current);
   }
@@ -180,7 +189,7 @@ export async function connectIndependent(config: DesktopBackendStartConfig, laun
   if (session.generation !== current.generation) throw Error("Service changed during attachment");
   // Desktop updates never request a service upgrade by default. An explicitly
   // requested compatible upgrade can retire the old owner only behind its barrier.
-  const previous = launch.upgradeFrom;
+  const previous = recover ? undefined : await launch.upgradeFrom?.(current, config);
   if (
     previous &&
     previous.version === current.version &&
@@ -189,18 +198,34 @@ export async function connectIndependent(config: DesktopBackendStartConfig, laun
   ) {
     const rollback = await stageIndependentRuntime({ root, ...previous });
     const staged = await stage();
-    const retirement = await contact(root, "retire", session.lease);
-    if (retirement.result === "stopping") {
+    await previous.verify(rollback, "source");
+    await previous.verify(staged, "target");
+    const retirement = (await previous.permitted())
+      ? await contact(root, "retire", session.lease)
+      : undefined;
+    if (retirement?.result === "stopping") {
       await waitForRelease(root, current.generation);
-      const next = await launchStaged(config, launch, staged).catch(async (error) => {
-        // A timeout or a lost acknowledgement is ambiguous. Only a proven
-        // exit with a free writer lock permits the audited previous runtime.
-        if (!(error instanceof CandidateExited) || writerPresent(root)) throw error;
+      const restore = async () => {
+        if (writerPresent(root)) throw Error("Rollback blocked by a new owner");
+        await previous.verify(rollback, "source");
         const restored = await launchStaged(config, { root, version: previous.version }, rollback);
         checkIdentity(expected, restored);
         if (restored.version !== previous.version) throw Error("Unverified rollback owner");
         return restored;
-      });
+      };
+      const verified = await previous.verify(staged, "target").then(
+        () => true,
+        () => false,
+      );
+      const next =
+        !verified || !(await previous.permitted())
+          ? await restore()
+          : await launchStaged(config, launch, staged).catch(async (error) => {
+              // A timeout or a lost acknowledgement is ambiguous. Only a proven
+              // exit with a free writer lock permits the audited previous runtime.
+              if (!(error instanceof CandidateExited) || writerPresent(root)) throw error;
+              return restore();
+            });
       checkIdentity(expected, next);
       session = await contact(root, "attach");
       if (session.generation !== next.generation || session.version !== next.version)
@@ -230,6 +255,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   const mutex = yield* Semaphore.make(1);
   let updating = false;
   let startAttempted = false;
+  let recovering = false;
   let current:
     | {
         config: DesktopBackendStartConfig;
@@ -237,15 +263,24 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
         health: ReturnType<typeof desktopServiceHealth>;
       }
     | undefined;
+  const healthy = () => current?.health.version() != null;
   launch.serverVersion = () => current?.health.version() ?? null;
   const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
   const start = mutex.withPermits(1)(
     Effect.gen(function* () {
       startAttempted = true;
       updating = false;
-      if (current) return;
+      if (current) {
+        const { health } = current;
+        if (yield* Effect.promise(() => health.check())) return;
+        health.stop();
+        current = undefined;
+        recovering = true;
+        yield* spec.onShutdown?.() ?? Effect.void;
+      }
+      if (recovering && !(yield* localEnabled)) return;
       const config = yield* spec.configResolve.pipe(Effect.orDie);
-      const session = yield* Effect.promise(() => connectIndependent(config, launch));
+      const session = yield* Effect.promise(() => connectIndependent(config, launch, recovering));
       const attached = {
         ...config,
         bootstrap: { ...config.bootstrap, desktopBootstrapToken: session.credential },
@@ -262,6 +297,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
             health.stop();
             return Effect.die(Error("Service changed during startup"));
           }
+          recovering = false;
           current = { config: attached, session, health };
           return Effect.void;
         }),
@@ -315,14 +351,14 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
         updating = false;
       }),
     ),
-    currentConfig: Effect.sync(() => Option.fromNullishOr(current?.config)),
+    currentConfig: Effect.sync(() => Option.fromNullishOr(healthy() ? current?.config : undefined)),
     snapshot: Effect.sync(() => ({
-      desiredRunning: !!current,
-      ready: !!current,
-      activePid: Option.fromNullishOr(current?.session.pid),
+      desiredRunning: !!current || recovering,
+      ready: healthy(),
+      activePid: Option.fromNullishOr(healthy() ? current?.session.pid : undefined),
       restartAttempt: 0,
       restartScheduled: false,
     })),
-    waitForReady: () => Effect.sync(() => !!current),
+    waitForReady: (_timeout: Duration.Duration) => Effect.sync(healthy),
   } satisfies DesktopBackendInstance;
 });

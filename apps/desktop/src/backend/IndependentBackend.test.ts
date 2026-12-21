@@ -39,13 +39,23 @@ it.skipIf(process.platform === "win32")(
     let shutdowns = 0;
     const control = await serveControl(
       root,
-      { port: 3773, host: "127.0.0.1", appId: "fixture", tailscaleServeEnabled: false, tailscaleServePort: 443 },
+      {
+        port: 3773,
+        host: "127.0.0.1",
+        appId: "fixture",
+        tailscaleServeEnabled: false,
+        tailscaleServePort: 443,
+      },
       "1.2.3",
       {
         credential: () => "fixture-" + ++grants,
         drain: async () => "blocked",
-        resume: async () => { resumes++; },
-        shutdown: () => { shutdowns++; },
+        resume: async () => {
+          resumes++;
+        },
+        shutdown: () => {
+          shutdowns++;
+        },
       },
     );
     try {
@@ -268,7 +278,17 @@ it.skipIf(process.platform !== "darwin")(
       assert.equal(after.receipt, before.receipt);
       assert.equal(after.effects, 1);
       await NodeAssert.rejects(contact(root, "quit", a.lease), /unavailable/);
-      const next = { root, version: "2", upgradeFrom: { version: "1", executablePath, entryPath } };
+      const next = {
+        root,
+        version: "2",
+        upgradeFrom: async () => ({
+          version: "1",
+          executablePath,
+          entryPath,
+          verify: async () => {},
+          permitted: async () => true,
+        }),
+      };
       const busy = await connectIndependent(config, next);
       assert.equal(busy.pid, a.pid);
       await NodeFSP.writeFile(NodePath.join(home, "idle"), "");
