@@ -15,7 +15,11 @@ import {
   usePromptStashStore,
   writePromptStashStorageForTest,
   type PromptStashEntry,
+  stashedPromptForRestore,
 } from "./promptStashStore";
+import { hydrateImagesFromPersisted } from "./composerDraftStore";
+import { collectInlineContextIds } from "./lib/composerContextReferences";
+import { buildMessageContext } from "./lib/composerContextRecords";
 
 function makeEntry(input: {
   id: string;
@@ -322,5 +326,54 @@ describe("prompt stash context records", () => {
     });
     const taken = usePromptStashStore.getState().takeEntry("entry-records");
     expect(taken.entry?.records).toEqual(records);
+  });
+});
+
+describe("stashedPromptForRestore", () => {
+  const legacyImageChip = "[shot.png](t3-context://v1/image/image_img-1)";
+  const fileChip = "[notes.txt](t3-context://v1/file/file_file-1)";
+  const terminalChip = "[Terminal 1 line 2](t3-context://v1/terminal/terminal_term-1)";
+  const unownedImageChip = "[other.png](t3-context://v1/image/image_img-9)";
+  const entry = {
+    prompt: `shot.png looks off ${legacyImageChip} see ${fileChip} ${terminalChip} ${unownedImageChip}`,
+    attachments: [
+      {
+        id: "img-1",
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+        dataUrl: "data:image/png;base64,AQEBAQ==",
+      },
+    ],
+  };
+
+  it("sends a restored legacy stash without its generated image chip, with its image", () => {
+    const restoredPrompt = stashedPromptForRestore(entry, new Map());
+    const images = hydrateImagesFromPersisted(entry.attachments);
+    // What the composer sends: the draft text, trimmed, plus records for each attachment.
+    const sentText = restoredPrompt.trim();
+    const context = buildMessageContext({
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+      attachments: images.map((attachment) => ({ attachment, attachmentId: attachment.id })),
+    });
+
+    expect(sentText).toBe(`shot.png looks off see ${fileChip} ${terminalChip} ${unownedImageChip}`);
+    expect(collectInlineContextIds(sentText)).not.toContain("image_img-1");
+    expect(images.map((image) => image.id)).toEqual(["img-1"]);
+    expect(context?.records).toEqual([
+      expect.objectContaining({ kind: "image", contextId: "image_img-1", attachmentId: "img-1" }),
+    ]);
+  });
+
+  it("still follows imported record ids after dropping image chips", () => {
+    const restoredPrompt = stashedPromptForRestore(
+      entry,
+      new Map([["terminal_term-1", "terminal_term-2"]]),
+    );
+    expect(restoredPrompt).toBe(
+      `shot.png looks off see ${fileChip} [Terminal 1 line 2](t3-context://v1/terminal/terminal_term-2) ${unownedImageChip}`,
+    );
   });
 });
