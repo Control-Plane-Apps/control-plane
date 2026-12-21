@@ -1,3 +1,4 @@
+import { handoffStatus, readHandoffs, withLinkedOwner, type Handoff } from "../handoffRecovery.ts";
 import { QuietThreadState } from "@t3tools/contracts";
 import { makeStatusOwnershipWithOptions, type StatusRecord } from "../statusOwnership.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
@@ -439,7 +440,13 @@ function mapSessionRow(
 function mapProjectShellRow(
   row: Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>,
   repositoryIdentity: OrchestrationProject["repositoryIdentity"],
-  placements: ReadonlyMap<string, readonly StatusRecord[]>,
+  {
+    placements,
+    handoffs,
+  }: {
+    placements: ReadonlyMap<string, readonly StatusRecord[]>;
+    handoffs: ReadonlyMap<string, readonly Handoff[]>;
+  },
 ): OrchestrationProjectShell {
   const statusAgents = placements
     .get(row.projectId)
@@ -470,7 +477,10 @@ function mapProjectShellRow(
             ...(row.assistant.statuses
               ? {
                   statuses: row.assistant.statuses.map((status) =>
-                    withStatusPlacements(status, statusAgents ?? []),
+                    withStatusPlacements(
+                      handoffStatus(status, handoffs.get(row.projectId) ?? []),
+                      statusAgents ?? [],
+                    ),
                   ),
                 }
               : {}),
@@ -585,18 +595,34 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     negativeCacheTtl: Duration.seconds(10),
     syncTimeout: Duration.millis(250),
   });
+  const sql = yield* SqlClient.SqlClient;
   const placementsFor = (
     rows: readonly Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>[],
   ) =>
-    rows.some((row) => row.assistant)
-      ? placements(rows).pipe(
-          Effect.map((records) => Map.groupBy(records, (record) => record.homeProjectId)),
-          Effect.orElseSucceed(() => new Map<string, StatusRecord[]>()),
-        )
-      : Effect.succeed(new Map<string, StatusRecord[]>());
+    Effect.gen(function* () {
+      const records = rows.some((row) => row.assistant)
+        ? yield* placements(rows).pipe(Effect.orElseSucceed(() => [] as StatusRecord[]))
+        : [];
+      const boards = rows.filter((row) =>
+        row.assistant?.statuses?.some((status) => status.agents?.length),
+      );
+      const phases = boards.length
+        ? yield* readHandoffs(
+            sql,
+            boards.length === 1 ? boards[0]?.projectId : undefined,
+            true,
+          ).pipe(Effect.orElseSucceed(() => [] as Handoff[]))
+        : [];
+      return {
+        placements: Map.groupBy(records, (record) => record.homeProjectId),
+        handoffs: Map.groupBy(
+          phases.map((row) => withLinkedOwner(row, records)),
+          (row) => row.project,
+        ),
+      };
+    });
   const threadBackgroundLiveness = yield* ThreadBackgroundLivenessService;
   const threadPlanProgress = yield* ThreadPlanProgressService;
-  const sql = yield* SqlClient.SqlClient;
   const requestEdits = makeRequestEdits(sql);
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const formattedNotices = new Map<ThreadId, { source: string; text: string }>();

@@ -1,3 +1,5 @@
+import { readHandoffs, recoveryPrefix, recoveryWake, withLinkedOwner } from "./handoffRecovery.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
 import { isCapacityShortage } from "../agentMachines/launchCheck.ts";
@@ -31,6 +33,7 @@ import {
   REACH_RESULT_ACTIVITY_KIND,
   type ReachResultActivityPayload,
   isStatusMessageId,
+  statusStallMinutesOf,
   type OrchestrationEvent,
   type OrchestrationThreadActivityTone,
   type ProjectAssistant,
@@ -564,7 +567,8 @@ export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const queries = makeAgentPushQueries(sql);
 
-  const phases = managerPhases(yield* SqlClient.SqlClient);
+  const phases = managerPhases(sql);
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
@@ -902,6 +906,25 @@ export const make = Effect.gen(function* () {
     project: ActiveProject | null,
     delivery: AgentDelivery,
   ) {
+    if (delivery.messageId.startsWith(recoveryPrefix)) {
+      if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
+      const rows = yield* readHandoffs(sql, project.id);
+      const minutes = statusStallMinutesOf(
+        Option.isSome(settings)
+          ? (yield* settings.value.getSettings).statusStallMinutes
+          : undefined,
+      );
+      const now = Date.parse(yield* nowIso);
+      const owners =
+        rows.some((row) => row.machine) && Option.isSome(remoteStore)
+          ? yield* remoteStore.value.listForStatus
+          : [];
+      for (const row of rows) {
+        if (recoveryWake(withLinkedOwner(row, owners), now, minutes)?.id === delivery.messageId)
+          return false;
+      }
+      return true;
+    }
     const source = delivery.source;
     if (
       !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||

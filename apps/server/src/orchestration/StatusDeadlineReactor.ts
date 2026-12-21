@@ -1,3 +1,4 @@
+import { readHandoffs, recoveryWake, withLinkedOwner } from "./handoffRecovery.ts";
 import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
@@ -61,7 +62,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
+import {
+  makeStatusPlacements,
+  projectRemoteAgent,
+  withStatusPlacements,
+} from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
 import { localManagerChildren, remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -293,6 +298,7 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 
 export const make = Effect.gen(function* () {
   const placements = yield* makeStatusOwnership;
+  const linkedOwners = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
@@ -394,7 +400,10 @@ export const make = Effect.gen(function* () {
   });
 
   /** One decision's failure never holds up another's. */
-  const isolated = <E, R>(entry: DueDeadline, effect: Effect.Effect<void, E, R>) =>
+  const isolated = <E, R>(
+    entry: { projectId: ProjectId; status: { id: string } },
+    effect: Effect.Effect<void, E, R>,
+  ) =>
     effect.pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
@@ -417,7 +426,12 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const sendNudge = (entry: DueDeadline, messageId: string, text: string, createdAt: string) => {
+  const sendNudge = (
+    entry: Pick<DueDeadline, "projectId" | "coordinatorThreadId"> & { status: { id: string } },
+    messageId: string,
+    text: string,
+    createdAt: string,
+  ) => {
     if (nudged.has(messageId)) return Effect.void;
     return engine
       .dispatch({
@@ -488,6 +502,32 @@ export const make = Effect.gen(function* () {
     const ownersChanged =
       paused.size !== lastPaused.size || fences.some((row) => !lastPaused.has(row.project_id));
     lastPaused = paused;
+    // Receipt writes and linked settlement need not emit a local domain event.
+    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
+    const handoffs = yield* readHandoffs(sql);
+    const linked = handoffs.some((row) => row.machine)
+      ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null))
+      : [];
+
+    for (const row of handoffs) {
+      if (row.machine && !linked) continue;
+      const wake = recoveryWake(withLinkedOwner(row, linked ?? []), nowMs, stallMinutes);
+      if (!wake || nudged.has(wake.id)) continue;
+      const entry = {
+        projectId: row.project,
+        coordinatorThreadId: row.coordinator,
+        status: { id: row.assignment },
+      };
+      yield* isolated(
+        entry,
+        withProjectWriter(
+          sql,
+          row.project,
+          sendNudge(entry, wake.id, wake.text, DateTime.formatIso(yield* DateTime.now)),
+          "status",
+        ),
+      );
+    }
     if (!force && !dirty && !ownersChanged && (nextAtMs === null || nextAtMs > nowMs)) return;
     dirty = false;
     const rows = (yield* projects.listAll()).filter((row) => !paused.has(row.projectId));
@@ -507,7 +547,7 @@ export const make = Effect.gen(function* () {
         discard: true,
       },
     );
-    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
+
     const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
       ? yield* placements(rows)
       : [];
@@ -536,7 +576,18 @@ export const make = Effect.gen(function* () {
     const stalls = stalledStatuses(stallRows, loaded.shells, nowMs, stallMinutes, loaded.children);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
-      stalls.stalled,
+      // A phase with its own receipt clock already has a versioned reminder.
+      stalls.stalled.filter(
+        (entry) =>
+          !handoffs.some(
+            (row) =>
+              row.project === entry.projectId &&
+              row.assignment === entry.status.id &&
+              (entry.status.agents?.includes(row.manager) ||
+                entry.status.agents?.includes(row.target)),
+          ),
+      ),
+
       (entry) =>
         isolated(
           entry,
@@ -606,8 +657,10 @@ export const make = Effect.gen(function* () {
         return worker.enqueue(false);
       // An agent starting or stopping moves a stall clock; the minute tick
       // picks it up, so frequent turn events never sweep on their own.
-      case "thread.session-set":
       case "thread.settled":
+        dirty = true;
+        return worker.enqueue(false);
+      case "thread.session-set":
       case "thread.archived":
       case "thread.deleted":
         dirty = true;
