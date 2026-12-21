@@ -6,6 +6,7 @@ import * as Cause from "effect/Cause";
 import * as ServerConfig from "../config.ts";
 import { SqlitePersistenceMemory, layerConfig } from "../persistence/Layers/Sqlite.ts";
 import {
+  CommandId,
   EventId,
   ProjectId,
   MessageId,
@@ -41,7 +42,12 @@ import { projectRemoteAgent } from "./statusPlacements.ts";
 import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@t3tools/contracts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
-import { RemoteAgentStore, RemoteAgentRecord, RemoteAgentStoreLive, type RemoteAgentStoreShape } from "./RemoteAgentStore.ts";
+import {
+  RemoteAgentStore,
+  RemoteAgentRecord,
+  RemoteAgentStoreLive,
+  type RemoteAgentStoreShape,
+} from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
   TEST_NOW,
@@ -327,7 +333,8 @@ describe("RemoteAgentBridge delivery", () => {
             pressure
               ? new PeerError({
                   kind: "deferred",
-                  detail: scenario === "unknown" ? "unknown refusal" : "capacity controller: unsafe",
+                  detail:
+                    scenario === "unknown" ? "unknown refusal" : "capacity controller: unsafe",
                 })
               : undefined,
         });
@@ -364,7 +371,9 @@ describe("RemoteAgentBridge delivery", () => {
             pressure = false;
             yield* bridge.pollOnce;
             yield* bridge.pollOnce;
-            const starts = h.peer.commands.filter((command) => command.type === "thread.turn.start");
+            const starts = h.peer.commands.filter(
+              (command) => command.type === "thread.turn.start",
+            );
             expect(starts.map((command) => command.commandId)).toEqual(
               scenario === "Stop" ? [] : [accepted.messageId],
             );
@@ -399,7 +408,9 @@ describe("RemoteAgentBridge delivery", () => {
             };
             yield* seed(h, pending, { latestTurn: completedTurn() }, [first, finishedMessages[1]!]);
             if (scenario === "Stop")
-              h.detail.afterRead = store.put({ ...pending, stoppingAt: TEST_NOW }).pipe(Effect.orDie);
+              h.detail.afterRead = store
+                .put({ ...pending, stoppingAt: TEST_NOW })
+                .pipe(Effect.orDie);
             if (scenario === "replacement")
               h.detail.afterRead = store.put({ ...pending, createdAt: "other" }).pipe(Effect.orDie);
             yield* bridge.pollOnce;
@@ -1295,6 +1306,123 @@ describe("RemoteAgentBridge delivery", () => {
         expect(h.peer.commands.map((c) => c.type)).toEqual(["thread.turn.start"]);
       }),
   );
+
+  for (const placement of ["this", "earlier"] as const) {
+    it.effect(
+      `uses a pre-upgrade unverified notice's receipt only for this placement: ${placement}`,
+      () =>
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const sql = yield* SqlClient.SqlClient;
+          const h = harness({ replayPush: true, registry: { store, sql } });
+          const legacyId = `cp-push:remote-1:${request().messageId}:unverified`;
+          const landedAt = placement === "this" ? TEST_NOW : "1969-12-31T23:59:00.000Z";
+          // 0.0.135 appended the notice under its old id, then crashed before the record update.
+          h.appended.push({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(legacyId),
+            threadId: ThreadId.make(request().replyTo),
+            message: {
+              messageId: MessageId.make(legacyId),
+              text: "Pricing (on Mac Mini): failed: The reply could not be verified.",
+              attachments: [],
+              source: { kind: "agent", threadId: ThreadId.make("remote-1") },
+            },
+            createdAt: landedAt,
+          } as OrchestrationCommand);
+          yield* sql`
+            INSERT INTO orchestration_command_receipts
+              (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error)
+            VALUES (${legacyId}, 'thread', ${request().replyTo}, ${landedAt}, 1, 'accepted', NULL)
+          `;
+          yield* h.run(
+            Effect.gen(function* () {
+              const bridge = yield* RemoteAgentBridge;
+              yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+              yield* waitOutUnverified(bridge);
+              expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+            }),
+          );
+          // A proven notice is acknowledged without a second delivery. An earlier
+          // placement's notice proves nothing here, so this result is appended.
+          expect(h.pushes().map((push) => push.commandId)).toEqual(
+            placement === "this" ? [legacyId] : [legacyId, unverifiedPushId],
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(MemoryRemoteAgentStore, SqlitePersistenceMemory).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
+    );
+  }
+
+  for (const placement of ["this", "earlier"] as const) {
+    it.effect(
+      `uses a pre-upgrade manager receipt only for this child placement: ${placement}`,
+      () =>
+        Effect.gen(function* () {
+          const h = harness();
+          const manager = "linked-manager";
+          const assignment = request({ replyTo: manager });
+          const legacyId = `cp-push:remote-1:${assignment.messageId}:unverified`;
+          const child = makeRecord({ creatorThreadId: manager, inFlight: assignment });
+          const legacyQueued = {
+            messageId: `cp-remote-send:${manager}:result:${encodeURIComponent(legacyId)}`,
+            sender: { id: child.threadId, title: child.title },
+            replyPath: [ThreadId.make(child.threadId)],
+            text: "Pricing (on Mac Mini): failed.",
+            replyTo: "coordinator",
+            queuedAt: TEST_NOW,
+          };
+          const owner = yield* h.run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const bridge = yield* RemoteAgentBridge;
+              yield* seed(
+                h,
+                { creatorThreadId: manager, inFlight: assignment },
+                { latestTurn: completedTurn() },
+                unverifiedMessages,
+              );
+              // 0.0.135 queued the notice under its old id, then crashed before clearing the child.
+              yield* store.put(
+                makeRecord({
+                  threadId: manager,
+                  manager: true,
+                  resultReceipts: [legacyId],
+                  resultPlacements: {
+                    [legacyId]: {
+                      threadId: child.threadId,
+                      machineId: child.machineId,
+                      peerProjectId: child.peerProjectId,
+                      createdAt: child.createdAt,
+                      peerCreatedAt: placement === "this" ? TEST_NOW : "1969-12-31T23:59:00.000Z",
+                    },
+                  },
+                  queuedSends: [legacyQueued],
+                }),
+              );
+              h.peer.threads.set(
+                manager,
+                makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingApprovals: true }),
+              );
+              yield* waitOutUnverified(bridge);
+              expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+              return Option.getOrThrow(yield* store.get(manager));
+            }),
+          );
+          expect(owner.resultReceipts).toEqual(
+            placement === "this"
+              ? [legacyId]
+              : [legacyId, `cp-push:remote-1:${assignment.messageId}:mini@${TEST_NOW}:unverified`],
+          );
+          expect(owner.queuedSends).toHaveLength(placement === "this" ? 1 : 2);
+          expect(h.pushes()).toEqual([]);
+        }),
+    );
+  }
 
   it.effect("holds an unverified notice while a Stop is in progress", () =>
     Effect.gen(function* () {
@@ -2826,23 +2954,29 @@ describe("RemoteAgentBridge machine health", () => {
   it.effect("separates a reachable machine from a held thread with conflicting identity", () =>
     Effect.gen(function* () {
       const h = harness();
-      yield* h.run(Effect.gen(function* () {
-        const bridge = yield* RemoteAgentBridge;
-        const store = yield* RemoteAgentStore;
-        const waitId = "remote-1:1796240311000";
-        yield* seed(h, {waitId, lastPhase:"stale",unreachableSince:TEST_NOW}, {createdAt:"1970-01-01T00:05:00.000Z"});
-        const before = Option.getOrThrow(yield* store.get("remote-1"));
-        expect(statusRemoteAgentOfflineAt(projectRemoteAgent(before))).not.toBeNull();
-        yield* bridge.pollOnce;
-        const after = Option.getOrThrow(yield* store.get("remote-1"));
-        expect(after.waitId).toBe(waitId);
-        expect(after.inFlight).toEqual(before.inFlight);
-        expect(after.lastPhase).toBe("stale");
-        expect(statusRemoteAgentOfflineAt(projectRemoteAgent(after))).toBeNull();
-        expect(statusRemoteAgentLabel(projectRemoteAgent(after))).toContain("needs verification");
-        expect(h.peer.commands).toEqual([]);
-        expect(h.pushes()).toHaveLength(0);
-      }));
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const waitId = "remote-1:1796240311000";
+          yield* seed(
+            h,
+            { waitId, lastPhase: "stale", unreachableSince: TEST_NOW },
+            { createdAt: "1970-01-01T00:05:00.000Z" },
+          );
+          const before = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(statusRemoteAgentOfflineAt(projectRemoteAgent(before))).not.toBeNull();
+          yield* bridge.pollOnce;
+          const after = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(after.waitId).toBe(waitId);
+          expect(after.inFlight).toEqual(before.inFlight);
+          expect(after.lastPhase).toBe("stale");
+          expect(statusRemoteAgentOfflineAt(projectRemoteAgent(after))).toBeNull();
+          expect(statusRemoteAgentLabel(projectRemoteAgent(after))).toContain("needs verification");
+          expect(h.peer.commands).toEqual([]);
+          expect(h.pushes()).toHaveLength(0);
+        }),
+      );
     }),
   );
 
@@ -3283,7 +3417,10 @@ it.layer(NodeServices.layer)("consumed manager receipts", (it) => {
         );
         let previous: SqlClient.SqlClient | undefined;
         const reopen = <A, E>(
-          body: (store: RemoteAgentStoreShape, h: ReturnType<typeof harness>) => Effect.Effect<A, E>,
+          body: (
+            store: RemoteAgentStoreShape,
+            h: ReturnType<typeof harness>,
+          ) => Effect.Effect<A, E>,
         ) =>
           Effect.gen(function* () {
             const store = yield* RemoteAgentStore;
@@ -3305,62 +3442,70 @@ it.layer(NodeServices.layer)("consumed manager receipts", (it) => {
           text: "Completed assignment.",
           createdAt: TEST_NOW,
         };
-        const pending = mode === "replacement"
-          ? { ...child, peerCreatedAt: "1970-01-01T00:00:01.000Z" }
-          : child;
+        const pending =
+          mode === "replacement" ? { ...child, peerCreatedAt: "1970-01-01T00:00:01.000Z" } : child;
         const consumed = yield* reopen((store, h) => {
           const view = makePeerThread(manager.threadId, { pinnedAt: TEST_NOW });
           h.peer.threads.set(view.id, view);
-          return h.run(Effect.gen(function* () {
-            yield* store.put(manager);
-            yield* store.put(child);
-            const engine = yield* OrchestrationEngineService;
-            // Lose the acknowledgement after admission but before the child is cleared.
-            const attempt = yield* Effect.forkChild(
-              queueManagerResult(store, { ...engine, dispatch: () => Effect.interrupt }, manager, delivery),
-            );
-            const exit = yield* Fiber.await(attempt);
-            expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
-            const queued = Option.getOrThrow(yield* store.get(manager.threadId));
-            expect(queued.queuedSends).toHaveLength(1);
-            const remote = yield* RemoteAgents;
-            yield* remote.startQueued(queued, view);
-            expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.turn.start"]);
-            const drained = Option.getOrThrow(yield* store.get(manager.threadId));
-            expect(drained.queuedSends).toEqual([]);
-            expect(drained.inFlight?.messageId).toBe(queued.queuedSends[0]?.messageId);
-            expect(drained.resultReceipts).toEqual([pushId]);
-            if (mode === "legacy") {
-              const { resultPlacements: _, ...legacy } = drained;
-              yield* store.put(legacy);
-              return legacy;
-            }
-            if (mode === "replacement") yield* store.put(pending);
-            return drained;
-          }));
+          return h.run(
+            Effect.gen(function* () {
+              yield* store.put(manager);
+              yield* store.put(child);
+              const engine = yield* OrchestrationEngineService;
+              // Lose the acknowledgement after admission but before the child is cleared.
+              const attempt = yield* Effect.forkChild(
+                queueManagerResult(
+                  store,
+                  { ...engine, dispatch: () => Effect.interrupt },
+                  manager,
+                  delivery,
+                ),
+              );
+              const exit = yield* Fiber.await(attempt);
+              expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+              const queued = Option.getOrThrow(yield* store.get(manager.threadId));
+              expect(queued.queuedSends).toHaveLength(1);
+              const remote = yield* RemoteAgents;
+              yield* remote.startQueued(queued, view);
+              expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.turn.start"]);
+              const drained = Option.getOrThrow(yield* store.get(manager.threadId));
+              expect(drained.queuedSends).toEqual([]);
+              expect(drained.inFlight?.messageId).toBe(queued.queuedSends[0]?.messageId);
+              expect(drained.resultReceipts).toEqual([pushId]);
+              if (mode === "legacy") {
+                const { resultPlacements: _, ...legacy } = drained;
+                yield* store.put(legacy);
+                return legacy;
+              }
+              if (mode === "replacement") yield* store.put(pending);
+              return drained;
+            }),
+          );
         });
         yield* reopen((store, h) => {
-          return h.run(Effect.gen(function* () {
-            const engine = yield* OrchestrationEngineService;
-            const saved = Option.getOrThrow(yield* store.get(manager.threadId));
-            expect(saved).toEqual(consumed);
-            const current = Option.getOrThrow(yield* store.get(child.threadId));
-            expect(current).toEqual(pending);
-            if (mode === "replacement") {
-              expect(yield* queueManagerResult(store, engine, saved, delivery)).toBe(false);
-            }
-            const accepted = yield* queueManagerResult(store, engine, saved, {
-              ...delivery,
-              linkedChild: current,
-            });
-            expect(accepted).toBe(mode === "same");
-            expect(h.appended.map((command) => command.commandId)).toEqual(
-              mode === "same" ? [pushId] : [],
-            );
-            expect(h.peer.commands).toEqual([]);
-            expect(Option.getOrThrow(yield* store.get(manager.threadId))).toEqual(consumed);
-            expect(Option.getOrThrow(yield* store.get(child.threadId))).toEqual(pending);
-          }));
+          return h.run(
+            Effect.gen(function* () {
+              const engine = yield* OrchestrationEngineService;
+              const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+              expect(saved).toEqual(consumed);
+              const current = Option.getOrThrow(yield* store.get(child.threadId));
+              expect(current).toEqual(pending);
+              if (mode === "replacement") {
+                expect(yield* queueManagerResult(store, engine, saved, delivery)).toBe(false);
+              }
+              const accepted = yield* queueManagerResult(store, engine, saved, {
+                ...delivery,
+                linkedChild: current,
+              });
+              expect(accepted).toBe(mode === "same");
+              expect(h.appended.map((command) => command.commandId)).toEqual(
+                mode === "same" ? [pushId] : [],
+              );
+              expect(h.peer.commands).toEqual([]);
+              expect(Option.getOrThrow(yield* store.get(manager.threadId))).toEqual(consumed);
+              expect(Option.getOrThrow(yield* store.get(child.threadId))).toEqual(pending);
+            }),
+          );
         });
       }),
     );

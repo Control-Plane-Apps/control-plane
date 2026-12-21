@@ -271,6 +271,64 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     );
   });
 
+  /**
+   * 0.0.135 and earlier synthesized `:unverified` and `:lost` notices under an
+   * id without placement. A crash after that append but before the record
+   * update leaves the request in flight. Reuse the old id only when a durable
+   * receipt proves the notice landed for this placement: the manager registry
+   * recorded it against this child placement, or the target thread's accepted
+   * append came from this agent after this placement began. Otherwise the new
+   * id appends, so an unproven old notice never counts as this result.
+   */
+  const legacyNoticeLanded = Effect.fn("RemoteAgentBridge.legacyNoticeLanded")(function* (
+    record: RemoteAgentRecord,
+    resolved: NonNullable<Effect.Success<ReturnType<typeof resolveRecipient>>>,
+    legacyId: string,
+  ) {
+    if (resolved.manager) {
+      const manager = Option.getOrNull(yield* store.get(resolved.manager.threadId));
+      const placement = manager?.resultPlacements?.[legacyId];
+      return (
+        manager?.resultReceipts?.includes(legacyId) === true &&
+        placement !== undefined &&
+        placement.threadId === record.threadId &&
+        placement.machineId === record.machineId &&
+        placement.peerProjectId === record.peerProjectId &&
+        placement.createdAt === record.createdAt &&
+        placement.peerCreatedAt === peerCreatedAt(record)
+      );
+    }
+    if (!sql) return false;
+    const rows = yield* sql<{ readonly sequence: number }>`
+      SELECT result_sequence AS sequence FROM orchestration_command_receipts
+      WHERE command_id = ${legacyId} AND status = 'accepted'
+    `.pipe(Effect.orElseSucceed(() => []));
+    const sequence = rows[0]?.sequence;
+    if (typeof sequence !== "number") return false;
+    const event = Option.getOrNull(
+      yield* engine.readEvents(sequence - 1, 1).pipe(
+        Stream.runHead,
+        Effect.orElseSucceed(() => Option.none()),
+      ),
+    );
+    if (
+      event?.type !== "thread.message-sent" ||
+      event.sequence !== sequence ||
+      event.commandId !== legacyId ||
+      event.payload.threadId !== resolved.target ||
+      event.payload.messageId !== legacyId ||
+      event.payload.role !== "user"
+    )
+      return false;
+    const source = event.payload.source;
+    return (
+      source?.kind === "agent" &&
+      source.threadId === record.threadId &&
+      !source.linkedResult &&
+      Date.parse(event.occurredAt) >= Date.parse(peerCreatedAt(record))
+    );
+  });
+
   const deliver = Effect.fn("RemoteAgentBridge.deliver")(function* (
     record: RemoteAgentRecord,
     request: NonNullable<RemoteAgentRecord["inFlight"]>,
@@ -286,9 +344,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     // placement, so its id carries the placement. A restart that replays the
     // same append can then acknowledge it instead of holding the queue forever.
     // The suffix stays last: callers recognize these ids by it.
-    const pushId = idSuffix
-      ? `${agentPushId(record.threadId, request.messageId)}:${record.machineId}@${peerCreatedAt(record)}${idSuffix}`
-      : agentPushId(record.threadId, request.messageId);
+    const legacyId = `${agentPushId(record.threadId, request.messageId)}${idSuffix}`;
+    const pushId =
+      idSuffix && !(yield* legacyNoticeLanded(record, resolved, legacyId))
+        ? `${agentPushId(record.threadId, request.messageId)}:${record.machineId}@${peerCreatedAt(record)}${idSuffix}`
+        : idSuffix
+          ? legacyId
+          : agentPushId(record.threadId, request.messageId);
     if (resolved.manager && !managerResultBlocked(resolved.manager, pushId)) {
       const title = `${record.title} (on ${record.machineLabel})`;
       return yield* queueManagerResult(store, engine, resolved.manager, {
