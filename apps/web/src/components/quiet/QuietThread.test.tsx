@@ -311,7 +311,7 @@ it("shows a pulse once alongside decisions during a conversation after reconnect
       />,
     );
   });
-  expect(renderer.root.findByType("p").children).toContain(pulse.text);
+  expect(renderer.root.findByType("ul").findByType("li").children).toContain(pulse.text);
   await act(() => renderer.root.findAllByType("li")[0]!.findByType("button").props.onClick());
   expect(openDecision).toHaveBeenCalledWith(first, current.decisions);
 });
@@ -332,7 +332,7 @@ it("replies to the selected publication after replay without exposing activity d
           projectId: "p",
           kind: "progress",
           updatedAt,
-          text: "Update " + n,
+          text: `• Desktop ${n} passed. Review starts next.\n• Mobile ${n} is blocked by a missing build.`,
         },
       ],
     };
@@ -365,6 +365,19 @@ it("replies to the selected publication after replay without exposing activity d
     );
   });
   expect(reply).not.toHaveBeenCalled();
+  expect(
+    renderer.root
+      .findAllByType("ul")
+      .map((list) => list.findAllByType("li").map((row) => row.children[0])),
+  ).toEqual(
+    [1, 2].map((n) => [
+      `Desktop ${n} passed. Review starts next.`,
+      `Mobile ${n} is blocked by a missing build.`,
+    ]),
+  );
+  expect(
+    renderer.root.findAllByType("button").filter((button) => button.children.includes("Reply")),
+  ).toHaveLength(2);
   expect(JSON.stringify(renderer.toJSON())).not.toMatch(/Detail [12]|Show details|Hide details/);
   for (const n of [2, 1]) {
     const button = renderer.root.findByProps({ "aria-label": "Reply to update " + n });

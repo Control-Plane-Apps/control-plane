@@ -562,3 +562,63 @@ it("drops old watchdog and clipped progress without hiding the decision", () => 
     expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
   }
 });
+
+it("keeps the original progress timestamp when a later snapshot only adds a decision", () => {
+  const item = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "one",
+    kind: "progress",
+    updatedAt: at,
+    text: "• Checks passed. Review is next.\n• Signing waits for a certificate.",
+  };
+  const next = "2026-12-22T04:00:00Z";
+  const updates = quietUpdates({
+    ...state,
+    revision: 3,
+    updatedAt: next,
+    history: [{ revision: 2, updatedAt: at, items: [item], decisions: [] }],
+    items: [{ ...item, updatedAt: next }],
+    decisions: [{ ...question, openedAt: next }],
+  });
+  expect(
+    updates.map((row) => [row.createdAt, row.snapshot.items.length, row.snapshot.decisions.length]),
+  ).toEqual([
+    [at, 1, 0],
+    [next, 0, 1],
+  ]);
+});
+
+it("only folds published rows and keeps overflow and actions across replay", () => {
+  const row = (id: string, kind: string, text: string) => ({
+    id,
+    kind,
+    text,
+    projectId: "one",
+    statusId: id,
+    updatedAt: at,
+  });
+  const pulse = row(
+    "agent:pulse",
+    "progress",
+    "• Checks passed. Review is next.\n• Signing is blocked.",
+  );
+  const review = {
+    ...row("review", "review", "Checks passed. Build 0.0.140. Review is next."),
+    updatedAt: "2026-12-17T01:00:00Z",
+  };
+  const blocked = row("blocked", "blocked", "Signing is blocked");
+  const overflow = row("overflow", "progress", "Device checks passed. Packaging is next.");
+  const action = row("action", "your-move", "Signing is blocked");
+  const link = { ...row("link", "hold", "Signing is blocked"), url: "https://example.com" };
+  const items = [review, blocked, overflow, action, link];
+  const updates = quietUpdates({
+    ...state,
+    revision: 3,
+    history: [{ revision: 2, updatedAt: at, items: [pulse, ...items], decisions: [] }],
+    items: structuredClone(items),
+    decisions: [question],
+  });
+  expect(updates.flatMap((u) => u.snapshot.items)).toEqual([pulse, overflow, action, link]);
+  expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
+});

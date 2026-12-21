@@ -298,12 +298,14 @@ export function quietMobileUpdates(state: QuietThreadState) {
   // The newest line points at the current decision version, so Answer matches its card.
   if (last && newest) rows[rows.length - 1] = { ...last, line: newest, decisions: state.decisions };
   const seen = new Set<string>();
+  let lastPublication: string | undefined;
   for (const version of snapshots) {
     for (const item of version.items) {
       if (!isCoordinatorPulse(item) || !visible(item)) continue;
       const id = "quiet:" + item.id + ":" + item.updatedAt;
-      if (seen.has(id)) continue;
+      if (seen.has(id) || item.text === lastPublication) continue;
       seen.add(id);
+      lastPublication = item.text;
       const line = quietLine({
         ...state,
         items: [item],

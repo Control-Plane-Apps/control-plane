@@ -1,4 +1,4 @@
-import { isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { groupedReplyLabel, isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { useIsFocused } from "@react-navigation/native";
 import {
   composerReplyLabel,
@@ -76,14 +76,16 @@ export function ComposerReplyBar(props: {
   const clear = useCallback(() => clearReplyContext(threadKey), [threadKey]);
   useHardwareKeyboardCommand(focused && empty ? "paletteDismiss" : NO_COMMANDS, clear);
   const title = useReplyTitle(reply.kind === "status" ? reply.tag : null);
-  const label = composerReplyLabel(
-    reply.kind === "quote" && isPulseReply(reply.quote)
-      ? reply.quote.text
-      : reply.kind === "status" && reply.tag.asking
-        ? reply.tag.title
-        : title,
-    reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
-  );
+  const label =
+    (reply.kind === "quote" ? groupedReplyLabel(reply.quote) : undefined) ??
+    composerReplyLabel(
+      reply.kind === "quote" && isPulseReply(reply.quote)
+        ? reply.quote.text
+        : reply.kind === "status" && reply.tag.asking
+          ? reply.tag.title
+          : title,
+      reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
+    );
   return (
     <ReplyBar
       label={label}

@@ -1,5 +1,6 @@
 import {
   isCoordinatorPulse,
+  progressBullets,
   type PulseSelection,
   visibleProgress,
 } from "@t3tools/client-runtime/state/coordinatorPulse";
@@ -123,6 +124,31 @@ function Revision({
         </>
       )}
       {items.map((item) => {
+        if (isCoordinatorPulse(item)) {
+          const bullets = progressBullets(item.text);
+          return (
+            <ul
+              key={item.id}
+              className="mt-3 list-disc space-y-1 ps-5 first:mt-0 marker:text-(--text-3)"
+            >
+              {bullets.map((line, index) => (
+                <li key={line}>
+                  {line}
+                  {reply && index === bullets.length - 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Reply to update ${snapshot.revision}`}
+                      className="ms-2 cursor-pointer text-xs text-(--text-2) hover:underline focus-visible:underline"
+                      onClick={() => reply({ item, revision: snapshot.revision })}
+                    >
+                      Reply
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          );
+        }
         const open = ownerAction?.(item);
         return (
           <p key={item.id} className="mt-3 first:mt-0">
@@ -141,16 +167,6 @@ function Revision({
             {item.text === "On hold" && projectName
               ? (item.projectTitle ?? projectName(item.projectId))
               : item.text}
-            {reply && isCoordinatorPulse(item) && (
-              <button
-                type="button"
-                aria-label={`Reply to update ${snapshot.revision}`}
-                className="ms-2 cursor-pointer text-xs text-(--text-2) hover:underline focus-visible:underline"
-                onClick={() => reply({ item, revision: snapshot.revision })}
-              >
-                Reply
-              </button>
-            )}
             {item.waitingOn && <> · {item.waitingOn}</>}
             {open && (
               <>

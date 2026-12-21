@@ -1,3 +1,8 @@
+import {
+  clearReplyContext,
+  readReplyContext,
+  setQuoteReply,
+} from "../features/threads/replyContextStore";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -3149,4 +3154,39 @@ it("never promotes a draft started before the first decision until explicitly sw
   expect(getComposerDraftSnapshot("before").quietRevision).toBe(0);
   switchQuietDraft("before", 8);
   expect(getComposerDraftSnapshot("before")).toMatchObject({ text: "yes to 1", quietRevision: 8 });
+});
+
+it("restores a grouped progress reply with its original draft after reload and cancels independently", () => {
+  const key = "env:owner";
+  const quote = {
+    messageId: "agent:pulse:4:2026-12-21T20:00:00Z:owner",
+    label: "coordinator update 4",
+    displayLabel: "Coordinator update 4",
+    text: "• Web passed. Review starts next.\n• Mobile waits for signing.",
+  };
+  setComposerDraftText(key, "Which build?", 4);
+  const file = {
+    type: "file" as const,
+    id: "notes",
+    name: "notes.txt",
+    mimeType: "text/plain",
+    sizeBytes: 10,
+    fileUri: "file:///notes.txt",
+  };
+  appendComposerDraftAttachments(key, [file], { appendReference: true });
+  setQuoteReply(key, quote);
+  const saved = getComposerDraftSnapshot(key);
+  const restored = decodePersistedComposerState(
+    JSON.parse(JSON.stringify({ schemaVersion: 1, drafts: { [key]: saved } })),
+  );
+  appAtomRegistry.set(composerDraftsAtom, restored.drafts);
+  setComposerDraftText(key, saved.text.replace("Which build?", "Which build passed?"), 6);
+  expect(readReplyContext(key)).toEqual({ kind: "quote", quote });
+  clearReplyContext(key);
+  expect(readReplyContext(key)).toBeNull();
+  expect(getComposerDraftSnapshot(key)).toMatchObject({
+    text: saved.text.replace("Which build?", "Which build passed?"),
+    attachments: [file],
+    quietRevision: 4,
+  });
 });
