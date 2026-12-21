@@ -1,0 +1,133 @@
+import * as DateTime from "effect/DateTime";
+import * as NodeSqlite from "node:sqlite";
+import { afterEach, expect, it } from "vite-plus/test";
+import { agentProgress, type AgentProgressRow } from "./agentProgress.ts";
+import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
+
+const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+const HOUR = 3_600_000;
+let now = HOUR;
+let db: NodeSqlite.DatabaseSync;
+function start(path = ":memory:") {
+  db = new NodeSqlite.DatabaseSync(path);
+  return new QuietThreadEngine(db, () => now);
+}
+afterEach(() => {
+  if (db?.isOpen) db.close();
+  now = HOUR;
+});
+
+const row = (threadId: string, patch: Partial<AgentProgressRow> = {}): AgentProgressRow => ({
+  threadId,
+  projectId: "p",
+  title: "Worker " + threadId,
+  session: "running",
+  lastError: null,
+  pendingInput: 0,
+  turnState: "running",
+  turnAt: iso(now),
+  plan: null,
+  planAt: null,
+  updatedAt: iso(now),
+  ...patch,
+});
+const plan = (done: number, total: number) =>
+  Array.from({ length: total }, (_, i) => ({
+    step: "Step " + (i + 1),
+    status: i < done ? "completed" : i === done ? "inProgress" : "pending",
+  }));
+const derive = (engine: QuietThreadEngine, rows: AgentProgressRow[]) =>
+  agentProgress(rows, new Set(engine.agents("c").map((i) => i.id)), now);
+
+it("says nothing for a running agent without a plan, and nothing for stale finishes", () => {
+  expect(agentProgress([row("a")], new Set(), now)).toEqual([]);
+  const old = row("b", { session: "ready", turnState: "completed", turnAt: iso(now - HOUR) });
+  expect(agentProgress([old], new Set(), now)).toEqual([]);
+  // Once shown, the row stays so its later changes are visible.
+  expect(agentProgress([old], new Set(["agent:b"]), now)).toMatchObject([{ kind: "done" }]);
+});
+
+it("reports input requests and failures before progress", () => {
+  const items = agentProgress(
+    [
+      row("a", { pendingInput: 1, plan: plan(1, 3), planAt: iso(now) }),
+      row("b", { session: "error", lastError: "Provider crashed\nstack" }),
+      row("c", { plan: plan(2, 5), planAt: iso(now) }),
+    ],
+    new Set(),
+    now,
+  );
+  expect(items.map((i) => [i.kind, i.text])).toEqual([
+    ["needs-input", "Worker a needs input"],
+    ["failed", "Worker b failed: Provider crashed"],
+    ["progress", "Worker c: 2 of 5 steps done, 3 left. Next: Step 3"],
+  ]);
+});
+
+it("publishes plan progress only at the five-minute check and never an empty update", () => {
+  const engine = start();
+  const rows = (done: number) => [row("a", { plan: plan(done, 4), planAt: iso(now) })];
+  expect(engine.sync("c", { agents: derive(engine, rows(1)) }).revision).toBe(0);
+  const deadline = now + AGENT_PROGRESS_INTERVAL_MS;
+  expect(engine.nextDeadline()).toBe(deadline);
+  now += 60_000;
+  // A later step does not push the check back.
+  engine.sync("c", { agents: derive(engine, rows(2)) });
+  expect(engine.nextDeadline()).toBe(deadline);
+  now = deadline;
+  const first = engine.sync("c", { agents: derive(engine, rows(2)) });
+  expect(first).toMatchObject({ revision: 1, items: [{ kind: "progress", updatedAt: iso(now) }] });
+  expect(first.alertIds).toEqual([]);
+  // Unchanged state at the next interval schedules and publishes nothing.
+  now += AGENT_PROGRESS_INTERVAL_MS;
+  const same = rows(2).map((r) => ({ ...r, planAt: first.items[0]!.updatedAt }));
+  expect(engine.sync("c", { agents: derive(engine, same) }).revision).toBe(1);
+  expect(engine.nextDeadline()).toBeNull();
+});
+
+it("coalesces agents finishing together into one update", () => {
+  const engine = start();
+  const done = (id: string) => row(id, { session: "ready", turnState: "completed" });
+  engine.sync("c", { agents: derive(engine, [done("a")]) });
+  const deadline = now + AGENT_FINISH_WINDOW_MS;
+  now += 5_000;
+  engine.sync("c", { agents: derive(engine, [done("a"), done("b")]) });
+  now += 5_000;
+  engine.sync("c", { agents: derive(engine, [done("a"), done("b"), done("d")]) });
+  expect(engine.nextDeadline()).toBe(deadline);
+  now = deadline;
+  expect(engine.due()).toEqual(["c"]);
+  const state = engine.sync("c", { agents: derive(engine, [done("a"), done("b"), done("d")]) });
+  expect(state.revision).toBe(1);
+  expect(new Set(state.items.map((i) => i.updatedAt))).toEqual(new Set([iso(deadline)]));
+});
+
+it("publishes failures and input requests at once and never replays them", () => {
+  const file = ":memory:";
+  let engine = start(file);
+  const failed = [row("a", { session: "error", lastError: "Lost the worktree" })];
+  expect(engine.sync("c", { agents: derive(engine, failed) }).revision).toBe(1);
+  // Reconnect, a requested recap and a repeated derivation keep one update.
+  expect(engine.sync("c", { agents: derive(engine, failed), reconnect: true }).revision).toBe(1);
+  expect(engine.sync("c", { agents: derive(engine, failed), requested: true }).revision).toBe(1);
+  const published = engine.read("c")!;
+  // A restored sidecar starts from what clients already saw.
+  db.close();
+  engine = start(file);
+  engine.reconcile("c", published, false);
+  expect(engine.sync("c", { agents: derive(engine, failed) }).revision).toBe(1);
+  const input = [row("a", { pendingInput: 1 })];
+  expect(engine.sync("c", { agents: derive(engine, input) })).toMatchObject({
+    revision: 2,
+    items: [{ kind: "needs-input" }],
+  });
+});
+
+it("lets a finished agent leave without publishing an empty revision", () => {
+  const engine = start();
+  const done = [row("a", { session: "error" })];
+  expect(engine.sync("c", { agents: derive(engine, done) }).revision).toBe(1);
+  now += HOUR;
+  expect(engine.sync("c", { agents: [] }).revision).toBe(1);
+  expect(engine.nextDeadline()).toBeNull();
+});

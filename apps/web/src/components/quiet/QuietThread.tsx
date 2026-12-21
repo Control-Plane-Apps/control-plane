@@ -34,9 +34,14 @@ function urgent(item: QuietRevision["items"][number]) {
       "your-move",
       "delayed",
       "failed",
+      "needs-input",
     ].includes(item.kind) || item.id.startsWith("handoff:")
   );
 }
+
+// Coordinator agent progress is the update itself. Never fold it behind
+// "Update ready".
+const agentProgress = (item: QuietRevision["items"][number]) => item.id.startsWith("agent:");
 
 function Revision({
   snapshot,
@@ -180,7 +185,7 @@ export function QuietThread(props: QuietProps & { snapshot?: QuietSnapshot }) {
     unread &&
     revealed !== state.revision &&
     !snapshot.decisions.length &&
-    !snapshot.items.some(urgent);
+    !snapshot.items.some((item) => urgent(item) || agentProgress(item));
   useEffect(() => {
     const element = content.current;
     if (
