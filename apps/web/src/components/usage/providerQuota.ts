@@ -1,4 +1,4 @@
-import type { ClaudeAccount, ServerProviderUsageLimits } from "@t3tools/contracts";
+import type { ClaudeAccount, ClaudePlanState, ServerProviderUsageLimits } from "@t3tools/contracts";
 import { limitsNotice, remainingPercent } from "@t3tools/shared/usageLimits";
 
 export function quotaWindows(limits?: ServerProviderUsageLimits) {
@@ -11,6 +11,40 @@ export function quotaWindows(limits?: ServerProviderUsageLimits) {
     reset: window.resetsAt,
     duration: window.windowDurationMins,
   }));
+}
+
+/**
+ * Every thread runs on one Claude account, so with two or more plans a limits
+ * view keeps only that account: its plan read, and any host or hub read signed
+ * in to the same email. A host's default login for another account, or one
+ * that reports no email, is dropped rather than shown as a second Claude card.
+ * Until supported plans load the choice is unknown, so Claude is left out
+ * instead of guessed. Other providers pass through.
+ */
+export function selectedClaudeLimitAccounts<
+  A extends { readonly key: string; readonly driver: string; readonly email?: string | undefined },
+>(
+  accounts: readonly A[],
+  plans: {
+    readonly supported: boolean;
+    readonly state?: ClaudePlanState | undefined;
+    readonly selectedAccountId: string | null;
+  },
+): readonly A[] {
+  if (!plans.supported) return accounts;
+  const state = plans.state;
+  if (state && state.accounts.length < 2) return accounts;
+  const planKey = state && `claudePlan:${state.instanceId}:${plans.selectedAccountId}`;
+  const email = state?.accounts
+    .find((account) => account.id === plans.selectedAccountId)
+    ?.email?.toLowerCase();
+  return accounts.filter(
+    (account) =>
+      account.driver !== "claudeAgent" ||
+      (planKey !== undefined &&
+        (account.key === planKey ||
+          (email !== undefined && account.email?.toLowerCase() === email))),
+  );
 }
 
 export function quotaLabel(

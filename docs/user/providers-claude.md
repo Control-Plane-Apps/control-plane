@@ -46,7 +46,7 @@ T3 Code uses the Claude configuration on the connected server.
 On servers that support plan selection, **Settings > Providers** can switch the
 account a single Claude instance uses. One choice applies everywhere: the
 Assistant, project coordinators, their agents, ordinary threads and schedules.
-The usage popover shows only the selected account; the others stay in the picker.
+The usage popover and Usage page show only the selected account; the others stay in the picker.
 Servers that kept separate Assistant and Projects accounts move both to the
 Projects account when they update.
 

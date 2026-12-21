@@ -510,12 +510,6 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           iconClassName="size-4 text-foreground/80"
         />
         {pool.planGroup ? `${label} · ${pool.planGroup.label}` : label}
-        {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
-          <span className="ms-auto text-xs font-normal text-muted-foreground">
-            {/* Every thread runs on the one selected plan. */}
-            In use
-          </span>
-        ) : null}
       </h2>
       {pool.driver === "antigravity" && pool.windows.length === 0 ? (
         <p className="text-xs text-muted-foreground">No Gemini limits reported.</p>
@@ -535,13 +529,19 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
 export function UsageLimitsPooled({
   presentations,
   planAccounts,
+  selectAccounts = (accounts) => accounts,
   now,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
   readonly planAccounts?: readonly LimitAccount[];
+  /** Narrows the pooled accounts, e.g. to the selected Claude plan. */
+  readonly selectAccounts?: (accounts: readonly LimitAccount[]) => readonly LimitAccount[];
   readonly now: number;
 }) {
-  const pools = collectLimitPools(collectLimitAccounts(presentations, planAccounts), now);
+  const pools = collectLimitPools(
+    selectAccounts(collectLimitAccounts(presentations, planAccounts)),
+    now,
+  );
   const notices = collectLimitNotices(presentations);
   return (
     <div className="grid gap-4 lg:grid-cols-2">

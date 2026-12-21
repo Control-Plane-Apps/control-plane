@@ -212,3 +212,49 @@ it("rings the selected plan when Claude has two plans", () => {
     remainingPct: 88,
   });
 });
+
+it("never shows the host's default Claude login for another account in the popover", () => {
+  const weekly = (usedPercent: number) => ({
+    checkedAt,
+    windows: [{ id: "week", kind: "weekly" as const, label: "Weekly", usedPercent }],
+  });
+  // The host CLI is signed in to Personal (2% used); every thread runs on Hometrace.
+  const claude = {
+    ...provider,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    auth: { status: "authenticated" as const, email: "me@example.com" },
+    usageLimits: weekly(2),
+  };
+  const state: ClaudePlanState = {
+    instanceId: claude.instanceId,
+    ownerEnvironmentId: EnvironmentId.make("local"),
+    machines: [],
+    accounts: [
+      {
+        id: "personal",
+        label: "Personal",
+        configDir: "",
+        signInState: "signedIn",
+        usageLimits: weekly(2),
+      },
+      {
+        id: "hometrace",
+        label: "Hometrace",
+        configDir: "w",
+        signInState: "signedIn",
+        usageLimits: weekly(98),
+      },
+    ],
+    assistant: { accountId: "hometrace", revision: 4 },
+    projects: { accountId: "hometrace", revision: 4 },
+  };
+  const readings = providerReadings(claude, { state, selectedAccountId: "hometrace" });
+  expect(readings).toHaveLength(1);
+  expect(readings[0]).toMatchObject({ identity: "Hometrace", windows: [{ remaining: 2 }] });
+  expect(meterCandidate(readings).windows).toEqual(readings[0]!.windows);
+  // While supported plans load, the host login is not shown in their place.
+  expect(
+    providerReadings(claude, { state: undefined, selectedAccountId: null, supported: true }),
+  ).toEqual([expect.objectContaining({ identity: "Checking account", windows: [] })]);
+});
