@@ -529,6 +529,14 @@ function EventRouter() {
   }, [serverConfig]);
 
   useEffect(() => {
+    if (
+      primaryEnvironment?.connection.phase !== "connected" ||
+      primaryEnvironment.environmentId !== serverConfig?.environment.environmentId
+    ) return;
+    return window.desktopUiUpdates?.onEvidenceProbe?.(desktopUiReceipts.evidenceReady);
+  }, [primaryEnvironment?.connection.phase, primaryEnvironment?.environmentId, serverConfig]);
+
+  useEffect(() => {
     desktopUiReceipts.authenticatedWelcome(
       serverWelcome?.environment.environmentId,
       serverConfig?.environment.environmentId,

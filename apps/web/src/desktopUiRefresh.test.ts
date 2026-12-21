@@ -104,10 +104,17 @@ describe("desktop refresh", () => {
     receipts.authenticatedWelcome("env", "env");
     expect(connected).toHaveBeenCalledOnce();
     expect(rendered).not.toHaveBeenCalled();
+    expect(receipts.evidenceReady()).toBe(false);
     expect(complete).not.toHaveBeenCalled();
     receipts.rendered();
     receipts.rendered();
     expect(complete).toHaveBeenCalledOnce();
+    expect(receipts.evidenceReady()).toBe(true);
+    const unmount = receipts.observeThread("loading", null);
+    expect(receipts.evidenceReady()).toBe(false);
+    unmount();
+    receipts.authenticatedWelcome(undefined, undefined);
+    expect(receipts.evidenceReady()).toBe(false);
   });
 
   it("unlocks and discards an unclaimed checkpoint when activation is rejected", async () => {

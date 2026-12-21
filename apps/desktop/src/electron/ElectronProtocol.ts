@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as Electron from "electron";
 
 import { openSignedUi, type DesktopUiConfig } from "../updates/DesktopUiSignature.ts";
+import { openUiEvidence } from "../updates/DesktopUiEvidence.ts";
 import { createUiWindows } from "../updates/DesktopUiWindow.ts";
 
 let uiWindows: ReturnType<typeof createUiWindows> | undefined;
@@ -298,12 +299,15 @@ export const make = Effect.gen(function* () {
           Effect.provideContext(context),
           Effect.catchCause(() => Effect.succeed(null)),
         ));
+      const evidence = loader && config && "assetDirectory" in input
+        ? yield* Effect.promise(() => openUiEvidence(config, input.assetDirectory, loader).catch(() => undefined))
+        : undefined;
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
       yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
-            uiWindows = loader ? createUiWindows(loader) : undefined;
+            uiWindows = loader ? createUiWindows(loader, evidence) : undefined;
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
                 return withContentSecurityPolicy(

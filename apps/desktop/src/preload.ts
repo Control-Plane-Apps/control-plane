@@ -460,12 +460,24 @@ if (
   window.location.protocol === "t3code:"
 ) {
   const uiTicket = new URL(window.location.href).searchParams.get("__uiTicket");
+  let evidenceReady: (() => boolean) | undefined;
   if (uiTicket) {
-    ipcRenderer.on(IpcChannels.UI_PROBE, (_event, nonce: string) => {
+    ipcRenderer.on(IpcChannels.UI_PROBE, (_event, nonce: string, kind?: string) => {
+      if (kind === "evidence") {
+        if (document.getElementById("root")?.childElementCount && evidenceReady?.() === true)
+          ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "evidence", nonce, 1);
+        return;
+      }
       ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "responsive", nonce);
     });
   }
   contextBridge.exposeInMainWorld("desktopUiUpdates", {
+    onEvidenceProbe: (ready: () => boolean) => {
+      evidenceReady = ready;
+      return () => {
+        if (evidenceReady === ready) evidenceReady = undefined;
+      };
+    },
     onStaged: (check: () => void) => {
       const listener = () => check();
       ipcRenderer.on(IpcChannels.UI_STAGED, listener);

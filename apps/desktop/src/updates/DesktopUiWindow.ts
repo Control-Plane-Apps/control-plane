@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
 import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE, UI_STAGED } from "../ipc/channels.ts";
+import type { DesktopUiEvidence } from "./DesktopUiEvidence.ts";
 import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 // A responsive renderer can still be stuck waiting for authentication.
@@ -30,9 +31,10 @@ function after(ms: number, callback: () => void): Cancel {
   };
 }
 
-export function createUiWindows(loader: UiLoader) {
+export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) {
   const attached = new Set<WebContents>();
   const tickets = new Map<string, string>();
+  const served = new Set<string>();
 
   function attach(contents: WebContents, home: string) {
     let offered: VerifiedUi | null = null;
@@ -47,6 +49,20 @@ export function createUiWindows(loader: UiLoader) {
     let probe: string | undefined;
     let cancelTrial = none;
     let cancelTimer = none;
+    let cancelEvidence = none;
+    let loaded = false;
+
+    function challengeBridge() {
+      if (!evidence || !loaded || !rendered || !connected || !ticket || contents.isDestroyed()) return;
+      if (active && !served.has(ticket)) return;
+      cancelEvidence();
+      cancelEvidence = after(2000, challengeBridge);
+      try {
+        contents.send(UI_PROBE, evidence.issue(contents, ticket, active), "evidence");
+      } catch {
+        evidence?.cancel(contents);
+      }
+    }
 
     function trusted(event: IpcMainEvent | IpcMainInvokeEvent) {
       return event.senderFrame === contents.mainFrame && contents.getURL().startsWith(home);
@@ -77,9 +93,13 @@ export function createUiWindows(loader: UiLoader) {
     }
 
     function clear() {
+      cancelEvidence();
+      evidence?.cancel(contents);
+      loaded = false;
       cancelTrial();
       trialState = undefined;
       endWait();
+      served.delete(ticket);
       tickets.delete(ticket);
       ticket = "";
       active = null;
@@ -100,12 +120,19 @@ export function createUiWindows(loader: UiLoader) {
         url.searchParams.set("__uiTicket", ticket);
         armRenderDeadline();
       }
-      if (!ui && recovering) {
+      if (!ui && evidence) {
+        ticket = NodeCrypto.randomUUID();
+        url.searchParams.set("__uiTicket", ticket);
+      } else if (!ui && recovering) {
         // A failed entry script might never have consumed the refresh checkpoint.
         url.searchParams.set("__uiTicket", NodeCrypto.randomUUID());
       }
       const expected = ticket;
-      void contents.loadURL(url.href).catch(() => {
+      void contents.loadURL(url.href).then(() => {
+        if (expected !== ticket || contents.isDestroyed()) return;
+        loaded = true;
+        challengeBridge();
+      }).catch(() => {
         if (expected === ticket) void fail();
       });
     }
@@ -116,7 +143,7 @@ export function createUiWindows(loader: UiLoader) {
       const location = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
       if (crash) recoveryLocation = location;
       clear();
-      await loader.quarantine(failed).catch(() => undefined);
+      if (failed !== evidence?.validation) await loader.quarantine(failed).catch(() => undefined);
       // Existing renderer crash recovery owns the reload after process loss.
       if (crash || contents.isDestroyed() || ticket) return;
       const previous = loader.current();
@@ -124,7 +151,7 @@ export function createUiWindows(loader: UiLoader) {
     }
 
     contents.ipc.handle(UI_CHECK, async (event) => {
-      if (!trusted(event)) return null;
+      if (!trusted(event) || evidence?.validation) return null;
       if (trialState === "recovering") return { recover: ticket };
       if (active && (!rendered || trialState === "pending")) return null;
       const expected = ticket;
@@ -172,8 +199,18 @@ export function createUiWindows(loader: UiLoader) {
       });
       return true;
     });
-    contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown) => {
-      if (!trusted(event) || !active || receipt !== ticket || (rendered && connected)) return;
+    contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown, bridge: unknown) => {
+      if (!trusted(event) || !ticket || receipt !== ticket) return;
+      if (phase === "evidence" && evidence) {
+        const expected = ticket;
+        const stillCurrent = () =>
+          loaded && rendered && connected && ticket === expected &&
+          !contents.isDestroyed() && contents.getURL().startsWith(home);
+        void evidence.respond(event, expected, nonce, bridge, stillCurrent).catch(() => undefined);
+        return;
+      }
+      if (rendered && connected) return;
+      if (!active && phase !== "rendered" && phase !== "connected") return;
       if (!rendered && !waiting && phase === "auth-wait") {
         cancelTimer();
         waiting = true;
@@ -201,7 +238,15 @@ export function createUiWindows(loader: UiLoader) {
         endWait();
         cancelTrial();
         trialState = undefined;
-        void loader.healthy(active).catch(() => undefined);
+        if (active && active !== evidence?.validation) void loader.healthy(active).catch(() => undefined);
+        challengeBridge();
+      }
+    });
+    contents.on("did-start-navigation", (event) => {
+      if (event.isMainFrame && !event.isSameDocument) {
+        cancelEvidence();
+        evidence?.cancel(contents);
+        loaded = false;
       }
     });
     contents.on("did-navigate-in-page", (_event, url, main) => {
@@ -211,6 +256,7 @@ export function createUiWindows(loader: UiLoader) {
       if (details.reason === "clean-exit") return;
       recoveryLocation = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
       if (active) void fail(true);
+      else clear();
     });
     attached.add(contents);
     contents.once("destroyed", () => {
@@ -218,7 +264,7 @@ export function createUiWindows(loader: UiLoader) {
       clear();
     });
     return () => {
-      navigate(loader.current(), recoveryLocation ?? home, !!recoveryLocation);
+      navigate(evidence?.validation ?? loader.current(), recoveryLocation ?? home, !!recoveryLocation);
       recoveryLocation = undefined;
     };
   }
@@ -242,6 +288,8 @@ export function createUiWindows(loader: UiLoader) {
       if (!revision && !url.pathname.startsWith("/__ui/")) return null;
       const file = asset?.[2] ?? "index.html";
       const bytes = revision ? await loader.asset(revision, file) : null;
+      if (evidence && ticket && !asset && bytes && tickets.get(ticket) === revision)
+        served.add(ticket);
       return { file, bytes };
     },
   };

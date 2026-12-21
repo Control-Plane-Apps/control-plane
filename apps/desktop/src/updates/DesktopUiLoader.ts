@@ -9,6 +9,7 @@ export interface VerifiedUi {
   readonly sequence: number;
   readonly compatible?: () => boolean;
   readonly directory: string;
+  readonly filesSha256?: string;
   readonly files: ReadonlyMap<string, string>;
 }
 
@@ -187,6 +188,9 @@ async function createUiLoader(
           previous: previous ? selection(previous) : null,
         };
       });
+    },
+    quarantined(revision: string, sequence: number) {
+      return failedRevisions.has(revision) && state.highest === sequence && state.active?.revision !== revision;
     },
     quarantine(ui: VerifiedUi) {
       failedRevisions.add(ui.revision);

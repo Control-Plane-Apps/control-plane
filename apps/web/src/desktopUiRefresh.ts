@@ -4,6 +4,7 @@ type UiTarget = string | { recover: string };
 declare global {
   interface Window {
     desktopUiUpdates?: {
+      onEvidenceProbe?(ready: () => boolean): () => void;
       onStaged?(check: () => void): () => void;
       check(): Promise<UiTarget | null>;
       activate(revision: UiTarget): Promise<boolean>;
@@ -189,6 +190,9 @@ export function createUiReceipts(
       return () => {
         if (selected === view) selected = null;
       };
+    },
+    evidenceReady() {
+      return rendered && connected && welcomed && (!selected || !!selected.detail);
     },
     ready() {
       return !selected || !!selected.detail;
