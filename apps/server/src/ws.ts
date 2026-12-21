@@ -1,3 +1,4 @@
+import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
 import { resolveClaudeHomePath } from "./provider/Drivers/ClaudeHome.ts";
@@ -1849,7 +1850,12 @@ const makeWsRpcLayer = (
                 // the tracker entry that cancel and the stage updates key on.
                 const fiber = yield* Effect.uninterruptible(
                   Effect.gen(function* () {
-                    const fiber = yield* Effect.forkDetach(settledBootstrapProgram);
+                    const release = serviceDrain()?.enter();
+                    const fiber = yield* Effect.forkDetach(
+                      release
+                        ? settledBootstrapProgram.pipe(Effect.ensuring(Effect.sync(release)))
+                        : settledBootstrapProgram,
+                    );
                     yield* worktreeSetupTracker.begin({
                       threadId,
                       branch: bootstrap?.prepareWorktree?.branch ?? null,
@@ -1939,7 +1945,12 @@ const makeWsRpcLayer = (
               );
 
         return startup
-          .enqueueCommand(dispatchEffect)
+          .enqueueCommand(
+            admit(
+              dispatchEffect,
+              () => new OrchestrationDispatchCommandError({ message: drainingMessage }),
+            ),
+          )
           .pipe(
             Effect.mapError((cause) =>
               toDispatchCommandError(cause, "Failed to dispatch orchestration command"),

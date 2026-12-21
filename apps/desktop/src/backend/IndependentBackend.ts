@@ -1,0 +1,311 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
+import * as Duration from "effect/Duration";
+import type { BackendInstanceSpec, DesktopBackendInstance } from "./DesktopBackendManager.ts";
+import { waitForHttpReady } from "./DesktopBackendManager.ts";
+
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
+import {
+  contact,
+  serviceRoot,
+  writerPresent,
+  type BackendIdentity,
+  type ServiceStatus,
+} from "@t3tools/shared/independentService";
+import type { DesktopBackendStartConfig } from "./DesktopBackendManager.ts";
+import { stageIndependentRuntime } from "./IndependentRuntime.ts";
+
+export interface ServiceLaunch {
+  root: string;
+  serverVersion?: () => string | null;
+  version: string;
+  // Retirement is stronger than a compatible desktop attachment. Require an
+  // audited source and target pair, including storage and writer compatibility.
+  upgradeFrom?: {
+    version: string;
+    executablePath: string;
+    entryPath: string;
+  };
+}
+
+export function independentLaunch(env: {
+  platform: string;
+  isPackaged: boolean;
+  isDevelopment: boolean;
+  baseDir: string;
+  appVersion: string;
+}): ServiceLaunch | undefined {
+  if (env.platform !== "darwin" || !env.isPackaged || env.isDevelopment) return;
+  const root = serviceRoot(env.baseDir);
+  // An updater relaunch need not inherit the original shell environment.
+  if (
+    process.env.CPLANE_DESKTOP_INDEPENDENT_SERVICE !== "1" &&
+    !(NodeFS.existsSync(NodePath.join(root, "key")) && writerPresent(root))
+  )
+    return;
+  return { root, version: env.appVersion };
+}
+
+export async function discoverOwner(root: string, timeout = 60000) {
+  const deadline = Date.now() + timeout;
+  while (writerPresent(root)) {
+    try {
+      const info = await contact(root);
+      if (info.ready) return info;
+    } catch (error) {
+      if (
+        !["ENOENT", "ECONNREFUSED", "ECONNRESET"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      )
+        throw error;
+    }
+    if (Date.now() > deadline)
+      throw Error("Desktop service holds the writer lock but is unavailable");
+    await NodeTimersPromises.setTimeout(100);
+  }
+  return undefined;
+}
+
+export async function verifiedServerVersion(root: string, owner: ServiceStatus | undefined) {
+  if (!owner?.ready) return null;
+  const current = await contact(root, "status", owner.lease).catch(() => undefined);
+  return current?.ready && current.generation === owner.generation && current.version === owner.version
+    ? current.version
+    : null;
+}
+
+function checkIdentity(expected: BackendIdentity, actual: ServiceStatus) {
+  if (
+    expected.port !== actual.port ||
+    expected.host !== actual.host ||
+    expected.appId !== actual.appId ||
+    expected.tailscaleServeEnabled !== actual.tailscaleServeEnabled ||
+    expected.tailscaleServePort !== actual.tailscaleServePort
+  )
+    throw Error("Running service configuration differs. Refusing to start another writer.");
+}
+
+class CandidateExited extends Error {}
+
+export async function launchStaged(
+  config: DesktopBackendStartConfig,
+  launch: ServiceLaunch,
+  runtime: Awaited<ReturnType<typeof stageIndependentRuntime>>,
+) {
+  const { desktopTelemetryFd, desktopTelemetryControlFd, resourceMonitorPath, ...bootstrap } =
+    config.bootstrap;
+  const child = NodeChildProcess.spawn(
+    runtime.executablePath,
+    [runtime.entryPath, "--bootstrap-fd", "3"],
+    {
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore", "pipe"],
+      cwd: config.cwd,
+      env: {
+        ...(config.extendEnv ? process.env : {}),
+        ...config.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        CPLANE_DESKTOP_INDEPENDENT_SERVICE: undefined,
+        CPLANE_DESKTOP_WRITER_ROOT: bootstrap.t3Home,
+        CPLANE_INDEPENDENT_AGENT_SERVICE: "1",
+        CPLANE_DESKTOP_RUNTIME_VERSION: launch.version,
+      },
+    },
+  );
+  let failed = false;
+  child.on("error", () => {
+    failed = true;
+  });
+  const fd = child.stdio[3];
+  if (!fd || !("end" in fd)) throw Error("Missing private bootstrap descriptor");
+  fd.on("error", () => {
+    failed = true;
+  });
+  fd.end(
+    JSON.stringify({
+      ...bootstrap,
+      ...(resourceMonitorPath
+        ? {
+            resourceMonitorPath: NodePath.join(
+              runtime.resourcesPath,
+              "resource-monitor",
+              "t3-resource-monitor",
+            ),
+          }
+        : {}),
+    }) + "\n",
+  );
+  child.unref();
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    await NodeTimersPromises.setTimeout(100);
+    const owner = await discoverOwner(launch.root, Math.max(0, deadline - Date.now()));
+    if (owner) return owner;
+    if (child.exitCode !== null || child.signalCode !== null || (failed && !child.pid))
+      throw new CandidateExited("Desktop service exited before readiness");
+    if (failed) break;
+  }
+  throw Error("Private desktop service did not become ready");
+}
+
+export async function connectIndependent(config: DesktopBackendStartConfig, launch: ServiceLaunch) {
+  const { root, version } = launch;
+  const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
+  let current = await discoverOwner(root);
+  if (current) checkIdentity(expected, current);
+  const stage = () =>
+    stageIndependentRuntime({
+      root,
+      version,
+      executablePath: config.executablePath,
+      entryPath: config.entryPath,
+    });
+  if (!current) {
+    current = await launchStaged(config, launch, await stage());
+    checkIdentity(expected, current);
+  }
+  let session = await contact(root, "attach");
+  if (session.generation !== current.generation) throw Error("Service changed during attachment");
+  // Desktop updates never request a service upgrade by default. An explicitly
+  // requested compatible upgrade can retire the old owner only behind its barrier.
+  const previous = launch.upgradeFrom;
+  if (previous && previous.version === current.version && current.version !== version && session.lease) {
+    const rollback = await stageIndependentRuntime({ root, ...previous });
+    const staged = await stage();
+    const retirement = await contact(root, "retire", session.lease);
+    if (retirement.result === "stopping") {
+      await waitForRelease(root, current.generation);
+      const next = await launchStaged(config, launch, staged).catch(async (error) => {
+        // A timeout or a lost acknowledgement is ambiguous. Only a proven
+        // exit with a free writer lock permits the audited previous runtime.
+        if (!(error instanceof CandidateExited) || writerPresent(root)) throw error;
+        const restored = await launchStaged(config, { root, version: previous.version }, rollback);
+        checkIdentity(expected, restored);
+        if (restored.version !== previous.version) throw Error("Unverified rollback owner");
+        return restored;
+      });
+      checkIdentity(expected, next);
+      session = await contact(root, "attach");
+      if (session.generation !== next.generation || session.version !== next.version)
+        throw Error("Unexpected service generation");
+    }
+  }
+  checkIdentity(expected, session);
+  if (!session.credential || !session.lease) throw Error("Service did not issue a desktop lease");
+  return { ...session, credential: session.credential, lease: session.lease };
+}
+
+async function waitForRelease(root: string, generation: string) {
+  const deadline = Date.now() + 15000;
+  while (writerPresent(root)) {
+    if (Date.now() > deadline) throw Error("Previous service has not released ownership");
+    const owner = await contact(root).catch(() => undefined);
+    if (owner && owner.generation !== generation) throw Error("Another service won ownership");
+    await NodeTimersPromises.setTimeout(100);
+  }
+}
+
+export const makeIndependentInstance = Effect.fn("desktop.independent.instance")(function* (
+  spec: BackendInstanceSpec,
+  launch: ServiceLaunch,
+) {
+  const mutex = yield* Semaphore.make(1);
+  let updating = false;
+  // A replacement owner rotates the private key before it starts listening.
+  // Bind the synchronous protocol check to that exact authenticated generation.
+  let key: NodeFS.Stats | undefined;
+  const keyPath = NodePath.join(launch.root, "key");
+  launch.serverVersion = () => {
+    if (!current || !key) return null;
+    try {
+      const latest = NodeFS.lstatSync(keyPath);
+      return latest.dev === key.dev && latest.ino === key.ino && latest.ctimeMs === key.ctimeMs &&
+        writerPresent(launch.root) ? current.session.version : null;
+    } catch {
+      return null;
+    }
+  };
+  let current:
+    | { config: DesktopBackendStartConfig; session: Awaited<ReturnType<typeof connectIndependent>> }
+    | undefined;
+  const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
+  const start = mutex.withPermits(1)(
+    Effect.gen(function* () {
+      updating = false;
+      if (current) return;
+      const config = yield* spec.configResolve.pipe(Effect.orDie);
+      const session = yield* Effect.promise(() => connectIndependent(config, launch));
+      const attached = {
+        ...config,
+        bootstrap: { ...config.bootstrap, desktopBootstrapToken: session.credential },
+      };
+      yield* waitForHttpReady({ ...config, timeout: Duration.minutes(1) }).pipe(
+        Effect.provide(ready),
+        Effect.orDie,
+      );
+      key = NodeFS.lstatSync(keyPath);
+      if (!(yield* Effect.promise(() => verifiedServerVersion(launch.root, session))))
+        return yield* Effect.die(Error("Service changed during startup"));
+      current = { config: attached, session };
+      yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
+    }),
+  );
+  const prepareForUpdate = mutex.withPermits(1)(
+    Effect.gen(function* () {
+      if (!current) return yield* Effect.die(Error("No attached desktop service"));
+      const { session } = current;
+      const status = yield* Effect.promise(() => contact(launch.root, "status", session.lease));
+      if (!status.ready || status.generation !== session.generation)
+        return yield* Effect.die(Error("Cannot update without a verified running service"));
+      updating = true;
+    }),
+  );
+  const stop = (options?: {
+    readonly preserveOwner?: boolean;
+    readonly timeout?: Duration.Duration;
+  }) =>
+    mutex.withPermits(1)(
+      Effect.gen(function* () {
+        const active = current;
+        if (!active) return;
+        current = undefined;
+        if (!updating && !options?.preserveOwner) {
+          // Never signal a PID from disk. Only the most recent attachment's
+          // private lease may request intentional shutdown.
+          yield* Effect.tryPromise(() => contact(launch.root, "quit", active.session.lease)).pipe(
+            Effect.catch(() => Effect.logWarning("Independent service did not confirm quit")),
+          );
+        }
+        yield* spec.onShutdown?.() ?? Effect.void;
+      }),
+    );
+  // Only an explicit stop owns quit. A startup failure or unexpected scope
+  // exit in the replacement desktop must leave a healthy owner available.
+  yield* Effect.addFinalizer(() => stop({ preserveOwner: true }));
+  return {
+    id: spec.id,
+    label: spec.label,
+    start,
+    stop,
+    prepareForUpdate,
+    cancelUpdate: mutex.withPermits(1)(
+      Effect.sync(() => {
+        updating = false;
+      }),
+    ),
+    currentConfig: Effect.sync(() => Option.fromNullishOr(current?.config)),
+    snapshot: Effect.sync(() => ({
+      desiredRunning: !!current,
+      ready: !!current,
+      activePid: Option.fromNullishOr(current?.session.pid),
+      restartAttempt: 0,
+      restartScheduled: false,
+    })),
+    waitForReady: () => Effect.sync(() => !!current),
+  } satisfies DesktopBackendInstance;
+});

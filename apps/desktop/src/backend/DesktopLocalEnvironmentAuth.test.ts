@@ -30,8 +30,9 @@ const config = {
 };
 
 describe("DesktopLocalEnvironmentAuth", () => {
-  it.effect("exchanges the desktop bootstrap credential only once", () =>
+  it.effect("exchanges once per attached desktop credential", () =>
     Effect.gen(function* () {
+      const attached = yield* Ref.make(config);
       const requestCount = yield* Ref.make(0);
       const httpClientLayer = Layer.succeed(
         HttpClient.HttpClient,
@@ -60,7 +61,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
           {
             id: PRIMARY_LOCAL_ENVIRONMENT_ID,
             label: Effect.succeed("Windows"),
-            currentConfig: Effect.succeed(Option.some(config)),
+            currentConfig: Ref.get(attached).pipe(Effect.map(Option.some)),
           },
         ]),
       } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
@@ -70,12 +71,19 @@ describe("DesktopLocalEnvironmentAuth", () => {
 
       const [first, second] = yield* Effect.gen(function* () {
         const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
-        return yield* Effect.all([auth.getBearerToken, auth.getBearerToken]);
+        const tokens = yield* Effect.all([auth.getBearerToken, auth.getBearerToken]);
+        assert.strictEqual(yield* Ref.get(requestCount), 1);
+        yield* Ref.set(attached, {
+          ...config,
+          bootstrap: { ...config.bootstrap, desktopBootstrapToken: "replacement" },
+        });
+        yield* auth.getBearerToken;
+        return tokens;
       }).pipe(Effect.provide(testLayer));
 
       assert.strictEqual(first, "desktop-bearer-token");
       assert.strictEqual(second, "desktop-bearer-token");
-      assert.strictEqual(yield* Ref.get(requestCount), 1);
+      assert.strictEqual(yield* Ref.get(requestCount), 2);
     }),
   );
 });

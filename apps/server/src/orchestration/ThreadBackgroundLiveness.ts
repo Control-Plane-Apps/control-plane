@@ -44,6 +44,7 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
 export class ThreadBackgroundLivenessService extends Context.Service<
   ThreadBackgroundLivenessService,
   {
+    readonly hasLiveWork: () => boolean;
     /**
      * Feed one task lifecycle transition. taskType may be absent on
      * synthesized rows (workflow members, Codex children) — those count as
@@ -102,6 +103,7 @@ export function make(): ThreadBackgroundLivenessService["Service"] {
   };
 
   return {
+    hasLiveWork: () => stateByThreadId.size > 0,
     recordTaskLiveness: (input) => {
       const taskType = input.taskType;
       if (taskType !== undefined && INERT_TASK_TYPES.has(taskType)) {

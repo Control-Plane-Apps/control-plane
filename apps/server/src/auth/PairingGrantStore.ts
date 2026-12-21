@@ -310,20 +310,37 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.asVoid);
 
   if (config.desktopBootstrapToken) {
-    const now = yield* DateTime.now;
-    yield* seedGrant(config.desktopBootstrapToken, {
-      method: "desktop-bootstrap",
-      scopes: AuthAdministrativeScopes,
-      subject: "desktop-bootstrap",
-      expiresAt: DateTime.add(now, {
-        milliseconds: Duration.toMillis(DESKTOP_BOOTSTRAP_TTL_HOURS),
-      }),
-      // Unbounded uses so the renderer can re-exchange the seed for a
-      // fresh bearer session after a page reload (or after the prior
-      // bearer expires). The seed itself stays inside the desktop
-      // process and the rendered page, both of which the user already
-      // implicitly trusts.
-      remainingUses: "unbounded",
+    const desktopGrant = (token: string) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        yield* seedGrant(token, {
+          method: "desktop-bootstrap",
+          scopes: AuthAdministrativeScopes,
+          subject: "desktop-bootstrap",
+          expiresAt: DateTime.add(now, {
+            milliseconds: Duration.toMillis(DESKTOP_BOOTSTRAP_TTL_HOURS),
+          }),
+          // Unbounded uses so the renderer can re-exchange the seed for a
+          // fresh bearer session after a page reload (or after the prior
+          // bearer expires). The seed itself stays inside the desktop
+          // process and the rendered page, both of which the user already
+          // implicitly trusts.
+          remainingUses: "unbounded",
+        });
+      });
+    yield* desktopGrant(config.desktopBootstrapToken);
+    // The private service channel authenticates each new Electron process.
+    // Retire the previous bootstrap seed without revoking established sessions.
+    let previous = config.desktopBootstrapToken;
+    config.registerDesktopGrant?.((token) => {
+      Effect.runSync(
+        Ref.update(seededGrantsRef, (current) => {
+          const next = new Map(current);
+          next.delete(previous);
+          return next;
+        }).pipe(Effect.andThen(desktopGrant(token))),
+      );
+      previous = token;
     });
   }
 

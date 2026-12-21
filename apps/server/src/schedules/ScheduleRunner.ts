@@ -191,6 +191,7 @@ export class ScheduleRunner extends Context.Service<
       scheduleId: string,
     ) => Effect.Effect<SchedulesRunResult, ScheduleUnavailableError>;
     /** Runs waiting for a busy target, per schedule id. */
+    readonly hasHeldRuns?: () => boolean;
     readonly holds: (
       projectId: ProjectId,
     ) => Effect.Effect<Readonly<Record<string, { readonly since: string }>>>;
@@ -817,6 +818,7 @@ export const make = Effect.gen(function* () {
     start,
     requestFire,
     runNow,
+    hasHeldRuns: () => holds.size > 0,
     holds: heldRuns,
     drain,
   } satisfies ScheduleRunner["Service"];

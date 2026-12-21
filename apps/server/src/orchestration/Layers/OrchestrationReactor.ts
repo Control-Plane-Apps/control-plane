@@ -63,6 +63,23 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
 
   return {
     start,
+    drain: (sequence: number) =>
+      Effect.gen(function* () {
+        yield* providerCommandReactor.drain;
+        yield* providerRuntimeIngestion.drain;
+        yield* checkpointReactor.drain;
+        yield* agentCompletionReactor.drain;
+        yield* statusDeadlineReactor.drain;
+        yield* scheduleHost.drain;
+        yield* scheduleRunner.drain;
+        yield* threadDeletionReactor.drainThrough(sequence);
+        yield* threadSettlementReactor.drain;
+        yield* threadPullRequestReactor.drain;
+        yield* pullRequestSyncReactor.drain;
+        yield* storageCleanup.drain;
+        yield* pushNotifier.drain;
+        return scheduleRunner.hasHeldRuns?.() === false;
+      }),
   } satisfies OrchestrationReactorShape;
 });
 

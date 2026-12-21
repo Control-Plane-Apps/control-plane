@@ -1,5 +1,6 @@
 import { managerPhases } from "../managerPhases.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
+import { commands, forkTracked } from "../../serviceDrain.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
   EnvironmentId,
@@ -2298,7 +2299,7 @@ const make = Effect.gen(function* () {
         branch: thread.branch,
         worktreePath: thread.worktreePath,
         ...generationInput,
-      }).pipe(Effect.forkScoped);
+      }).pipe(forkTracked);
 
       if (
         thread.titleState?.source !== "manual" &&
@@ -2310,7 +2311,7 @@ const make = Effect.gen(function* () {
           expectedTitle: thread.title,
           expectedVersion: thread.titleState?.version ?? null,
           ...generationInput,
-        }).pipe(Effect.forkScoped);
+        }).pipe(forkTracked);
       }
     }
 
@@ -2417,7 +2418,7 @@ const make = Effect.gen(function* () {
             ),
           ),
         ),
-        Effect.forkScoped,
+        forkTracked,
       );
       return;
     }
@@ -2735,7 +2736,7 @@ const make = Effect.gen(function* () {
     if (resumed && event.commandId !== null) resumedTurnStarts.delete(event.commandId);
     yield* send.pipe(
       Effect.ensuring(resumed ? Deferred.succeed(resumed.sent, undefined) : Effect.void),
-      Effect.forkScoped,
+      forkTracked,
     );
   });
 
@@ -3158,7 +3159,8 @@ const make = Effect.gen(function* () {
         event.type === "thread.session-stop-requested" ||
         event.type === "thread.settled"
       ) {
-        return yield* worker.enqueue(event);
+        yield* worker.enqueue(event);
+        commands.received(event);
       }
     });
 

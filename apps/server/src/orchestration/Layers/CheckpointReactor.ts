@@ -1,3 +1,4 @@
+import { checkpoints } from "../../serviceDrain.ts";
 import {
   CommandId,
   type CheckpointRef,
@@ -1100,7 +1101,9 @@ const make = Effect.gen(function* () {
         ) {
           return Effect.void;
         }
-        return worker.enqueue({ source: "domain", event });
+        return worker
+          .enqueue({ source: "domain", event })
+          .pipe(Effect.tap(() => Effect.sync(() => checkpoints.received(event))));
       }),
     );
 
@@ -1114,7 +1117,9 @@ const make = Effect.gen(function* () {
         ) {
           return Effect.void;
         }
-        return worker.enqueue({ source: "runtime", event });
+        return worker
+          .enqueue({ source: "runtime", event })
+          .pipe(Effect.tap(() => Effect.sync(() => checkpoints.received(event))));
       }),
     );
   });

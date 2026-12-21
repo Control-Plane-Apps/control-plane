@@ -1,3 +1,6 @@
+import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
+import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
+import { drainEnabled, installDrain, linkedQueueIdle, persistedIdle } from "./serviceDrain.ts";
 import {
   CommandId,
   EventId,
@@ -924,6 +927,27 @@ export const make = (options?: StartupOptions) =>
     const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
 
     const commandGate = yield* makeCommandGate;
+    if (drainEnabled(serverConfig)) {
+      const sql = yield* SqlClient.SqlClient;
+      const providers = yield* ProviderService.ProviderService;
+      const background = yield* ThreadBackgroundLivenessService;
+      const registry = yield* Effect.serviceOption(RemoteAgentStore);
+      const engine = yield* OrchestrationEngine.OrchestrationEngineService;
+      yield* installDrain(
+        Effect.gen(function* () {
+          yield* commandGate.awaitCommandReady;
+          if (Option.isNone(registry) || !linkedQueueIdle(yield* registry.value.listForMove)) return false;
+          if (!providers.idleForDrain || !orchestrationReactor.drain) return false;
+          if (!(yield* providers.idleForDrain)) return false;
+          if (
+            !(yield* orchestrationReactor.drain(yield* engine.latestSequence)) ||
+            background.hasLiveWork()
+          )
+            return false;
+          return (yield* persistedIdle(sql)) && (yield* providers.idleForDrain);
+        }),
+      );
+    }
     const httpListening = yield* Deferred.make<void>();
     const reactorScope = yield* Scope.make("sequential");
 

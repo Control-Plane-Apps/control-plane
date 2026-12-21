@@ -1,3 +1,5 @@
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { ownDesktopService } from "../desktopService.ts";
 import * as NodeOS from "node:os";
 
 import { isLegacyDefaultHome, writeOwnerMarker } from "@t3tools/shared/home";
@@ -32,7 +34,9 @@ export const runServerCommand = (
 ) =>
   Effect.gen(function* () {
     const logLevel = yield* GlobalFlag.LogLevel;
-    const config = yield* resolveServerConfig(flags, logLevel, options);
+    const resolved = yield* resolveServerConfig(flags, logLevel, options);
+    const platform = yield* HostProcessPlatform;
+    const config = yield* Effect.promise(() => ownDesktopService(resolved, platform));
     yield* markDefaultHomeOwner(config, NodeOS.homedir());
     return yield* runServer.pipe(Effect.provideService(ServerConfig, config));
   });

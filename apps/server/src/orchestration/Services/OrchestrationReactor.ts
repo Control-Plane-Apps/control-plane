@@ -20,6 +20,7 @@ export interface OrchestrationReactorShape {
    * The returned effect must be run in a scope so all worker fibers can be
    * finalized on shutdown.
    */
+  readonly drain?: (sequence: number) => Effect.Effect<boolean>;
   readonly start: () => Effect.Effect<void, never, Scope.Scope>;
 }
 

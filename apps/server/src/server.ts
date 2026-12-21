@@ -699,6 +699,7 @@ const makeServerLayer = Layer.unwrap(
         yield* HttpServer.HttpServer;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
+        config.markDesktopServiceReady?.();
       }),
     );
     const runtimeStateLayer = Layer.effectDiscard(

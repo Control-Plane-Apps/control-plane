@@ -19,6 +19,8 @@ import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
+const encodeAnnotations = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 describe("DesktopUpdates", () => {
   it("preserves complete causes for update poller and event failures", () => {
     const cause = Cause.combine(
@@ -491,9 +493,7 @@ describe("DesktopUpdates", () => {
           loggedAnnotation.cause,
           "Error [ERR_UPDATER_CHANNEL_FILE_NOT_FOUND]: 404 Not Found",
         );
-        const serializedAnnotations = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
-          loggedAnnotations,
-        );
+        const serializedAnnotations = yield* encodeAnnotations(loggedAnnotations);
         assert.notInclude(serializedAnnotations, "secret");
         const state = yield* updates.getState;
         assert.equal(state.message, "Desktop updater background operation reported an error.");
@@ -635,6 +635,138 @@ describe("DesktopUpdates", () => {
         assert.isTrue(result.accepted);
         assert.isFalse(yield* Ref.get(desktopState.quitting));
         assert.deepEqual(harness.installSteps, ["quitAndInstall", "startBackend"]);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  for (const ready of [false, true]) {
+    it.effect(
+      ready
+        ? "retains the service and releases sends after installer failure"
+        : "defers an update with a pending message",
+      () => {
+        const harness = makeHarness({
+          independentReady: ready,
+          stopBackend: Effect.die(Error("Unexpected stop")),
+          quitAndInstall: Effect.fail(
+            new ElectronUpdater.ElectronUpdaterQuitAndInstallError({
+              channel: "latest",
+              isSilent: true,
+              isForceRunAfter: true,
+              cause: Error("installer refused"),
+            }),
+          ),
+        });
+        return Effect.scoped(
+          Effect.gen(function* () {
+            const state = yield* DesktopState.DesktopState;
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            harness.emit("update-downloaded", { version: "1.2.4" });
+            yield* flushCallbacks;
+            const result = yield* updates.install;
+            assert.equal(result.accepted, ready);
+            assert.isFalse(yield* Ref.get(state.quitting));
+            assert.deepEqual(
+              harness.installSteps,
+              ready
+                ? ["reserve", "detach", "commit", "quitAndInstall", "release", "startBackend"]
+                : ["reserve", "release"],
+            );
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+      },
+    );
+  }
+
+  for (const phase of ["reserve", "commit"] as const) {
+    it.effect("retries a local install automatically after busy " + phase, () => {
+      let busy = true;
+      const harness = makeHarness({
+        independentReady: true,
+        barrier: async (action) => (busy && action === phase ? "busy" : true),
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+          assert.isFalse((yield* updates.install).accepted);
+          assert.isFalse(yield* updates.isInstallActive);
+          assert.equal(harness.quitAndInstalls(), 0);
+          busy = false;
+          yield* TestClock.adjust("2 seconds");
+          yield* flushCallbacks;
+          assert.equal(harness.quitAndInstalls(), 1);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    });
+    it.effect(
+      "releases late " +
+        phase +
+        " after timeout or interruption without unlocking the next attempt",
+      () => {
+        const reply = Promise.withResolvers<boolean>();
+        const started = Deferred.makeUnsafe<void>();
+        let wait = true;
+        const calls: string[] = [];
+        const harness = makeHarness({
+          independentReady: true,
+          barrier: async (action, code) => {
+            calls.push(code);
+            if (wait && action === phase) {
+              Deferred.doneUnsafe(started, Effect.void);
+              return reply.promise;
+            }
+            return true;
+          },
+        });
+        return Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            harness.emit("update-downloaded", { version: "1.2.4" });
+            yield* flushCallbacks;
+            const installing = yield* Effect.forkChild(updates.install);
+            yield* Deferred.await(started);
+            if (phase === "reserve") {
+              yield* TestClock.adjust("2 seconds");
+              assert.isFalse((yield* Fiber.join(installing)).accepted);
+            } else yield* Fiber.interrupt(installing);
+            assert.isFalse(yield* updates.isInstallActive);
+            assert.isTrue(calls.at(-1)?.endsWith("release(1)"));
+            wait = false;
+            assert.isTrue((yield* updates.install).accepted);
+            reply.resolve(true);
+            yield* flushCallbacks;
+            assert.equal(calls.filter((c) => c.endsWith("release(1)")).length, 2);
+            assert.isFalse(calls.some((c) => c.endsWith("release(2)")));
+            assert.equal(harness.quitAndInstalls(), 1);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+      },
+    );
+  }
+
+  it.effect("does not transfer a deferred install to a different download", () => {
+    let busy = true;
+    const harness = makeHarness({
+      independentReady: true,
+      barrier: async (action) => (busy && action === "reserve" ? "busy" : true),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        assert.isFalse((yield* updates.install).accepted);
+        busy = false;
+        harness.emit("update-downloaded", { version: "1.2.5" });
+        yield* flushCallbacks;
+        yield* TestClock.adjust("3 seconds");
+        assert.equal(harness.quitAndInstalls(), 0);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });

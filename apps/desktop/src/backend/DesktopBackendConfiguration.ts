@@ -13,6 +13,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
+import { independentLaunch, type ServiceLaunch } from "./IndependentBackend.ts";
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
@@ -41,6 +42,7 @@ export class DesktopBackendConfiguration extends Context.Service<
     // primary's port/host/exposure from DesktopServerExposure. Can fail
     // with PlatformError because bootstrap token generation now uses
     // crypto.randomBytes under the hood (post Effect 4 migration).
+    readonly independent?: ServiceLaunch | undefined;
     readonly resolvePrimary: Effect.Effect<
       DesktopBackendManager.DesktopBackendStartConfig,
       PlatformError.PlatformError
@@ -540,6 +542,12 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ...(process.env.UV_THREADPOOL_SIZE === undefined
           ? { UV_THREADPOOL_SIZE: "16", CPLANE_LAUNCHER_UV_THREADPOOL_SIZE: "1" }
           : {}),
+        CPLANE_INDEPENDENT_AGENT_SERVICE: undefined,
+        CPLANE_DESKTOP_RUNTIME_VERSION: undefined,
+        CPLANE_DESKTOP_WRITER_ROOT:
+          environment.platform === "darwin" && environment.isPackaged && !environment.isDevelopment
+            ? environment.baseDir
+            : undefined,
         // The bootstrap carries the schedule backend; a value inherited from a
         // shell would still reach every terminal and agent through this env.
         CPLANE_SCHEDULES_BACKEND: undefined,
@@ -880,6 +888,7 @@ export const make = Effect.gen(function* () {
   });
 
   return DesktopBackendConfiguration.of({
+    independent: independentLaunch(environment),
     resolvePrimary: Effect.gen(function* () {
       const { useWsl, wslRequested } = yield* describePrimary;
       if (useWsl) {

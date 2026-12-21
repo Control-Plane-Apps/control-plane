@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -562,10 +563,45 @@ export const make = Effect.gen(function* () {
     );
   }).pipe(Effect.withSpan("desktop.updates.downloadAvailableUpdate"));
 
-  const resetInstallAction = Effect.all(
-    [finishUpdateAction("install"), Ref.set(desktopState.quitting, false)],
-    { discard: true },
-  );
+  // Only the trusted main renderer owns the in-memory chat queue. A missing
+  // barrier on a mixed-version renderer is an unavailable install window.
+  let attempt = 0;
+  type Reservation = { id: number; contents: Electron.WebContents };
+  let reserved: Reservation | undefined;
+  type Retry = { version: string; channel: DesktopUpdateChannel };
+  let deferred: Retry | undefined;
+  const retries = yield* Queue.unbounded<Retry>();
+  const rendererBarrier = (ticket: Reservation, action: "reserve" | "commit" | "release") =>
+    Effect.tryPromise(async () => {
+      const invoke = (method: typeof action) =>
+        ticket.contents.executeJavaScript(
+          `window.controlPlaneUpdateBarrier?.${method}(${ticket.id})`,
+        );
+      const result: unknown = await invoke(action);
+      // Electron cannot abort a script already queued in a busy renderer.
+      // Release again on a late acknowledgement, scoped to the same document owner.
+      if (action !== "release" && reserved !== ticket) {
+        await invoke("release");
+        return false;
+      }
+      return result === "busy" ? ("busy" as const) : result === true;
+    }).pipe(
+      Effect.timeout("2 seconds"),
+      Effect.orElseSucceed(() => false),
+    );
+  const releaseRenderer = Effect.gen(function* () {
+    const ticket = reserved;
+    if (!ticket) return;
+    reserved = undefined;
+    yield* rendererBarrier(ticket, "release");
+    const instances = yield* pool.list;
+    yield* Effect.forEach(instances, (instance) => instance.cancelUpdate ?? Effect.void, {
+      discard: true,
+    });
+  });
+  const resetInstallAction = Effect.all([releaseRenderer, finishUpdateAction("install")], {
+    discard: true,
+  });
 
   const recoverFailedInstall = Effect.fn("desktop.updates.recoverFailedInstall")(function* (
     message: string,
@@ -576,6 +612,7 @@ export const make = Effect.gen(function* () {
         : ([false, activeAction] as const),
     );
     if (!ownsRecovery) return;
+    yield* releaseRenderer;
 
     yield* Ref.set(desktopState.quitting, false);
     yield* Effect.gen(function* () {
@@ -596,16 +633,19 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const installDownloadedUpdate = (expectedVersion?: string) =>
+  const installDownloadedUpdate = (expectedVersion?: string, retry?: Retry) =>
     Effect.scoped(
       Effect.gen(function* () {
         const actionCompletions = yield* PubSub.subscribe(finishedUpdateActions);
+        let target: Retry | undefined;
         let admission: "admitted" | "refused" | "wait-for-check" = "wait-for-check";
         while (admission === "wait-for-check") {
           admission = yield* stateMutex.withPermits(1)(
             Effect.gen(function* () {
               const state = yield* Ref.get(updateStateRef);
               const activeAction = yield* Ref.get(activeUpdateActionRef);
+              if (retry && (deferred !== retry || state.channel !== retry.channel))
+                return "refused" as const;
               const hasExpectedDownload =
                 state.downloadedVersion !== null &&
                 (expectedVersion === undefined || state.downloadedVersion === expectedVersion);
@@ -625,7 +665,8 @@ export const make = Effect.gen(function* () {
                 state.status === "downloaded" ||
                 (state.status === "error" &&
                   (state.errorContext === null || state.errorContext === "install"));
-              if (!hasInstallableDownload) return "refused" as const;
+              if (!hasInstallableDownload || !state.downloadedVersion) return "refused" as const;
+              target = { version: state.downloadedVersion, channel: state.channel };
               return (yield* tryStartUpdateAction("install"))
                 ? ("admitted" as const)
                 : ("refused" as const);
@@ -644,19 +685,56 @@ export const make = Effect.gen(function* () {
           return { accepted: false, completed: false, failed: false };
         }
 
-        yield* Ref.set(desktopState.quitting, true);
-
+        const approved = target;
+        let ownsQuit = false;
+        deferred = undefined;
         return yield* Effect.gen(function* () {
-          // Stop every backend in the pool, not just the primary. With
-          // parallel WSL + Windows backends, leaving the WSL instance up
-          // means quitAndInstall's app.quit() exits before the pool's
-          // scope cascade has a chance to run its stop finalizer, so the
-          // WSL child gets hard-killed by the OS instead of receiving
-          // SIGTERM + grace. Stops run concurrently with the same 5s
-          // budget the primary had on its own.
-          const instances = yield* pool.list;
+          const poolInstances = yield* pool.list;
+          if (poolInstances.some((instance) => instance.prepareForUpdate)) {
+            const main = yield* electronWindow.main;
+            const ticket = Option.isSome(main)
+              ? { id: ++attempt, contents: main.value.webContents }
+              : undefined;
+            reserved = ticket;
+            let decision = ticket ? yield* rendererBarrier(ticket, "reserve") : false;
+            if (ticket && decision === true) {
+              // Keep Send enabled across the asynchronous service health check.
+              yield* Effect.forEach(
+                poolInstances,
+                (instance) => instance.prepareForUpdate ?? Effect.void,
+                { discard: true },
+              );
+              decision = yield* rendererBarrier(ticket, "commit");
+            }
+            // Recovery may have released this ticket and admitted a newer action.
+            if (ticket && reserved !== ticket)
+              return { accepted: false, completed: false, failed: false };
+            const state = yield* Ref.get(updateStateRef);
+            const activeWindow = yield* electronWindow.main;
+            if (
+              !approved ||
+              state.downloadedVersion !== approved.version ||
+              state.channel !== approved.channel ||
+              Option.isNone(activeWindow) ||
+              activeWindow.value.webContents !== ticket?.contents ||
+              (yield* Ref.get(desktopState.quitting))
+            )
+              decision = false;
+            if (decision !== true) {
+              // Never outlive a remote install claim, or switch a user's
+              // confirmation to a different release or channel.
+              yield* resetInstallAction;
+              if (decision === "busy" && (!expectedVersion || retry) && approved) {
+                deferred = approved;
+                yield* Queue.offer(retries, approved);
+              }
+              return { accepted: false, completed: false, failed: false };
+            }
+          }
+          ownsQuit = true;
+          yield* Ref.set(desktopState.quitting, true);
           yield* Effect.forEach(
-            instances,
+            poolInstances.filter((instance) => !instance.prepareForUpdate),
             (instance) => instance.stop({ timeout: Duration.seconds(5) }),
             { concurrency: "unbounded" },
           );
@@ -681,7 +759,11 @@ export const make = Effect.gen(function* () {
               },
             ),
           }),
-          Effect.onInterrupt(() => resetInstallAction),
+          Effect.onInterrupt(() =>
+            ownsQuit
+              ? Ref.set(desktopState.quitting, false).pipe(Effect.andThen(resetInstallAction))
+              : resetInstallAction,
+          ),
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               if (Cause.hasInterruptsOnly(cause)) {
@@ -721,6 +803,14 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.withSpan("desktop.updates.install"));
 
   const startUpdatePollers: Effect.Effect<void, never, Scope.Scope> = Effect.gen(function* () {
+    // Sleep only after a confirmed local install hit a busy composer.
+    // Leaving the configured updater scope cancels any outstanding retry.
+    yield* Effect.gen(function* () {
+      const retry = yield* Queue.take(retries);
+      if (retry !== deferred) return;
+      yield* Effect.sleep("2 seconds");
+      if (retry === deferred) yield* installDownloadedUpdate(retry.version, retry);
+    }).pipe(Effect.forever, Effect.forkScoped);
     yield* Effect.sleep(AUTO_UPDATE_STARTUP_DELAY).pipe(
       Effect.andThen(checkForUpdates("startup")),
       Effect.catchCause((cause) => {

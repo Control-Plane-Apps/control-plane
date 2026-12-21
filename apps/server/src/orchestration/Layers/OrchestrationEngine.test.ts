@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { registerDrain, serviceDrain } from "../../serviceDrain.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -462,6 +463,63 @@ describe("OrchestrationEngine", () => {
       yield* host.set(roomyHost);
     }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
+
+  it("service drain refuses a turn without consuming the receipt, then admits one replay", async () => {
+    const system = await createOrchestrationSystem();
+    const close = registerDrain(async () => true);
+    try {
+      const gate = serviceDrain()!;
+      const projectId = asProjectId("drain");
+      const threadId = ThreadId.make("thread-drain");
+      const createdAt = now();
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-drain"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/drain",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-drain"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const turn = system.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("turn-drain"),
+        threadId,
+        message: { messageId: asMessageId("m"), role: "user", text: "synthetic", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+      expect(await gate.drain()).toBe("drained");
+      await expect(system.run(turn)).rejects.toThrow(/draining/);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(0);
+      await gate.resume();
+      const accepted = await system.run(turn);
+      expect(await system.run(turn)).toEqual(accepted);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+      // No reactor is attached, so the committed turn is still outstanding.
+      expect(await gate.drain()).toBe("blocked");
+    } finally {
+      close();
+      await system.dispose();
+    }
+  });
 
   it("keeps a Project fenced across restart and retries the same command after rollback", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coordinator-fence-"));

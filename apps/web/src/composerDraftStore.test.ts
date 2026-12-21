@@ -1,3 +1,5 @@
+import { makeUpdateBarrier } from "./desktopUpdateBarrier";
+import { submitComposerDraft } from "./components/chat/composerSubmission";
 import {
   scopedProjectKey,
   scopedThreadKey,
@@ -333,6 +335,45 @@ describe("composerDraftStore addImages", () => {
 
   afterEach(() => {
     URL.revokeObjectURL = originalRevokeObjectUrl;
+  });
+
+  it("preserves composer attachments and text when Send races the desktop install", async () => {
+    const store = useComposerDraftStore.getState();
+    const barrier = makeUpdateBarrier(() => false);
+    const read = () => store.getComposerDraft(threadRef);
+    barrier.observeDraft(() => composerDraftHasUserContent(read()));
+    expect(barrier.reserve(1)).toBe(true);
+    const image = makeImage({ id: "test", previewUrl: "blob:test" });
+    store.addImage(threadRef, image);
+    expect(barrier.commit(1)).toBe("busy");
+    barrier.release(1);
+    store.clearComposerContent(threadRef);
+    expect(barrier.reserve(2)).toBe(true);
+    expect(barrier.commit(2)).toBe(true);
+    const file = makeFile("report");
+    const lateImage = makeImage({ id: "late", previewUrl: "blob:late" });
+    store.addFiles(threadRef, [file]);
+    store.addImage(threadRef, lateImage);
+    store.setPrompt(threadRef, "keep this");
+    const before = read();
+    const submit = async () => store.clearComposerContent(threadRef);
+    const preventDefault = vi.fn();
+    const result = submitComposerDraft({
+      prompt: "keep this",
+      submissionTarget: "provider-turn",
+      event: { preventDefault },
+      onSend: () => barrier.send(submit) !== false,
+    });
+    expect(result.didDispatch).toBe(false);
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(read()).toBe(before);
+    expect(read()?.prompt).toBe("keep this");
+    expect(read()?.images[0]?.file).toBe(lateImage.file);
+    expect(read()?.files[0]?.file).toBe(file.file);
+    expect(revokeSpy).not.toHaveBeenCalledWith("blob:late");
+    barrier.release(2);
+    await barrier.send(submit);
+    expect(composerDraftHasUserContent(read())).toBe(false);
   });
 
   it("deduplicates identical images in one batch by file signature", () => {

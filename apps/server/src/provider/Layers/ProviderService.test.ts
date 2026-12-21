@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { registerDrain, serviceDrain } from "../../serviceDrain.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -990,6 +991,95 @@ it.effect("ProviderServiceLive rejects new sessions for disabled custom instance
     assert.equal(codex.startSession.mock.calls.length, 0);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+const staggered = makeProviderServiceLayer();
+staggered.layer("service drain staggered providers", (it) => {
+  it.effect("cannot report drained until both adapter sends and their binding writes return", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const close = registerDrain(async () => true);
+      try {
+        const gate = serviceDrain()!;
+        const probe = () => Effect.promise(() => gate.drain());
+        const send = Effect.fnUntraced(function* (name: string) {
+          const threadId = asThreadId(name);
+          yield* provider.startSession(threadId, {
+            threadId,
+            provider: CODEX_DRIVER,
+            providerInstanceId: codexInstanceId,
+            runtimeMode: "full-access",
+          });
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          staggered.codex.sendTurn.mockImplementationOnce(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return { threadId, turnId: asTurnId(name) };
+            }),
+          );
+          const fiber = yield* provider
+            .sendTurn({ threadId, input: "synthetic" })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          return Deferred.succeed(release, undefined).pipe(Effect.andThen(Fiber.join(fiber)));
+        });
+        const finishOne = yield* send("first");
+        const finishTwo = yield* send("second");
+        assert.equal(yield* probe(), "blocked");
+        yield* finishOne;
+        assert.equal(yield* probe(), "blocked");
+        yield* finishTwo;
+        assert.equal(yield* probe(), "drained");
+      } finally {
+        close();
+      }
+    }),
+  );
+});
+const draining = makeProviderServiceLayer();
+draining.layer("service drain", (it) => {
+  it.effect("checks every provider and refuses direct provider starts and sends while frozen", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("drain");
+      const input = {
+        threadId,
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        runtimeMode: "full-access" as const,
+      };
+      const close = registerDrain(async () => true);
+      try {
+        const gate = serviceDrain()!;
+        const session = yield* provider.startSession(threadId, input);
+        draining.claude.listSessions.mockReturnValueOnce(
+          Effect.succeed([{ ...session, claudeHasBackgroundWork: true }]),
+        );
+        assert.isFalse(yield* provider.idleForDrain!);
+        draining.cursor.listSessions.mockReturnValueOnce(
+          Effect.succeed([{ ...session, activeTurnId: asTurnId("busy") }]),
+        );
+        assert.isFalse(yield* provider.idleForDrain!);
+        assert.isTrue(yield* provider.idleForDrain!);
+        const reply = yield* Effect.promise(() => gate.drain());
+        assert.equal(reply, "drained");
+        assert.instanceOf(
+          yield* provider.startSession(threadId, input).pipe(Effect.flip),
+          ProviderValidationError,
+        );
+        assert.instanceOf(
+          yield* provider.sendTurn({ threadId, input: "hello" }).pipe(Effect.flip),
+          ProviderValidationError,
+        );
+        assert.equal(draining.codex.sendTurn.mock.calls.length, 0);
+        assert.equal(draining.codex.startSession.mock.calls.length, 1);
+      } finally {
+        close();
+      }
+    }),
+  );
+});
 
 const routing = makeProviderServiceLayer();
 

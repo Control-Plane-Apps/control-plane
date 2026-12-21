@@ -1,4 +1,7 @@
+import { refreshIdle } from "./desktopUiRefresh";
+import { pendingDraftWork } from "./components/chat/pendingDraftWork";
 import type { PreviewAnnotationPayload } from "@t3tools/contracts";
+import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 import { create } from "zustand";
 
 import type { ComposerSubmissionIntent } from "./composer-logic";
@@ -216,3 +219,11 @@ export function retireConfirmedRetries(threadKey: string, messages: readonly { i
     }
   }
 }
+export const desktopUpdateBarrier = makeUpdateBarrier(
+  () =>
+    !refreshIdle() ||
+    pendingDraftWork.hasAny() ||
+    Object.values(useQueuedMessageStore.getState().queuesByThreadKey).some(
+      (queue) => queue.length > 0,
+    ),
+);
