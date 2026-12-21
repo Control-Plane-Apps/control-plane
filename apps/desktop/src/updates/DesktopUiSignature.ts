@@ -1,7 +1,8 @@
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
-import { openUiLoader } from "./DesktopUiLoader.ts";
+import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import type * as PlatformError from "effect/PlatformError";
+import { openUiLoader, uiFiles, type UiFiles } from "./DesktopUiLoader.ts";
 
 declare const __T3CODE_DESKTOP_UI_PUBLIC_KEY__: string;
 
@@ -13,59 +14,90 @@ interface Manifest {
   files: { path: string; size: number; sha256: string }[];
 }
 
-export async function openSignedUi(
+// readlink reports EINVAL for an entry that exists but is not a link, on
+// Linux, macOS and Windows alike.
+const isNotLink = (error: PlatformError.PlatformError) =>
+  error.reason._tag !== "BadArgument" &&
+  (error.reason.cause as { code?: unknown } | undefined)?.code === "EINVAL";
+
+// FileSystem.stat follows links. A path that readLink accepts is a link, so
+// report it as one, as lstat would, and never trust what it points at. Any
+// other readLink failure rejects, like a failed lstat, so the bundle is refused.
+async function entryType({ fs }: UiFiles, target: string): Promise<FileSystem.File.Type> {
+  const linked = await Effect.runPromise(
+    fs.readLink(target).pipe(
+      Effect.as(true),
+      Effect.catch((error) => (isNotLink(error) ? Effect.succeed(false) : Effect.fail(error))),
+    ),
+  );
+  return linked ? "SymbolicLink" : (await Effect.runPromise(fs.stat(target))).type;
+}
+
+export const openSignedUi = Effect.fn("desktop.ui.openSignedUi")(function* (
   { root, version }: { root: string; version: string },
   publicKey = __T3CODE_DESKTOP_UI_PUBLIC_KEY__,
 ) {
   if (!publicKey || !/^\d+\.\d+\.\d+$/.test(version)) return null;
   const key = NodeCrypto.createPublicKey(publicKey);
   if (key.asymmetricKeyType !== "ed25519") return null;
+  const files = yield* uiFiles;
+  return yield* openUiLoader(root, (revision) =>
+    verifySignedUi(files, key, root, version, revision),
+  );
+});
 
-  return openUiLoader(root, async (revision) => {
-    if (!/^[0-9a-f]{40}$/.test(revision)) throw Error("Invalid UI revision");
-    const bundle = NodePath.join(root, "revisions", revision);
-    const directory = NodePath.join(bundle, "client");
-    if (
-      !(await NodeFSP.lstat(bundle)).isDirectory() ||
-      !(await NodeFSP.lstat(directory)).isDirectory()
+async function verifySignedUi(
+  files: UiFiles,
+  key: NodeCrypto.KeyObject,
+  root: string,
+  version: string,
+  revision: string,
+) {
+  const { fs, path } = files;
+  if (!/^[0-9a-f]{40}$/.test(revision)) throw Error("Invalid UI revision");
+  const bundle = path.join(root, "revisions", revision);
+  const directory = path.join(bundle, "client");
+  if (
+    (await entryType(files, bundle)) !== "Directory" ||
+    (await entryType(files, directory)) !== "Directory"
+  )
+    throw Error("Invalid UI directory");
+  const raw = await Effect.runPromise(fs.readFile(path.join(bundle, "manifest.json")));
+  const signature = await Effect.runPromise(fs.readFileString(path.join(bundle, "manifest.sig")));
+  if (!NodeCrypto.verify(null, raw, key, Buffer.from(signature.trim(), "base64")))
+    throw Error("Invalid UI signature");
+  const manifest: Manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
+  // The supported channel ships the local server inside the desktop shell.
+  if (
+    manifest.channel !== "stable" ||
+    revision !== manifest.revision ||
+    !Number.isSafeInteger(manifest.sequence) ||
+    manifest.sequence < 1 ||
+    !manifest.compatibility.some(
+      (pair) => pair.shell === version && pair.server === version && pair.bridge === 1,
     )
-      throw Error("Invalid UI directory");
-    const raw = await NodeFSP.readFile(NodePath.join(bundle, "manifest.json"));
-    const signature = await NodeFSP.readFile(NodePath.join(bundle, "manifest.sig"), "utf8");
-    if (!NodeCrypto.verify(null, raw, key, Buffer.from(signature.trim(), "base64")))
-      throw Error("Invalid UI signature");
-    const manifest: Manifest = JSON.parse(raw.toString("utf8"));
-    // The supported channel ships the local server inside the desktop shell.
+  ) {
+    throw Error("Incompatible UI");
+  }
+  const digests = new Map<string, string>();
+  const entries = await Effect.runPromise(fs.readDirectory(directory, { recursive: true }));
+  const actual = new Set<string>();
+  for (const entry of entries) {
+    const type = await entryType(files, path.join(directory, entry));
+    if (type === "Directory") continue;
+    if (type !== "File") throw Error("Invalid UI entry");
+    actual.add(entry);
+  }
+  for (const file of manifest.files) {
+    if (!actual.delete(file.path)) throw Error("Unexpected UI file");
+    const bytes = await Effect.runPromise(fs.readFile(path.join(directory, file.path)));
     if (
-      manifest.channel !== "stable" ||
-      revision !== manifest.revision ||
-      !Number.isSafeInteger(manifest.sequence) ||
-      manifest.sequence < 1 ||
-      !manifest.compatibility.some(
-        (pair) => pair.shell === version && pair.server === version && pair.bridge === 1,
-      )
-    ) {
-      throw Error("Incompatible UI");
-    }
-    const files = new Map<string, string>();
-    const entries = await NodeFSP.readdir(directory, { recursive: true, withFileTypes: true });
-    const actual = new Set<string>();
-    for (const entry of entries) {
-      if (entry.isDirectory()) continue;
-      if (!entry.isFile()) throw Error("Invalid UI entry");
-      actual.add(NodePath.join(entry.parentPath, entry.name).slice(directory.length + 1));
-    }
-    for (const file of manifest.files) {
-      if (!actual.delete(file.path)) throw Error("Unexpected UI file");
-      const bytes = await NodeFSP.readFile(NodePath.join(directory, file.path));
-      if (
-        file.size !== bytes.length ||
-        NodeCrypto.createHash("sha256").update(bytes).digest("hex") !== file.sha256
-      )
-        throw Error("Damaged UI file");
-      files.set(file.path, file.sha256);
-    }
-    if (actual.size || !files.has("index.html")) throw Error("Incomplete UI");
-    return { directory, revision, sequence: manifest.sequence, files };
-  });
+      file.size !== bytes.length ||
+      NodeCrypto.createHash("sha256").update(bytes).digest("hex") !== file.sha256
+    )
+      throw Error("Damaged UI file");
+    digests.set(file.path, file.sha256);
+  }
+  if (actual.size || !digests.has("index.html")) throw Error("Incomplete UI");
+  return { directory, revision, sequence: manifest.sequence, files: digests };
 }

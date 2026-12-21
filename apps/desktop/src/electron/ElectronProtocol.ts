@@ -290,7 +290,11 @@ export const make = Effect.gen(function* () {
 
       const config = input.ui;
       const loader =
-        config && (yield* Effect.promise(() => openSignedUi(config).catch(() => null)));
+        config &&
+        (yield* openSignedUi(config).pipe(
+          Effect.provideContext(context),
+          Effect.catchCause(() => Effect.succeed(null)),
+        ));
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
       yield* Effect.acquireRelease(
