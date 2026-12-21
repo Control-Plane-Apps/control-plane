@@ -6,6 +6,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  ClientThreadTurnStartCommand,
+  ThreadTurnStartCommand,
+  quoteReplyText,
   ApprovalRequestId,
   EnvironmentId,
   EventId,
@@ -2791,6 +2794,106 @@ describe("OrchestrationEngine", () => {
     ).rejects.toThrow("already exists");
 
     await system.dispose();
+  });
+
+  it("binds a wire clarification to the original coordinator publication and replays only its receipt", async () => {
+    const system = await createOrchestrationSystem();
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const createdAt = now();
+    const projectId = asProjectId("pulse-project");
+    const threadId = ThreadId.make("pulse-owner");
+    const other = ThreadId.make("other-thread");
+    try {
+      await dispatch({
+        type: "project.create",
+        commandId: CommandId.make("pulse-project"),
+        projectId,
+        title: "Updates",
+        workspaceRoot: "/tmp/pulse-project",
+        createdAt,
+      });
+      for (const id of [threadId, other])
+        await dispatch({
+          type: "thread.create",
+          threadId: id,
+          projectId,
+          commandId: CommandId.make("create-" + id),
+          title: "Updates",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        });
+      await dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("pulse-owner-set"),
+        projectId,
+        assistant: { coordinatorThreadId: threadId },
+      });
+      const item = {
+        id: "agent:pulse",
+        statusId: "agent:pulse",
+        projectId,
+        kind: "progress",
+        text: "Checking the release.",
+        updatedAt: createdAt,
+      };
+      const prior = { revision: 1, updatedAt: createdAt, items: [item], decisions: [] };
+      await dispatch({
+        type: "thread.quiet.publish",
+        threadId,
+        createdAt,
+        commandId: CommandId.make("pulse-publish"),
+        quietThread: {
+          ...prior,
+          revision: 2,
+          items: [{ ...item, text: "Checks passed." }],
+          history: [prior],
+          activity: [],
+          alertIds: [],
+          readRevision: 0,
+          activeCount: 0,
+        },
+      });
+      const text = quoteReplyText(
+        {
+          messageId: `agent:pulse:1:${createdAt}:${encodeURIComponent(threadId)}`,
+          label: "coordinator update 1 (clarification only, no approval or replay)",
+          text: item.text,
+        },
+        "yes 1",
+      );
+      const wire = {
+        type: "thread.turn.start",
+        threadId,
+        createdAt,
+        commandId: "pulse-send",
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        message: { role: "user", messageId: "pulse-question", text, attachments: [] },
+      };
+      const decode = (input: unknown) =>
+        Schema.decodeUnknownSync(ClientThreadTurnStartCommand)(input);
+      const send = (input: unknown) => {
+        const command = decode(input);
+        return dispatch(Schema.decodeUnknownSync(ThreadTurnStartCommand)(command));
+      };
+      await expect(send({ ...wire, threadId: other, commandId: "wrong-target" })).rejects.toThrow(
+        /update is no longer available/,
+      );
+      const receipt = await send(wire);
+      expect(await send(wire)).toEqual(receipt);
+      await expect(send({ ...wire, commandId: "second-turn" })).rejects.toThrow(
+        /already been submitted/,
+      );
+      const owner = Option.getOrThrow(await system.readThread(threadId));
+      expect(owner.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([text]);
+      expect(owner.quietThread?.revision).toBe(2);
+    } finally {
+      await system.dispose();
+    }
   });
 
   it("replays the accepted receipt for a genuine retry of the same command", async () => {

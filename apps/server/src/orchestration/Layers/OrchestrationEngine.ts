@@ -37,6 +37,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import {
+  parseQuoteReply,
   agentManagerRole,
   isStatusMessageId,
   canManageAgent,
@@ -719,6 +720,36 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     stagedReadModel: null,
                   } as const;
                 }
+              }
+              if (
+                (command.type === "thread.turn.start" ||
+                  command.type === "thread.message.user.append") &&
+                parseQuoteReply(command.message.text)?.messageId.startsWith("agent:pulse:")
+              ) {
+                // The normal receipt path above acknowledges identical submissions.
+                // A second command cannot start another turn for that same message.
+                const target = commandReadModelStore.getThread(command.threadId);
+                const project = target && commandReadModelStore.getProject(target.projectId);
+                const owner = project?.assistant;
+                if (
+                  !owner ||
+                  project?.deletedAt ||
+                  owner.scope ||
+                  owner.archivedAt ||
+                  owner.retiredAt ||
+                  owner.coordinatorThreadId !== command.threadId ||
+                  envelope.managerPhaseApproval ||
+                  (command.type === "thread.turn.start" && command.sourceProposedPlan) ||
+                  (yield* sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                    AND stream_id=${command.threadId} AND event_type='thread.turn-start-requested'
+                    AND json_extract(payload_json,'$.messageId')=${command.message.messageId} LIMIT 1`)
+                    .length
+                )
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail:
+                      "This clarification is no longer available or has already been submitted.",
+                  });
               }
               if (
                 command.type === "thread.turn.start" &&
