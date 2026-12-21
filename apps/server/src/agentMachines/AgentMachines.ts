@@ -181,6 +181,8 @@ export interface AgentMachinesShape {
     command: PeerCommand,
     estimate?: AgentWorkloadEstimate,
     manager?: RemoteManagerIdentity,
+    /** Ask the peer to refuse the create before committing it when it lacks capacity. */
+    admitCreate?: boolean,
   ) => Effect.Effect<void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
@@ -2073,10 +2075,11 @@ const make = Effect.gen(function* () {
       withPeer(machineId, ({ baseUrl, token }) =>
         fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
       ),
-    dispatch: (machineId, command, estimate, manager) =>
+    dispatch: (machineId, command, estimate, manager, admitCreate) =>
       withPeer(
         machineId,
-        ({ baseUrl, token }) => dispatchPeerCommand(baseUrl, token, command, estimate, manager),
+        ({ baseUrl, token }) =>
+          dispatchPeerCommand(baseUrl, token, command, estimate, manager, admitCreate),
         manager ? "remoteManager" : false,
       ),
     markNeedsRelink: (machineId) =>

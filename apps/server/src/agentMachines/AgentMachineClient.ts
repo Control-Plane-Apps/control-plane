@@ -475,6 +475,9 @@ export const fetchPeerThread = (
     HttpClient.HttpClient
   >;
 
+/** A destination refused an automatic create for capacity before committing it. */
+export const CREATE_REFUSED = "create-capacity-refused";
+
 /**
  * A matched capacity deferral can retry the same command. A matched durable
  * refusal is terminal. Opaque delivery failures retain the original command ID.
@@ -485,6 +488,7 @@ export const dispatchPeerCommand = (
   command: PeerCommand,
   estimate?: AgentWorkloadEstimate,
   manager?: RemoteManagerIdentity,
+  admitCreate?: boolean,
 ) =>
   isPeerCommand(command)
     ? call(
@@ -511,6 +515,35 @@ export const dispatchPeerCommand = (
               payload: { command, manager },
             });
             return;
+          }
+          if (admitCreate && command.type === "thread.create") {
+            // The peer checks capacity before it commits the create. Only a
+            // matched refusal proves nothing was created; an older peer without
+            // the route gets the plain create below.
+            const admitted = yield* client.orchestration
+              .admittedAgentCreate({ headers: bearer(token), payload: command })
+              .pipe(
+                Effect.as(true),
+                Effect.catchTag("EnvironmentCapacityDeferredError", (error) =>
+                  Effect.fail(
+                    error.commandId === command.commandId && error.threadId === command.threadId
+                      ? new PeerError({
+                          kind: "deferred",
+                          code: CREATE_REFUSED,
+                          detail: error.detail,
+                        })
+                      : new PeerError({
+                          kind: "unreachable",
+                          detail: "Mismatched capacity response.",
+                        }),
+                  ),
+                ),
+                Effect.catchIf(
+                  (error) => classifyPeerFailure(error).code === "missing-route",
+                  () => Effect.succeed(false),
+                ),
+              );
+            if (admitted) return;
           }
           const dispatch =
             "agentLifecycle" in command && command.agentLifecycle

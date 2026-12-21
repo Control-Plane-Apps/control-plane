@@ -48,7 +48,12 @@ const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 class PeerApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.orchestration) {}
 
-const makePeer = () =>
+const makePeer = (
+  options: {
+    readonly admit?: () => { reason: string } | { offer: never } | null;
+    readonly existing?: ReadonlySet<string>;
+  } = {},
+) =>
   Effect.gen(function* () {
     const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     const linked: AuthenticatedSession = {
@@ -108,7 +113,7 @@ const makePeer = () =>
           inspect: (project, estimate) =>
             Effect.sync(() => {
               inspections.push({ project, estimate });
-              return { reason: "capacity controller unavailable" };
+              return options.admit?.() ?? { reason: "capacity controller unavailable" };
             }),
         }),
       ),
@@ -117,6 +122,12 @@ const makePeer = () =>
         Layer.mock(ProjectionSnapshotQuery)({
           getProjectShellById: () =>
             Effect.succeed(Option.some({ ...peerProject, workspaceRoot: root })),
+          getThreadShellById: (threadId) =>
+            Effect.succeed(
+              options.existing?.has(threadId)
+                ? Option.some({ id: threadId } as never)
+                : Option.none(),
+            ),
         }),
       ),
       Layer.provide(SqlitePersistenceMemory),
@@ -361,5 +372,69 @@ it.effect("checks live capacity on every readiness probe without passing the est
       { project: peerProject.id, estimate: undefined },
       { project: peerProject.id, estimate: undefined },
     ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("refuses an admitted create before dispatch and replays a create that exists", () =>
+  Effect.gen(function* () {
+    let refusal: string | null = "Not enough memory on Office-1";
+    const existing = new Set<string>();
+    const { web, linked, commands, inspections, setPrincipal } = yield* makePeer({
+      admit: () => (refusal === null ? ({ offer: {} } as never) : { reason: refusal }),
+      existing,
+    });
+    const post = (payload: unknown) =>
+      Effect.promise(async () => {
+        const response = await web.handler(
+          new Request("http://localhost/api/orchestration/admitted-agent-create", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: encodeJson(payload),
+          }),
+        );
+        return { status: response.status, body: (await response.json()) as unknown };
+      });
+    const create = {
+      type: "thread.create",
+      commandId: "cp-agent-create:caller:admitted",
+      threadId: "admitted",
+      projectId: peerProject.id,
+      title: "test",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: "2026-12-18T03:40:46.423Z",
+    };
+    // A refusal answers with the command's ids and commits nothing.
+    const refused = yield* post(create);
+    expect(refused).toMatchObject({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId: create.commandId,
+        threadId: create.threadId,
+        detail: refusal,
+      },
+    });
+    expect(commands).toHaveLength(0);
+    expect(inspections).toHaveLength(1);
+    // Room again: the same create is admitted with the linked creation time.
+    refusal = null;
+    expect((yield* post(create)).status).toBe(200);
+    expect(commands[0]).toMatchObject({ command: { createdAt: create.createdAt } });
+    // A retry after the thread exists replays without a new capacity check.
+    existing.add(create.threadId);
+    refusal = "Not enough memory on Office-1";
+    expect((yield* post(create)).status).toBe(200);
+    expect(inspections).toHaveLength(2);
+    expect(commands).toHaveLength(2);
+    // Only a linked home's agent create may use the route.
+    setPrincipal({ ...linked, subject: "ordinary" });
+    expect((yield* post({ ...create, threadId: "other" })).status).toBe(400);
+    setPrincipal(linked);
+    expect((yield* post({ ...create, commandId: "ordinary" })).status).toBe(400);
+    expect(commands).toHaveLength(2);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

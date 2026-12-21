@@ -36,7 +36,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
-import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
+import { CREATE_REFUSED, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
@@ -83,6 +83,11 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
   stage: Schema.optional(Schema.Literals(["create", "start"])),
   /** The first-turn claim committed, but a later recheck refused before anything was sent. */
   firstTurnUnsent: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * The destination refused an automatic create for capacity before committing
+   * anything, and the home record is gone. Another destination may take it.
+   */
+  createRefused: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -100,7 +105,11 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
-    ...(error.kind === "deferred" ? { capacityDeferred: capacityWake(error.detail) } : {}),
+    ...(error.code === CREATE_REFUSED
+      ? { createRefused: true as const }
+      : error.kind === "deferred"
+        ? { capacityDeferred: capacityWake(error.detail) }
+        : {}),
     ...(error.kind === "unauthorized" ||
     error.code === "missing-route" ||
     error.kind === "turn-refused"
@@ -271,6 +280,11 @@ export interface CreateRemoteInput {
   /** An explicit `model`: the slug on the base instance. */
   readonly requestedModel: string | undefined;
   readonly createdAt: string;
+  /**
+   * Placed by the settings, not named: the destination checks capacity before it
+   * commits the create and may refuse it outright.
+   */
+  readonly automatic?: boolean | undefined;
 }
 
 interface LifecycleOptions {
@@ -316,6 +330,8 @@ export interface RemoteAgentsShape {
   readonly plan: (input: {
     readonly project: HomeProject;
     readonly requested: string | undefined;
+    /** Peers that refused this request's create for capacity. Never set for a named machine. */
+    readonly refused?: ReadonlyMap<string, string>;
   }) => Effect.Effect<PlanResult, RemoteAgentError>;
   /**
    * Writes the `pending` record, or returns the one a retry with the same ids
@@ -451,8 +467,9 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     estimate?: AgentWorkloadEstimate,
     manager?: RemoteManagerIdentity,
+    admitCreate?: boolean,
   ) =>
-    machines.dispatch(record.machineId, command, estimate, manager).pipe(
+    machines.dispatch(record.machineId, command, estimate, manager, admitCreate).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -1068,20 +1085,31 @@ const make = Effect.gen(function* () {
   const launchLock = yield* Semaphore.make(1);
   const launching: RemoteAgentsShape["launching"] = (effect) => launchLock.withPermits(1)(effect);
 
-  const plan: RemoteAgentsShape["plan"] = ({ project, requested }) =>
+  const plan: RemoteAgentsShape["plan"] = ({ project, requested, refused }) =>
     Effect.gen(function* () {
       const inputs = yield* machines
         .placementInputs(project, { requested })
         .pipe(Effect.mapError((error) => new RemoteAgentError({ detail: error.detail })));
+      // A peer that just refused this create stays out of the rerank. The other
+      // peers were read fresh above.
+      const candidates =
+        refused && requested === undefined
+          ? inputs.candidates.map((candidate) => {
+              const reason = refused.get(candidate.id);
+              return reason === undefined
+                ? candidate
+                : { ...candidate, ineligibleReason: reason, capacity: null };
+            })
+          : inputs.candidates;
       const selection = {
         settings: inputs.settings,
         manager: project.manager === true,
-        candidates: inputs.candidates,
+        candidates,
       };
       const decision = placeAgent({ ...selection, requested });
       const waiting =
         requested && decision.kind === "rejected" && decision.capacityDeferred
-          ? findRequested(requested, inputs.candidates)
+          ? findRequested(requested, candidates)
           : null;
       return {
         decision,
@@ -1402,6 +1430,9 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       // A deferred first turn can already have a verified peer shell.
       if (!possiblyDispatched || !livePlacement(peerShell, record)) {
+        // Only a first create of an automatic worker asks the peer to admit it:
+        // a retry may follow a create that landed.
+        const admitCreate = input.automatic === true && !possiblyDispatched && !record.manager;
         yield* send(
           {
             type: "thread.create",
@@ -1425,10 +1456,27 @@ const make = Effect.gen(function* () {
                 creatorThreadId: ThreadId.make(record.creatorThreadId),
               }
             : undefined,
+          admitCreate,
         ).pipe(
-          // A lost response can follow a successful create. Keep the original placement.
-          Effect.mapError(
-            (error) => new RemoteAgentError({ detail: error.detail, stage: "start" }),
+          Effect.catch((error) =>
+            admitCreate && error.createRefused
+              ? // Proven unsent on the peer: drop the reservation so the caller can
+                // place it elsewhere. A Stop or hold that arrived meanwhile wins.
+                Effect.gen(function* () {
+                  const current = yield* store
+                    .get(record.threadId)
+                    .pipe(Effect.mapError(storeFailed));
+                  if (Option.isNone(current) || !pending(current.value))
+                    return yield* placementChanged();
+                  yield* store.remove(record.threadId).pipe(Effect.mapError(storeFailed));
+                  return yield* new RemoteAgentError({
+                    detail: error.detail,
+                    stage: "create",
+                    createRefused: true,
+                  });
+                })
+              : // A lost response can follow a successful create. Keep the original placement.
+                Effect.fail(new RemoteAgentError({ detail: error.detail, stage: "start" })),
           ),
         );
       }

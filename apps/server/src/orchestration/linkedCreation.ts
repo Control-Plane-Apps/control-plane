@@ -13,7 +13,9 @@ export function linkedCreationTime(
   command: ClientOrchestrationCommand,
 ) {
   if (
-    (endpoint !== "dispatch" && endpoint !== "remoteManagerCreate") ||
+    (endpoint !== "dispatch" &&
+      endpoint !== "remoteManagerCreate" &&
+      endpoint !== "admittedAgentCreate") ||
     command.type !== "thread.create" ||
     command.historyImport ||
     command.handoffHold ||

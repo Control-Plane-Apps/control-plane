@@ -7,7 +7,7 @@ import {
 import { Reach } from "../reach/Reach.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
-import { inspectAdmission } from "../agentMachines/admission.ts";
+import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 import {
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
@@ -81,6 +81,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
 
     const projectReadiness = yield* makeProjectReadiness;
     const inspect = yield* inspectAdmission;
+    const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
     const reach = yield* Reach;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
@@ -484,6 +485,51 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       )
       .handle("remoteManagerCreate", (args) =>
         dispatch("remoteManagerCreate", args.payload.command, undefined, args.payload.manager),
+      )
+      .handle(
+        "admittedAgentCreate",
+        Effect.fn("environment.orchestration.admittedAgentCreate")(function* (args) {
+          const command = args.payload;
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          // Only a linked home's automatic agent create uses this route.
+          if (
+            command.type !== "thread.create" ||
+            linkedCreationTime("admittedAgentCreate", principal, command) === undefined
+          )
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          // A retry of a create this machine already decided replays it unchanged:
+          // a refusal now would misreport a thread that exists.
+          const decided = Option.isSome(
+            yield* receipts
+              .getByCommandId({ commandId: command.commandId })
+              .pipe(
+                Effect.catch((cause) =>
+                  failEnvironmentInternal("orchestration_dispatch_failed", cause),
+                ),
+              ),
+          );
+          const existing = Option.isSome(
+            yield* projectionSnapshotQuery
+              .getThreadShellById(command.threadId)
+              .pipe(
+                Effect.catch((cause) =>
+                  failEnvironmentInternal("orchestration_snapshot_failed", cause),
+                ),
+              ),
+          );
+          if (!decided && !existing && admission) {
+            // The same live check the first turn runs. A refusal here is before
+            // any side effect, so the home may place the agent elsewhere.
+            const decision = yield* admission.inspect(command.projectId);
+            if ("reason" in decision)
+              return yield* new EnvironmentCapacityDeferredError({
+                commandId: command.commandId,
+                threadId: command.threadId,
+                detail: decision.reason,
+              });
+          }
+          return yield* dispatch("admittedAgentCreate", command);
+        }),
       )
       .handle("estimatedAgentStart", (args) =>
         dispatch("estimatedAgentStart", args.payload.command, args.payload.estimate),

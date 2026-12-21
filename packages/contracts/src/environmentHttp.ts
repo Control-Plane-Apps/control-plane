@@ -685,6 +685,20 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
+    /**
+     * Creates an automatically placed agent thread only after a fresh launch
+     * check on this machine. A capacity refusal commits nothing, so the home
+     * may place the agent elsewhere. Older servers answer 404 and the home
+     * falls back to a plain create.
+     */
+    HttpApiEndpoint.post("admittedAgentCreate", "/api/orchestration/admitted-agent-create", {
+      headers: OptionalBearerHeaders,
+      payload: ClientOrchestrationCommand,
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
     HttpApiEndpoint.post("estimatedAgentStart", "/api/orchestration/estimated-agent-start", {
       headers: OptionalBearerHeaders,
       payload: Schema.Struct({

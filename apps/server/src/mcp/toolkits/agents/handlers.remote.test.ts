@@ -20,7 +20,7 @@ import { TestClock } from "effect/testing";
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
 
 import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
-import { PeerError } from "../../../agentMachines/AgentMachineClient.ts";
+import { CREATE_REFUSED, PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -155,6 +155,11 @@ interface HarnessInput {
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
   /** Applies the destination's lifecycle guard: no thread, archived, or another incarnation. */
   readonly peerLifecycleGuard?: boolean;
+  /**
+   * The destination's answer to an admitted create: a refusal reason, "lost" for
+   * an unknown outcome, or undefined to create. Older peers never see the flag.
+   */
+  readonly admitCreate?: (machineId: string) => string | "lost" | undefined;
 }
 
 const LIFECYCLE_REFUSAL =
@@ -175,6 +180,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   const attempts: string[] = [];
   const planned: unknown[] = [];
   const started: unknown[] = [];
+  const creates: Array<{ machineId: string; admit: boolean }> = [];
   let plans = 0;
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
@@ -195,7 +201,17 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           yield* Deferred.succeed(blocked, undefined);
         return snapshot;
       }),
-    dispatch: (machine, command, estimate) => {
+    dispatch: (machine, command, estimate, _manager, admit) => {
+      if (command.type === "thread.create") {
+        creates.push({ machineId: machine, admit: admit === true });
+        const answer = admit ? input.admitCreate?.(machine) : undefined;
+        if (answer === "lost")
+          return Effect.fail(new PeerError({ kind: "timeout", detail: "reply lost" }));
+        if (answer !== undefined)
+          return Effect.fail(
+            new PeerError({ kind: "deferred", code: CREATE_REFUSED, detail: answer }),
+          );
+      }
       if (command.type === "thread.turn.start") {
         started.push(estimate);
         attempts.push(command.commandId);
@@ -387,6 +403,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     attempts,
     planned,
     started,
+    creates,
     reservations,
     plans: () => plans,
     blocked: Deferred.await(blocked),
@@ -434,6 +451,14 @@ const miniCandidate = (load = 0, ineligibleReason: string | null = null) => ({
   },
 });
 
+const officeCandidate = (load = 0) => ({
+  ...miniCandidate(load),
+  id: "office",
+  label: "Office-1",
+  capacity: { ...miniCandidate(load).capacity, environmentId: "office" },
+});
+const office = { ...mini, label: "Office-1", baseUrl: "https://office.tail1234.ts.net" } as const;
+
 const placement = (
   overrides: Partial<AgentPlacementSettings>,
   candidates: PlacementInputs["candidates"],
@@ -441,7 +466,10 @@ const placement = (
   settings: settings(overrides),
   localOnly: false,
   candidates,
-  peerProjectIds: new Map([["mini", "peer-project"]]),
+  peerProjectIds: new Map([
+    ["mini", "peer-project"],
+    ["office", "peer-project"],
+  ]),
 });
 
 const types = (commands: ReadonlyArray<{ readonly type: string }>) =>
@@ -1895,6 +1923,95 @@ describe("stuck linked agents", () => {
         detail: expect.stringContaining("linked machines"),
       });
       expect((yield* h.records)[0]?.creatorThreadId).toBe("former");
+    }),
+  );
+});
+
+describe("cp_agent_create admitted create fallback", () => {
+  const busyHome = () => ({
+    ...localCandidate(),
+    ineligibleReason: MEMORY_SHORTAGE,
+    capacity: null,
+  });
+  const twoPeers = (refuse: (machineId: string) => string | "lost" | undefined) =>
+    makeHarness({
+      caller: COORDINATOR_ID,
+      admitCreate: refuse,
+      placement: placement({ mode: "balanced", machines: { mini, office } }, [
+        busyHome(),
+        miniCandidate(0),
+        officeCandidate(2),
+      ]),
+    });
+
+  it.effect("reranks to the next peer when the first refuses before creating", () =>
+    Effect.gen(function* () {
+      // Mini ranked first on the plan, then its load changed before the create.
+      const h = yield* twoPeers((id) => (id === "mini" ? MEMORY_SHORTAGE : undefined));
+      const result = yield* h.create({ title: "Pricing", message: "go", clientRequestId: "r-1" });
+      expect(result.machineLabel).toBe("Office-1");
+      expect(h.creates).toEqual([
+        { machineId: "mini", admit: true },
+        { machineId: "office", admit: true },
+      ]);
+      expect(h.plans()).toBe(2);
+      // One thread, one owner, same request identity, nothing left on Mini.
+      const records = yield* h.records;
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        threadId: result.threadId,
+        machineId: "office",
+        creatorThreadId: "coordinator",
+      });
+      expect(types(h.peer.commands)).toEqual(["thread.create", "thread.turn.start"]);
+      // A retry with the same clientRequestId follows the recorded destination.
+      const again = yield* h.create({ title: "Pricing", message: "go", clientRequestId: "r-1" });
+      expect(again.threadId).toBe(result.threadId);
+      expect(again.machineLabel).toBe("Office-1");
+      expect(h.creates).toHaveLength(2);
+    }),
+  );
+
+  it.effect("never reroutes an uncertain create", () =>
+    Effect.gen(function* () {
+      const h = yield* twoPeers((id) => (id === "mini" ? "lost" : undefined));
+      const error = yield* Effect.flip(h.create({ title: "Pricing", message: "go" }));
+      expect(error.message).toContain("reply lost");
+      expect(h.creates).toEqual([{ machineId: "mini", admit: true }]);
+      expect(h.plans()).toBe(1);
+      // The record stays pinned to Mini for a same-id retry.
+      expect((yield* h.records).map((r) => r.machineId)).toEqual(["mini"]);
+    }),
+  );
+
+  it.effect("queues with the reason when every eligible destination refuses", () =>
+    Effect.gen(function* () {
+      let full = true;
+      const h = yield* twoPeers(() => (full ? MEMORY_SHORTAGE : undefined));
+      const error = yield* Effect.flip(
+        h.create({ title: "Pricing", message: "go", clientRequestId: "r-2" }),
+      );
+      expect(error.message).toContain("Not enough memory");
+      expect(h.creates.map((c) => c.machineId)).toEqual(["mini", "office"]);
+      expect(h.plans()).toBe(3);
+      expect(yield* h.records).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+      // Reconsidered with the same request once load drops.
+      full = false;
+      const result = yield* h.create({ title: "Pricing", message: "go", clientRequestId: "r-2" });
+      expect(result.machineLabel).toBe("Mac Mini");
+      expect(yield* h.records).toHaveLength(1);
+    }),
+  );
+
+  it.effect("never asks a named machine to admit or reroute", () =>
+    Effect.gen(function* () {
+      const h = yield* twoPeers(() => MEMORY_SHORTAGE);
+      // A named create is never refused up front: the peer's own first-turn check decides.
+      const result = yield* h.create({ title: "Pricing", message: "go", machine: "Mac Mini" });
+      expect(result.machineLabel).toBe("Mac Mini");
+      expect(h.creates).toEqual([{ machineId: "mini", admit: false }]);
+      expect(h.plans()).toBe(1);
     }),
   );
 });
