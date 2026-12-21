@@ -1322,6 +1322,7 @@ export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThr
  * WebSocket fallback snapshot.
  */
 export const OrchestrationThreadDetailWindow = Schema.Struct({
+  decisionRequest: Schema.optionalKey(TrimmedNonEmptyString),
   agentTurns: Schema.optionalKey(Schema.Boolean),
   turnLimit: Schema.optionalKey(PositiveInt),
   beforeCursor: Schema.optionalKey(TrimmedNonEmptyString),
@@ -1336,6 +1337,7 @@ export type OrchestrationThreadDetailWindow = typeof OrchestrationThreadDetailWi
  * can be sequence-checked against live state before merging.
  */
 export const OrchestrationThreadDetailPage = Schema.Struct({
+  uncommittedDecision: Schema.optionalKey(TrimmedNonEmptyString),
   /** Opt-in linked delivery evidence for agent requests visible on this page. */
   agentTurns: Schema.optionalKey(
     Schema.Array(

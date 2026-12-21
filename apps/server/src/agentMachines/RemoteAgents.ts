@@ -951,8 +951,8 @@ const make = Effect.gen(function* () {
       // The record reads above yield, so the caller is checked last.
       if (input.bundledCreate && input.recheckCaller) yield* input.recheckCaller;
       if (queued?.decision && !adopted) {
-        // The preparation survives a crash before dispatch. Removing it is
-        // the durable point after which only reconciliation is safe.
+        // Persist the claim before dispatch. Only an exact destination
+        // absence check may rearm this command after a crash.
         const decision = queued.decision;
         let claimed = false;
         yield* store
@@ -968,7 +968,10 @@ const make = Effect.gen(function* () {
               return latest;
             claimed = true;
             const { decisionPrepared: _prepared, ...attempt } = head;
-            return { ...latest, queuedSends: [attempt, ...latest.queuedSends.slice(1)] };
+            return {
+              ...latest,
+              queuedSends: [{ ...attempt, decisionClaimed: true }, ...latest.queuedSends.slice(1)],
+            };
           })
           .pipe(Effect.mapError(storeFailed));
         if (!claimed) return;
@@ -1027,7 +1030,7 @@ const make = Effect.gen(function* () {
                   const head = latest.queuedSends[0];
                   if (!sameManagedState(latest, current) || head?.messageId !== queued.messageId)
                     return latest;
-                  const { baselineTurnId: _baseline, ...rest } = head;
+                  const { baselineTurnId: _baseline, decisionClaimed: _claimed, ...rest } = head;
                   return { ...latest, queuedSends: [rest, ...latest.queuedSends.slice(1)] };
                 })
                 .pipe(Effect.mapError(storeFailed));
@@ -1768,8 +1771,8 @@ const make = Effect.gen(function* () {
       return started;
     });
 
-  const readView = (record: RemoteAgentRecord, turnLimit: number) =>
-    machines.thread(record.machineId, record.threadId, turnLimit).pipe(
+  const readView = (record: RemoteAgentRecord, turnLimit: number, decisionRequest?: string) =>
+    machines.thread(record.machineId, record.threadId, turnLimit, undefined, decisionRequest).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -2730,7 +2733,46 @@ const make = Effect.gen(function* () {
           return;
         const attempted = next.baselineTurnId !== undefined && !next.decisionPrepared;
         if (attempted) {
-          const detail = Option.getOrUndefined(yield* readView(current, 16));
+          const detail = Option.getOrUndefined(
+            yield* readView(current, 16, next.decisionClaimed ? next.messageId : undefined),
+          );
+          if (
+            next.decisionClaimed &&
+            detail?.page?.uncommittedDecision === next.messageId &&
+            detail.thread.id === current.threadId &&
+            detail.thread.projectId === current.peerProjectId &&
+            detail.thread.createdAt === (current.peerCreatedAt ?? current.createdAt) &&
+            !detail.thread.deletedAt &&
+            !detail.thread.archivedAt &&
+            !detail.thread.settledAt &&
+            detail.thread.session?.status !== "stopped" &&
+            !detail.thread.messages.some((m) => m.id === next.messageId) &&
+            !detail.page.agentTurns?.some((t) => t.requestId === next.messageId)
+          ) {
+            // Restore preparation only for a post-upgrade claim. The next poll
+            // revalidates scope and dispatches with the original command id.
+            yield* store
+              .update(current.threadId, (latest) => {
+                const head = latest.queuedSends[0];
+                if (
+                  !sameManagedState(latest, current) ||
+                  !head?.decisionClaimed ||
+                  head.messageId !== next.messageId ||
+                  !isActiveManager(latest, next.replyTo)
+                )
+                  return latest;
+                const { decisionClaimed: _claimed, ...prepared } = head;
+                return {
+                  ...latest,
+                  queuedSends: [
+                    { ...prepared, decisionPrepared: true },
+                    ...latest.queuedSends.slice(1),
+                  ],
+                };
+              })
+              .pipe(Effect.mapError(storeFailed));
+            return;
+          }
           if (
             !detail ||
             detail.thread.id !== current.threadId ||

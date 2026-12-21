@@ -138,6 +138,7 @@ const harness = (
                     Option.map((detail) => ({
                       ...detail,
                       page: {
+                        ...(args[4] && !agentTurns.length ? { uncommittedDecision: args[4] } : {}),
                         agentTurns,
                         beforeCursor: null,
                         hasMore: false,
@@ -3290,6 +3291,7 @@ describe("user decision delivery", () => {
     "current",
     "ack lost",
     "ack after replacement",
+    "claimed before crash",
     "prepared before crash",
     "unconfirmed dispatch",
     "dependent after dispatch",
@@ -3423,6 +3425,7 @@ describe("user decision delivery", () => {
             ...(scenario === "scope" ? { assignment: { ...saved.assignment!, version: 2 } } : {}),
           });
           if (
+            scenario === "claimed before crash" ||
             scenario === "prepared before crash" ||
             scenario === "unconfirmed dispatch" ||
             scenario === "dependent after dispatch"
@@ -3430,6 +3433,7 @@ describe("user decision delivery", () => {
             const head = {
               ...saved.queuedSends[0]!,
               baselineTurnId: null,
+              ...(scenario === "claimed before crash" ? { decisionClaimed: true as const } : {}),
               ...(scenario === "prepared before crash" ? { decisionPrepared: true as const } : {}),
             };
             const pending = decodeRemoteAgent({
@@ -3443,6 +3447,13 @@ describe("user decision delivery", () => {
             });
             yield* store.put(pending);
             yield* remote.startQueued(pending, view);
+            if (scenario === "claimed before crash") {
+              expect(peer.commands).toHaveLength(0);
+              expect((yield* get).queuedSends[0]).toMatchObject({
+                messageId: head.messageId,
+                decisionPrepared: true,
+              });
+            }
             yield* remote.startQueued(yield* get, view);
             if (scenario === "dependent after dispatch") expect(peer.commands).toHaveLength(0);
             else
@@ -3450,7 +3461,9 @@ describe("user decision delivery", () => {
                 {
                   message: {
                     messageId:
-                      scenario === "prepared before crash" ? head.messageId : peers[0]!.messageId,
+                      scenario === "prepared before crash" || scenario === "claimed before crash"
+                        ? head.messageId
+                        : peers[0]!.messageId,
                   },
                 },
               ]);
@@ -3460,7 +3473,10 @@ describe("user decision delivery", () => {
             const first = saved.queuedSends[0]!;
             const pending = {
               ...saved,
-              queuedSends: [{ ...first, baselineTurnId: null }, ...peers],
+              queuedSends: [
+                { ...first, baselineTurnId: null, decisionClaimed: true as const },
+                ...peers,
+              ],
             };
             yield* store.put(
               scenario === "ack lost"

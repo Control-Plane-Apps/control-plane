@@ -164,6 +164,7 @@ export interface AgentMachinesShape {
     threadId: string,
     turnLimit: number,
     beforeCursor?: string,
+    decisionRequest?: string,
   ) => Effect.Effect<Option.Option<OrchestrationThreadDetailSnapshot>, PeerError>;
   readonly resolveModel: (
     machineId: string,
@@ -2083,9 +2084,9 @@ const make = Effect.gen(function* () {
     workspace,
     placementInputs,
     shell,
-    thread: (machineId, threadId, turnLimit, beforeCursor) =>
+    thread: (machineId, threadId, turnLimit, beforeCursor, decisionRequest) =>
       withPeer(machineId, ({ baseUrl, token }) =>
-        fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor),
+        fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor, decisionRequest),
       ),
     dispatch: (machineId, command, estimate, manager, bundledCreate) =>
       withPeer(

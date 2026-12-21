@@ -1284,6 +1284,204 @@ describe("OrchestrationEngine", () => {
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 
+  it("deduplicates an acknowledged decision command after reopening the destination", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "decision-receipt-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    try {
+      const projectId = asProjectId("retry");
+      const threadId = ThreadId.make("thread-retry");
+      const createdAt = now();
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-retry"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/retry",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-retry"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const turn: OrchestrationCommand = {
+        type: "thread.turn.start",
+        commandId: CommandId.make("cp-remote-send:thread-retry:decision"),
+        threadId,
+        message: {
+          messageId: asMessageId("cp-remote-send:thread-retry:decision"),
+          source: {
+            kind: "agent",
+            threadId: ThreadId.make("coordinator"),
+            threadTitle: "Coordinator",
+          },
+          role: "user",
+          text: "synthetic",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      };
+      const accepted = await system.run(system.engine.dispatch(turn));
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      expect(await system.run(system.engine.dispatch(turn))).toEqual(accepted);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  effectIt.effect("rejects restart preparation when Stop commits after the snapshot", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project-restart-race");
+      const threadId = ThreadId.make("thread-restart-race");
+
+      const createdAt = now();
+
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-restart-race-project-create"),
+        projectId,
+        title: "Project",
+        workspaceRoot: "/tmp/project-restart-race",
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-restart-race-thread-create"),
+        threadId,
+        projectId,
+        title: "Thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-restart-race-session-set"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+
+      let snapshotSequence = yield* engine.latestSequence;
+      let writes = 0;
+      const prepare = (id: string) =>
+        engine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId: CommandId.make(id),
+            threadId,
+            createdAt,
+            session: {
+              threadId,
+              status: "starting",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+          },
+          {
+            restartPreparation: {
+              snapshotSequence,
+              status: "running",
+              activeTurnId: null,
+              updatedAt: createdAt,
+              createdAt,
+              persist: Effect.sync(() => {
+                writes++;
+              }),
+            },
+          },
+        );
+      yield* prepare("initial-start");
+      expect(writes).toBe(1);
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("running-again"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      snapshotSequence = yield* engine.latestSequence;
+      yield* engine.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("request-stop"),
+        threadId,
+        createdAt,
+      });
+      const requested = yield* engine.latestSequence;
+      yield* prepare("after-stop-request");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(requested);
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("new-stop"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "stopped",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      const stopped = yield* engine.latestSequence;
+      yield* prepare("stale-start");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(stopped);
+      expect(
+        (yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`)[0]
+          ?.status,
+      ).toBe("stopped");
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
   effectIt.effect("preserves the blocked-settle error and persists its rejected receipt", () =>
     Effect.gen(function* () {
       const engine = yield* OrchestrationEngineService;

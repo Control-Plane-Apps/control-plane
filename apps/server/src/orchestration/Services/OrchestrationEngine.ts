@@ -118,6 +118,15 @@ export interface OrchestrationEngineShape {
       readonly additionalAgentResults?: readonly MessageId[];
       /** Server-only. Release a canceled startup only while it still owns the session. */
       readonly canceledPushSequence?: number;
+      /** Local startup only. Persist the directory marker inside the session write transaction. */
+      readonly restartPreparation?: {
+        readonly snapshotSequence: number;
+        readonly status: string;
+        readonly activeTurnId: string | null;
+        readonly updatedAt: string;
+        readonly createdAt: string;
+        readonly persist: Effect.Effect<void, OrchestrationDispatchError>;
+      };
     },
   ) => Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never>;
 

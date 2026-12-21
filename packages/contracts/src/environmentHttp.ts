@@ -536,6 +536,7 @@ const EnvironmentOrchestrationThreadSnapshotParams = Schema.Struct({
 // to strings). Both fields optional: omitting them keeps the full-snapshot
 // behavior, so pagination stays opt-in per request.
 const EnvironmentOrchestrationThreadSnapshotQuery = {
+  decisionRequest: Schema.optional(Schema.String),
   agentTurns: Schema.optional(Schema.Literal("true")),
   reasoningMessages: Schema.optional(Schema.Literal("true")),
   turnLimit: Schema.optional(

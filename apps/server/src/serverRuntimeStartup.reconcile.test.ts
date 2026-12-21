@@ -79,7 +79,7 @@ const makeProviderService = (liveThreadIds: ReadonlyArray<ThreadId> = []) =>
 const queryWithThreads = (threads: ReadonlyArray<ReturnType<typeof makeThread>>) =>
   ({
     getUserInputActivity: () => Effect.die("unused"),
-    getCommandReadModel: () => Effect.succeed({ threads } as never),
+    getCommandReadModel: () => Effect.succeed({ threads, snapshotSequence: 0 } as never),
   }) as unknown as ProjectionSnapshotQuery.ProjectionSnapshotQuery["Service"];
 
 const reconcileWithSql = (input: {
@@ -104,7 +104,10 @@ const reconcileWithSql = (input: {
       readEvents: () => Stream.empty,
       readThreadEvents: () => Stream.empty,
       getThreadReplayStats: () => Effect.die("unused thread replay stats"),
-      dispatch: input.dispatch,
+      dispatch: (command, options) =>
+        options?.restartPreparation
+          ? options.restartPreparation.persist.pipe(Effect.andThen(() => input.dispatch(command)))
+          : input.dispatch(command),
       streamDomainEvents: Stream.empty,
       subscribeDomainEvents: Effect.succeed(Stream.empty),
       latestSequence: Effect.succeed(0),
