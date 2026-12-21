@@ -142,6 +142,10 @@ function RootRouteView() {
   const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
+  useEffect(
+    () => watchDesktopUi(primaryEnvironmentAuthenticated),
+    [primaryEnvironmentAuthenticated],
+  );
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       syncBrowserChromeTheme();
@@ -421,7 +425,6 @@ function AuthenticatedTracingBootstrap() {
 }
 
 function EventRouter() {
-  useEffect(watchDesktopUi, []);
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const primaryEnvironment = usePrimaryEnvironment();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {

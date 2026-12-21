@@ -1,11 +1,12 @@
 import type { ThreadId } from "@t3tools/contracts";
 export const uncertainSubmissions = new Map<string, ThreadId>();
+type UiTarget = string | { recover: string };
 declare global {
   interface Window {
     desktopUiUpdates?: {
       onStaged?(check: () => void): () => void;
-      check(): Promise<string | null>;
-      activate(revision: string): Promise<boolean>;
+      check(): Promise<UiTarget | null>;
+      activate(revision: UiTarget): Promise<boolean>;
       waitingForAuth?(waiting: boolean): void;
       rendered(): void;
       connected(): void;
@@ -44,9 +45,12 @@ export function createSendGuard() {
   };
 }
 
-export function refreshIdle() {
+export function refreshIdle(recovering = false) {
   return (
-    desktopUiReceipts.ready() && !activating && pending === 0 && uncertainSubmissions.size === 0
+    (recovering || desktopUiReceipts.ready()) &&
+    !activating &&
+    pending === 0 &&
+    uncertainSubmissions.size === 0
   );
 }
 
@@ -218,13 +222,15 @@ export function readingHistory() {
 }
 
 export async function activateUi(
-  revision: string,
+  revision: UiTarget,
   capture: () => { drafts: string; positions: string } | null,
+  canCommit: () => boolean = () => true,
 ) {
   const bridge = window.desktopUiUpdates;
-  if (!bridge || !refreshIdle() || readingHistory()) return false;
+  if (!bridge || !refreshIdle(typeof revision !== "string") || readingHistory()) return false;
   let accepted = false;
   let written: string | undefined;
+  let previous: string | null = null;
   const body = document.body;
   const inert = body.inert;
   activating = true;
@@ -238,10 +244,12 @@ export async function activateUi(
       route: route(url),
       ticket: url.searchParams.get("__uiTicket"),
     });
+    previous = window.sessionStorage.getItem(checkpointKey);
     window.sessionStorage.setItem(checkpointKey, raw);
     written = raw;
     if (window.sessionStorage.getItem(checkpointKey) !== raw) return false;
     body.inert = true;
+    if (!canCommit()) return false;
     accepted = await bridge.activate(revision);
     return accepted;
   } catch {
@@ -252,7 +260,8 @@ export async function activateUi(
       body.inert = inert;
       try {
         if (written && window.sessionStorage.getItem(checkpointKey) === written) {
-          window.sessionStorage.removeItem(checkpointKey);
+          if (previous !== null) window.sessionStorage.setItem(checkpointKey, previous);
+          else window.sessionStorage.removeItem(checkpointKey);
         }
       } catch {
         /* Storage unavailable. */

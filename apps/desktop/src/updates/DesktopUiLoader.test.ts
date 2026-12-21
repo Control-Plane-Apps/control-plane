@@ -330,6 +330,80 @@ describe("signed UI selection", () => {
         }),
       ),
   );
+  it.effect(
+    "expires a rendered trial without quarantining it and recovers on the latest route",
+    () =>
+      withFiles(
+        Effect.gen(function* () {
+          const { open, stage } = yield* fixture();
+          const loader = yield* open();
+          vi.useFakeTimers();
+          const previous = yield* stage(1);
+          loader.pin(previous);
+          yield* awaitP(loader.healthy(previous));
+          const windows = createUiWindows(loader);
+          const window = createWindow(windows);
+          window.receipt("rendered");
+          window.receipt("connected");
+          const candidate = yield* stage(2);
+          window.setRoute("#/env/first");
+          expect(window.activate(yield* awaitP(window.check()))).toBe(true);
+          const trial = window.url();
+          window.receipt("rendered");
+          window.setRoute("#/env/second");
+          yield* awaitP(vi.advanceTimersByTimeAsync(149_999));
+          expect(yield* awaitP(window.check())).toBeNull();
+          yield* awaitP(vi.advanceTimersByTimeAsync(1));
+          const recovery = yield* awaitP(window.check());
+          expect(recovery).toEqual({ recover: trial.searchParams.get("__uiTicket") });
+          expect(window.activate({ recover: "stale" })).toBe(false);
+          expect(window.activate(recovery)).toBe(true);
+          expect(window.url().hash).toBe("#/env/second");
+          expect((yield* awaitP(windows.serve(window.url())))?.bytes?.toString()).toContain(
+            "build1",
+          );
+          expect(window.activate(recovery)).toBe(false);
+          window.receipt("connected", trial);
+          window.receipt("rendered");
+          const fallback = window.url();
+          yield* awaitP(vi.advanceTimersByTimeAsync(300_000));
+          expect(window.url()).toEqual(fallback);
+          expect((yield* open()).current()).toBe(previous);
+          expect(yield* awaitP(window.check())).toBe(candidate.revision);
+          yield* stage(3);
+          expect(yield* awaitP(window.check())).toBe("build3");
+          window.close();
+        }),
+      ),
+  );
+  it.effect(
+    "recovers a frozen renderer after the verification deadline only when its probe fails",
+    () =>
+      withFiles(
+        Effect.gen(function* () {
+          const { open, stage } = yield* fixture();
+          const loader = yield* open();
+          const windows = createUiWindows(loader);
+          vi.useFakeTimers();
+          const window = createWindow(windows);
+          yield* stage(1);
+          window.setRoute("#/env/frozen");
+          window.activate(yield* awaitP(window.check()));
+          window.receipt("rendered");
+          window.send.mockImplementation(() => {});
+          yield* awaitP(vi.advanceTimersByTimeAsync(180_000));
+          expect(window.send).toHaveBeenCalledWith(UI_PROBE, expect.any(String));
+          expect((yield* awaitP(loader.candidate()))?.revision).toBe("build1");
+          const reopened = window.nextLoad();
+          yield* awaitP(vi.advanceTimersByTimeAsync(10_000));
+          yield* awaitP(reopened);
+          expect(window.url().hash).toBe("#/env/frozen");
+          expect(yield* awaitP(windows.serve(window.url()))).toBeNull();
+          expect(yield* awaitP(loader.candidate())).toBeNull();
+          window.close();
+        }),
+      ),
+  );
   it.effect("does not promote offline renders or quarantine them on timeout", () =>
     withFiles(
       Effect.gen(function* () {

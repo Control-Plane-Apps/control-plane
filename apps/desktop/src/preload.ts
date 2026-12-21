@@ -474,7 +474,7 @@ if (
       };
     },
     check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
-    activate: (revision: string) =>
+    activate: (revision: string | { recover: string }) =>
       ipcRenderer.invoke(IpcChannels.UI_ACTIVATE, revision).catch(() => false),
     waitingForAuth: (waiting: boolean) => {
       if (uiTicket)

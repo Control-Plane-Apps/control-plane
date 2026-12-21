@@ -5,7 +5,7 @@ import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE, UI_STAGED } from "../ipc/ch
 import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 // A responsive renderer can still be stuck waiting for authentication.
-const TRIAL_MOUNT_LIMIT_MS = 150_000;
+const TRIAL_LIMIT_MS = 150_000;
 
 type Cancel = () => void;
 const none: Cancel = () => undefined;
@@ -43,6 +43,7 @@ export function createUiWindows(loader: UiLoader) {
     let rendered = false;
     let connected = false;
     let waiting = false;
+    let trialState: "pending" | "recovering" | undefined;
     let probe: string | undefined;
     let cancelTrial = none;
     let cancelTimer = none;
@@ -57,7 +58,7 @@ export function createUiWindows(loader: UiLoader) {
 
     // The renderer main thread must still service IPC during a backend outage.
     // Probe from the shell so a frozen renderer cannot suspend recovery.
-    function monitorAuthWait() {
+    function monitorResponsiveness() {
       cancelTimer = after(30_000, () => {
         probe = NodeCrypto.randomUUID();
         cancelTimer = after(10_000, () => void fail());
@@ -77,6 +78,7 @@ export function createUiWindows(loader: UiLoader) {
 
     function clear() {
       cancelTrial();
+      trialState = undefined;
       endWait();
       tickets.delete(ticket);
       ticket = "";
@@ -122,20 +124,49 @@ export function createUiWindows(loader: UiLoader) {
     }
 
     contents.ipc.handle(UI_CHECK, async (event) => {
-      if (!trusted(event) || (active && !(rendered && connected))) return null;
+      if (!trusted(event)) return null;
+      if (trialState === "recovering") return { recover: ticket };
+      if (active && (!rendered || trialState === "pending")) return null;
+      const expected = ticket;
       const candidate = (await loader.candidate(offered)) ?? loader.current();
+      if (ticket !== expected || contents.isDestroyed()) return null;
       offered = candidate?.revision === active?.revision ? null : candidate;
       return offered?.revision ?? null;
     });
     contents.ipc.handle(UI_ACTIVATE, (event, revision: unknown) => {
-      if (!trusted(event) || !offered || revision !== offered.revision || !loader.eligible(offered))
-        return false;
+      if (!trusted(event)) return false;
+      if (
+        trialState === "recovering" &&
+        active &&
+        typeof revision === "object" &&
+        revision &&
+        "recover" in revision &&
+        revision.recover === ticket
+      ) {
+        const verified = loader.current();
+        navigate(verified?.revision === active.revision ? null : verified, contents.getURL(), true);
+        return true;
+      }
+      if (!offered || revision !== offered.revision || !loader.eligible(offered)) return false;
       const location = contents.getURL();
       const trial = offered;
       navigate(trial, location);
       // Only an explicit activation starts this deadline. An outage can also
       // affect the fallback, so never repeat the switch or quarantine on time alone.
-      cancelTrial = after(TRIAL_MOUNT_LIMIT_MS, () => {
+      trialState = "pending";
+      cancelTrial = after(TRIAL_LIMIT_MS, () => {
+        if (rendered) {
+          // A mounted window may have new drafts or sends. Let it checkpoint
+          // safely before switching back. Polling retries a missed signal.
+          trialState = "recovering";
+          monitorResponsiveness();
+          try {
+            if (!contents.isDestroyed()) contents.send(UI_STAGED);
+          } catch {
+            // The renderer may be tearing down.
+          }
+          return;
+        }
         const verified = loader.current();
         navigate(verified?.revision === trial.revision ? null : verified, location, true);
       });
@@ -146,13 +177,13 @@ export function createUiWindows(loader: UiLoader) {
       if (!rendered && !waiting && phase === "auth-wait") {
         cancelTimer();
         waiting = true;
-        monitorAuthWait();
+        monitorResponsiveness();
         return;
       }
       if (phase === "responsive" && probe && nonce === probe) {
         cancelTimer();
         probe = undefined;
-        monitorAuthWait();
+        monitorResponsiveness();
         return;
       }
       if (!rendered && phase === "auth-settled" && waiting) {
@@ -160,14 +191,18 @@ export function createUiWindows(loader: UiLoader) {
         armRenderDeadline();
         return;
       }
-      // A rendered offline window is usable. Only render failure has a deadline.
-      if (phase === "rendered") {
-        cancelTrial();
+      // A mount satisfies the renderer watchdog, but not the trial deadline.
+      if (!rendered && phase === "rendered") {
         endWait();
         rendered = true;
       }
       if (phase === "connected") connected = true;
-      if (rendered && connected) void loader.healthy(active).catch(() => undefined);
+      if (rendered && connected) {
+        endWait();
+        cancelTrial();
+        trialState = undefined;
+        void loader.healthy(active).catch(() => undefined);
+      }
     });
     contents.on("did-navigate-in-page", (_event, url, main) => {
       if (main && url.startsWith(home)) lastLocation = url;
