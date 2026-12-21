@@ -1,5 +1,5 @@
 import * as NodeCrypto from "node:crypto";
-import { CommandId, type ProjectId, type OrchestrationEvent } from "@cp/contracts";
+import { CommandId, ProjectId, type ThreadId, type OrchestrationEvent } from "@cp/contracts";
 import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { Context, DateTime, Effect, Layer, Option, Schema, Stream, type Scope } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -25,6 +25,7 @@ import {
   type Evidence,
 } from "./statusModel.ts";
 import { setStatusUpdating } from "../statusLive.ts";
+import { makeStatusPlacements, projectRemoteAgent } from "../agentMachines/statusPlacements.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 
 export const StatusModelReactor = Context.Reference<Effect.Effect<void, never, Scope.Scope>>(
@@ -34,6 +35,23 @@ export const StatusModelReactor = Context.Reference<Effect.Effect<void, never, S
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const notes = statusClarifications();
 export const clarifyStatus = notes.set;
+function withStatusOwner<A, E, R>(
+  sql: SqlClient.SqlClient,
+  id: ProjectId,
+  owner: ThreadId,
+  key: string,
+  work: Effect.Effect<A, E, R>,
+) {
+  return withProjectWriter(
+    sql,
+    id,
+    Effect.gen(function* () {
+      if ((yield* localStatusOwner(sql, id, owner)) === key) return yield* work;
+    }),
+    "status",
+  );
+}
+
 export const layer = Layer.effect(
   StatusModelReactor,
   Effect.gen(function* () {
@@ -107,33 +125,37 @@ export const layer = Layer.effect(
             ...(turnOnly ? { turnOnly: true } : {}),
           })),
         });
-        const result = yield* withProjectWriter(
+        const result = yield* withStatusOwner(
           sql,
           id,
-          Effect.gen(function* () {
-            if ((yield* localStatusOwner(sql, id, current.owner)) !== current.ownerKey) return;
-            return yield* sessions.generate(
-              id,
-              instance,
-              key,
-              {
-                modelSelection: {
-                  ...selection,
-                  options: [
-                    {
-                      id: instance.driverKind === "claudeAgent" ? "effort" : "reasoningEffort",
-                      value: "low",
-                    },
-                  ],
-                },
-                prompt,
-                instructions: statusInstructions,
+          current.owner,
+          current.ownerKey,
+          sessions.generate(
+            id,
+            instance,
+            key,
+            {
+              modelSelection: {
+                ...selection,
+                options: [
+                  {
+                    id: instance.driverKind === "claudeAgent" ? "effort" : "reasoningEffort",
+                    value: "low",
+                  },
+                ],
               },
-              account,
-              current.ownerKey,
-            );
-          }),
-          "status",
+              prompt,
+              instructions: statusInstructions,
+            },
+            account,
+            current.ownerKey,
+            Effect.gen(function* () {
+              if ((yield* localStatusOwner(sql, id, current.owner)) !== current.ownerKey)
+                return false;
+              const latest = yield* resolve(id);
+              return latest.instance === instance && latest.key === key;
+            }).pipe(Effect.orElseSucceed(() => false)),
+          ),
         );
         if (
           result === undefined ||
@@ -174,18 +196,22 @@ export const layer = Layer.effect(
           )
             continue;
 
-          yield* withProjectWriter(
+          const createdAt = DateTime.formatIso(yield* DateTime.now);
+          yield* withStatusOwner(
             sql,
             id,
-            commands.dispatch({
-              type: "project.status.set",
-              projectId: id,
-              actor: "status-model",
-              ...write,
-              commandId: CommandId.make("status-model:" + NodeCrypto.randomUUID()),
-              createdAt: DateTime.formatIso(yield* DateTime.now),
-            }),
-            "status",
+            current.owner,
+            current.ownerKey,
+            Effect.suspend(() =>
+              commands.dispatch({
+                type: "project.status.set",
+                projectId: id,
+                actor: "status-model",
+                ...write,
+                commandId: CommandId.make("status-model:" + NodeCrypto.randomUUID()),
+                createdAt,
+              }),
+            ),
           );
         }
       }, Effect.timeout("90 seconds"));
@@ -194,12 +220,32 @@ export const layer = Layer.effect(
         setStatusUpdating,
       );
       const scope = yield* Effect.scope;
-      const accept = statusEventGate(yield* commands.latestSequence);
-      const events = yield* commands.subscribeDomainEvents;
-      const projects = yield* snapshots
-        .getProjectShells()
-        .pipe(Effect.catch(() => Effect.succeed([])));
-      const changedAgents = remoteStatusChanges(projects);
+      // Read the synchronous placement registry before subscribing. A projected
+      // shell fetched afterwards can already include a buffered completion.
+      const readPlacements = yield* makeStatusPlacements;
+      const baseline = yield* commands.latestSequence;
+      const placements = yield* readPlacements.pipe(Effect.option);
+      const live = yield* commands.subscribeDomainEvents;
+      const gap = (yield* commands.latestSequence) - baseline;
+      const accept = statusEventGate(baseline);
+      const events =
+        gap > 0
+          ? Stream.concat(
+              commands.readEvents(baseline, gap).pipe(Stream.catch(() => Stream.empty)),
+              live,
+            )
+          : live;
+      const groups = Map.groupBy(
+        Option.getOrElse(placements, () => []),
+        (r) => r.homeProjectId,
+      );
+      const changedAgents = remoteStatusChanges(
+        Array.from(groups, ([id, records]) => ({
+          id: ProjectId.make(id),
+          remoteAgents: records.map(projectRemoteAgent),
+        })),
+        Option.isSome(placements),
+      );
       const processEvent = Effect.fnUntraced(function* (event: OrchestrationEvent) {
         if (!accept(event)) return;
         if (
@@ -281,10 +327,6 @@ export const layer = Layer.effect(
         if (work) yield* Effect.forkIn(work, scope);
       });
       yield* Effect.forkScoped(
-        events.pipe(Stream.runForEach((e) => processEvent(e).pipe(Effect.ignoreCause))),
-        { startImmediately: true },
-      );
-      yield* Effect.forkScoped(
         Effect.forever(Effect.sleep("5 seconds").pipe(Effect.andThen(sessions.expire()))),
       );
       yield* Effect.forkScoped(
@@ -301,9 +343,15 @@ export const layer = Layer.effect(
             ),
           ),
         ),
+        { startImmediately: true },
       );
       yield* Effect.forkScoped(
         registry.streamChanges.pipe(Stream.runForEach(() => sessions.reset)),
+        { startImmediately: true },
+      );
+      yield* Effect.forkScoped(
+        events.pipe(Stream.runForEach((e) => processEvent(e).pipe(Effect.ignoreCause))),
+        { startImmediately: true },
       );
     });
   }),

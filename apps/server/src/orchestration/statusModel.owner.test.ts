@@ -9,11 +9,14 @@ import {
 } from "@cp/contracts";
 import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import { it, expect } from "@effect/vitest";
-import { Deferred, Effect, Option, Stream } from "effect";
+import { Deferred, Effect, Fiber, Option, Stream } from "effect";
 import { ProviderInstanceRegistry } from "../provider/Services/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { makeRecord } from "../agentMachines/testFixtures.ts";
+import { subscribeStatusUpdating } from "../statusLive.ts";
 import { layer, StatusModelReactor } from "./StatusModelReactor.ts";
 import createEvents from "../persistence/Migrations/001_OrchestrationEvents.ts";
 import createHistory from "../persistence/Migrations/083_StatusUpdates.ts";
@@ -55,6 +58,11 @@ it.effect(
           yield* sql`CREATE TABLE project_move_writers(project_id, operation_id, owner_pid, owner_host, owner_generation, kind, terminal_cwd, terminal_thread, terminal_worktree)`;
           const drained = yield* Deferred.make<void>();
           const generated = yield* Deferred.make<void>();
+          const writes: string[] = [];
+          const replaceOwner = name === "replace";
+          const switchAccount = name === "switch";
+          const closed = yield* Deferred.make<void>();
+          let account = "initial";
           const result = {
             type: "thread.message-sent",
             sequence: 1,
@@ -75,13 +83,27 @@ it.effect(
             metadata: {},
             payload: { projectId: project },
           } as OrchestrationEvent;
-          const stream = Stream.fromIterable([result, result, refresh]).pipe(
-            Stream.ensuring(Deferred.succeed(drained, undefined)),
-          );
+          const shellOnly = name === "startup" || name === "reconnect";
+          const stream = Stream.fromIterable(
+            shellOnly
+              ? [refresh, refresh, { ...refresh, sequence: 3 } as OrchestrationEvent]
+              : [result, result, refresh],
+          ).pipe(Stream.ensuring(Deferred.succeed(drained, undefined)));
           const shell = {
             id: project,
-            assistant: { coordinatorThreadId: owner },
-            remoteAgents: [linked],
+            assistant: {
+              coordinatorThreadId: owner,
+              statuses: [
+                {
+                  id: "test",
+                  title: "Checks",
+                  kind: "in-progress",
+                  updatedAt: "2025-12-01",
+                  agents: [linked.threadId],
+                },
+              ],
+            },
+            remoteAgents: [{ ...linked, phase: "completed" }],
           };
           const instanceId = ProviderInstanceId.make("codex");
           const instance = {
@@ -89,43 +111,78 @@ it.effect(
             driverKind: "codex",
             enabled: true,
             snapshot: {
-              getSnapshot: Effect.succeed({
+              getSnapshot: Effect.sync(() => ({
                 instanceId,
                 driver: "codex",
                 enabled: true,
                 installed: true,
-                auth: { status: "authenticated" },
+                auth: { status: "authenticated", account },
                 models: [{ slug: "gpt-6-luna" }],
-              }),
+              })),
             },
             textGeneration: {
               openStatusProvider: Effect.succeed({
                 open: () =>
-                  Effect.succeed({
-                    close: Effect.void,
-                    generate: (prompt: string) =>
-                      Effect.gen(function* () {
-                        calls.push(name);
-                        expect(prompt).toContain("Tests passed");
-                        yield* Deferred.succeed(generated, undefined);
-                        return '{"changes":[]}';
-                      }),
+                  Effect.sync(() => {
+                    // A new auth snapshot can precede the registry notification.
+                    if (switchAccount) account = "replacement";
+                    return {
+                      close: Deferred.succeed(closed, undefined).pipe(Effect.asVoid),
+                      generate: (prompt: string) =>
+                        Effect.gen(function* () {
+                          calls.push(name);
+                          expect(prompt).toContain(shellOnly ? "open completed" : "Tests passed");
+                          // Acquire the generation permit normally. Replace the owner
+                          // only as the separate write permit is acquired.
+                          if (replaceOwner)
+                            yield* sql`CREATE TRIGGER replace_owner AFTER INSERT ON project_move_writers
+                          BEGIN UPDATE projection_threads SET created_at='replacement'; END`;
+                          yield* Deferred.succeed(generated, undefined);
+                          return '{"changes":[{"id":"test","title":"Checks","summary":"Passed","update":"Tests passed.","statusKind":"in-progress"}]}';
+                        }),
+                    };
                   }),
               }),
             },
           };
+          let subscribed = false;
           yield* Effect.scoped(
             Effect.gen(function* () {
               const start = yield* StatusModelReactor;
               yield* start;
               yield* Deferred.await(drained);
-              if (name === "current") yield* Deferred.await(generated);
+              if (switchAccount) yield* Deferred.await(closed);
+              if (name === "current" || name === "startup" || replaceOwner) {
+                yield* Deferred.await(generated);
+                yield* subscribeStatusUpdating(project).pipe(
+                  Stream.filter((snapshot) => !snapshot.ids.length),
+                  Stream.runHead,
+                );
+              }
             }).pipe(
               Effect.provide(layer),
               Effect.provideService(OrchestrationEngineService, {
-                latestSequence: Effect.succeed(0),
-                subscribeDomainEvents: Effect.succeed(stream),
+                latestSequence: Effect.sync(() => (subscribed && shellOnly ? 2 : 0)),
+                dispatch: () =>
+                  Effect.sync(() => {
+                    writes.push("write");
+                    return { sequence: 4 };
+                  }),
+                readEvents: () => Stream.make(refresh),
+                subscribeDomainEvents: Effect.sync(() => {
+                  subscribed = true;
+                  return stream;
+                }),
               } as unknown as OrchestrationEngineService["Service"]),
+              Effect.provideService(RemoteAgentStore, {
+                listForStatus: Effect.sync(() => [
+                  makeRecord({
+                    homeProjectId: project,
+                    threadId: linked.threadId,
+                    lastPhase: subscribed || name === "reconnect" ? "completed" : "running",
+                  }),
+                ]),
+              } as unknown as RemoteAgentStore["Service"]),
               Effect.provideService(ProjectionSnapshotQuery, {
                 getProjectShells: () => Effect.succeed([shell]),
                 getProjectShellById: () =>
@@ -145,7 +202,16 @@ it.effect(
               } as unknown as ServerSettingsService["Service"]),
             ),
           );
-          expect(Boolean(yield* check)).toBe(name === "current");
+          expect(Boolean(yield* check)).toBe(
+            name === "current" || shellOnly || replaceOwner || switchAccount,
+          );
+          expect(writes).toEqual(name === "current" ? ["write"] : []);
+          if (replaceOwner) {
+            expect(
+              yield* sql`SELECT 1 FROM projection_threads WHERE created_at='replacement'`,
+            ).toHaveLength(1);
+            expect(yield* sql`SELECT * FROM project_move_writers`).toEqual([]);
+          }
           if (role === "source") {
             // No response from the new owner is never permission to fall back.
             expect(yield* check).toBeUndefined();
@@ -163,7 +229,11 @@ it.effect(
       yield* host("previous", true, true, "source");
       expect(calls).toEqual([]);
       yield* host("current", true, true, "target");
-      expect(calls).toEqual(["current"]);
+      yield* host("startup", true, true, "");
+      yield* host("reconnect", true, true, "");
+      yield* host("replace", true, true, "target");
+      yield* host("switch", true, true, "target");
+      expect(calls).toEqual(["current", "startup", "replace"]);
     }),
 );
 
@@ -274,3 +344,73 @@ it.effect(
       }),
     ),
 );
+
+for (const change of ["account", "registry", "before send"] as const) {
+  it.effect("discards a pending status session after a change: " + change, () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sessions = yield* makeStatusSessions;
+        const opening = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const prompts: string[] = [];
+        let closed = 0,
+          released = 0;
+        const instance = {
+          driverKind: "codex",
+          textGeneration: {
+            openStatusProvider: Effect.gen(function* () {
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  released++;
+                }),
+              );
+              return {
+                open: (input: { prompt: string }) =>
+                  Effect.gen(function* () {
+                    if (input.prompt) prompts.push(input.prompt);
+                    yield* Deferred.succeed(opening, undefined);
+                    yield* Deferred.await(resume);
+                    return {
+                      close: Effect.sync(() => {
+                        closed++;
+                      }),
+                      generate: (prompt: string) =>
+                        Effect.sync(() => {
+                          prompts.push(prompt);
+                          return "unexpected";
+                        }),
+                    };
+                  }),
+              };
+            }),
+          },
+        } as unknown as ProviderInstance;
+        const pending = yield* Effect.forkScoped(
+          sessions.generate(
+            project,
+            instance,
+            "old",
+            {
+              prompt: "private board",
+              instructions: "",
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-luna" },
+            },
+            "old",
+            "owner",
+            Effect.sync(() => change !== "before send"),
+          ),
+        );
+        yield* Deferred.await(opening);
+        expect(sessions.projects()).toEqual([project]);
+        if (change === "account") yield* sessions.invalidate(project, "new");
+        if (change === "registry") yield* sessions.reset;
+        yield* Deferred.succeed(resume, undefined);
+        expect((yield* Fiber.await(pending))._tag).toBe("Failure");
+        expect(prompts).toEqual([]);
+        expect(closed).toBe(1);
+        expect(released).toBe(1);
+        expect(sessions.projects()).toEqual([]);
+      }),
+    ),
+  );
+}

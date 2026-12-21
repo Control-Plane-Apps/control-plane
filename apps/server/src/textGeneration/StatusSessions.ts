@@ -62,6 +62,7 @@ type Entry = {
 export const makeStatusSessions = Effect.gen(function* () {
   const pools = new Map<ProviderInstance | string, Pool>();
   const sessions = new Map<ProjectId, Entry>();
+  const pending = new Map<ProjectId, { key: string; owner: string }>();
   const release = Effect.fnUntraced(function* (pool: Pool) {
     if (--pool.refs === 0) {
       if (pools.get(pool.identity) === pool) pools.delete(pool.identity);
@@ -69,15 +70,18 @@ export const makeStatusSessions = Effect.gen(function* () {
     }
   });
   const forget = Effect.fnUntraced(function* (id: ProjectId) {
+    pending.delete(id);
     const entry = sessions.get(id);
     if (!entry) return;
     sessions.delete(id);
     yield* entry.session.close.pipe(Effect.timeout("2 seconds"), Effect.ignoreCause);
     yield* release(entry.pool);
   });
-  const reset = Effect.suspend(() =>
-    Effect.forEach([...sessions.keys()], forget, { discard: true }),
-  );
+  const reset = Effect.suspend(() => {
+    pending.clear();
+    pools.clear();
+    return Effect.forEach([...sessions.keys()], forget, { discard: true });
+  });
   yield* Effect.addFinalizer(() => reset);
   const expire = Effect.fnUntraced(function* (at?: number) {
     const now = at ?? (yield* Clock.currentTimeMillis);
@@ -90,6 +94,7 @@ export const makeStatusSessions = Effect.gen(function* () {
     input: StatusInput,
     account = key,
     owner = "",
+    stillCurrent: Effect.Effect<boolean> = Effect.succeed(true),
   ) {
     if (statusModelDisabledReason(instance.driverKind))
       return yield* Effect.fail("No isolated status provider");
@@ -112,6 +117,8 @@ export const makeStatusSessions = Effect.gen(function* () {
       entry = undefined;
     }
     if (!entry) {
+      const request = { key, owner };
+      pending.set(id, request);
       let pool = pools.get(identity);
       if (!pool || pool.account !== account) {
         const scope = Scope.makeUnsafe();
@@ -127,12 +134,30 @@ export const makeStatusSessions = Effect.gen(function* () {
       pool.refs++;
       const acquired = pool;
       const session = yield* pool.connection.pipe(
-        Effect.flatMap((p) => p.open(input)),
+        // Do not expose board contents while opening a provider session.
+        Effect.flatMap((p) => p.open({ ...input, prompt: "" })),
         Scope.provide(pool.scope),
-        Effect.onError(() => release(acquired)),
+        Effect.onError(() => {
+          if (pending.get(id) === request) pending.delete(id);
+          return release(acquired);
+        }),
       );
+      if (pending.get(id) !== request) {
+        yield* session.close.pipe(Effect.timeout("2 seconds"), Effect.ignoreCause);
+        yield* release(acquired);
+        return yield* Effect.fail("Status provider changed during acquisition");
+      }
+      pending.delete(id);
       entry = { pool, instance, key, owner, session, count: 0, used: now };
       sessions.set(id, entry);
+    }
+    if (
+      !(yield* stillCurrent) ||
+      sessions.get(id) !== entry ||
+      pools.get(identity) !== entry.pool
+    ) {
+      if (sessions.get(id) === entry) yield* forget(id);
+      return yield* Effect.fail("Status provider changed before generation");
     }
     entry.used = now;
     const text = yield* entry.session.generate(input.prompt).pipe(Effect.onError(() => forget(id)));
@@ -141,14 +166,14 @@ export const makeStatusSessions = Effect.gen(function* () {
     return text;
   });
   const invalidate = (id: ProjectId, key: string) =>
-    sessions.get(id)?.key !== key ? forget(id) : Effect.void;
+    (sessions.get(id) ?? pending.get(id))?.key !== key ? forget(id) : Effect.void;
   return {
     generate,
     forget,
     reset,
     expire,
     invalidate,
-    owner: (id: ProjectId) => sessions.get(id)?.owner,
-    projects: () => [...sessions.keys()],
+    owner: (id: ProjectId) => (sessions.get(id) ?? pending.get(id))?.owner,
+    projects: () => [...sessions.keys(), ...pending.keys()],
   };
 });

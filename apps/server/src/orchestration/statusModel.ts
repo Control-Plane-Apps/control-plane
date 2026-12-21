@@ -200,12 +200,13 @@ export function remoteStatusChanges(
     id: ProjectId;
     remoteAgents?: readonly StatusRemoteAgent[] | undefined;
   }[] = [],
+  completeBaseline = false,
 ) {
   const known = new Map<ProjectId, Map<string, string>>();
   const offline = (agent: StatusRemoteAgent) =>
     "offline/" + (agent.lastActivityAt ?? agent.createdAt);
   const observe = (id: ProjectId, agents: readonly StatusRemoteAgent[], delivered?: string) => {
-    const previous = known.get(id);
+    const previous = known.get(id) ?? (completeBaseline ? new Map<string, string>() : undefined);
     const current = new Map(previous);
     const changes: StatusRemoteAgent[] = [];
     for (const agent of agents) {
