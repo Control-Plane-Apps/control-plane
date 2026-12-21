@@ -3,6 +3,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollVie
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import {
+  statusModelDisabledReason,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -311,43 +312,50 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                                     }}
                                   />
                                 ) : null}
-                                {reference.environment.serverConfig.providers.flatMap((provider) =>
-                                  provider.models
-                                    .filter((model) =>
-                                      targets.every((t) =>
-                                        t.environment.serverConfig.providers.some(
-                                          (p) =>
-                                            p.enabled &&
-                                            p.supportsTextGeneration !== false &&
-                                            p.instanceId === provider.instanceId &&
-                                            p.driver === provider.driver &&
-                                            p.models.some((m) => m.slug === model.slug),
+                                {reference.environment.serverConfig.providers.flatMap(
+                                  (provider) => {
+                                    const reason = status
+                                      ? statusModelDisabledReason(provider.driver)
+                                      : null;
+                                    return provider.models
+                                      .filter((model) =>
+                                        targets.every((t) =>
+                                          t.environment.serverConfig.providers.some(
+                                            (p) =>
+                                              p.enabled &&
+                                              p.supportsTextGeneration !== false &&
+                                              p.instanceId === provider.instanceId &&
+                                              p.driver === provider.driver &&
+                                              p.models.some((m) => m.slug === model.slug),
+                                          ),
                                         ),
-                                      ),
-                                    )
-                                    .map((model) => (
-                                      <ChoiceRow
-                                        key={provider.instanceId + ":" + model.slug}
-                                        label={model.name}
-                                        description={provider.displayName ?? provider.instanceId}
-                                        selected={
-                                          !mixed &&
-                                          selected?.instanceId === provider.instanceId &&
-                                          selected.model === model.slug
-                                        }
-                                        separated
-                                        disabled={disabled}
-                                        onPress={() => {
-                                          write({
-                                            [key]: {
-                                              instanceId: provider.instanceId,
-                                              model: model.slug,
-                                            },
-                                          });
-                                          setModelPicker(null);
-                                        }}
-                                      />
-                                    )),
+                                      )
+                                      .map((model) => (
+                                        <ChoiceRow
+                                          key={provider.instanceId + ":" + model.slug}
+                                          label={model.name}
+                                          description={
+                                            reason ?? provider.displayName ?? provider.instanceId
+                                          }
+                                          selected={
+                                            !mixed &&
+                                            selected?.instanceId === provider.instanceId &&
+                                            selected.model === model.slug
+                                          }
+                                          separated
+                                          disabled={disabled || reason !== null}
+                                          onPress={() => {
+                                            write({
+                                              [key]: {
+                                                instanceId: provider.instanceId,
+                                                model: model.slug,
+                                              },
+                                            });
+                                            setModelPicker(null);
+                                          }}
+                                        />
+                                      ));
+                                  },
                                 )}
                               </>
                             ) : null}

@@ -21,6 +21,7 @@ import {
 } from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_UNIFIED_SETTINGS,
+  statusModelDisabledReason,
   type DiffLayout,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
@@ -1289,6 +1290,13 @@ export function GeneralSettingsPanel() {
   const backgroundActivityProfileOption = resolveBackgroundActivityProfileOption(settings);
   const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
+  const getStatusModelDisabledReason = (instanceId: ProviderInstanceId, model: string) => {
+    const entry = textGenerationModelInstanceEntries.find((item) => item.instanceId === instanceId);
+    return (
+      (entry && statusModelDisabledReason(entry.driverKind)) ??
+      textGenerationModelDisabledReason(instanceId, model)
+    );
+  };
   const mixedStatusModel = useScopedSettingsMixed(["statusModelSelection"]);
   const statusModel = settings.statusModelSelection;
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
@@ -1524,9 +1532,9 @@ export function GeneralSettingsPanel() {
                   : !statusModel
                     ? { triggerLabel: "Automatic (latest Luna)" }
                     : {})}
-                getModelDisabledReason={textGenerationModelDisabledReason}
+                getModelDisabledReason={getStatusModelDisabledReason}
                 onInstanceModelChange={(instanceId, model) => {
-                  if (!textGenerationModelDisabledReason(instanceId, model))
+                  if (!getStatusModelDisabledReason(instanceId, model))
                     updateSettings({
                       statusModelSelection: createModelSelection(instanceId, model),
                     });

@@ -1,3 +1,4 @@
+import { statusModelDisabledReason } from "@cp/contracts";
 import type { ModelSelection, ProjectId, ServerProvider, ServerSettings } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -90,8 +91,7 @@ export const makeStatusSessions = Effect.gen(function* () {
     account = key,
     owner = "",
   ) {
-    // These ACP drivers can run provider-local tools without a client request.
-    if (instance.driverKind === "grok" || instance.driverKind === "cursor")
+    if (statusModelDisabledReason(instance.driverKind))
       return yield* Effect.fail("No isolated status provider");
     const open = instance.textGeneration.openStatusProvider;
     if (!open) return yield* Effect.fail("No isolated status provider");

@@ -1321,6 +1321,13 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
   return typeof enabled === "boolean" ? enabled : undefined;
 };
 
+// These drivers can run provider-local tools without a client request.
+export function statusModelDisabledReason(driver: ProviderDriverKind): string | null {
+  return driver === "grok" || driver === "cursor"
+    ? "This provider cannot disable tools for status updates."
+    : null;
+}
+
 /**
  * Default enabled state for a built-in driver when neither the envelope nor
  * the config blob carries a flag. Derived from the driver's settings schema
