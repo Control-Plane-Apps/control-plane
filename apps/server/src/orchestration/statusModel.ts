@@ -449,49 +449,58 @@ function testedProgress(row: ProjectStatus, passed: boolean | undefined) {
 // Only the test result is tracked across clauses. No report can establish
 // completion, inclusion in a build, merge or release.
 function activityIn(row: ProjectStatus, body: string) {
-  let checks: "running" | "reported" | "failed" | undefined;
+  let checks: "uncertain" | "running" | "reported" | "failed" | undefined;
   let packaging = false;
   const text = body
     .toLowerCase()
     .replaceAll("@row", "")
     .replaceAll(row.title.toLowerCase(), "@row")
     .replace(/testing is complete and passed for @row/g, "tests for @row passed");
-  for (const clause of text.split(/[.!;]\s+|,? (?:and|but) |, /)) {
-    const predicate = clause
-      .replace(/^(?:@row|it|the (?:feature|change)):? /, "")
-      .replace(/[.!]$/, "");
-    if (
-      /^(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun)$/.test(
-        predicate,
-      ) ||
-      /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
-        predicate,
+  for (const sentence of text.split(/[.!;]\s+/)) {
+    // A bare pass after a conjunction can belong to a different subject.
+    let scoped = !/^(?:if|unless|assuming)\b/.test(sentence);
+    for (const clause of sentence.split(/,? (?:and|but) |, /)) {
+      const predicate = clause
+        .replace(/^(?:@row|it|the (?:feature|change)):? /, "")
+        .replace(/[.!]$/, "")
+        .replace(/^the (?:latest|most recent|current) /, "the ");
+      if (
+        /^(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun)$/.test(
+          predicate,
+        ) ||
+        /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
+          predicate,
+        )
       )
-    )
-      checks = "reported";
-    else if (
-      /^(?:the )?(?:tests?|checks?|verification|testing|re-?runs?|retests?) (?:(?:is|are) )?(?:still )?(?:running|under ?way|in progress|continues?)$/.test(
-        predicate,
+        checks = scoped ? "reported" : "uncertain";
+      else if (
+        /^(?:the )?(?:tests?|checks?|verification|testing|re-?runs?|retests?) (?:(?:is|are) )?(?:still )?(?:running|under ?way|in progress|continues?)$/.test(
+          predicate,
+        )
       )
-    )
-      checks = "running";
-    else if (
-      /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
-        predicate,
-      ) ||
-      /^(?:(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|is|are) )?(?:failed|failing|did not pass)|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest))(?: again)?$/.test(
-        predicate,
+        checks = "running";
+      else if (
+        /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
+          predicate,
+        ) ||
+        /^(?:(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|is|are) )?(?:failed|failing|did not pass)|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest))(?: again)?$/.test(
+          predicate,
+        )
       )
-    )
-      checks = "failed";
-    else if (
-      /^(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)\b/.test(predicate)
-    )
-      checks = undefined;
-    packaging =
-      /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
-        predicate,
-      );
+        checks = "failed";
+      else if (
+        /^(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?|retesting)\b/.test(
+          predicate,
+        ) ||
+        /^(?:correction|(?:those|these|that|this|the) (?:test )?results?)\b/.test(predicate)
+      )
+        checks = "uncertain";
+      else if (!clause.includes("@row")) scoped = false;
+      packaging =
+        /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
+          predicate,
+        );
+    }
   }
   return { checks, packaging };
 }

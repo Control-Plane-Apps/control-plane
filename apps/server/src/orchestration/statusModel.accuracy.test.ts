@@ -134,6 +134,20 @@ describe("plain progress from untrusted reports", () => {
         expect(write?.change).toEqual({ kind: "upsert", id: row.id, update: change?.update });
     }
   });
+  it.each([
+    "Calendar links passed tests. The latest rerun failed.",
+    "Calendar links passed tests. Those results were withdrawn.",
+    "Calendar links passed tests. Correction. That result was for calendar fonts.",
+    "Calendar links passed tests. Retesting is underway.",
+    "Calendar links failed verification. Calendar fonts was fixed and tests passed.",
+    "If the fix works, tests passed.",
+  ])("withholds Tested with or without an edit for %s", (text) => {
+    for (const proposals of [[], [active]]) {
+      const [change] = validatedChanges([row], [report(text)], proposals);
+      expect(change?.outcomes?.find((o) => o.label === "Tested")?.complete).not.toBe(true);
+    }
+  });
+
   it("updates only Tested from the latest unambiguous check, including across a packaging hold", () => {
     const passed = report("Calendar links passed tests.", 1);
     const failed = report("The rerun failed.", 2);
@@ -150,6 +164,10 @@ describe("plain progress from untrusted reports", () => {
     expect(
       validatedChanges([row], [held, passed, report("Checks failed.", 1)], [wait])[0]?.outcomes,
     ).toBeUndefined();
+    const withdrawn = report("Those results were withdrawn. Packaging is blocked by review.");
+    const [hold] = validatedChanges([row], [passed, withdrawn], [wait]);
+    expect(hold?.statusKind).toBe("waiting");
+    expect(hold?.outcomes).toBeUndefined();
     const last = {
       ...row,
       outcomes: done.outcomes.map((o) => ({ ...o, complete: o.label !== "Tested" })),
