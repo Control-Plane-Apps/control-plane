@@ -30,13 +30,15 @@ import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
 import {
-  hasVerifiedWork,
+  investigationEvidence,
+  type InvestigationPhase,
   NUDGE_INTERVAL_MS,
   NUDGE_MESSAGE_PREFIX,
   NUDGE_SOURCE_TITLE,
   NUDGE_TEXT,
   nudgeDue,
-  nudgeMessageId,
+  investigationId,
+  nextInvestigation,
 } from "../quietThreads/coordinatorNudge.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
@@ -712,10 +714,7 @@ export const layer = Layer.effect(
         // spinning after their board disappears.
         for (const id of due) engine.sync(id, { offline: true });
       });
-      // Each Project coordinator gets a real turn every two minutes while
-      // verified work runs under it. Only when work was first seen is kept in
-      // memory; the last check is read back from the coordinator's own
-      // messages, so a restart neither repeats nor replays one.
+      // A coordinator sees each observation at most twice, including across restarts.
       const activeSince = new Map<ThreadId, number>();
       const pushes = makeAgentPushQueries(sql);
       const nudge = Effect.fn("quiet.nudge")(function* () {
@@ -741,8 +740,44 @@ export const layer = Layer.effect(
         for (const p of projects) {
           const threadId = p.assistant!.coordinatorThreadId;
           // A failed linked read leaves only local projection rows as evidence.
-          const { agents, work } = projectAgents(threadId, p.id, local, records, new Map(), ok);
-          if (!hasVerifiedWork(threadId, agents, work)) {
+          const { agents } = projectAgents(threadId, p.id, local, records, new Map(), ok);
+          const phases = yield* sql<InvestigationPhase>`
+            SELECT q.manager_id AS owner,coalesce(q.next_worker_id,q.manager_id) AS target,
+              q.request_id AS request,q.receipt_revision AS revision,q.receipt_state AS receipt,
+              q.scope_version AS "scopeVersion",
+              (q.stopped IS NOT NULL OR coalesce((SELECT e.event_type FROM orchestration_events e
+                WHERE e.aggregate_kind='thread' AND e.stream_id=coalesce(q.next_worker_id,q.manager_id)
+                  AND e.event_type IN ('thread.turn-start-requested','thread.session-stop-requested',
+                    'thread.turn-interrupt-requested') ORDER BY e.sequence DESC LIMIT 1)
+                IN ('thread.session-stop-requested','thread.turn-interrupt-requested'),0)) AS stopped,
+              q.hold IS NOT NULL AS held,
+              (v.turn_id IS NOT NULL AND v.turn_id=t.latest_turn_id AND s.active_turn_id IS NULL
+                AND t.deleted_at IS NULL AND t.archived_at IS NULL) AS adopted,
+              (q.linked_completed IS NOT NULL OR v.state='completed') IS TRUE AS result,
+              (q.accepted=0 OR EXISTS(SELECT 1 FROM projection_turns pending
+                WHERE pending.thread_id=coalesce(q.next_worker_id,q.manager_id)
+                AND pending.state='pending' AND pending.turn_id IS NULL)) AS queued,
+              (q.linked_sent=1 AND q.accepted=0) AS uncertain
+            FROM manager_phases q
+            LEFT JOIN projection_turns v ON v.thread_id=coalesce(q.next_worker_id,q.manager_id)
+              AND v.turn_id=q.adopted_turn_id AND v.pending_message_id=q.request_id
+            LEFT JOIN projection_threads t ON t.thread_id=v.thread_id
+            LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
+            WHERE q.project_id=${p.id} AND q.coordinator_id=${threadId}
+              AND q.receipt_state IS NOT NULL AND q.receipt_state!='verified'
+              AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
+                AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
+            ORDER BY q.rowid DESC LIMIT 40`;
+          const evidence = investigationEvidence(
+            threadId,
+            p.id,
+            agents,
+            records,
+            ok,
+            p.assistant!.statuses ?? [],
+            phases,
+          );
+          if (!evidence) {
             activeSince.delete(threadId);
             continue;
           }
@@ -764,7 +799,7 @@ export const layer = Layer.effect(
             (SELECT lt.state FROM projection_turns lt
               WHERE lt.thread_id=t.thread_id AND lt.turn_id=t.latest_turn_id) AS "latestTurn",
             EXISTS(SELECT 1 FROM projection_turns q WHERE q.thread_id=t.thread_id
-              AND q.state='pending' AND q.turn_id IS NULL AND q.requested_at>=${windowStart}) AS queued,
+              AND q.state='pending' AND q.turn_id IS NULL) AS queued,
             (SELECT e.event_type FROM orchestration_events e
               WHERE e.aggregate_kind='thread' AND e.stream_id=t.thread_id
               AND e.event_type IN ('thread.turn-start-requested','thread.session-stop-requested',
@@ -815,7 +850,17 @@ export const layer = Layer.effect(
           // A held delivery, including the previous check, means the
           // coordinator already has a backlog. Never stack another behind it.
           if (yield* pushes.hasHeldDelivery(threadId)) continue;
-          const id = nudgeMessageId(threadId, at);
+          const facts = encodeJson(evidence);
+          const key = NodeCrypto.createHash("sha256").update(facts).digest("hex");
+          const first = investigationId(threadId, key, 0);
+          const second = investigationId(threadId, key, 1);
+          const observed = yield* sql<{
+            id: string;
+            at: string;
+          }>`SELECT message_id AS id,created_at AS at FROM projection_thread_messages
+            WHERE thread_id=${threadId} AND message_id IN (${first},${second})`;
+          const id = nextInvestigation(threadId, key, observed, at);
+          if (!id) continue;
           yield* commands
             .dispatch({
               type: "thread.message.user.append",
@@ -823,7 +868,7 @@ export const layer = Layer.effect(
               threadId,
               message: {
                 messageId: MessageId.make(id),
-                text: NUDGE_TEXT,
+                text: NUDGE_TEXT + "\n" + facts,
                 attachments: [],
                 // Hidden: the provider gets it, no client shows or counts it.
                 source: { kind: "agent", threadTitle: NUDGE_SOURCE_TITLE, hidden: true },

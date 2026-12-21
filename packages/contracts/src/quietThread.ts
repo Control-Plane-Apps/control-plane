@@ -1,3 +1,4 @@
+import { normalizeQuoteReplyText, parseQuoteReply } from "./quoteReply.ts";
 import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt } from "./baseSchemas.ts";
 
@@ -139,6 +140,11 @@ export function quietAssignmentRevision<T extends QuietRevision>(revision: T): T
   const items = revision.items.filter((item) => {
     if (!item.id.startsWith("agent:")) return true;
     if (item.kind === "done") return false;
+    if (
+      (item.kind === "quiet-delay" || item.id === "agent:pulse") &&
+      item.text.endsWith(" has no confirmed progress in five minutes. The reason is unknown")
+    )
+      return false;
     if (item.kind !== "reported" && item.id !== "agent:pulse") return true;
     return !/\bfinished(?:[.!]|$)|\breported, \d+ workers? still running|^Received \d+ updates?\.?$|· Awaiting a progress update\.?$/i.test(
       item.text,
@@ -684,4 +690,25 @@ export function quietProgressLine(progress: QuietProgress) {
     : `${total} ${total === 1 ? "item" : "items"}` + (active ? `, ${active} in progress` : "");
   const release = progress.release?.stage === "installed" ? " · " + progress.release.title : "";
   return head + ": " + count + release;
+}
+
+// Match the selected publication, never whichever update is newest when the
+// outbox drains. A quote is not an answer to a decision in the same revision.
+export function clarificationDestinationMatches(
+  text: string,
+  threadId: string,
+  state?: QuietThreadState,
+) {
+  const reply = parseQuoteReply(text);
+  if (!reply?.messageId.startsWith("agent:pulse:")) return true;
+  if (!state) return false;
+  return [state, ...state.history].some((snapshot) =>
+    snapshot.items.some(
+      (item) =>
+        item.id === "agent:pulse" &&
+        reply.messageId ===
+          `agent:pulse:${snapshot.revision}:${item.updatedAt}:${encodeURIComponent(threadId)}` &&
+        reply.text === normalizeQuoteReplyText(item.text),
+    ),
+  );
 }

@@ -119,25 +119,13 @@ function publicPhrase(value: string) {
 }
 
 function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[], now: number) {
-  const project = publicPhrase(row.title.replace(/^manager\s*:\s*/i, "")) ?? "Project";
   let latest = now - 5 * 60_000;
   let observedAt = row.updatedAt;
   let description: string | undefined;
   for (const source of [...children, row]) {
     if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
     if (source !== row && source.session !== "running") continue;
-    if (!source.plan?.length || !source.planAt) {
-      // Linked agents do not expose a plan. Only a recent, active assignment
-      // can supply a task name, never a cached title alone.
-      const assigned = Date.parse(source.turnAt ?? "");
-      if (source.session !== "running" || !(assigned > latest && assigned <= now)) continue;
-      const task = publicPhrase(source.title);
-      if (!task || /^(worker|agent|manager|linked)\b/i.test(task)) continue;
-      description = task;
-      latest = assigned;
-      observedAt = source.turnAt!;
-      continue;
-    }
+    if (!source.plan?.length || !source.planAt) continue;
     const at = Date.parse(source.planAt);
     if (!Number.isFinite(at) || at <= latest || at > now) continue;
     const active =
@@ -153,9 +141,7 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
     observedAt = source.planAt;
     description = active ? label : "Next: " + label;
   }
-  return description
-    ? { text: clip(project, 44) + " · " + description, at: observedAt }
-    : undefined;
+  return description ? { text: description, at: observedAt } : undefined;
 }
 
 /**
@@ -181,23 +167,21 @@ export function agentProgress(
   }
   for (const row of rows) {
     const id = AGENT_ITEM_PREFIX + row.threadId;
-    const manager = /^manager\s*:/i.test(row.title.trim());
-    const title = manager
-      ? (publicPhrase(row.title.trim().replace(/^manager\s*:\s*/i, "")) ?? "Project")
-      : clip(row.title.trim() || "Agent", 80);
     const running = row.session === "running" || row.session === "starting";
     let kind: string;
     let text: string;
     let at: string;
     if (row.pendingInput > 0) {
       kind = "needs-input";
-      text = `${title} needs input`;
+      text = "An agent needs input. Review the pending request";
       at = row.updatedAt;
     } else if (row.session === "error" || row.turnState === "error") {
       kind = "failed";
       const error = row.lastError?.trim().split("\n", 1)[0];
       const reason = error && publicPhrase(error);
-      text = `${title} failed` + (reason ? `: ${clip(reason, 160)}` : "");
+      text = reason
+        ? "Run failed: " + reason
+        : "The run failed. Check the provider error before retrying";
       at = row.turnAt ?? row.updatedAt;
     } else if (row.turnState === "completed" && !running) {
       const report = reportLine(row, children.get(row.threadId) ?? [], now);
@@ -215,7 +199,7 @@ export function agentProgress(
       if (!next || !publicPhrase(next.step) || now - Date.parse(row.planAt) >= 5 * 60_000) continue;
       kind = "progress";
       text =
-        `${title}: ${completed} of ${total} steps done, ${total - completed} left` +
+        `${completed} of ${total} steps done` +
         (next ? `. Next: ${clip(next.step.trim(), 120)}` : "");
       at = row.planAt;
     } else continue;

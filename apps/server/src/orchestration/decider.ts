@@ -1,4 +1,4 @@
-import { quietRetryCommand } from "@t3tools/contracts";
+import { clarificationDestinationMatches, quietRetryCommand } from "@t3tools/contracts";
 import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
@@ -2157,6 +2157,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.type,
         verifiedManager,
       );
+      if (
+        !clarificationDestinationMatches(
+          command.message.text,
+          command.threadId,
+          targetThread.quietThread,
+        )
+      )
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            "This update is no longer available here. Select the update again before replying.",
+        });
       const numbered =
         !persistedUserMessage &&
         command.message.source === undefined &&
@@ -2328,6 +2340,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       yield* rejectUnavailablePeerDelivery(readModel, command, thread);
+      if (
+        !clarificationDestinationMatches(command.message.text, command.threadId, thread.quietThread)
+      )
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            "This update is no longer available here. Select the update again before replying.",
+        });
       yield* requireOpenStatusQuestion(readModel, command, thread);
       yield* requireReplyTo(
         readModel,
