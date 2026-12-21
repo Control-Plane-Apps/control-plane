@@ -17,6 +17,7 @@ import {
   acceptsEvidence,
   remoteStatusChanges,
   parseChanges,
+  validatedChanges,
   statusInstructions,
   statusQueue,
   statusWrite,
@@ -98,7 +99,13 @@ export const layer = Layer.effect(
             latest: latest.get(r.id)?.text,
             clarification: notes.get(id, r.id, corrections.get(r.id)?.command_id),
           })),
-          events: events.map(({ ids, from, text, at }) => ({ ids, from, text, at })),
+          events: events.map(({ ids, from, text, at, turnOnly }) => ({
+            ids,
+            from,
+            text,
+            at,
+            ...(turnOnly ? { turnOnly: true } : {}),
+          })),
         });
         const result = yield* withProjectWriter(
           sql,
@@ -135,12 +142,9 @@ export const layer = Layer.effect(
           return yield* sessions.forget(id);
         const after = yield* resolve(id);
         if (after.instance !== instance || after.key !== key) return yield* sessions.forget(id);
-        const { changes } = yield* parseChanges(result);
+        const changes = validatedChanges(rows, events, (yield* parseChanges(result)).changes);
         if (!changes.length) return;
-        const touched = new Set<string>();
         for (const change of changes) {
-          if (touched.has(change.id)) continue;
-          touched.add(change.id);
           const before = rows.find((r) => r.id === change.id);
           const previous = latest.get(change.id);
           const corrected =
@@ -222,6 +226,7 @@ export const layer = Layer.effect(
               ownerKey: current.ownerKey,
               ids,
               from: agent.threadId,
+              turnOnly: agent.phase === "completed" && agent.state === "open",
               text: agent.title + " " + agent.state + " " + agent.phase,
               at: event.occurredAt,
             });
@@ -268,6 +273,7 @@ export const layer = Layer.effect(
         const work = enqueue(id, {
           ownerKey: current.ownerKey,
           ids,
+          turnOnly: trigger.terminal === true && text === "ready",
           from: trigger.agent ?? thread.title,
           text: text.slice(-12000),
           at: event.occurredAt,
