@@ -967,32 +967,36 @@ export const makeAgentHandlers = Effect.gen(function* () {
               };
             });
 
-          const routed = yield* route;
-          if (routed.kind === "local")
-            return yield* createLocal(routed.note).pipe(remote.launching(LOCAL_AGENT_MACHINE));
-          if (routed.kind === "remote-retry") {
-            const record = yield* remote.get(threadId);
-            if (Option.isNone(record))
-              return yield* new AgentToolFailedError({
-                detail: "The original linked destination is no longer available.",
-              });
-            if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
-            return yield* createRemote(record.value).pipe(
-              Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
-            );
-          }
-          return yield* createRemote(routed).pipe(
-            remote.launching(routed.machineId),
-            Effect.map((result) =>
-              routed.note === undefined ? result : { ...result, placement: routed.note },
-            ),
-            Effect.catchTag("RemoteAgentError", (error) =>
-              error.stage === "create" && routed.fallbackAllowed
-                ? createLocal(
-                    `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
-                  )
-                : Effect.fail(toolFailed(error)),
-            ),
+          // Plan and start under one launch decision: the next plan reads capacity only
+          // after this start was accepted or refused.
+          return yield* remote.launching(
+            Effect.gen(function* () {
+              const routed = yield* route;
+              if (routed.kind === "local") return yield* createLocal(routed.note);
+              if (routed.kind === "remote-retry") {
+                const record = yield* remote.get(threadId);
+                if (Option.isNone(record))
+                  return yield* new AgentToolFailedError({
+                    detail: "The original linked destination is no longer available.",
+                  });
+                if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
+                return yield* createRemote(record.value).pipe(
+                  Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
+                );
+              }
+              return yield* createRemote(routed).pipe(
+                Effect.map((result) =>
+                  routed.note === undefined ? result : { ...result, placement: routed.note },
+                ),
+                Effect.catchTag("RemoteAgentError", (error) =>
+                  error.stage === "create" && routed.fallbackAllowed
+                    ? createLocal(
+                        `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
+                      )
+                    : Effect.fail(toolFailed(error)),
+                ),
+              );
+            }),
           );
         });
         // Keep both generated and caller-supplied IDs stable across retries.

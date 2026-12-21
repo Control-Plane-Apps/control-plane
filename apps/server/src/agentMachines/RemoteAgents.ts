@@ -33,6 +33,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
@@ -341,12 +342,11 @@ export interface RemoteAgentsShape {
     verifyEmpty?: boolean,
   ) => Effect.Effect<RemoteAgentRecord | null, RemoteAgentError>;
   /**
-   * Counts an automatic start toward `machineId` until `effect` ends, so
-   * concurrent plans spread instead of all ranking the same machine first.
+   * Runs one launch decision (plan, destination check, start until accepted or
+   * refused) at a time, so each plan reads capacity after the previous start
+   * landed instead of every concurrent plan picking the same machine.
    */
-  readonly launching: (
-    machineId: string,
-  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  readonly launching: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly homeLabel: Effect.Effect<string>;
   readonly get: (threadId: string) => Effect.Effect<Option.Option<RemoteAgentRecord>>;
   /** Records in a Project whose id or title matches `ref`. */
@@ -1063,19 +1063,10 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(storeFailed));
     });
 
-  // In-flight automatic starts by destination. Released when the start ends, never by time.
-  const starting = new Map<string, number>();
-  const launching: RemoteAgentsShape["launching"] = (machineId) => (effect) =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => starting.set(machineId, (starting.get(machineId) ?? 0) + 1)),
-      () => effect,
-      () =>
-        Effect.sync(() => {
-          const left = (starting.get(machineId) ?? 1) - 1;
-          if (left > 0) starting.set(machineId, left);
-          else starting.delete(machineId);
-        }),
-    );
+  // One launch decision at a time on this home. Readings cannot show a start
+  // still in progress, so the next plan waits for it to be accepted or refused.
+  const launchLock = yield* Semaphore.make(1);
+  const launching: RemoteAgentsShape["launching"] = (effect) => launchLock.withPermits(1)(effect);
 
   const plan: RemoteAgentsShape["plan"] = ({ project, requested }) =>
     Effect.gen(function* () {
@@ -1086,7 +1077,6 @@ const make = Effect.gen(function* () {
         settings: inputs.settings,
         manager: project.manager === true,
         candidates: inputs.candidates,
-        starting,
       };
       const decision = placeAgent({ ...selection, requested });
       const waiting =

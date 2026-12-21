@@ -17,7 +17,9 @@ import * as Schema from "effect/Schema";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -2938,54 +2940,35 @@ describe("remote lifecycle identity", () => {
 });
 
 describe("RemoteAgents.launching", () => {
-  const offer = (environmentId: string, headroom: number) => ({
-    execution: { worker: true, manager: true, standing: true },
-    machine: "Office",
-    environmentId,
-    expiresAt: 100,
-    headroom,
-  });
-  const inputs = {
-    settings: {
-      mode: "balanced" as const,
-      singleMachineId: null,
-      localPreference: 50,
-      allowLocalFallback: true,
-      machines: {
-        mini: { label: "Mac Mini", baseUrl: "http://mini", enabled: true, preference: 50 },
-      },
-    },
-    localOnly: false,
-    candidates: [
-      { id: "local", label: "This Mac", ineligibleReason: null, capacity: offer("home", 28) },
-      { id: "mini", label: "Mac Mini", ineligibleReason: null, capacity: offer("mini", 30) },
-    ],
-    peerProjectIds: new Map([["mini", "peer-project"]]),
-  };
-  const project = { id: "project-1", title: "Acme", workspaceRoot: "/work/acme" };
-
-  it.effect("spreads concurrent plans and releases a failed start", () => {
-    const { peer, run } = harness();
-    Object.assign(peer.service, { placementInputs: () => Effect.succeed(inputs) });
+  it.effect("runs one launch decision at a time and releases on refusal", () => {
+    const { run } = harness();
     return run(
       Effect.gen(function* () {
         const remote = yield* RemoteAgents;
-        const choose = remote
-          .plan({ project, requested: undefined })
-          .pipe(
-            Effect.map((plan) => (plan.decision.kind === "placed" ? plan.decision.machineId : "")),
-          );
-        expect(yield* choose).toBe("mini");
-        const during = yield* choose.pipe(remote.launching("mini"));
-        expect(during).toBe("local");
-        // An explicit machine is unaffected by starts in flight.
-        const named = yield* remote
-          .plan({ project, requested: "mini" })
-          .pipe(remote.launching("mini"), remote.launching("mini"));
-        expect(named.decision).toMatchObject({ machineId: "mini" });
-        // A refused or failed start releases its count with no timer.
-        yield* Effect.fail("refused").pipe(remote.launching("mini"), Effect.ignore);
-        expect(yield* choose).toBe("mini");
+        const order: string[] = [];
+        const firstEntered = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<void>();
+        const first = yield* remote
+          .launching(
+            Effect.gen(function* () {
+              order.push("first:start");
+              yield* Deferred.succeed(firstEntered, undefined);
+              yield* Deferred.await(releaseFirst);
+              order.push("first:end");
+              return yield* Effect.fail("refused" as const);
+            }),
+          )
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(firstEntered);
+        const second = yield* remote
+          .launching(Effect.sync(() => order.push("second")))
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(order).toEqual(["first:start"]);
+        yield* Deferred.succeed(releaseFirst, undefined);
+        expect(yield* Fiber.join(first)).toBe("refused");
+        yield* Fiber.join(second);
+        expect(order).toEqual(["first:start", "first:end", "second"]);
       }),
     );
   });
