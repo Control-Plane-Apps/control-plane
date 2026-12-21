@@ -229,7 +229,7 @@ export function stalledStatuses(
   stallMinutes: number,
   // Live children of linked managers, by manager thread id. An idle manager
   // whose workers still run is not stalled.
-  children: ReadonlyMap<string, readonly string[]> = new Map(),
+  children: ReadonlyMap<ThreadId, readonly ThreadId[]> = new Map(),
 ): { readonly stalled: StalledStatus[]; readonly nextAtMs: number | null } {
   const stalled: StalledStatus[] = [];
   let nextAtMs: number | null = null;
@@ -463,7 +463,7 @@ export const make = Effect.gen(function* () {
     // workers is not marked Stalled.
     const children = yield* localManagerChildren(sql, [...ids]);
     for (const list of children.values()) {
-      for (const id of list) if (!placed.has(id)) ids.add(id as ThreadId);
+      for (const id of list) if (!placed.has(id)) ids.add(id);
     }
     const shells = new Map<string, OrchestrationThreadShell | null>();
     yield* Effect.forEach(

@@ -256,12 +256,7 @@ export const makeStatusCore = Effect.gen(function* () {
         for (const id of list) if (!linked.includes(id)) ids.add(id);
       }
       if (ids.size === 0) return [];
-      const shells = yield* agentShells(
-        projectId,
-        { ...status, agents: [...ids] as ProjectStatus["agents"] },
-        nowMs,
-        placed,
-      );
+      const shells = yield* agentShells(projectId, { ...status, agents: [...ids] }, nowMs, placed);
       return shells.filter(isStatusAgentLive);
     });
 

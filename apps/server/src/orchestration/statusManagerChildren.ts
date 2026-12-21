@@ -1,4 +1,4 @@
-import type { StatusRemoteAgent } from "@t3tools/contracts";
+import type { StatusRemoteAgent, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -9,17 +9,17 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
  */
 export const localManagerChildren = (
   sql: SqlClient.SqlClient,
-  managerIds: ReadonlyArray<string>,
-): Effect.Effect<Map<string, string[]>> =>
+  managerIds: ReadonlyArray<ThreadId>,
+): Effect.Effect<Map<ThreadId, ThreadId[]>> =>
   managerIds.length === 0
     ? Effect.succeed(new Map())
-    : sql<{ thread_id: string; created_by_thread_id: string }>`
+    : sql<{ thread_id: ThreadId; created_by_thread_id: ThreadId }>`
         SELECT thread_id, created_by_thread_id FROM projection_threads
         WHERE deleted_at IS NULL AND archived_at IS NULL
           AND created_by_thread_id IN ${sql.in([...managerIds])}
       `.pipe(
         Effect.map((rows) => {
-          const children = new Map<string, string[]>();
+          const children = new Map<ThreadId, ThreadId[]>();
           for (const row of rows) {
             const list = children.get(row.created_by_thread_id) ?? [];
             list.push(row.thread_id);
@@ -27,14 +27,14 @@ export const localManagerChildren = (
           }
           return children;
         }),
-        Effect.orElseSucceed(() => new Map<string, string[]>()),
+        Effect.orElseSucceed(() => new Map<ThreadId, ThreadId[]>()),
       );
 
 /** Open remote children a linked machine reported for the row's managers. */
 export const remoteManagerChildIds = (
-  linked: ReadonlyArray<string>,
+  linked: ReadonlyArray<ThreadId>,
   remoteAgents: ReadonlyArray<StatusRemoteAgent> | undefined,
-): string[] =>
+): ThreadId[] =>
   (remoteAgents ?? [])
     .filter(
       (agent) =>

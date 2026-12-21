@@ -13,6 +13,7 @@ import { remoteManagerChildIds } from "./statusManagerChildren.ts";
 
 const PROJECT = "project-cp" as ProjectId;
 const OTHER = "project-other" as ProjectId;
+const tid = (id: string) => id as ThreadId;
 const now = Date.parse("2026-12-20T12:00:00.000Z");
 
 const shell = (
@@ -53,7 +54,7 @@ const row = (overrides: Partial<ProjectStatus> = {}): ProjectStatus => ({
   ...overrides,
 });
 
-const remote = (overrides: Partial<StatusRemoteAgent>): StatusRemoteAgent =>
+const remote = (overrides: Record<string, unknown>): StatusRemoteAgent =>
   ({
     threadId: "remote-worker",
     phase: "running",
@@ -74,20 +75,20 @@ describe("stalledStatuses with linked managers", () => {
 
   it("does not flag an idle manager whose local worker is running", () => {
     const shells = new Map([...idleManager, ["worker", shell("worker", PROJECT, "running")]]);
-    const children = new Map([["manager", ["worker"]]]);
+    const children = new Map([[tid("manager"), [tid("worker")]]]);
     expect(stalledStatuses(rows(row()), shells, now, 30, children).stalled).toEqual([]);
   });
 
   it("ignores a running child from another Project", () => {
     const shells = new Map([...idleManager, ["worker", shell("worker", OTHER, "running")]]);
-    const children = new Map([["manager", ["worker"]]]);
+    const children = new Map([[tid("manager"), [tid("worker")]]]);
     expect(stalledStatuses(rows(row()), shells, now, 30, children).stalled).toHaveLength(1);
   });
 
   it("ignores finished children, so they cannot postpone the stall", () => {
     const late = "2026-12-20T11:58:00.000Z";
     const shells = new Map([...idleManager, ["worker", shell("worker", PROJECT, "ready", late)]]);
-    const children = new Map([["manager", ["worker"]]]);
+    const children = new Map([[tid("manager"), [tid("worker")]]]);
     const [stall] = stalledStatuses(rows(row()), shells, now, 30, children).stalled;
     expect(stall?.stall.sinceMs).toBe(Date.parse("2026-12-20T11:00:00.000Z"));
   });
@@ -119,7 +120,7 @@ describe("stalledStatuses with linked managers", () => {
   it("keeps the row's linked agent list unchanged", () => {
     const status = row();
     const shells = new Map([...idleManager, ["worker", shell("worker", PROJECT, "running")]]);
-    stalledStatuses(rows(status), shells, now, 30, new Map([["manager", ["worker"]]]));
+    stalledStatuses(rows(status), shells, now, 30, new Map([[tid("manager"), [tid("worker")]]]));
     expect(status.agents).toEqual(["manager"]);
   });
 });
@@ -128,7 +129,7 @@ describe("remoteManagerChildIds", () => {
   it("skips agents already linked to the row", () => {
     expect(
       remoteManagerChildIds(
-        ["manager", "remote-worker"],
+        [tid("manager"), tid("remote-worker")],
         [remote({}), remote({ threadId: "other" })],
       ),
     ).toEqual(["other"]);
