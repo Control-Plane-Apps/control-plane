@@ -90,10 +90,15 @@ import {
   AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   agentDeliveryRetryId,
+  agentCreateIds,
+  agentPushId,
+  agentStopId,
+  resumeAssignment,
   REGISTRY_RETRY_PREFIX,
   agentDeliveryStartId,
   isAgentPushMessageId,
 } from "../agentProtocol.ts";
+import { currentHandoffs } from "../handoffRecovery.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
@@ -105,6 +110,8 @@ import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts"
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import {
   OrchestrationEngineService,
+  recoveryPrefix,
+  type InterruptedRecovery,
   type OrchestrationDispatchMetadata,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
@@ -117,6 +124,7 @@ const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(S
 
 interface CommandEnvelope {
   localAgentSender: ThreadId | undefined;
+  interruptedRecovery: InterruptedRecovery | undefined;
   managedAnswer: ManagedAnswer | undefined;
   managerPhaseApproval: ManagerPhaseApproval | undefined;
   managerPhaseStart: boolean;
@@ -188,6 +196,126 @@ function commandToAggregateRef(command: OrchestrationCommand): {
       };
   }
 }
+
+const recoveryOwner = (row: InterruptedRecovery["row"]) =>
+  row.target === row.manager ? row.coordinator : row.manager;
+
+// Run after acquiring SQLite's writer lock. A newer receipt, a replacement
+// turn or any uncertainty about the original delivery leaves the wake unused.
+const canRecover = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  { row, turnId }: InterruptedRecovery,
+  destination: string,
+) {
+  const { project, target, request, coordinator } = row;
+  const owner = recoveryOwner(row);
+  const candidates = (yield* currentHandoffs(sql, [], project)).filter((h) => h.target === target);
+  const [current] = candidates;
+  if (
+    !current ||
+    candidates.length !== 1 ||
+    current.machine ||
+    current.held ||
+    current.completed ||
+    current.request !== request ||
+    current.assignment !== row.assignment ||
+    current.phase !== row.phase ||
+    current.coordinator !== coordinator ||
+    current.manager !== row.manager ||
+    current.version !== row.version ||
+    current.revision !== row.revision ||
+    current.state !== row.state ||
+    current.since !== row.since ||
+    current.evidence !== row.evidence ||
+    (current.state !== "accepted" && current.state !== "working") ||
+    (current.reason !== "Owner turn failed" &&
+      current.reason !== "Owner turn ended without verification")
+  )
+    return false;
+
+  const prefix = agentCreateIds(owner, "").messageId;
+  const brief =
+    request.startsWith(prefix) && request.length > prefix.length
+      ? agentCreateIds(owner, request.slice(prefix.length))
+      : undefined;
+  const [eligible] = yield* sql`
+    SELECT 1 FROM projection_projects p
+    JOIN projection_threads w ON w.project_id=p.project_id AND w.thread_id=${target}
+    JOIN projection_threads m ON m.project_id=p.project_id AND m.thread_id=${owner}
+    JOIN projection_thread_sessions s ON s.thread_id=w.thread_id
+    JOIN projection_turns t ON t.thread_id=w.thread_id AND t.turn_id=${turnId}
+    JOIN orchestration_events e ON e.aggregate_kind='thread' AND e.stream_id=w.thread_id
+      AND e.event_type='thread.message-sent' AND json_extract(e.payload_json,'$.messageId')=${request}
+    JOIN orchestration_command_receipts r ON r.command_id=e.command_id AND r.status='accepted'
+      AND r.aggregate_kind='thread' AND r.aggregate_id=w.thread_id
+    WHERE p.project_id=${project} AND w.created_by_thread_id=m.thread_id
+      AND (m.thread_id=${coordinator} OR (m.pinned_at IS NOT NULL AND w.pinned_at IS NULL))
+      AND s.status IN ('ready','idle','interrupted') AND s.active_turn_id IS NULL AND s.last_error IS NULL
+      AND NOT EXISTS (SELECT 1 FROM projection_threads child
+        WHERE child.project_id=p.project_id AND child.created_by_thread_id=w.thread_id
+          AND child.archived_at IS NULL AND child.deleted_at IS NULL AND child.settled_at IS NULL
+          AND child.settled_override IS NOT 'settled')
+      AND t.pending_message_id=${request} AND t.state='interrupted' AND t.assistant_message_id IS NULL
+      AND t.completed_at IS NOT NULL AND t.started_at IS NOT NULL
+      AND json_extract(e.payload_json,'$.source.threadId')=m.thread_id
+      AND json_extract(e.payload_json,'$.source.replyTo')=m.thread_id
+      AND json_extract(e.payload_json,'$.source.kind')='agent'
+      AND json_extract(e.payload_json,'$.source.placementHome') IS NULL
+      AND (json_extract(e.payload_json,'$.source.requiredModel') IS NULL OR
+        json_extract(e.payload_json,'$.source.requiredModel')=json_extract(w.model_selection_json,'$.model'))
+      AND EXISTS (SELECT 1 FROM orchestration_events adopted
+        WHERE adopted.aggregate_kind='thread' AND adopted.stream_id=w.thread_id
+          AND adopted.sequence>e.sequence AND adopted.event_type='thread.session-set'
+          AND json_extract(adopted.payload_json,'$.session.status')='running'
+          AND json_extract(adopted.payload_json,'$.session.activeTurnId')=t.turn_id)
+      AND (json_extract(e.metadata_json,'$.localAgentSender')=m.thread_id OR
+        (e.command_id=${brief?.startCommandId ?? null} AND EXISTS (
+          SELECT 1 FROM orchestration_events c JOIN orchestration_command_receipts cr
+            ON cr.command_id=c.command_id AND cr.status='accepted' AND cr.aggregate_id=w.thread_id
+          WHERE c.aggregate_kind='thread' AND c.stream_id=w.thread_id AND c.event_type='thread.created'
+            AND c.command_id=${brief?.createCommandId ?? null} AND c.sequence<e.sequence
+            AND json_extract(c.payload_json,'$.createdByThreadId')=m.thread_id))
+        OR EXISTS (SELECT 1 FROM manager_phases q WHERE q.request_id=${request}
+          AND e.command_id=q.request_id AND q.destination_id=${destination} AND q.accepted=1
+          AND q.adopted_turn_id=t.turn_id AND q.linked_grant IS NULL AND q.linked_route IS NULL
+          AND q.linked_sent=0 AND q.linked_completed IS NULL AND q.hold IS NULL AND q.stopped IS NULL))
+      AND (EXISTS (SELECT 1 FROM manager_phase_receipts a
+          WHERE a.request_id=${request} AND a.scope_version=${row.version}
+            AND a.state='accepted' AND a.reporter_id=w.thread_id AND a.revision<=${row.revision})
+        OR EXISTS (SELECT 1 FROM projection_thread_activities a
+          WHERE a.thread_id=m.thread_id AND a.kind='agent.assignment.receipt'
+            AND json_extract(a.payload_json,'$.requestId')=${request}
+            AND json_extract(a.payload_json,'$.assignmentId')=${row.assignment}
+            AND json_extract(a.payload_json,'$.scopeVersion')=${row.version}
+            AND json_extract(a.payload_json,'$.managerId')=m.thread_id
+            AND json_extract(a.payload_json,'$.reporter')=w.thread_id
+            AND json_extract(a.payload_json,'$.target')=w.thread_id
+            AND json_extract(a.payload_json,'$.state')='accepted'
+            AND json_extract(a.payload_json,'$.revision')<${row.revision}))
+      AND NOT EXISTS (SELECT 1 FROM projection_thread_messages result
+        WHERE result.message_id=${agentPushId(target, request)})
+      AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id
+        AND (v.row_id>t.row_id OR v.state IN ('pending','running')))
+      AND NOT EXISTS (SELECT 1 FROM projection_thread_messages a WHERE a.thread_id=w.thread_id
+        AND (a.turn_id=t.turn_id AND a.role='assistant' OR a.message_id=${recoveryPrefix + request}))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id IN
+        (${agentStopId(owner, target, request)},${agentPushId(target, request)}))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events later WHERE later.aggregate_kind='thread'
+        AND later.stream_id IN (w.thread_id,m.thread_id,${coordinator}) AND later.sequence>e.sequence
+        AND (later.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
+          'thread.created','thread.history-restored','thread.settled','thread.archived','thread.deleted','thread.unpinned')
+          OR (later.stream_id=w.thread_id AND (later.event_type='thread.message-sent'
+            OR (later.event_type='thread.turn-start-requested' AND json_extract(later.payload_json,'$.messageId') IS NOT ${request})))))
+      AND NOT EXISTS (SELECT 1 FROM json_each(p.assistant_json,'$.statuses') b
+        WHERE json_extract(b.value,'$.dismissedAt') IS NULL AND json_extract(b.value,'$.scheduleId') IS NULL
+          AND (json_extract(b.value,'$.id')=${row.assignment} OR EXISTS (
+            SELECT 1 FROM json_each(b.value,'$.agents') WHERE value IN (w.thread_id,m.thread_id)))
+          AND coalesce(json_extract(b.value,'$.kind'),json_extract(b.value,'$.state'))<>'done'
+          AND (json_extract(b.value,'$.decision') IS NOT NULL OR json_extract(b.value,'$.signal') IS NOT NULL
+            OR json_extract(b.value,'$.kind') IN ('decide','waiting','your-move')
+            OR json_extract(b.value,'$.state')='needs-you'))`;
+  return !!eligible;
+});
 
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -367,6 +495,37 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               commandType: probe.type,
               detail: "The original manager placement could not be verified.",
             });
+        }
+        const recovery = envelope.interruptedRecovery;
+        if (
+          recovery ||
+          probe.commandId.startsWith(recoveryPrefix) ||
+          ((probe.type === "thread.turn.start" || probe.type === "thread.message.user.append") &&
+            probe.message.messageId.startsWith(recoveryPrefix))
+        ) {
+          if (
+            !recovery ||
+            receipt ||
+            probe.type !== "thread.turn.start" ||
+            probe.threadId !== recovery.row.target ||
+            probe.commandId !== recoveryPrefix + recovery.row.request ||
+            probe.message.messageId !== recoveryPrefix + recovery.row.request ||
+            probe.message.text !== resumeAssignment ||
+            probe.message.attachments.length ||
+            probe.message.context ||
+            probe.message.source?.kind !== "agent" ||
+            !probe.message.source.hidden ||
+            probe.message.source.threadId ||
+            probe.message.source.replyTo !== recoveryOwner(recovery.row) ||
+            probe.sourceProposedPlan ||
+            probe.modelSelection ||
+            probe.bootstrap ||
+            envelope.localAgentSender ||
+            envelope.manager ||
+            envelope.remoteManager ||
+            envelope.managerPhaseApproval
+          )
+            return yield* new AgentCapacityDeferred({ detail: "Reserved assignment recovery." });
         }
         if (receipt) return receipt;
 
@@ -604,11 +763,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Only an internal append or a locally authenticated sender can fold a turn.
         const internalDelivery =
           envelope.command.type === "thread.message.user.append" || !!envelope.localAgentSender;
-        // Only Control Plane's own progress check may be hidden from every client.
+        // Only server progress checks and validated assignment wakes may be hidden.
         for (const event of plannedEvents) {
           if (event.type !== "thread.message-sent") continue;
           const source = event.payload.source;
-          if (source?.kind !== "agent" || !source.hidden) continue;
+          if (source?.kind !== "agent" || !source.hidden || recovery) continue;
           if (
             envelope.command.type === "thread.message.user.append" &&
             event.payload.role === "user" &&
@@ -712,6 +871,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 // The local command queue cannot serialize a second connection.
                 yield* sql`UPDATE orchestration_command_receipts SET status = status WHERE 0`;
                 const concurrent = yield* replay;
+                if (concurrent && recovery)
+                  return yield* new AgentCapacityDeferred({
+                    detail: "Assignment already resumed.",
+                  });
                 if (concurrent) {
                   return {
                     committedEvents: [],
@@ -720,6 +883,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     stagedReadModel: null,
                   } as const;
                 }
+              }
+              if (recovery) {
+                const { target, manager, project } = recovery.row;
+                const unavailable = new AgentCapacityDeferred({
+                  detail: "The interrupted assignment is no longer safe to resume.",
+                });
+                if (
+                  !admission ||
+                  starts.length !== 1 ||
+                  launchDecisions.get(target) !== null ||
+                  threadBackgroundLiveness.getThreadBackgroundLiveness(target) !== null ||
+                  (yield* deliveries.hasHeldDelivery(target)) ||
+                  (yield* deliveries.hasHeldDelivery(recovery.row.coordinator)) ||
+                  (manager !== target &&
+                    manager !== recovery.row.coordinator &&
+                    (yield* deliveries.hasHeldDelivery(manager))) ||
+                  !(yield* canRecover(sql, recovery, admission.environmentId)) ||
+                  (yield* statusPlacements.pipe(Effect.mapError(() => unavailable))).some(
+                    (r) =>
+                      r.threadId === target ||
+                      r.threadId === manager ||
+                      (r.homeProjectId === project &&
+                        r.creatorThreadId === target &&
+                        r.state !== "settled"),
+                  )
+                )
+                  return yield* unavailable;
               }
               if (
                 command.type === "thread.turn.start" ||
@@ -1424,6 +1614,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               envelope.command.type === "thread.archive" && envelope.command.archiveReceiptOnly;
             if (
               isOrchestrationCommandRejection(error) &&
+              !envelope.interruptedRecovery &&
               !refusedDrop &&
               !receiptProbe &&
               !staleResultBatch &&
@@ -1525,6 +1716,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           release,
           command,
           localAgentSender: options?.localAgentSender,
+          interruptedRecovery: options?.interruptedRecovery,
           managedAnswer: options?.managedAnswer,
           managerPhaseApproval: options?.managerPhaseApproval,
           managerPhaseStart: options?.managerPhaseStart === true,

@@ -10,12 +10,14 @@
  *
  * @module OrchestrationEngineService
  */
+import { CommandId, MessageId, DEFAULT_PROVIDER_INTERACTION_MODE } from "@t3tools/contracts";
+import type { Handoff } from "../handoffRecovery.ts";
+import { resumeAssignment } from "../agentProtocol.ts";
 import type { ManagedAnswer } from "../managedClarification.ts";
 import type {
   AgentWorkloadEstimate,
   ManagerPhaseApproval,
   RemoteManagerIdentity,
-  MessageId,
   OrchestrationClientOrigin,
   OrchestrationCommand,
   OrchestrationEvent,
@@ -87,6 +89,7 @@ export interface OrchestrationEngineShape {
       /** Server-only authority from an authenticated administrative client. */
       readonly managerPhaseApproval?: ManagerPhaseApproval;
       readonly localAgentSender?: ThreadId;
+      readonly interruptedRecovery?: InterruptedRecovery;
       readonly managedAnswer?: ManagedAnswer;
       /** Only the completion reactor can consume a previously bound route. */
       readonly managerPhaseStart?: boolean;
@@ -155,3 +158,44 @@ export class OrchestrationEngineService extends Context.Service<
   OrchestrationEngineService,
   OrchestrationEngineShape
 >()("t3/orchestration/Services/OrchestrationEngine/OrchestrationEngineService") {}
+
+export interface InterruptedRecovery {
+  readonly row: Handoff;
+  readonly turnId: string;
+}
+
+export const recoveryPrefix = "cp-interrupted-resume:";
+
+// A server wake is neither a user instruction nor a message from the manager.
+// Keep the original return address without granting sender authority.
+export function recoverInterruptedAssignment(
+  engine: Pick<OrchestrationEngineShape, "dispatch">,
+  row: Handoff,
+  turnId: string,
+  createdAt: string,
+) {
+  const id = recoveryPrefix + row.request;
+  return engine.dispatch(
+    {
+      type: "thread.turn.start",
+      commandId: CommandId.make(id),
+      threadId: row.target,
+      message: {
+        messageId: MessageId.make(id),
+        role: "user",
+        text: resumeAssignment,
+        attachments: [],
+        source: {
+          kind: "agent",
+          hidden: true,
+          replyTo: row.target === row.manager ? row.coordinator : row.manager,
+        },
+      },
+      // The decider takes both modes from the existing thread.
+      runtimeMode: "approval-required",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt,
+    },
+    { interruptedRecovery: { row, turnId } },
+  );
+}
