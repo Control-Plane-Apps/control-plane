@@ -242,6 +242,11 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
   return row.state === "working" ? "in-progress" : row.state;
 }
 
+/** Presentation only. A user action does not change the underlying stall state. */
+export function showsYourMoveAsStuck(row: KindRow): boolean {
+  return statusKindOf(row) === "your-move";
+}
+
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
   if (kind === "decide" || kind === "your-move") return "needs-you";
   if (kind === "in-progress") return "working";
