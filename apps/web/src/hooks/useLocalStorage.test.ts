@@ -138,3 +138,90 @@ describe("local storage errors", () => {
     }
   });
 });
+
+describe("Control Plane preference compatibility", () => {
+  const shared = "t3code:workspace-zoom-level";
+  const current = "control-plane:workspace-zoom-level";
+
+  it("reads standalone preferences and gives a rollback client priority without overwriting either value", async () => {
+    const storage = createStorage();
+    const { getLocalStorageItem } = await loadWithStorage(storage);
+    storage.setItem(current, "2");
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(2);
+    expect(storage.getItem(shared)).toBeNull();
+    storage.setItem(shared, "1");
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(1);
+    expect(storage.getItem(current)).toBe("2");
+    storage.removeItem(shared);
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBeNull();
+  });
+
+  it("honors rollback writes and resets, then clears both copies on a local reset", async () => {
+    const storage = createStorage();
+    const { getLocalStorageItem, setLocalStorageItem, removeLocalStorageItem } =
+      await loadWithStorage(storage);
+    setLocalStorageItem(shared, 2, Schema.Finite);
+    expect(storage.getItem(shared)).toBe("2");
+    expect(storage.getItem(current)).not.toBeNull();
+    storage.setItem(shared, "1");
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(1);
+    storage.removeItem(shared);
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBeNull();
+    setLocalStorageItem(shared, 3, Schema.Finite);
+    removeLocalStorageItem(shared);
+    expect(storage.length).toBe(0);
+  });
+
+  it("does not undo a concurrent reset between writes", async () => {
+    const storage = createStorage();
+    const write = storage.setItem;
+    storage.setItem = (key, value) => {
+      if (key === current) storage.removeItem(shared);
+      write(key, value);
+    };
+    const { getLocalStorageItem, setLocalStorageItem } = await loadWithStorage(storage);
+    setLocalStorageItem(shared, 2, Schema.Finite);
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBeNull();
+  });
+
+  it("preserves the last committed preference across quota failures", async () => {
+    const storage = createStorage();
+    const { getLocalStorageItem, setLocalStorageItem } = await loadWithStorage(storage);
+    setLocalStorageItem(shared, 1, Schema.Finite);
+    const write = storage.setItem;
+    let failed = shared;
+    storage.setItem = (key, value) => {
+      if (key === failed) throw new Error("quota");
+      write(key, value);
+    };
+    expect(() => setLocalStorageItem(shared, 2, Schema.Finite)).toThrow();
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(1);
+    failed = current;
+    setLocalStorageItem(shared, 3, Schema.Finite);
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(3);
+    storage.removeItem(shared);
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBeNull();
+  });
+
+  it("keeps the shared value on failed removal", async () => {
+    const storage = createStorage();
+    const { getLocalStorageItem, setLocalStorageItem, removeLocalStorageItem } =
+      await loadWithStorage(storage);
+    setLocalStorageItem(shared, 2, Schema.Finite);
+    const remove = storage.removeItem;
+    storage.removeItem = (key) => {
+      if (key === shared) throw new Error("denied");
+      remove(key);
+    };
+    expect(() => removeLocalStorageItem(shared)).toThrow();
+    expect(getLocalStorageItem(shared, Schema.Finite)).toBe(2);
+  });
+
+  it("leaves unrelated durable keys alone", async () => {
+    const storage = createStorage();
+    const { setLocalStorageItem } = await loadWithStorage(storage);
+    setLocalStorageItem("t3code:composer-drafts:v1", "draft", Schema.String);
+    expect(storage.length).toBe(1);
+    expect(storage.getItem("t3code:composer-drafts:v1")).toBe('"draft"');
+  });
+});
