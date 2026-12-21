@@ -212,7 +212,8 @@ export const makeStatusCore = Effect.gen(function* () {
   const statusPeer = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
-  const sql = yield* SqlClient.SqlClient;
+  // Optional: toolkits built without a database skip the local child lookup.
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const crypto = yield* Crypto.Crypto;
   const settings = yield* ServerSettings.ServerSettingsService;
 
@@ -251,7 +252,9 @@ export const makeStatusCore = Effect.gen(function* () {
       const linked = status.agents ?? [];
       if (linked.length === 0) return [];
       const ids = new Set(remoteManagerChildIds(linked, status.remoteAgents));
-      const local = yield* localManagerChildren(sql, linked);
+      const local = Option.isSome(sql)
+        ? yield* localManagerChildren(sql.value, linked)
+        : new Map<ThreadId, ThreadId[]>();
       for (const list of local.values()) {
         for (const id of list) if (!linked.includes(id)) ids.add(id);
       }
