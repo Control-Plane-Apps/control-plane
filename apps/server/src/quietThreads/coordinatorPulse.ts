@@ -222,7 +222,9 @@ export function coordinatorPulse(
   // Each workstream owns its own next step. Prefer the explicit board
   // outcome over a manager and worker both describing that same objective.
   const groups = new Map<string, QuietSummaryItem[]>();
-  const lines = new Set<string>();
+  const candidates: { source: QuietSummaryItem; sentence: string }[] = [];
+  const lines: string[] = [];
+  const pulseSources: { id: string; statusId: string }[] = [];
   let remaining = QUOTE_REPLY_EXCERPT_MAX_CHARS;
   for (const row of rows) {
     const key = JSON.stringify([row.projectId, row.statusId]);
@@ -241,19 +243,30 @@ export function coordinatorPulse(
     const sentences = summary.split(/(?<=[.!?])\s+/);
     const concise = sentences.length <= 2 ? summary : [sentences[0], sentences.at(-1)].join(" ");
     if (concise.length > 280) continue;
-    // The Reply quote must round-trip exactly. Leave overflow in the
-    // source rows instead of cutting a workstream or its next step in half.
-    const line = "• " + (/[.!?]$/.test(concise) ? concise : concise + ".");
-    const length = line.length + (lines.size ? 1 : 0);
-    if (lines.has(line) || length > remaining) continue;
-    lines.add(line);
+    candidates.push({ source, sentence: /[.!?]$/.test(concise) ? concise : concise + "." });
+  }
+  const counts = new Map<string, number>();
+  for (const { sentence } of candidates) counts.set(sentence, (counts.get(sentence) ?? 0) + 1);
+  for (const [index, { source, sentence }] of candidates.entries()) {
+    // A job title can contain internal directions. Prefer a short board key
+    // for identical actions, with a publication-local number for opaque IDs.
+    const name = /^[a-z][a-z-]{0,39}$/i.test(source.statusId)
+      ? source.statusId.replaceAll("-", " ")
+      : "Workstream " + (index + 1);
+    const label = counts.get(sentence) === 1 ? "" : name + " · ";
+    const line = "• " + label + sentence;
+    const length = line.length + (lines.length ? 1 : 0);
+    if (length > remaining) continue;
+    lines.push(line);
+    pulseSources.push({ id: source.id, statusId: source.statusId });
     remaining -= length;
   }
   const lead = rows[0];
-  if (!lead || !lines.size) return;
-  const text = [...lines].join("\n");
+  if (!lead || !lines.length) return;
+  const text = lines.join("\n");
   const item: QuietSummaryItem = {
     id: PULSE_ID,
+    pulseSources,
     statusId: PULSE_ID,
     projectId: lead.projectId,
     updatedAt: at,
