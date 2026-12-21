@@ -58,28 +58,56 @@ import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, automaticStatusId, quietStatus } from "./quietStatus.ts";
 
-// Old releases persisted rolling windows. Read newest first so earlier delivery
-// stages cannot overwrite a later one. A crash can safely restart the scan.
+// Each source advances independently. In particular, activity publications
+// advance the event sequence without changing the work or receipt revision.
+const pageSize = 32;
+function recoverPages<Row extends { sequence: number }, E>(
+  store: QuietStore,
+  thread: string,
+  source: "thread" | "revisions" | "project",
+  read: (through: number, before: number) => Effect.Effect<readonly Row[], E>,
+  write: (rows: readonly Row[]) => void,
+) {
+  return Effect.gen(function* () {
+    for (;;) {
+      const { through, head, before } = store.cursor(thread, source);
+      const rows = yield* read(through, before);
+      if (!rows.length && head === through) return;
+      const newest = Math.max(head, rows[0]?.sequence ?? -1);
+      store.transaction(() => {
+        write(rows);
+        if (rows.length < pageSize)
+          store.checkpoint(thread, source, newest, newest, Number.MAX_SAFE_INTEGER);
+        else store.checkpoint(thread, source, through, newest, rows[rows.length - 1]!.sequence);
+      });
+      yield* Effect.yieldNow;
+      // Probe above the completed range as well. A restart can bring newer
+      // records while a previous range still has pages left to recover.
+    }
+  });
+}
+
 export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* (
   sql: SqlClient.SqlClient,
   store: QuietStore,
   thread: string,
   project: string,
 ) {
-  if (store.recovered(thread)) return;
-  let before = Number.MAX_SAFE_INTEGER;
   let lastActivity: string | null = null;
   let lastAnswers: string | null = null;
-  for (;;) {
-    const rows = yield* sql<{ sequence: number; activity: string | null; answers: string | null }>`
+  yield* recoverPages(
+    store,
+    thread,
+    "thread",
+    (through, before) =>
+      sql<{ sequence: number; activity: string | null; answers: string | null }>`
       SELECT sequence, json_extract(payload_json,'$.quietThread.activity') AS activity,
         json_extract(payload_json,'$.quietThread.answerReceipts') AS answers
       FROM orchestration_events
       WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
-        AND sequence < ${before} AND json_type(payload_json,'$.quietThread')='object'
-      ORDER BY sequence DESC LIMIT 32`;
-    if (!rows.length) break;
-    store.transaction(() => {
+        AND sequence > ${through} AND sequence < ${before}
+      ORDER BY sequence DESC LIMIT ${pageSize}`,
+    (rows) => {
       for (const row of rows) {
         if (row.answers && row.answers !== lastAnswers) {
           store.recoverAnswers(thread, row.answers);
@@ -90,32 +118,52 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
           lastActivity = row.activity;
         }
       }
-    });
-    before = rows[rows.length - 1]!.sequence;
-  }
-  store.transaction(() => store.recoverRevisions(thread));
-  // A single batch could already exceed the old window before publication.
-  // Require the original message in this coordinator, even after a rotation.
-  const decisions = yield* sql<{ status: string; delivery: string | null }>`
-    SELECT json_extract(e.payload_json,'$.status') AS status, t.state AS delivery
-    FROM orchestration_events e JOIN projection_thread_messages m
-      ON m.message_id=json_extract(e.payload_json,'$.status.decision.answerMessageId')
+    },
+  );
+  yield* recoverPages(
+    store,
+    thread,
+    "revisions",
+    (through, before) => Effect.sync(() => store.revisionPage(thread, through, before, pageSize)),
+    (rows) => {
+      for (const row of rows) if (row.answers) store.recoverAnswers(thread, row.answers);
+    },
+  );
+  // Limit the source before joining. Even a long run of events without
+  // answers must pause between pages. Never cross coordinator ownership.
+  yield* recoverPages(
+    store,
+    thread,
+    "project",
+    (through, before) =>
+      sql<{ sequence: number; status: string | null; delivery: string | null }>`
+    WITH page AS MATERIALIZED (
+      SELECT sequence,json_extract(payload_json,'$.status') AS status
+      FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${project} AND event_type='project.status-updated'
+        AND sequence > ${through} AND sequence < ${before}
+      ORDER BY sequence DESC LIMIT ${pageSize}
+    )
+    SELECT page.sequence, CASE WHEN m.message_id IS NOT NULL THEN page.status END AS status, t.state AS delivery
+    FROM page LEFT JOIN projection_thread_messages m
+      ON m.message_id=json_extract(page.status,'$.decision.answerMessageId')
+      AND m.thread_id=${thread} AND m.role='user'
     LEFT JOIN projection_turns t ON t.thread_id=m.thread_id AND t.turn_id=m.turn_id
-    WHERE e.aggregate_kind='project' AND e.stream_id=${project}
-      AND e.event_type='project.status-updated' AND m.thread_id=${thread} AND m.role='user'
-    ORDER BY e.sequence`;
-  const statuses: ProjectStatus[] = [];
-  const delivery = new Map<string, string>();
-  for (const row of decisions) {
-    const status = Option.getOrUndefined(decodeStatus(row.status));
-    if (!status?.decision?.answerMessageId) continue;
-    statuses.push(status);
-    if (row.delivery) delivery.set(status.decision.answerMessageId, row.delivery);
-  }
-  store.transaction(() => {
-    store.recordAnswers(thread, answerReceipts(project, thread, [], statuses, delivery, []), true);
-    store.finishRecovery(thread);
-  });
+    ORDER BY page.sequence DESC`,
+    (rows) => {
+      const statuses: ProjectStatus[] = [];
+      const delivery = new Map<string, string>();
+      for (const row of rows.toReversed()) {
+        if (!row.status) continue;
+        const status = Option.getOrUndefined(decodeStatus(row.status));
+        if (!status?.decision?.answerMessageId) continue;
+        statuses.push(status);
+        if (row.delivery) delivery.set(status.decision.answerMessageId, row.delivery);
+      }
+      for (const answer of answerReceipts(project, thread, [], statuses, delivery, []).toReversed())
+        store.recoverDecision(thread, answer);
+    },
+  );
 });
 
 const decodeStatus = Schema.decodeUnknownOption(Schema.fromJsonString(ProjectStatus));

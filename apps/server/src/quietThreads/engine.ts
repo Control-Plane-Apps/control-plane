@@ -215,15 +215,6 @@ export class QuietThreadEngine {
     if (this.seeded.has(threadId)) return;
     const stored = this.store.load<Round>(threadId)?.state;
     this.store.transaction(() => {
-      // A restored main database may have retained more history than a
-      // previously migrated sidecar, including receipt-only publications.
-      if (
-        projected &&
-        (!stored ||
-          projected.revision > stored.revision ||
-          (projected.receiptRevision ?? 0) > (stored.receiptRevision ?? 0))
-      )
-        this.store.invalidateRecovery(threadId);
       const latest = latestQuietState(stored, projected);
       this.store.recordAnswers(threadId, latest?.answerReceipts ?? [], true);
       for (const state of [stored, projected]) {
@@ -240,10 +231,7 @@ export class QuietThreadEngine {
   // Start from the revision clients already saw, before comparing live Status.
   reconcile(threadId: string, projected: QuietThreadState | undefined, assistant: boolean) {
     const stored = this.store.load<Round>(threadId);
-    if (!assistant && !this.seeded.has(threadId)) {
-      this.seedEvidence(threadId, projected);
-      this.store.transaction(() => this.store.recoverRevisions(threadId));
-    }
+    if (!assistant) this.seedEvidence(threadId, projected);
     if (projected && (!stored || stored.state.revision < projected.revision)) {
       this.store.transaction(() => {
         const round = initial(this.now());

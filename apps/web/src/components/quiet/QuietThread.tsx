@@ -6,6 +6,7 @@ import {
 } from "@cp/client-runtime/state/coordinatorPulse";
 import { decisionValue, type QuietSnapshot } from "./quietUpdates";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@cp/contracts";
+import { ChevronRightIcon } from "~/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 function timestamp(value: string) {
@@ -302,8 +303,12 @@ export function QuietThread(props: QuietProps & { snapshot?: QuietSnapshot }) {
             </div>
             {latest &&
               revisions.map((snapshot) => (
-                <details className="mt-2 text-sm" key={snapshot.revision}>
-                  <summary className="cursor-pointer">
+                <details className="group/revision mt-2 text-sm" key={snapshot.revision}>
+                  <summary className="flex cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden">
+                    <ChevronRightIcon
+                      aria-hidden
+                      className="size-3 shrink-0 text-icon-muted opacity-70 group-open/revision:rotate-90"
+                    />
                     Revision {snapshot.revision} · {timestamp(snapshot.updatedAt)}
                   </summary>
                   <Revision
