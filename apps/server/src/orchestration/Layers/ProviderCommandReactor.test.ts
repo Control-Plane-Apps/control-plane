@@ -2781,6 +2781,35 @@ describe("ProviderCommandReactor", () => {
         yield* ready("title-ready");
         if (timing === "after completion") yield* generate;
         if (timing === "before startup") {
+          // Restored history can include a coordinator exchange even when
+          // this thread now has an automatically generated title.
+          yield* harness.engine.dispatch({
+            type: "thread.history.import",
+            threadId,
+            backfill: true,
+            commandId: CommandId.make("restore-clarification"),
+            messages: [
+              {
+                messageId: MessageId.make("progress-question"),
+                role: "user",
+                createdAt,
+                text: quoteReplyText(
+                  {
+                    messageId: pulseReplyId(1, createdAt, threadId),
+                    label: "update",
+                    text: "Checking deployment.",
+                  },
+                  "Which region?",
+                ),
+              },
+              {
+                messageId: MessageId.make("clarification:progress-question"),
+                role: "assistant",
+                createdAt,
+                text: "Western region.",
+              },
+            ],
+          });
           yield* Effect.promise(harness.startReactor);
         }
         yield* Effect.promise(() => harness.drain());
@@ -2792,6 +2821,9 @@ describe("ProviderCommandReactor", () => {
         expect(harness.generateThreadTitle).toHaveBeenCalledTimes(1);
         expect(harness.generateThreadTitle.mock.calls[0]?.[0].message).toContain(
           "QR pairing token",
+        );
+        expect(harness.generateThreadTitle.mock.calls[0]?.[0].message).not.toMatch(
+          /Checking deployment|Which region|Western region/,
         );
         const thread = (yield* Effect.promise(() => harness.readModel())).threads[0];
         expect(thread?.title).toBe("Fix QR pairing expiry");

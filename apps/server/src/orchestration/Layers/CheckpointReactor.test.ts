@@ -13,6 +13,8 @@ import {
   ProviderInstanceId,
 } from "@t3tools/contracts";
 import {
+  pulseReplyId,
+  quoteReplyText,
   CommandId,
   CheckpointRef,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -316,6 +318,7 @@ describe("CheckpointReactor", () => {
     readonly pullRequestRefreshCalls?: Array<string>;
     readonly pullRequestRefresh?: Effect.Effect<void>;
   }) {
+    const capture = vi.fn();
     const cwd = createGitRepository();
     if (options?.initializeGit === false) {
       NodeFS.rmSync(NodePath.join(cwd, ".git"), { recursive: true });
@@ -393,6 +396,10 @@ describe("CheckpointReactor", () => {
           CheckpointStore.make.pipe(
             Effect.map((store) => ({
               ...store,
+              captureCheckpoint: (input) => {
+                capture(input);
+                return store.captureCheckpoint(input);
+              },
               hasCheckpointRef: (input) => {
                 const failure = options?.checkpointLookupFailure?.(input.cwd);
                 return failure ? Effect.fail(failure) : store.hasCheckpointRef(input);
@@ -526,6 +533,7 @@ describe("CheckpointReactor", () => {
       provider,
       cwd,
       drain,
+      capture,
       nextReceipt: Queue.take(receipts),
       pullRequestRefreshes,
       sessionDirectory,
@@ -1786,6 +1794,91 @@ describe("CheckpointReactor", () => {
         "README.md",
       ),
     ).toBe("v1\n");
+  });
+
+  it("skips a progress exchange in a Git workspace missing its baseline", async () => {
+    const harness = await createHarness({
+      hasSession: false,
+      seedFilesystemCheckpoints: false,
+      threadWorktreePath: null,
+    });
+    const ref = checkpointRefForThreadTurn(ThreadId.make("thread-1"), 0);
+    expect(gitRefExists(harness.cwd, ref)).toBe(false);
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-1");
+        const projectId = ProjectId.make("project-1");
+        const createdAt = "2026-01-01T00:00:02.000Z";
+        const item = {
+          id: "agent:pulse",
+          statusId: "agent:pulse",
+          projectId,
+          kind: "progress",
+          text: "Checking deployment.",
+          updatedAt: createdAt,
+        };
+        yield* harness.engine.dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("set-owner"),
+          assistant: { coordinatorThreadId: threadId },
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.quiet.publish",
+          threadId,
+          createdAt,
+          commandId: CommandId.make("publish-update"),
+          quietThread: {
+            revision: 1,
+            updatedAt: createdAt,
+            items: [item],
+            decisions: [],
+            history: [],
+            activity: [],
+            alertIds: [],
+            readRevision: 0,
+            activeCount: 1,
+          },
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.turn.start",
+          threadId,
+          createdAt,
+          commandId: CommandId.make("ask-update"),
+          message: {
+            messageId: MessageId.make("progress-question"),
+            role: "user",
+            attachments: [],
+            text: quoteReplyText(
+              {
+                messageId: pulseReplyId(1, createdAt, threadId),
+                label: "coordinator update",
+                text: item.text,
+              },
+              "Which region?",
+            ),
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+        });
+        yield* harness.engine.dispatch(
+          {
+            type: "thread.message.assistant.complete",
+            threadId,
+            createdAt: "2026-01-01T00:00:03.000Z",
+            commandId: CommandId.make("clarification-answer:progress-question"),
+            messageId: MessageId.make("clarification:progress-question"),
+          },
+          { clarificationText: "Western region." },
+        );
+      }),
+    );
+    await harness.drain();
+    expect((await harness.readModel()).threads[0]?.messages.map((message) => message.role)).toEqual(
+      ["user", "assistant"],
+    );
+    expect(harness.capture).not.toHaveBeenCalled();
+    expect(gitRefExists(harness.cwd, ref)).toBe(false);
   });
 
   it("does not create checkpoints while importing historical user messages", async () => {
