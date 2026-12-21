@@ -2,6 +2,7 @@ import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
 import { quietAssignmentState } from "@t3tools/contracts";
 import type {
+  QuietProgress,
   QuietActivity,
   QuietDecision,
   QuietRevision,
@@ -54,6 +55,8 @@ export interface QuietSync {
   // Complete progress rows for the coordinator's own agents. Replaced
   // wholesale: these come from live projection state, not versioned Status.
   agents?: readonly QuietSummaryItem[];
+  // Replaced in place, never a new revision. Null removes it.
+  progress?: Omit<QuietProgress, "updatedAt"> | null;
 }
 
 export interface QuietHandoff {
@@ -379,6 +382,21 @@ export class QuietThreadEngine {
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };
+      if (fresh && input.progress !== undefined) {
+        const { progress: _old, ...rest } = round.state;
+        const prior = previous.progress;
+        const value = (p?: Omit<QuietProgress, "updatedAt">) =>
+          p && JSON.stringify([p.kind, p.target, p.items, p.release]);
+        round.state = !input.progress
+          ? rest
+          : {
+              ...round.state,
+              progress:
+                prior && value(prior) === value(input.progress)
+                  ? prior
+                  : { ...input.progress, updatedAt: iso(now) },
+            };
+      }
       if (input.offline) round.offlineSince ??= now;
       const resumed = (input.resume || input.reconnect) && round.offlineSince !== null;
       if (resumed && round.offlineSince !== null) {

@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
+  ThreadPullRequestSnapshot,
   isProjectInAssistantReach,
   MessageId,
   QUIET_NUDGE_SOURCE,
@@ -25,6 +26,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
@@ -48,6 +50,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadPullRequestSnapshot));
 const decodePlan = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -55,6 +58,47 @@ const decodePlan = Schema.decodeUnknownOption(
     }),
   ),
 );
+
+// Threads and linked pull requests in one coordinator's reach, settled ones
+// included so merged work still counts toward its deploy.
+function loadProgress(
+  sql: SqlClient.SqlClient,
+  coordinator: string,
+  linkedManagers: readonly RemoteAgentRecord[],
+) {
+  return Effect.gen(function* () {
+    const managers = encodeJson(linkedManagers.map((r) => r.threadId));
+    const threads = (yield* sql<{
+      threadId: string;
+      creator: string | null;
+      title: string;
+      settled: number;
+    }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
+      (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
+    FROM projection_threads t
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+    AND (t.thread_id=${coordinator} OR t.created_by_thread_id=${coordinator}
+      OR t.created_by_thread_id IN (SELECT value FROM json_each(${managers}))
+      OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
+        WHERE created_by_thread_id=${coordinator} AND archived_at IS NULL AND deleted_at IS NULL))`).map(
+      (t) => ({ ...t, settled: !!t.settled }),
+    );
+    const ids = encodeJson(threads.map((t) => t.threadId));
+    const pullRequests = (yield* sql<{
+      threadId: string;
+      url: string;
+      number: number;
+      snapshot: string | null;
+    }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
+    FROM projection_thread_pull_requests
+    WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${ids}))
+    ORDER BY linked_at`).map((pr) => ({
+      ...pr,
+      snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
+    }));
+    return { threads, pullRequests };
+  });
+}
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -67,6 +111,9 @@ function relevant(event: OrchestrationEvent) {
     case "thread.session-set":
     case "thread.archived":
     case "thread.unarchived":
+    case "thread.pull-request-linked":
+    case "thread.pull-request-unlinked":
+    case "thread.pull-request-synced":
       return true;
     case "thread.message-sent":
       return event.payload.role === "user";
@@ -419,7 +466,22 @@ export const layer = Layer.effect(
           const { agents, work }: ReturnType<typeof projectAgents> = global
             ? { agents: [], work: [] }
             : projectAgents(threadId, p.id, local, linkedRecords, workers, verified);
-          const agentValue = encodeJson([agents, work]);
+          const progress = global
+            ? undefined
+            : (deployProgress({
+                coordinator: threadId,
+                projectId: p.id,
+                ...(yield* loadProgress(
+                  sql,
+                  threadId,
+                  linkedRecords.filter((r) => r.creatorThreadId === threadId && r.state === "open"),
+                )),
+                phases: new Map(local.map((row) => [row.threadId, row])),
+                records: linkedRecords,
+                verified,
+                self: { version: self.serverVersion, label: self.label },
+              }) ?? null);
+          const agentValue = encodeJson([agents, work, progress]);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
           if (
@@ -625,7 +687,13 @@ export const layer = Layer.effect(
                   }
                 : {}),
               activeCount,
-              ...(global ? {} : { agents: agentProgress(agents, shown, now()), work }),
+              ...(global
+                ? {}
+                : {
+                    agents: agentProgress(agents, shown, now()),
+                    work,
+                    progress: progress ?? null,
+                  }),
               activity: updates.activity,
               requested: updates.requested,
             });
