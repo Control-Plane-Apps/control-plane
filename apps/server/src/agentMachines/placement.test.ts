@@ -452,3 +452,40 @@ describe("development placement", () => {
     expect(choose([eligible("local", "unknown", 10)])).toMatchObject({ kind: "rejected" });
   });
 });
+
+describe("placeAgent load ranking", () => {
+  const withLoad = (candidate: PlacementCandidate, load: object): PlacementCandidate => ({
+    ...candidate,
+    capacity: candidate.capacity ? { ...candidate.capacity, load } : null,
+  });
+
+  it("a busy CPU or I/O pressure outranks a little extra memory", () => {
+    expect(
+      place({}, [local(0), withLoad(mini(0), { cpuBusy: 0.2 }), withLoad(studio(2), {})]),
+    ).toMatchObject({ machineId: LOCAL_AGENT_MACHINE });
+    expect(place({}, [withLoad(local(0), { ioSome: 60 }), mini(4), studio(6)])).toMatchObject({
+      machineId: "mini",
+    });
+  });
+
+  it("low disk ranks last whatever the memory", () => {
+    expect(place({}, [withLoad(local(0), { diskFreeGiB: 3 }), mini(20), studio(25)])).toMatchObject(
+      { machineId: "mini" },
+    );
+  });
+
+  it("missing, stale-shaped or invalid readings are neutral", () => {
+    expect(
+      place({}, [
+        withLoad(local(1), { cpuBusy: Number.NaN, ioSome: -5, diskFreeGiB: Infinity }),
+        mini(2),
+      ]),
+    ).toMatchObject({ machineId: LOCAL_AGENT_MACHINE });
+  });
+
+  it("an explicit destination ignores load", () => {
+    expect(
+      place({}, [local(0), withLoad(mini(0), { cpuBusy: 4, diskFreeGiB: 1 })], "mini"),
+    ).toMatchObject({ machineId: "mini" });
+  });
+});

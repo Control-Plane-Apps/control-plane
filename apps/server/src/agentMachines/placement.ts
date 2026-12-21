@@ -6,7 +6,7 @@
  * @module placement
  */
 import { capacityWake } from "./launchCheck.ts";
-import type { Offer } from "./admission.ts";
+import type { Offer, OfferLoad } from "./admission.ts";
 import { LOCAL_AGENT_MACHINE, type AgentPlacementSettings } from "@t3tools/contracts";
 
 export interface PlacementCandidate {
@@ -42,6 +42,31 @@ function rejected(detail: string, allowed: readonly PlacementCandidate[]): Place
     ...(allowed.some((entry) => capacityWake(entry.ineligibleReason))
       ? { capacityDeferred: true as const }
       : {}),
+  };
+}
+
+/** Below this much free disk a machine ranks after every machine with room. */
+export const LOW_DISK_GIB = 10;
+
+const finite = (value: number | undefined) =>
+  value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+/**
+ * Rank score from memory headroom, scaled down by CPU and I/O busyness. The
+ * readings are already averaged over minutes, so a momentary spike moves the
+ * score little. Missing or invalid readings are neutral.
+ */
+export function placementScore(offer: { headroom: number; load?: OfferLoad } | null): {
+  readonly lowDisk: boolean;
+  readonly score: number;
+} {
+  if (!offer) return { lowDisk: false, score: 0 };
+  const cpu = Math.min(finite(offer.load?.cpuBusy) ?? 0, 1);
+  const io = Math.min((finite(offer.load?.ioSome) ?? 0) / 100, 1);
+  const disk = finite(offer.load?.diskFreeGiB);
+  return {
+    lowDisk: disk !== undefined && disk < LOW_DISK_GIB,
+    score: Math.max(offer.headroom, 0) * (1 - cpu / 2) * (1 - io / 2),
   };
 }
 
@@ -237,11 +262,13 @@ export function placeAgent(input: {
   });
   const best = automatic
     .filter((candidate) => candidate.ineligibleReason === null)
+    .map((candidate) => ({ candidate, rank: placementScore(candidate.capacity) }))
     .sort(
-      (a, b) =>
-        (b.capacity?.headroom ?? 0) - (a.capacity?.headroom ?? 0) ||
+      ({ candidate: a, rank: ra }, { candidate: b, rank: rb }) =>
+        Number(ra.lowDisk) - Number(rb.lowDisk) ||
+        rb.score - ra.score ||
         (a.capacity?.environmentId ?? "").localeCompare(b.capacity?.environmentId ?? ""),
-    )[0];
+    )[0]?.candidate;
   if (best) return placed(best);
   if (settings.mode === "priority")
     return rejected(
