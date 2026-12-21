@@ -26,7 +26,7 @@ const host: FleetMachineResources = {
   resources: sample,
 };
 function view(...machines: FleetMachineResources[]) {
-  return machinesView({ sampledAt: 1, machines }, "Workstation", {}, null);
+  return machinesView({ sampledAt: 1, machines }, "Workstation", {}, null, false, 1);
 }
 describe("Machines popover", () => {
   it("shows known names before loading, and keeps local first regardless of utilization", () => {
@@ -35,6 +35,8 @@ describe("Machines popover", () => {
       "Workstation",
       { a: { label: "Alpha" }, b: { label: "Beta" } },
       "This Mac",
+      false,
+      1,
     );
     expect(loading.rows.map((r) => r.name)).toEqual(["This Mac", "Alpha", "Beta"]);
     expect(loading.rows[0]?.cpu).toBeNull();
@@ -48,7 +50,8 @@ describe("Machines popover", () => {
   it("uses real names in a browser and preserves identity for a desktop with no peers", () => {
     expect(view(host).rows.map((r) => r.name)).toEqual(["Workstation"]);
     expect(
-      machinesView({ sampledAt: 1, machines: [host] }, "", {}, "This PC").rows[0]?.ariaLabel,
+      machinesView({ sampledAt: 1, machines: [host] }, "", {}, "This PC", false, 1).rows[0]
+        ?.ariaLabel,
     ).toBe(
       "This PC (Workstation), CPU 100%, memory 99%, disk -, 25 GB free, 1 agent, Headroom, limit and agent usage unknown",
     );

@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Direct procfs/cgroup v2 reads outside the Effect runtime.
-import * as NodeFSP from "node:fs/promises";
 import { parseMeminfo, swapCounters } from "./LinuxCounters.ts";
 
 type Read = (path: string) => Promise<string>;
@@ -155,14 +153,12 @@ interface Baseline {
   cpuCount: number;
 }
 
-/** One instance per host reader. Sampling is driven entirely by callers. */
-export function makeLinuxSampler(
-  options: {
-    read?: Read;
-    now?: () => number;
-  } = {},
-) {
-  const source = options.read ?? ((path: string) => NodeFSP.readFile(path, "utf8"));
+/**
+ * One instance per host reader. Sampling is driven entirely by callers, which
+ * supply the procfs and cgroup v2 file reader (the launch check's in production).
+ */
+export function makeLinuxSampler(options: { read: Read; now?: () => number }) {
+  const source = options.read;
   const read: Read = (path) => source(path).catch(() => "");
   const now = options.now ?? (() => performance.now());
   let baseline: Baseline | undefined;

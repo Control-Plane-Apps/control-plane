@@ -1,3 +1,4 @@
+import type { FleetResourcesSnapshot } from "@t3tools/contracts";
 import {
   formatDiskFree,
   machineCapacityLines,
@@ -8,14 +9,19 @@ import {
   getMemoryUsedPercent,
   isMemoryTight,
   isDiskFreeLow,
+  hasFleetAttention,
   type fleetMachineRows,
 } from "@t3tools/shared/fleetResources";
 
+export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now: number) {
+  return hasFleetAttention(snapshot, now);
+}
+
 export function machineRow(
   machine: ReturnType<typeof fleetMachineRows>[number],
-  offline = false,
-  failed = false,
-  now = Date.now(),
+  offline: boolean,
+  failed: boolean,
+  now: number,
 ) {
   const { id, label } = machine;
   const live = "status" in machine ? machine : null;

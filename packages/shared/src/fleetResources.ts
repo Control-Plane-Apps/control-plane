@@ -29,8 +29,6 @@ function hasNativeCapacity(sample: Sample) {
 }
 
 const nativeLifetimeMs = 5000;
-// @effect-diagnostics-next-line globalDate:off - UI expiry compares the viewer's clock to sample timestamps.
-const capacityNow = () => Date.now();
 
 export function nativeCapacityExpired(sample: Sample, now: number) {
   return (
@@ -41,7 +39,8 @@ export function nativeCapacityExpired(sample: Sample, now: number) {
 }
 
 // Closed panels poll once a minute. Expire displayed readings without another request.
-export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now = capacityNow()) {
+// `now` is the viewer's clock, compared with sample timestamps.
+export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now: number) {
   let next: number | null = null;
   for (const { status, resources, resourcesStale } of snapshot?.machines ?? []) {
     if (
@@ -58,7 +57,32 @@ export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now 
   return next;
 }
 
-export function isMachineTight(machine: FleetMachineResources, now = capacityNow()): boolean {
+/**
+ * Reports the viewer's clock now and again each time a displayed reading expires, so clients
+ * can render from a clock snapshot instead of reading the clock during render. Returns a cancel.
+ */
+export function watchCapacityClock(
+  snapshot: FleetResourcesSnapshot | null,
+  onTick: (now: number) => void,
+  clock: () => number = Date.now,
+  schedule: (run: () => void, delayMs: number) => () => void = (run, delayMs) => {
+    const timer = setTimeout(run, delayMs);
+    return () => clearTimeout(timer);
+  },
+) {
+  let cancel: (() => void) | undefined;
+  const tick = () => {
+    const now = clock();
+    onTick(now);
+    const expiry = nextCapacityExpiry(snapshot, now);
+    // At least 1 ms, so a timer that fires early reschedules instead of spinning.
+    cancel = expiry === null ? undefined : schedule(tick, Math.max(1, expiry - now));
+  };
+  tick();
+  return () => cancel?.();
+}
+
+export function isMachineTight(machine: FleetMachineResources, now: number): boolean {
   return (
     machine.status === "connected" &&
     !machine.resourcesStale &&
@@ -69,7 +93,7 @@ export function isMachineTight(machine: FleetMachineResources, now = capacityNow
 
 export function hasFleetAttention(
   snapshot: FleetResourcesSnapshot | null | undefined,
-  now = capacityNow(),
+  now: number,
 ): boolean {
   return (
     snapshot?.machines.some(

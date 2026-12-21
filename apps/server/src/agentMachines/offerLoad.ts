@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - os.loadavg and fs.statfs have no Effect equivalent.
 /**
  * Smoothed load readings a destination adds to its placement offer. Read fresh
  * on every offer from the same sources as the Machines view (the Linux
@@ -8,10 +7,8 @@
  *
  * @module offerLoad
  */
-import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
 import type { OfferLoad } from "./admission.ts";
-import { decideLaunch, readHostMemory, type HostMemory } from "./launchCheck.ts";
+import { decideLaunch, hostLoadSources, readHostMemory, type HostMemory } from "./launchCheck.ts";
 
 /** Smoothing time constant: a reading this old carries about a third of its weight. */
 export const SMOOTHING_MS = 60_000;
@@ -78,12 +75,6 @@ export interface OfferLoadSources {
   readonly now?: () => number;
 }
 
-const statfsFreeGiB = (path: string) =>
-  NodeFSP.statfs(path).then(
-    (stats) => (Number(stats.bavail) * Number(stats.bsize)) / 1024 ** 3,
-    () => undefined,
-  );
-
 /** One reader per process keeps the smoothing state between offers. */
 export function makeOfferLoadReader(sources: OfferLoadSources = {}) {
   const readMemory = sources.readMemory ?? readHostMemory;
@@ -94,7 +85,7 @@ export function makeOfferLoadReader(sources: OfferLoadSources = {}) {
 
   return async (
     platform: NodeJS.Platform,
-    diskPath: string = NodeOS.homedir(),
+    diskPath: string = hostLoadSources.homedir(),
   ): Promise<OfferLoad> => {
     const load: OfferLoad = {};
     if (platform === "linux") {
@@ -109,12 +100,12 @@ export function makeOfferLoadReader(sources: OfferLoadSources = {}) {
     } else if (platform === "darwin") {
       // Mac keeps its existing reading: the kernel's own 5 minute average.
       const busy = cpuBusyFrom(
-        (sources.loadavg ?? NodeOS.loadavg)(),
-        (sources.cores ?? NodeOS.availableParallelism)(),
+        (sources.loadavg ?? hostLoadSources.loadavg)(),
+        (sources.cores ?? hostLoadSources.cores)(),
       );
       if (busy !== undefined) load.cpuBusy = busy;
     }
-    const disk = await (sources.diskFreeGiB ?? statfsFreeGiB)(diskPath);
+    const disk = await (sources.diskFreeGiB ?? hostLoadSources.diskFreeGiB)(diskPath);
     if (disk !== undefined && Number.isFinite(disk) && disk >= 0) load.diskFreeGiB = disk;
     return load;
   };

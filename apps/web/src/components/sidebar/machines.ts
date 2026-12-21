@@ -19,8 +19,8 @@ export function machinesView(
   label: string,
   linked: Readonly<Record<string, { readonly label: string }>>,
   desktopLabel: string | null,
-  failed = false,
-  now = Date.now(),
+  failed: boolean,
+  now: number,
 ) {
   const rows = fleetMachineRows(snapshot, label, linked).map((machine) => {
     const name = machine.isLocal && desktopLabel ? desktopLabel : machine.label;

@@ -4,18 +4,14 @@ import {
   startFleetResourcesPolling,
   type FleetResourcesPoller,
 } from "@t3tools/client-runtime/state/fleet-resources";
-import {
-  fleetMachineRows,
-  hasFleetAttention,
-  nextCapacityExpiry,
-} from "@t3tools/shared/fleetResources";
+import { fleetMachineRows, watchCapacityClock } from "@t3tools/shared/fleetResources";
 import { Atom } from "effect/unstable/reactivity";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
-import { machineRow } from "./machineRows";
+import { fleetAttention, machineRow } from "./machineRows";
 
 const paused = Atom.make(null);
 
@@ -62,16 +58,10 @@ export function useMobileFleet(open: boolean) {
   }, [open, poller]);
   const state = result && selectFleetResourcesState(result);
   const snapshot = state?.snapshot ?? null;
-  const [, refreshExpiry] = useState(0);
-  const expiry = nextCapacityExpiry(snapshot);
-  useEffect(() => {
-    if (expiry === null) return;
-    const timer = setTimeout(
-      () => refreshExpiry((value) => value + 1),
-      Math.max(0, expiry - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [expiry]);
+  // Render from a clock snapshot. The layout effect refreshes it before paint for each new
+  // snapshot, then again only when a displayed reading expires.
+  const [now, setNow] = useState(0);
+  useLayoutEffect(() => watchCapacityClock(snapshot, setNow), [snapshot]);
   const rows = host
     ? fleetMachineRows(
         snapshot,
@@ -82,8 +72,9 @@ export function useMobileFleet(open: boolean) {
           machine,
           !snapshot && (host.connection.phase !== "connected" || !!state?.errorMessage),
           !!state?.errorMessage,
+          now,
         ),
       )
     : [];
-  return { rows, attention: !state?.errorMessage && hasFleetAttention(snapshot) };
+  return { rows, attention: !state?.errorMessage && fleetAttention(snapshot, now) };
 }

@@ -8,6 +8,7 @@ import {
   DISK_FREE_LOW_BYTES,
   isMachineTight,
   nextCapacityExpiry,
+  watchCapacityClock,
   hasFleetAttention,
   formatCpuSummary,
   formatDiskSummary,
@@ -110,6 +111,9 @@ describe("fleetResources formatting helpers", () => {
   });
 });
 
+// The sample timestamp used by makeMachine, so native readings are never expired.
+const NOW = 1_700_000_000_000;
+
 describe("fleetResources pressure, health, summary, and sorting", () => {
   it("uses launch pressure and free space, ignoring utilization and stale samples", () => {
     const resources = {
@@ -123,20 +127,20 @@ describe("fleetResources pressure, health, summary, and sorting", () => {
     const low = makeMachine({
       resources: { ...resources, diskAvailableBytes: DISK_FREE_LOW_BYTES - 1 },
     });
-    expect(isMachineTight(busy)).toBe(false);
-    expect(isMachineTight(low)).toBe(true);
-    expect(isMachineTight({ ...low, resourcesStale: true })).toBe(false);
-    expect(isMachineTight(makeMachine({ resources: { ...resources, memoryTight: true } }))).toBe(
-      true,
-    );
-    expect(hasFleetAttention({ sampledAt: 0, machines: [busy] })).toBe(false);
-    expect(hasFleetAttention({ sampledAt: 0, machines: [low] })).toBe(true);
-    expect(hasFleetAttention({ sampledAt: 0, machines: [makeMachine({ waitingAgents: 1 })] })).toBe(
-      true,
-    );
-    expect(hasFleetAttention({ sampledAt: 0, machines: [{ ...low, status: "offline" }] })).toBe(
-      false,
-    );
+    expect(isMachineTight(busy, NOW)).toBe(false);
+    expect(isMachineTight(low, NOW)).toBe(true);
+    expect(isMachineTight({ ...low, resourcesStale: true }, NOW)).toBe(false);
+    expect(
+      isMachineTight(makeMachine({ resources: { ...resources, memoryTight: true } }), NOW),
+    ).toBe(true);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [busy] }, NOW)).toBe(false);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [low] }, NOW)).toBe(true);
+    expect(
+      hasFleetAttention({ sampledAt: 0, machines: [makeMachine({ waitingAgents: 1 })] }, NOW),
+    ).toBe(true);
+    expect(
+      hasFleetAttention({ sampledAt: 0, machines: [{ ...low, status: "offline" }] }, NOW),
+    ).toBe(false);
     expect(formatDiskIoRate(14 * 1024 ** 2)).toBe("14 MB/s");
     expect(formatDiskIoRate(null)).toBe("-");
     expect(formatDiskIoRate(1024)).toBe("1 KB/s");
@@ -240,4 +244,56 @@ it("schedules only the next connected native expiration between polls", () => {
   expect(nextCapacityExpiry(snapshot, 1000)).toBe(5501);
   expect(nextCapacityExpiry(snapshot, 5501)).toBe(6001);
   expect(nextCapacityExpiry(snapshot, 6001)).toBeNull();
+});
+
+it("hands out a clock snapshot that advances only at each displayed expiry", () => {
+  const host = makeMachine();
+  const native = (sampledAt: number) =>
+    makeMachine({
+      resources: {
+        ...host.resources!,
+        platform: "linux",
+        sampledAt,
+        memoryHeadroomBytes: 0,
+        memoryTight: true,
+      },
+    });
+  const snapshot = { sampledAt: 1000, machines: [native(1000), native(500)] };
+  let clock = 1000;
+  const ticks: number[] = [];
+  let pending: { run: () => void; delayMs: number } | null = null;
+  const watch = () =>
+    watchCapacityClock(
+      snapshot,
+      (now) => ticks.push(now),
+      () => clock,
+      (run, delayMs) => {
+        pending = { run, delayMs };
+        return () => (pending = null);
+      },
+    );
+  watch();
+  const fire = (lateMs = 0) => {
+    const next = pending!;
+    pending = null;
+    clock += next.delayMs + lateMs;
+    next.run();
+  };
+  expect(ticks).toEqual([1000]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(true);
+  fire();
+  expect(ticks).toEqual([1000, 5501]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(true);
+  // A late timer still lands past the last expiry and then stops scheduling.
+  fire(30);
+  expect(ticks).toEqual([1000, 5501, 6031]);
+  expect(hasFleetAttention(snapshot, ticks.at(-1)!)).toBe(false);
+  expect(pending).toBeNull();
+
+  // Unmounting or a new snapshot cancels the pending expiry.
+  clock = 1000;
+  const cancel = watch();
+  expect(pending).not.toBeNull();
+  cancel();
+  expect(pending).toBeNull();
 });
