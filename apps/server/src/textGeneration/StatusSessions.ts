@@ -23,14 +23,20 @@ export function statusSelection(
   const chosen = settings.statusModelSelection;
   if (chosen) return available.some((p) => p.instanceId === chosen.instanceId) ? chosen : undefined;
   const title = settings.textGenerationModelSelection;
+  // Resolve the account before availability. A temporarily offline account must
+  // never redirect project data to another instance.
+  const instances = providers.filter((p) => p.driver === "codex");
   const codex =
-    available.find((p) => p.driver === "codex" && p.instanceId === title.instanceId) ??
-    available.find((p) => p.driver === "codex" && p.instanceId === "codex");
-  const luna = codex?.models
+    instances.find((p) => p.instanceId === title.instanceId) ??
+    instances.find((p) => p.instanceId === "codex" && p.enabled) ??
+    (instances.filter((p) => p.enabled).length === 1
+      ? instances.find((p) => p.enabled)
+      : undefined);
+  if (!codex || !available.includes(codex)) return;
+  const luna = codex.models
     .filter((m) => !m.isCustom && !m.isLegacy && /^gpt-\d+(?:\.\d+)*-luna$/.test(m.slug))
     .sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }))[0];
-  if (codex && luna) return { instanceId: codex.instanceId, model: luna.slug };
-  return available.some((p) => p.instanceId === title.instanceId) ? title : undefined;
+  if (luna) return { instanceId: codex.instanceId, model: luna.slug };
 }
 
 const idleMs = 300_000;
@@ -81,6 +87,9 @@ export const makeStatusSessions = Effect.gen(function* () {
     input: StatusInput,
     account = key,
   ) {
+    // These ACP drivers can run provider-local tools without a client request.
+    if (instance.driverKind === "grok" || instance.driverKind === "cursor")
+      return yield* Effect.fail("No isolated status provider");
     const open = instance.textGeneration.openStatusProvider;
     if (!open) return yield* Effect.fail("No isolated status provider");
     const now = yield* Clock.currentTimeMillis;

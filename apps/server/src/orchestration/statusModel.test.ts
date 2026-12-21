@@ -5,9 +5,14 @@ import {
   type ServerProvider,
   type OrchestrationEvent,
 } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import createEvents from "../persistence/Migrations/001_OrchestrationEvents.ts";
 import { Deferred, Effect, Fiber } from "effect";
 import { it, expect, describe } from "@effect/vitest";
 import {
+  statusCorrections,
+  statusClarifications,
   affectedRows,
   acceptsEvidence,
   remoteStatusChanges,
@@ -33,15 +38,129 @@ const provider = {
   models: ["gpt-6.2-luna", "gpt-6-luna", "gpt-6.10-luna", "gpt-7-astra"].map((slug) => ({ slug })),
 } as unknown as ServerProvider;
 describe("status model", () => {
-  it("uses the newest available Luna but pins explicit choices and falls back on old servers", () => {
+  it("uses the newest available Luna and pins explicit choices", () => {
     const defaults = { textGenerationModelSelection: title, statusModelSelection: null };
     expect(statusSelection(defaults, [provider])?.model).toBe("gpt-6.10-luna");
     expect(statusSelection({ ...defaults, statusModelSelection: title }, [provider])).toEqual(
       title,
     );
-    expect(statusSelection(defaults, [{ ...provider, models: [] }])).toEqual(title);
+    expect(statusSelection(defaults, [{ ...provider, models: [] }])).toBeUndefined();
     expect(statusSelection(defaults, [{ ...provider, enabled: false }])).toBeUndefined();
   });
+  it("discovers custom Codex accounts and never falls through to a title provider or another account", () => {
+    const custom = { ...provider, instanceId: ProviderInstanceId.make("custom") };
+    const other = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("other"),
+      driver: "claudeAgent",
+    } as ServerProvider;
+    const settings = {
+      textGenerationModelSelection: { ...title, instanceId: other.instanceId },
+      statusModelSelection: null,
+    };
+    expect(statusSelection(settings, [other, custom])).toEqual({
+      instanceId: custom.instanceId,
+      model: "gpt-6.10-luna",
+    });
+    expect(statusSelection(settings, [other])).toBeUndefined();
+    expect(statusSelection(settings, [other, { ...custom, models: [] }])).toBeUndefined();
+    expect(
+      statusSelection(settings, [
+        other,
+        custom,
+        { ...custom, instanceId: ProviderInstanceId.make("ambiguous") },
+      ]),
+    ).toBeUndefined();
+    const pinned = {
+      ...settings,
+      textGenerationModelSelection: { ...title, instanceId: custom.instanceId },
+    };
+    expect(statusSelection(pinned, [provider, { ...custom, enabled: false }])).toBeUndefined();
+    expect(statusSelection(pinned, [provider, { ...custom, models: [] }])).toBeUndefined();
+  });
+  it.effect("refuses ACP drivers before opening or sending a prompt", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sessions = yield* makeStatusSessions;
+        let opens = 0;
+        for (const driverKind of ["grok", "cursor"]) {
+          const instance = {
+            driverKind,
+            textGeneration: {
+              openStatusProvider: Effect.sync(() => {
+                opens++;
+                throw new Error("unexpected open");
+              }),
+            },
+          } as unknown as ProviderInstance;
+          expect(
+            (yield* Effect.exit(
+              sessions.generate(id, instance, "account", {
+                prompt: "board",
+                instructions: "",
+                modelSelection: title,
+              }),
+            ))._tag,
+          ).toBe("Failure");
+        }
+        expect(opens).toBe(0);
+      }),
+    ),
+  );
+  it.effect(
+    "recovers stage and outcome corrections without history and expires the previous clarification",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* createEvents;
+        const notes = statusClarifications();
+        const readCorrections = statusCorrections(sql);
+        const insert = (
+          seq: number,
+          command: string,
+          status: unknown,
+          project = "p",
+        ) => sql`INSERT INTO orchestration_events
+      (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
+      VALUES (${String(seq)},'project',${project},${seq},'project.status-updated',${"2026-01-0" + seq},${command},'server',${JSON.stringify({ statusId: "w", status })},'{}')`;
+        yield* insert(1, "mcp-status:first", { summary: "Checking" });
+        notes.set(id, "w", "mcp-status:first", "Keep checking");
+        expect(notes.get(id, "w", (yield* readCorrections(id)).get("w")?.command_id)).toBe(
+          "Keep checking",
+        );
+        yield* insert(2, "mcp-status:second", { outcomes: [{ label: "Ready", complete: true }] });
+        yield* insert(3, "status-model:third", { summary: "Done" });
+        yield* insert(4, "mcp-status:other", {}, "other");
+        const latest = (yield* readCorrections(id)).get("w");
+        expect(latest?.occurred_at).toBe("2026-01-02");
+        const restarted = statusCorrections(sql);
+        expect((yield* restarted(id)).get("w")).toEqual(latest);
+        expect(notes.get(id, "w", latest?.command_id)).toBeUndefined();
+        const ids = affectedRows(
+          [
+            {
+              id: "w",
+              title: "Work",
+              summary: "Checking",
+              state: "working",
+              updatedAt: "",
+              agents: [ThreadId.make("a")],
+            },
+          ],
+          ["b"],
+          "Unrelated work completed",
+        );
+        expect(
+          acceptsEvidence("w", latest?.occurred_at, [
+            note("w"),
+            { ...note("other"), ids, at: "2026-01-05" },
+          ]),
+        ).toBe(false);
+        expect(
+          acceptsEvidence("w", latest?.occurred_at, [{ ...note("w"), at: "2026-01-05" }]),
+        ).toBe(true);
+      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+  );
   it("wakes on finished, failed, stopped agents and linked reports, ignoring streams and tools", () => {
     for (const status of ["ready", "error", "interrupted", "stopped", "running", "starting"]) {
       const event = {
@@ -99,6 +218,9 @@ describe("status model", () => {
       threadId: "agent",
       phase: "completed",
     } as import("@cp/contracts").StatusRemoteAgent;
+    const seeded = remoteStatusChanges([{ id, remoteAgents: [{ ...agent, phase: "running" }] }]);
+    expect(seeded(id, [agent])).toEqual([agent]);
+    expect(seeded(id, [agent])).toEqual([]);
     expect(changed(id, [agent])).toHaveLength(0);
     expect(changed(id, [{ ...agent, phase: "running" }])).toHaveLength(0);
     expect(changed(id, [agent])).toHaveLength(1);

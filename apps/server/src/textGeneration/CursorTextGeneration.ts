@@ -1,6 +1,3 @@
-import { denyStatusTools } from "./StatusAcp.ts";
-import { statusOutput } from "../orchestration/statusModel.ts";
-import * as FileSystem from "effect/FileSystem";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -46,13 +43,11 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const resolvedEnvironment = environment ?? process.env;
 
-  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
   const runCursorJson = <S extends Schema.Top>({
     operation,
     cwd,
     prompt,
     outputSchemaJson,
-    isolated = false,
     modelSelection,
   }: {
     operation:
@@ -63,7 +58,6 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
     cwd: string;
     prompt: string;
     outputSchemaJson: S;
-    isolated?: boolean;
     modelSelection: ModelSelection;
   }): Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]> =>
     Effect.gen(function* () {
@@ -76,15 +70,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
         clientInfo: { name: "t3-code-git-text", version: "0.0.0" },
       }).pipe(Effect.provideService(Crypto.Crypto, crypto));
 
-      const attempted = isolated ? yield* denyStatusTools(runtime) : undefined;
-      let usedTool = false;
       yield* runtime.handleSessionUpdate((notification) => {
-        if (
-          isolated &&
-          (notification.update.sessionUpdate === "tool_call" ||
-            notification.update.sessionUpdate === "tool_call_update")
-        )
-          usedTool = true;
         const update = notification.update;
         if (update.sessionUpdate !== "agent_message_chunk") {
           return Effect.void;
@@ -98,8 +84,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
 
       const promptResult = yield* Effect.gen(function* () {
         yield* runtime.start();
-        if (isolated) yield* runtime.setMode("ask");
-        else yield* Effect.ignore(runtime.setMode("ask"));
+        yield* Effect.ignore(runtime.setMode("ask"));
         yield* applyCursorAcpModelSelection({
           runtime,
           model: modelSelection.model,
@@ -143,11 +128,6 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
         ),
       );
 
-      if (usedTool || attempted?.())
-        return yield* new TextGenerationError({
-          operation,
-          detail: "Status model requested tools.",
-        });
       const rawResult = (yield* Ref.get(outputRef)).trim();
       if (!rawResult) {
         return yield* new TextGenerationError({
@@ -285,26 +265,6 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
-    openStatusProvider: Effect.succeed({
-      open: (input: TextGeneration.StatusInput) =>
-        Effect.succeed({
-          close: Effect.void,
-          generate: Effect.fnUntraced(function* (prompt: string) {
-            if (fs._tag === "None")
-              return yield* Effect.fail("Missing isolated temporary workspace");
-            const cwd = yield* fs.value.makeTempDirectoryScoped({ prefix: "cp-status-" });
-            const value = yield* runCursorJson({
-              operation: "generateThreadTitle",
-              cwd,
-              isolated: true,
-              outputSchemaJson: statusOutput,
-              modelSelection: input.modelSelection,
-              prompt: input.instructions + "\n" + prompt,
-            });
-            return Schema.encodeSync(Schema.fromJsonString(statusOutput))(value);
-          }, Effect.scoped),
-        }),
-    }),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

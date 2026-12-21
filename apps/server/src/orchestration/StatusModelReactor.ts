@@ -9,6 +9,8 @@ import { makeStatusSessions, statusSelection } from "../textGeneration/StatusSes
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import {
+  statusCorrections,
+  statusClarifications,
   affectedRows,
   acceptsEvidence,
   remoteStatusChanges,
@@ -27,12 +29,8 @@ export const StatusModelReactor = Context.Reference<Effect.Effect<void, never, S
   { defaultValue: () => Effect.void },
 );
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const notes = new Map<ProjectId, Map<string, string>>();
-export function clarifyStatus(project: ProjectId, id: string, text: string) {
-  const rows = notes.get(project) ?? new Map<string, string>();
-  rows.set(id, text);
-  notes.set(project, rows);
-}
+const notes = statusClarifications();
+export const clarifyStatus = notes.set;
 export const layer = Layer.effect(
   StatusModelReactor,
   Effect.gen(function* () {
@@ -54,7 +52,7 @@ export const layer = Layer.effect(
     });
     return Effect.gen(function* () {
       const sessions = yield* makeStatusSessions;
-      const corrections = new Map<ProjectId, Map<string, string>>();
+      const readCorrections = statusCorrections(sql);
 
       const seen = new Map<string, string>();
       const resolve = Effect.fnUntraced(function* (id: ProjectId) {
@@ -77,6 +75,7 @@ export const layer = Layer.effect(
         if (!current) return;
         const { instance, selection, key, account } = yield* resolve(id);
         const rows = current.rows.filter((r) => !r.scheduleId && !r.dismissedAt);
+        const corrections = yield* readCorrections(id);
         const history = yield* sql<{
           status_id: string;
           actor: string;
@@ -91,7 +90,7 @@ export const layer = Layer.effect(
           board: rows.map((r) => ({
             ...r,
             latest: latest.get(r.id)?.text,
-            clarification: notes.get(id)?.get(r.id),
+            clarification: notes.get(id, r.id, corrections.get(r.id)?.command_id),
           })),
           events,
         });
@@ -125,7 +124,7 @@ export const layer = Layer.effect(
           const before = rows.find((r) => r.id === change.id);
           const previous = latest.get(change.id);
           const corrected =
-            corrections.get(id)?.get(change.id) ??
+            corrections.get(change.id)?.occurred_at ??
             (previous && previous.actor !== "status-model"
               ? DateTime.formatIso(DateTime.makeUnsafe(previous.at_ms))
               : undefined);
@@ -171,7 +170,11 @@ export const layer = Layer.effect(
         setStatusUpdating,
       );
       const scope = yield* Effect.scope;
-      const changedAgents = remoteStatusChanges();
+      const events = yield* commands.subscribeDomainEvents;
+      const projects = yield* snapshots
+        .getProjectShells()
+        .pipe(Effect.catch(() => Effect.succeed([])));
+      const changedAgents = remoteStatusChanges(projects);
       const processEvent = Effect.fnUntraced(function* (event: OrchestrationEvent) {
         if (event.metadata.historyImport) return;
         if (
@@ -182,11 +185,7 @@ export const layer = Layer.effect(
           const current = yield* board(id);
           if (!current) return;
           for (const agent of changedAgents(id, current.agents)) {
-            const ids = affectedRows(
-              current.rows,
-              [agent.threadId, ...(agent.createdByThreadId ? [agent.createdByThreadId] : [])],
-              agent.title,
-            );
+            const ids = affectedRows(current.rows, [agent.threadId], agent.title);
             const work = enqueue(id, {
               ids,
               from: agent.threadId,
@@ -194,16 +193,6 @@ export const layer = Layer.effect(
               at: event.occurredAt,
             });
             if (work) yield* Effect.forkIn(work, scope);
-          }
-          return;
-        }
-        if (event.type === "project.status-updated") {
-          const { projectId, statusId, status } = event.payload;
-          if (event.commandId?.startsWith("mcp-status:")) {
-            const edits = corrections.get(projectId) ?? new Map<string, string>();
-            edits.set(statusId, status?.updatedAt ?? event.occurredAt);
-            corrections.set(projectId, edits);
-            if (!status) notes.get(projectId)?.delete(statusId);
           }
           return;
         }
@@ -228,11 +217,7 @@ export const layer = Layer.effect(
             if (msg) text += " " + msg.text;
           }
         }
-        const threads = [
-          thread.id,
-          ...(thread.createdByThreadId ? [thread.createdByThreadId] : []),
-          ...(trigger.agent ? [trigger.agent] : []),
-        ];
+        const threads = [trigger.agent ?? thread.id];
         const ids = affectedRows(current.rows, threads, text);
         if (event.type === "thread.message-sent")
           for (const row of current.rows)
@@ -250,9 +235,7 @@ export const layer = Layer.effect(
         if (work) yield* Effect.forkIn(work, scope);
       });
       yield* Effect.forkScoped(
-        commands.streamDomainEvents.pipe(
-          Stream.runForEach((e) => processEvent(e).pipe(Effect.ignoreCause)),
-        ),
+        events.pipe(Stream.runForEach((e) => processEvent(e).pipe(Effect.ignoreCause))),
         { startImmediately: true },
       );
       yield* Effect.forkScoped(

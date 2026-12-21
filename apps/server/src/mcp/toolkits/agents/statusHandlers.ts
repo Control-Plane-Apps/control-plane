@@ -393,8 +393,13 @@ export const makeStatusCore = Effect.gen(function* () {
           statusPeer ? { statusPeer } : undefined,
         )
         .pipe(Effect.catchCause(changeFailed));
-      if (input.clarification && writer.note === null)
-        clarifyStatus(projectId, input.id, input.clarification);
+      if (writer.note === null)
+        clarifyStatus(
+          projectId,
+          input.id,
+          `mcp-status:${key}`,
+          input.remove ? undefined : input.clarification,
+        );
       if (writer.note !== null) {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }

@@ -7,6 +7,7 @@ import {
   type ProjectId,
   type OrchestrationEvent,
 } from "@cp/contracts";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 
@@ -62,6 +63,53 @@ export interface Evidence {
   readonly from: string;
   readonly at: string;
 }
+// Stage and outcome edits can leave the history projection untouched. Read
+// the latest coordinator command for each row from its durable project stream.
+export function statusCorrections(sql: SqlClient.SqlClient) {
+  type Correction = {
+    sequence: number;
+    status_id: string;
+    command_id: string;
+    occurred_at: string;
+  };
+  const cache = new Map<ProjectId, Map<string, Correction>>();
+  // One batch at a time per project. Only read corrections added since the last batch.
+  const cursors = new Map<ProjectId, number>();
+  return Effect.fnUntraced(function* (id: ProjectId) {
+    const latest = cache.get(id) ?? new Map<string, Correction>();
+    const rows = yield* sql<Correction>`
+    SELECT sequence, json_extract(payload_json, '$.statusId') AS status_id, command_id, occurred_at
+    FROM orchestration_events
+    WHERE aggregate_kind='project' AND stream_id=${id} AND sequence > ${cursors.get(id) ?? 0}
+      AND event_type='project.status-updated' AND command_id GLOB 'mcp-status:*'
+    ORDER BY sequence`;
+    for (const row of rows) {
+      latest.set(row.status_id, row);
+      cursors.set(id, row.sequence);
+    }
+    cache.set(id, latest);
+    return latest;
+  });
+}
+
+export function statusClarifications() {
+  const notes = new Map<ProjectId, Map<string, { command: string; text: string }>>();
+  return {
+    set(project: ProjectId, id: string, command: string, text?: string | null) {
+      if (!text) {
+        notes.get(project)?.delete(id);
+        return;
+      }
+      const rows = notes.get(project) ?? new Map<string, { command: string; text: string }>();
+      rows.set(id, { command, text });
+      notes.set(project, rows);
+    },
+    get(project: ProjectId, id: string, command?: string) {
+      const note = notes.get(project)?.get(id);
+      return note?.command === command ? note?.text : undefined;
+    },
+  };
+}
 export function acceptsEvidence(
   id: string,
   corrected: string | undefined,
@@ -107,9 +155,14 @@ export function statusTrigger(event: OrchestrationEvent):
 }
 // A linked host can publish just the shell transition, without a result message.
 // Seed the first snapshot silently so reconnects do not replay old completions.
-export function remoteStatusChanges() {
+export function remoteStatusChanges(
+  projects: readonly {
+    id: ProjectId;
+    remoteAgents?: readonly StatusRemoteAgent[] | undefined;
+  }[] = [],
+) {
   const known = new Map<ProjectId, Map<string, string>>();
-  return (id: ProjectId, agents: readonly StatusRemoteAgent[]) => {
+  const observe = (id: ProjectId, agents: readonly StatusRemoteAgent[]) => {
     const previous = known.get(id);
     const current = new Map<string, string>();
     const changes: StatusRemoteAgent[] = [];
@@ -130,6 +183,8 @@ export function remoteStatusChanges() {
     known.set(id, current);
     return changes;
   };
+  for (const p of projects) observe(p.id, p.remoteAgents ?? []);
+  return observe;
 }
 export function affectedRows(
   board: readonly ProjectStatus[],
@@ -142,7 +197,7 @@ export function affectedRows(
         row.agents?.some((a) => threads.includes(a)) ||
         text.includes("[status:" + row.id + "]") ||
         text.includes("[status:" + row.id + "@") ||
-        text.toLowerCase().includes(row.title.toLowerCase()),
+        (!row.agents?.length && text.trim().toLowerCase() === row.title.toLowerCase()),
     )
     .map((row) => row.id);
 }
