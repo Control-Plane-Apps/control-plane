@@ -1,3 +1,4 @@
+import { prepareStartupHome } from "@cp/shared/homeMigration";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -52,6 +53,7 @@ const serverExposureLayer = Layer.succeed(DesktopServerExposure.DesktopServerExp
 function makeEnvironmentLayer(
   baseDir: string,
   options?: {
+    readonly preparedHome?: ReturnType<typeof prepareStartupHome> | undefined;
     readonly appPath?: string;
     readonly dirname?: string;
     readonly isPackaged?: boolean;
@@ -63,6 +65,7 @@ function makeEnvironmentLayer(
   },
 ) {
   return DesktopEnvironment.layer({
+    ...(options?.preparedHome ? { preparedHome: options.preparedHome } : {}),
     dirname: options?.dirname ?? "/repo/apps/desktop/src",
     homeDirectory: baseDir,
     platform: options?.platform ?? "darwin",
@@ -105,6 +108,7 @@ const withHarness = <A, E, R>(
     | FileSystem.FileSystem
     | DesktopBackendConfiguration.DesktopBackendConfiguration
   >,
+  relativeHome?: string,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -119,7 +123,17 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(DesktopWslEnvironment.layerTest()),
           Layer.provideMerge(DesktopWslServerTree.layerTest()),
-          Layer.provideMerge(makeEnvironmentLayer(baseDir)),
+          Layer.provideMerge(
+            makeEnvironmentLayer(baseDir, {
+              preparedHome: relativeHome
+                ? prepareStartupHome({
+                    homeDirectory: baseDir,
+                    env: { CP_HOME: relativeHome },
+                    version: "test",
+                  })
+                : undefined,
+            }),
+          ),
         ),
       ),
     );
@@ -218,6 +232,24 @@ const withPackagedWslHarness = <A, E, R>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 describe("DesktopBackendConfiguration", () => {
+  it.effect("keeps a relative home anchored to the packaged desktop launch directory", () =>
+    withHarness(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const child = yield* configuration.resolvePrimary;
+        const inherited = { CP_HOME: "relative", ...child.env };
+        const expected = path.resolve("relative");
+        assert.notEqual(path.resolve(child.cwd, "relative"), expected);
+        assert.equal(child.bootstrap.t3Home, expected);
+        assert.isUndefined(inherited.CP_HOME);
+        assert.equal(environment.stateDir, path.join(expected, "userdata"));
+      }),
+      "relative",
+    ),
+  );
+
   it.effect("resolvePrimary produces a stable scoped bootstrap token", () =>
     withHarness(
       Effect.gen(function* () {
