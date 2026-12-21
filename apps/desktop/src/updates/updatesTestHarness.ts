@@ -30,6 +30,8 @@ export interface UpdatesHarnessOptions {
   readonly downloadUpdate?: Effect.Effect<void>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
   readonly independentReady?: boolean;
+  readonly primary?: DesktopBackendPool.DesktopBackendInstance;
+  readonly localEnvironmentEnabled?: boolean;
   readonly barrier?: (action: "reserve" | "commit" | "release", code: string) => Promise<unknown>;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
@@ -166,7 +168,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     }),
     waitForReady: () => Effect.succeed(true),
   };
-  const backendLayer = DesktopBackendPool.layerTest([stubBackendInstance]);
+  const backendLayer = DesktopBackendPool.layerTest([options.primary ?? stubBackendInstance]);
 
   const environmentLayer = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
@@ -227,7 +229,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
           applyWslWindowsFallback: Effect.die("unexpected WSL Windows fallback"),
           applyWslWindowsFallbackInMemory: Effect.die("unexpected WSL Windows fallback"),
         } satisfies DesktopAppSettings.DesktopAppSettings["Service"])
-      : DesktopAppSettings.layer;
+      : options.localEnvironmentEnabled === undefined
+        ? DesktopAppSettings.layer
+        : DesktopAppSettings.layerTest({
+            ...testSettings,
+            localEnvironmentEnabled: options.localEnvironmentEnabled,
+          });
 
   const layer = DesktopUpdates.layer.pipe(
     Layer.provideMerge(updaterLayer),

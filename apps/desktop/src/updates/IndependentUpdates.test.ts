@@ -1,0 +1,176 @@
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { assert, it } from "@effect/vitest";
+import { acquireWriter, contact, serveControl } from "@t3tools/shared/independentService";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as HttpClient from "effect/unstable/http/HttpClient";
+import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+import { PRIMARY_INSTANCE_ID } from "../backend/DesktopBackendManager.ts";
+import { makeIndependentInstance } from "../backend/IndependentBackend.ts";
+import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
+import * as DesktopUpdates from "./DesktopUpdates.ts";
+import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
+
+const ready = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ready"))),
+  ),
+);
+
+const install = Effect.gen(function* () {
+  const updates = yield* DesktopUpdates.DesktopUpdates;
+  yield* updates.configure;
+  return updates.install;
+});
+
+it.effect("installs with a disabled, never-started primary and leaves it disabled on failure", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      let starts = 0;
+      const primary = yield* makeIndependentInstance(
+        {
+          id: PRIMARY_INSTANCE_ID,
+          label: Effect.succeed("fixture"),
+          configResolve: Effect.sync(() => {
+            starts++;
+            throw Error("Disabled primary must stay stopped");
+          }),
+        },
+        { root: "unused", version: "1.2.3" },
+        Effect.succeed(false),
+      );
+      const harness = makeHarness({
+        primary,
+        independentReady: true,
+        localEnvironmentEnabled: false,
+        quitAndInstall: Effect.fail(
+          new ElectronUpdater.ElectronUpdaterQuitAndInstallError({
+            channel: "latest",
+            isSilent: true,
+            isForceRunAfter: true,
+            cause: Error("fixture failure"),
+          }),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const run = yield* install;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        yield* run;
+        assert.deepEqual(harness.installSteps, ["reserve", "commit", "quitAndInstall", "release"]);
+        assert.equal(starts, 0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  ).pipe(Effect.provide(ready)),
+);
+
+// oxlint-disable-next-line t3code/no-global-process-runtime
+it.effect.skipIf(process.platform === "win32")(
+  "refuses installation after losing a real attachment even if the setting changes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-update-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const identity = {
+          host: "127.0.0.1",
+          port: 3773,
+          appId: "fixture",
+          tailscaleServeEnabled: false,
+          tailscaleServePort: 443,
+        };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => acquireWriter(root)!),
+          (db) => Effect.sync(() => db.close()),
+        );
+        const control = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            serveControl(root, identity, "1.2.3", {
+              credential: () => "fixture",
+              resume: async () => {},
+              drain: async () => "blocked",
+              shutdown: () => {},
+            }),
+          ),
+          (server) =>
+            Effect.sync(() => {
+              server.close();
+            }),
+        );
+        control.markReady();
+        let enabled = true;
+        const primary = yield* makeIndependentInstance(
+          {
+            id: PRIMARY_INSTANCE_ID,
+            label: Effect.succeed("fixture"),
+            configResolve: Effect.succeed({
+              executablePath: "unused",
+              entryPath: "unused",
+              cwd: root,
+              args: [],
+              env: {},
+              extendEnv: false,
+              httpBaseUrl: new URL("http://127.0.0.1:3773"),
+              captureOutput: false,
+              preflightFailure: Option.none(),
+              bootstrapDelivery: "fd3" as const,
+              bootstrap: {
+                ...identity,
+                mode: "desktop" as const,
+                noBrowser: true,
+                t3Home: root,
+                desktopBootstrapToken: "fixture",
+              },
+            }),
+          },
+          { root, version: "1.2.3" },
+          Effect.sync(() => enabled),
+        );
+        yield* primary.start;
+        enabled = false;
+        yield* Effect.promise(() => contact(root, "attach"));
+        const harness = makeHarness({
+          primary,
+          independentReady: true,
+          localEnvironmentEnabled: false,
+        });
+        yield* Effect.gen(function* () {
+          const run = yield* install;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+          const result = yield* run;
+          assert.equal(result.state.errorContext, "install");
+          assert.deepEqual(harness.installSteps, ["reserve", "release"]);
+          assert.equal(harness.quitAndInstalls(), 0);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    ).pipe(Effect.provide(ready)),
+);
+
+it.effect("keeps a failed start distinct from an intentionally skipped startup", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      let enabled = true;
+      const primary = yield* makeIndependentInstance(
+        {
+          id: PRIMARY_INSTANCE_ID,
+          label: Effect.succeed("fixture"),
+          configResolve: Effect.die(Error("fixture startup failure")),
+        },
+        { root: "unused", version: "1.2.3" },
+        Effect.sync(() => enabled),
+      );
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(primary.prepareForUpdate)));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(primary.start)));
+      enabled = false;
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(primary.prepareForUpdate)));
+    }),
+  ).pipe(Effect.provide(ready)),
+);
