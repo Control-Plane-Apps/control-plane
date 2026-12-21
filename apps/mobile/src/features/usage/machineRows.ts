@@ -1,3 +1,4 @@
+import type { FleetResourcesSnapshot } from "@t3tools/contracts";
 import {
   formatDiskFree,
   machineCapacityLines,
@@ -8,8 +9,19 @@ import {
   getMemoryUsedPercent,
   isMemoryTight,
   isDiskFreeLow,
+  hasFleetAttention,
+  nextCapacityExpiry,
   type fleetMachineRows,
 } from "@t3tools/shared/fleetResources";
+
+/** When the earliest displayed native reading expires on the viewer's clock. */
+export function capacityExpiry(snapshot: FleetResourcesSnapshot | null, now = Date.now()) {
+  return nextCapacityExpiry(snapshot, now);
+}
+
+export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now = Date.now()) {
+  return hasFleetAttention(snapshot, now);
+}
 
 export function machineRow(
   machine: ReturnType<typeof fleetMachineRows>[number],

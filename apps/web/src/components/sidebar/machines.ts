@@ -12,7 +12,13 @@ import {
   hasFleetAttention,
   isDiskFreeLow,
   isMemoryTight,
+  nextCapacityExpiry,
 } from "@t3tools/shared/fleetResources";
+
+/** When the earliest displayed native reading expires on the viewer's clock. */
+export function capacityExpiry(snapshot: FleetResourcesSnapshot | null, now = Date.now()) {
+  return nextCapacityExpiry(snapshot, now);
+}
 
 export function machinesView(
   snapshot: FleetResourcesSnapshot | null,

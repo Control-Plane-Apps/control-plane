@@ -110,6 +110,9 @@ describe("fleetResources formatting helpers", () => {
   });
 });
 
+// The sample timestamp used by makeMachine, so native readings are never expired.
+const NOW = 1_700_000_000_000;
+
 describe("fleetResources pressure, health, summary, and sorting", () => {
   it("uses launch pressure and free space, ignoring utilization and stale samples", () => {
     const resources = {
@@ -123,20 +126,20 @@ describe("fleetResources pressure, health, summary, and sorting", () => {
     const low = makeMachine({
       resources: { ...resources, diskAvailableBytes: DISK_FREE_LOW_BYTES - 1 },
     });
-    expect(isMachineTight(busy)).toBe(false);
-    expect(isMachineTight(low)).toBe(true);
-    expect(isMachineTight({ ...low, resourcesStale: true })).toBe(false);
-    expect(isMachineTight(makeMachine({ resources: { ...resources, memoryTight: true } }))).toBe(
-      true,
-    );
-    expect(hasFleetAttention({ sampledAt: 0, machines: [busy] })).toBe(false);
-    expect(hasFleetAttention({ sampledAt: 0, machines: [low] })).toBe(true);
-    expect(hasFleetAttention({ sampledAt: 0, machines: [makeMachine({ waitingAgents: 1 })] })).toBe(
-      true,
-    );
-    expect(hasFleetAttention({ sampledAt: 0, machines: [{ ...low, status: "offline" }] })).toBe(
-      false,
-    );
+    expect(isMachineTight(busy, NOW)).toBe(false);
+    expect(isMachineTight(low, NOW)).toBe(true);
+    expect(isMachineTight({ ...low, resourcesStale: true }, NOW)).toBe(false);
+    expect(
+      isMachineTight(makeMachine({ resources: { ...resources, memoryTight: true } }), NOW),
+    ).toBe(true);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [busy] }, NOW)).toBe(false);
+    expect(hasFleetAttention({ sampledAt: 0, machines: [low] }, NOW)).toBe(true);
+    expect(
+      hasFleetAttention({ sampledAt: 0, machines: [makeMachine({ waitingAgents: 1 })] }, NOW),
+    ).toBe(true);
+    expect(
+      hasFleetAttention({ sampledAt: 0, machines: [{ ...low, status: "offline" }] }, NOW),
+    ).toBe(false);
     expect(formatDiskIoRate(14 * 1024 ** 2)).toBe("14 MB/s");
     expect(formatDiskIoRate(null)).toBe("-");
     expect(formatDiskIoRate(1024)).toBe("1 KB/s");

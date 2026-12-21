@@ -4,7 +4,6 @@ import {
   startFleetResourcesPolling,
 } from "@t3tools/client-runtime/state/fleet-resources";
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
-import { nextCapacityExpiry } from "@t3tools/shared/fleetResources";
 import { useContext, useEffect, useState } from "react";
 import { isElectron } from "~/env";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
@@ -12,7 +11,7 @@ import { isMacPlatform } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { environmentPresentations } from "~/state/presentation";
 import { serverEnvironment } from "~/state/server";
-import { machinesView } from "./machines";
+import { capacityExpiry, machinesView } from "./machines";
 import { MachinesPopover } from "./MachinesPopover";
 
 export function MachinesShortcut({
@@ -67,7 +66,7 @@ export function MachinesShortcut({
     };
   }, [registry, environmentId, open]);
   const [, refreshExpiry] = useState(0);
-  const expiry = nextCapacityExpiry(snapshot);
+  const expiry = capacityExpiry(snapshot);
   useEffect(() => {
     if (expiry === null) return;
     const timer = setTimeout(

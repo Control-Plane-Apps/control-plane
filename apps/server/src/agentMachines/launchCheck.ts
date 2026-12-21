@@ -246,6 +246,18 @@ function groupMemory(groups: LinuxSample["cgroups"]) {
 }
 
 const readText = (path: string) => NodeFSP.readFile(path, "utf8");
+
+/** Host readers for placement offers: Mac load average, cores, home and free disk. */
+export const hostLoadSources = {
+  loadavg: () => NodeOS.loadavg(),
+  cores: () => NodeOS.availableParallelism(),
+  homedir: () => NodeOS.homedir(),
+  diskFreeGiB: (path: string) =>
+    NodeFSP.statfs(path).then(
+      (stats): number | undefined => (Number(stats.bavail) * Number(stats.bsize)) / 1024 ** 3,
+      () => undefined,
+    ),
+};
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface SwapSamplerOptions {
@@ -292,7 +304,7 @@ export type SwapSampler = ReturnType<typeof makeSwapSampler>;
 
 const linuxSwap = makeSwapSampler();
 const macSwap = makeSwapSampler();
-const sampleLinux = makeLinuxSampler();
+const sampleLinux = makeLinuxSampler({ read: readText });
 
 export async function readLinux(
   read: (path: string) => Promise<string> = readText,
@@ -397,7 +409,10 @@ export async function readMac(
   };
 }
 
-export function makeLinuxHostReader(collect = makeLinuxSampler(), swap = makeSwapSampler()) {
+export function makeLinuxHostReader(
+  collect = makeLinuxSampler({ read: readText }),
+  swap = makeSwapSampler(),
+) {
   let margin = makeLinuxMargin();
   let pending: Promise<HostMemory> | undefined;
   return () => {

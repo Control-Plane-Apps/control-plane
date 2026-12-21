@@ -38,7 +38,7 @@ describe("iPhone fleet rows", () => {
     expect(machineRow(local).accessibilityLabel).toBe(
       "Studio, CPU 100%, memory 94%, 25 GB free, 1 agent",
     );
-    expect(hasFleetAttention({ sampledAt: 1, machines: [local] })).toBe(false);
+    expect(hasFleetAttention({ sampledAt: 1, machines: [local] }, 1)).toBe(false);
   });
   it("distinguishes launch refusal, disk shortage and waiting from high utilization", () => {
     const tight = { ...local, resources: { ...resources, memoryTight: true } };
@@ -48,7 +48,7 @@ describe("iPhone fleet rows", () => {
     };
     const waiting = { ...local, waitingAgents: 2 };
     for (const machine of [tight, low, waiting])
-      expect(hasFleetAttention({ sampledAt: 1, machines: [machine] })).toBe(true);
+      expect(hasFleetAttention({ sampledAt: 1, machines: [machine] }, 1)).toBe(true);
     expect(machineRow(tight)).toMatchObject({ memoryWarning: true, diskWarning: false });
     expect(machineRow(low)).toMatchObject({ memoryWarning: false, diskWarning: true });
     expect(machineRow(waiting).detail).toBe("2 waiting");

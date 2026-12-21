@@ -29,8 +29,6 @@ function hasNativeCapacity(sample: Sample) {
 }
 
 const nativeLifetimeMs = 5000;
-// @effect-diagnostics-next-line globalDate:off - UI expiry compares the viewer's clock to sample timestamps.
-const capacityNow = () => Date.now();
 
 export function nativeCapacityExpired(sample: Sample, now: number) {
   return (
@@ -41,7 +39,8 @@ export function nativeCapacityExpired(sample: Sample, now: number) {
 }
 
 // Closed panels poll once a minute. Expire displayed readings without another request.
-export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now = capacityNow()) {
+// `now` is the viewer's clock, compared with sample timestamps.
+export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now: number) {
   let next: number | null = null;
   for (const { status, resources, resourcesStale } of snapshot?.machines ?? []) {
     if (
@@ -58,7 +57,7 @@ export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now 
   return next;
 }
 
-export function isMachineTight(machine: FleetMachineResources, now = capacityNow()): boolean {
+export function isMachineTight(machine: FleetMachineResources, now: number): boolean {
   return (
     machine.status === "connected" &&
     !machine.resourcesStale &&
@@ -69,7 +68,7 @@ export function isMachineTight(machine: FleetMachineResources, now = capacityNow
 
 export function hasFleetAttention(
   snapshot: FleetResourcesSnapshot | null | undefined,
-  now = capacityNow(),
+  now: number,
 ): boolean {
   return (
     snapshot?.machines.some(

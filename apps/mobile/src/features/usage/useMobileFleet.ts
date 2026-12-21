@@ -4,18 +4,14 @@ import {
   startFleetResourcesPolling,
   type FleetResourcesPoller,
 } from "@t3tools/client-runtime/state/fleet-resources";
-import {
-  fleetMachineRows,
-  hasFleetAttention,
-  nextCapacityExpiry,
-} from "@t3tools/shared/fleetResources";
+import { fleetMachineRows } from "@t3tools/shared/fleetResources";
 import { Atom } from "effect/unstable/reactivity";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
-import { machineRow } from "./machineRows";
+import { capacityExpiry, fleetAttention, machineRow } from "./machineRows";
 
 const paused = Atom.make(null);
 
@@ -63,7 +59,7 @@ export function useMobileFleet(open: boolean) {
   const state = result && selectFleetResourcesState(result);
   const snapshot = state?.snapshot ?? null;
   const [, refreshExpiry] = useState(0);
-  const expiry = nextCapacityExpiry(snapshot);
+  const expiry = capacityExpiry(snapshot);
   useEffect(() => {
     if (expiry === null) return;
     const timer = setTimeout(
@@ -85,5 +81,5 @@ export function useMobileFleet(open: boolean) {
         ),
       )
     : [];
-  return { rows, attention: !state?.errorMessage && hasFleetAttention(snapshot) };
+  return { rows, attention: !state?.errorMessage && fleetAttention(snapshot) };
 }
