@@ -70,9 +70,10 @@ it.effect("installs with a disabled, never-started primary and leaves it disable
   ).pipe(Effect.provide(ready)),
 );
 
+for (const automatic of [true,false]) {
 // oxlint-disable-next-line t3code/no-global-process-runtime
 it.effect.skipIf(process.platform === "win32")(
-  "refuses installation after losing a real attachment even if the setting changes",
+  automatic ? "reattaches to a replacement owner without an explicit restart" : "refuses installation after losing a real attachment even if the setting changes",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -92,9 +93,9 @@ it.effect.skipIf(process.platform === "win32")(
           (db) => Effect.sync(() => db.close()),
         );
         let grants = 0;
-        const control = yield* Effect.acquireRelease(
+        const serve = (version:string) => Effect.acquireRelease(
           Effect.promise(() =>
-            serveControl(root, identity, "1.2.3", {
+            serveControl(root, identity, version, {
               credential: () => "fixture-" + ++grants,
               resume: async () => {},
               drain: async () => "blocked",
@@ -106,12 +107,16 @@ it.effect.skipIf(process.platform === "win32")(
               server.close();
             }),
         );
+        const control = yield* serve("1.2.3");
         control.markReady();
+        const reattached = Promise.withResolvers<void>();
+        let readyCount = 0;
         let enabled = true;
         const primary = yield* makeIndependentInstance(
           {
             id: PRIMARY_INSTANCE_ID,
             label: Effect.succeed("fixture"),
+            onReady: () => Effect.sync(() => { if (++readyCount === 2) reattached.resolve(); }),
             configResolve: Effect.succeed({
               executablePath: "unused",
               entryPath: "unused",
@@ -138,6 +143,19 @@ it.effect.skipIf(process.platform === "win32")(
         yield* primary.start;
         const before = yield* Effect.promise(() => contact(root));
         const first = Option.getOrThrow(yield* primary.currentConfig);
+        if (automatic) {
+          control.close();
+          const replacement = yield* serve("1.2.4");
+          replacement.markReady();
+          yield* Effect.promise(() => reattached.promise);
+          assert.notEqual((yield* Effect.promise(() => contact(root))).generation,before.generation);
+          assert.equal(grants,2);
+          assert.equal(Option.getOrThrow(yield* primary.currentConfig).bootstrap.desktopBootstrapToken,"fixture-2");
+          yield* primary.stop({preserveOwner:true});
+          assert.isFalse((yield* primary.snapshot).desiredRunning);
+          assert.isTrue(Option.isNone(yield* primary.currentConfig));
+          return;
+        }
         enabled = false;
         yield* Effect.promise(() => contact(root, "attach"));
         const harness = makeHarness({
@@ -174,6 +192,7 @@ it.effect.skipIf(process.platform === "win32")(
     ).pipe(Effect.provide(ready)),
 );
 
+}
 it.effect("keeps a failed start distinct from an intentionally skipped startup", () =>
   Effect.scoped(
     Effect.gen(function* () {
