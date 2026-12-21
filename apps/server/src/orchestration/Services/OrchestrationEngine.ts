@@ -167,6 +167,7 @@ export interface InterruptedRecovery {
   readonly turnId: string;
 }
 
+export const stoppedNoticePrefix = "cp-empty-interruption:";
 export const recoveryPrefix = "cp-interrupted-resume:";
 
 // A server wake is neither a user instruction nor a message from the manager.

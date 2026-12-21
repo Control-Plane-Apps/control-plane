@@ -1,3 +1,8 @@
+import { TestClock } from "effect/testing";
+import * as Deadline from "./StatusDeadlineReactor.ts";
+import { makeQuietChecks } from "./QuietThreadReactor.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import {
   CommandId,
   EnvironmentId,
@@ -15,12 +20,18 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { admissionLayer } from "../agentMachines/admission.ts";
-import { fixtureHost, pressuredHost, roomyHost } from "../agentMachines/testFixtures.ts";
+import {
+  RemoteAgentsLocalOnly,
+  MemoryRemoteAgentStore,
+  fixtureHost,
+  pressuredHost,
+  roomyHost,
+} from "../agentMachines/testFixtures.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { agentCreateIds, agentPushId, agentStopId, resumeAssignment } from "./agentProtocol.ts";
 import * as Completion from "./AgentCompletionReactor.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
-import { currentHandoffs } from "./handoffRecovery.ts";
+import { currentHandoffs, recoveryPrefix as handoffPrefix } from "./handoffRecovery.ts";
 import { recoverInterruptedAssignment, recoveryPrefix } from "./Services/OrchestrationEngine.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -86,6 +97,7 @@ const fixture = (
     | "human Stop"
     | "unverified interruption"
     | "substantive reply" = "provider",
+  beforeDelivery: Effect.Effect<void> = Effect.void,
 ) =>
   Effect.gen(function* () {
     const engine = yield* OrchestrationEngineService;
@@ -203,6 +215,7 @@ const fixture = (
         createdAt: NOW,
       });
     yield* session("interrupted");
+    yield* beforeDelivery;
     yield* session("ready");
     yield* Effect.gen(function* () {
       const reactor = yield* Completion.AgentCompletionReactor;
@@ -303,5 +316,61 @@ for (const change of [
         WHERE command_id=${recoveryId}`,
       ).toHaveLength(0);
     }).pipe(Effect.provide(EngineLayer)),
+  );
+}
+
+for (const scenario of [
+  "provider",
+  "human Stop",
+  "substantive reply",
+  "unverified interruption",
+  "later instruction",
+] as const) {
+  it.effect("coordinates deadline sweeps and five-minute recovery for " + scenario, () =>
+    Effect.gen(function* () {
+      const now = Date.parse(NOW);
+      yield* TestClock.setTime(now);
+      const deadline = yield* Deadline.make;
+      const { sql, engine } = yield* fixture(
+        scenario === "later instruction" ? "provider" : scenario,
+        scenario === "provider" ? deadline.sweep : Effect.void,
+      );
+      if (scenario === "later instruction")
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make("new-instruction"),
+          threadId: COORDINATOR,
+          message: {
+            messageId: MessageId.make("new-instruction"),
+            text: "Pause for my review",
+            attachments: [],
+          },
+          createdAt: NOW,
+        });
+      const check = yield* makeQuietChecks;
+      const starts = sql`SELECT 1 FROM orchestration_events WHERE command_id=${recoveryId}
+      AND event_type='thread.turn-start-requested'`;
+      const reviews = sql`SELECT 1 FROM projection_thread_messages WHERE thread_id=${COORDINATOR}
+      AND message_id LIKE ${handoffPrefix + "%"}`;
+      yield* deadline.sweep;
+      yield* check(now + 299999, []);
+      expect(yield* starts).toHaveLength(0);
+      yield* check(now + 300000, []);
+      expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);
+      yield* deadline.sweep;
+      const restarted = yield* makeQuietChecks;
+      yield* restarted(now + 600000, []);
+      expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);
+      expect(yield* reviews).toHaveLength(
+        scenario === "substantive reply" || scenario === "unverified interruption" ? 1 : 0,
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(ProjectionProjectRepositoryLive),
+      Effect.provide(ServerSettings.layerTest()),
+      Effect.provide(RemoteAgentsLocalOnly),
+      Effect.provide(EngineLayer),
+      Effect.provide(MemoryRemoteAgentStore),
+    ),
   );
 }

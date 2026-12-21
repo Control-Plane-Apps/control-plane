@@ -111,6 +111,7 @@ import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts"
 import {
   OrchestrationEngineService,
   recoveryPrefix,
+  stoppedNoticePrefix,
   type InterruptedRecovery,
   type OrchestrationDispatchMetadata,
   type OrchestrationEngineShape,
@@ -200,8 +201,6 @@ function commandToAggregateRef(command: OrchestrationCommand): {
       };
   }
 }
-
-const stoppedNoticePrefix = "cp-empty-interruption:";
 
 const recoveryOwner = (row: InterruptedRecovery["row"]) =>
   row.target === row.manager ? row.coordinator : row.manager;

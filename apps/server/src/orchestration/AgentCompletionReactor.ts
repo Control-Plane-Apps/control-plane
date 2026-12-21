@@ -1,4 +1,9 @@
-import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
+import {
+  currentHandoffs,
+  pendingInterruption,
+  recoveryPrefix,
+  recoveryWake,
+} from "./handoffRecovery.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
@@ -924,7 +929,8 @@ export const make = Effect.gen(function* () {
       const now = Date.parse(yield* nowIso);
       const owners = Option.isSome(remoteStore) ? yield* remoteStore.value.listForStatus : [];
       for (const row of yield* currentHandoffs(sql, owners, project.id)) {
-        if (recoveryWake(row, now, minutes)?.id === delivery.messageId) return false;
+        if (recoveryWake(row, now, minutes)?.id === delivery.messageId)
+          return yield* pendingInterruption(sql, row);
       }
       return true;
     }
