@@ -183,7 +183,9 @@ export function beforeNextMessage<T extends { createdAt: string }>(
 /**
  * Each coordinator update becomes one row at the time it was published, so
  * reading history never needs a footer. Unchanged repeats are skipped. The
- * latest row carries the open decisions so they keep their Answer action.
+ * last row carries the open decisions so they keep their Answer action, even
+ * when the newest update repeats it: the server also publishes for changes
+ * the text ignores (decision version, deadline, blocking flag, handoffs).
  */
 export function quietMobileUpdates(state: QuietThreadState) {
   const versions = quietVersions(state);
@@ -195,6 +197,7 @@ export function quietMobileUpdates(state: QuietThreadState) {
     decisions: readonly QuietDecision[];
   }[] = [];
   let previous: string | undefined;
+  let newest: NonNullable<ReturnType<typeof quietLine>> | undefined;
   versions.forEach((version, index) => {
     const line = quietLine(
       {
@@ -210,6 +213,7 @@ export function quietMobileUpdates(state: QuietThreadState) {
     if (!line) return;
     // Unread shows on the scroll caret only, never as a dot on a row.
     line.unread = false;
+    if (index === versions.length - 1) newest = line;
     const detail = [
       ...version.decisions.map((d) => d.question + "\n" + d.recommendation),
       ...version.items.filter((i) => !i.id.startsWith("handoff:")).map((i) => quietRevisionText(i)),
@@ -222,8 +226,11 @@ export function quietMobileUpdates(state: QuietThreadState) {
       createdAt: version.updatedAt,
       line,
       detail: detail === line.visibleText ? "" : detail,
-      decisions: index === versions.length - 1 ? state.decisions : [],
+      decisions: [],
     });
   });
+  const last = rows.at(-1);
+  // The newest line points at the current decision version, so Answer matches its card.
+  if (last && newest) rows[rows.length - 1] = { ...last, line: newest, decisions: state.decisions };
   return rows;
 }

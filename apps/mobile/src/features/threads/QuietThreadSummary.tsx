@@ -488,31 +488,40 @@ export function useQuietDeck(
       !state?.decisions.some(
         (d) => d.id === focused.decision.id && d.version === focused.decision.version,
       ));
-  return {
-    decisions,
-    sent,
-    boards,
-    open: (decision: QuietDecision, position: number, total: number) => {
-      const item = cardForDecision(decision, decisions);
-      if (!item) {
-        Alert.alert(
-          "Question unavailable",
-          "Check Status for the latest question before answering.",
-        );
-        return;
-      }
-      select({ threadKey, decision, item, position, total });
-    },
-    deck: focused ? (
-      <DecisionDeck
-        key={JSON.stringify([threadKey, focused.decision.id, focused.decision.version])}
-        items={[changed ? focused.item : (current ?? focused.item)]}
-        actions={actions}
-        focused={{ position: focused.position, total: focused.total, changed: Boolean(changed) }}
-        onClose={() => select((current) => (current === focused ? null : current))}
-      />
-    ) : null,
-  };
+  // Memoized so the coordinator feed does not rebuild on every keystroke.
+  // Every value read below is a dependency; select is a stable state setter.
+  return useMemo(
+    () => ({
+      decisions,
+      sent,
+      boards,
+      open: (decision: QuietDecision, position: number, total: number) => {
+        const item = cardForDecision(decision, decisions);
+        if (!item) {
+          Alert.alert(
+            "Question unavailable",
+            "Check Status for the latest question before answering.",
+          );
+          return;
+        }
+        select({ threadKey, decision, item, position, total });
+      },
+      deck: focused ? (
+        <DecisionDeck
+          key={JSON.stringify([threadKey, focused.decision.id, focused.decision.version])}
+          items={[changed ? focused.item : (current ?? focused.item)]}
+          actions={actions}
+          focused={{
+            position: focused.position,
+            total: focused.total,
+            changed: Boolean(changed),
+          }}
+          onClose={() => select((current) => (current === focused ? null : current))}
+        />
+      ) : null,
+    }),
+    [decisions, sent, boards, actions, threadKey, focused, current, changed],
+  );
 }
 
 function ActionRow({

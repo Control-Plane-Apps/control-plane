@@ -400,3 +400,75 @@ it("places an update between a direct message and the coordinator's reply before
   expect(history.before.get("reply")).toBeUndefined();
   expect(history.tail).toEqual([]);
 });
+
+describe("open decisions in the coordinator feed", () => {
+  const t = (minute: number) => `2026-12-19T22:${String(minute).padStart(2, "0")}:00.000Z`;
+  // Same visible text in every version: only decision metadata or handoffs change.
+  const revision = (n: number, minute: number, decisions: QuietThreadState["decisions"]) => ({
+    ...state,
+    revision: n,
+    updatedAt: t(minute),
+    decisions,
+    items: [],
+  });
+  const feed = (latest: QuietThreadState) => {
+    const history = quietMobileHistory(latest, [], []);
+    return [...history.updates.before.values()].flat().concat(history.updates.tail);
+  };
+  const answerable = (rows: ReturnType<typeof feed>) => rows.filter((u) => u.decisions.length);
+
+  it("keeps the Answer when the newest update repeats the previous text", () => {
+    const latest: QuietThreadState = {
+      ...revision(2, 10, [decision]),
+      readRevision: 2,
+      activeCount: 0,
+      activity: [],
+      history: [revision(1, 5, [decision])],
+    };
+    const rows = feed(latest);
+    // The repeat is still folded into one row, which now carries the decision.
+    expect(rows.map((u) => u.id)).toEqual(["quiet:update:1"]);
+    expect(answerable(rows)).toHaveLength(1);
+    expect(rows[0]?.decisions).toEqual([decision]);
+    expect(cardForDecision(rows[0]!.line.decision ?? rows[0]!.decisions[0]!, [card])).toBe(card);
+  });
+
+  it("shows only the latest decision version once when version, deadline or blocking change", () => {
+    const next = {
+      ...decision,
+      version: t(10),
+      openedAt: t(10),
+      deadline: t(40),
+      blocking: true,
+    };
+    const latest: QuietThreadState = {
+      ...revision(3, 10, [next]),
+      readRevision: 3,
+      activeCount: 0,
+      activity: [],
+      history: [revision(1, 5, [decision]), revision(2, 7, [{ ...decision, deadline: t(30) }])],
+    };
+    const rows = feed(latest);
+    expect(rows).toHaveLength(1);
+    const [row] = answerable(rows);
+    expect(answerable(rows)).toHaveLength(1);
+    expect(row?.decisions).toEqual([next]);
+    // Answer opens the card for the current version, never the superseded one.
+    expect(row?.line.decision).toEqual(next);
+    const current = { ...card, status: { ...card.status, decision: next } };
+    expect(cardForDecision(row!.line.decision!, [card, current])).toBe(current);
+  });
+
+  it("removes every Answer once the decision is resolved", () => {
+    const latest: QuietThreadState = {
+      ...revision(3, 12, []),
+      readRevision: 3,
+      activeCount: 0,
+      activity: [],
+      history: [revision(1, 5, [decision]), revision(2, 8, [decision])],
+    };
+    const rows = feed(latest);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(answerable(rows)).toEqual([]);
+  });
+});
