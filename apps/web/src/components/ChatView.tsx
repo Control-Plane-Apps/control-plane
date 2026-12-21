@@ -390,6 +390,7 @@ import {
   terminalContextReference,
 } from "../lib/composerContextRecords";
 import {
+  desktopUpdateBarrier,
   isQueuedMessageDue,
   latestCompletedToolActivityId,
   type QueuedComposerMessage,
@@ -1740,6 +1741,15 @@ export default function ChatView(props: ChatViewProps) {
   const composerImagesRef = useRef<ComposerImageAttachment[]>([]);
   const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
   const composerTerminalContextsRef = useRef<TerminalContextDraft[]>([]);
+  useLayoutEffect(
+    () => desktopUpdateBarrier.observeDraft(() =>
+      promptRef.current.length > 0 ||
+      composerImagesRef.current.length > 0 ||
+      composerFilesRef.current.length > 0 ||
+      composerDraftHasUserContent(useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)),
+    ),
+    [composerDraftTarget],
+  );
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const branchToolbarRef = useRef<BranchToolbarHandle>(null);
@@ -7865,7 +7875,7 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
 
-  const onSend = async (
+  const submitMessage = async (
     e?: { preventDefault: () => void },
     submissionIntent: ComposerSubmissionIntent = "foreground",
     directAnnotation?: {
@@ -9373,6 +9383,17 @@ export default function ChatView(props: ChatViewProps) {
       );
       resetLocalDispatch();
     }
+  };
+
+  const onSend = (...args: Parameters<typeof submitMessage>) => {
+    const submission = desktopUpdateBarrier.send(submitMessage, ...args);
+    if (submission !== false) return true;
+    toastManager.add({
+      type: "warning",
+      title: "Message not sent",
+      description: "Control Plane is installing an update. Check your draft before sending again.",
+    });
+    return false;
   };
 
   // Sends the oldest queued message once it is due: a tool call finished

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - compare the canonical roots owned by registered Projects.
+import { admit, drainingMessage } from "../serviceDrain.ts";
 import * as NodeChildProcess from "node:child_process";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as NodeFS from "node:fs";
@@ -462,21 +463,24 @@ export function acquireProjectWriter(
   kind: ProjectWriterKind,
   terminal?: { cwd: string; threadId: string; worktreePath: string | null },
 ) {
-  return sql.withTransaction(
-    Effect.gen(function* () {
-      const [writer] = yield* sql<{ operation_id: string }>`
+  return admit(
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const [writer] = yield* sql<{ operation_id: string }>`
         INSERT INTO project_move_writers (project_id, operation_id, owner_pid, owner_host, owner_generation, kind, terminal_cwd, terminal_thread, terminal_worktree)
         VALUES (${projectId}, lower(hex(randomblob(16))), ${process.pid}, ${NodeOS.hostname()}, ${currentGeneration(yield* HostProcessPlatform)}, ${kind}, ${terminal?.cwd ?? null}, ${terminal?.threadId ?? null}, ${terminal?.worktreePath ?? null}) RETURNING operation_id
       `;
-      const owner = projectId === null ? null : yield* projectMoveFenceOwner(sql, projectId);
-      const permit = yield* ProjectMovePermitRef;
-      if (permit?.projectId === projectId ? owner !== permit.moveId : owner !== null) {
-        return yield* new ProjectMoveFenceError({
-          message: "This Project is paused for a coordinator move.",
-        });
-      }
-      return writer!.operation_id;
-    }),
+        const owner = projectId === null ? null : yield* projectMoveFenceOwner(sql, projectId);
+        const permit = yield* ProjectMovePermitRef;
+        if (permit?.projectId === projectId ? owner !== permit.moveId : owner !== null) {
+          return yield* new ProjectMoveFenceError({
+            message: "This Project is paused for a coordinator move.",
+          });
+        }
+        return writer!.operation_id;
+      }),
+    ),
+    () => new ProjectMoveFenceError({ message: drainingMessage }),
   );
 }
 

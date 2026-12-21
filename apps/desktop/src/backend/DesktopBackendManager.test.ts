@@ -1,3 +1,8 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import { serviceRoot, privateRoot, writerPresent } from "@t3tools/shared/independentService";
+import { independentLaunch } from "./IndependentBackend.ts";
 import {
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
@@ -191,6 +196,92 @@ function makeTestInstance(input: MakeInstanceInput) {
 
   return instance.pipe(Effect.provide(servicesLayer));
 }
+
+// Exercise the real child spawner and manager finalizer against a disposable
+// Node backend. No app, production provider or network listener is involved.
+// oxlint-disable-next-line t3code/no-global-process-runtime
+describe.skipIf(process.platform !== "darwin")("feature-off Mac backend", () => {
+  it.live(
+    "retains normal startup and quit with a stale independent key",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "ordinary-owner-" });
+        const root = serviceRoot(home);
+        const env = {
+          platform: "darwin",
+          isPackaged: true,
+          isDevelopment: false,
+          baseDir: home,
+          appVersion: "test",
+        };
+        const service = new URL("../../../server/src/desktopService.ts", import.meta.url).href;
+        const entryPath = NodePath.join(home, "fixture.mjs");
+        const marker = NodePath.join(home, "ready");
+        yield* fs.writeFileString(
+          entryPath,
+          `
+      import {ownDesktopService} from "${service}";
+      import {Socket} from "node:net";
+      import {writeFileSync} from "node:fs";
+      import {strict as assert} from "node:assert";
+      setTimeout(()=>process.exit(2),10000);
+      let raw="";
+      for await(const data of new Socket({fd:3,readable:true,writable:false}))raw+=data;
+      const input=JSON.parse(raw);
+      const config={...input,baseDir:input.t3Home};
+      assert.equal(await ownDesktopService(config,process.platform),config);
+      assert.equal(process.env.CPLANE_DESKTOP_WRITER_ROOT,undefined);
+      assert.equal(config.desktopTelemetryFd,4);
+      assert.equal(config.desktopTelemetryControlFd,5);
+      process.once("SIGTERM",()=>{writeFileSync("stopped","yes");process.exit(0);});
+      writeFileSync("ready","yes");
+    `,
+        );
+        const config = {
+          ...baseConfig,
+          entryPath,
+          cwd: home,
+          executablePath: process.execPath,
+          args: [entryPath, "--bootstrap-fd", "3"],
+          extendEnv: false,
+          env: { HOME: home, CPLANE_DESKTOP_WRITER_ROOT: home, ELECTRON_RUN_AS_NODE: "1" },
+          bootstrap: { ...baseConfig.bootstrap, t3Home: home },
+        };
+        for (const stale of [false, true]) {
+          if (stale) {
+            privateRoot(root);
+            yield* fs.writeFileString(NodePath.join(root, "key"), "synthetic-stale-key");
+          }
+          assert.isUndefined(independentLaunch(env));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const instance = yield* makeTestInstance({
+                config,
+                spawnerLayer: NodeServices.layer,
+                httpClientLayer: httpClientLayer((request) =>
+                  Effect.sync(() =>
+                    responseForRequest(request, NodeFS.existsSync(marker) ? 200 : 503),
+                  ),
+                ),
+              });
+              assert.isUndefined(instance.prepareForUpdate);
+              yield* instance.start;
+              assert.isTrue(yield* instance.waitForReady(Duration.seconds(3)));
+              assert.isTrue(writerPresent(root));
+              assert.isUndefined(independentLaunch(env));
+              if (!stale) yield* instance.stop();
+            }),
+          );
+          assert.isFalse(writerPresent(root));
+          assert.equal(yield* fs.readFileString(NodePath.join(home, "stopped")), "yes");
+          yield* fs.remove(marker);
+          yield* fs.remove(NodePath.join(home, "stopped"));
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+    10000,
+  );
+});
 
 describe("DesktopBackendManager", () => {
   it.effect("spawns the backend with fd3 bootstrap and fd4 telemetry", () =>

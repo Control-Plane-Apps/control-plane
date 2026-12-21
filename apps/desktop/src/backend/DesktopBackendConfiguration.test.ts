@@ -232,6 +232,11 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(first.cwd, environment.backendCwd);
         assert.equal(first.captureOutput, true);
         assert.equal(first.env.ELECTRON_RUN_AS_NODE, "1");
+        assert.isUndefined(configuration.independent);
+        assert.equal(first.env.CPLANE_DESKTOP_WRITER_ROOT, environment.baseDir);
+        assert.isUndefined(first.env.CPLANE_INDEPENDENT_AGENT_SERVICE);
+        assert.equal(first.bootstrap.desktopTelemetryFd, 4);
+        assert.equal(first.bootstrap.desktopTelemetryControlFd, 5);
         assert.isUndefined(first.env.T3CODE_PORT);
         assert.isUndefined(first.env.T3CODE_MODE);
         assert.isUndefined(first.env.T3CODE_DESKTOP_LAN_HOST);

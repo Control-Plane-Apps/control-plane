@@ -1,3 +1,4 @@
+import { admit, drainingMessage, serviceDrain, publishedRuntime } from "../../serviceDrain.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 /**
  * ProviderServiceLive - Cross-provider orchestration layer.
@@ -1027,7 +1028,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ? canonicalEventLogger.write(canonicalEvent, canonicalEvent.threadId)
           : Effect.void,
       ),
-      Effect.flatMap((canonicalEvent) => PubSub.publish(runtimeEventPubSub, canonicalEvent)),
+      Effect.flatMap((canonicalEvent) => {
+        publishedRuntime(canonicalEvent);
+        return PubSub.publish(runtimeEventPubSub, canonicalEvent);
+      }),
       Effect.asVoid,
     );
 
@@ -1265,12 +1269,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       next.set(id, adapter);
       if (previous.get(id) !== adapter) {
         yield* Stream.runForEach(adapter.streamEvents, (event) =>
-          processRuntimeEvent(
-            {
-              instanceId: id,
-              provider: adapter.provider,
-            },
-            event,
+          observeRuntime(
+            processRuntimeEvent(
+              {
+                instanceId: id,
+                provider: adapter.provider,
+              },
+              event,
+            ),
           ),
         ).pipe(Effect.forkScoped);
       }
@@ -1278,11 +1284,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     yield* Ref.set(subscribedAdapters, next);
   });
 
+  const observeRuntime = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+    serviceDrain()?.observe(work) ?? work;
   const instanceChanges = yield* registry.subscribeChanges;
   yield* reconcileInstanceSubscriptions;
-  yield* Stream.runForEach(
-    Stream.fromSubscription(instanceChanges),
-    () => reconcileInstanceSubscriptions,
+  yield* Stream.runForEach(Stream.fromSubscription(instanceChanges), () =>
+    observeRuntime(reconcileInstanceSubscriptions),
   ).pipe(Effect.forkScoped);
 
   const recoverSessionForThread = Effect.fn("recoverSessionForThread")(function* (input: {
@@ -2525,20 +2532,40 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     ),
   );
 
+  const idleForDrain = Effect.gen(function* () {
+    const subscribed = yield* Ref.get(subscribedAdapters);
+    const ids = yield* registry.listInstances();
+    if (ids.length !== subscribed.size || pendingCompactions.size) return false;
+    for (const id of ids) {
+      const adapter = yield* registry.getByInstance(id);
+      if (adapter !== subscribed.get(id)) return false;
+      for (const session of yield* adapter.listSessions()) {
+        if (
+          (session.status !== "ready" && session.status !== "closed") ||
+          session.activeTurnId != null ||
+          session.claudeHasBackgroundWork
+        )
+          return false;
+      }
+    }
+    return true;
+  });
+  const refused = () => toValidationError("ProviderService", drainingMessage);
   return {
-    startSession,
-    sendTurn,
-    compactThread,
-    interruptTurn,
-    respondToRequest,
-    respondToUserInput,
-    stopSession,
+    idleForDrain,
+    startSession: (...args) => admit(startSession(...args), refused),
+    sendTurn: (...args) => admit(sendTurn(...args), refused),
+    compactThread: (...args) => admit(compactThread(...args), refused),
+    interruptTurn: (...args) => admit(interruptTurn(...args), refused),
+    respondToRequest: (...args) => admit(respondToRequest(...args), refused),
+    respondToUserInput: (...args) => admit(respondToUserInput(...args), refused),
+    stopSession: (...args) => admit(stopSession(...args), refused),
     listSessions,
     getCapabilities,
     getInstanceInfo,
     assertConversationRollbackSupported,
-    rollbackConversation,
-    uploadFeedback,
+    rollbackConversation: (...args) => admit(rollbackConversation(...args), refused),
+    uploadFeedback: (...args) => admit(uploadFeedback(...args), refused),
     // Each access creates a fresh PubSub subscription so that multiple
     // consumers (ProviderRuntimeIngestion, CheckpointReactor, etc.) each
     // independently receive all runtime events.

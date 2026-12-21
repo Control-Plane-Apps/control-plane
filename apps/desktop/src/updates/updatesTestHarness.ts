@@ -29,6 +29,8 @@ export interface UpdatesHarnessOptions {
   readonly setDisableDifferentialDownload?: Effect.Effect<void>;
   readonly downloadUpdate?: Effect.Effect<void>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
+  readonly independentReady?: boolean;
+  readonly barrier?: (action: "reserve" | "commit" | "release", code: string) => Promise<unknown>;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
   readonly env?: Record<string, string | undefined>;
@@ -106,7 +108,24 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const windowLayer = Layer.succeed(ElectronWindow.ElectronWindow, {
     create: () => Effect.die("unexpected BrowserWindow creation"),
-    main: Effect.succeed(Option.none()),
+    main: Effect.succeed(
+      options.independentReady === undefined
+        ? Option.none()
+        : Option.some({
+            webContents: {
+              executeJavaScript: async (code: string) => {
+                const action = code.includes("reserve(")
+                  ? "reserve"
+                  : code.includes("commit(")
+                    ? "commit"
+                    : "release";
+                installSteps.push(action);
+                if (options.barrier) return options.barrier(action, code);
+                return action === "reserve" && !options.independentReady ? "busy" : true;
+              },
+            },
+          } as unknown as Electron.BrowserWindow),
+    ),
     currentMainOrFirst: Effect.succeed(Option.none()),
     focusedMainOrFirst: Effect.succeed(Option.none()),
     setMain: () => Effect.void,
@@ -129,6 +148,13 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     start: Effect.sync(() => {
       installSteps.push("startBackend");
     }).pipe(Effect.andThen(options.startBackend ?? Effect.void)),
+    ...(options.independentReady === undefined
+      ? {}
+      : {
+          prepareForUpdate: Effect.sync(() => {
+            installSteps.push("detach");
+          }),
+        }),
     stop: () => options.stopBackend ?? Effect.void,
     currentConfig: Effect.succeed(Option.none()),
     snapshot: Effect.succeed({

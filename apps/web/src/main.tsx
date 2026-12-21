@@ -4,6 +4,7 @@ import { createHashHistory, createBrowserHistory } from "@tanstack/react-router"
 
 import "./index.css";
 
+import { desktopUpdateBarrier } from "./queuedMessageStore";
 import { isElectron } from "./env";
 import { hasCloudPublicConfig } from "./cloud/publicConfig";
 import { getRouter } from "./router";
@@ -23,6 +24,13 @@ const history = isElectron ? createHashHistory() : createBrowserHistory();
 const router = getRouter(history);
 
 if (isElectron) {
+  Object.defineProperty(window, "controlPlaneUpdateBarrier", {
+    value: {
+      reserve: desktopUpdateBarrier.reserve,
+      commit: desktopUpdateBarrier.commit,
+      release: desktopUpdateBarrier.release,
+    },
+  });
   syncDocumentElectronPlatformClasses(navigator.platform);
   syncDocumentWindowControlsOverlayClass();
 }

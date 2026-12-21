@@ -40,6 +40,7 @@ import type { ProviderInstanceRoutingInfo } from "./ProviderAdapterRegistry.ts";
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
+  readonly idleForDrain?: Effect.Effect<boolean, unknown>;
   /**
    * Start a provider session.
    */

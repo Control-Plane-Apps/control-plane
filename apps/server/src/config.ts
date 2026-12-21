@@ -87,6 +87,9 @@ export class ServerConfig extends Context.Service<
     readonly devAllowedOrigins: ReadonlyArray<string>;
     readonly noBrowser: boolean;
     readonly startupPresentation: StartupPresentation;
+    readonly independentService?: boolean;
+    readonly markDesktopServiceReady?: () => void;
+    readonly registerDesktopGrant?: (callback: (credential: string) => void) => void;
     readonly desktopBootstrapToken: string | undefined;
     readonly desktopTelemetryFd?: number | undefined;
     readonly desktopTelemetryControlFd?: number | undefined;

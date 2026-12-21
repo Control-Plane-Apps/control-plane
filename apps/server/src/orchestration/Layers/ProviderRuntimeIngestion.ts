@@ -1,3 +1,4 @@
+import { runtime } from "../../serviceDrain.ts";
 import {
   ApprovalRequestId,
   CommandId,
@@ -2727,9 +2728,10 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       yield* forkParked(
         Stream.runForEach(providerService.streamEvents, (event) =>
-          event.type === "turn.diff.updated"
+          (event.type === "turn.diff.updated"
             ? diffWorker.enqueue(event)
-            : worker.enqueue({ source: "runtime", event }),
+            : worker.enqueue({ source: "runtime", event })
+          ).pipe(Effect.tap(() => Effect.sync(() => runtime.received(event)))),
         ),
       );
       yield* forkParked(

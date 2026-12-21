@@ -24,6 +24,7 @@ import {
 import { makeAgentLineage } from "../agentLineage.ts";
 import { placedManagerScope } from "../placedManagerScope.ts";
 import { AgentAdmission } from "../../agentMachines/admission.ts";
+import { drainingMessage, serviceDrain, published } from "../../serviceDrain.ts";
 import type {
   AgentWorkloadEstimate,
   RemoteManagerIdentity,
@@ -125,6 +126,7 @@ interface CommandEnvelope {
   agentEstimate: AgentWorkloadEstimate | undefined;
   linkedStartHomeId: string | undefined;
   launchMeasured: boolean;
+  release?: (() => void) | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -251,6 +253,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
       for (const persistedEvent of persistedEvents) {
         if (appendedEventIds.has(persistedEvent.eventId)) {
+          published(persistedEvent);
           yield* PubSub.publish(eventPubSub, persistedEvent);
         }
       }
@@ -1276,6 +1279,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           yield* cleanup;
         }
         for (const [index, event] of committedCommand.committedEvents.entries()) {
+          published(event);
           yield* PubSub.publish(eventPubSub, event);
           if (index === 0) {
             yield* Metric.update(
@@ -1392,7 +1396,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   yield* projectionPipeline.bootstrap;
   commandReadModelStore.reset(yield* projectionSnapshotQuery.getCommandReadModel());
 
-  const worker = Effect.forever(Queue.take(commandQueue).pipe(Effect.flatMap(processEnvelope)));
+  const worker = Effect.forever(
+    Queue.take(commandQueue).pipe(
+      Effect.flatMap((envelope) =>
+        processEnvelope(envelope).pipe(Effect.ensuring(Effect.sync(() => envelope.release?.()))),
+      ),
+    ),
+  );
   yield* Effect.forkScoped(worker);
   yield* Effect.logDebug("orchestration engine started").pipe(
     Effect.annotateLogs({ sequence: commandReadModelStore.getReadModel().snapshotSequence }),
@@ -1430,27 +1440,46 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             ),
           )
         : undefined;
-      yield* Queue.offer(commandQueue, {
-        command,
-        localAgentSender: options?.localAgentSender,
-        managedAnswer: options?.managedAnswer,
-        managerPhaseApproval: options?.managerPhaseApproval,
-        managerPhaseStart: options?.managerPhaseStart === true,
-        metadata: options?.metadata,
-        manager,
-        statusPeer: options?.statusPeer,
-        remoteManager: options?.remoteManager,
-        agentExecutionRole: options?.agentExecutionRole,
-        agentEstimate: options?.agentEstimate,
-        linkedStartHomeId: options?.linkedStartHomeId,
-        launchMeasured: options?.launchMeasured === true,
-        origin: options?.origin,
-        additionalAgentResults: options?.additionalAgentResults ?? [],
-        canceledPushSequence: options?.canceledPushSequence,
-        movePermit: yield* ProjectMovePermitRef,
-        result,
-        startedAtMs: yield* Clock.currentTimeMillis,
-      });
+      const movePermit = yield* ProjectMovePermitRef;
+      const startedAtMs = yield* Clock.currentTimeMillis;
+      // The worker owns the reservation even if a disconnected caller stops awaiting its receipt.
+      const gate = serviceDrain();
+      const release = gate?.enter();
+      if (gate && !release)
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: drainingMessage,
+        });
+      if (
+        !Queue.offerUnsafe(commandQueue, {
+          release,
+          command,
+          localAgentSender: options?.localAgentSender,
+          managedAnswer: options?.managedAnswer,
+          managerPhaseApproval: options?.managerPhaseApproval,
+          managerPhaseStart: options?.managerPhaseStart === true,
+          metadata: options?.metadata,
+          manager,
+          statusPeer: options?.statusPeer,
+          remoteManager: options?.remoteManager,
+          agentExecutionRole: options?.agentExecutionRole,
+          agentEstimate: options?.agentEstimate,
+          linkedStartHomeId: options?.linkedStartHomeId,
+          launchMeasured: options?.launchMeasured === true,
+          origin: options?.origin,
+          additionalAgentResults: options?.additionalAgentResults ?? [],
+          canceledPushSequence: options?.canceledPushSequence,
+          movePermit,
+          result,
+          startedAtMs,
+        })
+      ) {
+        release?.();
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The command queue is closed.",
+        });
+      }
       return yield* Deferred.await(result);
     });
 

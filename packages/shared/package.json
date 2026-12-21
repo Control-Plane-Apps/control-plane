@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./independentService": {
+      "types": "./src/independentService.ts",
+      "import": "./src/independentService.ts"
+    },
     "./claudeArtifact": {
       "types": "./src/claudeArtifact.ts",
       "import": "./src/claudeArtifact.ts"

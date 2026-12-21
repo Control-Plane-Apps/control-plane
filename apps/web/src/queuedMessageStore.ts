@@ -1,8 +1,15 @@
+import { refreshIdle } from "./desktopUiRefresh";
+import { pendingDraftWork } from "./components/chat/pendingDraftWork";
 import type { PreviewAnnotationPayload } from "@t3tools/contracts";
+import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 import { create } from "zustand";
 
 import type { ComposerSubmissionIntent } from "./composer-logic";
-import type { ComposerFileAttachment, ComposerImageAttachment } from "./composerDraftStore";
+import {
+  draftsReadyForRefresh,
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+} from "./composerDraftStore";
 import type { TerminalContextDraft } from "./lib/terminalContext";
 import { randomUUID } from "./lib/utils";
 import type { ReviewCommentContext } from "./reviewCommentContext";
@@ -216,3 +223,12 @@ export function retireConfirmedRetries(threadKey: string, messages: readonly { i
     }
   }
 }
+export const desktopUpdateBarrier = makeUpdateBarrier(
+  () =>
+    !refreshIdle() ||
+    pendingDraftWork.hasAny() ||
+    !draftsReadyForRefresh() ||
+    Object.values(useQueuedMessageStore.getState().queuesByThreadKey).some(
+      (queue) => queue.length > 0,
+    ),
+);

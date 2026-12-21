@@ -26,6 +26,8 @@ import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
+import { discoverOwner } from "../backend/IndependentBackend.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
@@ -147,13 +149,16 @@ const fatalStartupCause = <E>(stage: string, cause: Cause.Cause<E>) =>
 
 export const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
   function* (): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
-    // Stop every backend in the pool with a timeout to guarantee the quit
-    // path makes progress even if a backend hangs during teardown.
+    // Detach from an independent owner on every UI exit, including ordinary quit.
     const pool = yield* DesktopBackendPool.DesktopBackendPool;
     const instances = yield* pool.list;
     yield* Effect.forEach(
       instances,
-      (instance) => instance.stop({ timeout: Duration.seconds(5) }),
+      (instance) =>
+        instance.stop({
+          timeout: Duration.seconds(5),
+          preserveOwner: true,
+        }),
       { concurrency: "unbounded" },
     );
   },
@@ -176,6 +181,8 @@ const bootstrap = Effect.gen(function* () {
     environment.isDevelopment &&
     !environment.staticRenderer &&
     Option.isSome(environment.devServerUrl);
+  const { independent } = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+  const service = settings.localEnvironmentEnabled ? independent : undefined;
   yield* electronProtocol.registerDesktopProtocol({
     scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
     ...(serveFromVite
@@ -186,6 +193,11 @@ const bootstrap = Effect.gen(function* () {
           ui: {
             root: environment.path.join(environment.stateDir, "desktop-ui"),
             version: environment.appVersion,
+            ...(independent
+              ? {
+                  serverVersion: () => independent.serverVersion?.() ?? null,
+                }
+              : {}),
           },
         }
       : {}),
@@ -213,7 +225,16 @@ const bootstrap = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
+  const owner = service ? yield* Effect.promise(() => discoverOwner(service.root)) : undefined;
+  if (
+    owner &&
+    Option.isSome(environment.configuredBackendPort) &&
+    environment.configuredBackendPort.value !== owner.port
+  )
+    return yield* Effect.die(Error("Configured port differs from the running desktop service"));
+  const backendPortSelection = yield* resolveDesktopBackendPort(
+    owner ? Option.some(owner.port) : environment.configuredBackendPort,
+  );
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
