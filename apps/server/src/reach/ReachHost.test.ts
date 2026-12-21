@@ -56,7 +56,11 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as FileSystem from "effect/FileSystem";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { make as makeReachHost, ReachHostDependencies } from "./ReachHost.ts";
@@ -120,38 +124,42 @@ const scripted = makeScriptedReach([
   },
 ]);
 
-const TestLayer = ReachHostDependencies.pipe(
-  Layer.provideMerge(scripted.layer),
-  Layer.provideMerge(
-    Layer.mock(ServerSettingsService)({
-      getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
-    }),
-  ),
-  Layer.provideMerge(
-    Layer.succeed(ServerEnvironment.ServerEnvironment, {
-      getEnvironmentId: Effect.succeed(EnvironmentId.make(SELF)),
-      getDescriptor: Effect.succeed({
-        environmentId: EnvironmentId.make(SELF),
-        label: "MacBook",
-      } as ExecutionEnvironmentDescriptor),
-    }),
-  ),
-  Layer.provideMerge(
-    OrchestrationEngineLive.pipe(
-      Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-      Layer.provide(ThreadBackgroundLiveness.layer),
-      Layer.provide(ThreadPlanProgress.layer),
-      Layer.provideMerge(OrchestrationProjectionPipelineLive),
-      Layer.provide(OrchestrationEventStoreLive),
-      Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-      Layer.provide(RepositoryIdentityResolver.layer),
-      Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-host-" })),
-      Layer.provideMerge(NodeServices.layer),
+function testLayer(databasePath?: string) {
+  return ReachHostDependencies.pipe(
+    Layer.provideMerge(scripted.layer),
+    Layer.provideMerge(
+      Layer.mock(ServerSettingsService)({
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      }),
     ),
-  ),
-);
-
+    Layer.provideMerge(
+      Layer.succeed(ServerEnvironment.ServerEnvironment, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make(SELF)),
+        getDescriptor: Effect.succeed({
+          environmentId: EnvironmentId.make(SELF),
+          label: "MacBook",
+        } as ExecutionEnvironmentDescriptor),
+      }),
+    ),
+    Layer.provideMerge(
+      OrchestrationEngineLive.pipe(
+        Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+        Layer.provide(ThreadBackgroundLiveness.layer),
+        Layer.provide(ThreadPlanProgress.layer),
+        Layer.provideMerge(OrchestrationProjectionPipelineLive),
+        Layer.provide(OrchestrationEventStoreLive),
+        Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+        Layer.provide(RepositoryIdentityResolver.layer),
+        Layer.provideMerge(
+          databasePath ? makeSqlitePersistenceLive(databasePath) : SqlitePersistenceMemory,
+        ),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-host-" })),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  );
+}
+const TestLayer = testLayer();
 let counter = 0;
 const cid = () => CommandId.make(`c-${(counter += 1)}`);
 const dispatch = (command: OrchestrationCommand) =>
@@ -736,6 +744,75 @@ describe("ReachHost", () => {
     ),
   );
 
+  it.effect("keeps a local Stop on a partial answer through coordinator restart", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "status-stop-",
+      });
+      const db = NodePath.join(dir, "test.sqlite");
+      const pending = Effect.gen(function* () {
+        return yield* makeAgentPushQueries(
+          yield* SqlClient.SqlClient,
+        ).listProjectsWithHeldDeliveries();
+      });
+      yield* Effect.gen(function* () {
+        yield* seed(false);
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: {
+            kind: "upsert",
+            id: "ship",
+            title: "Ship",
+            summary: "Waiting",
+            questions: ["First?", "Second?"].map((question) => ({
+              question,
+              recommendation: "Yes",
+              answer: "Yes",
+            })),
+          },
+        });
+        const project = Option.getOrThrow(
+          yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+        );
+        const openedAt = project.assistant!.statuses![0]!.decision!.openedAt;
+        expect(
+          (yield* call(
+            "status.submit",
+            {
+              environmentId: SELF,
+              projectId: ACME,
+              coordinatorThreadId: ACME_COORD,
+              statusId: "ship",
+              answers: [{ openedAt, response: "Yes" }],
+            },
+            AssistantNeedsYouReplyResult,
+          )).ok,
+        ).toBe(true);
+        expect(yield* pending).toEqual([ACME]);
+        yield* dispatch({
+          type: "thread.turn.start",
+          commandId: cid(),
+          threadId: ACME_COORD,
+          createdAt: AT,
+          message: {
+            messageId: MessageId.make("stop"),
+            role: "user",
+            text: "Stop",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        expect(yield* pending).toEqual([]);
+      }).pipe(Effect.provide(testLayer(db)));
+      expect(yield* pending.pipe(Effect.provide(testLayer(db)))).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "submits a subset once over a verified link and refuses stale or conflicting answers",
     () =>
@@ -846,6 +923,19 @@ describe("ReachHost", () => {
             ok: true,
             value: { updates: [{ text: update, actor: "status-model" }, { text: "Waiting" }] },
           });
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* makeAgentPushQueries(sql).hasHeldDelivery(ACME_COORD)).toBe(true);
+          const hold = (openedAt: string, coordinatorThreadId = ACME_COORD) =>
+            call("status.hold", { ...target, coordinatorThreadId, openedAt }, StatusHoldResult);
+          expect(yield* hold(partial.decision!.openedAt)).toMatchObject({
+            value: { recorded: false },
+          });
+          expect(yield* hold(answers[0]!.openedAt, ASSISTANT)).toMatchObject({
+            value: { recorded: false },
+          });
+          expect(yield* hold(answers[1]!.openedAt)).toMatchObject({ value: { recorded: true } });
+          expect(yield* makeAgentPushQueries(sql).hasHeldDelivery(ACME_COORD)).toBe(false);
+          expect((yield* read).decision).toEqual(partial.decision);
         }),
       ),
   );

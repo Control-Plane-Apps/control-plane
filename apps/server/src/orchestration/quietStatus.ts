@@ -255,16 +255,22 @@ export function isDecisionCorrection(text: string) {
   );
 }
 
-function correctionRows(text: string, statuses: readonly ProjectStatus[]) {
+function correctionRows<T extends { row: ProjectStatus }>(text: string, statuses: readonly T[]) {
   if (!isDecisionCorrection(text)) return [];
   const reply = parseStatusReply(text);
   const body = (reply?.body ?? text).trim().toLowerCase();
-  const candidates = statuses.filter((s) => isStatusBoardVisible(s) && s.decision?.answerMessageId);
+  const candidates = statuses.flatMap((target) =>
+    isStatusBoardVisible(target.row)
+      ? statusQuestions(target.row).flatMap(({ openedAt, answerMessageId }) =>
+          answerMessageId ? [{ ...target, openedAt, answerMessageId }] : [],
+        )
+      : [],
+  );
   if (!reply?.statusId && /^(?:stop|cancel)(?: all)?[.!]?$/.test(body)) return candidates;
-  const named = candidates.filter((s) =>
+  const named = candidates.filter(({ row: s, openedAt }) =>
     reply?.statusId
       ? s.id === reply.statusId &&
-        (reply.revision === undefined || reply.revision === Date.parse(s.decision!.openedAt))
+        (reply.revision === undefined || reply.revision === Date.parse(openedAt))
       : [s.title, s.id, s.id.replaceAll("-", " ")].some(
           (name) => name.length >= 4 && body.includes(name.toLowerCase()),
         ),
@@ -277,31 +283,38 @@ function correctionRows(text: string, statuses: readonly ProjectStatus[]) {
 }
 
 export function correctedAnswers(text: string, statuses: readonly ProjectStatus[]) {
-  return [...new Set(correctionRows(text, statuses).map((s) => s.decision!.answerMessageId!))];
+  const affected = correctionRows(
+    text,
+    statuses.map((row) => ({ row })),
+  );
+  return [...new Set(affected.map((s) => s.answerMessageId))];
 }
 
 export function assistantCorrections(text: string, boards: readonly AssistantStatusBoard[]) {
   const candidates = boards
     .filter((b) => !b.stale)
-    .flatMap((board) =>
-      board.statuses
-        .filter((row) => isStatusBoardVisible(row) && row.decision?.answerMessageId)
-        .map((row) => ({ board, row })),
-    );
-  // Message IDs are local to a machine. Never match a similarly named answer
-  // on a different route just because the two message IDs happen to agree.
-  const affected = correctionRows(
-    text,
-    candidates.map(({ row }) => row),
-  );
-  return candidates
-    .filter(({ row }) => affected.includes(row))
-    .map(({ board, row }) => ({
+    .flatMap((board) => board.statuses.map((row) => ({ board, row })));
+  // Match the exact question first. Several versions can share one delivery on a route.
+  const seen = new Set<string>();
+  return correctionRows(text, candidates)
+    .filter(({ board, row, answerMessageId }) => {
+      const key = JSON.stringify([
+        board.environmentId,
+        board.projectId,
+        board.coordinatorThreadId,
+        row.id,
+        answerMessageId,
+      ]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map(({ board, row, openedAt }) => ({
       environmentId: board.environmentId,
       projectId: board.projectId,
       coordinatorThreadId: board.coordinatorThreadId,
       statusId: row.id,
-      openedAt: row.decision!.openedAt,
+      openedAt,
     }));
 }
 

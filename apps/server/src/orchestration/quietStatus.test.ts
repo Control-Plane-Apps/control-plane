@@ -88,6 +88,23 @@ it("keeps machine identities separate and excludes revoked, ambiguous and offlin
   expect(read(first, { ...first, coordinatorThreadId: ThreadId.make("other") })).toEqual([]);
 });
 
+it("holds a partial batch once and respects the quoted question version", () => {
+  const answerMessageId = MessageId.make("batch");
+  const answered = { ...question, answeredAt: at, answerMessageId };
+  const second = { ...answered, openedAt: "2026-12-19T20:00:01.000Z" };
+  const pending = { ...question, openedAt: "2026-12-19T20:00:02.000Z" };
+  const partial = { ...row, decision: pending, questions: [answered, second, pending] };
+  expect(correctedAnswers("Stop", [partial])).toEqual([answerMessageId]);
+  const targets = [board("one", partial)];
+  expect(assistantCorrections("Stop", targets)).toMatchObject([{ openedAt: at }]);
+  const stop = (version: string) =>
+    `Re: Marketing site [status:marketing-site@${Date.parse(version)}]\n\nStop`;
+  expect(assistantCorrections(stop(second.openedAt), targets)).toMatchObject([
+    { openedAt: second.openedAt },
+  ]);
+  expect(correctedAnswers(stop(pending.openedAt), [partial])).toEqual([]);
+});
+
 it("withdraws only the named handoff and leaves delivery failures unresolved", () => {
   const answerMessageId = MessageId.make("answer");
   const answered = { ...row, decision: { ...question, answeredAt: at, answerMessageId } };
