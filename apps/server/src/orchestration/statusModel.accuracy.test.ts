@@ -1,6 +1,13 @@
 import type { ProjectStatus } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
-import { acceptsEvidence, validatedChanges, type Evidence } from "./statusModel.ts";
+import { Effect } from "effect";
+import {
+  acceptsEvidence,
+  parseChanges,
+  statusWrite,
+  validatedChanges,
+  type Evidence,
+} from "./statusModel.ts";
 
 const row: ProjectStatus = {
   id: "feature",
@@ -307,3 +314,75 @@ describe("proposals are not evidence", () => {
     ]);
   });
 });
+
+it.effect("keeps the batch and full history when reopening with a long optional summary", () =>
+  Effect.gen(function* () {
+    const label = "People can open the shared calendar without a network";
+    const update = label + " was reopened.";
+    expect(update.length).toBeGreaterThan(60);
+    const stored = {
+      ...row,
+      state: "done" as const,
+      kind: "done" as const,
+      outcomes: [{ label, complete: true }, ...done.outcomes.slice(1)],
+    };
+    const reopening = {
+      ...done,
+      statusKind: "in-progress" as const,
+      update,
+      summary: "x".repeat(70),
+    };
+    const other = { ...done, id: "guide", title: "Help pages", summary: "y".repeat(60) };
+    for (const length of [61, 65, 70]) {
+      const { changes } = yield* parseChanges(
+        JSON.stringify({ changes: [{ ...reopening, summary: "x".repeat(length) }, other] }),
+      );
+      expect(changes).toHaveLength(2);
+      expect(changes[0]).not.toHaveProperty("summary");
+      expect(changes[0]?.update).toBe(update);
+      expect(changes[1]).toEqual(other);
+      const [change] = validatedChanges([stored], [report(row.title + ": " + update)], changes);
+      expect(change?.statusKind).toBe("in-progress");
+      expect(change?.outcomes?.[0]?.complete).toBe(false);
+      const write = statusWrite(stored, change!);
+      expect(write?.change.update).toBe(update);
+      expect(change?.summary?.length).toBeLessThanOrEqual(60);
+    }
+    expect(statusWrite(stored, reopening)?.change).not.toHaveProperty("summary");
+    expect(statusWrite(undefined, reopening)?.change).toMatchObject({ summary: row.title, update });
+    const { changes } = yield* parseChanges(
+      JSON.stringify({ changes: [{ ...reopening, summary: undefined }] }),
+    );
+    expect(changes[0]?.update).toBe(update);
+  }),
+);
+
+it.effect("preserves reopening history without inferring build withdrawal from failed checks", () =>
+  Effect.gen(function* () {
+    const stored = {
+      ...row,
+      state: "done" as const,
+      kind: "done" as const,
+      outcomes: done.outcomes,
+    };
+    for (const withdrawn of [false, true]) {
+      const update =
+        "Work reopened after tests failed." +
+        (withdrawn ? " The change is no longer in the build." : "");
+      const raw = JSON.stringify({
+        changes: [{ ...done, summary: "x".repeat(66), update, statusKind: "in-progress" }],
+      });
+      const evidence = report(
+        "Calendar links were reopened. Tests failed again." +
+          (withdrawn ? " The change is no longer in the build." : ""),
+      );
+      const [change] = validatedChanges([stored], [evidence], (yield* parseChanges(raw)).changes);
+      expect(change?.outcomes?.map((o) => o.complete)).toEqual([true, false, !withdrawn]);
+      expect(statusWrite(stored, change!)?.change).toMatchObject({
+        statusKind: "in-progress",
+        summary: "Work reopened after tests failed.",
+        update,
+      });
+    }
+  }),
+);
