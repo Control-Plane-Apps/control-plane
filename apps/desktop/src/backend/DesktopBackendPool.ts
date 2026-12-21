@@ -304,7 +304,11 @@ export const layer = Layer.effect(
       onPreflightFailed: handlePrimaryPreflightFailure,
     };
     const primary = configuration.independent
-      ? yield* makeIndependentInstance(primarySpec, configuration.independent)
+      ? yield* makeIndependentInstance(
+          primarySpec,
+          configuration.independent,
+          appSettings.get.pipe(Effect.map((settings) => settings.localEnvironmentEnabled)),
+        )
       : yield* DesktopBackendManager.makeBackendInstance(primarySpec);
 
     const instancesRef = yield* SynchronizedRef.make<

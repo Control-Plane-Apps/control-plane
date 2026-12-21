@@ -225,9 +225,11 @@ async function waitForRelease(root: string, generation: string) {
 export const makeIndependentInstance = Effect.fn("desktop.independent.instance")(function* (
   spec: BackendInstanceSpec,
   launch: ServiceLaunch,
+  localEnabled: Effect.Effect<boolean> = Effect.succeed(true),
 ) {
   const mutex = yield* Semaphore.make(1);
   let updating = false;
+  let startAttempted = false;
   let current:
     | {
         config: DesktopBackendStartConfig;
@@ -239,6 +241,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
   const start = mutex.withPermits(1)(
     Effect.gen(function* () {
+      startAttempted = true;
       updating = false;
       if (current) return;
       const config = yield* spec.configResolve.pipe(Effect.orDie);
@@ -268,6 +271,9 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   );
   const prepareForUpdate = mutex.withPermits(1)(
     Effect.gen(function* () {
+      // The pool registers the primary before settings load. Only a deliberately
+      // skipped startup can omit the service check, never a failed or lost attach.
+      if (!startAttempted && !(yield* localEnabled)) return;
       if (!current) return yield* Effect.die(Error("No attached desktop service"));
       const { health } = current;
       if (!(yield* Effect.promise(() => health.check())))

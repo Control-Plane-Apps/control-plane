@@ -616,7 +616,9 @@ export const make = Effect.gen(function* () {
 
     yield* Ref.set(desktopState.quitting, false);
     yield* Effect.gen(function* () {
-      const instances = yield* pool.list;
+      const instances = (yield* desktopSettings.get).localEnvironmentEnabled
+        ? yield* pool.list
+        : [];
       const restartExit = yield* Effect.forEach(instances, (instance) => instance.start, {
         concurrency: "unbounded",
         discard: true,
