@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
+vi.mock("expo-constants", () => ({ default: { expoConfig: { scheme: "controlplane" } } }));
 import {
   launchCachePending,
   launchThread,
@@ -13,7 +14,7 @@ describe("iPhone initial launch", () => {
     "opens the cached Assistant directly for %s",
     (url) => {
       expect(resolveInitialLaunch(url, null, assistant)).toEqual({
-        url: "t3code://threads/env%2Fid/assistant%20thread",
+        url: "controlplane://threads/env%2Fid/assistant%20thread",
         intent: "default",
       });
     },
@@ -26,11 +27,11 @@ describe("iPhone initial launch", () => {
     expect(resolveInitialLaunch(url, null, assistant)).toEqual({ url, intent: "target" });
   });
   it.each([
-    [{ deepLink: "/threads/env/thread" }, "t3code://threads/env/thread"],
-    [{ cp: { cp: 1, kind: "task-reminder", environmentId: "env" } }, "t3code://tasks"],
+    [{ deepLink: "/threads/env/thread" }, "controlplane://threads/env/thread"],
+    [{ cp: { cp: 1, kind: "task-reminder", environmentId: "env" } }, "controlplane://tasks"],
     [
       { cp: { cp: 1, kind: "agent-finished", environmentId: "env", threadId: "t1" } },
-      "t3code://threads/env/t1",
+      "controlplane://threads/env/t1",
     ],
   ])("opens a notification tap's screen first, never the Assistant (%j)", (data, url) => {
     expect(
@@ -69,7 +70,7 @@ describe("iPhone initial launch", () => {
         },
         assistant,
       ),
-    ).toEqual({ url: "t3code://projects/env/p1/status", intent: "target" });
+    ).toEqual({ url: "controlplane://projects/env/p1/status", intent: "target" });
   });
   it("ignores a notification without a target", () => {
     expect(
@@ -95,7 +96,7 @@ describe("iPhone launch screen", () => {
     timedOut: false,
   } as const;
   const cachedAssistant = {
-    url: "t3code://threads/env%2Fid/assistant%20thread",
+    url: "controlplane://threads/env%2Fid/assistant%20thread",
     intent: "default",
   } as const;
 
@@ -154,11 +155,22 @@ describe("iPhone launch screen", () => {
           actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
         },
       }),
-    ).toEqual({ url: "t3code://threads/env/t", intent: "target" });
+    ).toEqual({ url: "controlplane://threads/env/t", intent: "target" });
   });
 });
 
 describe("first visible iPhone frame", () => {
+  it.each([
+    "controlplane",
+    "controlplane-preview",
+    "controlplane-dev",
+    "t3code",
+    "t3code-preview",
+    "t3code-dev",
+  ])("warms explicit %s links", (scheme) => {
+    const url = scheme + "://threads/env%2Fid/assistant%20thread";
+    expect(launchThread(resolveInitialLaunch(url, null, null).url)).toEqual(assistant);
+  });
   it("warms only the resolved route, including encoded Assistant identifiers", () => {
     expect(launchThread(resolveInitialLaunch(null, null, assistant).url)).toEqual(assistant);
     expect(
@@ -175,6 +187,8 @@ describe("first visible iPhone frame", () => {
     "t3code://threads/%20/t",
     "t3code://threads/e/%00",
     "https://threads/e/t",
+    "controlplane-beta://threads/e/t",
+    "controlplane://threads/%ff/t",
   ])("skips unrelated or invalid targets %s", (url) => {
     expect(launchThread(url)).toBeNull();
   });
