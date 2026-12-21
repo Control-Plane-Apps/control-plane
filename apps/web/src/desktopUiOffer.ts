@@ -19,12 +19,59 @@ export function watchDesktopUi() {
   let checking = false;
   let offered: string | null = null;
   let toast: ReturnType<typeof toastManager.add> | undefined;
+  let deferred: string | null = null;
+  async function refresh(revision: string) {
+    if (disposed || offered !== revision) return;
+    if (!refreshIdle() || !canRefresh() || readingHistory()) {
+      if (deferred === revision) return;
+      deferred = revision;
+      if (toast !== undefined) toastManager.close(toast);
+      toast = toastManager.add({
+        type: "info",
+        title: "Refresh deferred",
+        description:
+          "Refresh will resume when messages are saved, the selection is clear and you’re at the latest message.",
+        timeout: 0,
+        actionProps: {
+          children: "Cancel",
+          onClick: () => {
+            deferred = offered = null;
+            if (toast !== undefined) toastManager.close(toast);
+          },
+        },
+      });
+      return;
+    }
+    deferred = null;
+    if (toast !== undefined) toastManager.close(toast);
+    const accepted = await activateUi(revision, () =>
+      canRefresh()
+        ? {
+            drafts: captureRefreshDrafts(),
+            positions: captureTimelinePositions(),
+          }
+        : null,
+    );
+    if (!accepted && !disposed) {
+      offered = null;
+      toastManager.add({
+        type: "warning",
+        title: "Refresh failed",
+        description: "Check available storage and try again.",
+      });
+    }
+  }
   async function check() {
     if (checking || disposed || !bridge || !refreshIdle() || !canRefresh()) return;
     checking = true;
     try {
       const revision = await bridge.check();
-      if (disposed || revision === offered || !refreshIdle() || !canRefresh()) return;
+      if (disposed || !refreshIdle() || !canRefresh()) return;
+      if (revision === offered) {
+        if (revision && deferred === revision) await refresh(revision);
+        return;
+      }
+      deferred = null;
       offered = revision;
       if (toast !== undefined) toastManager.close(toast);
       if (!revision) {
@@ -38,27 +85,7 @@ export function watchDesktopUi() {
         timeout: 0,
         actionProps: {
           children: "Refresh",
-          onClick: async () => {
-            if (toast !== undefined) toastManager.close(toast);
-            const accepted = await activateUi(revision, () =>
-              canRefresh()
-                ? {
-                    drafts: captureRefreshDrafts(),
-                    positions: captureTimelinePositions(),
-                  }
-                : null,
-            );
-            if (!accepted) {
-              offered = null;
-              toastManager.add({
-                type: "warning",
-                title: "Refresh deferred",
-                description: readingHistory()
-                  ? "Clear the selection and scroll to the latest message before refreshing."
-                  : "Check pending messages, attachments and available storage.",
-              });
-            }
-          },
+          onClick: () => refresh(revision),
         },
       });
     } finally {

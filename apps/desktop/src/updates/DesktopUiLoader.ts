@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 export interface VerifiedUi {
   readonly revision: string;
   readonly sequence: number;
+  readonly compatible?: () => boolean;
   readonly directory: string;
   readonly files: ReadonlyMap<string, string>;
 }
@@ -125,8 +126,9 @@ async function createUiLoader(
 
   function current() {
     for (const saved of [state.active, state.previous]) {
-      if (saved && !failedRevisions.has(saved.revision) && revisions.has(saved.revision))
-        return revisions.get(saved.revision)!;
+      if (!saved || failedRevisions.has(saved.revision)) continue;
+      const ui = revisions.get(saved.revision);
+      if (ui && ui.compatible?.() !== false) return ui;
     }
     return null;
   }
@@ -145,7 +147,7 @@ async function createUiLoader(
       // The stage directory is immutable. Reuse the window's verified digests
       // while the pointer is unchanged. Serving still hashes every asset.
       const ui = offered?.revision === pointer.revision ? offered : await load(pointer.revision);
-      return ui && ui.sequence > state.highest ? ui : null;
+      return ui && ui.compatible?.() !== false && ui.sequence > state.highest ? ui : null;
     } catch {
       return null;
     }
@@ -158,6 +160,7 @@ async function createUiLoader(
     drain: () => queue,
     eligible(ui: VerifiedUi) {
       return (
+        ui.compatible?.() !== false &&
         !failedRevisions.has(ui.revision) &&
         (ui.sequence > state.highest || ui.revision === current()?.revision)
       );
@@ -171,7 +174,12 @@ async function createUiLoader(
     },
     healthy(ui: VerifiedUi) {
       return update((s) => {
-        if (failedRevisions.has(ui.revision) || ui.sequence <= s.highest) return s;
+        if (
+          ui.compatible?.() === false ||
+          failedRevisions.has(ui.revision) ||
+          ui.sequence <= s.highest
+        )
+          return s;
         const previous = current();
         return {
           highest: ui.sequence,

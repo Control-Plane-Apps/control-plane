@@ -81,11 +81,18 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
       navigations.emit("loaded");
     },
   });
-  windows.attach(contents as unknown as WebContents, home)();
+  const reload = windows.attach(contents as unknown as WebContents, home);
+  reload();
   const invoke = (key: string, ...args: unknown[]) =>
     ipc.handle.mock.calls.find(([channel]) => channel === key)![1](event, ...args);
   return {
     send,
+    crash() {
+      contents.emit("did-navigate-in-page", {}, url, true);
+      url = "";
+      contents.emit("render-process-gone", {}, { reason: "crashed" });
+      reload();
+    },
     url: () => new URL(url),
     setRoute: (hash: string) => {
       url = new URL(hash, url).href;
@@ -100,6 +107,30 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
 }
 
 describe("signed UI selection", () => {
+  it.effect("recovers the selected thread after a promoted renderer crashes", () =>
+    withFiles(
+      Effect.gen(function* () {
+        const { open, stage } = yield* fixture();
+        const loader = yield* open();
+        const windows = createUiWindows(loader);
+        const window = createWindow(windows);
+        for (const sequence of [1, 2]) {
+          yield* stage(sequence);
+          expect(window.activate(yield* awaitP(window.check()))).toBe(true);
+          window.receipt("rendered");
+          window.receipt("connected");
+          yield* awaitP(loader.drain());
+        }
+        window.setRoute("#/env/thread");
+        window.crash();
+        expect(window.url().hash).toBe("#/env/thread");
+        expect((yield* awaitP(windows.serve(window.url())))?.bytes?.toString()).toContain("build1");
+        yield* awaitP(loader.drain());
+        expect((yield* open()).current()?.revision).toBe("build1");
+        window.close();
+      }),
+    ),
+  );
   it.effect("notifies live windows without activating or trusting the staged pointer", () =>
     withFiles(
       Effect.gen(function* () {
@@ -385,6 +416,25 @@ it.effect("accepts only intact compatible bundles signed by the shell's pinned k
       expect(
         yield* awaitP((yield* openSignedUi({ root, version: "0.0.127" }, pin))?.candidate()),
       ).toBeNull();
+      let service: string | null = null;
+      const dynamic = yield* openSignedUi({ root, version, serverVersion: () => service }, pin);
+      if (!dynamic) throw Error("missing dynamic loader");
+      expect(yield* awaitP(dynamic.candidate())).toBeNull();
+      service = version;
+      const verified = yield* awaitP(dynamic.candidate());
+      if (!verified) throw Error("missing verified UI");
+      dynamic.pin(verified);
+      expect(dynamic.eligible(verified)).toBe(true);
+      service = "0.0.200";
+      expect(dynamic.eligible(verified)).toBe(false);
+      yield* awaitP(dynamic.healthy(verified));
+      expect(dynamic.current()).toBeNull();
+      service = version;
+      yield* awaitP(dynamic.healthy(verified));
+      expect(dynamic.current()).toBe(verified);
+      service = null;
+      expect(dynamic.current()).toBeNull();
+      yield* fs.remove(path.join(root, "selection.json"));
       expect(yield* openSignedUi({ root, version, serverVersion: null }, pin)).toBeNull();
       const mismatched = yield* openSignedUi({ root, version, serverVersion: "0.0.125" }, pin);
       expect(yield* awaitP(mismatched?.candidate())).toBeNull();

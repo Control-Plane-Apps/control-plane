@@ -101,7 +101,7 @@ describe("desktop refresh", () => {
     finishAuth();
     await first;
     expect(waitingForAuth.mock.calls).toEqual([[true], [false]]);
-    receipts.connected();
+    receipts.authenticatedWelcome("env", "env");
     expect(connected).toHaveBeenCalledOnce();
     expect(rendered).not.toHaveBeenCalled();
     expect(complete).not.toHaveBeenCalled();
@@ -144,8 +144,8 @@ describe("desktop refresh", () => {
     const receipts = createUiReceipts(fallback);
     receipts.rendered();
     expect(items.size).toBe(1);
-    receipts.connected();
-    receipts.connected();
+    receipts.authenticatedWelcome("env", "env");
+    receipts.authenticatedWelcome("env", "env");
     expect(rendered).toHaveBeenCalledOnce();
     expect(connected).toHaveBeenCalledOnce();
     expect(items.size).toBe(0);

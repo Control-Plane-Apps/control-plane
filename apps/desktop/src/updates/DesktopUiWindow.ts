@@ -38,6 +38,7 @@ export function createUiWindows(loader: UiLoader) {
     let offered: VerifiedUi | null = null;
     let active: VerifiedUi | null = null;
     let ticket = "";
+    let lastLocation = home;
     let recoveryLocation: string | undefined;
     let rendered = false;
     let connected = false;
@@ -84,6 +85,7 @@ export function createUiWindows(loader: UiLoader) {
 
     function navigate(ui: VerifiedUi | null, location: string, recovering = false) {
       clear();
+      lastLocation = location;
       const url = new URL(location);
       url.searchParams.delete("__uiTicket");
       active = ui;
@@ -109,7 +111,7 @@ export function createUiWindows(loader: UiLoader) {
     async function fail(crash = false) {
       if (!active) return;
       const failed = active;
-      const location = contents.getURL().startsWith(home) ? contents.getURL() : home;
+      const location = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
       if (crash) recoveryLocation = location;
       clear();
       await loader.quarantine(failed).catch(() => undefined);
@@ -167,8 +169,13 @@ export function createUiWindows(loader: UiLoader) {
       if (phase === "connected") connected = true;
       if (rendered && connected) void loader.healthy(active).catch(() => undefined);
     });
-    contents.on("render-process-gone", () => {
-      if (!rendered || !connected) void fail(true);
+    contents.on("did-navigate-in-page", (_event, url, main) => {
+      if (main && url.startsWith(home)) lastLocation = url;
+    });
+    contents.on("render-process-gone", (_event, details) => {
+      if (details.reason === "clean-exit") return;
+      recoveryLocation = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
+      if (active) void fail(true);
     });
     attached.add(contents);
     contents.once("destroyed", () => {

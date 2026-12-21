@@ -14,6 +14,21 @@ declare global {
 }
 
 const checkpointKey = "control-plane:ui-refresh:v1";
+interface ThreadCheckpoint {
+  key: string;
+  turnId: string | null;
+  stream: { id: string; length: number } | null;
+}
+
+interface ThreadDetail {
+  readonly latestTurn: { readonly turnId: string } | null;
+  readonly messages: readonly {
+    readonly id: string;
+    readonly text: string;
+    readonly streaming: boolean;
+    readonly turnId: string | null;
+  }[];
+}
 let pending = 0;
 let activating = false;
 export function createSendGuard() {
@@ -30,7 +45,9 @@ export function createSendGuard() {
 }
 
 export function refreshIdle() {
-  return !activating && pending === 0 && uncertainSubmissions.size === 0;
+  return (
+    desktopUiReceipts.ready() && !activating && pending === 0 && uncertainSubmissions.size === 0
+  );
 }
 
 function route(url: URL) {
@@ -49,13 +66,15 @@ export function takeCheckpoint(storage: Storage, url: URL) {
     ticket: string | null;
     drafts: string | null;
     positions: string;
+    thread?: ThreadCheckpoint | null;
   };
   const ticket = url.searchParams.get("__uiTicket");
   if (!ticket || ticket === data.ticket || data.route !== route(url)) return null;
-  const metadata = { route: data.route, positions: data.positions, ticket };
+  const metadata = { route: data.route, positions: data.positions, thread: data.thread, ticket };
   let claimed = JSON.stringify({ ...metadata, drafts: data.drafts });
   storage.setItem(checkpointKey, claimed);
   return {
+    thread: data.thread,
     drafts: data.drafts,
     positions: data.positions,
     // Keep this window's snapshot current until welcome. An older document
@@ -92,10 +111,43 @@ function restore() {
 
 export const restoredUi = restore();
 
-export function createUiReceipts(checkpoint: { complete(): void } | null) {
+export function createUiReceipts(
+  checkpoint: { complete(): void; thread?: ThreadCheckpoint | null | undefined } | null,
+) {
   let rendered = false;
   let connected = false;
   let authRequests = 0;
+  let welcomed = false;
+  let selected: { key: string; detail: ThreadDetail | null } | null = null;
+  const expected = checkpoint?.thread;
+  function acknowledge() {
+    const bridge = window.desktopUiUpdates;
+    if (!bridge || connected || !welcomed) return;
+    if (expected) {
+      if (selected?.key !== expected.key || !selected.detail) return;
+      const { latestTurn, messages } = selected.detail;
+      if (
+        expected.turnId &&
+        latestTurn?.turnId !== expected.turnId &&
+        !messages.some((message) => message.turnId === expected.turnId)
+      )
+        return;
+      const stream = expected.stream;
+      if (
+        stream &&
+        !messages.some(
+          (message) =>
+            message.id === stream.id &&
+            message.turnId === expected.turnId &&
+            (!message.streaming || message.text.length >= stream.length),
+        )
+      )
+        return;
+    }
+    bridge.connected();
+    connected = true;
+    completeIfReady();
+  }
   function completeIfReady() {
     if (!rendered || !connected) return;
     try {
@@ -122,13 +174,34 @@ export function createUiReceipts(checkpoint: { complete(): void } | null) {
       rendered = true;
       completeIfReady();
     },
-    connected() {
-      const bridge = window.desktopUiUpdates;
-      if (!bridge || connected) return;
-      // The child welcome effect can run before the root commit receipt.
-      bridge.connected();
-      connected = true;
-      completeIfReady();
+    authenticatedWelcome(welcome: string | undefined, configured: string | undefined) {
+      welcomed = !!welcome && welcome === configured;
+      acknowledge();
+    },
+    observeThread(key: string, detail: ThreadDetail | null) {
+      const view = { key, detail };
+      selected = view;
+      acknowledge();
+      return () => {
+        if (selected === view) selected = null;
+      };
+    },
+    ready() {
+      return !selected || !!selected.detail;
+    },
+    capture(): ThreadCheckpoint | null {
+      if (!selected?.detail) return null;
+      const turnId = selected.detail.latestTurn?.turnId ?? null;
+      const stream = turnId
+        ? selected.detail.messages.findLast(
+            (message) => message.turnId === turnId && message.streaming,
+          )
+        : null;
+      return {
+        key: selected.key,
+        turnId,
+        stream: stream ? { id: stream.id, length: stream.text.length } : null,
+      };
     },
   };
 }
@@ -139,7 +212,8 @@ export const desktopUiReceipts = createUiReceipts(restoredUi);
 // and selection intact until they return to the latest message.
 export function readingHistory() {
   return Boolean(
-    document.querySelector("[data-chat-scroll-caret]") || document.getSelection()?.isCollapsed === false,
+    document.querySelector("[data-chat-scroll-caret]") ||
+    document.getSelection()?.isCollapsed === false,
   );
 }
 
@@ -160,6 +234,7 @@ export async function activateUi(
     const url = new URL(window.location.href);
     const raw = JSON.stringify({
       ...snapshot,
+      thread: desktopUiReceipts.capture(),
       route: route(url),
       ticket: url.searchParams.get("__uiTicket"),
     });
