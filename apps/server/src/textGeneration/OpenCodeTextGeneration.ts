@@ -1,3 +1,5 @@
+import * as FileSystem from "effect/FileSystem";
+import { statusOutput } from "../orchestration/statusModel.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -177,6 +179,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
   const openCodeRuntime = yield* OpenCodeRuntime.OpenCodeRuntime;
   const serverOwner = yield* OpenCodeServerOwner.OpenCodeServerOwner;
 
+  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
   const runOpenCodeJson = Effect.fn("runOpenCodeJson")(function* <S extends Schema.Top>(input: {
     readonly operation: OpenCodeTextGenerationOperation;
     readonly cwd: string;
@@ -457,6 +460,25 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
+    openStatusProvider: Effect.succeed({
+      open: (input: TextGeneration.StatusInput) =>
+        Effect.succeed({
+          close: Effect.void,
+          generate: Effect.fnUntraced(function* (prompt: string) {
+            if (fs._tag === "None")
+              return yield* Effect.fail("Missing isolated temporary workspace");
+            const cwd = yield* fs.value.makeTempDirectoryScoped({ prefix: "cp-status-" });
+            const value = yield* runOpenCodeJson({
+              operation: "generateThreadTitle",
+              cwd,
+              outputSchemaJson: statusOutput,
+              modelSelection: input.modelSelection,
+              prompt: input.instructions + "\n" + prompt,
+            });
+            return Schema.encodeSync(Schema.fromJsonString(statusOutput))(value);
+          }, Effect.scoped),
+        }),
+    }),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

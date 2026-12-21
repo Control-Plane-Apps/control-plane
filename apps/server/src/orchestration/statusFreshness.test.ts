@@ -1,8 +1,7 @@
 import type { ProjectStatus, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { formatAgentResult } from "./agentPushes.ts";
-import { agentStatusReminder, openStatusesForAgent, statusStaleReason } from "./statusFreshness.ts";
+import { openStatusesForAgent, statusStaleReason } from "./statusFreshness.ts";
 
 const AGENT = "thread-pdf" as ThreadId;
 const row = (overrides: Partial<ProjectStatus>): ProjectStatus => ({
@@ -15,7 +14,7 @@ const row = (overrides: Partial<ProjectStatus>): ProjectStatus => ({
   ...overrides,
 });
 
-describe("agentStatusReminder", () => {
+describe("openStatusesForAgent", () => {
   it("names the open rows that list the agent", () => {
     const statuses = [
       row({}),
@@ -27,28 +26,6 @@ describe("agentStatusReminder", () => {
       "pdf",
       "fonts",
     ]);
-    const text = agentStatusReminder(statuses, AGENT, "finished");
-    expect(text).toContain("This agent finished");
-    expect(text).toContain('"Report PDF export" [status:pdf] (working)');
-    expect(text).toContain('"Fonts" [status:fonts] (queued)');
-    expect(text).toContain("cp_status_set");
-  });
-
-  it("says nothing when no open row lists the agent", () => {
-    expect(agentStatusReminder([row({ state: "done" })], AGENT, "stopped")).toBeUndefined();
-    expect(agentStatusReminder(undefined, AGENT, "settled")).toBeUndefined();
-  });
-
-  it("travels with the agent's delivered result", () => {
-    const text = formatAgentResult({
-      agentTitle: "PDF agent",
-      agentThreadId: AGENT,
-      outcome: { kind: "failed", lastError: "boom" },
-      text: "Partial.",
-      questions: [],
-      statusNote: agentStatusReminder([row({})], AGENT, "failed"),
-    });
-    expect(text.split("\n\n").at(-1)).toMatch(/^Status: This agent's turn failed/);
   });
 });
 

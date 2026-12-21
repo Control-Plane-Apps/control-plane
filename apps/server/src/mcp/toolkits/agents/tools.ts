@@ -576,6 +576,7 @@ export const StatusSetInput = Schema.Struct({
     }),
   ),
   projectId: StatusProjectId,
+  clarification: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(600))),
   id: ProjectStatusId.annotate({
     description:
       'The workstream\'s stable id: 1-40 lowercase letters, digits or hyphens, such as "payouts". Reuse it for every update.',
@@ -1255,7 +1256,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Always supply kind. Decide requires question, recommendation and answer; your-move requires action, waiting requires waitingOn. Omitted fields for the same kind keep their value. Updating a summary preserves the age of an open question or action. Use queued for one-off work. For work backed by an existing Project schedule, set scheduleId to its ID. Schedules shows that work and the board and Overview exclude it from all counts. Use in-progress while work is underway and link the running agent. Review stale entries after every write. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Set kind to done to hide finished work immediately and preserve it for cp_status_list with includeHidden. Use remove: true to explicitly remove an obsolete row. Only the owning Project's current top-level coordinator may create, edit, clear, replace or remove a decision row. Workers escalate to their assigned manager or otherwise to the coordinator. Managers escalate to the coordinator. The Assistant can pass projectId to edit other rows in reach. Pinned channels have no decision rights. It cannot check rows off or opt in to a recommendation for the user.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

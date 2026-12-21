@@ -34,7 +34,6 @@ import {
   statusReminderMessageId,
   statusAnswerMessageId,
   statusReplyText,
-  statusStallMessageId,
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationReadModel,
@@ -1065,7 +1064,7 @@ describe("StatusDeadlineReactor", () => {
     ),
   );
 
-  it.effect("nudges the owning coordinator once per three-day decision version", () =>
+  it.effect("does not nudge for a question without a deadline", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -1084,7 +1083,7 @@ describe("StatusDeadlineReactor", () => {
           Effect.provide(ProjectionProjectRepositoryLive),
         );
         yield* restarted.sweep;
-        expect(yield* reminders).toHaveLength(1);
+        expect(yield* reminders).toHaveLength(0);
         yield* tools.set(COORDINATOR, {
           kind: "decide",
           id: "payouts",
@@ -1092,11 +1091,11 @@ describe("StatusDeadlineReactor", () => {
           answer: "Release",
         });
         yield* reactor.sweep;
-        expect(yield* reminders).toHaveLength(1);
+        expect(yield* reminders).toHaveLength(0);
         yield* TestClock.setTime(firstDue + threeDays);
         yield* reactor.sweep;
         yield* reactor.sweep;
-        expect(yield* reminders).toHaveLength(2);
+        expect(yield* reminders).toHaveLength(0);
       }),
     ),
   );
@@ -1912,7 +1911,7 @@ describe("Stalled rows", () => {
           yield* at(16);
           expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe(PDF_ROW.id);
           yield* reactor.sweep;
-          expect(yield* nudges).toHaveLength(1);
+          expect(yield* nudges).toHaveLength(0);
         }),
       ),
     );
@@ -2090,7 +2089,7 @@ describe("Stalled rows", () => {
             yield* at(45);
             yield* reactor.sweep;
             yield* reactor.sweep;
-            expect(yield* nudges).toHaveLength(1);
+            expect(yield* nudges).toHaveLength(0);
             expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe("pdf");
             yield* store.put({ ...record, lastPhase: "completed" });
             expect(
@@ -2105,7 +2104,7 @@ describe("Stalled rows", () => {
         ),
     );
   }
-  it.effect("nudges the coordinator once when no linked agent has run for 15 minutes", () =>
+  it.effect("does not nudge the coordinator when no linked agent has run for 15 minutes", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -2121,23 +2120,7 @@ describe("Stalled rows", () => {
         yield* reactor.sweep;
         yield* at(90);
         yield* reactor.sweep;
-        const sent = yield* nudges;
-        expect(sent.map((message) => message.messageId)).toEqual([
-          statusStallMessageId(PROJECT_ID, "pdf", Date.parse(NOW)),
-        ]);
-        expect(sent[0]?.source).toEqual({
-          kind: "agent",
-          threadTitle: "Status",
-          quietOrigin: true,
-        });
-        expect(sent[0]?.text).toContain('"Report PDF export" [status:pdf]');
-        expect(sent[0]?.text).toContain("No agent running for 15m");
-        expect(sent[0]?.text).toContain("cp_status_set");
-        // Delivered like a deadline reminder: it starts a turn once the coordinator is idle.
-        const deliveries = yield* makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
-          PROJECT_ID,
-        );
-        expect(deliveries.map((delivery) => delivery.messageId)).toContain(sent[0]?.messageId);
+        expect(yield* nudges).toHaveLength(0);
       }),
     ),
   );
@@ -2221,7 +2204,7 @@ describe("Stalled rows", () => {
       ),
   );
 
-  it.effect("starts a new clock when the row is updated, and nudges again only after it", () =>
+  it.effect("keeps stall checks silent across row updates", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -2229,7 +2212,7 @@ describe("Stalled rows", () => {
         yield* tools.set(COORDINATOR, PDF_ROW);
         yield* at(20);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(1);
+        expect(yield* nudges).toHaveLength(0);
 
         yield* at(30);
         yield* tools.set(COORDINATOR, {
@@ -2239,10 +2222,10 @@ describe("Stalled rows", () => {
         });
         yield* at(44);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(1);
+        expect(yield* nudges).toHaveLength(0);
         yield* at(45);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(2);
+        expect(yield* nudges).toHaveLength(0);
 
         // Closing the row ends it: done rows never stall.
         yield* tools.set(COORDINATOR, {
@@ -2253,7 +2236,7 @@ describe("Stalled rows", () => {
         });
         yield* at(600);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(2);
+        expect(yield* nudges).toHaveLength(0);
       }),
     ),
   );
@@ -2278,11 +2261,7 @@ describe("Stalled rows", () => {
         });
         yield* at(45);
         yield* reactor.sweep;
-        const sent = yield* nudges;
-        // The queued row with no agents is waiting, not stalled.
-        expect(sent).toHaveLength(1);
-        expect(sent[0]?.text).toContain("no agent is linked");
-        expect(sent[0]?.text).toContain("No update for 45m");
+        expect(yield* nudges).toHaveLength(0);
         const listed = yield* tools.list(COORDINATOR);
         expect(listed.stalled).toEqual([{ id: "copy", reason: "No update for 45m" }]);
       }),
@@ -2319,14 +2298,13 @@ describe("Stalled rows", () => {
     ),
   );
 
-  it.effect("asks the coordinator to update rows listing an agent it settles", () =>
+  it.effect("settles an agent without prompting for board upkeep", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, PDF_ROW);
         const settled = yield* tools.settle(COORDINATOR, { agent: PDF });
-        expect(settled.statusReminder).toContain('"Report PDF export" [status:pdf] (working)');
-        expect(settled.statusReminder).toContain("cp_status_set");
+        expect(settled.statusReminder).toBeUndefined();
         const saved = yield* tools.set(COORDINATOR, {
           kind: "in-progress",
           id: "pdf",
@@ -2633,49 +2611,47 @@ describe("typed board rows", () => {
     ),
   );
 
-  it.effect(
-    "sends one nudge per user action version and none once it is waiting on someone else",
-    () =>
-      withSeededEngine(
-        Effect.gen(function* () {
-          const tools = yield* statusTools;
-          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
-          const messages = messagesOf(COORDINATOR).pipe(
-            Effect.map((rows) => rows.filter((m) => m.messageId.endsWith(":action:age"))),
-          );
-          const initial = yield* tools.set(COORDINATOR, {
-            id: "call",
-            title: "Pilot",
-            summary: "Check in",
-            kind: "your-move",
-            action: "Call Anna",
-          });
-          yield* TestClock.adjust("3 days");
-          const same = yield* tools.set(COORDINATOR, {
-            id: "call",
-            kind: "your-move",
-            summary: "Pending",
-          });
-          expect(same.status?.kindSince).toBe(initial.status?.kindSince);
-          expect(same.stale?.[0]?.reason).toBe("User action open for 3+ days");
-          yield* reactor.sweep;
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(1);
-          const changed = yield* tools.set(COORDINATOR, {
-            id: "call",
-            kind: "your-move",
-            action: "Email Anna",
-          });
-          expect(changed.status?.kindSince).not.toBe(initial.status?.kindSince);
-          yield* TestClock.adjust("3 days");
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(2);
-          yield* tools.set(COORDINATOR, { id: "call", kind: "waiting", waitingOn: "Pilot team" });
-          yield* TestClock.adjust("3 days");
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(2);
-        }),
-      ),
+  it.effect("keeps user action age warnings out of coordinator turns", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        const messages = messagesOf(COORDINATOR).pipe(
+          Effect.map((rows) => rows.filter((m) => m.messageId.endsWith(":action:age"))),
+        );
+        const initial = yield* tools.set(COORDINATOR, {
+          id: "call",
+          title: "Pilot",
+          summary: "Check in",
+          kind: "your-move",
+          action: "Call Anna",
+        });
+        yield* TestClock.adjust("3 days");
+        const same = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "your-move",
+          summary: "Pending",
+        });
+        expect(same.status?.kindSince).toBe(initial.status?.kindSince);
+        expect(same.stale?.[0]?.reason).toBe("User action open for 3+ days");
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+        const changed = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "your-move",
+          action: "Email Anna",
+        });
+        expect(changed.status?.kindSince).not.toBe(initial.status?.kindSince);
+        yield* TestClock.adjust("3 days");
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+        yield* tools.set(COORDINATOR, { id: "call", kind: "waiting", waitingOn: "Pilot team" });
+        yield* TestClock.adjust("3 days");
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+      }),
+    ),
   );
 });
 

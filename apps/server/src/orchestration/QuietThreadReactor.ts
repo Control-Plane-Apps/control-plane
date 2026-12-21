@@ -164,7 +164,7 @@ export const layer = Layer.effect(
     const needsYou = yield* AssistantNeedsYou;
     const reach = yield* Reach;
     const environment = yield* ServerEnvironment;
-    const nudge = yield* makeQuietChecks;
+
     const remoteAgents = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
     return Effect.gen(function* () {
       const db = yield* Effect.acquireRelease(
@@ -679,16 +679,6 @@ export const layer = Layer.effect(
       yield* Queue.offer(queue, "refresh");
       yield* Effect.forkScoped(
         Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(checkPlacements))),
-      );
-      yield* Effect.forkScoped(
-        Effect.forever(
-          Effect.sleep("20 seconds").pipe(
-            Effect.andThen(Effect.suspend(() => nudge(now(), linkedRecords))),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Coordinator progress check failed", cause),
-            ),
-          ),
-        ),
       );
       yield* Effect.forkScoped(
         Effect.forever(Effect.sleep("10 seconds").pipe(Effect.andThen(refreshLinked))),

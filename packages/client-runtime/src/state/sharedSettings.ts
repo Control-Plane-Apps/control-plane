@@ -27,6 +27,7 @@ const SHARED_SERVER_SETTING_KEYS = [
   "sidebarAutoSettleOnMerge",
   "newWorktreesStartFromOrigin",
   "sourceControlWritingStyle",
+  "statusModelSelection",
   "textGenerationModelSelection",
 ] as const satisfies ReadonlyArray<keyof ServerSettings & keyof ServerSettingsPatch>;
 
@@ -62,6 +63,17 @@ export function filterSharedServerPatch(
   sourceSettings = settings,
   targetIsSource = false,
 ): ServerSettingsPatch {
+  const status = patch.statusModelSelection;
+  if (
+    !targetIsSource &&
+    status &&
+    (!settings ||
+      (sourceSettings?.providerInstances[status.instanceId]?.driver ?? status.instanceId) !==
+        (settings.providerInstances[status.instanceId]?.driver ?? status.instanceId) ||
+      !isModelSelectionProviderEnabled(settings, status))
+  ) {
+    patch = Struct.omit(patch, ["statusModelSelection"]);
+  }
   const instanceId =
     patch.textGenerationModelSelection?.instanceId ??
     sourceSettings?.textGenerationModelSelection.instanceId;
@@ -166,6 +178,8 @@ export function findSharedSettingsMismatches(input: {
       input.primaryCapabilities,
       environment.settings,
     );
+    if (expected.statusModelSelection === undefined)
+      actual = Struct.omit(actual, ["statusModelSelection"]);
     if (!expected.textGenerationModelSelection) {
       actual = Struct.omit(actual, ["textGenerationModelSelection"]);
     }

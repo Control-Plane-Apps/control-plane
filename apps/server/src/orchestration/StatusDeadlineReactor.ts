@@ -1,5 +1,5 @@
 import { currentHandoffs, pendingInterruption, recoveryWake } from "./handoffRecovery.ts";
-import { makeStatusOwnership } from "./statusOwnership.ts";
+
 /**
  * Handles a Status decision's deadline once it passes without a reply.
  * Fork-owned. (A user's `Re:` reply is recorded by the decider with the
@@ -13,13 +13,6 @@ import { makeStatusOwnership } from "./statusOwnership.ts";
  * refused once recorded, so a restart between the two steps sends nothing
  * new. The append is delivered like a schedule run: it starts a turn once the
  * coordinator is idle.
- *
- * The same sweep watches for stalled rows: a workstream that says `working`
- * while none of its agents has run for the server's `statusStallMinutes` (or,
- * with no agents linked, has not been updated for that long). Its coordinator
- * gets one nudge per stall, keyed by the row and when the stall began, so a
- * restart or a repeat sweep never sends it twice. Any write to the row, or an
- * agent running again, starts a new clock.
  *
  * @module StatusDeadlineReactor
  */
@@ -38,11 +31,8 @@ import {
   remoteStatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
-  statusKindSince,
-  statusKindOf,
   isStatusBoardVisible,
   statusReplyText,
-  statusStallMessageId,
   statusStallMinutesOf,
   statusStallOf,
   type ThreadId,
@@ -62,16 +52,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import {
-  makeStatusPlacements,
-  projectRemoteAgent,
-  withStatusPlacements,
-} from "../agentMachines/statusPlacements.ts";
-import { statusDecisionNudgeAt } from "./statusFreshness.ts";
-import { localManagerChildren, remoteManagerChildIds } from "./statusManagerChildren.ts";
+import { makeStatusPlacements } from "../agentMachines/statusPlacements.ts";
+import { remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+
 import {
   isOrchestrationCommandRejection,
   OrchestrationCommandIdConflictError,
@@ -297,12 +282,11 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 }
 
 export const make = Effect.gen(function* () {
-  const placements = yield* makeStatusOwnership;
   const linkedOwners = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
-  const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+
   const settings = yield* ServerSettings.ServerSettingsService;
   // Nudges sent (or settled) this run, so a stall is dispatched once; the
   // message id dedupes across restarts.
@@ -312,7 +296,7 @@ export const make = Effect.gen(function* () {
   let nextAtMs: number | null = null;
   let dirty = true;
   let nextRecovery = 0;
-  const tracked = new Map<ProjectId, Set<string>>();
+
   const changedOwners = new Set<ThreadId>();
   let lastPaused = new Set<string>();
 
@@ -465,37 +449,6 @@ export const make = Effect.gen(function* () {
       );
   };
 
-  /** Each linked agent's shell, null for one that is gone. */
-  const agentShells = Effect.fn("StatusDeadlineReactor.agentShells")(function* (
-    rows: Parameters<typeof dueDeadlines>[0],
-    placed: ReadonlySet<string>,
-  ) {
-    const ids = new Set<ThreadId>();
-    for (const entry of stallCandidates(rows)) {
-      for (const id of entry.status.agents ?? []) {
-        if (!placed.has(id)) ids.add(id);
-      }
-    }
-    // Local children of linked managers, so an idle manager with running
-    // workers is not marked Stalled.
-    const children = yield* localManagerChildren(sql, [...ids]);
-    for (const list of children.values()) {
-      for (const id of list) if (!placed.has(id)) ids.add(id);
-    }
-    const shells = new Map<string, OrchestrationThreadShell | null>();
-    yield* Effect.forEach(
-      ids,
-      (id) =>
-        snapshots.getThreadShellById(id).pipe(
-          Effect.map((shell) => shells.set(id, Option.getOrNull(shell))),
-          // An unreadable agent counts as gone for this sweep only.
-          Effect.catch(() => Effect.sync(() => shells.set(id, null))),
-        ),
-      { discard: true },
-    );
-    return { shells, children };
-  });
-
   const sweepOnce = Effect.fn("StatusDeadlineReactor.sweep")(function* (force: boolean) {
     const nowMs = yield* Clock.currentTimeMillis;
     // Releasing a fence need not emit a Project event. New owners must still
@@ -526,16 +479,7 @@ export const make = Effect.gen(function* () {
         )).flat();
     if (all) {
       nextRecovery = nowMs + 60_000;
-      tracked.clear();
     }
-    for (const { project } of affected) tracked.delete(project);
-    for (const row of handoffs) {
-      const ids = tracked.get(row.project) ?? new Set<string>();
-      ids.add(row.target);
-      if (row.manager !== row.coordinator) ids.add(row.manager);
-      tracked.set(row.project, ids);
-    }
-
     for (const row of handoffs) {
       const wake = recoveryWake(row, nowMs, stallMinutes);
       if (!wake || nudged.has(wake.id) || (yield* pendingInterruption(sql, row))) continue;
@@ -574,83 +518,7 @@ export const make = Effect.gen(function* () {
       },
     );
 
-    const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
-      ? yield* placements(rows)
-      : [];
-    const recordsByProject = Map.groupBy(records, (record) => record.homeProjectId);
-    const stallRows = records.length
-      ? rows.map((row) => {
-          if (!row.assistant?.statuses) return row;
-          const agents =
-            recordsByProject
-              .get(row.projectId)
-              ?.filter((record) => record.statusOwnerId)
-              .map(projectRemoteAgent) ?? [];
-          return {
-            ...row,
-            assistant: {
-              ...row.assistant,
-              statuses: row.assistant.statuses.map((status) =>
-                withStatusPlacements(status, agents),
-              ),
-            },
-          };
-        })
-      : rows;
-    const placed = new Set(records.map((record) => record.threadId));
-    const loaded = yield* agentShells(stallRows, placed);
-    const stalls = stalledStatuses(stallRows, loaded.shells, nowMs, stallMinutes, loaded.children);
-    const createdAt = DateTime.formatIso(yield* DateTime.now);
-    yield* Effect.forEach(
-      // A phase with its own receipt clock already has a versioned reminder.
-      stalls.stalled.filter(
-        (entry) => !entry.status.agents?.some((id) => tracked.get(entry.projectId)?.has(id)),
-      ),
-
-      (entry) =>
-        isolated(
-          entry,
-          sendNudge(
-            entry,
-            statusStallMessageId(entry.receiptProjectId, entry.status.id, entry.stall.sinceMs),
-            statusStallText(entry.status, entry.stall),
-            createdAt,
-          ),
-        ),
-      { discard: true },
-    );
-    const aged = dueDeadlines(rows, nowMs, statusDecisionNudgeAt);
-    for (const entry of aged.due) {
-      const version = statusKindSince(entry.status);
-      const kind = statusKindOf(entry.status);
-      const id =
-        statusReminderMessageId(entry.receiptProjectId, entry.status.id, version) +
-        (kind === "your-move" ? ":action:age" : ":age");
-      if (nudged.has(id)) continue;
-      const sendIfStillOpen = Effect.gen(function* () {
-        const current = Option.getOrUndefined(
-          yield* projects.getById({ projectId: entry.projectId }),
-        )?.assistant?.statuses?.find((row) => row.id === entry.status.id);
-        if (
-          !current ||
-          statusKindOf(current) !== kind ||
-          statusKindSince(current) !== version ||
-          statusDecisionNudgeAt(current) === null
-        )
-          return;
-        yield* sendNudge(
-          entry,
-          id,
-          kind === "your-move"
-            ? `Status check: "${current.title}" has been waiting for the user to act for three days. Check whether the action is still needed and update the row.`
-            : `Status check: "${current.title}" has been waiting for a decision for three days. Review the question and update or remove the row if the work is complete. If the decision is still open, keep waiting for the user's answer.`,
-          createdAt,
-        );
-      });
-      yield* isolated(entry, withProjectWriter(sql, entry.projectId, sendIfStillOpen, "status"));
-    }
-    const pending = [result.nextAtMs, stalls.nextAtMs, aged.nextAtMs].filter((at) => at !== null);
-    nextAtMs = pending.length ? Math.min(...pending) : null;
+    nextAtMs = result.nextAtMs;
   });
 
   const runSweep = (force: boolean) =>
