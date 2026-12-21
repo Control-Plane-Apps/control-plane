@@ -40,6 +40,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
 import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
@@ -54,6 +55,10 @@ import {
 } from "../../../orchestration/statusDecider.ts";
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
+import {
+  localManagerChildren,
+  remoteManagerChildIds,
+} from "../../../orchestration/statusManagerChildren.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -207,6 +212,7 @@ export const makeStatusCore = Effect.gen(function* () {
   const statusPeer = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  const sql = yield* SqlClient.SqlClient;
   const crypto = yield* Crypto.Crypto;
   const settings = yield* ServerSettings.ServerSettingsService;
 
@@ -232,6 +238,26 @@ export const makeStatusCore = Effect.gen(function* () {
         ),
         Effect.orElseSucceed(() => null),
       );
+    });
+
+  /** Live children of the row's linked managers, verified in the same Project. */
+  const managerChildShells = (
+    projectId: ProjectId,
+    status: ProjectStatus,
+    nowMs: number,
+    placed: ReadonlySet<string>,
+  ) =>
+    Effect.gen(function* () {
+      const linked = status.agents ?? [];
+      if (linked.length === 0) return [];
+      const ids = new Set(remoteManagerChildIds(linked, status.remoteAgents));
+      const local = yield* localManagerChildren(sql, linked);
+      for (const list of local.values()) {
+        for (const id of list) if (!linked.includes(id)) ids.add(id);
+      }
+      if (ids.size === 0) return [];
+      const shells = yield* agentShells(projectId, { ...status, agents: [...ids] }, nowMs, placed);
+      return shells.filter(isStatusAgentLive);
     });
 
   /** Tells the owning coordinator once per window; best effort, never fails the edit. */
@@ -301,7 +327,19 @@ export const makeStatusCore = Effect.gen(function* () {
             nowMs,
             visibleCount > STATUS_BOARD_SOFT_CAP,
           );
-          const stall = hidden ? null : statusStallOf(status, agents, nowMs, minutes);
+          // An idle linked manager whose workers still run is not stalled. The
+          // returned agents stay the linked ones.
+          const children = hidden
+            ? []
+            : yield* managerChildShells(projectId, status, nowMs, placed);
+          const stall = hidden
+            ? null
+            : statusStallOf(
+                status,
+                children.length ? [...agents, ...children] : agents,
+                nowMs,
+                minutes,
+              );
           return { status, stale, stall, agents };
         }),
       );

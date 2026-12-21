@@ -133,6 +133,20 @@ export const statusAssignmentAtWrite = Effect.fnUntraced(function* (
   if (!prior.length) return assignmentOf(manager, actorThreadId, assignment);
 });
 
+// A write verified against the manager's result keeps the assignment only
+// while the row stays an open in-progress row linked to that manager. A later
+// result from the same manager must still arrive after this revision.
+export const carriedStatusAssignment = (
+  assignment: ReturnType<typeof assignmentOf>,
+  row: ProjectStatus | null | undefined,
+) =>
+  row &&
+  !row.decision &&
+  statusKindOf(row) === "in-progress" &&
+  row.agents?.some((id) => id === assignment.manager)
+    ? assignment
+    : undefined;
+
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
 export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
@@ -416,10 +430,12 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       const [match] = rows;
       if (rows.length !== 1 || !match?.assignment) return false;
       // Stored JSON is written by the server; a parse failure is a defect, as before.
-      return (
-        NodeUtil.isDeepStrictEqual(yield* decodeStoredJson(match.assignment), expected) &&
+      // The verified assignment is returned so a rewrite that keeps the manager
+      // linked can carry it to the new revision (see carriedStatusAssignment).
+      return NodeUtil.isDeepStrictEqual(yield* decodeStoredJson(match.assignment), expected) &&
         NodeUtil.isDeepStrictEqual(yield* decodeStoredJson(match.original), source)
-      );
+        ? expected
+        : false;
     });
   }
   if (

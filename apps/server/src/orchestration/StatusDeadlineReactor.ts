@@ -45,6 +45,7 @@ import {
   statusStallMinutesOf,
   statusStallOf,
   type ThreadId,
+  isStatusAgentLive,
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -62,6 +63,7 @@ import * as Stream from "effect/Stream";
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
+import { localManagerChildren, remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -225,6 +227,9 @@ export function stalledStatuses(
   shells: ReadonlyMap<string, OrchestrationThreadShell | null>,
   nowMs: number,
   stallMinutes: number,
+  // Live children of linked managers, by manager thread id. An idle manager
+  // whose workers still run is not stalled.
+  children: ReadonlyMap<ThreadId, readonly ThreadId[]> = new Map(),
 ): { readonly stalled: StalledStatus[]; readonly nextAtMs: number | null } {
   const stalled: StalledStatus[] = [];
   let nextAtMs: number | null = null;
@@ -234,21 +239,34 @@ export function stalledStatuses(
     if (nextAtMs === null || at < nextAtMs) nextAtMs = at;
   };
   for (const entry of stallCandidates(rows)) {
-    const agents = (entry.status.agents ?? []).map((id) => {
+    const linked = entry.status.agents ?? [];
+    const shellOf = (id: string) => {
       const remote = entry.status.remoteAgents?.find((agent) => agent.threadId === id);
       if (remote) return remoteStatusAgentShell(remote, nowMs);
       const local = shells.get(id);
       return local?.projectId === entry.projectId ? local : null;
-    });
+    };
+    const agents = linked.map(shellOf);
+    // Count verified children of linked managers in the same Project. Only
+    // open ones count; settled or lost children never revive a row.
+    const childIds = new Set(remoteManagerChildIds(linked, entry.status.remoteAgents));
+    for (const managerId of linked) {
+      for (const id of children.get(managerId) ?? []) childIds.add(id);
+    }
+    const childShells = [...childIds]
+      .filter((id) => !linked.includes(id))
+      .map(shellOf)
+      .filter(isStatusAgentLive);
+    const counted = childShells.length ? [...agents, ...childShells] : agents;
     // Bridge observations have no local thread event. Recheck even an already nudged stall.
     if (entry.status.remoteAgents?.length) later(nowMs + 60_000);
-    const stall = statusStallOf(entry.status, agents, nowMs, stallMinutes);
+    const stall = statusStallOf(entry.status, counted, nowMs, stallMinutes);
     if (stall !== null) {
       stalled.push({ ...entry, stall });
       continue;
     }
     // Not yet: find when it would be, assuming nothing changes.
-    const probe = statusStallOf(entry.status, agents, Number.MAX_SAFE_INTEGER, stallMinutes);
+    const probe = statusStallOf(entry.status, counted, Number.MAX_SAFE_INTEGER, stallMinutes);
     later(probe === null ? nowMs + stallMs : probe.sinceMs + stallMs);
   }
   return { stalled, nextAtMs };
@@ -441,6 +459,12 @@ export const make = Effect.gen(function* () {
         if (!placed.has(id)) ids.add(id);
       }
     }
+    // Local children of linked managers, so an idle manager with running
+    // workers is not marked Stalled.
+    const children = yield* localManagerChildren(sql, [...ids]);
+    for (const list of children.values()) {
+      for (const id of list) if (!placed.has(id)) ids.add(id);
+    }
     const shells = new Map<string, OrchestrationThreadShell | null>();
     yield* Effect.forEach(
       ids,
@@ -452,7 +476,7 @@ export const make = Effect.gen(function* () {
         ),
       { discard: true },
     );
-    return shells;
+    return { shells, children };
   });
 
   const sweepOnce = Effect.fn("StatusDeadlineReactor.sweep")(function* (force: boolean) {
@@ -508,12 +532,8 @@ export const make = Effect.gen(function* () {
         })
       : rows;
     const placed = new Set(records.map((record) => record.threadId));
-    const stalls = stalledStatuses(
-      stallRows,
-      yield* agentShells(stallRows, placed),
-      nowMs,
-      stallMinutes,
-    );
+    const loaded = yield* agentShells(stallRows, placed);
+    const stalls = stalledStatuses(stallRows, loaded.shells, nowMs, stallMinutes, loaded.children);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* Effect.forEach(
       stalls.stalled,
