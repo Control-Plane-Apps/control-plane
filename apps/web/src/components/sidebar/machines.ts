@@ -1,7 +1,6 @@
 import type { FleetResourcesSnapshot } from "@t3tools/contracts";
 import {
   fleetMachineRows,
-  machineCapacityLines,
   nativeCapacityExpired,
   formatDiskFree,
   formatDiskIoRate,
@@ -32,12 +31,12 @@ export function machinesView(
     const waiting = unavailable || failed ? 0 : (data?.waitingAgents ?? 0);
     const running = data?.runningAgents;
     const count = running == null ? "-" : running + " " + (running === 1 ? "agent" : "agents");
-    const subtitle = unavailable ?? (waiting ? waiting + " waiting" : count);
+    const subtitle =
+      unavailable ?? (waiting ? waiting + " waiting" : count) + (stale && data ? " · Stale" : "");
     const cpu = getCpuUsedPercent(sample);
     const memory = getMemoryUsedPercent(sample);
     const io = formatDiskIoRate(sample?.diskIoBytesPerSecond);
     const free = formatDiskFree(sample?.diskAvailableBytes);
-    const capacity = data ? machineCapacityLines(data, now, failed) : [];
     const identity = name === machine.label ? name : name + " (" + machine.label + ")";
     const description =
       unavailable ??
@@ -51,7 +50,7 @@ export function machinesView(
             "disk " + io,
             free + " free",
             waiting ? waiting + (waiting === 1 ? " agent waiting" : " agents waiting") : count,
-            ...(stale ? ["Last known values"] : []),
+            ...(stale ? ["stale"] : []),
           ].join(", "));
     return {
       id: machine.id,
@@ -66,8 +65,7 @@ export function machinesView(
       free,
       memoryTight: !stale && isMemoryTight(sample),
       diskLow: !stale && isDiskFreeLow(sample),
-      capacity,
-      ariaLabel: [identity, description, ...capacity].join(", "),
+      ariaLabel: identity + ", " + description,
     };
   });
   return { rows, attention: !failed && hasFleetAttention(snapshot, now) };

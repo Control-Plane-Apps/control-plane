@@ -119,11 +119,6 @@ export function MachinesPopover({
                     </span>
                   </>
                 )}
-                {row.capacity.length > 0 && (
-                  <span className="col-span-full mt-1 text-xs leading-[18px] whitespace-pre-line text-(--text-3) wrap-anywhere">
-                    {row.capacity.join("\n")}
-                  </span>
-                )}
               </button>
             ))}
           </div>
