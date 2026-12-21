@@ -350,9 +350,9 @@ export function liveActivityLabel(input: {
   settingUp: boolean;
   isPreparingWorktree: boolean;
   isCompacting: boolean;
-}): "Setting up worktree…" | "Compacting…" | "Thinking" {
+}): "Setting up worktree…" | "Compacting context…" | "Thinking" {
   if (input.settingUp || input.isPreparingWorktree) return "Setting up worktree…";
-  if (input.isCompacting) return "Compacting…";
+  if (input.isCompacting) return "Compacting context…";
   return "Thinking";
 }
 
@@ -477,7 +477,7 @@ export type MessagesTimelineRow =
   | {
       /**
        * The one live row at the tail: "Thinking", or "Setting up worktree…"
-       * above a running setup card, or "Compacting…".
+       * above a running setup card, or "Compacting context…".
        */
       kind: "thinking";
       id: string;
@@ -1006,6 +1006,7 @@ export function deriveMessagesTimelineRows(input: {
   expandedTurnIds?: ReadonlySet<TurnId>;
   expandedWorkGroupIds?: ReadonlySet<string>;
   isWorking: boolean;
+  isCompacting?: boolean;
   activeTurnStartedAt: string | null;
   turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   supportsConversationRollback: boolean;
@@ -1512,10 +1513,15 @@ export function deriveMessagesTimelineRows(input: {
   if (input.isWorking && activeTurnHeaderIndex === input.timelineEntries.length) {
     appendBackgroundSetupRow();
   }
-  if (input.isWorking && !setupRunning && (!hasActivityRow || latestToolFailed)) {
+  if (
+    input.isWorking &&
+    !setupRunning &&
+    (input.isCompacting || !hasActivityRow || latestToolFailed)
+  ) {
+    // A tool can own the live row while the provider compacts automatically.
     nextRows.push({
       kind: "thinking",
-      id: LIVE_ACTIVITY_ROW_ID,
+      id: hasActivityRow && input.isCompacting ? "compaction-live" : LIVE_ACTIVITY_ROW_ID,
       createdAt: input.activeTurnStartedAt,
     });
   }

@@ -6,6 +6,7 @@ import {
   type OrchestrationLatestTurn,
   type OrchestrationSession,
   type OrchestrationThreadShell,
+  type OrchestrationThreadActivity,
 } from "@t3tools/contracts";
 
 export type SidebarThreadStatus =
@@ -232,4 +233,48 @@ export function rollupSidebarTitleState(states: Iterable<SidebarTitleState>): Si
     if (rank === 0) break;
   }
   return SIDEBAR_TITLE_PRIORITY[rank]!;
+}
+
+/** Rebuild the live indicator from this thread's events, including after replay. */
+export function isContextCompacting(
+  activities: readonly Pick<
+    OrchestrationThreadActivity,
+    "kind" | "turnId" | "createdAt" | "sequence"
+  >[],
+  session: Pick<OrchestrationSession, "status" | "activeTurnId" | "updatedAt"> | null | undefined,
+  latest: Pick<OrchestrationLatestTurn, "turnId" | "state" | "requestedAt"> | null | undefined,
+) {
+  if (session?.status !== "running" && session?.status !== "starting") return false;
+  const active = session.activeTurnId;
+  if (active && latest?.turnId === active && latest.state !== "running") return false;
+
+  // Snapshots and streamed activities can arrive in different orders. Prefer
+  // sequence within a turn and let the terminal event win timestamp ties.
+  let last: (typeof activities)[number] | undefined;
+  for (const event of activities) {
+    if (
+      event.kind !== "context-compaction.started" &&
+      event.kind !== "context-compaction" &&
+      event.kind !== "context-compaction.ended" &&
+      event.kind !== "context-compaction.failed" &&
+      event.kind !== "provider.turn.start.failed" &&
+      event.kind !== "runtime.error"
+    )
+      continue;
+    if (event.turnId && event.turnId !== active) continue;
+    if (!event.turnId) {
+      // Unscoped manual requests do not own a turn. A later dispatch must
+      // not revive an abandoned request, even when provider sequences reset.
+      const boundary = active ? latest?.requestedAt : session.updatedAt;
+      if (boundary && Date.parse(event.createdAt) < Date.parse(boundary)) continue;
+    }
+    const order =
+      last && last.sequence !== undefined && event.sequence !== undefined
+        ? event.sequence - last.sequence
+        : last
+          ? Date.parse(event.createdAt) - Date.parse(last.createdAt)
+          : 1;
+    if (order > 0 || (order === 0 && event.kind !== "context-compaction.started")) last = event;
+  }
+  return last?.kind === "context-compaction.started";
 }

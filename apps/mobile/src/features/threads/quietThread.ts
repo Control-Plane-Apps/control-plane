@@ -70,7 +70,7 @@ export function quietConversation(
   return {
     messages: visible,
     activities: detail.activities.filter((event) =>
-      !event.turnId || !turns.has(event.turnId)
+      event.kind === "context-compaction" || !event.turnId || !turns.has(event.turnId)
         ? assistant || !routine(event)
         : !assistant && !toolActivity(event),
     ),
