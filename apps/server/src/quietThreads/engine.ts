@@ -1,6 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
-import { quietAssignmentState } from "@cp/contracts";
+import { latestQuietState, quietAssignmentState } from "@cp/contracts";
 import type {
   QuietProgress,
   QuietActivity,
@@ -154,11 +154,12 @@ function initial(now: number): Round {
 }
 
 export class QuietThreadEngine {
+  private readonly seeded = new Set<string>();
   private readonly store: QuietStore;
   private readonly now: () => number;
 
-  constructor(db: NodeSqlite.DatabaseSync, now: () => number = Date.now) {
-    this.store = new QuietStore(db);
+  constructor(db: NodeSqlite.DatabaseSync | QuietStore, now: () => number = Date.now) {
+    this.store = db instanceof QuietStore ? db : new QuietStore(db);
     this.now = now;
   }
 
@@ -208,10 +209,41 @@ export class QuietThreadEngine {
     return this.store.nextDeadline();
   }
 
+  // Delivery changes need not advance the work revision. Seed both live
+  // windows even when the work revisions match, before scanning older data.
+  seedEvidence(threadId: string, projected: QuietThreadState | undefined) {
+    if (this.seeded.has(threadId)) return;
+    const stored = this.store.load<Round>(threadId)?.state;
+    this.store.transaction(() => {
+      // A restored main database may have retained more history than a
+      // previously migrated sidecar, including receipt-only publications.
+      if (
+        projected &&
+        (!stored ||
+          projected.revision > stored.revision ||
+          (projected.receiptRevision ?? 0) > (stored.receiptRevision ?? 0))
+      )
+        this.store.invalidateRecovery(threadId);
+      const latest = latestQuietState(stored, projected);
+      this.store.recordAnswers(threadId, latest?.answerReceipts ?? [], true);
+      for (const state of [stored, projected]) {
+        if (!state) continue;
+        if (state.answerReceipts !== latest?.answerReceipts)
+          this.store.recordAnswers(threadId, state.answerReceipts ?? [], true);
+        for (const event of state.activity) this.store.record(threadId, event.id, event);
+      }
+    });
+    this.seeded.add(threadId);
+  }
+
   // A restored main database can be ahead of its rebuildable sidecar.
   // Start from the revision clients already saw, before comparing live Status.
   reconcile(threadId: string, projected: QuietThreadState | undefined, assistant: boolean) {
     const stored = this.store.load<Round>(threadId);
+    if (!assistant && !this.seeded.has(threadId)) {
+      this.seedEvidence(threadId, projected);
+      this.store.transaction(() => this.store.recoverRevisions(threadId));
+    }
     if (projected && (!stored || stored.state.revision < projected.revision)) {
       this.store.transaction(() => {
         const round = initial(this.now());

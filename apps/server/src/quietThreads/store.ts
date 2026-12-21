@@ -21,6 +21,7 @@ export class QuietStore {
       CREATE TABLE IF NOT EXISTS quiet_alerts (
         issue TEXT PRIMARY KEY, thread TEXT NOT NULL, published INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS quiet_evidence_recovered (thread TEXT PRIMARY KEY) STRICT;
       CREATE TABLE IF NOT EXISTS quiet_answers (
         thread TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL,
         version TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(thread, message, status, version)
@@ -92,10 +93,49 @@ export class QuietStore {
     );
   }
 
-  recordAnswers(thread: string, answers: readonly QuietAnswerReceipt[]) {
+  recovered(thread: string) {
+    return !!this.db.prepare("SELECT 1 FROM quiet_evidence_recovered WHERE thread=?").get(thread);
+  }
+
+  invalidateRecovery(thread: string) {
+    this.db.prepare("DELETE FROM quiet_evidence_recovered WHERE thread=?").run(thread);
+  }
+
+  finishRecovery(thread: string) {
+    this.db.prepare("INSERT OR IGNORE INTO quiet_evidence_recovered VALUES (?)").run(thread);
+  }
+
+  // Import whole rolling windows in SQLite, without preparing a statement
+  // for every repeated activity or replacing newer live evidence.
+  recoverActivity(thread: string, activity: string) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO quiet_activity
+      SELECT ?, json_extract(value,'$.id'), value FROM json_each(?)`)
+      .run(thread, activity);
+  }
+
+  recoverAnswers(thread: string, answers: string) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO quiet_answers
+      SELECT ?, json_extract(value,'$.messageId'), json_extract(value,'$.statusId'),
+        json_extract(value,'$.version'), value FROM json_each(?)
+      WHERE json_extract(value,'$.coordinatorThreadId')=?`)
+      .run(thread, answers, thread);
+  }
+
+  recoverRevisions(thread: string) {
+    const rows = this.db.prepare(
+      "SELECT json_extract(data,'$.answerReceipts') AS answers FROM quiet_revisions WHERE thread=? ORDER BY revision DESC",
+    );
+    for (const row of rows.iterate(thread)) {
+      if (row.answers) this.recoverAnswers(thread, String(row.answers));
+    }
+  }
+
+  recordAnswers(thread: string, answers: readonly QuietAnswerReceipt[], missingOnly = false) {
     const write = this.db.prepare(`INSERT INTO quiet_answers VALUES (?,?,?,?,?)
       ON CONFLICT(thread,message,status,version) DO UPDATE SET data=excluded.data
-      WHERE data<>excluded.data`);
+      WHERE ? AND data<>excluded.data`);
     for (const answer of answers) {
       if (answer.coordinatorThreadId === thread)
         write.run(
@@ -104,6 +144,7 @@ export class QuietStore {
           answer.statusId,
           answer.version,
           JSON.stringify(answer),
+          Number(!missingOnly),
         );
     }
   }
@@ -167,7 +208,9 @@ export function readQuietPage(
       .all(JSON.stringify(users), thread)) {
       const id = String(row.message);
       const current = evidence.get(id);
-      const answer = JSON.parse(String(row.data)) as QuietAnswerReceipt;
+      const { retryable: _retryable, ...answer } = JSON.parse(
+        String(row.data),
+      ) as QuietAnswerReceipt;
       evidence.set(id, { ...current, answers: [...(current?.answers ?? []), answer] });
     }
     return evidence;

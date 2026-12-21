@@ -9,7 +9,7 @@ import {
   isThreadAlert,
   type OrchestrationEvent,
   type QuietActivity,
-  type ProjectStatus,
+  ProjectStatus,
   type AssistantStatusBoard,
   type ThreadId,
   type TurnId,
@@ -25,6 +25,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { QuietStore } from "../quietThreads/store.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import {
   projectAgents,
@@ -57,6 +58,67 @@ import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { answerReceipts, assistantBoards, automaticStatusId, quietStatus } from "./quietStatus.ts";
 
+// Old releases persisted rolling windows. Read newest first so earlier delivery
+// stages cannot overwrite a later one. A crash can safely restart the scan.
+export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* (
+  sql: SqlClient.SqlClient,
+  store: QuietStore,
+  thread: string,
+  project: string,
+) {
+  if (store.recovered(thread)) return;
+  let before = Number.MAX_SAFE_INTEGER;
+  let lastActivity: string | null = null;
+  let lastAnswers: string | null = null;
+  for (;;) {
+    const rows = yield* sql<{ sequence: number; activity: string | null; answers: string | null }>`
+      SELECT sequence, json_extract(payload_json,'$.quietThread.activity') AS activity,
+        json_extract(payload_json,'$.quietThread.answerReceipts') AS answers
+      FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
+        AND sequence < ${before} AND json_type(payload_json,'$.quietThread')='object'
+      ORDER BY sequence DESC LIMIT 32`;
+    if (!rows.length) break;
+    store.transaction(() => {
+      for (const row of rows) {
+        if (row.answers && row.answers !== lastAnswers) {
+          store.recoverAnswers(thread, row.answers);
+          lastAnswers = row.answers;
+        }
+        if (row.activity && row.activity !== lastActivity) {
+          store.recoverActivity(thread, row.activity);
+          lastActivity = row.activity;
+        }
+      }
+    });
+    before = rows[rows.length - 1]!.sequence;
+  }
+  store.transaction(() => store.recoverRevisions(thread));
+  // A single batch could already exceed the old window before publication.
+  // Require the original message in this coordinator, even after a rotation.
+  const decisions = yield* sql<{ status: string; delivery: string | null }>`
+    SELECT json_extract(e.payload_json,'$.status') AS status, t.state AS delivery
+    FROM orchestration_events e JOIN projection_thread_messages m
+      ON m.message_id=json_extract(e.payload_json,'$.status.decision.answerMessageId')
+    LEFT JOIN projection_turns t ON t.thread_id=m.thread_id AND t.turn_id=m.turn_id
+    WHERE e.aggregate_kind='project' AND e.stream_id=${project}
+      AND e.event_type='project.status-updated' AND m.thread_id=${thread} AND m.role='user'
+    ORDER BY e.sequence`;
+  const statuses: ProjectStatus[] = [];
+  const delivery = new Map<string, string>();
+  for (const row of decisions) {
+    const status = Option.getOrUndefined(decodeStatus(row.status));
+    if (!status?.decision?.answerMessageId) continue;
+    statuses.push(status);
+    if (row.delivery) delivery.set(status.decision.answerMessageId, row.delivery);
+  }
+  store.transaction(() => {
+    store.recordAnswers(thread, answerReceipts(project, thread, [], statuses, delivery, []), true);
+    store.finishRecovery(thread);
+  });
+});
+
+const decodeStatus = Schema.decodeUnknownOption(Schema.fromJsonString(ProjectStatus));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodePlan = Schema.decodeUnknownOption(
   Schema.fromJsonString(
@@ -130,7 +192,9 @@ export const layer = Layer.effect(
       );
       const clock = yield* Clock.Clock;
       const now = () => clock.currentTimeMillisUnsafe();
-      const engine = new QuietThreadEngine(db, now);
+      const store = new QuietStore(db);
+      const engine = new QuietThreadEngine(store, now);
+      const recovered = new Set<string>();
       const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
         commands.streamDomainEvents.pipe(
@@ -387,6 +451,11 @@ export const layer = Layer.effect(
               return;
             }
             const previous = current.quietThread;
+            if (!global && !recovered.has(threadId)) {
+              engine.seedEvidence(threadId, previous);
+              yield* recoverQuietEvidence(sql, store, threadId, p.id);
+              recovered.add(threadId);
+            }
             const pending = engine.reconcile(threadId, previous, global);
             const visible = new Set(previous?.items.map((item) => item.id));
             // Keep a newly completed item through the coalescing window, even

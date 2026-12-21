@@ -1,10 +1,12 @@
+import * as NodeSqlite from "node:sqlite";
+import { QuietStore } from "../quietThreads/store.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { makeQuietChecks } from "./QuietThreadReactor.ts";
+import { makeQuietChecks, recoverQuietEvidence } from "./QuietThreadReactor.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
@@ -131,4 +133,82 @@ it.effect("rechecks unavailable ownership at five minutes and every two minutes 
     expect(yield* read).toEqual(before);
     expect(yield* sql`SELECT * FROM projection_thread_messages`).toHaveLength(0);
   }).pipe(Effect.provide(BaseEngineLayer)),
+);
+
+it.effect("recovers retained history into a fresh sidecar without rewriting events", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const db = new NodeSqlite.DatabaseSync(":memory:");
+    yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+    const receipt = {
+      projectId: PROJECT,
+      coordinatorThreadId: COORDINATOR,
+      messageId: "early",
+      statusId: "row",
+      version: NOW,
+      answeredAt: NOW,
+      stage: "queued",
+    };
+    const event = {
+      id: "turn:old",
+      turnId: "old",
+      at: NOW,
+      source: "Worker",
+      action: "Agent turn",
+    };
+    const insert = (n: number, payload: unknown, project = false) => sql`
+      INSERT INTO orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+      VALUES (${String(n)},${project ? "project" : "thread"},${project ? PROJECT : COORDINATOR},${n},
+      ${project ? "project.status-updated" : "thread.meta-updated"},${NOW},'system',${JSON.stringify(payload)},'{}')`;
+    yield* insert(1, { quietThread: { answerReceipts: [receipt], activity: [event] } });
+    yield* insert(2, { quietThread: { answerReceipts: [{ ...receipt, stage: "confirmed" }] } });
+    for (let n = 3; n < 36; n++) yield* insert(n, { quietThread: { activity: [] } });
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('overflow',${COORDINATOR},'user','yes',0,${NOW},${NOW}),('other','another','user','yes',0,${NOW},${NOW})`;
+    for (const [n, id] of ["overflow", "other"].entries())
+      yield* insert(
+        n + 36,
+        {
+          statusId: "batch",
+          status: {
+            id: "batch",
+            title: "Batch",
+            state: "needs-you",
+            summary: "Choose",
+            updatedAt: NOW,
+            decision: {
+              question: "Go?",
+              recommendation: "Yes",
+              answerMessageId: id,
+              answeredAt: NOW,
+              openedAt: NOW,
+              confirmedAt: NOW,
+            },
+          },
+        },
+        true,
+      );
+    const read = sql`SELECT * FROM orchestration_events ORDER BY sequence`;
+    const original = yield* read;
+    for (let pass = 0; pass < 2; pass++) {
+      const store = new QuietStore(db);
+      yield* recoverQuietEvidence(sql, store, COORDINATOR, PROJECT);
+      expect(store.activity(COORDINATOR, 0, 10)).toEqual([event]);
+      expect(
+        db
+          .prepare(
+            "SELECT message,json_extract(data,'$.stage') AS stage FROM quiet_answers ORDER BY message",
+          )
+          .all(),
+      ).toEqual([
+        { message: "early", stage: "confirmed" },
+        { message: "overflow", stage: "confirmed" },
+      ]);
+    }
+    expect(yield* read).toEqual(original);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(SqlitePersistenceMemory),
+    Effect.provide(NodeServices.layer),
+  ),
 );

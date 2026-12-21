@@ -1,6 +1,7 @@
 import { assistantUpdateState, quietUpdates, insertQuietUpdates } from "./quietUpdates";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  quietReceiptLabel,
   MessageId,
   TurnId,
   ThreadId,
@@ -739,4 +740,28 @@ it("merges earlier answer and turn evidence once and respects a durable direct s
   expect(tailOf(view).map((e) => e.id)).toContain("quiet:event:answer:answer");
   expect(tailOf(view).map((e) => e.id)).toContain("quiet:message:old");
   expect(quietTimeline(current, [answer, { ...old, quiet: false }], []).messages).toHaveLength(2);
+});
+
+it("shows Retry for the current failed answer only while its receipt is live", () => {
+  const receipt = {
+    messageId: "answer",
+    projectId: "p",
+    coordinatorThreadId: "c",
+    statusId: "row",
+    version: at,
+    answeredAt: at,
+    stage: "failed" as const,
+    retryable: true,
+  };
+  const answer = {
+    ...message("answer", "user", "direct"),
+    turnId: null,
+    quietEvidence: { answers: [receipt] },
+  };
+  const retry = (quietThread: QuietThreadState) => {
+    const current = quietState("coordinator", quietThread, quietThread, [answer]);
+    return quietReceiptLabel(current?.answerReceipts, "answer")?.retryable;
+  };
+  expect(retry(state)).toBe(false);
+  expect(retry({ ...state, answerReceipts: [receipt] })).toBe(true);
 });

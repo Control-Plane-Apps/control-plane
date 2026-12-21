@@ -415,6 +415,19 @@ it.effect("restores only the requested page's evidence after the live window rol
       stage: "confirmed" as const,
     }));
     engine.sync("c", { activity, answerReceipts });
+    const failed = {
+      ...answerReceipts[0]!,
+      messageId: "failed",
+      stage: "failed" as const,
+      retryable: true,
+    };
+    engine.sync("c", { answerReceipts: [failed, ...answerReceipts] });
+    const archived = readQuietPage(file, "c", [
+      { messageId: "failed", role: "user", turnId: null },
+    ]);
+    const copy = archived.get("failed")?.answers?.[0];
+    expect(copy?.stage).toBe("failed");
+    expect(copy?.retryable).toBeUndefined();
     db.close();
     const state = start(file).read("c")!;
     expect(state.activity).toHaveLength(200);
@@ -444,3 +457,35 @@ it.effect("restores only the requested page's evidence after the live window rol
     db.close();
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it("backfills an equal-revision 139 sidecar before the live receipts roll off", () => {
+  const engine = start();
+  const old = {
+    projectId: "p",
+    coordinatorThreadId: "c",
+    statusId: "row",
+    messageId: "old",
+    version: iso(0),
+    answeredAt: iso(0),
+    stage: "confirmed" as const,
+  };
+  engine.sync("c", { items: [item("risk")], answerReceipts: [old] });
+  const live = { ...old, messageId: "live", stage: "queued" as const };
+  const state = engine.sync("c", { answerReceipts: [live] });
+  db.exec("DROP TABLE quiet_answers; DROP TABLE quiet_evidence_recovered");
+  const projected = {
+    ...state,
+    receiptRevision: 3,
+    answerReceipts: [{ ...live, stage: "delivered" as const }],
+  };
+  for (let i = 0; i < 2; i++) {
+    const restarted = new QuietThreadEngine(db);
+    restarted.reconcile("c", projected, false);
+    restarted.sync("c", { answerReceipts: [] });
+    const rows = db.prepare("SELECT data FROM quiet_answers ORDER BY message").all();
+    expect(rows.map((row) => JSON.parse(String(row.data)))).toEqual([
+      projected.answerReceipts[0],
+      old,
+    ]);
+  }
+});

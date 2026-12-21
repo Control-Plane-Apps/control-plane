@@ -5,6 +5,7 @@ import {
   quietStopList,
   EnvironmentId,
   EventId,
+  quietReceiptLabel,
   MessageId,
   ProjectId,
   ThreadId,
@@ -792,4 +793,29 @@ it("restores an older answer and classified reply after the last 200 events", ()
     quietConversation({ ...detail, messages: [answer, { ...old, quiet: false }] }, current)
       .messages,
   ).toHaveLength(2);
+});
+
+it("shows Retry for the current failed answer only while its receipt is live", () => {
+  const receipt = {
+    messageId: "answer",
+    projectId: "p",
+    coordinatorThreadId: "c",
+    statusId: "row",
+    version: at,
+    answeredAt: at,
+    stage: "failed" as const,
+    retryable: true,
+  };
+  const answer = {
+    ...message("answer", "user"),
+    turnId: null,
+    quietEvidence: { answers: [receipt] },
+  };
+  const retry = (quietThread: QuietThreadState) => {
+    const detail = { id: ThreadId.make("c"), quietThread, messages: [answer] };
+    const current = quietStateFor("c", detail, detail);
+    return quietReceiptLabel(current?.answerReceipts, "answer")?.retryable;
+  };
+  expect(retry(state)).toBe(false);
+  expect(retry({ ...state, answerReceipts: [receipt] })).toBe(true);
 });

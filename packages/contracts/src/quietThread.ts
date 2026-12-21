@@ -241,10 +241,19 @@ export function quietPageState(
   state: QuietThreadState,
   messages: readonly QuietMessage[],
 ): QuietThreadState {
-  if (!messages.some((m) => m.quietEvidence)) return state;
+  const latest = messages.findLast((m) => m.role === "user" && m.source?.kind !== "agent");
+  const retryId = latest?.turnId == null ? latest?.id : undefined;
+  if (
+    !messages.some((m) => m.quietEvidence) &&
+    !state.answerReceipts?.some((r) => r.retryable && r.messageId !== retryId)
+  )
+    return state;
   const events = new Map(state.activity.map((event) => [event.id, event]));
   const key = (r: QuietAnswerReceipt) => JSON.stringify([r.messageId, r.statusId, r.version]);
-  const answers = new Map((state.answerReceipts ?? []).map((r) => [key(r), r]));
+  const answers = new Map<string, QuietAnswerReceipt>();
+  for (const r of state.answerReceipts ?? []) {
+    answers.set(key(r), r.retryable && r.messageId !== retryId ? { ...r, retryable: false } : r);
+  }
   for (const message of messages) {
     const evidence = message.quietEvidence;
     const event = evidence?.activity;
@@ -257,7 +266,8 @@ export function quietPageState(
     }
     for (const answer of evidence?.answers ?? []) {
       if (answer.messageId === message.id && !answers.has(key(answer)))
-        answers.set(key(answer), answer);
+        // Archived evidence can explain a failure, but cannot authorize a replay.
+        answers.set(key(answer), answer.retryable ? { ...answer, retryable: false } : answer);
     }
   }
   return {
