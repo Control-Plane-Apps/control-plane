@@ -30,6 +30,15 @@ export function quietActivityLabel(
 }
 
 export const QuietSummaryItem = Schema.Struct({
+  /** Exact source rows represented by each bullet, in publication order. */
+  pulseSources: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        statusId: Schema.String,
+      }),
+    ),
+  ),
   id: Schema.String,
   projectId: Schema.String,
   environmentId: Schema.optionalKey(Schema.String),

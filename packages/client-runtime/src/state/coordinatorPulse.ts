@@ -14,25 +14,41 @@ function publishedLine(text: string) {
   return /[.!?]$/.test(line) ? line : line + ".";
 }
 
+function separate(item: QuietSummaryItem) {
+  return (
+    isCoordinatorPulse(item) ||
+    item.url ||
+    item.waitingOn ||
+    item.answerMessageId ||
+    (item.environmentId && item.coordinatorThreadId) ||
+    item.id.startsWith("handoff:") ||
+    item.id.startsWith("checkpoint:") ||
+    ["your-move", "waiting", "queued", "needs-input"].includes(item.kind)
+  );
+}
+
 export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
   const covered = new Set<QuietSummaryItem>();
   let previous = new Set<string>();
   for (const revision of [...revisions].sort((a, b) => a.revision - b.revision)) {
     const pulse = revision.items.find(isCoordinatorPulse);
-    const lines = new Set(pulse && visibleProgress(pulse) ? progressBullets(pulse.text) : []);
+    const published = pulse && visibleProgress(pulse) ? pulse : undefined;
+    // Legacy pulses have no source identifiers. Only fold unambiguous matches.
+    const lines = new Set(
+      published && !published.pulseSources ? progressBullets(published.text) : [],
+    );
+    const ambiguous = new Set<string>();
+    const seen = new Set<string>();
+    if (lines.size)
+      for (const source of revision.items) {
+        if (separate(source)) continue;
+        const line = publishedLine(source.text);
+        if (seen.has(line)) ambiguous.add(line);
+        seen.add(line);
+      }
     const current = new Set<string>();
     for (const item of revision.items) {
-      if (
-        isCoordinatorPulse(item) ||
-        item.url ||
-        item.waitingOn ||
-        item.answerMessageId ||
-        (item.environmentId && item.coordinatorThreadId) ||
-        item.id.startsWith("handoff:") ||
-        item.id.startsWith("checkpoint:") ||
-        ["your-move", "waiting", "queued", "needs-input"].includes(item.kind)
-      )
-        continue;
+      if (separate(item)) continue;
       const key = JSON.stringify([
         item.projectId,
         item.id,
@@ -43,7 +59,12 @@ export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
       ]);
       if (
         previous.has(key) ||
-        (pulse?.projectId === item.projectId && lines.has(publishedLine(item.text)))
+        (published?.projectId === item.projectId &&
+          (published.pulseSources
+            ? published.pulseSources.some(
+                (source) => source.id === item.id && source.statusId === item.statusId,
+              )
+            : lines.has(publishedLine(item.text)) && !ambiguous.has(publishedLine(item.text))))
       ) {
         covered.add(item);
         current.add(key);

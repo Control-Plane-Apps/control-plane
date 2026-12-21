@@ -269,11 +269,12 @@ it("coalesces changing objectives in one chronological pulse without replaying o
   expect(snapshot.activity[0]).toMatchObject({
     at: iso(now),
     id: "pulse:c:1",
-    result: "• 2 of 5 steps done. Next: Step 3.",
+    result:
+      "• Workstream 1 · 2 of 5 steps done. Next: Step 3.\n• Workstream 2 · 2 of 5 steps done. Next: Step 3.",
   });
   expect(snapshot.items[0]).toMatchObject({
     id: "agent:pulse",
-    text: "• 2 of 5 steps done. Next: Step 3.",
+    text: "• Workstream 1 · 2 of 5 steps done. Next: Step 3.\n• Workstream 2 · 2 of 5 steps done. Next: Step 3.",
   });
   db.close();
   engine = start();
@@ -724,4 +725,23 @@ it("keeps complete bullets within the quote limit and fits later short workstrea
   expect(normalizeQuoteReplyText(text)).toBe(text);
   expect(text.split("\n")).toEqual(rows.filter((_, i) => i !== 7).map((r) => "• " + r.text));
   expect(pulse?.activity.result).toBe(text);
+  expect(pulse?.item.pulseSources?.map((s) => s.id)).toEqual(
+    rows.filter((_, i) => i !== 7).map((r) => r.id),
+  );
+});
+
+it("retains distinct board identities when actions match", () => {
+  const changes = ["build", "review"].map((statusId) => ({
+    id: "row-" + statusId,
+    projectId: "p",
+    statusId,
+    kind: "review",
+    text: "Check signatures next.",
+    updatedAt: iso(now),
+  }));
+  const pulse = coordinatorPulse("c", 1, iso(now), changes, [])!;
+  expect(pulse.item.text).toBe(
+    "• build · Check signatures next.\n• review · Check signatures next.",
+  );
+  expect(pulse.item.pulseSources).toEqual(changes.map(({ id, statusId }) => ({ id, statusId })));
 });
