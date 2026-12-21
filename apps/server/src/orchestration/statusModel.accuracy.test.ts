@@ -562,3 +562,77 @@ describe("subjects and current activity", () => {
     ).toBe("queued");
   });
 });
+
+describe("ordered evidence within one report", () => {
+  const active = { ...done, statusKind: "in-progress" as const };
+  const waiting = { ...done, statusKind: "waiting" as const };
+  it("requires a deliverable subject before carrying a predicate or pronoun forward", () => {
+    for (const subject of ["retest", "rerun", "check", "test", "verification", "smoke test"]) {
+      for (const claim of [
+        "It shipped.",
+        "It was merged.",
+        "It is in the build. Work is complete.",
+        "The build includes it. Work is complete.",
+      ]) {
+        const text = "Calendar links " + subject + " passed. " + claim;
+        for (const proposals of [[], [active], [done]]) {
+          expect(validatedChanges([row], [report(text)], proposals), text).toEqual([]);
+        }
+      }
+    }
+    for (const claim of ["It shipped.", "It was merged."]) {
+      const text = "Calendar links passed checks. " + claim;
+      expect(validatedChanges([row], [report(text)], [active])[0]?.update).toContain(
+        claim.includes("merged") ? "was merged" : "was released",
+      );
+    }
+  });
+  it("does not finish while checks are still underway", () => {
+    for (const state of [
+      "Tests are still running.",
+      "Verification continues.",
+      "The rerun is in progress.",
+    ]) {
+      const text = build.text + " " + state;
+      for (const proposals of [[], [done]])
+        expect(validatedChanges([row], [report(text)], proposals)).toEqual([]);
+      expect(validatedChanges([row], [report(text)], [active])[0]?.outcomes?.[1]?.complete).toBe(
+        false,
+      );
+    }
+  });
+  it("uses the latest check result independently of a separate dependency", () => {
+    const hold = (text: string) => validatedChanges([row], [report(text)], [waiting]);
+    for (const text of [
+      "Calendar links isn’t blocked by review.",
+      "Calendar links aren't waiting for approval.",
+      "Calendar links might be blocked by review.",
+      "Calendar links was blocked by review but is no longer blocked.",
+      "Checks failed. The rerun passed.",
+      "Verification failed. The rerun was successful.",
+      "Checks failed. The rerun may have succeeded.",
+      "Tests failed. The rerun is still running.",
+      "Calendar links failed verification but the retest succeeded.",
+    ])
+      expect(hold(text), text).toEqual([]);
+    expect(hold("Checks passed. The rerun failed.")[0]?.statusKind).toBe("waiting");
+    const [held] = hold("Checks failed. The rerun passed. Packaging is blocked by review.");
+    expect(held?.waitingOn).toBe("review");
+    expect(held?.outcomes?.[1]?.complete).toBe(true);
+  });
+  it("keeps ordinary progress without claiming a check passed", () => {
+    for (const text of [
+      "Calendar links tests are running.",
+      "Calendar links verification is underway.",
+      "We are investigating Calendar links.",
+      "I’m reviewing Calendar links.",
+      "We’re checking Calendar links.",
+      "I’m working on Calendar links.",
+      "Calendar links are in progress.",
+    ]) {
+      const [progress] = validatedChanges([row], [report(text)], [active]);
+      expect(progress?.statusKind, text).toBe("in-progress");
+      expect(progress?.outcomes?.[1]?.complete).not.toBe(true);
+    }
+  });
+});

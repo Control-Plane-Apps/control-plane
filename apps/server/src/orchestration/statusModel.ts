@@ -429,10 +429,32 @@ function scopedReport(row: ProjectStatus, body: string) {
     : body;
 }
 
-function failedVerification(text: string) {
-  return /\b(?:(?:test(?:s|ing)?|checks?|verification|re-?runs?|retests?) (?:has |have |still )?(?:failed|failing|did not pass)\b|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest)\b)/i.test(
-    text,
-  );
+function normalizedReport(body: string) {
+  return body
+    .replace(/\bI['’]m\b/gi, "I am")
+    .replace(/\bWe['’]re\b/gi, "We are")
+    .replace(/\bcan['’]t\b/gi, "cannot")
+    .replace(/n['’]t\b/gi, " not");
+}
+
+function currentBlocker(body: string) {
+  let blocker: string | undefined;
+  for (const clause of body.split(/[.!;]\s+|,? (?:and|but) |, /i)) {
+    if (/\b(?:unblocked|resolved|resumed|cleared|lifted)\b/i.test(clause)) blocker = undefined;
+    if (
+      !/\b(?:blocked|blocks|waiting (?:for|on)|cannot proceed|impossible until|stalled)\b/i.test(
+        clause,
+      )
+    )
+      continue;
+    blocker =
+      /\b(?:not|never|no longer|previous|earlier|older|might|may|could|would|if|will|was previously)\b|\?/i.test(
+        clause,
+      )
+        ? undefined
+        : clause;
+  }
+  return blocker;
 }
 
 // Bind predicates to their subject. In "tests passed and were merged" the
@@ -448,34 +470,49 @@ function observations(row: ProjectStatus, body: string) {
   const invalid = new Set<Milestone>();
   let uncertain = false;
   let subject = false;
-  // A pronoun may refer back to the feature only while it remains the
-  // established referent. Naming a test belonging to it changes that referent.
   let featureReferent = false;
+  let verification: "running" | "passed" | "failed" | undefined;
   for (const sentence of text.split(/[.!;]\s+/)) {
-    // An omitted subject in a new sentence may continue a named feature,
-    // but never a test suite or another explicit subject.
     for (const part of sentence.split(/,? (?:and|but) |, /)) {
       const clause = part.trim().replace(/[.!]$/, "");
       const explicit = /^(?:@row|it|the (?:feature|change))(?::? |$)/.test(clause);
       const predicate = clause.replace(/^(?:@row|it|the (?:feature|change)):? /, "");
-      const checks = /^(?:all |every |the )?(?:test[s]?|check[s]?|verification|testing)\b/.test(
-        predicate,
-      );
-      if (explicit) {
-        if (!clause.startsWith("it ")) featureReferent = true;
-        subject = featureReferent;
-      }
-      if (checks) {
-        subject = false;
-        if (explicit || /^(?:the )?(?:test|check|rerun)\b/.test(predicate)) featureReferent = false;
+      // Establish a referent only after matching a deliverable predicate.
+      // A title can be a modifier ("@row retest"), even at the start.
+      if (explicit) subject = clause.startsWith("it ") ? featureReferent : named;
+      const passedByWork =
+        /^(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun)$/.test(
+          predicate,
+        );
+      const passedByCheck =
+        /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
+          predicate,
+        );
+      if (passedByWork || passedByCheck) {
+        subject = subject && passedByWork;
+        // A standalone aggregate result can accompany an already proven
+        // feature statement. It cannot introduce the feature as a subject.
+        if (
+          passedByWork ||
+          explicit ||
+          !/^(?:(?:all |the )?(?:tests|checks)|verification) /.test(clause)
+        ) {
+          featureReferent = subject;
+        }
+        verification = "passed";
+        invalid.delete("tested");
+        facts.add("tested");
+        continue;
       }
       if (
-        /^(?:(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:have |still )?(?:pass(?:ed)?|succeeded|came back green)|(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun))$/.test(
+        /^(?:the )?(?:tests?|checks?|verification|testing|re-?runs?|retests?) (?:(?:is|are) )?(?:still )?(?:running|under ?way|in progress|continues?)$/.test(
           predicate,
         )
       ) {
-        invalid.delete("tested");
-        facts.add("tested");
+        verification = "running";
+        facts.delete("tested");
+        facts.delete("complete");
+        subject = featureReferent = false;
         continue;
       }
       if (
@@ -497,14 +534,17 @@ function observations(row: ProjectStatus, body: string) {
           predicate,
         )
       ) {
+        featureReferent = true;
         facts.add("built");
         continue;
       }
       if (named && subject && milestones.merged.test(predicate)) {
+        featureReferent = true;
         facts.add("merged");
         continue;
       }
       if (named && subject && milestones.deployed.test(predicate)) {
+        featureReferent = true;
         facts.add("deployed");
         continue;
       }
@@ -514,6 +554,7 @@ function observations(row: ProjectStatus, body: string) {
         (milestones.released.test(predicate) ||
           /^(?:went live(?: this morning)?|is now live)$/.test(predicate))
       ) {
+        featureReferent = true;
         facts.add("released");
         continue;
       }
@@ -526,7 +567,7 @@ function observations(row: ProjectStatus, body: string) {
           (explicit && subject && /^(?:is|are) (?:complete|finished|done)$/.test(predicate)))
       ) {
         facts.add("complete");
-        if (clause.includes("@row")) featureReferent = true;
+        featureReferent = true;
         subject = false;
         continue;
       }
@@ -535,6 +576,7 @@ function observations(row: ProjectStatus, body: string) {
           predicate,
         )
       ) {
+        featureReferent = false;
         facts.add("packaging");
         subject = false;
         continue;
@@ -543,10 +585,26 @@ function observations(row: ProjectStatus, body: string) {
         /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
           predicate,
         ) ||
-        failedVerification(predicate)
+        /^(?:(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|is|are) )?(?:failed|failing|did not pass)|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest))(?: again)?$/.test(
+          predicate,
+        )
       ) {
         facts.delete("tested");
         invalid.add("tested");
+        facts.delete("complete");
+        verification = "failed";
+        subject = featureReferent = false;
+        continue;
+      }
+      // An ambiguous later check cannot substantiate either a prior failure
+      // or prior success as the current result.
+      if (
+        /^(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)\b/.test(
+          predicate,
+        )
+      ) {
+        verification = undefined;
+        facts.delete("tested");
       }
       if (
         /^(?:(?:was |is )?(?:removed|pulled|omitted) from the build(?: for repackaging)?|the build no longer contains (?:it|@row|the change))$/.test(
@@ -555,15 +613,16 @@ function observations(row: ProjectStatus, body: string) {
       )
         invalid.add("built");
       if (
-        !/^(?:the [a-z -]+ arrived|disregard (?:that|the) (?:old |previous )?failure|correction|tests are still running|verification continues)$/.test(
+        !/^(?:the [a-z -]+ arrived|disregard (?:that|the) (?:old |previous )?failure|correction)$/.test(
           clause,
         )
       )
         uncertain = true;
-      subject = false;
+      subject = featureReferent = false;
     }
   }
-  return { facts, invalid, uncertain };
+  if (verification === "running" || invalid.has("tested")) facts.delete("complete");
+  return { facts, invalid, uncertain, verification };
 }
 function milestoneChange(
   row: ProjectStatus,
@@ -624,6 +683,7 @@ function activeChange(
   row: ProjectStatus,
   body: string,
   proposal: StatusChange,
+  evidence: ReturnType<typeof observations>,
 ): StatusChange | undefined {
   const base = { id: row.id, title: row.title };
   const scoped = scopedReport(row, body);
@@ -709,28 +769,25 @@ function activeChange(
         : "Work has resumed.";
     return { ...base, statusKind: "in-progress", summary, update: summary };
   }
-  if (
-    proposal.statusKind === "waiting" &&
-    !/\b(?:not|never|no longer|unblocked|resolved|previous|earlier|older|resumed)\b|\?/i.test(body)
-  ) {
+  if (proposal.statusKind === "waiting") {
+    const blocker = currentBlocker(body);
     // Extract the dependency from the report rather than copying a proposed
     // waitingOn field that could describe a different task or a release.
-    const missing = /\bmissing ([\p{L} -]{1,36}) blocks?\b/iu.exec(body)?.[1];
+    const missing = /\bmissing ([\p{L} -]{1,36}) blocks?\b/iu.exec(blocker ?? "")?.[1];
     const dependency =
       /\b(?:blocked (by|on|until)|waiting (on|for)|(?:cannot proceed|impossible) (until)) ([\p{L} -]{1,44})(?:[.!]|$)/iu.exec(
-        body,
+        blocker ?? "",
       );
     const needed = /\bmust (?:supply|provide|send) ([\p{L} -]{1,44}?)(?: before |[.!]|$)/iu.exec(
       body,
     )?.[1];
-    const subject = dependency?.[4] ?? needed;
+    const subject = dependency?.[4] ?? (blocker ? needed : undefined);
     const failed =
-      failedVerification(scoped) ||
+      evidence.verification === "failed" ||
       /^(?:(?:the )?(?:checks|tests|build|deployment|packaging) failed|failed to start|error|interrupted|stopped|open failed|lost failed)[.!]?$/i.test(
         scoped,
       );
-    const blocked = /\b(?:blocked|blocks|cannot proceed|impossible until|stalled)\b/i.test(body);
-    if (!missing && !dependency && !failed && !blocked) return;
+    if (!failed && !blocker) return;
     const summary = missing
       ? "Missing " + missing + "."
       : failed
@@ -749,10 +806,17 @@ function activeChange(
     };
   }
   if (proposal.statusKind !== "in-progress") return;
+  if (evidence.verification === "running" && !evidence.uncertain) {
+    const summary = "Verification is underway.";
+    return { ...base, statusKind: "in-progress", summary, update: summary };
+  }
   // Retain an ordinary, source-backed activity report even when it
   // carries no milestone or outcome change.
+  if (scoped !== body && /^(?:is|are) (?:under ?way|in progress)[.!]?$/i.test(scoped)) {
+    return { ...base, statusKind: "in-progress", summary: "Work is underway.", update: body };
+  }
   const action =
-    /^(?:(?:we|i|the team) (?:have |has )?(?:started|began|continued|are|am|is) )(reviewing|testing|checking|implementing|packaging|designing|investigating) (.+?)[.!]?$/i.exec(
+    /^(?:(?:we|i|the team) (?:have |has )?(?:started|began|continued|are|am|is) )(reviewing|testing|checking|implementing|packaging|designing|investigating|working on) (.+?)[.!]?$/i.exec(
       body,
     );
   const underway =
@@ -763,9 +827,12 @@ function activeChange(
     (action && action[2]?.toLowerCase() === row.title.toLowerCase()) ||
     (underway && scoped !== body)
   ) {
-    const summary = action
-      ? action[1]!.slice(0, 1).toUpperCase() + action[1]!.slice(1) + " is underway."
-      : "The change is under " + underway![1] + ".";
+    const summary =
+      action?.[1]?.toLowerCase() === "working on"
+        ? "Work is underway."
+        : action
+          ? action[1]!.slice(0, 1).toUpperCase() + action[1]!.slice(1) + " is underway."
+          : "The change is under " + underway![1] + ".";
     return {
       ...base,
       statusKind: "in-progress",
@@ -821,14 +888,20 @@ export function validatedChanges(
       !(timestamp(evidence.at) > timestamp(row.updatedAt))
     )
       continue;
-    const body = reportBody(evidence);
+    const body = normalizedReport(reportBody(evidence));
     const proposal = proposed.find((p) => p.id === row.id);
-    const { facts, invalid, uncertain } = observations(row, body);
+    const observed = observations(row, body);
+    const { facts, invalid, uncertain } = observed;
     let change: StatusChange | undefined;
-    if (!uncertain && facts.size && !(facts.has("packaging") && facts.has("complete")))
+    if (
+      !uncertain &&
+      !invalid.size &&
+      facts.size &&
+      !(facts.has("packaging") && facts.has("complete"))
+    )
       change = milestoneChange(row, facts, proposal);
     if (!change && proposal) {
-      change = activeChange(row, body, proposal);
+      change = activeChange(row, body, proposal, observed);
       if (change && row.outcomes && !change.outcomes) {
         // A later packaging blocker does not undo an earlier successful test.
         const ordered = events
@@ -844,10 +917,11 @@ export function validatedChanges(
           .sort((a, b) => timestamp(a.at) - timestamp(b.at));
         let tested: boolean | undefined;
         for (const e of ordered) {
-          const seen = observations(row, reportBody(e));
+          const seen = observations(row, normalizedReport(reportBody(e)));
           if (
             seen.invalid.has("tested") ||
-            /\b(?:reopen\w*|reverted|rolled back|correction|failed|invalidated)\b/i.test(e.text)
+            seen.verification === "running" ||
+            /\b(?:reopen\w*|reverted|rolled back|correction|invalidated)\b/i.test(e.text)
           )
             tested = seen.invalid.has("tested") ? false : undefined;
           else if (!seen.uncertain && seen.facts.has("tested")) tested = true;
@@ -858,6 +932,7 @@ export function validatedChanges(
             : "The change is out of the build.";
           change = { ...change, update: change.summary + " " + reason };
         }
+        if (observed.verification === "running") tested = undefined;
         if (tested === false && !facts.has("tested")) invalid.add("tested");
         if (invalid.size || tested || facts.has("tested"))
           change = {
