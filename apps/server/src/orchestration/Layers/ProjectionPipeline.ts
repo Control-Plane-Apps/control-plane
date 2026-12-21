@@ -1479,13 +1479,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               String(pending.value.messageId) !== extractActivityRequestId(activity.payload)
             )
               return;
-            const session = yield* projectionThreadSessionRepository.getByThreadId({ threadId });
-            if (
-              Option.isNone(session) ||
-              session.value.status !== "running" ||
-              session.value.activeTurnId !== activity.turnId
-            )
-              return;
+            // Sessions replay ahead of turns. Read the last session transition
+            // before this receipt, including restored history, never a later turn.
+            const [session] = yield* sql<{ status: string | null; activeTurnId: string | null }>`
+              SELECT json_extract(body,'$.session.status') AS status,
+                json_extract(body,'$.session.activeTurnId') AS "activeTurnId"
+              FROM (
+                SELECT CASE WHEN event_type='thread.history-restored'
+                  THEN json_extract(payload_json,'$.event.payload') ELSE payload_json END AS body
+                FROM orchestration_events
+                WHERE aggregate_kind='thread' AND stream_id=${threadId} AND sequence<${event.sequence}
+                  AND (event_type IN ('thread.created','thread.session-set')
+                    OR (event_type='thread.history-restored' AND json_extract(payload_json,'$.event.type')
+                      IN ('thread.created','thread.session-set')))
+                ORDER BY sequence DESC LIMIT 1
+              )`.pipe(
+              Effect.mapError(toPersistenceSqlError("ProjectionPipeline.steerSession:query")),
+            );
+            if (session?.status !== "running" || session.activeTurnId !== activity.turnId) return;
             const message = yield* projectionThreadMessageRepository.getByMessageId({
               messageId: pending.value.messageId,
             });

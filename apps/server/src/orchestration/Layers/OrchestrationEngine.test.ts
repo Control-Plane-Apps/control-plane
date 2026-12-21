@@ -1367,6 +1367,8 @@ describe("OrchestrationEngine", () => {
     "unrelated turn",
     "ambiguous start",
     "accepted steer",
+    "rebuild accepted steer",
+    "legacy rebuild accepted steer",
     "accepted steer then Stop",
     "legacy accepted steer",
     "legacy accepted steer then Stop",
@@ -1620,7 +1622,7 @@ describe("OrchestrationEngine", () => {
           : ["second"];
       expect(sends).toEqual(expected);
       expect(preparations).toEqual(expected);
-      await recover("resumed-second");
+      if (!scenario.includes("rebuild")) await recover("resumed-second");
       expect(sends).toEqual(expected);
       if (scenario.includes("steer")) {
         const accepted = scenario.includes("accepted steer");
@@ -1640,6 +1642,40 @@ describe("OrchestrationEngine", () => {
         if (scenario.endsWith("then Stop")) expect(current.session?.status).toBe("stopped");
         if (!accepted) expect(current.session?.activeTurnId).toBe("resumed-second");
         expect(current.messages.filter((m) => m.id === "steer")).toHaveLength(1);
+        // Rebuild only turns. The sessions projector already points at the
+        // continuation, not the turn that received the historical steer.
+        if (scenario.includes("rebuild")) {
+          await session("continued-again", asTurnId("resumed-resumed-second"));
+        }
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM projection_turns`;
+            yield* sql`DELETE FROM projection_state WHERE projector='projection.thread-turns'`;
+          }),
+        );
+        await system.dispose();
+        system = await createOrchestrationSystem(db);
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            expect(
+              yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id='resumed-second'`,
+            ).toEqual([{ pending_message_id: null }]);
+            if (scenario.includes("rebuild")) {
+              expect(
+                yield* sql`SELECT pending_message_id FROM projection_turns
+              WHERE thread_id=${threadId} AND turn_id='resumed-resumed-second'`,
+              ).toEqual([{ pending_message_id: null }]);
+            }
+            expect(
+              yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`,
+            ).toEqual(pending);
+          }),
+        );
+        expect(sends).toEqual(expected);
       }
     } finally {
       await system.dispose();
