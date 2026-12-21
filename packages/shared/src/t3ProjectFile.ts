@@ -26,7 +26,7 @@ type ConfigResult = ConfigRead | "unreadable" | null;
 // retain a previous value, so classify the failure before using cached data.
 export function projectConfigRead(data: ConfigRead | null, error: unknown): ConfigResult {
   if (error == null) return data ?? "unreadable";
-  if (error instanceof ProjectReadFileError) {
+  if (Schema.is(ProjectReadFileError)(error)) {
     if (error.targetMissing !== undefined) return error.targetMissing ? null : "unreadable";
     // Older servers serialize the native error as a nested Defect without its code.
     const native = error.cause instanceof Error ? error.cause.cause : null;

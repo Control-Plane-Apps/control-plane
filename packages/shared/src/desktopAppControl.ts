@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - local desktop and CLI socket identity.
-import * as NodeFS from "node:fs";
+import { desktopHomeIdentity } from "./homeMigration.ts";
 import * as NodePath from "node:path";
 import { sha256 } from "@noble/hashes/sha2";
 
@@ -26,12 +26,9 @@ export function resolveDesktopAppControlAddress(input: {
   readonly userId: number | undefined;
   readonly joinPath: (...segments: readonly string[]) => string;
 }): DesktopAppControlAddress {
-  // The CLI can arrive before userdata exists. Resolve the home in that case.
-  const parent = NodePath.dirname(input.stateDir);
-  const identity = NodeFS.lstatSync(input.stateDir, { throwIfNoEntry: false })
-    ? NodeFS.realpathSync(input.stateDir)
-    : NodeFS.lstatSync(parent, { throwIfNoEntry: false })
-      ? NodePath.join(NodeFS.realpathSync(parent), NodePath.basename(input.stateDir))
+  const identity =
+    NodePath.basename(input.stateDir) === "userdata"
+      ? NodePath.join(desktopHomeIdentity(NodePath.dirname(input.stateDir)), "userdata")
       : input.stateDir;
   const stateHash = shortHash(identity);
   if (input.platform === "win32") {

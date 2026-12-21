@@ -77,6 +77,8 @@ export type RuntimeOption = (typeof options)[number];
 type Environment = Record<string, string | undefined>;
 
 const runtimeNames = new Set([
+  "CP_HOME",
+  "CPLANE_HOME",
   ...options.map((key) => `CP_${key}`),
   "CP_SERVICE_LAUNCHER_CONTEXT",
   "T3_SERVICE_LAUNCHER_CONTEXT",

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - isolated bootstrap fixtures and concurrent Node processes.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -142,6 +143,25 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
         "new+old+previous",
       );
       assert.equal(NodeFS.realpathSync(f.at(".cp")), physical);
+    });
+  }
+  for (const fresh of [false, true]) {
+    it(`preserves the old desktop socket for a ${fresh ? "fresh" : "migrated"} home`, () => {
+      using f = fixture();
+      if (!fresh) f.own(".t3");
+      f.prepare();
+      const legacy = f.at(fresh ? ".t3" : ".cplane", "userdata");
+      const hash = NodeCrypto.createHash("sha256").update(legacy).digest("hex").slice(0, 24);
+      for (const name of [".cp", ".cplane", ".t3"]) {
+        const { address } = resolveDesktopAppControlAddress({
+          stateDir: f.at(name, "userdata"),
+          platform: "linux",
+          tempDir: f.at(),
+          userId: 123,
+          joinPath: NodePath.join,
+        });
+        assert.equal(address, f.at("t3code-123", `${hash}.sock`));
+      }
     });
   }
   it("shares IPC and exclusive locks with an old writer after an interrupted first link", () => {

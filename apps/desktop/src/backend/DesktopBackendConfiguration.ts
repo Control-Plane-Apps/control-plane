@@ -542,6 +542,10 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       env: {
         ...runtimeChildPatch(process.env),
         ...backendChildEnvPatch(),
+        // The packaged child starts in a different cwd. Bootstrap owns the resolved home.
+        CP_HOME: undefined,
+        CPLANE_HOME: undefined,
+        T3CODE_HOME: undefined,
         ELECTRON_RUN_AS_NODE: "1",
         // Same libuv pool size as the service launcher gives the server, which
         // drops it from its own env (see apps/server/src/threadPoolEnv.ts).

@@ -438,6 +438,7 @@ export class Launcher {
   async #startTrial(pending: PendingServiceUpdate, recovering = false): Promise<void> {
     // The previous child is dead here, so all three SQLite files are quiescent.
     try {
+      verifyServiceDatabasePath(this.#baseDir, pending.dbPath);
       if (!recovering) await backupDatabaseOnce(this.#baseDir, pending);
       await verifyTrial(databaseBackupDir(this.#baseDir, pending.id), pending);
     } catch {
@@ -560,8 +561,10 @@ export class Launcher {
       await reject("Remote updates must select a newer server version.");
       return;
     }
-    if (!NodePath.isAbsolute(message.dbPath)) {
-      await reject("The requested database path is not absolute.");
+    try {
+      verifyServiceDatabasePath(this.#baseDir, message.dbPath);
+    } catch {
+      await reject("The requested database does not belong to this service.");
       return;
     }
     const [previous, target] = await Promise.all([

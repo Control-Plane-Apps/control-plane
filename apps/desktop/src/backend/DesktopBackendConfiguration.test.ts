@@ -244,6 +244,10 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(first.bootstrap.port, 4888);
         assert.equal(first.bootstrap.host, "0.0.0.0");
         assert.equal(first.bootstrap.t3Home, environment.baseDir);
+        for (const key of ["CP_HOME", "CPLANE_HOME", "T3CODE_HOME"]) {
+          assert.isTrue(Object.hasOwn(first.env, key));
+          assert.isUndefined(first.env[key]);
+        }
         assert.equal(first.bootstrap.tailscaleServeEnabled, true);
         assert.equal(first.bootstrap.tailscaleServePort, 8443);
         assert.match(first.bootstrap.desktopBootstrapToken, /^[0-9a-f]{48}$/i);

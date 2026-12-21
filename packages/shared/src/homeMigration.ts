@@ -53,6 +53,19 @@ function publish(target: string, name: string) {
   }
 }
 
+// Older desktop builds hash the path selected before canonicalizing aliases.
+export function desktopHomeIdentity(baseDir: string): string {
+  if (![".cp", ".t3", ".cplane"].includes(NodePath.basename(baseDir))) return baseDir;
+  const data = NodePath.join(baseDir, "userdata");
+  if (entry(data)?.isSymbolicLink()) NodeFS.realpathSync(data);
+  const homeDirectory = NodePath.dirname(baseDir);
+  const selected = resolveHomeSync({ homeDirectory, env: {}, join: NodePath.join }, probe);
+  return sameHomeDirectory(baseDir, selected.baseDir) ||
+    sameHomeDirectory(data, NodePath.join(selected.baseDir, "userdata"))
+    ? selected.baseDir
+    : baseDir;
+}
+
 type MigrationInput = Omit<Parameters<typeof resolveHomeSync>[0], "join"> & {
   readonly version: string;
   readonly mode: "migrate" | "rollback";

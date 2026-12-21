@@ -1939,6 +1939,9 @@ it.layer(
           PORT: "5173",
           CP_PORT: "3773",
           CP_UNRELATED: "keep",
+          CP_HOME: "/inherited",
+          CPLANE_HOME: "/inherited",
+          T3CODE_HOME: "/inherited",
           T3CODE_PORT: "3773",
           VITE_DEV_SERVER_URL: "http://localhost:5173",
           TEST_TERMINAL_KEEP: "keep-me",
@@ -1952,6 +1955,9 @@ it.layer(
       expect(spawnInput.env.PORT).toBeUndefined();
       expect(spawnInput.env.CP_PORT).toBeUndefined();
       expect(spawnInput.env.CP_UNRELATED).toBe("keep");
+      expect(spawnInput.env.CP_HOME).toBeUndefined();
+      expect(spawnInput.env.CPLANE_HOME).toBeUndefined();
+      expect(spawnInput.env.T3CODE_HOME).toBeUndefined();
       expect(spawnInput.env.T3CODE_PORT).toBeUndefined();
       expect(spawnInput.env.VITE_DEV_SERVER_URL).toBeUndefined();
       // Arbitrary host env vars must pass through — terminals inherit the
@@ -2050,6 +2056,9 @@ it.layer(
       yield* manager.open(
         openInput({
           env: {
+            CP_HOME: "/explicit",
+            CPLANE_HOME: "/explicit",
+            T3CODE_HOME: "/explicit",
             T3CODE_PROJECT_ROOT: "/repo",
             T3CODE_WORKTREE_PATH: "/repo/worktree-a",
             CUSTOM_FLAG: "1",
@@ -2062,6 +2071,9 @@ it.layer(
       expect(spawnInput).toBeDefined();
       if (!spawnInput) return;
 
+      assert.equal(spawnInput.env.CP_HOME, "/explicit");
+      assert.equal(spawnInput.env.CPLANE_HOME, "/explicit");
+      assert.equal(spawnInput.env.T3CODE_HOME, "/explicit");
       assert.equal(spawnInput.env.T3CODE_PROJECT_ROOT, "/repo");
       assert.equal(spawnInput.env.T3CODE_WORKTREE_PATH, "/repo/worktree-a");
       assert.equal(spawnInput.env.CUSTOM_FLAG, "1");
