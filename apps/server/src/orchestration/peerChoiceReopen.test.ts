@@ -368,7 +368,10 @@ it.effect(
         ),
       );
     }).pipe(
-      Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "peer-choice-" })),
-      Effect.provide(NodeServices.layer),
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "peer-choice-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
     ),
 );
