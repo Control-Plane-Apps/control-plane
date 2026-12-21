@@ -80,7 +80,8 @@ export type DraftComposerAttachment = DraftComposerImageAttachment | DraftCompos
 
 /**
  * What the strip above the composer shows: media, and nothing else. A thumbnail is the only
- * way to see a picture or a video, so those always preview there. Everything else reads as
+ * way to see a picture or a video, so those always preview there and take no inline chip,
+ * which would show the same item twice (appendComposerDraftAttachments). Everything else reads as
  * its inline chip, which carries the name, the type and the size in the line of prose the
  * file belongs to — a square tile showing a generic document glyph says strictly less.
  *
