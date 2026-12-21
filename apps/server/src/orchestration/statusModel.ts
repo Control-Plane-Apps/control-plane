@@ -19,7 +19,7 @@ export const statusInstructions = [
   "Return only JSON {changes:[{id,title,summary?,update,statusKind,waitingOn?,signal?,outcomes?}]}. Return {changes:[]} for no meaningful change or uncertainty.",
   "The current board and events are authoritative for this request. Compare each row to this board, even if a previous request reported the same result. Read events by time per row. A later resolution supersedes an earlier blocker.",
   "Use only existing IDs and titles. Suggest queued, in-progress or waiting for ordinary activity. For a blocker include waitingOn and signal hold or risk. A finished turn or session alone means no change.",
-  "Reports are progress only. Never mark work done, edit outcomes or claim completion, merge, deployment, build inclusion or release. Keep the current stage for those reports and give a brief progress update instead.",
+  "Reports are progress only. Report clear test results as ordinary progress. Never mark work done, edit other outcomes or claim completion, merge, deployment, build inclusion or release. Keep the current stage for those reports and give a brief progress update instead.",
   "Never modify questions or user actions. For these rows only the update goes into history. Leave corrections alone until new evidence arrives for that line. Respect clarifications. Do not repeat existing updates.",
 ].join(" ");
 const short = Schema.NonEmptyString.check(Schema.isMaxLength(60));
@@ -77,6 +77,7 @@ export function statusWrite(
       statusKind: change.statusKind,
       ...(change.waitingOn ? { waitingOn: change.waitingOn } : {}),
       ...(change.signal ? { signal: change.signal } : {}),
+      ...testedProgress(stored, change.outcomes?.find((o) => o.label === "Tested")?.complete),
     },
   };
 }
@@ -430,18 +431,40 @@ function currentBlocker(body: string) {
   return blocker;
 }
 
-// Reports can describe activity. They cannot prove a milestone for a row.
-// Keep the last check observation only to describe progress or a blocker.
+// Copy labels and protected outcomes from the board. Reports can update
+// Tested, but cannot finish a row or fill its last remaining outcome.
+function testedProgress(row: ProjectStatus, passed: boolean | undefined) {
+  const current = row.outcomes;
+  if (
+    passed === undefined ||
+    !current ||
+    statusKindOf(row) === "done" ||
+    !current.some((o) => o.label === "Tested" && o.complete !== passed)
+  )
+    return {};
+  const outcomes = current.map((o) => (o.label === "Tested" ? { ...o, complete: passed } : o));
+  return outcomes.every((o) => o.complete) ? {} : { outcomes };
+}
+
+// Only the test result is tracked across clauses. No report can establish
+// completion, inclusion in a build, merge or release.
 function activityIn(row: ProjectStatus, body: string) {
   let checks: "running" | "reported" | "failed" | undefined;
   let packaging = false;
-  for (const clause of body.toLowerCase().split(/[.!;]\s+|,? (?:and|but) |, /)) {
-    const predicate = scopedReport(row, clause).replace(/[.!]$/, "");
+  const text = body
+    .toLowerCase()
+    .replaceAll("@row", "")
+    .replaceAll(row.title.toLowerCase(), "@row")
+    .replace(/testing is complete and passed for @row/g, "tests for @row passed");
+  for (const clause of text.split(/[.!;]\s+|,? (?:and|but) |, /)) {
+    const predicate = clause
+      .replace(/^(?:@row|it|the (?:feature|change)):? /, "")
+      .replace(/[.!]$/, "");
     if (
       /^(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun)$/.test(
         predicate,
       ) ||
-      /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?) (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
+      /^(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|now) )?(?:pass(?:ed)?|succeeded|came back green|(?:was|is) successful)$/.test(
         predicate,
       )
     )
@@ -453,7 +476,10 @@ function activityIn(row: ProjectStatus, body: string) {
     )
       checks = "running";
     else if (
-      /^(?:(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?) (?:(?:has|have|still|is|are) )?(?:failed|failing|did not pass)|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest))(?: again)?$/.test(
+      /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
+        predicate,
+      ) ||
+      /^(?:(?:the |all )?(?:tests?|testing|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:(?:has|have|still|is|are) )?(?:failed|failing|did not pass)|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest))(?: again)?$/.test(
         predicate,
       )
     )
@@ -616,8 +642,34 @@ export function validatedChanges(
     if (body === row.summary) continue;
     const prior = statusKindOf(row);
     const change = proposal && prior !== "done" && activeChange(row, body, proposal, activity);
+    // A later packaging hold can follow a passing check in the same batch.
+    // Never carry evidence across a correction, another row or a tied report.
+    let checks = activity.checks;
+    if (!checks && change && change.statusKind === "waiting" && currentBlocker(body)) {
+      const earlier = events
+        .filter(
+          (e) =>
+            e.ids.includes(row.id) &&
+            substantiveReport(e) &&
+            timestamp(e.at) > timestamp(row.updatedAt) &&
+            timestamp(e.at) < timestamp(evidence.at),
+        )
+        .sort((a, b) => timestamp(b.at) - timestamp(a.at));
+      const previous = earlier[0];
+      if (
+        previous &&
+        previous.ids.length === 1 &&
+        !previous.truncated &&
+        (!earlier[1] || timestamp(previous.at) !== timestamp(earlier[1].at))
+      )
+        checks = activityIn(row, normalizedReport(reportBody(previous))).checks;
+    }
+    const progress = testedProgress(
+      row,
+      checks === "reported" ? true : checks === "failed" ? false : undefined,
+    );
     if (change) {
-      result.push(change);
+      result.push({ ...change, ...progress });
     } else {
       // A check report may be the only signal when the provider omits an
       // edit. Otherwise respect an empty proposal, including stable rows.
@@ -634,6 +686,7 @@ export function validatedChanges(
               ? "The team reported a problem with checks."
               : generic;
       result.push({
+        ...progress,
         id: row.id,
         title: row.title,
         statusKind: prior === "decide" || prior === "your-move" ? "in-progress" : prior,

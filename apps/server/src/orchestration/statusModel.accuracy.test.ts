@@ -50,6 +50,7 @@ const done = {
   outcomes: row.outcomes!.map((o) => ({ ...o, complete: true })),
 };
 
+const tested = row.outcomes!.map((o) => (o.label === "Tested" ? { ...o, complete: true } : o));
 const active = { ...done, statusKind: "in-progress" as const };
 const unsafe = {
   ...done,
@@ -61,7 +62,7 @@ const unsafe = {
 };
 
 describe("plain progress from untrusted reports", () => {
-  it("recovers both omitted edits without crediting completion or changing outcomes", () => {
+  it("recovers both omitted edits as ordinary test progress without crediting completion", () => {
     const burst = [
       report("Checks failed. Work is blocked.", 1),
       report("The issue was fixed and checks restarted.", 2),
@@ -73,6 +74,7 @@ describe("plain progress from untrusted reports", () => {
           id: row.id,
           title: row.title,
           statusKind: row.kind,
+          outcomes: tested,
           summary: "The team reported test results.",
           update: "The team reported test results.",
         },
@@ -99,11 +101,19 @@ describe("plain progress from untrusted reports", () => {
           );
           expect(change, text).toMatchObject({ title: row.title, statusKind: row.kind });
           const write = statusWrite(row, change!);
-          expect(write?.change).not.toHaveProperty("outcomes");
+          expect(
+            write && "outcomes" in write.change ? write.change.outcomes : row.outcomes,
+          ).toEqual(text.includes("retest passed") ? tested : row.outcomes);
           expect(write?.change).not.toHaveProperty("waitingOn");
-          expect(JSON.stringify([change, write])).not.toMatch(
-            /shipped|merged|production|released|in the build|complete|done|withdrawn/i,
-          );
+          expect(
+            JSON.stringify([
+              change?.summary,
+              change?.update,
+              change?.waitingOn,
+              write && "summary" in write.change ? write.change.summary : undefined,
+              write?.change.update,
+            ]),
+          ).not.toMatch(/shipped|merged|production|released|in the build|complete|done|withdrawn/i);
         }
       }
     }
@@ -119,10 +129,32 @@ describe("plain progress from untrusted reports", () => {
       expect(change?.waitingOn).toBe(stored.waitingOn);
       expect(change?.signal).toBe(stored.signal);
       const write = statusWrite(stored, change!);
-      expect(write?.change).not.toHaveProperty("outcomes");
+      if (stored.kind !== "done") expect(write?.change).toMatchObject({ outcomes: tested });
       if (stored.kind === "done")
         expect(write?.change).toEqual({ kind: "upsert", id: row.id, update: change?.update });
     }
+  });
+  it("updates only Tested from the latest unambiguous check, including across a packaging hold", () => {
+    const passed = report("Calendar links passed tests.", 1);
+    const failed = report("The rerun failed.", 2);
+    const held = report("Packaging is blocked by review.", 4);
+    const wait = { ...unsafe, statusKind: "waiting" as const };
+    expect(validatedChanges([row], [held, passed], [wait])[0]?.outcomes).toEqual(tested);
+    expect(
+      validatedChanges([{ ...row, outcomes: tested }], [held, failed, passed], [wait])[0]?.outcomes,
+    ).toEqual(row.outcomes);
+    expect(
+      validatedChanges([row], [held, failed, passed, report("The rerun passed.")], [wait])[0]
+        ?.outcomes,
+    ).toEqual(tested);
+    expect(
+      validatedChanges([row], [held, passed, report("Checks failed.", 1)], [wait])[0]?.outcomes,
+    ).toBeUndefined();
+    const last = {
+      ...row,
+      outcomes: done.outcomes.map((o) => ({ ...o, complete: o.label !== "Tested" })),
+    };
+    expect(validatedChanges([last], [passed], [unsafe])[0]?.outcomes).toBeUndefined();
   });
   it("does not launder milestone claims through a blocker or a new title", () => {
     const [hold] = validatedChanges(
@@ -320,6 +352,7 @@ it.effect(
         kind: "upsert",
         id: row.id,
         statusKind: "in-progress",
+        outcomes: tested,
         summary: "The team reported test results.",
         update: "The team reported test results.",
       });
