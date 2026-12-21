@@ -715,6 +715,20 @@ export class Launcher {
   }
 }
 
+// Never rewrite a sealed update's database path. Its spelling is part of
+// the evidence, but its directory must still belong to this service.
+export function verifyServiceDatabasePath(baseDir: string, dbPath: string): void {
+  const expected = NodePath.join(baseDir, "userdata");
+  if (
+    !NodePath.isAbsolute(dbPath) ||
+    NodePath.basename(dbPath) !== "state.sqlite" ||
+    NodeFS.realpathSync(NodePath.dirname(dbPath)) !== NodeFS.realpathSync(expected) ||
+    !NodeFS.lstatSync(dbPath).isFile()
+  ) {
+    throw new Error("Pending database does not belong to the installed service home.");
+  }
+}
+
 export async function main(): Promise<void> {
   const baseDir = process.env.T3CODE_HOME?.trim();
   if (baseDir === undefined || baseDir === "") {
@@ -722,5 +736,6 @@ export async function main(): Promise<void> {
   }
   const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
   const state = await readServiceState(statePath);
+  if (state.update?.status === "pending") verifyServiceDatabasePath(baseDir, state.update.dbPath);
   await new Launcher(baseDir, state).run();
 }

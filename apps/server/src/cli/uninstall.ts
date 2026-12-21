@@ -10,6 +10,7 @@ import {
   HostProcessPlatform,
 } from "@t3tools/shared/hostProcess";
 import * as Console from "effect/Console";
+import { sameHomeDirectory } from "@t3tools/shared/homeMigration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -113,7 +114,7 @@ const planUninstall = Effect.fn("cli.uninstall.plan")(function* (input: {
   const status = yield* service.status;
   const servesThisHome =
     status.installedBaseDir !== undefined &&
-    path.resolve(status.installedBaseDir) === path.resolve(input.baseDir);
+    sameHomeDirectory(status.installedBaseDir, input.baseDir);
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
   const runtimeDir = path.dirname(versionsDir);
   const launchedAs = (yield* HostProcessIsExecutable) ? yield* resolveLauncherPath : undefined;

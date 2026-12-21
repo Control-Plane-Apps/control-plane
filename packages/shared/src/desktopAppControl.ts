@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - local desktop and CLI socket identity.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { sha256 } from "@noble/hashes/sha2";
 
 export interface DesktopAppControlAddress {
@@ -23,7 +26,14 @@ export function resolveDesktopAppControlAddress(input: {
   readonly userId: number | undefined;
   readonly joinPath: (...segments: readonly string[]) => string;
 }): DesktopAppControlAddress {
-  const stateHash = shortHash(input.stateDir);
+  // The CLI can arrive before userdata exists. Resolve the home in that case.
+  const parent = NodePath.dirname(input.stateDir);
+  const identity = NodeFS.existsSync(input.stateDir)
+    ? NodeFS.realpathSync(input.stateDir)
+    : NodeFS.existsSync(parent)
+      ? NodePath.join(NodeFS.realpathSync(parent), NodePath.basename(input.stateDir))
+      : input.stateDir;
+  const stateHash = shortHash(identity);
   if (input.platform === "win32") {
     return {
       address: `\\\\.\\pipe\\t3code-app-${stateHash}`,
@@ -31,8 +41,7 @@ export function resolveDesktopAppControlAddress(input: {
     };
   }
 
-  const userKey =
-    input.userId === undefined ? shortHash(input.stateDir).slice(0, 12) : input.userId;
+  const userKey = input.userId === undefined ? stateHash.slice(0, 12) : input.userId;
   const directory = input.joinPath(input.tempDir, `t3code-${userKey}`);
   return {
     address: input.joinPath(directory, `${stateHash}.sock`),

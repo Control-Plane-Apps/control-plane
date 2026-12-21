@@ -351,16 +351,12 @@ export const resolveServerConfig = (
     const devAuthToken =
       mode === "web" && devUrl !== undefined ? yield* DevAuthTokenConfig : undefined;
     const home = yield* resolveBaseDir({
+      prepare: true,
+      bootstrapHome: bootstrap?.t3Home,
       baseDir: Option.getOrUndefined(normalizedFlags.baseDir),
       variant: devUrl === undefined ? "userdata" : "dev",
     });
-    // The desktop passes the home it resolved by the same rules; a flag or
-    // variable still wins, and only those make the home explicit.
-    const bootstrapHome = bootstrap?.t3Home?.trim();
-    const baseDir =
-      !home.explicit && bootstrapHome
-        ? path.resolve(yield* expandHomePath(bootstrapHome))
-        : home.baseDir;
+    const baseDir = home.baseDir;
     const rawCwd = Option.getOrElse(normalizedFlags.cwd, () => process.cwd());
     const cwd = path.resolve(yield* expandHomePath(rawCwd.trim()));
     yield* fs.makeDirectory(cwd, { recursive: true });

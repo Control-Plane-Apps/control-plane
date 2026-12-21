@@ -54,6 +54,8 @@ import * as DesktopBrowserBookmarks from "./settings/DesktopBrowserBookmarks.ts"
 import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
 import * as DesktopSnapShot from "./snapShot/DesktopSnapShot.ts";
 import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
+import { prepareStartupHome } from "@t3tools/shared/homeMigration";
+import * as DesktopEarlyElectronStartup from "./app/DesktopEarlyElectronStartup.ts";
 import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
 import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
 import * as DesktopSshEnvironment from "./ssh/DesktopSshEnvironment.ts";
@@ -70,6 +72,16 @@ import * as DesktopWslBackend from "./wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "./wsl/DesktopWslEnvironment.ts";
 import * as DesktopWslServerTree from "./wsl/DesktopWslServerTree.ts";
 
+// Freeze one decision before Electron settings, Clerk and backend startup.
+const preparedHome = prepareStartupHome({
+  homeDirectory: NodeOS.homedir(),
+  env: process.env,
+  variant: DesktopEarlyElectronStartup.isDesktopDevelopmentEnvironment(process.env)
+    ? "dev"
+    : "userdata",
+  version: Electron.app.getVersion(),
+});
+
 const desktopEnvironmentLayer = Layer.unwrap(
   Effect.gen(function* () {
     const metadata = yield* Effect.service(ElectronApp.ElectronApp).pipe(
@@ -78,6 +90,7 @@ const desktopEnvironmentLayer = Layer.unwrap(
     const platform = yield* HostProcessPlatform;
     const processArch = yield* HostProcessArchitecture;
     return DesktopEnvironment.layer({
+      preparedHome,
       dirname: __dirname,
       homeDirectory: NodeOS.homedir(),
       platform,
@@ -228,7 +241,7 @@ const desktopRuntimeLayer = desktopClerkLayer.pipe(
   Layer.flatMap((clerkContext) =>
     desktopApplicationRuntimeLayer.pipe(Layer.provideMerge(Layer.succeedContext(clerkContext))),
   ),
-  Layer.provideMerge(DesktopPreReadyPlatform.layer),
+  Layer.provideMerge(DesktopPreReadyPlatform.layerForHome(preparedHome)),
 );
 
 DesktopApp.program.pipe(Effect.provide(desktopRuntimeLayer), NodeRuntime.runMain);

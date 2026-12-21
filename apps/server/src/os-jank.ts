@@ -1,4 +1,6 @@
-import { type HomeVariant, resolveHome } from "@t3tools/shared/home";
+import { prepareStartupHome } from "@t3tools/shared/homeMigration";
+import packageJson from "../package.json" with { type: "json" };
+import { type HomeVariant, logHomeWarnings, resolveHome } from "@t3tools/shared/home";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   listLoginShellCandidates,
@@ -106,18 +108,24 @@ export const expandHomePath = Effect.fn(function* (input: string) {
 });
 
 const HomeEnvConfig = Config.all({
+  CP_HOME: Config.String("CP_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   CPLANE_HOME: Config.String("CPLANE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   T3CODE_HOME: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
 });
 
 /**
  * The server's home via the shared resolver. `baseDir` is `--base-dir`; it
- * outranks `CPLANE_HOME` and `T3CODE_HOME`, and every explicit value gets `~`
+ * outranks `CPLANE_HOME`, `CP_HOME` and `T3CODE_HOME`, and every explicit value gets `~`
  * expanded and is made absolute. `variant: "dev"` is for a dev server, whose
  * implicit state lives in `<home>/dev`.
  */
 export const resolveBaseDir = Effect.fn(function* (
-  input: { readonly baseDir?: string | undefined; readonly variant?: HomeVariant } = {},
+  input: {
+    readonly baseDir?: string | undefined;
+    readonly bootstrapHome?: string | undefined;
+    readonly prepare?: boolean;
+    readonly variant?: HomeVariant;
+  } = {},
 ) {
   const { resolve } = yield* Path.Path;
   const env = yield* HomeEnvConfig;
@@ -125,14 +133,25 @@ export const resolveBaseDir = Effect.fn(function* (
     const value = raw?.trim();
     return value ? resolve(yield* expandHomePath(value)) : undefined;
   });
-  return yield* resolveHome({
+  const options = {
     // Read per call, like `expandHomePath`, so tests can point it at a temp dir.
     homeDirectory: NodeOS.homedir(),
     homeDir: yield* absolute(input.baseDir),
     env: {
       CPLANE_HOME: yield* absolute(env.CPLANE_HOME),
+      CP_HOME: yield* absolute(env.CP_HOME),
       T3CODE_HOME: yield* absolute(env.T3CODE_HOME),
     },
     variant: input.variant,
+  };
+  if (!input.prepare) return yield* resolveHome(options);
+  const bootstrap = yield* absolute(input.bootstrapHome);
+  const useBootstrap = bootstrap && !options.homeDir && !Object.values(options.env).some(Boolean);
+  const home = prepareStartupHome({
+    ...options,
+    version: packageJson.version,
+    homeDir: useBootstrap ? bootstrap : options.homeDir,
   });
+  yield* logHomeWarnings(home.warnings);
+  return useBootstrap ? { ...home, explicit: false } : home;
 });

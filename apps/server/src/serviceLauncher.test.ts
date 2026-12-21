@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  verifyServiceDatabasePath,
   backupDatabaseOnce,
   Launcher,
   readServiceState,
@@ -32,6 +33,25 @@ function prepareDatabase(file: string) {
     db.close();
   }
 }
+
+it.effect("accepts sealed paths through an alias but rejects a distinct archived database", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    for (const name of [".t3", ".cplane"]) {
+      yield* fs.makeDirectory(path.join(root, name, "userdata"), { recursive: true });
+      yield* fs.writeFileString(path.join(root, name, "userdata/state.sqlite"), name);
+    }
+    const cp = path.join(root, ".cp");
+    yield* fs.symlink(path.join(root, ".cplane"), cp);
+    verifyServiceDatabasePath(cp, path.join(root, ".cplane/userdata/state.sqlite"));
+    assert.throws(
+      () => verifyServiceDatabasePath(cp, path.join(root, ".t3/userdata/state.sqlite")),
+      /does not belong/,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it("accepts only exact semantic versions", () => {
   for (const version of ["0.0.0", "1.2.3", "1.2.3-alpha.1", "1.2.3-0", "1.2.3+001"]) {
