@@ -7220,6 +7220,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             list: client[WS_METHODS.projectsListEntries]({ cwd: invalidWorkspace }).pipe(
               Effect.result,
             ),
+            missing: client[WS_METHODS.projectsReadFile]({
+              cwd: workspaceDir,
+              relativePath: "cp.json",
+            }).pipe(Effect.result),
             read: client[WS_METHODS.projectsReadFile]({
               cwd: workspaceDir,
               relativePath: "linked-outside.txt",
@@ -7277,6 +7281,14 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(readError.cwd, workspaceDir);
       assert.equal(readError.relativePath, "linked-outside.txt");
       assert.equal(readError.failure, "resolved_path_outside_root");
+      assert.equal(readError.targetMissing, false);
+      if (
+        results.missing._tag !== "Failure" ||
+        results.missing.failure._tag !== "ProjectReadFileError"
+      ) {
+        assert.fail("Expected a missing project file");
+      }
+      assert.equal(results.missing.failure.targetMissing, true);
       assert.equal(readError.resolvedPath, resolvedOutsideFile);
       assert.isDefined(readError.cause);
 

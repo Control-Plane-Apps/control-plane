@@ -1,10 +1,11 @@
+import * as Cause from "effect/Cause";
 import {
   CP_PROJECT_FILE_NAME,
   T3_PROJECT_FILE_NAME,
   type EnvironmentId,
   type ThreadEnvMode,
 } from "@t3tools/contracts";
-import { resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
+import { projectConfigRead, resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 
 import {
@@ -33,11 +34,15 @@ export async function readT3ProjectFileDefaultThreadEnvMode(
       getProjectFileQueryAtom(environmentId, workspaceRoot, name),
       { reportDefect: false, reportFailure: false },
     );
-    return resolveProjectFileQueryData(
+    const data = resolveProjectFileQueryData(
       environmentId,
       workspaceRoot,
       name,
       result._tag === "Success" ? result.value : null,
+    );
+    return projectConfigRead(
+      data,
+      !data && result._tag === "Failure" ? Cause.squash(result.cause) : null,
     );
   };
   const preferred = await read(CP_PROJECT_FILE_NAME);

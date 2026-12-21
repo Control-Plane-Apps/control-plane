@@ -3467,6 +3467,12 @@ const makeWsRpcLayer = (
               Effect.mapError(
                 (cause) =>
                   new ProjectReadFileError({
+                    targetMissing:
+                      cause._tag === "WorkspaceFileSystemOperationError" &&
+                      cause.operation === "realpath-target" &&
+                      cause.cause instanceof Error &&
+                      "code" in cause.cause &&
+                      cause.cause.code === "ENOENT",
                     ...input,
                     ...projectFileFailureContext(cause),
                     cause,
