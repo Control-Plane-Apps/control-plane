@@ -1,0 +1,55 @@
+import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
+
+const ranks = { deploy: 0, irreversible: 1, normal: 2 };
+function compareQuestions(a: ProjectStatusDecision, b: ProjectStatusDecision) {
+  return (
+    ranks[a.rank ?? "normal"] - ranks[b.rank ?? "normal"] ||
+    Date.parse(a.openedAt) - Date.parse(b.openedAt)
+  );
+}
+export function openQuestions(row: ProjectStatus) {
+  return (row.questions ?? (row.decision ? [row.decision] : []))
+    .filter((q) => !q.answeredAt && !q.heldAt && q.response === undefined)
+    .sort(compareQuestions);
+}
+export function cardLine(row: ProjectStatus) {
+  const questions = openQuestions(row);
+  const progress = row.outcomes?.length
+    ? row.outcomes.filter((o) => o.complete).length / row.outcomes.length
+    : 0;
+  const state = questions.length
+    ? "question"
+    : row.state === "done"
+      ? "done"
+      : row.signal || row.kind === "waiting" || row.kind === "your-move"
+        ? "stuck"
+        : row.state === "queued"
+          ? "queued"
+          : "working";
+  return { row, questions, progress, state } as const;
+}
+export type CardLine = ReturnType<typeof cardLine>;
+const order = { question: 0, stuck: 1, working: 2, queued: 3, done: 4 };
+export function cardLines(rows: readonly ProjectStatus[]) {
+  return rows
+    .filter((row) => !row.scheduleId && !row.dismissedAt)
+    .map(cardLine)
+    .sort((a, b) => {
+      const left = a.questions[0],
+        right = b.questions[0];
+      if (left && right) return compareQuestions(left, right);
+      return order[a.state] - order[b.state] || b.progress - a.progress;
+    });
+}
+export type Choices = Readonly<Record<string, { custom: boolean; text: string }>>;
+export function selectedAnswers(questions: readonly ProjectStatusDecision[], choices: Choices) {
+  return questions.flatMap((q) => {
+    const choice = choices[q.openedAt];
+    const response = choice?.custom
+      ? choice.text.trim()
+      : choice
+        ? (q.answer ?? q.recommendation)
+        : "";
+    return response ? [{ openedAt: q.openedAt, response }] : [];
+  });
+}

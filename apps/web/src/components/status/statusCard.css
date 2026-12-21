@@ -1,0 +1,326 @@
+.sc-card,
+.sc-toggle {
+  color: var(--text);
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Inter,
+    sans-serif;
+  letter-spacing: normal;
+}
+.sc-card {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  margin-bottom: 10px;
+  max-height: calc(100dvh - 200px);
+  padding: 9px 18px 6px;
+  border-radius: var(--r-composer);
+  border: var(--card-border);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+  font-size: 14px;
+  line-height: 21px;
+  overflow-wrap: anywhere;
+}
+.sc-card button,
+.sc-toggle {
+  font: inherit;
+  background: none;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.sc-card button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.sc-card svg,
+.sc-toggle {
+  flex: none;
+}
+.sc-toggle {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+.sc-toggle[aria-expanded="true"],
+.sc-toggle:hover {
+  background: var(--selected);
+  color: var(--text);
+}
+.sc-card header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 30px;
+  flex: none;
+  margin-bottom: 5px;
+  color: var(--text-2);
+}
+.sc-card header > button:last-child,
+.sc-move,
+.sc-card .sc-more {
+  font-size: 13px;
+  font-weight: 500;
+}
+.sc-card header button[aria-pressed="false"] {
+  color: var(--text-3);
+}
+.sc-card header button[aria-pressed="true"] {
+  font-weight: 600;
+  color: var(--text);
+}
+.sc-card .sc-back {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: -3px;
+}
+.sc-move {
+  position: relative;
+}
+.sc-move [role="menu"] {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 168px;
+  box-sizing: border-box;
+  padding: 7px;
+  border-radius: var(--r-pop);
+  border: var(--card-border);
+  background: var(--surface);
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+}
+.sc-move [role="menuitemradio"] {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  border-radius: 9px;
+  font: 400 14px/20px system-ui;
+}
+.sc-move [role="menuitemradio"]:hover {
+  background: var(--hover);
+}
+.sc-card :is(h2, ol, ul, p) {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sc-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sc-card ul li,
+.sc-detail,
+.sc-decisions li + li,
+.sc-card footer {
+  border-top: 1px solid var(--border);
+}
+.sc-card ul button,
+.sc-card h2 {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  min-height: 37px;
+  text-align: left;
+  font-weight: 500;
+  line-height: 20px;
+}
+.sc-card ul span {
+  flex: 1;
+}
+.sc-detail {
+  padding: 12px 0;
+}
+.sc-detail[data-multiple="true"] {
+  padding-bottom: 0;
+}
+.sc-card h2 {
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 22px;
+  min-height: 22px;
+}
+.sc-card ol {
+  margin: 6px 0 0 29px;
+}
+.sc-updates {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sc-updates li {
+  display: flex;
+  gap: 16px;
+}
+.sc-card p {
+  text-wrap: pretty;
+  flex: 1;
+}
+.sc-card time,
+.sc-card footer {
+  color: var(--text-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.sc-card .sc-more {
+  display: block;
+  margin: 14px 0 0 29px;
+  line-height: 20px;
+  color: var(--text-2);
+}
+.sc-decisions li {
+  padding-bottom: 13px;
+}
+.sc-decisions li + li {
+  padding-top: 11px;
+}
+.sc-decisions li:only-child {
+  padding-bottom: 2px;
+}
+.sc-decisions p:first-child {
+  font-weight: 600;
+}
+.sc-decisions .sc-context {
+  margin-top: 2px;
+  color: var(--text-2);
+}
+.sc-decisions li:only-child p:last-of-type {
+  margin-top: 4px;
+}
+.sc-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+.sc-options button,
+.sc-card footer button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--text) 5%, var(--surface));
+  font-weight: 500;
+}
+.sc-options button[aria-pressed="true"] {
+  padding-left: 11px;
+}
+.sc-options button[aria-pressed="true"],
+.sc-decisions li:only-child button:first-child,
+.sc-card footer button {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.sc-decisions li:only-child .sc-options {
+  margin-top: 9px;
+  gap: 4px;
+}
+.sc-decisions li:only-child button:last-child {
+  background: none;
+  color: var(--text-2);
+  padding: 0 10px;
+}
+.sc-decisions input {
+  margin-top: 8px;
+  height: 38px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0 14px;
+  border: 1px solid var(--ink-25);
+  border-radius: 19px;
+  font: inherit;
+  outline: none;
+  caret-color: var(--agent);
+  background: var(--surface);
+  color: var(--text);
+}
+.sc-card footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+  height: 50px;
+  box-sizing: border-box;
+  flex: none;
+  margin-top: 2px;
+}
+.sc-card footer button {
+  padding: 0 16px;
+}
+.sc-bars {
+  margin: 12px 16px 17px 29px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.sc-bars span {
+  width: 84%;
+  height: 12px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.sc-bars span + span {
+  width: 46%;
+}
+.sc-card .sc-live {
+  color: var(--text-2);
+  font-weight: 500;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-card .sc-live {
+    background: linear-gradient(
+        90deg,
+        var(--text-2) 40%,
+        var(--shimmer-band) 50%,
+        var(--text-2) 60%
+      )
+      100% 0 / 300% 100%;
+    background-clip: text;
+    color: transparent;
+    animation: sc-shimmer 2.2s linear infinite;
+  }
+  .sc-bars span {
+    animation: sc-skeleton 2.4s infinite;
+  }
+}
+@keyframes sc-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  70%,
+  100% {
+    background-position: 0 0;
+  }
+}
+@keyframes sc-skeleton {
+  0%,
+  42% {
+    opacity: 1;
+    animation-timing-function: steps(4);
+  }
+  50%,
+  92% {
+    opacity: 0.55;
+    animation-timing-function: steps(4);
+  }
+  100% {
+    opacity: 1;
+  }
+}

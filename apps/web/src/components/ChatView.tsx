@@ -251,6 +251,8 @@ import {
   statusDecisionButtonReplyText,
 } from "@cp/contracts";
 import { requestDecision } from "./quiet/decisionRequest";
+import { useStatusCardActions } from "./status/useStatusCardActions";
+import { useStatusCard } from "./status/StatusCard";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { AgentSummary } from "./status/AgentSummary";
 import {
@@ -4898,6 +4900,23 @@ export default function ChatView(props: ChatViewProps) {
   // "Go with recommendation" queues an ordinary message, so it leaves through
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
+  const enqueueStatusReply = useCallback(
+    (prompt: string) => {
+      if (!activeThreadKey) return;
+      useQueuedMessageStore.getState().enqueue(activeThreadKey, {
+        prompt,
+        images: [],
+        files: [],
+        terminalContexts: [],
+        previewAnnotations: [],
+        reviewComments: [],
+        submissionIntent: "foreground",
+        queuedAfterToolActivityId: latestCompletedToolActivityId(threadActivities),
+        createdAt: new Date().toISOString(),
+      });
+    },
+    [activeThreadKey, threadActivities],
+  );
   const sendStatusAnswer = useCallback(
     (status: ProjectStatus, second = false) => {
       const decision = status.decision;
@@ -4909,23 +4928,28 @@ export default function ChatView(props: ChatViewProps) {
       const key = recommendationKey(status, decision);
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
-      useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt:
-          second && decision.secondAnswer
-            ? statusDecisionButtonReplyText(status, decision, decision.secondAnswer)
-            : recommendationReplyText(status, decision),
-        images: [],
-        files: [],
-        terminalContexts: [],
-        previewAnnotations: [],
-        reviewComments: [],
-        submissionIntent: "foreground",
-        queuedAfterToolActivityId: latestCompletedToolActivityId(threadActivities),
-        createdAt: new Date().toISOString(),
-      });
+      enqueueStatusReply(
+        second && decision.secondAnswer
+          ? statusDecisionButtonReplyText(status, decision, decision.secondAnswer)
+          : recommendationReplyText(status, decision),
+      );
     },
-    [activeThreadKey, sentStatusRecommendations, threadActivities],
+    [activeThreadKey, sentStatusRecommendations, enqueueStatusReply],
   );
+  const statusActions = useStatusCardActions(
+    statusBoardEnabled && serverConfig?.environment.capabilities.statusCard === true
+      ? activeProjectRef
+      : null,
+    activeThreadRef?.threadId,
+    (row, answers) => {
+      const answer = answers[0];
+      if (answer && row.decision?.openedAt === answer.openedAt) {
+        enqueueStatusReply(applyStatusReplyTag(answer.response, statusReplyTagFor(row)));
+      }
+      return Promise.resolve();
+    },
+  );
+  const statusCard = useStatusCard(projectStatuses, statusActions, activeThreadKey ?? "");
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
   const startQuoteReply = useCallback(
     (request: QuoteReplyRequest) => {
@@ -11064,7 +11088,7 @@ export default function ChatView(props: ChatViewProps) {
                       </div>
                     </div>
                   ) : null}
-                  <DecisionDeckSlot className="pb-2.5" />
+                  {statusCard.card ?? <DecisionDeckSlot className="pb-2.5" />}
                   {updatedQuestion || changedDraft ? (
                     <div className="pb-2 text-[13px] text-(--text-2)" role="status">
                       {updatedQuestion
@@ -11096,6 +11120,22 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
+                            statusButton={statusCard.button}
+                            statusLineTitle={statusCard.line?.title}
+                            onStatusTyping={() => {
+                              if (
+                                statusCard.line &&
+                                activeThreadKey &&
+                                !statusReplyTag &&
+                                !quoteReplyDraft
+                              ) {
+                                setComposerReply(activeThreadKey, {
+                                  kind: "status",
+                                  tag: statusQuestionTagFor(statusCard.line),
+                                });
+                              }
+                              statusCard.hide();
+                            }}
                             checkoutSettings={
                               activeProject
                                 ? {

@@ -1090,6 +1090,9 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
+  statusButton?: React.ReactNode;
+  statusLineTitle?: string | undefined;
+  onStatusTyping?: () => void;
   replyBar?: React.ReactNode;
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
   onUsageLimitsCommand?: (() => void) | undefined;
@@ -3082,6 +3085,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     previewAnnotations: new Map(),
   });
 
+  const { onStatusTyping } = props;
   const onPromptChange = useCallback(
     (
       nextPrompt: string,
@@ -3106,6 +3110,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         return;
       }
+      if (nextPrompt && nextPrompt !== promptRef.current) onStatusTyping?.();
       promptRef.current = nextPrompt;
       setPrompt(nextPrompt);
       // Any edit ends browsing, even one later undone by hand: typing a
@@ -3192,6 +3197,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     [
       activePendingProgress?.activeQuestion,
+      onStatusTyping,
       expandComposerForEditorChange,
       pendingUserInputs.length,
       onChangeActivePendingUserInputCustomAnswer,
@@ -6418,7 +6424,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? "Choose a workspace above to start a thread"
                               : showProviderUnavailable
                                 ? "Enable a provider in Settings to send a message"
-                                : COMPOSER_PLACEHOLDER
+                                : props.statusLineTitle
+                                  ? `Ask about ${props.statusLineTitle}`
+                                  : COMPOSER_PLACEHOLDER
                     }
                     // Typing is never blocked by a missing workspace: while
                     // the shell rehydrates after a reconnect the draft has no
@@ -6512,6 +6520,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </Tooltip>
                 </>
               ) : null}
+              {!isComposerApprovalState && props.statusButton}
               <div
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"
