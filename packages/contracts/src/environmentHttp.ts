@@ -636,6 +636,7 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
                 cpuBusy: Schema.optionalKey(Schema.Number),
                 ioSome: Schema.optionalKey(Schema.Number),
                 diskFreeGiB: Schema.optionalKey(Schema.Number),
+                headroomGiB: Schema.optionalKey(Schema.Number),
               }),
             ),
           }),

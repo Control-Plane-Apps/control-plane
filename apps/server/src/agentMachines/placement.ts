@@ -52,14 +52,13 @@ const finite = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
 
 /**
- * Rank score from memory headroom, scaled down by CPU and I/O busyness. The
- * readings are already averaged over minutes, so a momentary spike moves the
- * score little. Missing or invalid readings are neutral.
+ * Rank score from memory headroom, scaled down by CPU and I/O busyness. Only
+ * live readings count: no agent counts, estimates or reservations. The
+ * destination smooths its readings, and memory ranks on the lower of the
+ * current and smoothed headroom, so a brief spike moves the score little and a
+ * real drop counts at once. Missing or invalid readings are neutral.
  */
-export function placementScore(
-  offer: { headroom: number; load?: OfferLoad } | null,
-  starting = 0,
-): {
+export function placementScore(offer: { headroom: number; load?: OfferLoad } | null): {
   readonly lowDisk: boolean;
   readonly score: number;
 } {
@@ -67,12 +66,11 @@ export function placementScore(
   const cpu = Math.min(finite(offer.load?.cpuBusy) ?? 0, 1);
   const io = Math.min((finite(offer.load?.ioSome) ?? 0) / 100, 1);
   const disk = finite(offer.load?.diskFreeGiB);
+  const smoothed = finite(offer.load?.headroomGiB);
+  const memory = Math.max(Math.min(offer.headroom, smoothed ?? offer.headroom), 0);
   return {
     lowDisk: disk !== undefined && disk < LOW_DISK_GIB,
-    // Starts still in flight from this machine are not yet in any reading.
-    // Splitting the score keeps simultaneous starts from all picking one machine.
-    score:
-      (Math.max(offer.headroom, 0) * (1 - cpu / 2) * (1 - io / 2)) / (1 + Math.max(starting, 0)),
+    score: memory * (1 - cpu / 2) * (1 - io / 2),
   };
 }
 
@@ -124,8 +122,6 @@ export function placeAgent(input: {
   readonly manager?: boolean;
   readonly requested: string | undefined;
   readonly candidates: ReadonlyArray<PlacementCandidate>;
-  /** Automatic starts this machine has in flight, by candidate id. Ranking only. */
-  readonly starting?: ReadonlyMap<string, number>;
 }): PlacementDecision {
   const { settings, requested } = input;
   const candidates = input.candidates.map((candidate) => {
@@ -272,7 +268,7 @@ export function placeAgent(input: {
     .filter((candidate) => candidate.ineligibleReason === null)
     .map((candidate) => ({
       candidate,
-      rank: placementScore(candidate.capacity, input.starting?.get(candidate.id)),
+      rank: placementScore(candidate.capacity),
     }))
     .sort(
       ({ candidate: a, rank: ra }, { candidate: b, rank: rb }) =>

@@ -39,11 +39,18 @@ export type Offer = {
   load?: OfferLoad;
 };
 /**
- * `cpuBusy` is the 5 minute load average per core, `ioSome` the 60 second I/O
- * PSI "some" percent, `diskFreeGiB` free space under the T3 home. Each field
- * may be missing; a missing field counts as neutral.
+ * Smoothed ranking readings. On Linux `cpuBusy` is the CPU busy share and
+ * `ioSome` the I/O wait percent from /proc/stat; on a Mac `cpuBusy` is the 5
+ * minute load average per core. `headroomGiB` is smoothed spare memory,
+ * `diskFreeGiB` free space under the T3 home. Each field may be missing; a
+ * missing field counts as neutral.
  */
-export type OfferLoad = { cpuBusy?: number; ioSome?: number; diskFreeGiB?: number };
+export type OfferLoad = {
+  cpuBusy?: number;
+  ioSome?: number;
+  diskFreeGiB?: number;
+  headroomGiB?: number;
+};
 type ExecutionRole = "manager" | "worker" | "standing";
 export type Decision = { reason: string } | { offer: Offer };
 
