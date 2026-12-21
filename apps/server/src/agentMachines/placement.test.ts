@@ -1,7 +1,7 @@
 import { LOCAL_AGENT_MACHINE, type AgentMachinePreference } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
-import { placeAgent, type PlacementCandidate } from "./placement.ts";
+import { placeAgent, placementScore, type PlacementCandidate } from "./placement.ts";
 
 type Settings = Parameters<typeof placeAgent>[0]["settings"];
 
@@ -486,6 +486,56 @@ describe("placeAgent load ranking", () => {
   it("an explicit destination ignores load", () => {
     expect(
       place({}, [local(0), withLoad(mini(0), { cpuBusy: 4, diskFreeGiB: 1 })], "mini"),
+    ).toMatchObject({ machineId: "mini" });
+  });
+});
+
+describe("placeAgent ranks on live readings only", () => {
+  const withLoad = (candidate: PlacementCandidate, load: object): PlacementCandidate => ({
+    ...candidate,
+    capacity: candidate.capacity ? { ...candidate.capacity, load } : null,
+  });
+
+  it("repeated plans with unchanged readings pick the same machine", () => {
+    const candidates = [local(2), mini(0), studio(1)];
+    const picks = [0, 1, 2].map(() => place({}, candidates));
+    expect(picks.map((pick) => (pick.kind === "placed" ? pick.machineId : pick.kind))).toEqual([
+      "mini",
+      "mini",
+      "mini",
+    ]);
+  });
+
+  it("a changed reading changes the choice on the next plan", () => {
+    expect(place({}, [local(5), mini(0)])).toMatchObject({ machineId: "mini" });
+    expect(place({}, [local(5), mini(10)])).toMatchObject({ machineId: LOCAL_AGENT_MACHINE });
+    expect(place({}, [local(0), withLoad(mini(0), { cpuBusy: 0.9 })])).toMatchObject({
+      machineId: LOCAL_AGENT_MACHINE,
+    });
+  });
+
+  it("ranks memory on the lower of current and smoothed headroom", () => {
+    // A momentary jump in free memory does not outrank a steadier machine.
+    expect(place({}, [local(5), withLoad(mini(0), { headroomGiB: 10 })])).toMatchObject({
+      machineId: LOCAL_AGENT_MACHINE,
+    });
+    // A real drop counts at once, even while the smoothed value is still high.
+    expect(place({}, [local(5), withLoad(mini(20), { headroomGiB: 30 })])).toMatchObject({
+      machineId: LOCAL_AGENT_MACHINE,
+    });
+    expect(placementScore({ headroom: 8, load: { headroomGiB: Number.NaN } }).score).toBe(8);
+  });
+
+  it("the only eligible machine is still chosen; its launch check decides", () => {
+    expect(place({}, [local(0), mini(0, "full")])).toMatchObject({
+      machineId: LOCAL_AGENT_MACHINE,
+    });
+    expect(
+      place({ allowLocalFallback: false }, [
+        { ...local(), ineligibleReason: "memory: 1 GiB spare" },
+        mini(0),
+        studio(0, "full"),
+      ]),
     ).toMatchObject({ machineId: "mini" });
   });
 });
