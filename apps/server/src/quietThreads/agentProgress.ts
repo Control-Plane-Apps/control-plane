@@ -1,4 +1,4 @@
-import type { QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import type { ProjectStatus, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
 
 export interface AgentPlanStep {
   readonly step: string;
@@ -122,6 +122,7 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
   let latest = now - 5 * 60_000;
   let observedAt = row.updatedAt;
   let description: string | undefined;
+  let child: string | undefined;
   for (const source of [...children, row]) {
     if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
     if (source !== row && source.session !== "running") continue;
@@ -139,9 +140,10 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
     if (!label) continue;
     latest = at;
     observedAt = source.planAt;
+    child = source !== row ? source.threadId : undefined;
     description = active ? label : "Next: " + label;
   }
-  return description ? { text: description, at: observedAt } : undefined;
+  return description ? { text: description, at: observedAt, child } : undefined;
 }
 
 /** Publish only current plan evidence with a named next step. */
@@ -149,8 +151,15 @@ export function agentProgress(
   rows: readonly AgentProgressRow[],
   shown: ReadonlySet<string>,
   now: number,
+  statuses: readonly ProjectStatus[] = [],
 ): QuietSummaryItem[] {
   const items: QuietSummaryItem[] = [];
+  const streams = new Map<string, string>();
+  for (const status of statuses) {
+    if (status.dismissedAt || status.scheduleId || status.kind === "done") continue;
+    for (const id of status.agents ?? []) streams.set(id, status.id);
+  }
+  const summarized = new Set<string>();
   const children = new Map<string, AgentProgressRow[]>();
   for (const row of rows) {
     if (!row.coordinator) continue;
@@ -170,6 +179,7 @@ export function agentProgress(
     if (row.turnState === "completed" && !running) {
       const report = reportLine(row, children.get(row.threadId) ?? [], now);
       if (!report) continue;
+      if (report.child) summarized.add(AGENT_ITEM_PREFIX + report.child);
       kind = "reported";
       text = report.text;
       at = report.at;
@@ -194,12 +204,15 @@ export function agentProgress(
     items.push({
       id,
       projectId: row.projectId,
-      statusId: id,
+      statusId:
+        streams.get(row.threadId) ?? (row.coordinator && streams.get(row.coordinator)) ?? id,
       kind,
       ...(kind === "reported" && row.workers ? { workerCount: row.workers } : {}),
       text,
       updatedAt: at,
     });
   }
-  return items;
+  // A completed manager may be quoting its running child's exact next
+  // step. Retain a single source even if the two rows arrived out of order.
+  return items.filter((item) => !summarized.has(item.id));
 }

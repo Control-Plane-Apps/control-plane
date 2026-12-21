@@ -171,3 +171,15 @@ describe("nudgeDue", () => {
     expect(nextInvestigation("c", "new", seen, t0 + 86400000)).toBeDefined();
   });
 });
+
+it("investigates at minute five despite a private check at three and reply at four", () => {
+  const min = 60_000;
+  const current = { ...idle, lastNudgeAt: 3 * min, lastUpdateAt: 4 * min };
+  const id = nextInvestigation("c", "overdue", [], 5 * min)!;
+  expect(nudgeDue(current, 0, 5 * min, true)).toBe(true);
+  const persisted = [{ id, at: "1970-01-01T00:05:00.000Z" }];
+  expect(nextInvestigation("c", "overdue", persisted, 6 * min)).toBeUndefined();
+  expect(nextInvestigation("c", "overdue", persisted, 7 * min)).toBeDefined();
+  expect(nudgeDue({ ...current, stopped: true }, 0, 5 * min, true)).toBe(false);
+  expect(nudgeDue({ ...current, pendingInput: 1 }, 0, 5 * min, true)).toBe(false);
+});

@@ -30,6 +30,7 @@ import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import {
+  materialRows,
   projectAgents,
   readPlacements,
   reconcileWork,
@@ -679,6 +680,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
+              items: global ? outcome.items : materialRows(outcome.items, previous?.items ?? []),
               answerReceipts: receipts,
               resume: true,
               ...(global
@@ -701,7 +703,10 @@ export const layer = Layer.effect(
               ...(global
                 ? {}
                 : {
-                    agents: agentProgress(agents, shown, now()),
+                    agents: materialRows(
+                      agentProgress(agents, shown, now(), p.assistant!.statuses ?? []),
+                      previous?.items ?? [],
+                    ),
                     work,
                     progress: progress ?? null,
                   }),
@@ -862,8 +867,7 @@ export const layer = Layer.effect(
                 ON pm.thread_id=r.thread_id AND pm.message_id=r.pending_message_id
               WHERE m.thread_id=t.thread_id AND m.role='assistant' AND m.is_streaming=0
               AND m.created_at>=${windowStart} AND length(trim(m.text))>0
-              AND (pm.message_id GLOB ${NUDGE_MESSAGE_PREFIX + "*"}
-                OR coalesce(json_extract(pm.source_json,'$.kind'),'')<>'agent')) AS "lastReply"
+              AND coalesce(json_extract(pm.source_json,'$.kind'),'')<>'agent') AS "lastReply"
           FROM projection_threads t
           LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
           WHERE t.thread_id=${threadId} AND t.deleted_at IS NULL AND t.archived_at IS NULL`;

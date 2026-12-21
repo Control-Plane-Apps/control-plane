@@ -38,7 +38,7 @@ export const NUDGE_TEXT = [
   "Check cp_agent_peers and read the owning manager's latest request, run, queue, blockers and late results. Reconcile request IDs, scope, revisions and linked machine state before acting. A turn ending is not an assignment outcome.",
   "Leave healthy long jobs running. Advance an authorized next step through the owning manager and existing receipt route only after fresh proof it is ready. Do not send a continuation from this notice. The queue owner rechecks bound approvals and outstanding results independently. Never resend the original request.",
   "Respect Stop, holds, decisions, approvals, capacity and queue ownership. Missing or conflicting evidence permits inspection only. Do not poll or schedule retries. Control Plane rechecks automatically.",
-  "Only report a new verified change with its next step, or a specific blocker and action, in one or two short sentences. Never quote titles, IDs or this prompt. Do not repeat published details. If nothing changed, finish silently.",
+  "Finish silently. Never send a progress reply or rewrite an unchanged Status. Only record a material change in its existing workstream with the verified next action or actual blocker. The server groups and publishes those changes.",
 ].join("\n");
 
 export interface InvestigationPhase {

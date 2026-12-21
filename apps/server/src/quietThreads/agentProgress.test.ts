@@ -5,14 +5,23 @@ import * as TestClock from "effect/testing/TestClock";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
-import type { RemoteAgentRecord } from "@t3tools/contracts";
+import {
+  clarificationDestinationMatches,
+  quoteReplyText,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 import {
   activeWorkers,
   agentProgress,
   linkedAgentRows,
   type AgentProgressRow,
 } from "./agentProgress.ts";
-import { coordinatorPulse, projectAgents, readPlacements } from "./coordinatorPulse.ts";
+import {
+  coordinatorPulse,
+  materialRows,
+  projectAgents,
+  readPlacements,
+} from "./coordinatorPulse.ts";
 import { AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -258,11 +267,11 @@ it("coalesces changing objectives in one chronological pulse without replaying o
   expect(snapshot.activity[0]).toMatchObject({
     at: iso(now),
     id: "pulse:c:1",
-    result: "2 of 5 steps done. Next: Step 3.",
+    result: "• 2 of 5 steps done. Next: Step 3.",
   });
   expect(snapshot.items[0]).toMatchObject({
     id: "agent:pulse",
-    text: "2 of 5 steps done. Next: Step 3.",
+    text: "• 2 of 5 steps done. Next: Step 3.",
   });
   db.close();
   engine = start();
@@ -448,7 +457,7 @@ it("publishes the latest verified project step once and omits raw titles and cou
   const engine = start();
   const input = { agents: derive(engine, agents), work };
   const snapshot = engine.sync("c", input);
-  expect(snapshot.items[0]?.text).toBe("Testing expandable details.");
+  expect(snapshot.items[0]?.text).toBe("• Testing expandable details.");
   expect(snapshot.activity[0]?.result).toBe(snapshot.items[0]?.text);
   expect(engine.sync("c", { ...input, reconnect: true }).revision).toBe(snapshot.revision);
 });
@@ -527,7 +536,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     ],
   });
   const review = engine.sync("c", { agents: derive(engine, [report]), work: [] });
-  expect(review.items[0]?.text).toBe("Next: Review PDF layout.");
+  expect(review.items[0]?.text).toBe("• Next: Review PDF layout.");
   now += 300_000;
   expect(derive(engine, [report])).toEqual([]);
   expect(engine.sync("c", { agents: [], work: [], reconnect: true }).revision).toBe(
@@ -543,7 +552,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     updatedAt: iso(now),
   };
   const verified = engine.sync("c", { items: [outcome], agents: [], work: [] });
-  expect(verified.items[0]?.text).toBe("PDF delivered.");
+  expect(verified.items[0]?.text).toBe("• PDF delivered.");
   expect(
     engine.sync("c", { items: [outcome], agents: [], work: [], reconnect: true }).revision,
   ).toBe(verified.revision);
@@ -607,5 +616,90 @@ it("keeps the verified version and next action without duplicating a title", () 
     ],
     [],
   );
-  expect(update?.item.text).toBe("0.0.140 passed verification. Signing the Mac build next.");
+  expect(update?.item.text).toBe("• 0.0.140 passed verification. Signing the Mac build next.");
+});
+
+it("freezes grouped workstream bullets through silent cycles, reload and a later decision", () => {
+  let engine = start();
+  const stream = (id: string, text: string) => ({
+    id,
+    statusId: id,
+    projectId: "p",
+    title: "manager: private job title",
+    kind: "in-progress",
+    text,
+    updatedAt: iso(now),
+  });
+  const build = stream("build", "Build passed. Sign the package next.");
+  const review = stream("review", "Review paused. The owner needs the final PDF.");
+  const sync = (items: (typeof build)[], reconnect = false) =>
+    engine.sync("c", {
+      items: materialRows(items, engine.read("c")?.items ?? []),
+      work: [],
+      reconnect,
+    });
+  sync([build, review]);
+  now += AGENT_PROGRESS_INTERVAL_MS;
+  const published = sync([build, review]);
+  const text =
+    "• Build passed. Sign the package next.\n• Review paused. The owner needs the final PDF.";
+  expect(published.items[0]?.text).toBe(text);
+  expect(published.activity.map((event) => event.result)).toEqual([text]);
+  expect(published.alertIds).toEqual([]);
+  db.close();
+  engine = start();
+  engine.reconcile("c", published, false);
+  for (let i = 0; i < 5; i++) {
+    now += AGENT_PROGRESS_INTERVAL_MS;
+    const edited = {
+      ...build,
+      title: "Changed job title",
+      text: "Build passed.  Sign the package next",
+      updatedAt: iso(now),
+    };
+    expect(sync([{ ...review, updatedAt: iso(now) }, edited], true)).toEqual(published);
+  }
+  const question = {
+    id: "q",
+    statusId: "q",
+    projectId: "p",
+    version: iso(now),
+    openedAt: iso(now),
+    question: "Ship?",
+    recommendation: "Wait",
+  };
+  const decision = engine.sync("c", { work: [], decisions: [question] });
+  expect(decision.revision).toBe(published.revision + 1);
+  expect(decision.decisions).toEqual([question]);
+  expect(decision.activity).toEqual(published.activity);
+  const ref = {
+    messageId: `agent:pulse:${published.revision}:${published.updatedAt}:c`,
+    label: "coordinator update " + published.revision,
+    text,
+  };
+  expect(clarificationDestinationMatches(quoteReplyText(ref, "Which PDF?"), "c", decision)).toBe(
+    true,
+  );
+  expect(
+    clarificationDestinationMatches(
+      quoteReplyText({ ...ref, text: "Changed" }, "Which PDF?"),
+      "c",
+      decision,
+    ),
+  ).toBe(false);
+});
+
+it("chooses the explicit workstream update over duplicate worker progress", () => {
+  const status = {
+    id: "build",
+    projectId: "p",
+    statusId: "build",
+    kind: "done",
+    text: "Signed build ready",
+    updatedAt: iso(now),
+  };
+  const worker = { ...status, id: "agent:w", kind: "progress", text: "Signing the build" };
+  expect(coordinatorPulse("c", 1, iso(now), [worker, status], [])?.item.text).toBe(
+    "• Signed build ready.",
+  );
 });
