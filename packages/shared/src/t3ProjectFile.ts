@@ -1,7 +1,14 @@
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
-import { T3ProjectFile, T3_PROJECT_FILE_SCHEMA_URL } from "@t3tools/contracts";
+import {
+  type ProjectReadFileResult,
+  ProjectReadFileError,
+  CP_PROJECT_FILE_NAME,
+  T3_PROJECT_FILE_NAME,
+  T3ProjectFile,
+  T3_PROJECT_FILE_SCHEMA_URL,
+} from "@t3tools/contracts";
 
 import { fromLenientJson } from "./schemaJson.ts";
 
@@ -10,6 +17,41 @@ import { fromLenientJson } from "./schemaJson.ts";
  * decoded {@link T3ProjectFile}.
  */
 export const T3ProjectFileFromJson = fromLenientJson(T3ProjectFile);
+
+type ConfigRead = Pick<ProjectReadFileResult, "contents" | "truncated">;
+
+type ConfigResult = ConfigRead | "unreadable" | null;
+
+// Only a confirmed missing target permits fallback. A failed refresh can
+// retain a previous value, so classify the failure before using cached data.
+export function projectConfigRead(data: ConfigRead | null, error: unknown): ConfigResult {
+  if (error == null) return data ?? "unreadable";
+  if (error instanceof ProjectReadFileError) {
+    if (error.targetMissing !== undefined) return error.targetMissing ? null : "unreadable";
+    // Older servers serialize the native error as a nested Defect without its code.
+    const native = error.cause instanceof Error ? error.cause.cause : null;
+    if (
+      error.operation === "realpath-target" &&
+      native instanceof Error &&
+      native.message.startsWith("ENOENT:")
+    )
+      return null;
+  }
+  return "unreadable";
+}
+
+/** Choose a single source before decoding so broken or truncated cp.json never revives legacy actions. */
+export function resolveProjectConfig(preferred: ConfigResult, legacy: ConfigResult) {
+  const data = preferred ?? legacy;
+  return {
+    fileName: preferred || !legacy ? CP_PROJECT_FILE_NAME : T3_PROJECT_FILE_NAME,
+    hasConflict: Boolean(
+      preferred && legacy && preferred !== "unreadable" && legacy !== "unreadable",
+    ),
+    file:
+      data && data !== "unreadable" && !data.truncated ? parseT3ProjectFile(data.contents) : null,
+  };
+}
 
 const decodeT3ProjectFile = Schema.decodeExit(T3ProjectFileFromJson);
 

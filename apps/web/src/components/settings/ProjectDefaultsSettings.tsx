@@ -92,7 +92,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     workspaceSource === "project"
       ? null
       : repositoryEnvMode
-        ? `${resolveEnvModeLabel(repositoryEnvMode)} (t3.json)`
+        ? `${resolveEnvModeLabel(repositoryEnvMode)} (${t3File.fileName})`
         : null;
 
   function modelDisabledReason(instanceId: ProviderInstanceId, model: string): string | null {
@@ -292,8 +292,8 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             title="Checkout"
             description={
               isProjectScope
-                ? "Where new threads in this workspace start. A t3.json preference applies when the workspace has no override."
-                : "Where new threads start, unless overridden by the workspace or t3.json."
+                ? "Where new threads in this workspace start. A project file preference applies when the workspace has no override."
+                : "Where new threads start, unless overridden by the workspace or the project file."
             }
             status={
               inheritedEnvModeLabel ? `Repository default: ${inheritedEnvModeLabel}` : undefined

@@ -762,7 +762,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-actions",
     title: "Actions",
     to: "/settings/projects",
-    searchTerms: ["project commands scripts setup run dev server checkout worktree t3.json import"],
+    searchTerms: [
+      "project commands scripts setup run dev server checkout worktree cp.json t3.json import",
+    ],
   },
   {
     id: "environment-icon",

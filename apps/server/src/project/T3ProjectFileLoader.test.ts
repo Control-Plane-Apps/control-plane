@@ -28,6 +28,26 @@ const writeProjectFile = Effect.fn("writeProjectFile")(function* (cwd: string, c
 
 it.layer(TestLayer)("T3ProjectFileLoader", (it) => {
   describe("load", () => {
+    it.effect("uses cp.json alone, never merging or falling back on invalid contents", () =>
+      Effect.gen(function* () {
+        const loader = yield* T3ProjectFileLoader.T3ProjectFileLoader;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const preferred = path.join(cwd, "cp.json");
+        yield* fs.writeFileString(preferred, '{"iconPath":"cp.svg",}');
+        expect(Option.getOrNull(yield* loader.load(cwd))).toEqual({ iconPath: "cp.svg" });
+        yield* writeProjectFile(cwd, '{"scripts":[{"name":"Legacy","command":"echo legacy"}]}');
+        expect(Option.getOrNull(yield* loader.load(cwd))).toEqual({ iconPath: "cp.svg" });
+        for (const invalid of ["{", '{"scripts":[{}]}']) {
+          yield* fs.writeFileString(preferred, invalid);
+          expect(Option.isNone(yield* loader.load(cwd))).toBe(true);
+        }
+        yield* fs.remove(preferred);
+        expect(Option.getOrNull(yield* loader.load(cwd))?.scripts?.[0]?.name).toBe("Legacy");
+      }),
+    );
+
     it.effect("loads and decodes a valid t3.json", () =>
       Effect.gen(function* () {
         const loader = yield* T3ProjectFileLoader.T3ProjectFileLoader;

@@ -1634,7 +1634,7 @@ const makeWsRpcLayer = (
                         threadId,
                         "submodules",
                         "skipped",
-                        "disabled in t3.json",
+                        "disabled in project config",
                       ),
                     onSubmoduleLine: (line) => {
                       const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
@@ -3467,6 +3467,12 @@ const makeWsRpcLayer = (
               Effect.mapError(
                 (cause) =>
                   new ProjectReadFileError({
+                    targetMissing:
+                      cause._tag === "WorkspaceFileSystemOperationError" &&
+                      cause.operation === "realpath-target" &&
+                      cause.cause instanceof Error &&
+                      "code" in cause.cause &&
+                      cause.cause.code === "ENOENT",
                     ...input,
                     ...projectFileFailureContext(cause),
                     cause,
