@@ -54,8 +54,7 @@ const makeHome = (prefix: string) => {
 
 const migrate = (dbPath: string) =>
   Effect.void.pipe(
-    Effect.provide(makeSqlitePersistenceLive(dbPath)),
-    Effect.provide(NodeServices.layer),
+    Effect.provide(makeSqlitePersistenceLive(dbPath).pipe(Layer.provideMerge(NodeServices.layer))),
   );
 
 /** Live, archived and soft-deleted threads with old and recent events, receipts and activities. */
@@ -147,8 +146,11 @@ const configFor = (home: ReturnType<typeof makeHome>) =>
     const config = yield* ServerConfig;
     return { ...config, dbPath: home.dbPath };
   }).pipe(
-    Effect.provide(ServerConfig.layerTest(home.baseDir, home.baseDir)),
-    Effect.provide(NodeServices.layer),
+    Effect.provide(
+      ServerConfig.layerTest(home.baseDir, home.baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
   );
 
 const sweepResult = (
@@ -249,9 +251,8 @@ describe("DatabaseRetentionOffline", () => {
             makeOfflineDatabaseRetentionLayer({
               config: offlineConfig,
               dbPath: offlineHome.dbPath,
-            }),
+            }).pipe(Layer.provideMerge(NodeServices.layer)),
           ),
-          Effect.provide(NodeServices.layer),
         );
         expect(offline.exhausted).toBe(true);
         expect(offline.skippedReason).toBeNull();
@@ -295,8 +296,11 @@ describe("DatabaseRetentionOffline", () => {
         vacuum: false,
         now,
       }).pipe(
-        Effect.provide(makeOfflineDatabaseRetentionLayer({ config, dbPath: home.dbPath })),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(
+          makeOfflineDatabaseRetentionLayer({ config, dbPath: home.dbPath }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
         Effect.exit,
       );
       holder.close();

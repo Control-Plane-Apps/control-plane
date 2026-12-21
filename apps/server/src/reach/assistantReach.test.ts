@@ -146,13 +146,14 @@ const EngineLayer = OrchestrationEngineLive.pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-const TestLayer = Layer.mergeAll(
-  AssistantToolkitHandlers,
-  ThreadsToolkitHandlers,
-  ProjectionThreadMessageRepositoryLive,
-  ProjectionThreadActivityRepositoryLive,
-  ProjectionTurnRepositoryLive,
-).pipe(
+const TestLayer = Layer.mergeAll(AssistantToolkitHandlers, ThreadsToolkitHandlers).pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(
+      ProjectionThreadMessageRepositoryLive,
+      ProjectionThreadActivityRepositoryLive,
+      ProjectionTurnRepositoryLive,
+    ),
+  ),
   Layer.provideMerge(
     Layer.mock(ServerSettingsService)({ getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS) }),
   ),

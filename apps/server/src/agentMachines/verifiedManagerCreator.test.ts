@@ -71,20 +71,20 @@ it.effect("requires the current grant and refuses a repin after revocation", () 
           ),
         ),
         Effect.provide(
-          Layer.mock(EnvironmentAuth)({
-            authenticateHttpRequest: () =>
-              Effect.succeed({
-                sessionId: AuthSessionId.make("synthetic"),
-                subject,
-                method: "bearer-access-token" as const,
-                scopes: ["orchestration:read", "orchestration:operate"] as const,
-              }),
-          }),
-        ),
-        Effect.provide(
-          Layer.mock(ServerEnvironment)({
-            getEnvironmentId: Effect.succeed(EnvironmentId.make(machineId)),
-          }),
+          Layer.mergeAll(
+            Layer.mock(EnvironmentAuth)({
+              authenticateHttpRequest: () =>
+                Effect.succeed({
+                  sessionId: AuthSessionId.make("synthetic"),
+                  subject,
+                  method: "bearer-access-token" as const,
+                  scopes: ["orchestration:read", "orchestration:operate"] as const,
+                }),
+            }),
+            Layer.mock(ServerEnvironment)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make(machineId)),
+            }),
+          ),
         ),
         Effect.map((response) => HttpServerResponse.toWeb(response)),
       );
