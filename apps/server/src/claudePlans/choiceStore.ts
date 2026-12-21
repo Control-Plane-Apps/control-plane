@@ -32,7 +32,8 @@ export class ClaudePlanChoiceStore {
     this.db.close();
   }
 
-  get(owner: string, instance: string, role: ClaudePlanRole): StoredChoice {
+  /** One row per legacy role. Both mirror the global choice once the owner converges them. */
+  private row(owner: string, instance: string, role: ClaudePlanRole): StoredChoice {
     const row = this.db
       .prepare(
         "SELECT revision, identity, accountId FROM claude_plan_choices WHERE owner=? AND instance=? AND role=?",
@@ -47,6 +48,63 @@ export class ClaudePlanChoiceStore {
       : initialChoice;
   }
 
+  private write(owner: string, instance: string, role: ClaudePlanRole, choice: StoredChoice) {
+    this.db
+      .prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
+      revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`)
+      .run(owner, instance, role, choice.revision, choice.identity, choice.accountId);
+  }
+
+  /**
+   * The one Claude account every thread uses. The Projects row is canonical:
+   * it was the choice for most work before the roles merged, and a peer whose
+   * owner still keeps two choices follows it for Assistant threads too.
+   */
+  get(owner: string, instance: string): StoredChoice {
+    return this.row(owner, instance, "projects");
+  }
+
+  /** The row a legacy role-scoped delivery or receipt refers to. */
+  getRole(owner: string, instance: string, role: ClaudePlanRole): StoredChoice {
+    return this.row(owner, instance, role);
+  }
+
+  /**
+   * Owner only. Rewrites a split choice from before the merge as the Projects
+   * choice for both roles, under a revision newer than either, so peers that
+   * still route by role receive it as an ordinary switch. Returns whether it wrote.
+   */
+  converge(owner: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const instances = this.db
+        .prepare("SELECT DISTINCT instance FROM claude_plan_choices WHERE owner=?")
+        .all(owner)
+        .map((row) => String(row.instance));
+      let wrote = false;
+      for (const instance of instances) {
+        const projects = this.row(owner, instance, "projects");
+        const assistant = this.row(owner, instance, "assistant");
+        if (
+          projects.revision === assistant.revision &&
+          projects.identity === assistant.identity &&
+          projects.accountId === assistant.accountId
+        )
+          continue;
+        const next = { ...projects, revision: Math.max(projects.revision, assistant.revision) + 1 };
+        this.write(owner, instance, "projects", next);
+        this.write(owner, instance, "assistant", next);
+        wrote = true;
+      }
+      this.db.exec("COMMIT");
+      return wrote;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   appliedAccount(
     owner: string,
     receiver: string,
@@ -55,7 +113,7 @@ export class ClaudePlanChoiceStore {
     revision: number,
     identity: string | null,
   ) {
-    const applied = this.get(owner, instance, role);
+    const applied = this.row(owner, instance, role);
     return applied.revision === revision &&
       applied.identity === identity &&
       this.receipt(owner, receiver, instance, role, revision) === "switched"
@@ -69,7 +127,7 @@ export class ClaudePlanChoiceStore {
     instance: string,
     role: ClaudePlanRole,
     revision: number,
-  ) {
+  ): "switched" | "needsSignIn" | "updateRequired" | "waiting" {
     const status = this.db
       .prepare(
         "SELECT status FROM claude_plan_receipts WHERE owner=? AND machine=? AND instance=? AND role=? AND revision=?",
@@ -129,7 +187,7 @@ export class ClaudePlanChoiceStore {
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const previous = this.get(owner, instance, role);
+      const previous = this.row(owner, instance, role);
       if (
         revision < previous.revision ||
         (revision === previous.revision && identity !== previous.identity)
@@ -137,18 +195,11 @@ export class ClaudePlanChoiceStore {
         throw new Error("Stale Claude plan revision.");
       }
       const waiting = identity !== null && matchedAccount === null;
-      this.db
-        .prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
-        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`)
-        .run(
-          owner,
-          instance,
-          role,
-          revision,
-          identity,
-          waiting ? previous.accountId : matchedAccount,
-        );
+      this.write(owner, instance, role, {
+        revision,
+        identity,
+        accountId: waiting ? previous.accountId : matchedAccount,
+      });
       if (receiver)
         this.acknowledge(
           owner,
@@ -167,26 +218,27 @@ export class ClaudePlanChoiceStore {
     }
   }
 
-  /** The owner compares and increments in the same write transaction. */
+  /**
+   * The owner compares and increments in the same write transaction, and
+   * writes both legacy role rows so every peer version gets the same account.
+   */
   set(
     owner: string,
     instance: string,
-    role: ClaudePlanRole,
     expectedRevision: number,
     accountId: string | null,
     identity: string | null,
   ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const previous = this.get(owner, instance, role);
+      const previous = this.row(owner, instance, "projects");
+      const assistant = this.row(owner, instance, "assistant");
       if (previous.revision !== expectedRevision)
         throw new Error("The choice changed. Refresh and try again.");
-      const revision = expectedRevision + 1;
-      this.db
-        .prepare(`INSERT INTO claude_plan_choices (owner, instance, role, revision, identity, accountId)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner, instance, role) DO UPDATE SET
-        revision=excluded.revision, identity=excluded.identity, accountId=excluded.accountId`)
-        .run(owner, instance, role, revision, identity, accountId);
+      const revision = Math.max(previous.revision, assistant.revision) + 1;
+      const next = { revision, identity, accountId };
+      this.write(owner, instance, "projects", next);
+      this.write(owner, instance, "assistant", next);
       this.db.exec("COMMIT");
       return { previous, revision };
     } catch (error) {

@@ -17,14 +17,9 @@ import { primaryServerProvidersAtom, serverEnvironment } from "../../state/serve
 import { useUsage } from "../../state/usage";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
-import {
-  formatResetIn,
-  quotaWindows,
-  selectedAccounts,
-  shortWindowLabel,
-} from "../usage/providerQuota";
+import { formatResetIn, quotaWindows, shortWindowLabel } from "../usage/providerQuota";
 
-type Plans = Pick<ReturnType<typeof useClaudePlans>, "state" | "selectedAccountIds"> & {
+type Plans = Pick<ReturnType<typeof useClaudePlans>, "state" | "selectedAccountId"> & {
   error?: string | null;
   supported?: boolean;
 };
@@ -58,32 +53,31 @@ export function providerReadings(provider: ServerProvider, plans?: Plans) {
         driver: provider.driver,
         key: provider.instanceId,
         title,
-        role: "",
         identity: plans.error ? "Account data out of date" : "Checking account",
         windows: quotaWindows(),
       },
     ];
   }
   if (plans?.state && plans.state.accounts.length > 1) {
-    return selectedAccounts(plans.state.accounts, plans.selectedAccountIds).map(
-      ({ account, role }) => ({
+    // One row for the account every thread runs on; deselected accounts stay in the picker.
+    const account = plans.state.accounts.find(({ id }) => id === plans.selectedAccountId);
+    return [
+      {
         driver: provider.driver,
         key: provider.instanceId,
         title,
-        role,
         identity: account?.label ?? "Default",
         windows: quotaWindows(
           account?.signInState === "signedIn" ? account.usageLimits : undefined,
         ),
-      }),
-    );
+      },
+    ];
   }
   return [
     {
       driver: provider.driver,
       key: provider.instanceId,
       title,
-      role: "",
       identity: provider.auth.label ?? provider.auth.email?.replace(/^(.).*@/, "$1…@"),
       windows: quotaWindows(provider.usageLimits),
     },
@@ -103,9 +97,9 @@ const providerColor = (driver?: string) => (driver && PROVIDER_COLORS[driver]) ?
 const RING_RADIUS = 7.6;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-/** What the ring can show for one provider: the account Projects run on, when Claude has two plans. */
+/** What the ring can show for one provider: for Claude, the selected account. */
 export function meterCandidate(readings: readonly Reading[]) {
-  const reading = readings.find(({ role }) => role === "Projects") ?? readings[0];
+  const reading = readings[0];
   const driver = reading?.driver;
   return {
     driver: String(driver ?? ""),
@@ -149,11 +143,10 @@ function Ring({ pick }: { pick: UsageRingState }) {
 }
 
 export function usageLabel(readings: readonly Reading[]) {
-  const summary = readings.map(({ title, role, identity, windows }) => {
+  const summary = readings.map(({ title, identity, windows }) => {
     const first = windows[0];
     return [
       title,
-      role,
       identity,
       first ? first.label + " " + first.remaining + "% left" : "Usage unavailable",
     ]
@@ -167,12 +160,11 @@ export function usageLabel(readings: readonly Reading[]) {
 export function UsageReading({ readings, now }: { readings: readonly Reading[]; now: number }) {
   return (
     <>
-      {readings.map(({ key, driver, title, role, identity, windows }) => (
-        <div key={key + role} className="contents">
+      {readings.map(({ key, driver, title, identity, windows }) => (
+        <div key={key} className="contents">
           <div className="col-span-4 mt-3 flex min-w-0 items-baseline gap-2">
             <span className="min-w-0 truncate text-[13px] leading-[22px] font-medium text-foreground">
               {title}
-              {role && " · " + role}
             </span>
             {identity && (
               <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground">
@@ -339,7 +331,7 @@ export function ProviderUsageShortcut() {
   const environmentId = usePrimaryEnvironmentId();
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const [failed, setFailed] = useState(false);
-  // The ring reads the first Claude instance's plans, so two plans show the Projects one.
+  // The ring reads the first Claude instance's selected account.
   const claude = enabled.find((provider) => provider.driver === "claudeAgent");
   const plans = useClaudePlans(undefined, claude?.instanceId);
   const usage7d = useUsageLast7Days();

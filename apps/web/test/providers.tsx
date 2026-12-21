@@ -69,28 +69,25 @@ const accounts: ClaudePlanState["accounts"] = ["Personal", "Studio"]
   }));
 
 function Fixture() {
-  const [selected, setSelected] = useState({
-    assistant: "Personal",
-    projects: query.has("split") ? "Studio" : "Personal",
-  });
+  const [selected, setSelected] = useState(query.get("selected") ?? "Studio");
   const [disabled, setDisabled] = useState<string[]>(query.has("disabled") ? ["claudeAgent"] : []);
   const [expanded, setExpanded] = useState("");
   const state: ClaudePlanState = {
     accounts,
     ownerEnvironmentId: EnvironmentId.make("fixture"),
     instanceId: ProviderInstanceId.make("claudeAgent"),
-    assistant: { accountId: selected.assistant, revision: 1 },
-    projects: { accountId: selected.projects, revision: 1 },
+    assistant: { accountId: selected, revision: 1 },
+    projects: { accountId: selected, revision: 1 },
     machines: [],
   };
   const plans = {
     state,
-    selectedAccountIds: selected,
+    selectedAccountId: selected,
     supported: true,
     error: null,
     pending: false,
     refresh: async () => {},
-    select: async (id: string) => setSelected({ assistant: id, projects: id }),
+    select: async (id: string) => setSelected(id),
   };
   const readings = providers
     .filter((provider) => !disabled.includes(provider.instanceId))

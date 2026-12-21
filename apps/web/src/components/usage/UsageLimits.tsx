@@ -345,7 +345,10 @@ export function UsageLimitsSection({
     plans.state !== undefined &&
     (selectedEnvironmentIds === null || selectedEnvironmentIds.has(plans.state.ownerEnvironmentId));
   const planAccounts = ownerSelected
-    ? claudePlanLimitAccounts(plans.state, plans.selectedAccountIds)
+    ? claudePlanLimitAccounts(plans.state, {
+        assistant: plans.selectedAccountId,
+        projects: plans.selectedAccountId,
+      })
     : [];
   return <UsageLimitsPooled presentations={selected} planAccounts={planAccounts} now={now} />;
 }

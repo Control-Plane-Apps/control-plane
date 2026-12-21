@@ -41,12 +41,14 @@ Claude Code's verbose mode can stay enabled when you use Claude for text generat
 thread titles, branch names, commit messages, and pull request descriptions. On a remote connection,
 T3 Code uses the Claude configuration on the connected server.
 
-## Choose accounts for the Assistant and Projects
+## Switch Claude accounts
 
-On servers that support plan selection, **Settings > Providers** can assign accounts
-within a single Claude instance. The Assistant choice applies to its main thread
-and pinned channels. The Projects choice applies to project coordinators, their
-agents, and ordinary threads. A schedule uses the choice for its target thread.
+On servers that support plan selection, **Settings > Providers** can switch the
+account a single Claude instance uses. One choice applies everywhere: the
+Assistant, project coordinators, their agents, ordinary threads and schedules.
+The usage popover shows only the selected account; the others stay in the picker.
+Servers that kept separate Assistant and Projects accounts move both to the
+Projects account when they update.
 
 An active turn finishes on its original account. At the next idle message, Control
 Plane tries native resume if both accounts use the same conversation directory.
@@ -57,7 +59,7 @@ For linked machines, set `claudePlanOwnerEnvironmentId` in each server’s setti
 owner environment ID, including on the owner itself. With the setting absent or null,
 each machine owns its own choices. After changing the owner, reconnect the client
 to refresh its environment descriptor. Moving the Assistant preserves ownership. The client needs a connection to that owner
-to change a choice. Each machine matches the owner's choice to its own signed-in
+to change the choice. Each machine matches the owner's choice to its own signed-in
 account. An offline machine catches up when it reconnects. If the account is
 missing, sign in on that machine. The previous choice stays active until the
 machine can apply the change.

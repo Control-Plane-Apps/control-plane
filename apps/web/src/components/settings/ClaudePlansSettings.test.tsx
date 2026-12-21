@@ -80,7 +80,7 @@ beforeEach(async () => {
           pending: false,
           error: null,
           select: vi.fn(),
-          selectedAccountIds: { assistant: null, projects: null },
+          selectedAccountId: null,
         }}
         readOnly={false}
       />,

@@ -10,7 +10,6 @@ import {
   ClaudeSettings,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
-  type ClaudePlanRole,
   type ClaudePlanState,
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
@@ -61,13 +60,10 @@ function errorMessage(result: Extract<AtomCommandResult<unknown, unknown>, { _ta
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 
-function selectedAccountId(
-  state: ClaudePlanState | undefined,
-  role: ClaudePlanRole,
-  defaultFolder: string | undefined,
-) {
+/** The one account every thread uses. The owner mirrors it under both legacy roles. */
+function selectedAccountId(state: ClaudePlanState | undefined, defaultFolder: string | undefined) {
   if (!state) return null;
-  const selected = state[role].accountId;
+  const selected = state.projects.accountId;
   if (selected !== null)
     return state.accounts.some((account) => account.id === selected) ? selected : null;
   const matches = state.accounts.filter((account) => account.configDir.trim() === defaultFolder);
@@ -154,11 +150,16 @@ export function useClaudePlans(
     store.setState({ pending: true, read: null });
     const rollback: SetClaudePlanInput[] = [];
     let state = store.getState().state;
-    for (const input of inputs) {
-      const result = await write({ environment, change: input });
+    for (const [index, input] of inputs.entries()) {
+      // An owner on an older version keeps the roles apart; current owners
+      // switch both with the first request, so the follow-up is skipped.
+      if (index > 0 && state?.[input.role].accountId === input.accountId) continue;
+      const pending =
+        index > 0 && state ? { ...input, expectedRevision: state[input.role].revision } : input;
+      const result = await write({ environment, change: pending });
       if (result._tag === "Failure") {
-        // The owner accepts one role per request. Its revision-checked undo
-        // cannot overwrite a concurrent choice made on another device.
+        // An older owner accepts one role per request. Its revision-checked
+        // undo cannot overwrite a concurrent choice made on another device.
         let rollbackError: string | null = null;
         for (const reverse of rollback) {
           const restored = await write({ environment, change: reverse });
@@ -169,7 +170,7 @@ export function useClaudePlans(
           errorMessage(result),
           rollbackError && "Could not restore the previous account. " + rollbackError,
           latest._tag === "Success"
-            ? "Check both accounts and try again."
+            ? "Check the Claude account and try again."
             : "Account selection unknown. Refresh to verify. " + errorMessage(latest),
         ]
           .filter(Boolean)
@@ -216,20 +217,22 @@ export function useClaudePlans(
   function select(accountId: string) {
     const current = view.state;
     if (!current || !current.accounts.some((account) => account.id === accountId)) return;
-    const roles = ["assistant", "projects"] as const;
+    if (current.projects.accountId === accountId && current.assistant.accountId === accountId)
+      return;
+    // Projects first: it is the global choice. Assistant follows only on an older owner.
     return change(
-      roles
-        .filter((role) => current[role].accountId !== accountId)
-        .map((role) => ({ instanceId, role, accountId, expectedRevision: current[role].revision })),
+      (["projects", "assistant"] as const).map((role) => ({
+        instanceId,
+        role,
+        accountId,
+        expectedRevision: current[role].revision,
+      })),
     );
   }
 
   return {
     supported,
-    selectedAccountIds: {
-      assistant: selectedAccountId(supported ? view.state : undefined, "assistant", defaultFolder),
-      projects: selectedAccountId(supported ? view.state : undefined, "projects", defaultFolder),
-    },
+    selectedAccountId: selectedAccountId(supported ? view.state : undefined, defaultFolder),
     state: supported ? view.state : undefined,
     pending: view.pending,
     error: !supported ? null : offline ? "The Claude plan owner is offline." : view.error,

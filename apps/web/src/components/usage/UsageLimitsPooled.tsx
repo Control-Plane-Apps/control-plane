@@ -5,7 +5,6 @@ import {
   formatDuration,
   formatResetsIn,
   type LimitAccount,
-  type LimitPlanGroup,
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
@@ -497,11 +496,6 @@ function PoolWindowCard({
   );
 }
 
-/** `Used by Projects and Assistant`: who runs on this plan now. */
-function planInUseText(group: LimitPlanGroup): string {
-  return `Used by ${group.inUse.map((role) => (role === "projects" ? "Projects" : "Assistant")).join(" and ")}`;
-}
-
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
   const label = getDriverOption(pool.driver)?.label ?? String(pool.driver);
@@ -518,7 +512,8 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
         {pool.planGroup ? `${label} · ${pool.planGroup.label}` : label}
         {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
           <span className="ms-auto text-xs font-normal text-muted-foreground">
-            {planInUseText(pool.planGroup)}
+            {/* Every thread runs on the one selected plan. */}
+            In use
           </span>
         ) : null}
       </h2>

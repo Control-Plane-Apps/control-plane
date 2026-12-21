@@ -1926,7 +1926,7 @@ describe("AgentMachines.placementInputs", () => {
       (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite"),
     );
     try {
-      db.set("env-home", "claudeAgent", "projects", 0, "work", "1".repeat(64));
+      db.set("env-home", "claudeAgent", 0, "work", "1".repeat(64));
       yield* syncPlan;
       return db.receipt("env-home", "env-mini", "claudeAgent", "projects", 1);
     } finally {
@@ -1964,6 +1964,8 @@ describe("AgentMachines.placementInputs", () => {
           expect(yield* placeCodex).toMatchObject({ kind: "placed", machineId: "env-mini" });
           expect(h.peer.requests.map((r) => r.path)).toEqual([
             "/.well-known/t3/environment",
+            // The global choice goes out under both legacy roles for older peers.
+            CLAUDE_PLAN_PEER_PATH,
             CLAUDE_PLAN_PEER_PATH,
             "/api/orchestration/shell",
             // Placement and the subsequent model resolution each verify readiness.
@@ -2019,7 +2021,7 @@ describe("AgentMachines.placementInputs", () => {
           expect(shells()).toHaveLength(reason === "shell refusal" ? 1 : 0);
           if (reason === "shell refusal") {
             yield* syncPlan;
-            expect(h.peer.requests.filter((r) => r.path === CLAUDE_PLAN_PEER_PATH)).toHaveLength(2);
+            expect(h.peer.requests.filter((r) => r.path === CLAUDE_PLAN_PEER_PATH)).toHaveLength(4);
             expect((yield* machines.healthOf("env-mini")).status).toBe("needs-relink");
             expect((yield* placeCodex).kind).toBe("rejected");
             expect(shells()).toHaveLength(1);

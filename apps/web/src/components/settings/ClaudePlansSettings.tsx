@@ -10,7 +10,7 @@ import {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState, type ReactNode } from "react";
-import { quotaLabel, quotaWindows, selectedAccounts } from "../usage/providerQuota";
+import { quotaLabel, quotaWindows } from "../usage/providerQuota";
 import { useClaudePlans } from "~/hooks/useClaudePlans";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { randomUUID } from "~/lib/utils";
@@ -42,23 +42,12 @@ export function ClaudeAccountChoice({
 }: Pick<SettingsProps, "plans" | "readOnly">) {
   const accounts = plans.state?.accounts;
   if (!accounts || accounts.length < 2) return null;
-  const choices = selectedAccounts(accounts, plans.selectedAccountIds);
-  const current =
-    plans.state?.assistant.accountId && plans.state.projects.accountId && choices.length === 1
-      ? choices[0]?.account
-      : undefined;
+  // One account for the Assistant and every Project, on every linked machine.
+  const current = plans.state?.projects.accountId
+    ? accounts.find((account) => account.id === plans.selectedAccountId)
+    : undefined;
   return (
     <div className="min-w-0">
-      {!current && (
-        <p className="mb-1 text-[13px] leading-[18px] text-settings-muted [overflow-wrap:anywhere]">
-          {choices
-            .map(
-              ({ role, account }) =>
-                (role || "Both default to") + ": " + (account?.label ?? "Default"),
-            )
-            .join(" · ")}
-        </p>
-      )}
       <Tooltip>
         <TooltipTrigger
           render={
@@ -91,7 +80,7 @@ export function ClaudeAccountChoice({
               >
                 {!current && (
                   <option value="" disabled>
-                    Choose for Assistant and Projects
+                    Choose an account
                   </option>
                 )}
                 {accounts.map((account) => {
@@ -136,11 +125,9 @@ export function accountStatus(plans: SettingsProps["plans"]) {
   if (plans.error) return "Check account status";
   const accounts = plans.state?.accounts;
   if (!accounts || accounts.length < 2) return undefined;
-  const choices = selectedAccounts(accounts, plans.selectedAccountIds);
-  const current = choices.length === 1 ? choices[0]?.account : undefined;
-  if (!plans.state?.assistant.accountId || !plans.state.projects.accountId)
-    return "Using account defaults";
-  return current ? current.label + " for all work" : "Separate accounts";
+  if (!plans.state?.projects.accountId) return "Using the default account";
+  const current = accounts.find((account) => account.id === plans.selectedAccountId);
+  return current ? current.label + " for all work" : "Choose an account";
 }
 
 export function ClaudeAccountRow({
@@ -338,8 +325,8 @@ export function ClaudePlansSettings({
       {state?.machines
         .filter((machine) => machine.status !== "switched" || machine.runningOnPreviousAccount)
         .map((machine) => (
-          <p className="text-xs text-muted-foreground" key={machine.environmentId + machine.role}>
-            {names.get(machine.environmentId) ?? machine.environmentId} · {machine.role} ·{" "}
+          <p className="text-xs text-muted-foreground" key={machine.environmentId}>
+            {names.get(machine.environmentId) ?? machine.environmentId} ·{" "}
             {claudePlanStatusText(machine.status)}
             {machine.runningOnPreviousAccount
               ? " · " + machine.runningOnPreviousAccount + " running on the previous account"

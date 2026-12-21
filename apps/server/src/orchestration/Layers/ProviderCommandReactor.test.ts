@@ -5733,7 +5733,7 @@ describe("ProviderCommandReactor", () => {
     }
   });
 
-  it("launches the global Assistant on its own account after a Projects choice", async () => {
+  it("launches the global Assistant on the one Claude account, even from a split choice", async () => {
     const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-assistant-role-"));
     const harness = await createHarness({
       baseDir,
@@ -5749,7 +5749,9 @@ describe("ProviderCommandReactor", () => {
       NodePath.join(harness.stateDir, "claude-plan-choices.sqlite"),
     );
     try {
-      store.set("home", "claudeAgent", "projects", 0, "next", "fake");
+      // A store from before the roles merged: Assistant on one plan, Projects on another.
+      store.receive("home", "claudeAgent", "assistant", 3, "a".repeat(64), "old");
+      store.receive("home", "claudeAgent", "projects", 1, "b".repeat(64), "next");
     } finally {
       store.close();
     }
@@ -5770,7 +5772,7 @@ describe("ProviderCommandReactor", () => {
     );
     await dispatchUserTurn(harness, { id: "assistant", text: "Hello Assistant" });
     await sent.promise;
-    expect(harness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("claudeAccountId");
+    expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({ claudeAccountId: "next" });
   });
 
   it("keeps a live turn on its account and hands a failed native resume to the queued message", async () => {
@@ -5817,7 +5819,7 @@ describe("ProviderCommandReactor", () => {
       NodePath.join(harness.stateDir, "claude-plan-choices.sqlite"),
     );
     try {
-      store.set("home", "claudeAgent", "projects", 0, "next", "fake");
+      store.set("home", "claudeAgent", 0, "next", "fake");
     } finally {
       store.close();
     }
