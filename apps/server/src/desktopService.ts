@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Native service ownership uses OS processes and filesystem locks.
 // The backend owns the lock for its entire OS process lifetime. In particular,
 // Electron exiting or closing its Effect scopes cannot release this writer.
 import * as NodeFS from "node:fs";

@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Exercise the native boundary with real files in isolated fixtures.
 import * as NodeAssert from "node:assert/strict";
 import { describe, it } from "@effect/vitest";
 import * as NodeFSP from "node:fs/promises";

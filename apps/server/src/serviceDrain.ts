@@ -116,7 +116,7 @@ export function registerDrain(idle: () => Promise<boolean>) {
   };
 }
 
-export const installDrain = (idle: Effect.Effect<boolean, unknown>) =>
+export const installDrain = <E>(idle: Effect.Effect<boolean, E>) =>
   Effect.acquireRelease(
     Effect.sync(() => {
       const controller = new AbortController();

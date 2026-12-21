@@ -17,7 +17,14 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { admissionLayer } from "../agentMachines/admission.ts";
 import { fixtureHost, pressuredHost, roomyHost } from "../agentMachines/testFixtures.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { agentCreateIds, agentPushId, agentStopId, resumeAssignment } from "./agentProtocol.ts";
+import { formatAgentResult } from "./agentPushes.ts";
+import {
+  agentDeliveryStartId,
+  agentCreateIds,
+  agentPushId,
+  agentStopId,
+  resumeAssignment,
+} from "./agentProtocol.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
 import { currentHandoffs } from "./handoffRecovery.ts";
 import { recoverInterruptedAssignment, recoveryPrefix } from "./Services/OrchestrationEngine.ts";
@@ -225,6 +232,73 @@ for (const change of ["Stop", "result", "approval", "run", "queue", "receipt"] a
         yield* sql`SELECT 1 FROM orchestration_command_receipts
         WHERE command_id=${recoveryId}`,
       ).toHaveLength(0);
+    }).pipe(Effect.provide(EngineLayer)),
+  );
+}
+
+for (const text of [null, "A real result"] as const) {
+  it.effect("reconciles only consumed empty interruption notices: " + String(text), () =>
+    Effect.gen(function* () {
+      const { engine, sql, claim } = yield* fixture;
+      const id = agentPushId(worker, ids.messageId);
+      yield* engine.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(id),
+        threadId: COORDINATOR,
+        createdAt: NOW,
+        message: {
+          messageId: MessageId.make(id),
+          attachments: [],
+          source: { kind: "agent", threadId: worker, replyPath: [COORDINATOR, worker] },
+          text: formatAgentResult({
+            agentTitle: worker,
+            agentThreadId: worker,
+            outcome: { kind: "stopped" },
+            text,
+            questions: [],
+          }),
+        },
+      });
+      yield* claim.pipe(Effect.flip);
+      const [push] = yield* sql<{
+        text: string;
+      }>`SELECT text FROM projection_thread_messages WHERE message_id=${id}`;
+      yield* engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(agentDeliveryStartId(id)),
+        threadId: COORDINATOR,
+        message: {
+          messageId: MessageId.make(id),
+          role: "user",
+          text: push!.text,
+          attachments: [],
+          source: { kind: "agent", threadId: worker, replyPath: [COORDINATOR, worker] },
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+      yield* claim.pipe(Effect.flip);
+      for (const status of ["running", "ready"] as const) {
+        yield* engine.dispatch({
+          type: "thread.session.set",
+          threadId: COORDINATOR,
+          commandId: CommandId.make("owner:" + status),
+          session: {
+            threadId: COORDINATOR,
+            status,
+            providerName: "codex",
+            providerInstanceId: CODEX,
+            runtimeMode: "approval-required",
+            activeTurnId: status === "running" ? TurnId.make("consume") : null,
+            lastError: null,
+            updatedAt: NOW,
+          },
+          createdAt: NOW,
+        });
+      }
+      if (text === null) yield* claim;
+      else yield* claim.pipe(Effect.flip);
     }).pipe(Effect.provide(EngineLayer)),
   );
 }

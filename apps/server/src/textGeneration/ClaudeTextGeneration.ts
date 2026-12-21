@@ -75,6 +75,17 @@ const ClaudeOutputMessage = Schema.Struct({
 });
 const isClaudeOutputEnvelope = Schema.is(ClaudeOutputEnvelope);
 
+const isTextGenerationError = Schema.is(TextGenerationError);
+const decodeIsolatedAnswer = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("result"),
+      subtype: Schema.Literal("success"),
+      is_error: Schema.Literal(false),
+      result: Schema.String,
+    }),
+  ),
+);
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeClaudeOutput = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Union([ClaudeOutputEnvelope, Schema.Array(ClaudeOutputMessage)])),
@@ -272,22 +283,13 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         { concurrency: "unbounded" },
       );
       if (code !== 0) return yield* answerError("Claude could not produce an isolated answer.");
-      const response = yield* Schema.decodeEffect(
-        Schema.fromJsonString(
-          Schema.Struct({
-            type: Schema.Literal("result"),
-            subtype: Schema.Literal("success"),
-            is_error: Schema.Literal(false),
-            result: Schema.String,
-          }),
-        ),
-      )(stdout);
+      const response = yield* decodeIsolatedAnswer(stdout);
       return response.result;
     },
     Effect.scoped,
     Effect.timeout("90 seconds"),
     Effect.mapError((error) =>
-      error instanceof TextGenerationError
+      isTextGenerationError(error)
         ? error
         : answerError("Claude isolated generation timed out, failed or returned invalid output."),
     ),

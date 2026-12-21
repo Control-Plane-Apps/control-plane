@@ -36,6 +36,12 @@ const EVENT_TEXT: Record<AgentLifecycleEvent, string> = {
   failed: "This agent's turn failed",
 };
 
+const review =
+  "Use cp_status_list to verify the current assignment, request and unchanged row revision before any cp_status_set. If uncertain, leave Status unchanged. Escalate unresolved failures and approvals separately.";
+export function delayedStatusReminder(event: AgentLifecycleEvent) {
+  return EVENT_TEXT[event] + ". " + review;
+}
+
 /**
  * The prompt to update the rows that list an agent, or undefined when none
  * does. Delayed evidence must not name a potentially reassigned row.
@@ -48,9 +54,7 @@ export function agentStatusReminder(
 ): string | undefined {
   const rows = openStatusesForAgent(statuses, agentId);
   if (rows.length === 0) return undefined;
-  const review =
-    "Use cp_status_list to verify the current assignment, request and unchanged row revision before any cp_status_set. If uncertain, leave Status unchanged. Escalate unresolved failures and approvals separately.";
-  if (delayed) return EVENT_TEXT[event] + ". " + review;
+  if (delayed) return delayedStatusReminder(event);
   const named = rows
     .map((status) => `"${status.title}" [status:${status.id}] (${status.state})`)
     .join(", ");

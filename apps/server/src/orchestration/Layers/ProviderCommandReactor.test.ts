@@ -394,6 +394,9 @@ describe("ProviderCommandReactor", () => {
         }),
       ),
     );
+    const generateCoordinatorAnswer = vi.fn<
+      NonNullable<TextGeneration["Service"]["generateCoordinatorAnswer"]>
+    >(() => Effect.succeed("The checks are running."));
     const generateThreadTitle = vi.fn<TextGeneration["Service"]["generateThreadTitle"]>((_) =>
       Effect.fail(
         new TextGenerationError({
@@ -682,6 +685,7 @@ describe("ProviderCommandReactor", () => {
         Layer.mock(TextGeneration, {
           generateBranchName,
           generateThreadTitle,
+          generateCoordinatorAnswer,
         }),
       ),
       Layer.provideMerge(
@@ -847,6 +851,7 @@ describe("ProviderCommandReactor", () => {
       createWorktree,
       refreshStatus,
       generateBranchName,
+      generateCoordinatorAnswer,
       generateThreadTitle,
       runtimeSessions,
       sessionDirectory,
@@ -4745,6 +4750,18 @@ describe("ProviderCommandReactor", () => {
     );
     await dispatchUserTurn(harness, { id: "steer", text: "Use the first option" });
     await submitted.promise;
+    const answered = await harness.runEffect(
+      harness.engine.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "thread.message-sent" &&
+            event.payload.messageId === "clarification:user-message-clarify",
+        ),
+        Stream.take(1),
+        Stream.toPull,
+        Scope.provide(scope!),
+      ),
+    );
     // A clarification while the normal steer is in flight must not reach the
     // provider or take ownership of the pending steer receipt.
     const projectId = asProjectId("project-1");
@@ -4799,6 +4816,62 @@ describe("ProviderCommandReactor", () => {
       accepted.resolve();
       throw error;
     }
+    await harness.runEffect(answered);
+    expect(harness.generateCoordinatorAnswer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        question: "yes 1",
+        frozenPublication: "Checks running.",
+        recentDiscussion: [],
+      }),
+    );
+    harness.generateCoordinatorAnswer.mockReturnValueOnce(
+      Effect.fail(
+        new TextGenerationError({
+          operation: "generateCoordinatorAnswer",
+          detail: "Unsupported model",
+        }),
+      ),
+    );
+    const unavailable = await harness.runEffect(
+      harness.engine.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "thread.message-sent" &&
+            event.payload.messageId === "clarification:user-message-unavailable",
+        ),
+        Stream.take(1),
+        Stream.toPull,
+        Scope.provide(scope!),
+      ),
+    );
+    const followUp = {
+      id: "unavailable",
+      text: quoteReplyText(
+        {
+          messageId: pulseReplyId(1, createdAt, threadId),
+          label: "coordinator update 1",
+          text: item.text,
+        },
+        "Which checks?",
+      ),
+    };
+    await dispatchUserTurn(harness, followUp);
+    await harness.runEffect(unavailable);
+    await dispatchUserTurn(harness, followUp);
+    expect(harness.generateCoordinatorAnswer).toHaveBeenCalledTimes(2);
+    expect(harness.generateCoordinatorAnswer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        recentDiscussion: [
+          { role: "user", text: "yes 1" },
+          { role: "assistant", text: "The checks are running." },
+        ],
+      }),
+    );
+    const fallback = (await harness.readModel()).threads
+      .find((t) => t.id === threadId)
+      ?.messages.find((m) => m.id === "clarification:user-message-unavailable");
+    expect(fallback?.text).toContain("isolated answer is unavailable");
+    expect(fallback?.text).toContain(item.text);
     const receipts = async () =>
       (await harness.readModel()).threads
         .find((t) => t.id === threadId)

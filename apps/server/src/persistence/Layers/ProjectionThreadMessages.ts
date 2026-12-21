@@ -308,9 +308,11 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       FROM projection_thread_messages
       WHERE thread_id = ${threadId} AND role = 'user'
         AND message_id NOT GLOB 'import:*'
-        AND NOT EXISTS (SELECT 1 FROM projection_thread_messages answer
-          WHERE answer.message_id = 'clarification:' || projection_thread_messages.message_id
-            AND answer.thread_id = projection_thread_messages.thread_id AND answer.role = 'assistant')
+        -- An isolated answer may still be pending when summaries are rebuilt.
+        -- Limit inspection to the quote header (80-character label plus framing).
+        AND NOT (
+          (text GLOB '> Replying to *' OR text GLOB 'Ultrathink:*' || char(10) || '> Replying to *')
+          AND instr(substr(text,1,136),' [reply:agent:pulse:') > 0)
         AND json_extract(source_json, '$.hidden') IS NOT 1
     `,
   });

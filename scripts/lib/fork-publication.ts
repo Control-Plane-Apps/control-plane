@@ -54,7 +54,7 @@ export async function desktopAssets(directory: string, version: string) {
   return assets;
 }
 
-interface Remote {
+export interface Remote {
   id: string;
   tagName: string;
   targetCommitish: string;

@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Exercise the native boundary with real files in isolated fixtures.
 import * as Duration from "effect/Duration";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";

@@ -1,4 +1,4 @@
-import { isProgressQuestion, publishedAnswer } from "./progressClarification.ts";
+import { isProgressQuestion } from "./progressClarification.ts";
 import { clarificationDestinationMatches, quietRetryCommand } from "@t3tools/contracts";
 import { numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
@@ -2176,11 +2176,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             "This update is no longer available here. Select the update again before replying.",
         });
       if (isProgressQuestion(command.message.text)) {
-        const answer =
-          targetThread.quietThread &&
-          publishedAnswer(targetThread.quietThread, command.message.text, command.threadId);
         if (
-          !answer ||
           command.bootstrap ||
           persistedUserMessage ||
           command.message.source?.kind === "agent" ||
@@ -2192,37 +2188,26 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             commandType: command.type,
             detail: "This clarification is no longer available or has already been submitted.",
           });
-        // A visible exchange without a turn, pending prompt, lifecycle reset or steer.
-        const exchange: PlannedOrchestrationEvent[] = [];
-        for (const role of ["user", "assistant"] as const) {
-          const base = yield* withEventBase({
+        // Commit the question without requesting a provider turn or steer.
+        return {
+          ...(yield* withEventBase({
             aggregateKind: "thread",
             aggregateId: command.threadId,
             occurredAt: command.createdAt,
             commandId: command.commandId,
-          });
-          exchange.push({
-            ...base,
-            type: "thread.message-sent",
-            payload: {
-              threadId: command.threadId,
-              messageId:
-                role === "user"
-                  ? command.message.messageId
-                  : MessageId.make(`clarification:${command.message.messageId}`),
-              role,
-              text: role === "user" ? command.message.text : answer,
-              ...(role === "user" && command.message.source
-                ? { source: command.message.source }
-                : {}),
-              turnId: null,
-              streaming: false,
-              createdAt: command.createdAt,
-              updatedAt: command.createdAt,
-            },
-          });
-        }
-        return exchange;
+          })),
+          type: "thread.message-sent",
+          payload: {
+            threadId: command.threadId,
+            messageId: command.message.messageId,
+            role: "user",
+            text: command.message.text,
+            turnId: null,
+            streaming: false,
+            createdAt: command.createdAt,
+            updatedAt: command.createdAt,
+          },
+        };
       }
       const numbered =
         !persistedUserMessage &&

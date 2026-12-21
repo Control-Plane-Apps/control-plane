@@ -12,6 +12,25 @@ const layer = it.layer(
 );
 
 layer("ProjectionThreadMessageRepository", (it) => {
+  it.effect("keeps pending clarification out of the latest user prompt time", () =>
+    Effect.gen(function* () {
+      const repository = yield* ProjectionThreadMessageRepository;
+      const threadId = ThreadId.make("pending-clarification");
+      yield* repository.upsert({
+        messageId: MessageId.make("pending-question"),
+        threadId,
+        turnId: null,
+        role: "user",
+        text: "> Replying to your earlier message [reply:agent:pulse:7:time:thread]\n> Running checks\n\nWhich ones?",
+        isStreaming: false,
+        createdAt: "2026-02-28T19:05:07.000Z",
+        updatedAt: "2026-02-28T19:05:07.000Z",
+      });
+      assert.isNull(yield* repository.getLatestUserMessageAt({ threadId }));
+      yield* repository.deleteByThreadId({ threadId });
+    }),
+  );
+
   it.effect("finds the latest live user-message time within one thread", () =>
     Effect.gen(function* () {
       const repository = yield* ProjectionThreadMessageRepository;

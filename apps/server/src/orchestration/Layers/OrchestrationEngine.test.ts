@@ -84,6 +84,8 @@ import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
+const decodeClientStart = Schema.decodeUnknownSync(ClientThreadTurnStartCommand);
+const decodeStart = Schema.decodeUnknownSync(ThreadTurnStartCommand);
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const host = fixtureHost();
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
@@ -2875,12 +2877,7 @@ describe("OrchestrationEngine", () => {
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         message: { role: "user", messageId: "pulse-question", text, attachments: [] },
       };
-      const decode = (input: unknown) =>
-        Schema.decodeUnknownSync(ClientThreadTurnStartCommand)(input);
-      const send = (input: unknown) => {
-        const command = decode(input);
-        return dispatch(Schema.decodeUnknownSync(ThreadTurnStartCommand)(command));
-      };
+      const send = (input: unknown) => dispatch(decodeStart(decodeClientStart(input)));
       await expect(send({ ...wire, threadId: other, commandId: "wrong-target" })).rejects.toThrow(
         /update is no longer available/,
       );
@@ -2892,9 +2889,7 @@ describe("OrchestrationEngine", () => {
       const owner = Option.getOrThrow(await system.readThread(threadId));
       expect(owner.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([text]);
       expect(owner.quietThread?.revision).toBe(2);
-      expect(owner.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual([
-        "Latest update. Checks passed.",
-      ]);
+      expect(owner.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual([]);
       await expect(
         send({
           ...wire,
@@ -2910,10 +2905,7 @@ describe("OrchestrationEngine", () => {
           WHERE stream_id=${threadId} AND command_id='pulse-send' ORDER BY sequence`,
         ),
       );
-      expect(events.map((row) => row.event_type)).toEqual([
-        "thread.message-sent",
-        "thread.message-sent",
-      ]);
+      expect(events.map((row) => row.event_type)).toEqual(["thread.message-sent"]);
       expect(owner.latestTurn).toBeNull();
     } finally {
       await system.dispose();

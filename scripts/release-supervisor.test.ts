@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Disposable release supervisor.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off - Cross-process ticket expiration.  Disposable release supervisor.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

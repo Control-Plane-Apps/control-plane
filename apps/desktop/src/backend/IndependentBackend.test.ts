@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Exercise the native boundary with real files in isolated fixtures.
 import * as NodeAssert from "node:assert/strict";
 import { assert, it } from "@effect/vitest";
 import * as NodeNet from "node:net";
@@ -262,6 +263,7 @@ it.skipIf(process.platform !== "darwin")(
         opts,
       );
       const after = JSON.parse(second.stdout);
+      // @effect-diagnostics-next-line globalConsole:off - Record measured native reattach latency in the test log.
       console.log(
         "Service reattach ms",
         Math.round(performance.now() - start),

@@ -196,7 +196,11 @@ describe("isolated coordinator answers", () => {
         ProviderInstanceRegistry.ProviderInstanceRegistry,
         makeStubRegistry(instances),
       ),
-      Effect.provide(Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({})),
+      Effect.provide(
+        Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+          resolveLink: () => Effect.die("No link lookup expected"),
+        }),
+      ),
     );
 
   it.effect("routes only to the exact coordinator instance and model", () =>

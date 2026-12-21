@@ -75,7 +75,10 @@ effectIt.effect(
         commands.received(event);
         expect(yield* Effect.promise(() => gate.drain())).toBe("blocked");
         checkpoints.received(event);
-        const write = admit(Effect.succeed(true), () => new Error("paused"));
+        const write = admit(Effect.succeed(true), () => ({
+          _tag: "Paused" as const,
+          message: "paused",
+        }));
         expect(yield* Effect.promise(() => gate.drain())).toBe("drained");
         expect((yield* Effect.flip(write)).message).toBe("paused");
         const observed = vi.fn();

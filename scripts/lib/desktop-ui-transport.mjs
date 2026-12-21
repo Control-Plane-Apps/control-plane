@@ -194,7 +194,8 @@ export async function serveUi(directory, signal) {
   if (!host) throw Error("Unknown local UI host");
   signer(directory, "host.pem", host.publicKey);
   const inbox = privatePath(host.inbox, true);
-  while (!signal?.aborted) {
+  for (;;) {
+    if (signal?.aborted) return;
     if (read(NodePath.join(directory, "ui-scope.json")) !== raw ||
         NodeFS.existsSync(NodePath.join(directory, "STOP"))) throw Error("UI receiver stopped");
     for (const nonce of NodeFS.readdirSync(inbox)) {

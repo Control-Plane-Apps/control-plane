@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Native service ownership uses OS processes and filesystem locks.
 import { approvedUpgrade, type UpgradeSource } from "./ServiceUpgrade.ts";
 import { desktopServiceHealth } from "@t3tools/shared/desktopServiceHealth";
 import * as Effect from "effect/Effect";
@@ -56,7 +57,7 @@ export function independentLaunch(env: {
 }
 
 export async function discoverOwner(root: string, timeout = 60000) {
-  const deadline = Date.now() + timeout;
+  const deadline = performance.now() + timeout;
   while (writerPresent(root)) {
     try {
       const info = await contact(root);
@@ -69,7 +70,7 @@ export async function discoverOwner(root: string, timeout = 60000) {
       )
         throw error;
     }
-    if (Date.now() > deadline)
+    if (performance.now() > deadline)
       throw Error("Desktop service holds the writer lock but is unavailable");
     await NodeTimersPromises.setTimeout(100);
   }
@@ -152,10 +153,10 @@ export async function launchStaged(
     }) + "\n",
   );
   child.unref();
-  const deadline = Date.now() + 60000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 60000;
+  while (performance.now() < deadline) {
     await NodeTimersPromises.setTimeout(100);
-    const owner = await discoverOwner(launch.root, Math.max(0, deadline - Date.now()));
+    const owner = await discoverOwner(launch.root, Math.max(0, deadline - performance.now()));
     if (owner) return owner;
     if (child.exitCode !== null || child.signalCode !== null || (failed && !child.pid))
       throw new CandidateExited("Desktop service exited before readiness");
@@ -239,9 +240,9 @@ export async function connectIndependent(
 }
 
 async function waitForRelease(root: string, generation: string) {
-  const deadline = Date.now() + 15000;
+  const deadline = performance.now() + 15000;
   while (writerPresent(root)) {
-    if (Date.now() > deadline) throw Error("Previous service has not released ownership");
+    if (performance.now() > deadline) throw Error("Previous service has not released ownership");
     const owner = await contact(root).catch(() => undefined);
     if (owner && owner.generation !== generation) throw Error("Another service won ownership");
     await NodeTimersPromises.setTimeout(100);

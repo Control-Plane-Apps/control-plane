@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Standalone release supervisor.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off - Cross-process ticket expiration.  Standalone release supervisor.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";

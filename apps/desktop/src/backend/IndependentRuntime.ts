@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - Native service ownership uses OS processes and filesystem locks.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

@@ -1,4 +1,5 @@
-import { isProgressQuestion } from "../progressClarification.ts";
+import { generateCoordinatorAnswer } from "../../textGeneration/CoordinatorAnswer.ts";
+import { isProgressQuestion, publishedAnswer } from "../progressClarification.ts";
 import { managerPhases } from "../managerPhases.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { commands, forkTracked } from "../../serviceDrain.ts";
@@ -34,7 +35,9 @@ import {
   type ChatAttachment,
   CommandId,
   EventId,
-  type MessageId,
+  MessageId,
+  parseQuoteReply,
+  clarificationDestinationMatches,
   type ModelSelection,
   type OrchestrationEvent,
   ProviderDriverKind,
@@ -3234,6 +3237,88 @@ const make = Effect.gen(function* () {
 
   const worker = yield* makeDrainableWorker(processDomainEventSafely);
 
+  // Only fresh, committed questions enter this path. Claim before calling
+  // the isolated generator, never retry an uncertain generation on replay.
+  const clarify = Effect.fn("clarify")(function* (
+    event: Extract<OrchestrationEvent, { type: "thread.message-sent" }>,
+  ) {
+    const { threadId, messageId, text } = event.payload;
+    const reply = parseQuoteReply(text);
+    const thread = yield* resolveThreadShell(threadId);
+    if (
+      !reply ||
+      !thread?.quietThread ||
+      thread.archivedAt ||
+      !clarificationDestinationMatches(text, threadId, thread.quietThread)
+    )
+      return;
+    const project = yield* resolveProject(thread.projectId);
+    const owner = project?.assistant;
+    if (
+      !owner ||
+      owner.scope ||
+      owner.archivedAt ||
+      owner.retiredAt ||
+      owner.coordinatorThreadId !== threadId
+    )
+      return;
+    const facts = publishedAnswer(thread.quietThread, text, threadId);
+    if (!facts) return;
+    const [claim] = yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      SELECT ${"clarification-claim:" + messageId},'thread',${threadId},${event.occurredAt},${event.sequence},'accepted'
+      FROM orchestration_command_receipts WHERE command_id=${event.commandId}
+        AND aggregate_id=${threadId} AND result_sequence=${event.sequence} AND status='accepted'
+      ON CONFLICT(command_id) DO NOTHING RETURNING command_id`;
+    if (!claim) return;
+    const prior = yield* sql<{ question: string; answer: string }>`
+      SELECT q.text AS question,a.text AS answer FROM projection_thread_messages q
+      JOIN projection_thread_messages a ON a.thread_id=q.thread_id
+        AND a.message_id='clarification:' || q.message_id AND a.role='assistant'
+      WHERE q.thread_id=${threadId} AND q.role='user' AND q.source_json IS NULL
+        AND a.rowid < (SELECT rowid FROM projection_thread_messages WHERE message_id=${messageId})
+      ORDER BY a.rowid DESC LIMIT 4`;
+    const recentDiscussion = prior.toReversed().flatMap((row) => {
+      const previous = parseQuoteReply(row.question);
+      return previous?.messageId === reply.messageId && previous.text === reply.text
+        ? [
+            { role: "user" as const, text: previous.body },
+            { role: "assistant" as const, text: row.answer },
+          ]
+        : [];
+    });
+    const answer = yield* generateCoordinatorAnswer({
+      modelSelection: thread.modelSelection,
+      frozenPublication: reply.text,
+      verifiedContext: facts,
+      recentDiscussion,
+      question: reply.body,
+    }).pipe(
+      Effect.provideService(TextGeneration, textGeneration),
+      Effect.timeout("45 seconds"),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.succeed(
+              "An isolated answer is unavailable for this model or configuration. No action was taken.\n\nSelected update\n" +
+                reply.text +
+                "\n\n" +
+                facts,
+            ),
+      ),
+    );
+    yield* orchestrationEngine.dispatch(
+      {
+        type: "thread.message.assistant.complete",
+        threadId,
+        commandId: CommandId.make("clarification-answer:" + messageId),
+        messageId: MessageId.make("clarification:" + messageId),
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      },
+      { clarificationText: answer },
+    );
+  });
+
   const start: ProviderCommandReactorShape["start"] = Effect.fn("start")(function* () {
     const pendingTitles = yield* findPendingThreadTitles().pipe(
       Effect.catchCause((cause) => {
@@ -3247,6 +3332,18 @@ const make = Effect.gen(function* () {
       }),
     );
     const processEvent = Effect.fn("processEvent")(function* (event: OrchestrationEvent) {
+      if (
+        event.type === "thread.message-sent" &&
+        event.payload.role === "user" &&
+        !event.metadata?.historyImport &&
+        isProgressQuestion(event.payload.text)
+      ) {
+        yield* clarify(event).pipe(
+          Effect.catchCause(() => Effect.logWarning("Isolated clarification unavailable")),
+          forkTracked,
+        );
+        return;
+      }
       if (
         (event.type === "thread.meta-updated" &&
           (event.payload.regenerateTitle === true ||

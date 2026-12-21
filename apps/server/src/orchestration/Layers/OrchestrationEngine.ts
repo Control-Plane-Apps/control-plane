@@ -102,7 +102,8 @@ import { currentHandoffs } from "../handoffRecovery.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
-import { makeAgentPushQueries } from "../agentPushes.ts";
+import { delayedStatusReminder } from "../statusFreshness.ts";
+import { formatAgentResult, makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -123,6 +124,7 @@ const isOrchestrationCommandIdConflictError = Schema.is(OrchestrationCommandIdCo
 const encodeResultIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 interface CommandEnvelope {
+  clarificationText: string | undefined;
   localAgentSender: ThreadId | undefined;
   interruptedRecovery: InterruptedRecovery | undefined;
   managedAnswer: ManagedAnswer | undefined;
@@ -238,6 +240,38 @@ const canRecover = Effect.fnUntraced(function* (
     request.startsWith(prefix) && request.length > prefix.length
       ? agentCreateIds(owner, request.slice(prefix.length))
       : undefined;
+  // The completion reactor also sends a result for an interrupted turn
+  // with no output. Only a consumed, server-authored empty notice can be
+  // reconciled here. A bare receipt, real result or pending delivery blocks.
+  const push = agentPushId(target, request);
+  const [notice] = yield* sql<{ title: string; text: string }>`
+    SELECT w.title, m.text FROM projection_thread_messages m
+    JOIN projection_threads w ON w.thread_id=${target}
+    JOIN orchestration_command_receipts r ON r.command_id=m.message_id
+      AND r.status='accepted' AND r.aggregate_id=m.thread_id
+    JOIN orchestration_events e ON e.sequence=r.result_sequence AND e.command_id=r.command_id
+      AND e.stream_id=m.thread_id AND e.event_type='thread.message-sent'
+      AND json_extract(e.payload_json,'$.messageId')=m.message_id
+      AND json_extract(e.payload_json,'$.source.threadId')=w.thread_id
+      AND json_extract(e.payload_json,'$.text')=m.text
+    JOIN orchestration_command_receipts d ON d.command_id=${agentDeliveryStartId(push)}
+      AND d.aggregate_id=m.thread_id AND d.status='accepted' AND d.result_sequence>r.result_sequence
+    WHERE m.message_id=${push} AND m.thread_id=${owner} AND m.role='user'
+      AND NOT EXISTS (SELECT 1 FROM projection_turns busy WHERE busy.thread_id=m.thread_id
+        AND busy.state IN ('pending','running'))`;
+  const emptyNotice =
+    notice &&
+    formatAgentResult({
+      agentTitle: notice.title,
+      agentThreadId: target,
+      outcome: { kind: "stopped" },
+      text: null,
+      questions: [],
+    });
+  const consumed =
+    !!notice &&
+    (notice.text === emptyNotice ||
+      notice.text === emptyNotice + "\n\nStatus: " + delayedStatusReminder("stopped"));
   const [eligible] = yield* sql`
     SELECT 1 FROM projection_projects p
     JOIN projection_threads w ON w.project_id=p.project_id AND w.thread_id=${target}
@@ -292,14 +326,14 @@ const canRecover = Effect.fnUntraced(function* (
             AND json_extract(a.payload_json,'$.target')=w.thread_id
             AND json_extract(a.payload_json,'$.state')='accepted'
             AND json_extract(a.payload_json,'$.revision')<${row.revision}))
-      AND NOT EXISTS (SELECT 1 FROM projection_thread_messages result
-        WHERE result.message_id=${agentPushId(target, request)})
+      AND (${consumed ? 1 : 0}=1 OR NOT EXISTS (SELECT 1 FROM projection_thread_messages result
+        WHERE result.message_id=${push}))
       AND NOT EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id
         AND (v.row_id>t.row_id OR v.state IN ('pending','running')))
       AND NOT EXISTS (SELECT 1 FROM projection_thread_messages a WHERE a.thread_id=w.thread_id
         AND (a.turn_id=t.turn_id AND a.role='assistant' OR a.message_id=${recoveryPrefix + request}))
-      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id IN
-        (${agentStopId(owner, target, request)},${agentPushId(target, request)}))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${agentStopId(owner, target, request)}
+        OR (${consumed ? 1 : 0}=0 AND command_id=${push}))
       AND NOT EXISTS (SELECT 1 FROM orchestration_events later WHERE later.aggregate_kind='thread'
         AND later.stream_id IN (w.thread_id,m.thread_id,${coordinator}) AND later.sequence>e.sequence
         AND (later.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
@@ -759,6 +793,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           ),
         );
         const plannedEvents = Array.isArray(eventBase) ? eventBase : [eventBase];
+        if (
+          envelope.clarificationText &&
+          probe.type === "thread.message.assistant.complete" &&
+          probe.messageId.startsWith("clarification:")
+        ) {
+          const event = plannedEvents[0];
+          if (event?.type === "thread.message-sent")
+            Object.assign(event.payload, { text: envelope.clarificationText });
+        }
         // An agent-shaped client message alone is not trusted provenance.
         // Only an internal append or a locally authenticated sender can fold a turn.
         const internalDelivery =
@@ -1716,6 +1759,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           release,
           command,
           localAgentSender: options?.localAgentSender,
+          clarificationText: options?.clarificationText,
           interruptedRecovery: options?.interruptedRecovery,
           managedAnswer: options?.managedAnswer,
           managerPhaseApproval: options?.managerPhaseApproval,

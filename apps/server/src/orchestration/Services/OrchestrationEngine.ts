@@ -89,6 +89,7 @@ export interface OrchestrationEngineShape {
       /** Server-only authority from an authenticated administrative client. */
       readonly managerPhaseApproval?: ManagerPhaseApproval;
       readonly localAgentSender?: ThreadId;
+      readonly clarificationText?: string;
       readonly interruptedRecovery?: InterruptedRecovery;
       readonly managedAnswer?: ManagedAnswer;
       /** Only the completion reactor can consume a previously bound route. */
