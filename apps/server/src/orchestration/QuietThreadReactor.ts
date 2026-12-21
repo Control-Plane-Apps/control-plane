@@ -25,7 +25,7 @@ import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
-import { projectAgents } from "../quietThreads/coordinatorPulse.ts";
+import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -151,19 +151,20 @@ export const layer = Layer.effect(
       // Last derived agent rows per coordinator, to skip coordinators whose
       // agents did not change. In memory only: the engine owns what was shown.
       const agentValues = new Map<ThreadId, string>();
-      // Linked agents live only in the home's remote agent store. A failed read
-      // keeps the last records so shown rows never flap on a slow disk.
+      // Keep the last known ownership only for reconciling unverified work.
+      let verified = true;
       let linkedRecords: readonly RemoteAgentRecord[] = [];
       let hasCoordinators = false;
       // The bridge updates placements even when this host receives no thread events.
       // Read only its local registry. The serialized refresh owns the authoritative read.
       const checkPlacements = Effect.gen(function* () {
         if (!remoteAgents || !hasCoordinators) return;
-        const read = yield* Effect.suspend(() => remoteAgents.listForStatus).pipe(
-          Effect.timeout("2 seconds"),
-          Effect.option,
-        );
-        if (Option.isSome(read) && !NodeUtil.isDeepStrictEqual(read.value, linkedRecords))
+        const read = yield* readPlacements(Effect.suspend(() => remoteAgents.listForStatus));
+        if (
+          read === undefined
+            ? verified
+            : !verified || !NodeUtil.isDeepStrictEqual(read, linkedRecords)
+        )
           yield* Queue.offer(queue, "deadline");
       });
       const failedAnswers = new Map<ThreadId, string[]>();
@@ -305,11 +306,9 @@ export const layer = Layer.effect(
         );
         hasCoordinators = coordinatorIds.length > 0;
         if (hasCoordinators && remoteAgents) {
-          const read = yield* Effect.suspend(() => remoteAgents.listForStatus).pipe(
-            Effect.timeout("2 seconds"),
-            Effect.option,
-          );
-          if (Option.isSome(read)) linkedRecords = read.value;
+          const read = yield* readPlacements(Effect.suspend(() => remoteAgents.listForStatus));
+          verified = read !== undefined;
+          if (read) linkedRecords = read;
         }
         // Running local workers, so a manager whose turn ended is not called finished.
         const localWorkers = coordinatorIds.length
@@ -321,7 +320,14 @@ export const layer = Layer.effect(
         WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
         AND t.created_by_thread_id IS NOT NULL`
           : [];
-        const workers = activeWorkers(localWorkers, linkedRecords);
+        const workers = activeWorkers(
+          localWorkers,
+          verified
+            ? linkedRecords.filter(
+                (r) => !r.stoppingAt && !r.unreachableSince && !r.waitId && !r.preservedMoveWaitId,
+              )
+            : [],
+        );
         const roots = encodeJson(coordinatorIds);
         const linkedManagers = encodeJson(
           linkedRecords
@@ -384,7 +390,7 @@ export const layer = Layer.effect(
             .reduce((sum, a) => sum + a.count, 0);
           const { agents, work }: ReturnType<typeof projectAgents> = global
             ? { agents: [], work: [] }
-            : projectAgents(threadId, p.id, local, linkedRecords, workers);
+            : projectAgents(threadId, p.id, local, linkedRecords, workers, verified);
           const agentValue = encodeJson([agents, work]);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
@@ -524,9 +530,17 @@ export const layer = Layer.effect(
               now(),
             );
             for (const item of outcome.items) {
-              if (global || item.kind !== "in-progress") continue;
+              if (global) continue;
               const status = p.assistant?.statuses?.find((row) => row.id === item.statusId);
               const owners = status?.agents ?? [];
+              const checkpoint = outcome.checkpoints.some((c) => c.statusId === item.statusId);
+              if (item.kind !== "in-progress" || checkpoint) {
+                if (["hold", "risk", "waiting", "your-move"].includes(item.kind) || checkpoint) {
+                  for (let index = work.length - 1; index >= 0; index--)
+                    if (owners.some((id) => id === work[index]?.id)) work.splice(index, 1);
+                }
+                continue;
+              }
               const assigned = work.filter((w) => owners.some((id) => id === w.id));
               if (assigned.length) {
                 // A confirmed objective update also advances its workers' check.
@@ -536,8 +550,7 @@ export const layer = Layer.effect(
                 }
                 continue;
               }
-              if (owners.length || outcome.checkpoints.some((c) => c.statusId === item.statusId))
-                continue;
+              if (owners.length) continue;
               work.push({
                 id: "status:" + item.statusId,
                 projectId: p.id,

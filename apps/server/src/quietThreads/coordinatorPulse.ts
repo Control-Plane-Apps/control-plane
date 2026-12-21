@@ -1,8 +1,17 @@
 import type { QuietActivity, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import { linkedAgentRows, type AgentProgressRow } from "./agentProgress.ts";
 
 export const PULSE_ID = "agent:pulse";
 const CHECK_MS = 5 * 60_000;
+
+// The absence of an observation is different from a successful empty read.
+export function readPlacements<E>(read: Effect.Effect<readonly RemoteAgentRecord[], E>) {
+  return read.pipe(
+    Effect.timeout("2 seconds"),
+    Effect.orElseSucceed(() => undefined),
+  );
+}
 
 export interface PulseWork {
   id: string;
@@ -11,10 +20,12 @@ export interface PulseWork {
   evidence: string;
   at: string;
   reason?: string;
+  unverified?: boolean;
 }
 
 export interface Watch extends PulseWork {
   due: number;
+  reported?: boolean;
 }
 
 // Only the home registry and local projection are authoritative. A bridge poll
@@ -25,6 +36,7 @@ export function projectAgents(
   local: readonly (AgentProgressRow & { coordinator: string })[],
   records: readonly RemoteAgentRecord[],
   workers: ReadonlyMap<string, number>,
+  verified = true,
 ) {
   const here = local.filter((r) => r.projectId === projectId);
   const peers = records.filter((r) => r.homeProjectId === projectId && !r.stoppingAt);
@@ -38,10 +50,40 @@ export function projectAgents(
   const rows = here.filter((r) => owns(r.coordinator));
   const localIds = new Set(rows.map((r) => r.threadId));
   const linked = peers.filter((r) => owns(r.creatorThreadId) && !localIds.has(r.threadId));
+  const uncertainManagers = new Set<string>();
   const agents: AgentProgressRow[] = [...rows];
   const work: PulseWork[] = [];
   for (const r of linked) {
     if (r.state !== "open" && r.state !== "pending") continue;
+    if (
+      !verified ||
+      r.waitId ||
+      r.preservedMoveWaitId ||
+      r.unreachableSince ||
+      r.lastPhase === "stale"
+    )
+      uncertainManagers.add(r.creatorThreadId);
+    if (
+      r.waitId &&
+      r.notifiedWaitId === r.waitId &&
+      (r.notifiedCoordinatorId ?? r.creatorThreadId) === coordinator
+    )
+      continue;
+    if (!verified) {
+      // Only use prior ownership to explain a missing observation. Never
+      // replay old finishes, requests for input or a prior running phase.
+      if (r.state === "pending" || r.lastPhase === "running" || r.lastPhase === "starting")
+        work.push({
+          id: r.threadId,
+          projectId,
+          title: r.title,
+          at: r.lastActivityAt ?? r.createdAt,
+          evidence: "unverified",
+          unverified: true,
+          reason: "has no verified update because linked status is unavailable",
+        });
+      continue;
+    }
     const reason =
       r.waitId || r.preservedMoveWaitId
         ? "is on hold"
@@ -82,7 +124,17 @@ export function projectAgents(
     });
   }
   return {
-    agents: agents.map((row) => ({ ...row, workers: workers.get(row.threadId) ?? 0 })),
+    agents: agents
+      .filter(
+        (row) =>
+          !uncertainManagers.has(row.threadId) ||
+          row.turnState !== "completed" ||
+          row.pendingInput > 0 ||
+          row.session === "error" ||
+          row.session === "running" ||
+          row.session === "starting",
+      )
+      .map((row) => ({ ...row, workers: workers.get(row.threadId) ?? 0 })),
     work,
   };
 }
@@ -95,13 +147,19 @@ export function reconcileWork(previous: readonly Watch[], work: readonly PulseWo
     const old = prior.get(row.id);
     const at = Date.parse(row.at);
     if (!Number.isFinite(at) || at > now) continue;
-    const watch =
-      old &&
-      (old.evidence === row.evidence || (old.reason === row.reason && Date.parse(old.at) > at))
-        ? old
-        : { ...row, due: row.reason === "is on hold" ? now : (old ? now : at) + CHECK_MS };
+    let watch: Watch;
+    if (old && (row.unverified || old.evidence === row.evidence)) {
+      // A read outage is not progress. Keep the original deadline and any
+      // explanation already published for this same observation.
+      watch = old.reported ? old : { ...row, evidence: old.evidence, at: old.at, due: old.due };
+    } else if (old && old.reason === row.reason && Date.parse(old.at) > at) {
+      watch = old;
+    } else {
+      watch = { ...row, due: row.reason === "is on hold" ? now : (old ? now : at) + CHECK_MS };
+    }
     watches.push(watch);
     if (watch.due > now) continue;
+    watch.reported = true;
     const id = "agent:quiet:" + watch.id + ":" + watch.at;
     const title = watch.title.slice(0, 80);
     delays.push({
@@ -154,6 +212,8 @@ export function coordinatorPulse(
   const more = rows.filter((i) => i !== lead);
   const remaining = work.find(
     (w) =>
+      !w.unverified &&
+      (w.reason || Date.parse(at) - Date.parse(w.at) < CHECK_MS) &&
       "agent:" + w.id !== lead.id &&
       !lead.id.startsWith("agent:quiet:" + w.id + ":") &&
       w.id !== "status:" + lead.statusId,

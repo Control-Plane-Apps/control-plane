@@ -439,6 +439,24 @@ export class QuietThreadEngine {
         const old = oldItems.get(itemKey(item));
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
+        // A missing linked read can coincide with another publication. Once
+        // the registry recovers, a row already shown after its evidence time
+        // is history, not another milestone.
+        if (
+          pulse &&
+          !old &&
+          item.id.startsWith(AGENT_ITEM_PREFIX) &&
+          previous.history.some((revision) =>
+            revision.items.some(
+              (prior) =>
+                prior.id === item.id &&
+                prior.projectId === item.projectId &&
+                Date.parse(prior.updatedAt) >= Date.parse(item.updatedAt) &&
+                itemValue(prior) === itemValue(item),
+            ),
+          )
+        )
+          continue;
         changes.push(item);
         if (item.id.startsWith(AGENT_ITEM_PREFIX)) {
           // The reactor drains a burst in one batch. Its coordinator publishes

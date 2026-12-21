@@ -1,3 +1,7 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
@@ -8,7 +12,7 @@ import {
   linkedAgentRows,
   type AgentProgressRow,
 } from "./agentProgress.ts";
-import { projectAgents } from "./coordinatorPulse.ts";
+import { projectAgents, readPlacements } from "./coordinatorPulse.ts";
 import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -355,4 +359,104 @@ it("publishes finishes, failures and decisions immediately and ignores stale evi
     recommendation: "Wait",
   };
   expect(engine.sync("c", { work: [], decisions: [choice] }).decisions).toEqual([choice]);
+});
+
+effectIt.effect(
+  "bounds stalled registry reads and distinguishes failures from a verified empty list",
+  () =>
+    Effect.gen(function* () {
+      const fiber = yield* readPlacements(Effect.never).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(fiber)).toBeUndefined();
+      expect(yield* readPlacements(Effect.fail("offline"))).toBeUndefined();
+      expect(yield* readPlacements(Effect.succeed([]))).toEqual([]);
+    }),
+);
+
+it("checks a quiet linked child on deadline without a local event or a current registry read", () => {
+  const engine = start();
+  const records = [
+    linked("manager", { lastPhase: "idle" }),
+    linked("child", { creatorThreadId: "manager" }),
+  ];
+  const sync = (verified: boolean) => {
+    const { agents, work } = projectAgents("c", "p", [], records, new Map(), verified);
+    return engine.sync("c", { agents: derive(engine, agents), work });
+  };
+  sync(true);
+  now += 299_999;
+  expect(sync(false).activity).toEqual([]);
+  now++;
+  expect(engine.due()).toEqual(["c"]);
+  expect(sync(false).activity[0]?.result).toContain("Linked child has no verified update");
+  expect(engine.nextDeadline()).toBeNull();
+  now += 300_000;
+  expect(sync(false).activity).toHaveLength(1);
+  expect(sync(true).activity).toHaveLength(1);
+  expect(engine.nextDeadline()).toBeNull();
+});
+
+it("does not report cached claims or a manager finish during a failed read", () => {
+  const local = ["manager", "other"].map((id) => ({
+    ...row(id, { session: "ready", turnState: "completed" }),
+    coordinator: "c",
+  }));
+  const records = [
+    linked("w", { creatorThreadId: "manager" }),
+    linked("f", { lastPhase: "failed" }),
+    linked("done", { lastPhase: "completed" }),
+    linked("ask", { lastPhase: "waiting_for_input" }),
+  ];
+  const { agents, work } = projectAgents("c", "p", local, records, new Map(), false);
+  const engine = start();
+  expect(work).toMatchObject([{ id: "w", unverified: true }]);
+  const result = engine.sync("c", { agents: derive(engine, agents), work });
+  expect(result.items[0]?.text).toBe("Worker other finished.");
+  expect(result.activity[0]?.result).toBe("Worker other finished");
+});
+
+it("distinguishes placement waits from stalls and skips recovery already reported to this coordinator", () => {
+  const records = [
+    linked("pending", { state: "pending", lastPhase: "starting" }),
+    linked("reported", { waitId: "w", notifiedWaitId: "w", notifiedCoordinatorId: "c" }),
+  ];
+  const { work } = projectAgents("c", "p", [], records, new Map());
+  const engine = start();
+  expect(work.map((w) => w.id)).toEqual(["pending"]);
+  expect(engine.sync("c", { work }).activity).toEqual([]);
+  now += 300_000;
+  expect(engine.sync("c", { work }).activity[0]?.result).toContain("is waiting for placement");
+  expect(engine.nextDeadline()).toBeNull();
+});
+
+it("does not repeat an unknown delay if a later read times out and reconnects", () => {
+  const engine = start();
+  const records = [linked("quiet")];
+  const sync = (verified: boolean) => {
+    const { work } = projectAgents("c", "p", [], records, new Map(), verified);
+    return engine.sync("c", { work });
+  };
+  sync(true);
+  now += 300_000;
+  expect(sync(true).activity[0]?.result).toContain("reason is unknown");
+  expect(sync(false).activity).toHaveLength(1);
+  expect(sync(true).activity).toHaveLength(1);
+});
+
+it("does not replay a linked finish after an unrelated publication during an outage", () => {
+  const engine = start();
+  const records = [linked("done", { lastPhase: "completed" })];
+  const sync = (verified: boolean, local: AgentProgressRow[]) => {
+    const { agents, work } = projectAgents("c", "p", [], records, new Map(), verified);
+    return engine.sync("c", { agents: derive(engine, [...agents, ...local]), work });
+  };
+  expect(sync(true, []).revision).toBe(1);
+  now += 1000;
+  const failure = row("local", { session: "error" });
+  expect(sync(false, [failure]).revision).toBe(2);
+  now += 1000;
+  expect(sync(true, [failure]).revision).toBe(2);
+  expect(engine.nextDeadline()).toBeNull();
 });

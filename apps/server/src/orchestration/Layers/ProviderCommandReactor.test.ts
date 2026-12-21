@@ -5563,7 +5563,7 @@ describe("ProviderCommandReactor", () => {
           state: "started",
         });
         expect(edges[1]?.payload).toMatchObject({
-          rotationId: (edges[0]?.payload as { rotationId: string }).rotationId,
+          rotationId: (edges[0]!.payload as { rotationId: string }).rotationId,
           state: expected,
         });
         expect(edges.every((edge) => edge.turnId === null)).toBe(true);
