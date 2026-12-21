@@ -1,7 +1,7 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { resolveDraftPromotionNavigationTarget, threadHasStarted } from "./ChatView.logic";
@@ -29,6 +29,7 @@ import {
   resolveThreadRouteRenderState,
   type ThreadRouteTarget,
 } from "../threadRoutes";
+import { desktopUiReceipts } from "../desktopUiRefresh";
 import { resolveThreadSyncPhase } from "../threadSync";
 
 /**
@@ -94,6 +95,13 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   // draft keeps its identity for as long as this thread stays on screen.
   const [chatViewKey, setChatViewKey] = useState<{ threadKey: string; key: string } | null>(null);
   const serverThreadKey = target.kind === "server" ? scopedThreadKey(target.threadRef) : null;
+  useLayoutEffect(() => {
+    if (!serverThreadKey || !window.desktopUiUpdates) return;
+    return desktopUiReceipts.observeThread(
+      serverThreadKey,
+      serverThreadStatus === "live" ? serverThreadDetail : null,
+    );
+  }, [serverThreadKey, serverThreadDetail, serverThreadStatus]);
   const nextChatViewKey =
     serverThreadKey === null
       ? null

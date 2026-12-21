@@ -1,5 +1,5 @@
 import * as NodeSqlite from "node:sqlite";
-// node scripts/stage-desktop-ui.mjs BUNDLE DESKTOP_UI_ROOT VERSION PUBLIC_KEY
+// node scripts/stage-desktop-ui.mjs BUNDLE DESKTOP_UI_ROOT VERSION PUBLIC_KEY [SERVER_VERSION]
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -9,10 +9,12 @@ import * as NodeURL from "node:url";
 
 // The loader keeps the Node file services it captured, so it stays usable as a
 // Promise API after the Effect that opened it has finished.
-const openLoader = (root, version, pin) =>
-  Effect.runPromise(openSignedUi({ root, version }, pin).pipe(Effect.provide(NodeServices.layer)));
+const openLoader = (root, version, pin, serverVersion) =>
+  Effect.runPromise(openSignedUi({ root, version, serverVersion }, pin).pipe(
+    Effect.provide(NodeServices.layer),
+  ));
 
-export async function stageDesktopUi(source, root, version, pin) {
+export async function stageDesktopUi(source, root, version, pin, serverVersion = version) {
   const { revision } = JSON.parse(
     await NodeFSP.readFile(NodePath.join(source, "manifest.json"), "utf8"),
   );
@@ -29,10 +31,10 @@ export async function stageDesktopUi(source, root, version, pin) {
       await NodeFSP.cp(source, bundle, { recursive: true });
       const pointer = NodePath.join(scratch, "candidate.json");
       await NodeFSP.writeFile(pointer, JSON.stringify({ revision }));
-      const trial = await openLoader(scratch, version, pin);
+      const trial = await openLoader(scratch, version, pin, serverVersion);
       const ui = await trial?.candidate();
       if (!ui) throw Error("Invalid UI bundle");
-      const loader = await openLoader(root, version, pin);
+      const loader = await openLoader(root, version, pin, serverVersion);
       const pending = await loader?.candidate();
       if (
         !loader ||
@@ -69,6 +71,7 @@ export async function stageDesktopUi(source, root, version, pin) {
 }
 
 if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]).href) {
-  const [source, root, version, key] = process.argv.slice(2);
-  console.log(await stageDesktopUi(source, root, version, await NodeFSP.readFile(key, "utf8")));
+  const [source, root, version, key, serverVersion] = process.argv.slice(2);
+  const pin = await NodeFSP.readFile(key, "utf8");
+  console.log(await stageDesktopUi(source, root, version, pin, serverVersion));
 }

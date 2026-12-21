@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
-import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE } from "../ipc/channels.ts";
+import { UI_ACTIVATE, UI_CHECK, UI_HEALTH, UI_PROBE, UI_STAGED } from "../ipc/channels.ts";
 import type { UiLoader, VerifiedUi } from "./DesktopUiLoader.ts";
 
 // A responsive renderer can still be stuck waiting for authentication.
@@ -31,12 +31,14 @@ function after(ms: number, callback: () => void): Cancel {
 }
 
 export function createUiWindows(loader: UiLoader) {
+  const attached = new Set<WebContents>();
   const tickets = new Map<string, string>();
 
   function attach(contents: WebContents, home: string) {
     let offered: VerifiedUi | null = null;
     let active: VerifiedUi | null = null;
     let ticket = "";
+    let lastLocation = home;
     let recoveryLocation: string | undefined;
     let rendered = false;
     let connected = false;
@@ -83,6 +85,7 @@ export function createUiWindows(loader: UiLoader) {
 
     function navigate(ui: VerifiedUi | null, location: string, recovering = false) {
       clear();
+      lastLocation = location;
       const url = new URL(location);
       url.searchParams.delete("__uiTicket");
       active = ui;
@@ -108,7 +111,7 @@ export function createUiWindows(loader: UiLoader) {
     async function fail(crash = false) {
       if (!active) return;
       const failed = active;
-      const location = contents.getURL().startsWith(home) ? contents.getURL() : home;
+      const location = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
       if (crash) recoveryLocation = location;
       clear();
       await loader.quarantine(failed).catch(() => undefined);
@@ -120,7 +123,7 @@ export function createUiWindows(loader: UiLoader) {
 
     contents.ipc.handle(UI_CHECK, async (event) => {
       if (!trusted(event) || (active && !(rendered && connected))) return null;
-      const candidate = (await loader.candidate()) ?? loader.current();
+      const candidate = (await loader.candidate(offered)) ?? loader.current();
       offered = candidate?.revision === active?.revision ? null : candidate;
       return offered?.revision ?? null;
     });
@@ -166,10 +169,19 @@ export function createUiWindows(loader: UiLoader) {
       if (phase === "connected") connected = true;
       if (rendered && connected) void loader.healthy(active).catch(() => undefined);
     });
-    contents.on("render-process-gone", () => {
-      if (!rendered || !connected) void fail(true);
+    contents.on("did-navigate-in-page", (_event, url, main) => {
+      if (main && url.startsWith(home)) lastLocation = url;
     });
-    contents.once("destroyed", clear);
+    contents.on("render-process-gone", (_event, details) => {
+      if (details.reason === "clean-exit") return;
+      recoveryLocation = contents.getURL().startsWith(home) ? contents.getURL() : lastLocation;
+      if (active) void fail(true);
+    });
+    attached.add(contents);
+    contents.once("destroyed", () => {
+      attached.delete(contents);
+      clear();
+    });
     return () => {
       navigate(loader.current(), recoveryLocation ?? home, !!recoveryLocation);
       recoveryLocation = undefined;
@@ -178,6 +190,15 @@ export function createUiWindows(loader: UiLoader) {
 
   return {
     attach,
+    staged() {
+      for (const contents of attached) {
+        try {
+          if (!contents.isDestroyed()) contents.send(UI_STAGED);
+        } catch {
+          // A window may be reloading. Its next check reads the same pointer.
+        }
+      }
+    },
     async serve(url: URL) {
       const ticket = url.searchParams.get("__uiTicket");
       const asset = /^\/__ui\/([^/]+)\/(.+)$/.exec(url.pathname);

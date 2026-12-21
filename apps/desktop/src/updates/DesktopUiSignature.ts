@@ -33,16 +33,29 @@ async function entryType({ fs }: UiFiles, target: string): Promise<FileSystem.Fi
   return linked ? "SymbolicLink" : (await Effect.runPromise(fs.stat(target))).type;
 }
 
+export interface DesktopUiConfig {
+  root: string;
+  version: string;
+  // Omitted only for the bundled backend. Unknown service versions fail closed.
+  serverVersion?: string | null | (() => string | null);
+}
+
 export const openSignedUi = Effect.fn("desktop.ui.openSignedUi")(function* (
-  { root, version }: { root: string; version: string },
+  { root, version, serverVersion = version }: DesktopUiConfig,
   publicKey = __T3CODE_DESKTOP_UI_PUBLIC_KEY__,
 ) {
-  if (!publicKey || !/^\d+\.\d+\.\d+$/.test(version)) return null;
+  const release = /^\d+\.\d+\.\d+$/;
+  if (
+    !publicKey ||
+    !release.test(version) ||
+    (typeof serverVersion !== "function" && (!serverVersion || !release.test(serverVersion)))
+  )
+    return null;
   const key = NodeCrypto.createPublicKey(publicKey);
   if (key.asymmetricKeyType !== "ed25519") return null;
   const files = yield* uiFiles;
   return yield* openUiLoader(root, (revision) =>
-    verifySignedUi(files, key, root, version, revision),
+    verifySignedUi(files, key, root, version, serverVersion, revision),
   );
 });
 
@@ -51,6 +64,7 @@ async function verifySignedUi(
   key: NodeCrypto.KeyObject,
   root: string,
   version: string,
+  serverVersion: string | (() => string | null),
   revision: string,
 ) {
   const { fs, path } = files;
@@ -67,18 +81,31 @@ async function verifySignedUi(
   if (!NodeCrypto.verify(null, raw, key, Buffer.from(signature.trim(), "base64")))
     throw Error("Invalid UI signature");
   const manifest: Manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
-  // The supported channel ships the local server inside the desktop shell.
   if (
     manifest.channel !== "stable" ||
     revision !== manifest.revision ||
     !Number.isSafeInteger(manifest.sequence) ||
     manifest.sequence < 1 ||
-    !manifest.compatibility.some(
-      (pair) => pair.shell === version && pair.server === version && pair.bridge === 1,
-    )
+    !Array.isArray(manifest.compatibility)
   ) {
     throw Error("Incompatible UI");
   }
+  const servers = new Set(
+    manifest.compatibility
+      .filter(
+        (pair) =>
+          pair.shell === version &&
+          pair.bridge === 1 &&
+          typeof pair.server === "string" &&
+          /^\d+\.\d+\.\d+$/.test(pair.server),
+      )
+      .map((pair) => pair.server),
+  );
+  const compatible = () =>
+    servers.has(typeof serverVersion === "function" ? (serverVersion() ?? "") : serverVersion);
+  // Keep verified startup revisions available while discovery is pending.
+  if (!servers.size || (typeof serverVersion !== "function" && !compatible()))
+    throw Error("Incompatible UI");
   const digests = new Map<string, string>();
   const entries = await Effect.runPromise(fs.readDirectory(directory, { recursive: true }));
   const actual = new Set<string>();
@@ -99,5 +126,5 @@ async function verifySignedUi(
     digests.set(file.path, file.sha256);
   }
   if (actual.size || !digests.has("index.html")) throw Error("Incomplete UI");
-  return { directory, revision, sequence: manifest.sequence, files: digests };
+  return { directory, revision, sequence: manifest.sequence, files: digests, compatible };
 }

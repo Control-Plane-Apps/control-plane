@@ -89,7 +89,8 @@ function produce(receipt, dist, output, sequence, publicKey) {
     receipt.passed !== true ||
     typeof shell !== "string" ||
     !/^\d+\.\d+\.\d+$/.test(shell) ||
-    server !== shell ||
+    typeof server !== "string" ||
+    !/^\d+\.\d+\.\d+$/.test(server) ||
     bridge !== 1
   )
     throw Error("Unknown UI compatibility");

@@ -466,6 +466,13 @@ if (
     });
   }
   contextBridge.exposeInMainWorld("desktopUiUpdates", {
+    onStaged: (check: () => void) => {
+      const listener = () => check();
+      ipcRenderer.on(IpcChannels.UI_STAGED, listener);
+      return () => {
+        ipcRenderer.removeListener(IpcChannels.UI_STAGED, listener);
+      };
+    },
     check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
     activate: (revision: string) =>
       ipcRenderer.invoke(IpcChannels.UI_ACTIVATE, revision).catch(() => false),

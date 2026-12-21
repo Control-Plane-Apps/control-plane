@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 export interface VerifiedUi {
   readonly revision: string;
   readonly sequence: number;
+  readonly compatible?: () => boolean;
   readonly directory: string;
   readonly files: ReadonlyMap<string, string>;
 }
@@ -88,6 +89,9 @@ async function createUiLoader(
   }
 
   const revisions = new Map<string, VerifiedUi>();
+  // Crash recovery can race the atomic selection write, or the disk may be full.
+  // Exclude failed revisions immediately, even if persistence fails.
+  const failedRevisions = new Set<string>();
   let queue = Promise.resolve();
   function update(change: (current: State) => State) {
     const done = queue.then(async () => {
@@ -122,20 +126,28 @@ async function createUiLoader(
 
   function current() {
     for (const saved of [state.active, state.previous]) {
-      if (saved && revisions.has(saved.revision)) return revisions.get(saved.revision)!;
+      if (!saved || failedRevisions.has(saved.revision)) continue;
+      const ui = revisions.get(saved.revision);
+      if (ui && ui.compatible?.() !== false) return ui;
     }
     return null;
   }
 
-  async function candidate() {
+  async function candidate(offered?: VerifiedUi | null) {
     try {
       const pointer = JSON.parse(
         await Effect.runPromise(fs.readFileString(path.join(root, "candidate.json"))),
       );
-      if (typeof pointer.revision !== "string" || pointer.revision === current()?.revision)
+      if (
+        typeof pointer.revision !== "string" ||
+        pointer.revision === current()?.revision ||
+        failedRevisions.has(pointer.revision)
+      )
         return null;
-      const ui = await load(pointer.revision);
-      return ui && ui.sequence > state.highest ? ui : null;
+      // The stage directory is immutable. Reuse the window's verified digests
+      // while the pointer is unchanged. Serving still hashes every asset.
+      const ui = offered?.revision === pointer.revision ? offered : await load(pointer.revision);
+      return ui && ui.compatible?.() !== false && ui.sequence > state.highest ? ui : null;
     } catch {
       return null;
     }
@@ -147,7 +159,11 @@ async function createUiLoader(
     candidate,
     drain: () => queue,
     eligible(ui: VerifiedUi) {
-      return ui.sequence > state.highest || ui.revision === current()?.revision;
+      return (
+        ui.compatible?.() !== false &&
+        !failedRevisions.has(ui.revision) &&
+        (ui.sequence > state.highest || ui.revision === current()?.revision)
+      );
     },
     pin(ui: VerifiedUi) {
       revisions.set(ui.revision, ui);
@@ -158,7 +174,12 @@ async function createUiLoader(
     },
     healthy(ui: VerifiedUi) {
       return update((s) => {
-        if (ui.sequence <= s.highest) return s;
+        if (
+          ui.compatible?.() === false ||
+          failedRevisions.has(ui.revision) ||
+          ui.sequence <= s.highest
+        )
+          return s;
         const previous = current();
         return {
           highest: ui.sequence,
@@ -168,6 +189,7 @@ async function createUiLoader(
       });
     },
     quarantine(ui: VerifiedUi) {
+      failedRevisions.add(ui.revision);
       return update((s) => {
         const previous = s.previous?.revision === ui.revision ? null : s.previous;
         const failed = s.active?.revision === ui.revision;

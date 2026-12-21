@@ -526,7 +526,14 @@ function EventRouter() {
   }, [serverConfig]);
 
   useEffect(() => {
-    if (serverWelcome) desktopUiReceipts.connected();
+    desktopUiReceipts.authenticatedWelcome(
+      serverWelcome?.environment.environmentId,
+      serverConfig?.environment.environmentId,
+    );
+    return () => desktopUiReceipts.authenticatedWelcome(undefined, undefined);
+  }, [serverWelcome, serverConfig]);
+
+  useEffect(() => {
     handleWelcome(serverWelcome);
   }, [serverWelcome]);
 

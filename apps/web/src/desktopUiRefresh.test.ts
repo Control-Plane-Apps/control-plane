@@ -30,6 +30,8 @@ function setup() {
   });
   vi.stubGlobal("document", {
     body: { inert: false },
+    querySelector: () => null,
+    getSelection: () => null,
     getElementById: (id: string) => (id === "boot-shell" ? {} : null),
   });
   return { activate, items, waitingForAuth, rendered, connected };
@@ -47,6 +49,16 @@ describe("desktop refresh", () => {
     second.current = false;
     expect(await activateUi("rev", () => null)).toBe(false);
     expect(activate).not.toHaveBeenCalled();
+  });
+  it("leaves a reader's position and selection alone when refresh is requested", async () => {
+    const { activate, items } = setup();
+    const caret = vi.spyOn(document, "querySelector").mockReturnValue({} as Element);
+    expect(await activateUi("rev", snapshot)).toBe(false);
+    caret.mockReturnValue(null);
+    vi.spyOn(document, "getSelection").mockReturnValue({ isCollapsed: false } as Selection);
+    expect(await activateUi("rev", snapshot)).toBe(false);
+    expect(activate).not.toHaveBeenCalled();
+    expect(items.size).toBe(0);
   });
   it("does not activate on quota errors", async () => {
     const { activate } = setup();
@@ -89,7 +101,7 @@ describe("desktop refresh", () => {
     finishAuth();
     await first;
     expect(waitingForAuth.mock.calls).toEqual([[true], [false]]);
-    receipts.connected();
+    receipts.authenticatedWelcome("env", "env");
     expect(connected).toHaveBeenCalledOnce();
     expect(rendered).not.toHaveBeenCalled();
     expect(complete).not.toHaveBeenCalled();
@@ -132,8 +144,8 @@ describe("desktop refresh", () => {
     const receipts = createUiReceipts(fallback);
     receipts.rendered();
     expect(items.size).toBe(1);
-    receipts.connected();
-    receipts.connected();
+    receipts.authenticatedWelcome("env", "env");
+    receipts.authenticatedWelcome("env", "env");
     expect(rendered).toHaveBeenCalledOnce();
     expect(connected).toHaveBeenCalledOnce();
     expect(items.size).toBe(0);
