@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { environmentPresentations } from "../../state/presentation";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+import { selectedClaudeLimitAccounts } from "../claude-plans/mobileClaudePlans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
 import { makeWindow } from "@t3tools/shared/usageFormat";
 
@@ -58,8 +59,16 @@ export function useUsageMeter() {
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const plans = useMobileClaudePlans();
   const providers = useMemo(
-    () => buildUsageMeter(collectLimitAccounts(presentations), plans.state),
-    [presentations, plans.state],
+    () =>
+      buildUsageMeter(
+        // While the plans load, no host Claude read stands in for the account in use.
+        selectedClaudeLimitAccounts(collectLimitAccounts(presentations), {
+          supported: plans.accounts.length >= 2,
+          state: plans.state,
+        }),
+        plans.state,
+      ),
+    [presentations, plans.state, plans.accounts.length],
   );
   return { providers, plans };
 }

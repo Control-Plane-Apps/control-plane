@@ -51,26 +51,32 @@ export function activePlanAccountId(state: ClaudePlanState): string | null {
 }
 
 /**
- * Usage rows without the Claude plans not in use: their plan reads, and any
- * environment or hub read signed in to the same email. With fewer than two
- * plans there is no choice and nothing is hidden.
+ * Usage rows for the one Claude account in use. With two or more plans only
+ * the selected plan's own read and reads signed in to its email stay; any other
+ * host or hub Claude read, including one with no email, is dropped instead of
+ * showing as a second Claude card. While the plans load the choice is unknown,
+ * so Claude is left out rather than guessed. With one plan, or when the phone
+ * has no plan owner, nothing is hidden. Other providers pass through. Matches
+ * web's `selectedClaudeLimitAccounts`.
  */
-export function hideInactivePlanAccounts<
+export function selectedClaudeLimitAccounts<
   A extends { readonly key: string; readonly driver: string; readonly email?: string | undefined },
->(accounts: readonly A[], state: ClaudePlanState | null): readonly A[] {
-  if (!state || state.accounts.length < 2) return accounts;
-  const active = activePlanAccountId(state);
-  const inactive = state.accounts.filter((account) => account.id !== active);
-  const keys = new Set(inactive.map((account) => `claudePlan:${state.instanceId}:${account.id}`));
-  const emails = new Set(
-    inactive.flatMap((account) => (account.email ? [account.email.toLowerCase()] : [])),
-  );
-  const activeEmail = state.accounts.find((account) => account.id === active)?.email?.toLowerCase();
-  if (activeEmail) emails.delete(activeEmail);
+>(
+  accounts: readonly A[],
+  plans: { readonly supported: boolean; readonly state: ClaudePlanState | null },
+): readonly A[] {
+  if (!plans.supported) return accounts;
+  const state = plans.state;
+  if (state && state.accounts.length < 2) return accounts;
+  const active = state ? activePlanAccountId(state) : null;
+  const planKey = state ? `claudePlan:${state.instanceId}:${active}` : undefined;
+  const email = state?.accounts.find((account) => account.id === active)?.email?.toLowerCase();
   return accounts.filter(
     (account) =>
       account.driver !== "claudeAgent" ||
-      (!keys.has(account.key) && !(account.email && emails.has(account.email.toLowerCase()))),
+      (planKey !== undefined &&
+        (account.key === planKey ||
+          (email !== undefined && account.email?.toLowerCase() === email))),
   );
 }
 

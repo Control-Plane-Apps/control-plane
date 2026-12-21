@@ -5,17 +5,17 @@ import {
   type ServerConfig,
   type SetClaudePlanInput,
 } from "@t3tools/contracts";
-import { expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { makeDemoServerConfig } from "../demo/demoFixtures";
 import {
   activePlanAccountId,
   claudePlanMachinesLine,
   findPlanTarget,
-  hideInactivePlanAccounts,
   isPlanSplit,
   MobilePlanSelection,
   planInput,
   rolesToSwitch,
+  selectedClaudeLimitAccounts,
 } from "./mobileClaudePlans";
 
 const base = makeDemoServerConfig(0);
@@ -215,7 +215,7 @@ it("reloads a conflicting revision and asks for a retry", async () => {
   expect(selection.getSnapshot()).toMatchObject({ pending: false, state: next });
 });
 
-it("hides usage of plans not in use, including reads signed in to their email", () => {
+describe("selectedClaudeLimitAccounts", () => {
   const plans: ClaudePlanState = {
     ...state,
     accounts: [
@@ -227,22 +227,65 @@ it("hides usage of plans not in use, including reads signed in to their email", 
   const rows = [
     row("claudePlan:claudeAgent:first", "claudeAgent", "work@example.com"),
     row("claudePlan:claudeAgent:second", "claudeAgent", "me@example.com"),
-    row("env:claudeAgent", "claudeAgent", "ME@example.com"),
+    row("env:claudeMe", "claudeAgent", "ME@example.com"),
     row("env:claudeWork", "claudeAgent", "work@example.com"),
+    row("env:claudeNoEmail", "claudeAgent"),
+    row("env:claudeOther", "claudeAgent", "other@example.com"),
+    row("hub:claudeOther", "claudeAgent", "hub@example.com"),
     row("env:codex", "codex", "me@example.com"),
+    row("env:codexNoEmail", "codex"),
   ];
-  expect(hideInactivePlanAccounts(rows, plans).map((entry) => entry.key)).toEqual([
-    "claudePlan:claudeAgent:first",
-    "env:claudeWork",
-    "env:codex",
-  ]);
-  const switched = { ...plans, projects: { revision: 4, accountId: "second" } };
-  expect(hideInactivePlanAccounts(rows, switched).map((entry) => entry.key)).toEqual([
-    "claudePlan:claudeAgent:second",
-    "env:claudeAgent",
-    "env:codex",
-  ]);
-  expect(hideInactivePlanAccounts(rows, null)).toBe(rows);
+  const keys = (state: ClaudePlanState | null, supported = true) =>
+    selectedClaudeLimitAccounts(rows, { supported, state }).map((entry) => entry.key);
+
+  it("keeps only the selected plan and reads signed in to its email", () => {
+    expect(keys(plans)).toEqual([
+      "claudePlan:claudeAgent:first",
+      "env:claudeWork",
+      "env:codex",
+      "env:codexNoEmail",
+    ]);
+  });
+
+  it("drops a host read with no email or with an email on no plan", () => {
+    const shown = keys(plans);
+    expect(shown).not.toContain("env:claudeNoEmail");
+    expect(shown).not.toContain("env:claudeOther");
+    expect(shown).not.toContain("hub:claudeOther");
+  });
+
+  it("drops a host login whose plan is signed out and reports no email", () => {
+    const signedOut: ClaudePlanState = {
+      ...plans,
+      accounts: [plans.accounts[0]!, { ...accounts[1]!, signInState: "signedOut" }],
+    };
+    expect(keys(signedOut)).not.toContain("env:claudeMe");
+    expect(keys(signedOut)).toContain("claudePlan:claudeAgent:first");
+  });
+
+  it("shows no Claude card while the plans load", () => {
+    expect(keys(null)).toEqual(["env:codex", "env:codexNoEmail"]);
+  });
+
+  it("switches both ways without leaving the other account's card", () => {
+    const toSecond = { ...plans, projects: { revision: 4, accountId: "second" } };
+    expect(keys(toSecond)).toEqual([
+      "claudePlan:claudeAgent:second",
+      "env:claudeMe",
+      "env:codex",
+      "env:codexNoEmail",
+    ]);
+    const back = { ...toSecond, projects: { revision: 5, accountId: "first" } };
+    expect(keys(back)).toEqual(keys(plans));
+    expect(keys(back)).not.toContain("claudePlan:claudeAgent:second");
+    expect(keys(back)).not.toContain("env:claudeMe");
+  });
+
+  it("changes nothing with one plan or without a plan owner", () => {
+    expect(selectedClaudeLimitAccounts(rows, { supported: false, state: null })).toBe(rows);
+    expect(keys({ ...plans, accounts: [plans.accounts[0]!] })).toHaveLength(rows.length);
+    expect(keys(plans, false)).toHaveLength(rows.length);
+  });
 });
 
 it("names only the machines still behind on a plan switch, in one line", () => {
