@@ -3633,10 +3633,22 @@ export default function ChatView(props: ChatViewProps) {
         : timelineMessages.filter((message) => !assistantHiddenMessageIds.has(message.id)),
     [assistantHiddenMessageIds, timelineMessages],
   );
-  const quiet = quietState(
-    assistantRole,
-    activeThreadShell?.quietThread,
-    activeServerThread?.quietThread,
+  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
+  const quiet = useMemo(
+    () =>
+      quietState(
+        assistantRole,
+        activeThreadShell?.quietThread,
+        activeServerThread?.quietThread,
+        quietAssistant ? undefined : channelMessages,
+      ),
+    [
+      assistantRole,
+      activeThreadShell?.quietThread,
+      activeServerThread?.quietThread,
+      quietAssistant,
+      channelMessages,
+    ],
   );
   const { revision: draftRevision, switchRevision } = useQuietDraft(
     activeThreadKey,
@@ -3645,7 +3657,6 @@ export default function ChatView(props: ChatViewProps) {
   );
   const retryQuietAnswer = useQuietRetry(activeThreadRef);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
-  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
     () => quietTimeline(quiet, channelMessages, workLogEntries, quietAssistant),
     [quiet, channelMessages, workLogEntries, quietAssistant],

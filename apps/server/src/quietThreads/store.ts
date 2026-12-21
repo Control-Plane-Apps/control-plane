@@ -1,4 +1,6 @@
-import type * as NodeSqlite from "node:sqlite";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeFS from "node:fs";
+import type { QuietActivity, QuietAnswerReceipt, QuietEvidence } from "@cp/contracts";
 
 // The caller owns the connection. A writer takes the lock before reading so
 // two clients cannot each consume the same revision or issue the same alert.
@@ -18,6 +20,10 @@ export class QuietStore {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS quiet_alerts (
         issue TEXT PRIMARY KEY, thread TEXT NOT NULL, published INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS quiet_answers (
+        thread TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL,
+        version TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(thread, message, status, version)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS quiet_activity (
         thread TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL,
@@ -86,6 +92,22 @@ export class QuietStore {
     );
   }
 
+  recordAnswers(thread: string, answers: readonly QuietAnswerReceipt[]) {
+    const write = this.db.prepare(`INSERT INTO quiet_answers VALUES (?,?,?,?,?)
+      ON CONFLICT(thread,message,status,version) DO UPDATE SET data=excluded.data
+      WHERE data<>excluded.data`);
+    for (const answer of answers) {
+      if (answer.coordinatorThreadId === thread)
+        write.run(
+          thread,
+          answer.messageId,
+          answer.statusId,
+          answer.version,
+          JSON.stringify(answer),
+        );
+    }
+  }
+
   activity<T>(thread: string, offset: number, limit: number): T[] {
     return this.db
       .prepare(
@@ -107,5 +129,49 @@ export class QuietStore {
       .prepare("SELECT min(due) AS due FROM quiet_threads WHERE due IS NOT NULL")
       .get()?.due;
     return due == null ? null : Number(due);
+  }
+}
+
+// A missing sidecar (older host or restored database) must never hide a reply.
+// Use the same message window as the turn query. No scan of older thread history.
+export function readQuietPage(
+  path: string,
+  thread: string,
+  messages: readonly { messageId: string; turnId: string | null; role: string }[],
+) {
+  const evidence = new Map<string, QuietEvidence>();
+  if (!messages.length || !NodeFS.existsSync(path)) return evidence;
+  const db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='quiet_answers'").get())
+      return evidence;
+    const events = new Map<string, string>();
+    const users: string[] = [];
+    for (const { messageId, turnId, role } of messages) {
+      if (role === "user") {
+        users.push(messageId);
+        events.set(messageId, messageId);
+      } else if (turnId && !events.has("turn:" + turnId)) events.set("turn:" + turnId, messageId);
+    }
+    // Drive both lookups from this page, probing the thread-scoped primary keys.
+    for (const row of db
+      .prepare(`SELECT a.event,a.data FROM json_each(?) page
+        CROSS JOIN quiet_activity a WHERE a.thread=? AND a.event=page.value`)
+      .all(JSON.stringify([...events.keys()]), thread)) {
+      const id = events.get(String(row.event));
+      if (id) evidence.set(id, { activity: JSON.parse(String(row.data)) as QuietActivity });
+    }
+    for (const row of db
+      .prepare(`SELECT a.message,a.data FROM json_each(?) page
+        CROSS JOIN quiet_answers a WHERE a.thread=? AND a.message=page.value`)
+      .all(JSON.stringify(users), thread)) {
+      const id = String(row.message);
+      const current = evidence.get(id);
+      const answer = JSON.parse(String(row.data)) as QuietAnswerReceipt;
+      evidence.set(id, { ...current, answers: [...(current?.answers ?? []), answer] });
+    }
+    return evidence;
+  } finally {
+    db.close();
   }
 }

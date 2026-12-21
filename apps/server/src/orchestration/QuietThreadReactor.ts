@@ -55,7 +55,7 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
+import { answerReceipts, assistantBoards, automaticStatusId, quietStatus } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodePlan = Schema.decodeUnknownOption(
@@ -313,18 +313,10 @@ export const layer = Layer.effect(
               const board = projects.find(
                 (p) => p.assistant?.coordinatorThreadId === threadId,
               )?.assistant;
-              const line =
-                agent.owner &&
-                board?.scope !== "global" &&
-                board?.statuses?.find(
-                  (row) =>
-                    row.kind === "in-progress" &&
-                    !row.decision &&
-                    !row.signal &&
-                    !row.scheduleId &&
-                    !row.dismissedAt &&
-                    row.agents?.some((id) => id === agent.owner),
-                );
+              const boardStatusId =
+                agent.owner && board?.scope !== "global"
+                  ? automaticStatusId(board?.statuses ?? [], agent.owner)
+                  : undefined;
               add(threadId, {
                 id: "turn:" + turnId,
                 turnId,
@@ -332,7 +324,7 @@ export const layer = Layer.effect(
                 source: agent.source,
                 action: "Agent turn",
                 // Persist the exact board association at dispatch, never infer it from reply text.
-                ...(agent.owner && line ? { threadId: agent.owner, boardStatusId: line.id } : {}),
+                ...(agent.owner && boardStatusId ? { threadId: agent.owner, boardStatusId } : {}),
               });
             }
           }
@@ -495,7 +487,6 @@ export const layer = Layer.effect(
               visible,
               updates.changed,
               delivery,
-              now(),
             );
             const receipts = global
               ? []

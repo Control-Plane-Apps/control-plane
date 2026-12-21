@@ -1,4 +1,3 @@
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
@@ -16,11 +15,22 @@ import {
   isStatusNeedingUser,
   statusKindOf,
   statusKindSince,
-  statusRemoteAgentOfflineAt,
   type OrchestrationProjectShell,
   type QuietDecision,
   type QuietSummaryItem,
 } from "@cp/contracts";
+
+// One active assignment is evidence only when the sender has no other open line.
+export function automaticStatusId(statuses: readonly ProjectStatus[], owner: string) {
+  const assigned = statuses.filter(
+    (row) =>
+      !row.dismissedAt && statusKindOf(row) !== "done" && row.agents?.some((id) => id === owner),
+  );
+  const row = assigned.length === 1 ? assigned[0] : undefined;
+  return row?.kind === "in-progress" && !row.decision && !row.signal && !row.scheduleId
+    ? row.id
+    : undefined;
+}
 
 /** Status owns question versions. Only its owner can produce a decision or a hold. */
 export function quietStatus(
@@ -29,11 +39,9 @@ export function quietStatus(
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
   delivery: ReadonlyMap<string, string> = new Map(),
-  now = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ) {
   const decisions: QuietDecision[] = [];
   const blockingIds: string[] = [];
-  const checkpoints = [];
   const items: QuietSummaryItem[] = [];
   for (const project of boards) {
     const scoped = "environmentId" in project;
@@ -55,22 +63,6 @@ export function quietStatus(
           : [projectId, statusId],
       );
       const kind = statusKindOf(row);
-      if (!global && kind === "in-progress") {
-        for (const agent of row.remoteAgents ?? []) {
-          const due = statusRemoteAgentOfflineAt(agent);
-          if (due === null || !agent.lastActivityAt) continue;
-          checkpoints.push({
-            projectId,
-            statusId,
-            owner: agent.title || row.title,
-            due,
-            nextCheck: "when the linked machine reconnects",
-            lastConfirmed: agent.lastActivityAt,
-            disconnected: due <= now,
-          });
-          break;
-        }
-      }
       const d = row.decision;
       if (d && isStatusBoardVisible(row) && isStatusNeedingUser(row)) {
         if (d.blocking) blockingIds.push(id);
@@ -136,7 +128,7 @@ export function quietStatus(
       });
     }
   }
-  return { checkpoints, decisions, items, blockingIds };
+  return { decisions, items, blockingIds };
 }
 
 export function parseNumberedAnswers(text: string) {
@@ -384,7 +376,7 @@ export function answerReceipts(
   const latest = new Map(
     ordered.map((r) => [JSON.stringify([r.statusId, r.version]), r.messageId]),
   );
-  return ordered.slice(-200).map((receipt): QuietAnswerReceipt => {
+  return ordered.map((receipt): QuietAnswerReceipt => {
     const { retryable: _retryable, ...r } = receipt;
     if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
       return { ...r, stage: "replaced" };

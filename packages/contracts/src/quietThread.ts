@@ -192,6 +192,7 @@ export function isThreadAlert(item: QuietSummaryItem) {
     !item.id.startsWith("agent:") &&
     ![
       "quiet-delay",
+      "delayed",
       "progress",
       "reported",
       "in-progress",
@@ -213,7 +214,15 @@ export function coordinatorAlerts(state: QuietThreadState): QuietThreadState {
   };
 }
 
+// Only evidence belonging to a loaded message travels with its detail page.
+export const QuietEvidence = Schema.Struct({
+  activity: Schema.optionalKey(QuietActivity),
+  answers: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
+});
+export type QuietEvidence = typeof QuietEvidence.Type;
+
 interface QuietMessage {
+  readonly quietEvidence?: QuietEvidence;
   readonly attachments?: readonly unknown[] | undefined;
   readonly quiet?: boolean | undefined;
   readonly id: string;
@@ -226,6 +235,36 @@ interface QuietMessage {
       }
     | undefined;
   readonly turnId?: string | null | undefined;
+}
+
+export function quietPageState(
+  state: QuietThreadState,
+  messages: readonly QuietMessage[],
+): QuietThreadState {
+  if (!messages.some((m) => m.quietEvidence)) return state;
+  const events = new Map(state.activity.map((event) => [event.id, event]));
+  const key = (r: QuietAnswerReceipt) => JSON.stringify([r.messageId, r.statusId, r.version]);
+  const answers = new Map((state.answerReceipts ?? []).map((r) => [key(r), r]));
+  for (const message of messages) {
+    const evidence = message.quietEvidence;
+    const event = evidence?.activity;
+    if (
+      event &&
+      !events.has(event.id) &&
+      (event.messageId === message.id || (event.turnId && event.turnId === message.turnId))
+    ) {
+      events.set(event.id, event);
+    }
+    for (const answer of evidence?.answers ?? []) {
+      if (answer.messageId === message.id && !answers.has(key(answer)))
+        answers.set(key(answer), answer);
+    }
+  }
+  return {
+    ...state,
+    activity: [...events.values()].sort((a, b) => a.at.localeCompare(b.at)),
+    answerReceipts: [...answers.values()].sort((a, b) => a.answeredAt.localeCompare(b.answeredAt)),
+  };
 }
 
 /** The recorded request can be automated even when a person steers the

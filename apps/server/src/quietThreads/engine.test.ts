@@ -1,3 +1,5 @@
+import { quietPageState, quietMessageGroups, foldedAnswers } from "@cp/contracts";
+import { readQuietPage } from "./store.ts";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -129,32 +131,17 @@ it("keeps exact numbered snapshots while rejecting replaced and answered questio
   expect(engine.read("c", 1)?.decisions).toEqual([a, b]);
 });
 
-it("shows delayed checkpoints once and flushes offline risks together on reconnect", () => {
+it("flushes offline risks on reconnect without checkpoint posts", () => {
   const engine = start();
-  engine.sync("c", {
-    checkpoints: [
-      {
-        projectId: "p",
-        statusId: "batch",
-        owner: "Team",
-        due: 500,
-        nextCheck: "Tomorrow",
-        lastConfirmed: "Yesterday",
-      },
-    ],
-  });
-  expect(engine.nextDeadline()).toBe(500);
   now = 500;
-  expect(engine.sync("c").items[0]?.text).toContain("Team: Delayed");
-  expect(engine.nextDeadline()).toBeNull();
-  engine.sync("c", { offline: true, items: [item("hold")], checkpoints: [] });
+  engine.sync("c", { offline: true, items: [item("hold")] });
   now = 700;
   expect(engine.sync("c", { reconnect: true })).toMatchObject({
-    revision: 2,
+    revision: 1,
     items: [{ kind: "hold" }],
   });
   expect(engine.offlineDelay("c")).toBe(200);
-  expect(engine.sync("c", { reconnect: true }).revision).toBe(2);
+  expect(engine.sync("c", { reconnect: true }).revision).toBe(1);
 });
 
 it("rolls back activity and alert claims if a revision fails to commit", () => {
@@ -401,3 +388,59 @@ it("persists receipt transitions without creating unread work or replaying dupli
     expect(state.answerReceipts).toEqual([delivered]);
   }
 });
+
+it.effect("restores only the requested page's evidence after the live window rolls over", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "quiet-pages-" });
+    const file = path.join(dir, "history.sqlite");
+    const engine = start(file);
+    const activity = Array.from({ length: 240 }, (_, i) => ({
+      id: "turn:t" + i,
+      turnId: "t" + i,
+      threadId: "worker",
+      source: "Worker",
+      action: "Agent turn",
+      at: iso(i),
+      boardStatusId: "row",
+    }));
+    const answerReceipts = activity.map((event, i) => ({
+      messageId: "answer" + i,
+      answeredAt: event.at,
+      version: event.at,
+      projectId: "p",
+      coordinatorThreadId: "c",
+      statusId: "row" + i,
+      stage: "confirmed" as const,
+    }));
+    engine.sync("c", { activity, answerReceipts });
+    db.close();
+    const state = start(file).read("c")!;
+    expect(state.activity).toHaveLength(200);
+    expect(state.answerReceipts).toHaveLength(200);
+    const messages = activity.flatMap((event, i) => [
+      { id: "answer" + i, role: "user", turnId: null },
+      { id: "reply" + i, role: "assistant", turnId: event.turnId, quiet: true },
+    ]);
+    const load = () =>
+      Array.from({ length: 8 }, (_, i) => {
+        const page = messages.slice(i * 60, (i + 1) * 60);
+        const rows = page.map((m) => ({ ...m, messageId: m.id }));
+        const evidence = readQuietPage(file, "c", rows);
+        expect(evidence.size).toBe(60);
+        expect(readQuietPage(file, "other", rows).size).toBe(0);
+        return page.map((m) => ({ ...m, quietEvidence: evidence.get(m.id)! }));
+      }).flat();
+    for (const page of [load(), load()]) {
+      const merged = quietPageState(state, page);
+      expect(merged.activity).toEqual(activity);
+      expect(merged.answerReceipts).toEqual(answerReceipts);
+      expect(foldedAnswers(merged)).toHaveLength(240);
+      const groups = quietMessageGroups({ quietThread: merged, messages: page, coordinator: true });
+      expect(groups.hidden.map((m) => m.id)).toEqual(activity.map((_, i) => "reply" + i));
+      expect(groups.visible).toHaveLength(240);
+    }
+    db.close();
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

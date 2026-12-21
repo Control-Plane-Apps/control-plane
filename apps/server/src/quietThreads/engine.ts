@@ -19,16 +19,6 @@ import {
 import { QuietStore } from "./store.ts";
 import { AGENT_ITEM_PREFIX } from "./agentProgress.ts";
 
-export interface QuietCheckpoint {
-  projectId: string;
-  statusId: string;
-  owner: string;
-  due: number;
-  nextCheck: string;
-  lastConfirmed: string;
-  disconnected?: boolean;
-}
-
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
@@ -41,7 +31,6 @@ export interface QuietSync {
   decisions?: readonly QuietDecision[];
   sequence?: number;
   blockingIds?: readonly string[];
-  checkpoints?: readonly QuietCheckpoint[];
   reconnect?: boolean;
   resume?: boolean;
   assistantRoutes?: ReadonlySet<string>;
@@ -81,7 +70,6 @@ interface Round {
   items: readonly QuietSummaryItem[];
   decisions: readonly QuietDecision[];
   blocking: readonly string[];
-  checkpoints: readonly QuietCheckpoint[];
   pending: Record<string, number>;
   offlineSince: number | null;
   offlineDelay: number;
@@ -158,7 +146,6 @@ function initial(now: number): Round {
     items: [],
     decisions: [],
     blocking: [],
-    checkpoints: [],
     pending: {},
     offlineSince: null,
     offlineDelay: 0,
@@ -250,6 +237,7 @@ export class QuietThreadEngine {
             alertIds: [],
           });
         }
+        if (!assistant) this.store.recordAnswers(threadId, projected.answerReceipts ?? []);
         for (const event of projected.activity) this.store.record(threadId, event.id, event);
         for (const id of projected.alertIds) this.store.claim(id, threadId, this.now());
         this.save(threadId, round);
@@ -362,7 +350,6 @@ export class QuietThreadEngine {
           round.handoffs[id] = receipt;
         }
         round.blocking = input.blockingIds ?? round.blocking;
-        round.checkpoints = input.checkpoints ?? round.checkpoints;
         if (input.agents) {
           const prior = new Map(round.agents?.map((item) => [item.id, item]));
           round.agents = input.agents.map((item) => {
@@ -371,9 +358,13 @@ export class QuietThreadEngine {
           });
         }
       }
-      const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
+      const incoming = routes ? [] : fresh ? input.answerReceipts : undefined;
+      // Persist before trimming the live window, including batches larger than a page.
+      const receipts = incoming?.slice(-200);
       const deliveryChanged =
         receipts && JSON.stringify(receipts) !== JSON.stringify(previous.answerReceipts ?? []);
+      if (incoming?.length && (deliveryChanged || incoming.length > 200))
+        this.store.recordAnswers(threadId, incoming);
       round.state = {
         ...previous,
         ...(routes ? { alertIds: [] } : {}),
@@ -439,21 +430,6 @@ export class QuietThreadEngine {
           kind: stage,
           text: labels[stage] + ": " + text,
           updatedAt,
-        });
-      }
-      for (const check of round.checkpoints) {
-        const id = "checkpoint:" + key(check);
-        if (now < check.due && !check.disconnected) {
-          pending[id] = check.due;
-          continue;
-        }
-        items.push({
-          id,
-          projectId: check.projectId,
-          statusId: check.statusId,
-          kind: "delayed",
-          updatedAt: iso(check.due),
-          text: `${check.owner}: ${check.disconnected ? "Contact lost" : "Delayed"}. Last confirmed ${check.lastConfirmed}. Next check ${check.nextCheck}.`,
         });
       }
       const itemKey = (item: QuietSummaryItem) => JSON.stringify([key(item), item.id]);

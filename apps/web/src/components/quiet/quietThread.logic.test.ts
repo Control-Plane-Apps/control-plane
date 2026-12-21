@@ -707,3 +707,36 @@ it("preserves every page of unknown calls, inter-agent errors and answer receipt
     expect(tailOf(view).filter((e) => !e.quietReceipt)).toEqual(page);
   }
 });
+
+it("merges earlier answer and turn evidence once and respects a durable direct steer", () => {
+  const old = {
+    ...message("old", "assistant", "prior"),
+    quiet: true,
+    quietEvidence: {
+      activity: { ...state.activity[0]!, id: "turn:prior", turnId: "prior" },
+    },
+  };
+  const answer = {
+    ...message("answer", "user", "direct"),
+    quietEvidence: {
+      answers: [
+        {
+          messageId: "answer",
+          projectId: "p",
+          coordinatorThreadId: "c",
+          statusId: "row",
+          version: at,
+          answeredAt: at,
+          stage: "confirmed" as const,
+        },
+      ],
+    },
+  };
+  const page = [answer, old];
+  const current = quietState("coordinator", state, state, page)!;
+  const view = quietTimeline(current, page, []);
+  expect(view.messages).toEqual([answer]);
+  expect(tailOf(view).map((e) => e.id)).toContain("quiet:event:answer:answer");
+  expect(tailOf(view).map((e) => e.id)).toContain("quiet:message:old");
+  expect(quietTimeline(current, [answer, { ...old, quiet: false }], []).messages).toHaveLength(2);
+});

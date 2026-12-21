@@ -1,5 +1,6 @@
 import {
   latestQuietState,
+  quietPageState,
   foldedAnswers,
   quietAssignmentState,
   quietActivityLabel,
@@ -30,10 +31,11 @@ export function quietState(
   role: string | null,
   shell?: QuietThreadState,
   detail?: QuietThreadState,
+  messages?: readonly ChatMessage[],
 ) {
   if (role !== "coordinator") return;
   const state = latestQuietState(shell, detail);
-  return state && quietAssignmentState(state);
+  return state && quietAssignmentState(messages ? quietPageState(state, messages) : state);
 }
 
 // Never infer authorship from prose. A remote user and a user steering an

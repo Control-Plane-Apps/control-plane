@@ -11,6 +11,7 @@ import {
 } from "../../lib/threadActivity";
 import {
   latestQuietState,
+  quietPageState,
   quietAssignmentState,
   quietIntervals,
   foldedAnswers,
@@ -34,13 +35,21 @@ const routine = (e: Activity) => isCoordinatorWork(e.kind, e.tone);
 
 export function quietStateFor(
   coordinatorId: string | undefined,
-  detail: Pick<OrchestrationThread, "id" | "quietThread"> | null,
+  detail:
+    | (Pick<OrchestrationThread, "id" | "quietThread"> &
+        Partial<Pick<OrchestrationThread, "messages">>)
+    | null,
   shell: Pick<OrchestrationThread, "id" | "quietThread"> | null,
 ) {
   if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
   const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
   const latest = latestQuietState(shell.quietThread, state);
-  return latest && quietAssignmentState(latest);
+  return (
+    latest &&
+    quietAssignmentState(
+      state && detail?.messages ? quietPageState(latest, detail.messages) : latest,
+    )
+  );
 }
 
 // Only server-attributed work goes in the disclosure. A turn can include

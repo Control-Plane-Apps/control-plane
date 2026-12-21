@@ -741,3 +741,55 @@ it("suppresses automatic progress from every source after reload", () => {
     expect(rows).toEqual([]);
   }
 });
+
+it("restores an older answer and classified reply after the last 200 events", () => {
+  const old = {
+    ...message("old", "assistant"),
+    turnId: TurnId.make("prior"),
+    quiet: true,
+    quietEvidence: {
+      activity: {
+        id: "turn:prior",
+        action: "Agent turn",
+        at,
+        source: "Worker",
+        turnId: "prior",
+        threadId: "worker",
+        boardStatusId: "row",
+      },
+    },
+  };
+  const answer = {
+    ...message("answer", "user"),
+    turnId: null,
+    quietEvidence: {
+      answers: [
+        {
+          messageId: "answer",
+          projectId: "p",
+          coordinatorThreadId: "c",
+          statusId: "row",
+          version: at,
+          answeredAt: at,
+          stage: "confirmed" as const,
+        },
+      ],
+    },
+  };
+  const detail = {
+    id: ThreadId.make("c"),
+    messages: [answer, old],
+    quietThread: state,
+    activities: [],
+  };
+  const current = quietStateFor("c", detail, detail)!;
+  expect(quietConversation(detail, current).messages).toEqual([answer]);
+  const history = quietMobileHistory(current, detail.messages, []);
+  expect(history.tail.map((e) => e.id)).toEqual(
+    expect.arrayContaining(["answer:answer", "turn:prior", "old"]),
+  );
+  expect(
+    quietConversation({ ...detail, messages: [answer, { ...old, quiet: false }] }, current)
+      .messages,
+  ).toHaveLength(2);
+});
