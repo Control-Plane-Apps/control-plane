@@ -8,6 +8,7 @@ import {
 import { useIsFocused } from "@react-navigation/native";
 import { AppText as Text } from "../../components/AppText";
 import { switchQuietDraft } from "../../state/use-composer-drafts";
+import { usePhoneStatus } from "../status/usePhoneStatus";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { setStatusReplyTag } from "./replyContextStore";
 import { useQuietRead } from "./useQuietRead";
@@ -77,6 +78,7 @@ import Animated, {
   Easing,
   FadeInDown,
   FadeOut,
+  ZoomOut,
   ReduceMotion,
   useAnimatedReaction,
   useAnimatedStyle,
@@ -393,6 +395,19 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     : (Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused)
       ? 0
       : Math.max(insets.bottom, 12);
+  const focusedThread = useIsFocused();
+  const statusCard = usePhoneStatus(
+    focusedThread ? props.assistantTimeline : null,
+    selectedThreadKey,
+    Math.max(
+      170,
+      windowHeight -
+        navigationHeaderHeight -
+        (isKeyboardVisible ? liveKeyboardHeight : composerBottomInset) -
+        (composerExpanded ? 142 : 92),
+    ),
+    props.onChangeDraftMessage,
+  );
   const contentPresentationKind = props.contentPresentation.kind;
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer
@@ -902,7 +917,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const quietContext = props.quietDecisionContext;
   const question = quietContext?.auto;
   const attempted = useRef<string | null>(null);
-  const focusedThread = useIsFocused();
   useEffect(() => {
     if (
       !question ||
@@ -1212,7 +1226,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     ) : null}
                   </View>
                 ) : null}
-                {props.composerAccessory && activeUserInputRequestId === null ? (
+                {activeUserInputRequestId === null && !props.replaceComposer && statusCard.card ? (
+                  <Animated.View exiting={ZoomOut.duration(140).reduceMotion(ReduceMotion.System)}>
+                    {statusCard.card}
+                  </Animated.View>
+                ) : props.composerAccessory && activeUserInputRequestId === null ? (
                   <View
                     className="shrink-0 px-5 pb-1"
                     style={
@@ -1283,6 +1301,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   />
                 ) : null}
                 <ThreadComposer
+                  statusButton={statusCard.button}
                   replyContext={reply}
                   replyBar={
                     reply ? (
@@ -1298,6 +1317,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   draftMessage={props.draftMessage}
                   draftAttachments={props.draftAttachments}
                   placeholder={
+                    statusCard.placeholder ??
                     props.composerPlaceholder ??
                     (Platform.OS === "ios" && !Platform.isPad
                       ? chatComposerPlaceholder(props.selectedThreadFeed)
@@ -1322,7 +1342,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     props.creationState?.kind === "preparing" ? "Starting the task…" : null
                   }
                   bottomInset={composerBottomInset}
-                  onChangeDraftMessage={props.onChangeDraftMessage}
+                  onChangeDraftMessage={statusCard.onChange}
                   onPickDraftMedia={props.onPickDraftMedia}
                   onPickDraftFiles={props.onPickDraftFiles}
                   onNativePasteText={props.onNativePasteText}
