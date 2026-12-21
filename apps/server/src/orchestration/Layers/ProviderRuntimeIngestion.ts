@@ -555,6 +555,38 @@ export function runtimeEventToActivities(
       ? { sequence: eventWithSequence.sessionSequence }
       : {};
   })();
+  // Keep live transitions separate from the success marker. Only the latter
+  // resets token accounting and satisfies a pending manual compaction.
+  const compaction = (
+    state: "compacting" | "failed" | "declined" | "ended" | "compacted",
+  ): OrchestrationThreadActivity[] => [
+    {
+      id: event.eventId,
+      createdAt: event.createdAt,
+      tone: "info",
+      kind:
+        state === "compacting"
+          ? "context-compaction.started"
+          : state === "compacted"
+            ? "context-compaction"
+            : state === "ended"
+              ? "context-compaction.ended"
+              : "context-compaction.failed",
+      summary:
+        state === "compacting"
+          ? "Compacting context…"
+          : state === "compacted"
+            ? "Context compacted"
+            : "Context compaction stopped",
+      payload: {
+        state,
+        ...(event.itemId ? { itemId: event.itemId } : {}),
+        ...(event.requestId ? { requestId: event.requestId } : {}),
+      },
+      turnId: toTurnId(event.turnId) ?? null,
+      ...maybeSequence,
+    },
+  ];
   switch (event.type) {
     case "request.opened": {
       if (event.payload.requestType === "tool_user_input") {
@@ -932,6 +964,11 @@ export function runtimeEventToActivities(
       ];
     }
 
+    case "session.state.changed":
+      if (event.provider !== "claudeAgent") return [];
+      if (event.payload.reason === "status:compacting") return compaction("compacting");
+      if (event.payload.reason === "status:compaction-ended") return compaction("ended");
+      return [];
     case "thread.state.changed": {
       if (event.payload.state !== "compacted") {
         return [];
@@ -986,6 +1023,15 @@ export function runtimeEventToActivities(
     case "item.updated":
     case "item.completed":
     case "item.started": {
+      if (event.payload.itemType === "context_compaction") {
+        if (event.type === "item.started") return compaction("compacting");
+        if (event.type !== "item.completed") return [];
+        const { status } = event.payload;
+        if (status === "failed" || status === "declined") return compaction(status);
+        // Muse only sends the item. Codex and OpenCode emit a separate
+        // thread.state.changed with the canonical success and request id.
+        return event.provider === "muse" && status === "completed" ? compaction("compacted") : [];
+      }
       if (!isToolLifecycleItemType(event.payload.itemType)) {
         return [];
       }
@@ -2615,6 +2661,18 @@ const make = Effect.gen(function* () {
         }
       }
 
+      // Native manual compaction may have a provider-only turn id while the
+      // pending command has no orchestration turn. Scope both edges together.
+      if (
+        activeTurnId === null &&
+        (activityEvent.provider === "codex" || activityEvent.provider === "opencode") &&
+        activityEvent.requestId &&
+        (isCompactedThreadState ||
+          (activityEvent.type === "item.started" &&
+            activityEvent.payload.itemType === "context_compaction"))
+      ) {
+        activityEvent = { ...activityEvent, turnId: undefined };
+      }
       const activities = runtimeEventToActivities(activityEvent, taskTitle);
       yield* Effect.forEach(activities, (activity) =>
         providerCommandId(event, "thread-activity-append").pipe(

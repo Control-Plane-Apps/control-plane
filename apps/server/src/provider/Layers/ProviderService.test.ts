@@ -297,6 +297,11 @@ function makeFakeCodexAdapter(
     respondToUserInput,
     stopSession,
     listSessions,
+    ...(provider === CODEX_DRIVER
+      ? {
+          confirmedModel: (threadId: ThreadId) => Effect.sync(() => sessions.get(threadId)?.model),
+        }
+      : {}),
     hasSession,
     readThread,
     rollbackThread,
@@ -1149,6 +1154,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         threadId,
         runtimeMode: "full-access",
       });
+      const started = yield* provider.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.threadId === threadId &&
+            event.type === "item.started" &&
+            event.payload.itemType === "context_compaction",
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
       const compactedEventFiber = yield* provider.streamEvents.pipe(
         Stream.filter(
           (event) => event.threadId === threadId && event.type === "thread.state.changed",
@@ -1160,6 +1175,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         .compactThread(threadId, modelSelection, requestId)
         .pipe(Effect.forkChild);
       yield* advanceTestClock(50);
+      customSlashCompaction.emit({
+        type: "turn.started",
+        eventId: asEventId("slash-start"),
+        provider: customCompactionDriver,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        threadId,
+        turnId: asTurnId(`turn-${threadId}`),
+        payload: {},
+      });
+      assert.equal(Option.getOrThrow(yield* Fiber.join(started)).requestId, String(requestId));
       customSlashCompaction.emit({
         type: "turn.completed",
         eventId: asEventId("custom-slash-completed"),
@@ -3038,6 +3063,28 @@ routing.layer("ProviderServiceLive routing", (it) => {
         else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
         assert.equal(routing.codex.startSession.mock.calls.length, 0);
         assert.equal(routing.codex.sendTurn.mock.calls.length, mode === "same turn" ? 1 : 0);
+      }),
+  );
+
+  it.effect.each(["required", "wrong", undefined] as const)(
+    "checks the live adapter before sending an assignment with model %s",
+    (actual) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("required-model-" + (actual ?? "unknown"));
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("required-model"),
+          runtimeMode: "full-access",
+        });
+        routing.codex.updateSession(threadId, (current) => ({ ...current, model: actual }));
+        routing.codex.sendTurn.mockClear();
+        const send = provider.sendTurn({ threadId, input: "work" }, { requiredModel: "required" });
+        if (actual === "required") yield* send;
+        else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
+        assert.equal(routing.codex.sendTurn.mock.calls.length, actual === "required" ? 1 : 0);
       }),
   );
 

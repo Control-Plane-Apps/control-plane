@@ -612,3 +612,38 @@ describe("projectThreadDetailSnapshot with markActivitiesProjected", () => {
     expect(unmarkedPayload?.data?.unstrippedMarker).toBeUndefined();
   });
 });
+
+describe("projectThreadDetailSnapshot hidden prompts", () => {
+  it("never sends Control Plane's hidden progress check to a client, only its reply", () => {
+    const message = (id: string, role: string, source?: Record<string, unknown>) => ({
+      id,
+      role,
+      text: id,
+      turnId: "turn-1",
+      streaming: false,
+      createdAt: "2026-12-21T10:00:00.000Z",
+      updatedAt: "2026-12-21T10:00:00.000Z",
+      ...(source ? { source } : {}),
+    });
+    const snapshot = {
+      snapshotSequence: 1,
+      thread: {
+        id: "thread-1",
+        projectId: "project-1",
+        title: "Coordinator",
+        messages: [
+          message("cp-status:pulse:thread-1:1", "user", {
+            kind: "agent",
+            threadTitle: "Control Plane",
+            hidden: true,
+          }),
+          message("reply", "assistant"),
+        ],
+        activities: [],
+      },
+    } as unknown as OrchestrationThreadDetailSnapshot;
+    expect(projectThreadDetailSnapshot(snapshot).thread.messages.map((m) => m.id)).toEqual([
+      "reply",
+    ]);
+  });
+});

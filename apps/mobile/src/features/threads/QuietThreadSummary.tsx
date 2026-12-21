@@ -1,3 +1,4 @@
+import { isCoordinatorPulse } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
@@ -20,6 +21,7 @@ import {
   quietItemLabel,
   quietVisibleItemLabel,
   quietStopList,
+  quietProgressLine,
 } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
@@ -121,7 +123,7 @@ function Toggle({
         />
       ) : (
         <Text
-          numberOfLines={open ? undefined : 1}
+          numberOfLines={open || isCoordinatorPulse(line?.item) ? undefined : 1}
           className={
             line?.ink
               ? "shrink text-[15px] text-foreground"
@@ -231,9 +233,12 @@ export function QuietInline({
     ...updates.map((update) => ({ at: update.createdAt, update })),
     ...(events.length || active ? [{ at: events[0]?.at ?? state.updatedAt }] : []),
   ].sort((a, b) => a.at.localeCompare(b.at));
-  if (!rows.length) return null;
+  // Phones show the collapsed progress line only. Details stay on desktop.
+  const progress = tail && state.progress?.items.length ? quietProgressLine(state.progress) : null;
+  if (!rows.length && !progress) return null;
   return (
     <View className={tail ? "px-4 pb-3" : undefined}>
+      {progress ? <Text className="py-1 text-[13px] text-foreground-muted">{progress}</Text> : null}
       {rows.map((row) =>
         row.update ? (
           <QuietUpdateRow
@@ -256,7 +261,9 @@ export function QuietInline({
                   state.activeCount +
                   (state.activeCount === 1 ? " agent" : " agents")
                 : events.length
-                  ? quietFold(events)
+                  ? events.some((e) => e.id.startsWith("coordination:"))
+                    ? "Coordinating agents"
+                    : quietFold(events)
                   : "Coordinating work"
             }
           >

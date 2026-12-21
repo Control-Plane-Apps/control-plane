@@ -1,3 +1,4 @@
+import type { SessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import {
   quietDraftChanged,
   type QuietDecision,
@@ -150,7 +151,7 @@ export interface ThreadDetailScreenProps {
   readonly checkpoints: ThreadFeedProps["checkpoints"];
   readonly proposedPlans: ThreadFeedProps["proposedPlans"];
   readonly activeWorkStartedAt: string | null;
-  readonly isCompacting: boolean;
+  readonly sessionActivity: SessionActivityLabel;
   /**
    * The server has not created this thread yet. "preparing" runs while the
    * queued creation is delivered (a worktree may be checking out); "failed"
@@ -441,8 +442,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (props.creationState?.kind === "failed") {
       return null;
     }
-    if (props.isCompacting && contentPresentationKind === "ready") {
-      return { kind: "compacting" };
+    if (props.sessionActivity && contentPresentationKind === "ready") {
+      return { kind: "session", label: props.sessionActivity };
     }
     // No "Working for" pill (Loading-Flow: Gone). The feed's live row says
     // what the agent is doing.
@@ -1309,7 +1310,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   placeholderAccessory={composerConnectionLine}
                   environmentLabel={props.environmentLabel}
                   selectedThread={props.selectedThread}
-                  hasCompactableConversation={hasCompactableConversation && !props.isCompacting}
+                  hasCompactableConversation={hasCompactableConversation && !props.sessionActivity}
                   serverConfig={props.serverConfig}
                   queueCount={props.selectedThreadQueueCount}
                   environmentId={props.environmentId}

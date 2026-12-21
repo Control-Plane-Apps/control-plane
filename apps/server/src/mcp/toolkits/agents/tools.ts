@@ -1,4 +1,5 @@
 import {
+  AssignmentContext,
   AgentWorkloadEstimate,
   IsoDateTime,
   MessageId,
@@ -241,6 +242,12 @@ const AgentRef = TrimmedNonEmptyString.annotate({
 export { AgentPhase };
 
 export const AgentCreateInput = Schema.Struct({
+  assignmentContext: Schema.optional(
+    AssignmentContext.annotate({
+      description:
+        "Optional scope for a new assignment or explicit follow-up. References are informational and grant no permission. Reuse unchanged on retry.",
+    }),
+  ),
   estimate: Schema.optional(
     AgentWorkloadEstimate.annotate({
       description:

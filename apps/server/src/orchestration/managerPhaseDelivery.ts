@@ -120,6 +120,9 @@ export const classifyPhaseDelivery = (
     )
       return;
 
+    // A manager receives its assignment from the coordinator. Only a
+    // worker completion can trigger the manager's next approved phase.
+    const sender = sql`CASE WHEN q.next_worker_id IS NULL THEN q.coordinator_id ELSE q.manager_id END`;
     const matches = yield* sql<{ id: string }>`
     SELECT q.request_id AS id FROM manager_phases q
     JOIN projection_threads w ON w.thread_id=${worker} AND w.project_id=q.project_id
@@ -128,8 +131,8 @@ export const classifyPhaseDelivery = (
       AND t.turn_id=${turn} AND t.state=${completed ? "completed" : "running"}
     JOIN projection_thread_messages m ON m.thread_id=w.thread_id AND m.message_id=t.pending_message_id
       AND json_extract(m.source_json,'$.kind')='agent'
-      AND json_extract(m.source_json,'$.threadId')=q.manager_id
-      AND json_extract(m.source_json,'$.replyTo')=q.manager_id
+      AND json_extract(m.source_json,'$.threadId')=${sender}
+      AND json_extract(m.source_json,'$.replyTo')=${sender}
     JOIN orchestration_events r ON r.sequence=${request.sequence} AND r.event_id=${request.eventId}
       AND r.command_id=${request.commandId}
       AND json_extract(r.payload_json,'$.threadId')=w.thread_id
@@ -146,13 +149,13 @@ export const classifyPhaseDelivery = (
       AND json_extract(s.payload_json,'$.session.activeTurnId')=t.turn_id
       AND json_extract(s.payload_json,'$.session.status')='running'
     WHERE q.stopped IS NULL AND q.hold IS NULL AND q.source_json IS NOT NULL
-      AND json_extract(q.source_json,'$.threadId')=q.manager_id
-      AND json_extract(q.source_json,'$.replyTo')=q.manager_id
-      AND json_extract(q.source_json,'$.replyPath[#-1]')=q.manager_id
-      AND q.next_worker_id IS NOT NULL AND q.approved_sequence<${end}
+      AND json_extract(q.source_json,'$.threadId')=${sender}
+      AND json_extract(q.source_json,'$.replyTo')=${sender}
+      AND json_extract(q.source_json,'$.replyPath[#-1]')=${sender}
+      AND q.approved_sequence<${end}
       AND ${
         terminal
-          ? sql`q.manager_id=${event.aggregateId} AND q.accepted=0
+          ? sql`q.next_worker_id IS NOT NULL AND q.manager_id=${event.aggregateId} AND q.accepted=0
         AND (q.trigger_worker_id IS NOT w.thread_id OR q.trigger_request_id IS NOT t.pending_message_id)
         AND (q.trigger_sequence IS NULL OR q.trigger_sequence<${end})
         AND t.completed_at=${terminal.payload.session.updatedAt}
@@ -164,7 +167,8 @@ export const classifyPhaseDelivery = (
           AND json_extract(e.payload_json,'$.session.updatedAt')=t.completed_at)
         AND (json_array_length(q.results_json)=0 OR EXISTS (SELECT 1 FROM json_each(q.results_json) j
           WHERE json_extract(j.value,'$.push')=${event.commandId}))`
-          : sql`q.next_worker_id=w.thread_id AND q.request_id=t.pending_message_id AND q.accepted=1
+          : sql`COALESCE(q.next_worker_id,q.manager_id)=w.thread_id AND q.request_id=t.pending_message_id AND q.accepted=1
+          AND json_extract(m.source_json,'$.requiredModel') IS json_extract(q.scope_json,'$.requestedModel')
           AND q.attempt_sequence=r.sequence AND q.attempt>0 AND q.adopted_sequence IS NULL AND q.adopted_at IS NULL`
       }
       AND (SELECT count(*) FROM projection_turns x WHERE x.thread_id=w.thread_id
@@ -182,7 +186,7 @@ export const classifyPhaseDelivery = (
         AND c.sequence<=q.approved_sequence AND c.sequence<r.sequence
         AND json_extract(c.metadata_json,'$.historyImport') IS NULL
         AND json_extract(c.payload_json,'$.projectId')=q.project_id
-        AND json_extract(c.payload_json,'$.createdByThreadId')=q.manager_id
+        AND json_extract(c.payload_json,'$.createdByThreadId')=${sender}
         AND NOT EXISTS (SELECT 1 FROM orchestration_events newer WHERE newer.aggregate_kind='thread'
           AND newer.stream_id IN (w.thread_id,q.manager_id) AND newer.sequence>c.sequence
           AND newer.event_type IN ('thread.created','thread.history-restored','thread.deleted')))

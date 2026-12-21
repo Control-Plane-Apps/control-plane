@@ -1,3 +1,4 @@
+import { assignmentEvidence, reportAssignment } from "../../../orchestration/assignmentReceipts.ts";
 import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
@@ -76,6 +77,7 @@ import {
   isContinuation,
   relayedReportId,
   resumeAssignment,
+  MANAGER_PHASE_PREFIX,
 } from "../../../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../../../orchestration/agentPushes.ts";
 import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
@@ -97,6 +99,7 @@ import {
   ThreadSendTargetMissingError,
   ThreadSendTargetNotFoundError,
   ThreadsToolkit,
+  PhaseEvidence,
   AgentMessageResult,
   AgentPeer,
   type AgentPeerRole,
@@ -121,6 +124,7 @@ type DirectHome = {
   move_id: string;
 };
 interface HomePeer {
+  readonly managerPhases?: typeof PhaseEvidence.Type;
   readonly direct?: DirectHome;
   readonly kind: "home";
   readonly manager?: boolean;
@@ -934,6 +938,7 @@ const make = Effect.gen(function* () {
     const { queued } = yield* remote
       .send(record, {
         ...reply.route,
+        assignmentContext: input.assignmentContext,
         ...(reply.completedAnswer
           ? {
               peer: true,
@@ -991,14 +996,16 @@ const make = Effect.gen(function* () {
             { action: "list" },
             Schema.Struct({
               peers: Schema.Array(AgentPeer),
+              managerPhases: Schema.optionalKey(PhaseEvidence),
               manager: Schema.optionalKey(Schema.Boolean),
             }),
             direct,
           ).pipe(
-            Effect.map(({ peers, manager }) =>
+            Effect.map(({ peers, manager, managerPhases }) =>
               peers.map((peer) => ({
                 kind: "home" as const,
                 ...(manager ? { manager } : {}),
+                ...(managerPhases ? { managerPhases } : {}),
                 ...(direct ? { direct } : {}),
                 machine,
                 peer: { ...peer, machine: peer.machine ?? machine.label },
@@ -1721,6 +1728,7 @@ const make = Effect.gen(function* () {
             cause: new Error("Sender thread was not found."),
           });
         }
+        if (input.assignmentContext && !input.followUp) return yield* followUpDenied();
         if (input.followUp) {
           if (!input.threadId || input.threadTitle || input.approvedPhaseId)
             return yield* followUpDenied();
@@ -1798,6 +1806,9 @@ const make = Effect.gen(function* () {
                 op: "send",
                 input: {
                   threadId,
+                  ...(input.assignmentContext
+                    ? { assignmentContext: input.assignmentContext }
+                    : {}),
                   message: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
                   ...("parent" in reply && reply.parent && reply.route.replyPath
                     ? { adoptedMessageId: reply.parent }
@@ -1911,12 +1922,29 @@ const make = Effect.gen(function* () {
               : undefined,
         });
         const answer = "answer" in reply ? reply.answer : undefined;
+        const followUp =
+          !answer &&
+          !reply.completedAnswer &&
+          route?.replyTo &&
+          (input.followUp || input.message === resumeAssignment);
+        const [original] =
+          followUp && phaseDb
+            ? yield* toSendFailure(phaseDb<{ model: string | null }>`
+          SELECT json_extract(source_json,'$.requiredModel') AS model FROM projection_thread_messages
+          WHERE thread_id=${target.id} AND role='user' AND message_id GLOB 'cp-agent-message:*'
+            AND json_extract(source_json,'$.threadId')=${sender.value.id} ORDER BY rowid LIMIT 1`)
+            : [];
         const source: OrchestrationAgentMessageSource = {
           kind: "agent",
           threadId: sender.value.id,
           threadTitle: sender.value.title,
           ...reply.route,
           ...(workerId !== null ? { handoffWorkerId: workerId } : {}),
+          ...(followUp ? { assignmentFollowUp: true as const } : {}),
+          ...(followUp && input.assignmentContext
+            ? { assignmentContext: input.assignmentContext }
+            : {}),
+          ...(original?.model ? { requiredModel: original.model } : {}),
           ...(!answer && !reply.completedAnswer && route?.replyTo !== undefined
             ? { replyTo: route.replyTo }
             : {}),
@@ -2066,6 +2094,38 @@ const make = Effect.gen(function* () {
         };
       }),
 
+    cp_agent_receipt: (input) =>
+      Effect.gen(function* () {
+        const { scope, homes } = yield* requirePeerScope();
+        if (scope.homeOnly) {
+          const home = homes.find(({ peer }) => peer.role === "coordinator");
+          if (!home) return yield* new PeerMessagingUnavailableError({});
+          return yield* homeCall(
+            home.machine,
+            scope.sender,
+            { action: "receipt", receipt: input },
+            Schema.Struct({ recorded: Schema.Boolean }),
+            home.direct,
+          ).pipe(
+            Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+          );
+        }
+        if (!phaseDb) return yield* new PeerMessagingUnavailableError({});
+        if (!input.requestId.startsWith(MANAGER_PHASE_PREFIX)) {
+          const records = (yield* remote.list(scope.project.id)).map(({ record }) => record);
+          return {
+            recorded: yield* toSendFailure(
+              reportAssignment(phaseDb, engine, scope.project.id, scope.sender.id, records, input),
+            ),
+          };
+        }
+        return {
+          recorded: yield* toSendFailure(
+            managerPhases(phaseDb).receipt(scope.project.id, scope.sender.id, input),
+          ),
+        };
+      }),
+
     cp_agent_message: (input) =>
       Effect.gen(function* () {
         const { scope, homes } = yield* requirePeerScope();
@@ -2119,6 +2179,7 @@ const make = Effect.gen(function* () {
               role: manager ? ("standing" as const) : ("agent" as const),
             },
             peers: homes.map(({ peer }) => peer),
+            ...(homes[0]?.managerPhases ? { managerPhases: homes[0].managerPhases } : {}),
           };
         }
         const local = (yield* activeLocalThreads(scope))
@@ -2130,7 +2191,8 @@ const make = Effect.gen(function* () {
             phase: peerPhase(scope, environmentId, thread, now),
             machine: null,
           }));
-        const onMachines = (yield* remote.list(scope.project.id))
+        const placements = yield* remote.list(scope.project.id);
+        const onMachines = placements
           .filter(({ record }) => isOpenRemote(record) && record.threadId !== scope.sender.id)
           .map(({ record, phase }): AgentPeer => ({
             threadId: ThreadId.make(record.threadId),
@@ -2140,7 +2202,19 @@ const make = Effect.gen(function* () {
             machine: record.machineLabel,
           }));
         const phases = phaseDb
-          ? yield* toSendFailure(managerPhases(phaseDb).evidence(scope.project.id, scope.sender.id))
+          ? [
+              ...(yield* toSendFailure(
+                managerPhases(phaseDb).evidence(scope.project.id, scope.sender.id),
+              )),
+              ...(yield* toSendFailure(
+                assignmentEvidence(
+                  phaseDb,
+                  scope.project.id,
+                  scope.sender.id,
+                  placements.map(({ record }) => record),
+                ),
+              )),
+            ]
           : [];
         return {
           ...(phases.length ? { managerPhases: phases } : {}),

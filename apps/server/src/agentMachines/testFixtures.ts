@@ -195,6 +195,7 @@ export const peerProject: OrchestrationProjectShell = {
 export interface FakePeerOptions {
   /** Opt in to the linked detail page used by current peers. */
   readonly agentTurns?: boolean;
+  readonly projectRequiredModel?: boolean;
   readonly projectPeerMessageLimits?: boolean;
   readonly projectPeerMessageMaxTotal?: number;
   /** Fails these command types with an unreachable error. */
@@ -239,6 +240,7 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
           );
 
   const snapshot = (): OrchestrationShellSnapshot => ({
+    ...(options.projectRequiredModel ? { projectRequiredModel: true } : {}),
     ...(options.projectPeerMessageLimits ? { projectPeerMessageLimits: true } : {}),
     ...(options.projectPeerMessageMaxTotal
       ? { projectPeerMessageMaxTotal: options.projectPeerMessageMaxTotal }

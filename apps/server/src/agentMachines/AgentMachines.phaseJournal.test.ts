@@ -1,3 +1,4 @@
+import migrateReceipts from "../persistence/Migrations/080_ManagerPhaseReceipts.ts";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -129,6 +130,7 @@ const approved = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* migrate;
   yield* linkedBacklog;
+  yield* migrateReceipts;
   yield* sql`CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,status,result_sequence)`;
   yield* sql`CREATE TABLE project_move_fences(project_id TEXT PRIMARY KEY NOT NULL, move_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE projection_projects(project_id,deleted_at,assistant_json)`;
@@ -244,7 +246,10 @@ const journal = Effect.gen(function* () {
   });
   expect(
     yield* sql`SELECT trigger_sequence,adopted_sequence FROM manager_phases WHERE request_id=${verify}`,
-  ).toEqual([{ trigger_sequence: 6, adopted_sequence: 8 }]);
+  ).toEqual([{ trigger_sequence: null, adopted_sequence: null }]);
+  // Seed historical diagnostics separately. Unbound events cannot create them.
+  yield* sql`UPDATE manager_phases SET trigger_worker_id=${first},trigger_request_id=${compile},trigger_turn_id='t1',
+    trigger_completed_at=${completed},trigger_sequence=6,adopted_at=${started},adopted_turn_id='t2',adopted_sequence=8 WHERE request_id=${verify}`;
   return { sql, compile, verify };
 });
 

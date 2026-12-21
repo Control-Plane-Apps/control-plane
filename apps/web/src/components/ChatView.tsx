@@ -1,3 +1,4 @@
+import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
@@ -3324,31 +3325,16 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput: activePendingUserInput?.requestId ?? null,
     threadError,
   });
-  const optimisticCompactionMessage = optimisticUserMessages.at(-1);
-  const pendingCompactionMessage =
-    isSendBusy &&
-    optimisticCompactionMessage !== undefined &&
-    isCompactCommandMessage(optimisticCompactionMessage)
-      ? optimisticCompactionMessage
-      : activeThread?.messages.findLast(isCompactCommandMessage);
-  const compactRequestIsActive =
-    pendingCompactionMessage !== undefined &&
-    (pendingCompactionMessage.createdAt >
-      (activeLatestTurn?.requestedAt ?? pendingCompactionMessage.createdAt) ||
-      (activeLatestTurn?.state === "running" &&
-        pendingCompactionMessage.createdAt === activeLatestTurn.requestedAt));
-  const compactionSettled =
-    pendingCompactionMessage !== undefined &&
-    (latestTurnStartFailureId(activeThread, pendingCompactionMessage.id) !== null ||
-      activeThread?.activities.some((activity) => {
-        if (activity.kind !== "context-compaction") return false;
-        const payload = activity.payload as { readonly requestId?: unknown } | null | undefined;
-        return payload?.requestId === pendingCompactionMessage.id;
-      }));
-  const isCompacting =
-    (isSendBusy || phase === "connecting" || phase === "running") &&
-    compactRequestIsActive &&
-    !compactionSettled;
+  const sessionActivity = useMemo(
+    () =>
+      sessionActivityLabel(
+        threadActivities,
+        activeThread?.session,
+        activeLatestTurn,
+        latestUserMessageAt,
+      ),
+    [threadActivities, activeThread?.session, activeLatestTurn, latestUserMessageAt],
+  );
   // The server records a running worktree setup on the thread for the whole
   // bootstrap window. That record, with no turn yet, is how a reload or another
   // client sees a worktree still being prepared, so it counts as working like
@@ -3370,7 +3356,7 @@ export default function ChatView(props: ChatViewProps) {
     isSendBusy ||
     isConnecting ||
     isRevertingCheckpoint ||
-    isCompacting ||
+    sessionActivity !== null ||
     awaitingBootstrapTurn;
   const isPreparingWorktree = isLocallyPreparingWorktree || awaitingBootstrapTurn;
   const activeWorkStartedAt = deriveActiveWorkStartedAt(
@@ -10838,9 +10824,12 @@ export default function ChatView(props: ChatViewProps) {
                         onUseArtifactTemplate: useArtifactTemplate,
                       }
                     : {})}
-                  isWorking={!paintOnlyDisplayedTimeline && !quietWorking && isWorking}
+                  isWorking={
+                    !paintOnlyDisplayedTimeline &&
+                    (sessionActivity !== null || (!quietWorking && isWorking))
+                  }
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
-                  isCompacting={!paintOnlyDisplayedTimeline && isCompacting}
+                  sessionActivity={paintOnlyDisplayedTimeline ? null : sessionActivity}
                   activeTurnStartedAt={paintOnlyDisplayedTimeline ? null : activeWorkStartedAt}
                   worktreeSetup={paintOnlyDisplayedTimeline ? null : worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetup}

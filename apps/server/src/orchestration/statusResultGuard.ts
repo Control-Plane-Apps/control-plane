@@ -448,6 +448,16 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     return false;
   const [request] = yield* latestStart(sender);
   if (!request || agentPushId(sender, request.messageId) !== start.messageId) return false;
+  // A returned turn can predate a scope change even when the board was untouched.
+  // Verification belongs to the recorded phase owner, never to a result append.
+  const [obsolete] = yield* sql`SELECT 1 FROM manager_phases q WHERE q.project_id=${projectId}
+    AND q.request_id=${request.messageId} AND q.manager_id=${sender} AND q.receipt_state IS NOT NULL
+    AND (q.stopped IS NOT NULL OR q.hold IS NOT NULL OR EXISTS(
+      SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
+        AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
+      OR (${change.kind === "remove" || change.statusKind === "done" || change.state === "done" ? 1 : 0}=1
+        AND q.receipt_state!='verified')) LIMIT 1`;
+  if (obsolete) return false;
   // A queued follow-up can supersede a request before its turn starts.
   // Use the message boundary, not a later delivery retry, as the baseline.
   const [latest] = yield* sql<{ messageId: string; replyTo: string | null; sequence: number }>`

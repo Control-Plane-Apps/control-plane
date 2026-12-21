@@ -1,4 +1,5 @@
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
+import { isNudgeMessageId } from "../../quietThreads/coordinatorNudge.ts";
 import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
 import { issuePhaseClaim } from "../managerPhaseClaim.ts";
@@ -602,12 +603,28 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // Only an internal append or a locally authenticated sender can fold a turn.
         const internalDelivery =
           envelope.command.type === "thread.message.user.append" || !!envelope.localAgentSender;
+        // Only Control Plane's own progress check may be hidden from every client.
+        for (const event of plannedEvents) {
+          if (event.type !== "thread.message-sent") continue;
+          const source = event.payload.source;
+          if (source?.kind !== "agent" || !source.hidden) continue;
+          if (
+            envelope.command.type === "thread.message.user.append" &&
+            event.payload.role === "user" &&
+            isNudgeMessageId(event.payload.messageId)
+          )
+            continue;
+          const { hidden: _hidden, ...visible } = source;
+          Object.assign(event.payload, { source: visible });
+        }
         if (internalDelivery) {
           for (const event of plannedEvents) {
             if (event.type !== "thread.message-sent" || event.payload.role !== "user") continue;
             const source = event.payload.source;
             if (
               source?.kind !== "agent" ||
+              // A hidden check is not routine activity: its reply is the visible update.
+              source.hidden ||
               source.scheduleId ||
               (!source.threadId && !isStatusMessageId(event.payload.messageId))
             )

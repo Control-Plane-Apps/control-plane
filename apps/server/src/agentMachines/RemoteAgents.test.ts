@@ -393,9 +393,21 @@ describe("remote revision delivery", () => {
       Effect.gen(function* () {
         const store = yield* RemoteAgentStore;
         const remote = yield* RemoteAgents;
-        yield* store.put(child);
-        const sent = yield* remote.send(child, {
+        const context = {
+          criteria: ["review"],
+          dependencies: ["build"],
+          approvalRefs: ["decision"],
+          nextAction: "retry checks",
+        };
+        const original = {
+          ...child,
+          firstMessageId: ids.messageId,
+          assignment: { version: 3, requestId: ids.messageId, action: "Review", since: TEST_NOW },
+        };
+        yield* store.put(original);
+        const sent = yield* remote.send(original, {
           ...input,
+          assignmentContext: context,
           text: "Continue the existing assignment within its original scope.",
         });
         expect(sent.queued).toBe(true);
@@ -405,9 +417,28 @@ describe("remote revision delivery", () => {
         yield* remote.startQueued(queued, completed);
         yield* remote.startQueued(queued, completed);
         expect(peer.commands).toHaveLength(1);
-        expect(Option.getOrThrow(yield* store.get(child.threadId)).inFlight?.messageId).toBe(
-          queued.queuedSends[0]?.messageId,
-        );
+        const started = Option.getOrThrow(yield* store.get(child.threadId));
+        expect(started.inFlight?.messageId).toBe(queued.queuedSends[0]?.messageId);
+        expect(started.assignment).toMatchObject({
+          version: 4,
+          context,
+          originalAction: "Review",
+          requestId: started.inFlight?.messageId,
+        });
+        const moved = yield* remote.reassign(started, "replacement", {
+          archive: false,
+          linked: false,
+          coordinatorId: "coordinator",
+        });
+        expect(moved.assignment).toMatchObject({ version: 5, context, transferred: true });
+        expect(moved.firstMessageId).toBe(ids.messageId);
+        expect(moved.inFlight).toEqual(started.inFlight);
+        const again = yield* remote.reassign(moved, "replacement", {
+          archive: false,
+          linked: false,
+          coordinatorId: "coordinator",
+        });
+        expect(again.assignment).toEqual(moved.assignment);
       }),
     );
   });
@@ -856,6 +887,7 @@ describe("RemoteAgents.reserve and start", () => {
   it.effect("creates with the provider instance and model resolved by the destination", () =>
     Effect.gen(function* () {
       const { peer, run } = harness({
+        projectRequiredModel: true,
         resolveModel: () =>
           Effect.succeed({ instanceId: "destination-provider" as never, model: "canonical-slug" }),
       });
@@ -866,10 +898,83 @@ describe("RemoteAgents.reserve and start", () => {
           yield* remote.start(createInput({ requestedModel: "gpt-5.4-mini" }), reserved.record);
         }),
       );
+      expect(peer.commands[1]).toMatchObject({
+        message: { source: { requiredModel: "gpt-5.4-mini" } },
+      });
       expect(peer.commands[0]).toMatchObject({
         modelSelection: { instanceId: "destination-provider", model: "canonical-slug" },
       });
     }),
+  );
+
+  it.effect("refuses a required model before creating a worker on an older peer", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput({ requestedModel: "required" });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const { record } = yield* remote.reserve(input);
+          const failure = yield* Effect.flip(remote.start(input, record));
+          expect(failure.detail).toContain("verify required model required");
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "recovers a lost dispatch reply after restart once, only with the original model requirement",
+    () =>
+      Effect.gen(function* () {
+        const input = createInput({ requestedModel: "required" });
+        const first = harness({ projectRequiredModel: true, failOn: ["thread.turn.start"] });
+        const pending = yield* first.run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const { record } = yield* remote.reserve(input);
+            yield* Effect.flip(remote.start(input, record));
+            return Option.getOrThrow(yield* remote.get(input.threadId));
+          }),
+        );
+        const { peer, run } = harness({ projectRequiredModel: true });
+        peer.threads.set(input.threadId, makePeerThread(input.threadId));
+        yield* run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(decodeRemoteAgent(pending));
+            const observe = (requiredModel: string) => {
+              peer.details.set(input.threadId, {
+                messages: [
+                  {
+                    id: MessageId.make(ids.messageId),
+                    role: "user",
+                    text: input.message,
+                    turnId: null,
+                    createdAt: TEST_NOW,
+                    updatedAt: TEST_NOW,
+                    streaming: false,
+                    source: {
+                      kind: "agent",
+                      threadId: ThreadId.make(input.creator.id),
+                      requiredModel,
+                    },
+                  },
+                ],
+              });
+              return remote.recoverStart(pending, ids.messageId);
+            };
+            expect(yield* observe("wrong")).toBeNull();
+            expect(yield* observe("required")).toMatchObject({
+              firstMessageAccepted: true,
+              inFlight: { messageId: ids.messageId },
+            });
+            expect(yield* observe("required")).toBeNull();
+            expect(peer.commands).toEqual([]);
+          }),
+        );
+      }),
   );
 
   it.effect("keeps legacy pending placements pinned across a failed preflight", () =>

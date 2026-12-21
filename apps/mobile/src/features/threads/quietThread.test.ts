@@ -505,3 +505,174 @@ describe("coordinator interactions in a steered turn", () => {
     );
   });
 });
+
+it("keeps a replayed pulse between messages without hiding an open decision", () => {
+  const pulse = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "site",
+    kind: "progress",
+    updatedAt: "2026-12-19T20:02:00.000Z",
+    text: "The build passed. Review is still running.",
+  };
+  const first = { ...state, revision: 1, activity: [] };
+  const source = { ...pulse, id: "agent:build", kind: "done", text: "Build finished" };
+  const progress = { ...first, revision: 2, items: [pulse, source], updatedAt: pulse.updatedAt };
+  const reply = { ...message("reply", "user"), createdAt: "2026-12-19T20:03:00.000Z" };
+  const detail = {
+    id: "pulse:coordinator:2",
+    at: pulse.updatedAt,
+    source: "Coordinator",
+    action: "Progress update",
+    result: "Both build targets passed.",
+  };
+  const current = structuredClone({
+    ...progress,
+    activity: [detail, detail],
+    revision: 3,
+    updatedAt: "2026-12-19T20:04:00.000Z",
+    history: [progress, first, progress],
+  });
+  const { updates, before } = quietMobileHistory(current, [reply], []);
+  expect(before.get("reply")).toBeUndefined();
+  const rows = updates.before.get("reply") ?? [];
+  expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question, pulse.text]);
+  expect(rows[0]?.decisions).toEqual([decision]);
+  expect(rows[1]?.decisions).toEqual([]);
+  expect(rows[1]?.detail).toBe(detail.result);
+  expect(updates.tail).toEqual([]);
+});
+
+it("matches both pulse disclosures by publication revision after replay", () => {
+  const revision = (n: number) => {
+    const updatedAt = `2026-12-19T21:0${n}:00Z`;
+    return {
+      ...state,
+      revision: n,
+      updatedAt,
+      decisions: [],
+      items: [
+        {
+          id: "agent:pulse",
+          statusId: "agent:pulse",
+          projectId: "p",
+          kind: "progress",
+          updatedAt,
+          text: "Update " + n,
+        },
+      ],
+    };
+  };
+  const current = {
+    ...revision(2),
+    history: [revision(1), revision(1)],
+    activity: [2, 1, 2].map((n) => ({
+      id: "pulse:t:" + n,
+      source: "Coordinator",
+      action: "Progress update",
+      at: revision(n).updatedAt,
+      result: "Detail " + n,
+    })),
+  };
+  expect(
+    quietMobileHistory(current, [], []).updates.tail.map((row) => [
+      row.line.visibleText,
+      row.detail,
+    ]),
+  ).toEqual([
+    ["Update 1", "Detail 1"],
+    ["Update 2", "Detail 2"],
+  ]);
+});
+
+it("keeps null-turn deliveries in chronological disclosures exactly once across replay", () => {
+  const idle = { ...state, activity: [], activeCount: 0 };
+  const queued = {
+    ...event,
+    id: EventId.make("queued"),
+    turnId: null,
+    kind: "agent-results.queued",
+    summary: "Result queued for linked manager",
+    payload: { detail: "Review reported to Coordinator updates." },
+  };
+  const alone = { messages: [], activities: [queued, queued] };
+  expect(quietConversation(alone, idle).activities).toEqual([]);
+  expect(quietMobileHistory(idle, [], alone.activities).tail).toMatchObject([
+    { action: queued.summary, result: queued.payload.detail },
+  ]);
+  const direct = { ...message("user", "user"), createdAt: "2026-12-19T20:01:00.000Z" };
+  const later = {
+    ...queued,
+    id: EventId.make("later"),
+    createdAt: "2026-12-19T20:02:00.000Z",
+    kind: "agent-results.reconciled",
+  };
+  const error = { ...queued, id: EventId.make("error"), tone: "error" as const };
+  const approval = {
+    ...queued,
+    id: EventId.make("approval"),
+    tone: "approval" as const,
+    kind: "approval.requested",
+  };
+  const mixed = { messages: [direct], activities: [queued, queued, error, approval, later] };
+  expect(quietConversation(mixed, idle)).toEqual({
+    messages: [direct],
+    activities: [error, approval],
+  });
+  const history = quietMobileHistory(idle, mixed.messages, mixed.activities);
+  expect(history.before.get("user")?.map((e) => e.id)).toEqual(["coordination:queued"]);
+  expect(history.tail.map((e) => e.id)).toEqual(["coordination:later"]);
+  expect(
+    quietMobileHistory(structuredClone(idle), mixed.messages, structuredClone(mixed.activities)),
+  ).toEqual(history);
+  const earlier = { ...queued, createdAt: "2026-12-18T10:00:00.000Z" };
+  expect(
+    quietMobileHistory(state, [], [earlier, earlier]).tail.filter(
+      (e) => e.action === queued.summary,
+    ),
+  ).toHaveLength(1);
+  expect(quietConversation(alone, idle, true)).toEqual(alone);
+});
+
+it("folds turn receipts once without replaying unverified finishes or inferring resolution", () => {
+  const old = {
+    id: "agent:m",
+    statusId: "agent:m",
+    projectId: "one",
+    kind: "done",
+    updatedAt: at,
+    text: "manager: PDF delivery finished",
+  };
+  const pulse = { ...old, id: "agent:pulse", kind: "progress", text: "PDF delivery finished." };
+  const snapshot = {
+    ...state,
+    decisions: [],
+    activeCount: 0,
+    revision: 2,
+    history: [{ revision: 1, updatedAt: at, items: [old, pulse], decisions: [] }],
+    items: [],
+    activity: [
+      { id: "pulse:t:1", source: "Coordinator", action: "Progress update", at, result: old.text },
+    ],
+  };
+  const markers = ["turn.started", "turn.completed"].map((kind) => ({
+    ...event,
+    kind,
+    id: EventId.make(kind),
+    summary: kind,
+  }));
+  for (const replay of [snapshot, structuredClone(snapshot)]) {
+    const activities = [...markers, markers[0]!];
+    expect(quietConversation({ messages: [], activities }, replay).activities).toEqual([]);
+    const history = quietMobileHistory(replay, [], activities);
+    expect(history.tail.map((e) => e.action)).toEqual(["turn.started", "turn.completed"]);
+    expect(history.updates.tail).toEqual([]);
+    const confirmed = {
+      ...replay,
+      items: [{ ...old, id: '["one","pdf"]', statusId: "pdf", text: "PDF delivered" }],
+    };
+    expect(
+      quietMobileHistory(confirmed, [], []).updates.tail.map((u) => u.line.visibleText),
+    ).toEqual(["PDF delivered"]);
+  }
+});

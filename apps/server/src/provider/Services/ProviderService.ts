@@ -56,6 +56,7 @@ export interface ProviderServiceShape {
   readonly sendTurn: (
     input: ProviderSendTurnInput,
     options?: {
+      readonly requiredModel?: string;
       readonly expectedTurnId?: TurnId;
       readonly phaseAuthorized?: Effect.Effect<boolean>;
     },

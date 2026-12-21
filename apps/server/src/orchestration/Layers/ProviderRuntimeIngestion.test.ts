@@ -4949,6 +4949,18 @@ describe("ProviderRuntimeIngestion", () => {
     });
     await waitForThread(harness.readModel, (entry) => entry.session?.status === "starting");
 
+    harness.emit({
+      type: "item.started",
+      eventId: asEventId("evt-compact-start"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("provider-only"),
+      requestId: RuntimeRequestId.make("message-compact"),
+      payload: { itemType: "context_compaction", status: "inProgress" },
+    });
+
     for (const [index, usedTokens] of [899_000, 0].entries()) {
       harness.emit({
         type: "thread.token-usage.updated",
@@ -4990,6 +5002,12 @@ describe("ProviderRuntimeIngestion", () => {
     const activity = thread.activities.find(
       (candidate: ProviderRuntimeTestActivity) => candidate.id === "evt-thread-compacted",
     );
+    expect(
+      thread.activities.filter(
+        (entry: ProviderRuntimeTestActivity) => entry.kind === "context-compaction.started",
+      ),
+    ).toMatchObject([{ turnId: null, payload: { requestId: "message-compact" } }]);
+    expect(activity?.turnId).toBeNull();
     expect(activity?.summary).toBe("Compacted context 899K → 0 tokens");
     expect(activity?.tone).toBe("info");
     expect(activity?.payload).toMatchObject({ requestId: "message-compact" });

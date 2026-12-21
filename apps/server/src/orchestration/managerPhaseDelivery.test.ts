@@ -39,6 +39,8 @@ const manager = { kind: "agent", threadId: "manager", replyTo: "manager", replyP
 
 const modes = [
   "live",
+  "manager adoption",
+  "wrong coordinator",
   "history",
   "import",
   "recreated",
@@ -47,6 +49,7 @@ const modes = [
   "duplicate",
   "replayed request",
   "wrong owner",
+  "missing model requirement",
   "wrong project",
   "ambiguous",
 ] as const;
@@ -179,6 +182,34 @@ const exercise = (mode: (typeof modes)[number]) =>
           live,
         );
       });
+    if (mode === "manager adoption" || mode === "wrong coordinator") {
+      const source = {
+        kind: "agent",
+        threadId: "coordinator",
+        replyTo: "coordinator",
+        replyPath: ["coordinator"],
+      };
+      yield* sql`UPDATE manager_phases SET next_worker_id=NULL,accepted=1,receipt_state='queued',
+        source_json=${yield* encodePhaseValue(source)} WHERE request_id=${id}`;
+      yield* message("manager", id, mode === "wrong coordinator" ? manager : source);
+      const requestEvent = yield* append(
+        "thread.turn-start-requested",
+        "manager",
+        { messageId: id, createdAt: at },
+        id,
+      );
+      if (requestEvent.type !== "thread.turn-start-requested") throw new Error("request missing");
+      yield* lifecycle(requestEvent, true);
+      assert.deepEqual(
+        yield* sql`SELECT receipt_state,adopted_delivery FROM manager_phases WHERE request_id=${id}`,
+        [
+          mode === "manager adoption"
+            ? { receipt_state: "delivered", adopted_delivery: "original" }
+            : { receipt_state: "queued", adopted_delivery: null },
+        ],
+      );
+      return;
+    }
     if (mode === "ambiguous")
       yield* sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,next_worker_id,source_json)
  VALUES ('other','project','manager','coordinator','assignment','other','decision','office','verify','[]',${serial},'second',${yield* encodePhaseValue(manager)})`;
@@ -197,13 +228,25 @@ const exercise = (mode: (typeof modes)[number]) =>
     );
     yield* recordPhaseEvent(sql, result, undefined, terminal);
     yield* sql`UPDATE manager_phases SET accepted=1`;
+    if (mode === "missing model requirement")
+      yield* sql`UPDATE manager_phases SET scope_json='{"version":1,"requestedModel":"required"}'`;
     const second = yield* request("second", id);
     const adopted = yield* lifecycle(mode === "replayed request" ? { ...second } : second, true);
     if (mode === "duplicate") yield* lifecycle(second, true);
-    const ok = ["live", "duplicate", "wrong owner", "wrong project", "replayed request"].includes(
-      mode,
-    );
-    const started = !["wrong owner", "wrong project", "replayed request"].includes(mode);
+    const ok = [
+      "live",
+      "duplicate",
+      "missing model requirement",
+      "wrong owner",
+      "wrong project",
+      "replayed request",
+    ].includes(mode);
+    const started = ![
+      "missing model requirement",
+      "wrong owner",
+      "wrong project",
+      "replayed request",
+    ].includes(mode);
     assert.deepEqual(
       yield* sql`SELECT trigger_delivery,adopted_delivery FROM manager_phases WHERE request_id=${id}`,
       [{ trigger_delivery: ok ? "original" : null, adopted_delivery: started ? "original" : null }],

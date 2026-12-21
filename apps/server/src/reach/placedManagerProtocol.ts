@@ -1,4 +1,4 @@
-import { ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { AssignmentContext, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -22,6 +22,7 @@ export const PlacedManagerOperation = Schema.Union([
     input: Schema.Struct({
       threadId: ThreadId,
       message: TrimmedNonEmptyString,
+      assignmentContext: Schema.optionalKey(AssignmentContext),
       replyPath: Schema.Array(ThreadId),
       adoptedMessageId: Schema.optional(TrimmedNonEmptyString),
     }),
