@@ -175,3 +175,33 @@ export function shouldHandleComposerAttachmentPaste(input: {
 
   return input.files.some((file) => classifyComposerAttachmentFile(file) === "file");
 }
+
+/**
+ * Text that arrived beside pasted files and belongs in the prompt as typed text. Clipboards
+ * that copy a file (Finder, Explorer, file managers) also put its name, path or file URL in
+ * `text/plain`; that echo is dropped so a pasted image shows only as its thumbnail.
+ */
+export function pastedTextAlongsideFiles(
+  plainText: string,
+  files: ReadonlyArray<Pick<File, "name">>,
+): string | null {
+  if (plainText.trim().length === 0) return null;
+  const names = new Set(files.map((file) => file.name).filter((name) => name.length > 0));
+  const lines = plainText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const echoesFileNames = lines.every((line) => {
+    let candidate = line;
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = decodeURIComponent(new URL(candidate).pathname);
+      } catch {
+        return false;
+      }
+    }
+    const baseName = candidate.split(/[\\/]/).pop() ?? candidate;
+    return names.has(baseName);
+  });
+  return echoesFileNames ? null : plainText;
+}

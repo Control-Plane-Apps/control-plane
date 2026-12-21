@@ -159,6 +159,7 @@ import {
   fileAttachmentStagingLimit,
   isPreviewableComposerVideo,
   normalizeComposerImageFileMimeType,
+  pastedTextAlongsideFiles,
   shouldHandleComposerAttachmentPaste,
 } from "./composerAttachmentFiles";
 import {
@@ -217,7 +218,6 @@ import {
   isSameComposerContextPayload,
   uploadedAttachmentContextRecord,
   fileContextReference,
-  imageContextReference,
   previewAnnotationContextId,
   previewAnnotationContextRecord,
   previewAnnotationFromRecord,
@@ -229,7 +229,6 @@ import {
   terminalContextReference,
   terminalContextRecord,
 } from "~/lib/composerContextRecords";
-import { requestConfirmDialog } from "~/confirmDialog";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import type { ComposerContextClipboardFragment, ComposerContextRecord } from "@t3tools/contracts";
 import { resolveAssetUrl } from "~/assets/assetUrls";
@@ -5054,18 +5053,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         for (const image of nextImages) URL.revokeObjectURL(image.previewUrl);
         return false;
       }
-      const storedImageIds = new Set(
-        nextImages.length === 1 && nextImages[0]
-          ? addComposerImage(nextImages[0])
-          : nextImages.length > 1
-            ? addComposerImagesToDraft(nextImages)
-            : [],
-      );
-      const storedImages = nextImages.filter((image) => storedImageIds.has(image.id));
-      if (storedImages.length > 0) {
-        insertedAny =
-          insertAttachmentReferences(storedImages.map(imageContextReference)) || insertedAny;
-      }
+      // Images show only as thumbnails, like mobile: no chip or file name is written into the
+      // text. The store dedupes and revokes previews for images it does not keep.
+      if (nextImages.length === 1 && nextImages[0]) addComposerImage(nextImages[0]);
+      else if (nextImages.length > 1) addComposerImagesToDraft(nextImages);
       // Only failures are reported here. Success must not pass `null`: by
       // now other work (a failed send, an overlapping paste) may have set a
       // thread error this call knows nothing about, and clearing it would
@@ -5111,27 +5102,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return true;
   };
 
-  const removeComposerImage = (imageId: string) => {
-    const image = composerImagesRef.current.find((candidate) => candidate.id === imageId);
-    const referenced = collectInlineContextIds(promptRef.current).includes(
-      image ? imageContextReference(image).contextId : "",
-    );
-    if (!referenced) {
-      removeComposerImageFromDraft(imageId);
-      return;
-    }
-    const confirmation = requestConfirmDialog(
-      `Remove ${image?.name ?? "this image"} from the message?\nIt is referenced in your text; removing it also removes every reference.`,
-      { variant: "destructive" },
-    );
-    if (!confirmation) {
-      removeComposerImageFromDraft(imageId);
-      return;
-    }
-    void confirmation.then((confirmed) => {
-      if (confirmed) removeComposerImageFromDraft(imageId);
-    });
-  };
+  // Removing a thumbnail is immediate, like mobile. The store also strips any chip an older
+  // draft still carries for this image.
+  const removeComposerImage = (imageId: string) => removeComposerImageFromDraft(imageId);
 
   // ------------------------------------------------------------------
   // Callbacks: paste / drag
@@ -5228,6 +5201,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) {
       event.preventDefault();
       event.stopPropagation();
+      // Mixed clipboards keep their text as typed text; the files become thumbnails.
+      const keptText = pastedTextAlongsideFiles(plainText, files);
+      if (keptText !== null && !foldPastedText(keptText, bypassAutoAttachment)) {
+        insertComposerText(keptText, "cursor");
+      }
       void addComposerAttachments(files);
       return;
     }

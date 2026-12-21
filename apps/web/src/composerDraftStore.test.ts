@@ -3266,6 +3266,36 @@ describe("composerDraftStore attachment references", () => {
     ).toEqual([]);
   });
 
+  it("keeps a pasted image as a thumbnail without writing into typed text", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "typed text");
+    store.addImages(threadRef, [
+      makeImage({ id: "img-1", previewUrl: "blob:img-1", name: "image.png" }),
+      makeImage({ id: "img-2", previewUrl: "blob:img-2", name: "image-2.png" }),
+    ]);
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
+    expect(draft?.prompt).toBe("typed text");
+    expect(draft?.images.map((image) => image.id)).toEqual(["img-1", "img-2"]);
+
+    store.removeImage(threadRef, "img-1");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("typed text");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.images.map((image) => image.id)).toEqual([
+      "img-2",
+    ]);
+  });
+
+  it("keeps an image-only draft until its last image is removed", () => {
+    const store = useComposerDraftStore.getState();
+    store.addImages(threadRef, [
+      makeImage({ id: "img-1", previewUrl: "blob:img-1", name: "image.png" }),
+    ]);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.images).toHaveLength(1);
+
+    store.removeImage(threadRef, "img-1");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
+  });
+
   it("strips references when an image or file is removed", () => {
     const store = useComposerDraftStore.getState();
     store.setPrompt(threadRef, `see ${imageLink} and ${fileLink} ok`);
