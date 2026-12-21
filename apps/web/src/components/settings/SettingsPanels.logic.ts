@@ -1,3 +1,4 @@
+import { readPreference, writePreference } from "../../preferenceStorage";
 import type {
   BackgroundActivityProfile,
   BackgroundActivitySettings,
@@ -35,7 +36,8 @@ const LAST_ENABLED_PROJECT_GROUPING_MODE_KEY = "t3code:last-enabled-project-grou
 
 export function readLastEnabledProjectGroupingMode(): SidebarProjectGroupingMode {
   try {
-    return localStorage.getItem(LAST_ENABLED_PROJECT_GROUPING_MODE_KEY) === "repository_path"
+    return readPreference(localStorage, LAST_ENABLED_PROJECT_GROUPING_MODE_KEY) ===
+      "repository_path"
       ? "repository_path"
       : "repository";
   } catch {
@@ -46,7 +48,7 @@ export function readLastEnabledProjectGroupingMode(): SidebarProjectGroupingMode
 export function rememberEnabledProjectGroupingMode(mode: SidebarProjectGroupingMode): void {
   if (mode === "separate") return;
   try {
-    localStorage.setItem(LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, mode);
+    writePreference(localStorage, LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, mode);
   } catch {
     // Storage can be unavailable in restricted browser contexts.
   }

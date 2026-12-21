@@ -1,3 +1,4 @@
+import { preferenceKey, readPreference, writePreference } from "../preferenceStorage";
 import type { DesktopBridge } from "@cp/contracts";
 import { safeErrorLogAttributes } from "@cp/client-runtime/errors";
 import * as Schema from "effect/Schema";
@@ -81,7 +82,7 @@ export function readThemePreference(): AppearanceMode {
   if (typeof window === "undefined") return "system";
   try {
     const storage = window.localStorage;
-    const current = storage.getItem(STORAGE_KEY);
+    const current = readPreference(storage, STORAGE_KEY);
     if (isMode(current)) return current;
     if (storage.getItem(LEGACY_FOLLOW_KEY) === "true") return "system";
     const legacy = storage.getItem(LEGACY_MODE_KEY);
@@ -94,7 +95,7 @@ export function readThemePreference(): AppearanceMode {
 export function writeThemePreference(theme: AppearanceMode): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, theme);
+    writePreference(window.localStorage, STORAGE_KEY, theme);
     themeStorageReadFailure = null;
   } catch (cause) {
     throw new ThemeStorageError({ operation: "write", storageKey: STORAGE_KEY, theme, cause });
@@ -264,7 +265,13 @@ function handleSystemAppearanceChange() {
 }
 
 function handleStorageChange({ key }: StorageEvent) {
-  if (key !== null && key !== STORAGE_KEY && key !== LEGACY_MODE_KEY && key !== LEGACY_FOLLOW_KEY)
+  if (
+    key !== null &&
+    key !== STORAGE_KEY &&
+    key !== preferenceKey(STORAGE_KEY) &&
+    key !== LEGACY_MODE_KEY &&
+    key !== LEGACY_FOLLOW_KEY
+  )
     return;
   themeStorageReadFailure = null;
   applyTheme(getStored(), true);
