@@ -227,7 +227,7 @@ it.effect("recovers retained history into a fresh sidecar without rewriting even
     yield* insert(2, { quietThread: { answerReceipts: [{ ...receipt, stage: "confirmed" }] } });
     for (let n = 3; n < 36; n++) yield* insert(n, { quietThread: { activity: [] } });
     yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
-      VALUES ('overflow',${COORDINATOR},'user','yes',0,${NOW},${NOW}),('other','another','user','yes',0,${NOW},${NOW})`;
+      VALUES ('overflow',${COORDINATOR},'user','yes',0,${NOW},${NOW}),('other','another','user','yes',0,${NOW},${NOW}),('local',${COORDINATOR},'user','yes',0,${NOW},${NOW})`;
     for (const [n, id] of ["overflow", "other"].entries())
       yield* insert(
         n + 36,
@@ -251,6 +251,29 @@ it.effect("recovers retained history into a fresh sidecar without rewriting even
         },
         true,
       );
+    const questions = ["other", "local"].map((answerMessageId, i) => ({
+      question: "Choose?",
+      recommendation: "Yes",
+      openedAt: new Date(Date.parse(NOW) + i).toISOString(),
+      answeredAt: NOW,
+      answerMessageId,
+    }));
+    yield* insert(
+      38,
+      {
+        statusId: "mixed",
+        status: {
+          id: "mixed",
+          title: "Mixed",
+          state: "needs-you",
+          summary: "Choose",
+          updatedAt: NOW,
+          decision: questions[0],
+          questions,
+        },
+      },
+      true,
+    );
     const read = sql`SELECT * FROM orchestration_events ORDER BY sequence`;
     const original = yield* read;
     for (let pass = 0; pass < 2; pass++) {
@@ -265,6 +288,7 @@ it.effect("recovers retained history into a fresh sidecar without rewriting even
           .all(),
       ).toEqual([
         { message: "early", stage: "confirmed" },
+        { message: "local", stage: "received" },
         { message: "overflow", stage: "confirmed" },
       ]);
     }

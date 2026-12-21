@@ -142,7 +142,7 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
     thread,
     "project",
     (through, before) =>
-      sql<{ sequence: number; status: string | null; delivery: string | null }>`
+      sql<{ sequence: number; status: string | null; deliveries: string }>`
     WITH page AS MATERIALIZED (
       SELECT sequence,json_extract(payload_json,'$.status') AS status
       FROM orchestration_events
@@ -150,21 +150,30 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
         AND sequence > ${through} AND sequence < ${before}
       ORDER BY sequence DESC LIMIT ${pageSize}
     )
-    SELECT page.sequence, CASE WHEN m.message_id IS NOT NULL THEN page.status END AS status, t.state AS delivery
-    FROM page LEFT JOIN projection_thread_messages m
-      ON m.message_id=json_extract(page.status,'$.decision.answerMessageId')
+    SELECT page.sequence, CASE WHEN count(m.message_id)>0 THEN page.status END AS status,
+      json_group_object(m.message_id,t.state) FILTER (WHERE m.message_id IS NOT NULL) AS deliveries
+    FROM page LEFT JOIN json_each(coalesce(json_extract(page.status,'$.questions'),
+      json_array(json_extract(page.status,'$.decision')))) q
+    LEFT JOIN projection_thread_messages m
+      ON m.message_id=json_extract(q.value,'$.answerMessageId')
       AND m.thread_id=${thread} AND m.role='user'
     LEFT JOIN projection_turns t ON t.thread_id=m.thread_id AND t.turn_id=m.turn_id
-    ORDER BY page.sequence DESC`,
+    GROUP BY page.sequence ORDER BY page.sequence DESC`,
     (rows) => {
       const statuses: ProjectStatus[] = [];
       const delivery = new Map<string, string>();
       for (const row of rows.toReversed()) {
         if (!row.status) continue;
         const status = Option.getOrUndefined(decodeStatus(row.status));
-        if (!status?.decision?.answerMessageId) continue;
-        statuses.push(status);
-        if (row.delivery) delivery.set(status.decision.answerMessageId, row.delivery);
+        if (!status) continue;
+        const owned = decodeDeliveries(row.deliveries);
+        const questions = statusQuestions(status).filter((q) => {
+          const id = q.answerMessageId;
+          if (!id || !Object.hasOwn(owned, id)) return false;
+          if (owned[id]) delivery.set(id, owned[id]);
+          return true;
+        });
+        statuses.push({ ...status, questions });
       }
       for (const answer of answerReceipts(project, thread, [], statuses, delivery, []).toReversed())
         store.recoverDecision(thread, answer);
@@ -172,6 +181,9 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
   );
 });
 
+const decodeDeliveries = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
+);
 const decodeStatus = Schema.decodeUnknownOption(Schema.fromJsonString(ProjectStatus));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodePlan = Schema.decodeUnknownOption(
