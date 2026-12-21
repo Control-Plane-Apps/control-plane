@@ -11,7 +11,6 @@
  */
 import {
   PROJECT_STATUS_AGENTS_MAX,
-  PROJECT_STATUS_LIMIT,
   PROJECT_STATUS_ANSWER_MAX,
   PROJECT_STATUS_DETAIL_MAX,
   PROJECT_STATUS_LINE_MAX,
@@ -499,13 +498,6 @@ export function applyStatusUpsert(input: {
     )!,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
-  if (
-    (!stored || !isStatusBoardVisible(stored)) &&
-    isStatusBoardVisible(next) &&
-    statuses.filter(isStatusBoardVisible).length >= PROJECT_STATUS_LIMIT
-  ) {
-    return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams on its visible board. Mark finished work done first.`;
-  }
   return syncQuestion(next);
 }
 

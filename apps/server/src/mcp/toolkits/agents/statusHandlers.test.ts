@@ -22,7 +22,6 @@ import {
   quietRetryCommand,
   CheckpointRef,
   CommandId,
-  PROJECT_STATUS_LIMIT,
   countStatusesNeedingUser,
   visibleProjectStatuses,
   EnvironmentId,
@@ -766,19 +765,6 @@ describe("the Assistant's access to every Project's board", () => {
           (yield* refuse({ kind: "decide", id: "x", title: "X", summary: "ok", deadline: "nope" }))
             .message,
         ).toContain("ISO");
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
-          yield* tools.set(ASSISTANT, {
-            kind: "in-progress",
-            projectId: PROJECT_ID,
-            id: `row-${index}`,
-            title: `Row ${index}`,
-            summary: "s",
-          });
-        }
-        expect(
-          (yield* refuse({ kind: "in-progress", id: "one-more", title: "One more", summary: "s" }))
-            .message,
-        ).toContain("at most");
       }),
     ),
   );
@@ -1809,11 +1795,11 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("keeps checked-off history without consuming visible board slots", () =>
+  it.effect("keeps checked-off history when adding a workstream", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
+        for (let index = 0; index < 4; index += 1) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `w${index}`,
@@ -1832,7 +1818,7 @@ describe("checking off finished workstreams", () => {
           summary: "Starting.",
         });
         const ids = ((yield* readMarker(PROJECT_ID)).statuses ?? []).map((status) => status.id);
-        expect(ids).toHaveLength(PROJECT_STATUS_LIMIT + 1);
+        expect(ids).toHaveLength(5);
         expect(ids).toContain("w3");
         expect(ids).toContain("w1");
         expect(ids).toContain("next");
@@ -2447,7 +2433,7 @@ describe("board hygiene on tool calls", () => {
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index++) {
+        for (let index = 0; index < 30; index++) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `d${index}`,
@@ -2501,13 +2487,8 @@ describe("board hygiene on tool calls", () => {
             summary: "Waiting",
             state: "queued",
           });
-          if (index === 14) expect(saved.boardWarning).toBeUndefined();
-          if (index === 15) {
-            expect(saved.boardWarning).toContain("16 visible");
-            expect(saved.stale).toEqual([
-              { id: "q15", title: "Queued 15", reason: "Visible board exceeds 15 rows" },
-            ]);
-          }
+          expect(saved).not.toHaveProperty("boardWarning");
+          expect(saved.stale).toEqual([]);
         }
         yield* TestClock.adjust("3 days");
         const removed = yield* tools.set(COORDINATOR, { kind: "queued", id: "q15", remove: true });

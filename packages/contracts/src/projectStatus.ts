@@ -17,7 +17,6 @@ import {
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
 // assistants.ts can embed it without a cycle.
 
-export const PROJECT_STATUS_LIMIT = 30;
 export const PROJECT_STATUS_TITLE_MAX = 60;
 /** Longest stored text for older records and expanded-only fields. */
 export const PROJECT_STATUS_LINE_MAX = 240;

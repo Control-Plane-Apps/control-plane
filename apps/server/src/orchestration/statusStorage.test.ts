@@ -52,6 +52,34 @@ const create = () => {
   return result;
 };
 
+it("adds, reopens and asks questions alongside a thousand visible workstreams", () => {
+  const statuses: ProjectStatus[] = Array.from({ length: 1000 }, (_, i) => ({
+    id: `row-${i}`,
+    title: `Row ${i}`,
+    summary: "Started",
+    state: "working",
+    updatedAt: now,
+  }));
+  statuses.push({ id: "old", title: "Old", state: "done", summary: "Finished", updatedAt: now });
+  const write = (change: Extract<ProjectStatusChange, { kind: "upsert" }>) => {
+    const result = applyStatusUpsert({
+      readModel: model(statuses),
+      projectId,
+      statuses,
+      change,
+      now,
+    });
+    if (typeof result === "string") throw new Error(result);
+    return result;
+  };
+  statuses.push(write({ ...row, statusKind: "queued" }));
+  const reopened = write({ kind: "upsert", id: "old", statusKind: "in-progress" });
+  expect(reopened.kind).toBe("in-progress");
+  const asked = write({ ...row, id: "review", title: "Review", questions });
+  expect(asked.questions).toHaveLength(3);
+  expect(Legacy.decodeStatus(asked).decision?.question).toBe("Release?");
+});
+
 it.effect(
   "ranks open questions, projects one message atomically and accepts the remaining legacy reply",
   () =>
