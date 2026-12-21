@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
+import { desktopBuildPins } from "./release-supervisor.ts";
 import { serviceBuildKey } from "./lib/release-service-upgrade.ts";
 import { measureInputs } from "./lib/release-command-transport.ts";
 import { proofBytes, verifyProof } from "./lib/release-proof.ts";
@@ -80,6 +81,9 @@ process.stdout.write(JSON.stringify(value));`,
     };
     const config = {
       ...supervisor,
+      uiPublicKey: NodeCrypto.generateKeyPairSync("ed25519")
+        .publicKey.export({ type: "spki", format: "pem" })
+        .toString(),
       serviceUpgrade: {
         publicKey: service.publicKey.export({ type: "spki", format: "pem" }).toString(),
         hosts: { local: target },
@@ -156,6 +160,36 @@ process.stdout.write(JSON.stringify(value));`,
     request.acquisition = "two";
     expect(call("acquire", "capacity").status).toBe("done");
     expect(() => call("run", "stop", ["local", "attempt", "old"])).toThrow("blocked");
+    const pins = desktopBuildPins(scope);
+    expect(desktopBuildPins({ ...scope, supervisor }).T3CODE_DESKTOP_UI_PUBLIC_KEY).toBe("");
+    expect(() =>
+      desktopBuildPins({
+        ...scope,
+        supervisor: { ...config, uiPublicKey: config.serviceUpgrade.publicKey },
+      }),
+    ).toThrow("dedicated UI");
+    expect(
+      measureInputs({ ...config, uiPublicKey: config.serviceUpgrade.publicKey }, cwd),
+    ).not.toBe(scope.independent!.inputsSha256);
+    const configPath = NodePath.resolve(import.meta.dirname, "../apps/desktop/vite.config.ts");
+    const packed = JSON.parse(
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+      const {default:config} = await import(process.argv[1]);
+      const pins = config.pack.filter(p=>p.entry.includes("src/main.ts")||p.entry.includes("src/preload.ts")).map(p=>[JSON.parse(p.define.__T3CODE_DESKTOP_UI_PUBLIC_KEY__),JSON.parse(p.define.__CPLANE_SERVICE_UPGRADE_PUBLIC_KEY__)]);
+      process.stdout.write(JSON.stringify(pins));
+    `,
+          configPath,
+        ],
+        { cwd, env: { ...env, ...pins }, encoding: "utf8" },
+      ),
+    );
+    const expected = [config.uiPublicKey.trim(), config.serviceUpgrade.publicKey.trim()];
+    expect(packed).toEqual([expected, expected]);
     expect(serviceBuildKey({ ...scope, supervisor })).toBe("");
     expect(serviceBuildKey(scope)).toBe(config.serviceUpgrade.publicKey.trim());
     expect(() =>

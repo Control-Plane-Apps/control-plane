@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off - Standalone release driver.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -11,12 +12,34 @@ import { checkInputs } from "./lib/release-command-transport.ts";
 import { releaseBlocker } from "./lib/release-distribution-job.ts";
 import { proofBytes, verifyProof } from "./lib/release-proof.ts";
 import { releaseCapacity } from "./release-adapter-capacity.ts";
-import type { Request, Reply } from "./release-job.ts";
+import type { Request, Reply, Scope } from "./release-job.ts";
 
 type Message = { request: Request; method: string; args: unknown[] };
 
 function write(path: string, data: unknown) {
   NodeFS.writeFileSync(path, JSON.stringify(data), { flag: "wx", mode: 0o600, flush: true });
+}
+
+// Override ambient and checkout-local keys even when a capability is disabled.
+export function desktopBuildPins(scope: Scope) {
+  const service = serviceBuildKey(scope);
+  const ui = scope.supervisor?.uiPublicKey;
+  if (ui !== undefined) {
+    if (!/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(ui.trim()))
+      throw Error("Expected a UI public key");
+    const key = NodeCrypto.createPublicKey(ui);
+    if (
+      key.asymmetricKeyType !== "ed25519" ||
+      !scope.independent ||
+      key.equals(NodeCrypto.createPublicKey(scope.independent.publicKey)) ||
+      (service && key.equals(NodeCrypto.createPublicKey(service)))
+    )
+      throw Error("Expected a dedicated UI verification key");
+  }
+  return {
+    CPLANE_SERVICE_UPGRADE_PUBLIC_KEY: service,
+    T3CODE_DESKTOP_UI_PUBLIC_KEY: ui?.trim() ?? "",
+  };
 }
 
 // Invoke the build-only entry point, never the release job or publisher.
@@ -34,7 +57,7 @@ async function macBuild(request: Request, guard: () => void): Promise<Reply> {
     ],
     {
       encoding: "utf8",
-      env: { ...process.env, CPLANE_SERVICE_UPGRADE_PUBLIC_KEY: serviceBuildKey(scope) },
+      env: { ...process.env, ...desktopBuildPins(scope) },
       maxBuffer: 64 * 1024 * 1024,
       timeout: 3500000,
       stdio: ["ignore", "pipe", "pipe"],
