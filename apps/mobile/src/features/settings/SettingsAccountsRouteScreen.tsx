@@ -10,9 +10,9 @@ import { SettingsScreen, SettingsTopBand } from "./components/SettingsScreen";
 
 /**
  * Settings > Accounts: the Accounts sheet's list as a Settings page, because
- * the app-root overlay draws under the Settings form sheet. Choosing a Claude
- * plan moves Projects to it and shows the Undo pill here. "Claude account"
- * above it chooses the plan for the Assistant and for Projects separately.
+ * the app-root overlay draws under the Settings form sheet. "Claude account"
+ * and the Claude row both choose the one plan the Assistant and Projects run
+ * on, and show the Undo pill here.
  */
 export function SettingsAccountsRouteScreen() {
   const insets = useSafeAreaInsets();
@@ -31,7 +31,8 @@ export function SettingsAccountsRouteScreen() {
           <AccountsList
             providers={providers}
             pending={plans.pending}
-            onChooseClaude={(accountId) => plans.choose("projects", accountId, true)}
+            accounts={plans.accounts}
+            onChooseClaude={plans.choose}
           />
         </ScrollView>
         <SettingsTopBand />

@@ -9,8 +9,7 @@ import { useMinuteClock, useUsageMeter } from "../usage/useUsageMeter";
 import { AccountsSheet } from "./AccountsSheet";
 
 /**
- * Shown above a Claude thread's composer while the Claude plan Projects run on
- * is out: when it comes back, a one-tap switch to the plan with the most left,
+ * Shown above a Claude thread's composer while the Claude plan in use is out: when it comes back, a one-tap switch to the plan with the most left,
  * and the full Accounts sheet. Renders nothing otherwise, including for
  * threads on other providers and when there is only one Claude plan.
  */
@@ -59,10 +58,10 @@ export function ClaudeAccountOutCard(props: {
             {alternative?.planAccountId ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityHint="Projects switch to this Claude account"
+                accessibilityHint="The Assistant and Projects switch to this Claude account"
                 disabled={plans.pending}
                 className="h-11 justify-center rounded-full bg-foreground px-[18px] active:opacity-80"
-                onPress={() => plans.choose("projects", alternative.planAccountId!, true)}
+                onPress={() => plans.choose(alternative.planAccountId!)}
               >
                 <Text className="text-base leading-5 font-t3-medium text-screen">
                   Use {alternative.label}, {alternative.remaining}% left
@@ -85,8 +84,9 @@ export function ClaudeAccountOutCard(props: {
         <AccountsSheet
           providers={providers}
           pending={plans.pending}
+          accounts={plans.accounts}
           onChooseClaude={(accountId) => {
-            plans.choose("projects", accountId, true);
+            plans.choose(accountId);
             setSheetOpen(false);
           }}
           onClose={() => setSheetOpen(false)}

@@ -41,12 +41,63 @@ export function findPlanTarget(configs: ReadonlyMap<EnvironmentId, ServerConfig>
   return null;
 }
 
+/**
+ * The one Claude account the Assistant and Projects run on. Owners from
+ * 0.0.138 report it under both roles; older owners keep a choice per role, and
+ * the phone treats the Projects choice as the one in use.
+ */
+export function activePlanAccountId(state: ClaudePlanState): string | null {
+  return state.projects.accountId;
+}
+
+/**
+ * Usage rows without the Claude plans not in use: their plan reads, and any
+ * environment or hub read signed in to the same email. With fewer than two
+ * plans there is no choice and nothing is hidden.
+ */
+export function hideInactivePlanAccounts<
+  A extends { readonly key: string; readonly driver: string; readonly email?: string | undefined },
+>(accounts: readonly A[], state: ClaudePlanState | null): readonly A[] {
+  if (!state || state.accounts.length < 2) return accounts;
+  const active = activePlanAccountId(state);
+  const inactive = state.accounts.filter((account) => account.id !== active);
+  const keys = new Set(inactive.map((account) => `claudePlan:${state.instanceId}:${account.id}`));
+  const emails = new Set(
+    inactive.flatMap((account) => (account.email ? [account.email.toLowerCase()] : [])),
+  );
+  const activeEmail = state.accounts.find((account) => account.id === active)?.email?.toLowerCase();
+  if (activeEmail) emails.delete(activeEmail);
+  return accounts.filter(
+    (account) =>
+      account.driver !== "claudeAgent" ||
+      (!keys.has(account.key) && !(account.email && emails.has(account.email.toLowerCase()))),
+  );
+}
+
+/** True when an older owner still runs the Assistant on another account than Projects. */
+export function isPlanSplit(state: ClaudePlanState): boolean {
+  return state.assistant.accountId !== state.projects.accountId;
+}
+
 export function planInput(
   state: ClaudePlanState,
   role: ClaudePlanRole,
   accountId: string,
 ): SetClaudePlanInput {
   return { instanceId: state.instanceId, role, accountId, expectedRevision: state[role].revision };
+}
+
+/**
+ * The roles a switch to `accountId` still has to move, Projects first. Owners
+ * from 0.0.138 keep one choice and report it under both roles, so their first
+ * write moves both and the loop in `change` skips the second. Older owners
+ * keep a choice per role and need one write each.
+ */
+export function rolesToSwitch(
+  state: ClaudePlanState,
+  accountId: string,
+): readonly ClaudePlanRole[] {
+  return (["projects", "assistant"] as const).filter((role) => state[role].accountId !== accountId);
 }
 
 type PlanResult = { state: ClaudePlanState; undo: SetClaudePlanInput };
@@ -76,8 +127,58 @@ export class MobilePlanSelection {
         this.update({ error: error instanceof Error ? error.message : String(error) });
     }
   }
+  /**
+   * Moves every role in `roles` to `accountId`, one write each, reading the
+   * next revision from the previous result. When a later write fails after an
+   * earlier one landed, the error says which part switched and the snapshot
+   * holds the owner's real state, never an optimistic one. Returns the final
+   * state and the writes that undo it, last first.
+   */
   async change(
-    input: SetClaudePlanInput,
+    accountId: string,
+    roles: readonly ClaudePlanRole[],
+    write: (input: SetClaudePlanInput) => Promise<PlanResult>,
+    read: () => Promise<ClaudePlanState>,
+  ): Promise<{ state: ClaudePlanState; undo: readonly SetClaudePlanInput[] } | undefined> {
+    const start = this.snapshot.state;
+    if (this.snapshot.pending || !start || roles.length === 0) return;
+    ++this.version;
+    this.update({ pending: true });
+    let state = start;
+    const undo: SetClaudePlanInput[] = [];
+    try {
+      for (const role of roles) {
+        if (state[role].accountId === accountId) continue;
+        try {
+          const result = await write(planInput(state, role, accountId));
+          state = result.state;
+          undo.unshift(result.undo);
+          this.update({ state, error: "" });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const conflict = /choice changed|revision conflict/i.test(message);
+          if (undo.length > 0 || conflict) {
+            this.update({ state: await read().catch(() => state) });
+          }
+          if (undo.length > 0) {
+            throw new Error(
+              `Projects switched, but the Assistant is still on its old Claude account: ${message} Try again to finish the switch.`,
+              { cause: error },
+            );
+          }
+          if (conflict) throw new Error("The choice changed. Try again.", { cause: error });
+          throw error;
+        }
+      }
+      return { state, undo };
+    } finally {
+      this.update({ pending: false });
+    }
+  }
+
+  /** Runs the writes an earlier `change` returned to put the previous account back. */
+  async undo(
+    inputs: readonly SetClaudePlanInput[],
     write: (input: SetClaudePlanInput) => Promise<PlanResult>,
     read: () => Promise<ClaudePlanState>,
   ) {
@@ -85,15 +186,14 @@ export class MobilePlanSelection {
     ++this.version;
     this.update({ pending: true });
     try {
-      const result = await write(input);
-      this.update({ state: result.state, error: "" });
-      return result;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/choice changed|revision conflict/i.test(message)) {
-        this.update({ state: await read() });
-        throw new Error("The choice changed. Try again.");
+      for (const input of inputs) {
+        const current = this.snapshot.state;
+        const expectedRevision = current ? current[input.role].revision : input.expectedRevision;
+        const result = await write({ ...input, expectedRevision });
+        this.update({ state: result.state, error: "" });
       }
+    } catch (error) {
+      this.update({ state: await read().catch(() => this.snapshot.state) });
       throw error;
     } finally {
       this.update({ pending: false });

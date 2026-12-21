@@ -32,7 +32,7 @@ export interface MeterAccount {
   /** When the tightest window resets. */
   readonly resetsAt: number | null;
   readonly windows: readonly MeterWindow[];
-  /** The account Projects run on now (Claude plans only). */
+  /** The Claude plan the Assistant and Projects run on now (Claude plans only). */
   readonly selected: boolean;
 }
 
@@ -143,7 +143,9 @@ function bestAccount(accounts: readonly MeterAccount[]): MeterAccount {
 /**
  * Providers in meter order (Claude, Codex, Antigravity, Grok, then the rest).
  * With two or more Claude plans the plans replace every other Claude read, and
- * the plan Projects run on is the one the meter describes. For other drivers
+ * the plan in use (the Projects choice on owners older than the global switch)
+ * is the one the meter describes. The other plans stay in `accounts` only so
+ * the "Claude is out" card can offer them; nothing lists their usage. For other drivers
  * with several accounts there is no choice to read, so the meter describes the
  * account with the most left.
  */
@@ -237,7 +239,7 @@ export function meterSummary(providers: readonly MeterProvider[]): string {
 }
 
 /**
- * When Projects' Claude plan is out: the plan, when it comes back, and the
+ * When the Claude plan in use is out: the plan, when it comes back, and the
  * plan with the most left to switch to (null when every plan is out).
  */
 export function claudeOutSuggestion(providers: readonly MeterProvider[]): {
@@ -269,12 +271,20 @@ export interface AccountsSection {
 /**
  * Accounts sheet layout: a titled section for each provider with two or more
  * accounts, then one untitled section with a row per single-account provider.
+ * Switchable Claude plans count as one account: only the plan in use shows,
+ * and its row opens the picker for the others.
  */
 export function accountsSections(providers: readonly MeterProvider[]): readonly AccountsSection[] {
   const sections: AccountsSection[] = [];
   const singles: Array<AccountsSection["rows"][number]> = [];
   for (const provider of providers) {
-    if (provider.accounts.length >= 2) {
+    if (provider.switchable) {
+      singles.push({
+        provider,
+        account: provider.primary,
+        label: `${provider.label} ${provider.primary.label}`,
+      });
+    } else if (provider.accounts.length >= 2) {
       sections.push({
         key: provider.driver,
         title: provider.label,
@@ -291,7 +301,7 @@ export function accountsSections(providers: readonly MeterProvider[]): readonly 
 /**
  * The provider the header ring shows (H0): most used in the last 7 days among
  * those that report limits, else the first with limits. Claude with two plans
- * reads the Projects plan, the meter's primary account.
+ * reads the plan in use, the meter's primary account.
  */
 export function pickMeterRing(
   providers: readonly MeterProvider[],
