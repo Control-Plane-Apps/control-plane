@@ -1,5 +1,4 @@
 import { runningOnPreviousAccount } from "./running.ts";
-import * as NodePath from "node:path";
 
 import {
   ClaudePlanError,
@@ -10,6 +9,7 @@ import {
   type SetClaudePlanInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { claudeAccountIdentity, probeClaudeAccounts } from "./accounts.ts";
@@ -31,10 +31,9 @@ export const localClaudePlans = Effect.fn("localClaudePlans")(
         message: "Connect to the configured Claude plan owner to change or view choices.",
       });
     const accounts = yield* probeClaudeAccounts(settings, instanceId, stateDir, Boolean(change));
+    const storePath = (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite");
     const result = yield* Effect.try(() => {
-      const store = new ClaudePlanChoiceStore(
-        NodePath.join(stateDir, "claude-plan-choices.sqlite"),
-      );
+      const store = new ClaudePlanChoiceStore(storePath);
       try {
         let undo: SetClaudePlanInput | undefined;
         if (change) {

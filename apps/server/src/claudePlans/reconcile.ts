@@ -1,8 +1,11 @@
-import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
 import { ClaudePlanAssignment } from "./peer.ts";
+
+const decodeAssignment = Schema.decodeUnknownEffect(ClaudePlanAssignment);
+const encodeJsonKey = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* (
   stateDir: string,
@@ -19,18 +22,19 @@ export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* 
   inFlight = new Set<string>(),
 ) {
   if (!owner || self !== owner || !peers.length) return;
-  const db = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
+  const path = yield* Path.Path;
+  const db = new ClaudePlanChoiceStore(path.join(stateDir, "claude-plan-choices.sqlite"));
   yield* Effect.gen(function* () {
     yield* Effect.forEach(
       db.assignments(owner),
       (row) =>
         Effect.gen(function* () {
-          const assignment = Schema.decodeUnknownSync(ClaudePlanAssignment)({
+          const assignment = yield* decodeAssignment({
             instanceId: row.instance,
             role: row.role,
             revision: row.revision,
             identity: row.identity,
-          });
+          }).pipe(Effect.orDie);
           yield* Effect.forEach(
             peers,
             (peer) =>
@@ -53,7 +57,7 @@ export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* 
                   ) === 0
                 )
                   return;
-                const key = JSON.stringify([owner, peer, assignment]);
+                const key = encodeJsonKey([owner, peer, assignment]);
                 if (inFlight.has(key)) return;
                 inFlight.add(key);
                 yield* send(peer, assignment).pipe(
