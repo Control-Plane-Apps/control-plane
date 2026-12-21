@@ -158,6 +158,8 @@ it("requires an accepted interrupted request on the original local owner before 
     { coordinator: ThreadId.make("other") },
     { turnId: null },
     { session: "running" },
+    { session: "stopped" },
+    { lastError: "Provider failed" },
     { pendingInput: 1 },
     { turnState: "completed" },
   ]) {

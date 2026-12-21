@@ -94,8 +94,8 @@ export function interruptedCandidate(
     run.requestId !== row.request ||
     run.turnState !== "interrupted" ||
     run.pendingInput ||
-    run.session === "running" ||
-    run.session === "starting" ||
+    !["ready", "idle", "interrupted"].includes(run.session ?? "") ||
+    run.lastError !== null ||
     run.coordinator !== (row.target === row.manager ? row.coordinator : row.manager)
   )
     return;
@@ -145,7 +145,7 @@ export const reconcileAssignments = (
                 (r) =>
                   r.requestId === row.request &&
                   r.agentThreadId === row.target &&
-                  r.replyTo === row.manager,
+                  r.replyTo === (row.target === row.manager ? row.coordinator : row.manager),
               )
             )
               return true;
