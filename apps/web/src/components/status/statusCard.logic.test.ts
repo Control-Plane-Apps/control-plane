@@ -3,7 +3,12 @@ import {
   sentRecommendationKeys,
   isRecommendationPending,
 } from "./projectStatus.logic";
-import { applyStatusReplyTag, statusReplyTagFor } from "./statusReplyStore";
+import {
+  applyStatusReplyTag,
+  restoreStatusReplyPrompts,
+  splitStatusDrafts,
+  statusReplyTagFor,
+} from "./statusReplyStore";
 import {
   AuthOrchestrationOperateScope,
   type ProjectStatus,
@@ -176,5 +181,43 @@ it.each(["custom", "recommended"])(
     expect(isRecommendationPending({ status, queue: [], sentKeys: sent })).toBe(true);
     expect(canDeliverDecision(reply, status, [], sent, entry.id)).toBe(false);
     expect(canDeliverDecision(updated, replacement, [], sent)).toBe(true);
+  },
+);
+
+it.each([true, false])(
+  "keeps stopped answers versioned on 139 with prose first: %s",
+  (proseFirst) => {
+    const status = row("release", { state: "needs-you", decision: first });
+    const other = row("other", { state: "needs-you", decision: second });
+    const prose = { prompt: "Ordinary message" };
+    const answer = { prompt: applyStatusReplyTag("Only after review", statusReplyTagFor(status)) };
+    const another = { prompt: recommendationReplyText(other, second) };
+    const queued = proseFirst ? [prose, answer, another] : [answer, another, prose];
+    const stopped = splitStatusDrafts(queued, null, true);
+    expect(stopped.messages).toEqual([prose]);
+    expect(stopped.held).toEqual([answer, another]);
+    expect(splitStatusDrafts(stopped.held, null, false).messages).toEqual([]);
+    const editing = splitStatusDrafts(stopped.held, null, true);
+    expect(editing.held).toEqual([another]);
+    const restored = restoreStatusReplyPrompts(
+      editing.messages.map((m) => m.prompt),
+      null,
+      true,
+    );
+    expect(restored.prompts).toEqual(["Only after review"]);
+    expect(applyStatusReplyTag(restored.prompts[0]!, restored.tag)).toBe(answer.prompt);
+    expect(splitStatusDrafts([prose, another], restored.tag, false).held).toEqual([prose, another]);
+    const reply = {
+      statusId: restored.tag!.statusId!,
+      revision: Date.parse(restored.tag!.openedAt!),
+    };
+    const sent = sentRecommendationKeys([{ role: "user", text: answer.prompt }], [status]);
+    expect(canDeliverDecision(reply, { ...status, decision: second }, [], new Set())).toBe(false);
+    expect(canDeliverDecision(reply, status, [], new Set())).toBe(true);
+    expect(canDeliverDecision(reply, status, [], sent)).toBe(false);
+    expect(canDeliverDecision(reply, status, [{ id: "duplicate", ...answer }], new Set())).toBe(
+      false,
+    );
+    expect(splitStatusDrafts([prose, prose], null, true).messages).toEqual([prose, prose]);
   },
 );

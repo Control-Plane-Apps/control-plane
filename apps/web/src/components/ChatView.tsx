@@ -280,6 +280,7 @@ import {
 import {
   applyStatusReplyTag,
   restoreStatusReplyPrompts,
+  splitStatusDrafts,
   prepareRelayReply,
   statusReplyTagDrift,
   statusReplyTagFor,
@@ -7831,14 +7832,30 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeThreadKey, queuedMessages, serverMessages]);
   // Puts queued messages back into the composer, e.g. after Stop or a failed
   // send. Prompts join with blank lines; attachments and contexts are added.
-  const restoreQueuedMessagesToComposer = (messages: ReadonlyArray<QueuedComposerMessage>) => {
-    if (messages.length === 0) return;
-    // A queued reply carries its Re: header in the text; it goes back to being a tag.
-    const liveTag =
-      statusBoardEnabled && activeThreadKey
-        ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
-        : null;
+  const restoreQueuedMessagesToComposer = (queued: ReadonlyArray<QueuedComposerMessage>) => {
+    if (queued.length === 0) return;
+    const liveTag = activeThreadKey
+      ? (useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ?? null)
+      : null;
     const liveQuote = readQuoteReplyDraft(activeThreadKey ?? null);
+    const { messages, held } = splitStatusDrafts(
+      queued,
+      liveTag,
+      statusBoardEnabled && !liveQuote && !promptRef.current.trim() && !composerHasNonPromptContent,
+    );
+    if (held.length && activeThreadKey) {
+      for (const message of held.toReversed()) {
+        useQueuedMessageStore.getState().holdAtFront(activeThreadKey, message);
+      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: "Separate drafts stayed queued",
+          description: "Clear the composer, then return each queued message to edit it.",
+        }),
+      );
+    }
+    if (!messages.length) return;
     const restoredReplies =
       statusBoardEnabled && !liveQuote
         ? restoreStatusReplyPrompts(
