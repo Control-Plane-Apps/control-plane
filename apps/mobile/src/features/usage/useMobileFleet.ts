@@ -13,6 +13,11 @@ import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { fleetAttention, machineRow } from "./machineRows";
 
+const scheduleTimeout = (run: () => void, delayMs: number) => {
+  const timer = setTimeout(run, delayMs);
+  return () => clearTimeout(timer);
+};
+
 const paused = Atom.make(null);
 
 export function useMobileFleet(open: boolean) {
@@ -61,7 +66,10 @@ export function useMobileFleet(open: boolean) {
   // Render from a clock snapshot. The layout effect refreshes it before paint for each new
   // snapshot, then again only when a displayed reading expires.
   const [now, setNow] = useState(0);
-  useLayoutEffect(() => watchCapacityClock(snapshot, setNow), [snapshot]);
+  useLayoutEffect(
+    () => watchCapacityClock(snapshot, setNow, Date.now, scheduleTimeout),
+    [snapshot],
+  );
   const rows = host
     ? fleetMachineRows(
         snapshot,

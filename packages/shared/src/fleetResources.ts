@@ -59,16 +59,14 @@ export function nextCapacityExpiry(snapshot: FleetResourcesSnapshot | null, now:
 
 /**
  * Reports the viewer's clock now and again each time a displayed reading expires, so clients
- * can render from a clock snapshot instead of reading the clock during render. Returns a cancel.
+ * can render from a clock snapshot instead of reading the clock during render. Clients supply
+ * their clock and timer, so this shared module reads no global time. Returns a cancel.
  */
 export function watchCapacityClock(
   snapshot: FleetResourcesSnapshot | null,
   onTick: (now: number) => void,
-  clock: () => number = Date.now,
-  schedule: (run: () => void, delayMs: number) => () => void = (run, delayMs) => {
-    const timer = setTimeout(run, delayMs);
-    return () => clearTimeout(timer);
-  },
+  clock: () => number,
+  schedule: (run: () => void, delayMs: number) => () => void,
 ) {
   let cancel: (() => void) | undefined;
   const tick = () => {

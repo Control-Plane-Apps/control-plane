@@ -15,6 +15,11 @@ import { serverEnvironment } from "~/state/server";
 import { machinesView } from "./machines";
 import { MachinesPopover } from "./MachinesPopover";
 
+const scheduleTimeout = (run: () => void, delayMs: number) => {
+  const timer = setTimeout(run, delayMs);
+  return () => clearTimeout(timer);
+};
+
 export function MachinesShortcut({
   environment,
   onSelect,
@@ -69,7 +74,10 @@ export function MachinesShortcut({
   // Render from a clock snapshot. The layout effect refreshes it before paint for each new
   // snapshot, then again only when a displayed reading expires.
   const [now, setNow] = useState(0);
-  useLayoutEffect(() => watchCapacityClock(snapshot, setNow), [snapshot]);
+  useLayoutEffect(
+    () => watchCapacityClock(snapshot, setNow, Date.now, scheduleTimeout),
+    [snapshot],
+  );
   const desktopLabel =
     isElectron &&
     (environment.entry.target._tag === "PrimaryConnectionTarget" ||
