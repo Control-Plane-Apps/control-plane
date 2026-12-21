@@ -281,3 +281,37 @@ it("never binds a restored unversioned draft to the current list", async () => {
   });
   expect(revision).toBe(0);
 });
+
+it("shows a pulse once alongside decisions during a conversation after reconnect", async () => {
+  const pulse = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "p",
+    kind: "progress",
+    updatedAt: at,
+    text: "The build passed. Review is still running.",
+  };
+  const current = structuredClone({
+    ...state,
+    decisions: [first, second, choice("third")],
+    items: [pulse, { ...pulse, id: "agent:build", kind: "done", text: "Build finished" }],
+    history: [{ ...state, revision: 2, items: [{ ...pulse, text: "Unconfirmed" }] }],
+  });
+  const updates = quietUpdates(current);
+  expect(updates).toHaveLength(1);
+  expect(updates[0]?.snapshot.items).toEqual([pulse]);
+  const openDecision = vi.fn();
+  await act(() => {
+    renderer = create(
+      <QuietThread
+        conversation
+        state={current}
+        snapshot={updates[0]!.snapshot}
+        openDecision={openDecision}
+      />,
+    );
+  });
+  expect(renderer.root.findByType("p").children).toContain(pulse.text);
+  await act(() => renderer.root.findAllByType("li")[0]!.findByType("button").props.onClick());
+  expect(openDecision).toHaveBeenCalledWith(first, current.decisions);
+});

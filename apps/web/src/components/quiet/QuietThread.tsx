@@ -1,3 +1,4 @@
+import { isCoordinatorPulse } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { decisionValue, type QuietSnapshot } from "./quietUpdates";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -60,7 +61,9 @@ function Revision({
   const count = snapshot.decisions.length;
   const total = count + snapshot.items.length;
   const limit = showAll ? total : 3;
-  const items = snapshot.items.filter((item, index) => index < limit - count || urgent(item));
+  const items = snapshot.items.filter(
+    (item, index) => index < limit - count || urgent(item) || isCoordinatorPulse(item),
+  );
   const hidden = total - Math.min(3, count) - items.length;
   const label = (projectId: string, projectTitle?: string) =>
     projectName ? (

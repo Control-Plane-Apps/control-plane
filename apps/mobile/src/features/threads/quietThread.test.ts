@@ -505,3 +505,40 @@ describe("coordinator interactions in a steered turn", () => {
     );
   });
 });
+
+it("keeps a replayed pulse between messages without hiding an open decision", () => {
+  const pulse = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "site",
+    kind: "progress",
+    updatedAt: "2026-12-19T20:02:00.000Z",
+    text: "The build passed. Review is still running.",
+  };
+  const first = { ...state, revision: 1, activity: [] };
+  const source = { ...pulse, id: "agent:build", kind: "done", text: "Build finished" };
+  const progress = { ...first, revision: 2, items: [pulse, source], updatedAt: pulse.updatedAt };
+  const reply = { ...message("reply", "user"), createdAt: "2026-12-19T20:03:00.000Z" };
+  const detail = {
+    id: "pulse:coordinator:2",
+    at: pulse.updatedAt,
+    source: "Coordinator",
+    action: "Progress update",
+    result: "Both build targets passed.",
+  };
+  const current = structuredClone({
+    ...progress,
+    activity: [detail, detail],
+    revision: 3,
+    updatedAt: "2026-12-19T20:04:00.000Z",
+    history: [progress, first, progress],
+  });
+  const { updates, before } = quietMobileHistory(current, [reply], []);
+  expect(before.get("reply")?.map((event) => event.result)).toEqual([detail.result]);
+  const rows = updates.before.get("reply") ?? [];
+  expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question, pulse.text]);
+  expect(rows[0]?.decisions).toEqual([decision]);
+  expect(rows[1]?.decisions).toEqual([]);
+  expect(rows[1]?.detail).toBe(detail.result);
+  expect(updates.tail).toEqual([]);
+});
