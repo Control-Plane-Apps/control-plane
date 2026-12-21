@@ -1,4 +1,4 @@
-import Constants from "expo-constants";
+import { mobileScheme } from "../../lib/mobileScheme";
 import { requireOptionalNativeModule } from "expo";
 import { Linking, Platform } from "react-native";
 
@@ -22,13 +22,7 @@ export function configureAndroidAgentNotifications(
   userId: string,
   ongoingEnabled: boolean,
 ): void {
-  const scheme = Constants.expoConfig?.scheme;
-  native?.configure?.(
-    deviceId,
-    userId,
-    (Array.isArray(scheme) ? scheme[0] : scheme) ?? "t3code",
-    ongoingEnabled,
-  );
+  native?.configure?.(deviceId, userId, mobileScheme, ongoingEnabled);
 }
 
 export function clearAndroidAgentNotifications(): void {

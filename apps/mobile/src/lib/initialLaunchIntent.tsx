@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import { extractAgentNotificationDeepLink } from "../features/agent-awareness/notificationPayload";
 import { notificationRequestData } from "../features/push/notificationRequestData";
 import { controlPlanePushData, routeForPushResponse } from "../features/push/notificationRouting";
+import { mobileScheme } from "./mobileScheme";
 import { shouldHandleAppLink } from "./appLinking";
 
 export type LaunchIntent = "pending" | "target" | "default" | "none";
@@ -23,7 +24,7 @@ interface LaunchNotificationResponse {
 
 /** An in-app path ("/threads/a/b") as a URL the navigator's linking config accepts. */
 function appUrl(path: string): string {
-  return `t3code:/${path.startsWith("/") ? path : `/${path}`}`;
+  return `${mobileScheme}:/${path.startsWith("/") ? path : `/${path}`}`;
 }
 
 /** Where a notification tap lands, or null when it has no screen of its own. */
@@ -50,7 +51,7 @@ export function resolveInitialLaunch(
   if (target !== null) return { url: appUrl(target), intent: "target" };
   return {
     url: assistant
-      ? `t3code://threads/${encodeURIComponent(assistant.environmentId)}/${encodeURIComponent(assistant.threadId)}`
+      ? `${mobileScheme}://threads/${encodeURIComponent(assistant.environmentId)}/${encodeURIComponent(assistant.threadId)}`
       : null,
     intent: "default",
   };
@@ -94,7 +95,7 @@ export const LaunchFeedReady = createContext<
 
 export function launchThread(url: string | null) {
   const match = url?.match(
-    /^t3code(?:-dev|-preview)?:\/\/threads\/([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/,
+    /^(?:controlplane|t3code)(?:-dev|-preview)?:\/\/threads\/([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/,
   );
   if (!match?.[1] || !match[2]) return null;
   try {

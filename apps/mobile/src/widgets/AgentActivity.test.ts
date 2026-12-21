@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+vi.mock("expo-constants", () => ({ default: { expoConfig: { scheme: "controlplane" } } }));
 
 vi.mock("@expo/ui/swift-ui", () => ({
   HStack: "HStack",
@@ -177,14 +178,14 @@ describe("AgentActivity widget layout", () => {
       environment as never,
     );
     expect(JSON.stringify(layout.banner)).toContain(
-      '"widgetURL":"t3code://threads/env-1/thread-2"',
+      '"widgetURL":"controlplane://threads/env-1/thread-2"',
     );
   });
 
   it("deep links the banner to the first row when nothing needs attention", () => {
     const layout = AgentActivity({ ...props, activities: [makeRow({})] }, environment as never);
     expect(JSON.stringify(layout.banner)).toContain(
-      '"widgetURL":"t3code://threads/env-1/thread-1"',
+      '"widgetURL":"controlplane://threads/env-1/thread-1"',
     );
   });
 
