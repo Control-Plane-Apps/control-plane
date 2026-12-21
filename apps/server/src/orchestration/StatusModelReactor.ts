@@ -93,7 +93,11 @@ export const layer = Layer.effect(
           account: encode([auth, instance.continuationIdentity]),
         };
       });
-      const run = Effect.fnUntraced(function* (id: ProjectId, batch: readonly Evidence[]) {
+      const run = Effect.fnUntraced(function* (
+        id: ProjectId,
+        batch: readonly Evidence[],
+        superseded: (row: string) => boolean,
+      ) {
         const current = yield* board(id);
         if (!current) return yield* sessions.forget(id);
         const events = batch.filter((e) => e.ownerKey === current.ownerKey);
@@ -203,20 +207,25 @@ export const layer = Layer.effect(
             current.owner,
             current.ownerKey,
             Effect.suspend(() =>
-              commands.dispatch({
-                type: "project.status.set",
-                projectId: id,
-                actor: "status-model",
-                ...write,
-                commandId: CommandId.make("status-model:" + NodeCrypto.randomUUID()),
-                createdAt,
-              }),
+              superseded(change.id)
+                ? Effect.void
+                : commands
+                    .dispatch({
+                      type: "project.status.set",
+                      projectId: id,
+                      actor: "status-model",
+                      ...write,
+                      commandId: CommandId.make("status-model:" + NodeCrypto.randomUUID()),
+                      createdAt,
+                    })
+                    .pipe(Effect.asVoid),
             ),
           );
         }
       }, Effect.timeout("90 seconds"));
       const enqueue = statusQueue(
-        (id, batch) => run(id, batch).pipe(Effect.onError(() => sessions.forget(id))),
+        (id, batch, superseded) =>
+          run(id, batch, superseded).pipe(Effect.onError(() => sessions.forget(id))),
         setStatusUpdating,
       );
       const scope = yield* Effect.scope;

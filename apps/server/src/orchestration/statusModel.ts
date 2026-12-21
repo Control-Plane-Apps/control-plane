@@ -277,31 +277,40 @@ export function affectedRows(
   text: string,
 ) {
   const body = reportBody({ text }).toLowerCase();
-  return board
-    .filter(
-      (row) =>
-        row.agents?.some((a) => threads.includes(a)) ||
-        text.includes("[status:" + row.id + "]") ||
-        text.includes("[status:" + row.id + "@") ||
-        (!row.agents?.length &&
-          (body === row.title.toLowerCase() ||
-            body.startsWith(row.title.toLowerCase() + " ") ||
-            body.startsWith(row.title.toLowerCase() + ": "))),
-    )
-    .map((row) => row.id);
+  const named = board.filter((row) => {
+    const title = row.title.toLowerCase();
+    const at = body.indexOf(title);
+    return (
+      text.includes("[status:" + row.id + "]") ||
+      text.includes("[status:" + row.id + "@") ||
+      (at >= 0 &&
+        (at === 0 ||
+          title.includes(" ") ||
+          /(?:correction|reopen|rollback|rolled back|revert)/.test(body)) &&
+        !/[\p{L}\p{N}]/u.test(body[at - 1] ?? "") &&
+        !/[\p{L}\p{N}]/u.test(body[at + title.length] ?? ""))
+    );
+  });
+  return (
+    named.length ? named : board.filter((row) => row.agents?.some((a) => threads.includes(a)))
+  ).map((row) => row.id);
 }
 
 // Coalesce while a request is active. A failed batch is retried only on new evidence.
 export function statusQueue(
-  run: (id: ProjectId, events: readonly Evidence[]) => Effect.Effect<void, unknown>,
+  run: (
+    id: ProjectId,
+    events: readonly Evidence[],
+    superseded: (row: string) => boolean,
+  ) => Effect.Effect<void, unknown>,
   signal: (id: ProjectId, ids: readonly string[]) => void,
 ) {
   const queues = new Map<
     ProjectId,
-    { active: boolean; pending: Evidence[]; current: readonly Evidence[]; failed: Evidence[] }
+    { active: boolean; pending: Evidence[]; current: readonly Evidence[]; carry: Evidence[] }
   >();
   return (id: ProjectId, event: Evidence) => {
-    const state = queues.get(id) ?? { active: false, pending: [], current: [], failed: [] };
+    const state = queues.get(id) ?? { active: false, pending: [], current: [], carry: [] };
     queues.set(id, state);
     state.pending.push(event);
     const notify = () =>
@@ -311,18 +320,41 @@ export function statusQueue(
     state.active = true;
     return Effect.gen(function* () {
       while (state.pending.length) {
-        state.current = [...state.failed, ...state.pending.splice(0)];
-        state.failed = [];
+        state.current = [...state.carry, ...state.pending.splice(0)];
+        state.carry = [];
         notify();
-        const result = yield* Effect.exit(run(id, state.current));
-        if (result._tag === "Failure") state.failed = state.current.slice(-64);
+        // The model can still be working on a result that a newer report
+        // has withdrawn. Recheck pending evidence at the write boundary.
+        const deferred = new Set<string>();
+        const superseded = (row: string) => {
+          const current = state.current.filter((e) => e.ids.includes(row) && substantiveReport(e));
+          const newer = state.pending.some(
+            (next) =>
+              next.ids.includes(row) &&
+              substantiveReport(next) &&
+              current.length > 0 &&
+              current.every(
+                (old) => old.ownerKey !== next.ownerKey || timestamp(next.at) >= timestamp(old.at),
+              ),
+          );
+          if (newer) deferred.add(row);
+          return newer;
+        };
+        const result = yield* Effect.exit(run(id, state.current, superseded));
+        // Keep evidence for skipped rows only. The following batch may need
+        // an earlier check result alongside the new packaging blocker.
+        state.carry = (
+          result._tag === "Failure"
+            ? state.current
+            : state.current.filter((e) => e.ids.some((id) => deferred.has(id)))
+        ).slice(-64);
         state.current = [];
       }
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           state.active = false;
-          if (!state.failed.length) queues.delete(id);
+          if (!state.carry.length) queues.delete(id);
           signal(id, []);
         }),
       ),
@@ -357,18 +389,12 @@ function reportBody(event: Pick<Evidence, "text">) {
 // a milestone. Match whole affirmative clauses and render only proved facts,
 // so an unexpected paraphrase cannot add a second, unsupported claim.
 const milestones = {
-  tested:
-    /^(?:(?:has |have )?passed (?:all )?(?:tests|checks)|(?:all )?(?:tests|checks) (?:have )?passed)$/i,
-  built:
-    /^(?:(?:is|are|was|were|has been|have been) )?(?:now )?(?:included )?in (?:the|this) build$/i,
   merged: /^(?:(?:is|are|was|were|has been|have been) )?merged(?: (?:to|into) main)?$/i,
   deployed: /^(?:(?:was|were|has been|have been) )?deployed to production$/i,
   released:
     /^(?:(?:is|are|was|were|has been|have been) )?(?:now )?(?:released|shipped)(?: to (?:users|customers|everyone))?$/i,
-  complete: /^(?:(?:all )?work )?(?:(?:is|are|has been|have been) )?complete(?:d)?$/i,
-  packaging: /^(?:build )?packaging (?:is )?(?:underway|in progress|started)$/i,
 };
-type Milestone = keyof typeof milestones;
+type Milestone = keyof typeof milestones | "tested" | "built" | "complete" | "packaging";
 const outcomesByLabel = new Map<string, Milestone>([
   ["tested", "tested"],
   ["in the build", "built"],
@@ -394,23 +420,118 @@ function scopedReport(row: ProjectStatus, body: string) {
     : body;
 }
 
-function proveMilestones(row: ProjectStatus, body: string) {
-  const report = scopedReport(row, body);
-  const named = report !== body;
-  if (/^completed[.!]?$/i.test(report)) return;
+// Bind predicates to their subject. In "tests passed and were merged" the
+// second predicate still describes tests, not the deliverable.
+function observations(row: ProjectStatus, body: string) {
+  const text = body
+    .toLowerCase()
+    .replaceAll("@row", "")
+    .replaceAll(row.title.toLowerCase(), "@row")
+    .replace(/testing is complete and passed for @row/g, "tests for @row passed");
+  const named = text.includes("@row");
   const facts = new Set<Milestone>();
-  for (const clause of report.split(/(?:[.!]\s+|,? and |; |, )/i)) {
-    const fact = (Object.keys(milestones) as Milestone[]).find((key) =>
-      milestones[key].test(clause.replace(/[.!]$/, "")),
-    );
-    if (!fact || (!named && fact !== "tested" && fact !== "packaging")) return;
-    facts.add(fact);
+  const invalid = new Set<Milestone>();
+  let uncertain = false;
+  let subject = false;
+  for (const sentence of text.split(/[.!;]\s+/)) {
+    // An omitted subject in a new sentence may continue a named feature,
+    // but never a test suite or another explicit subject.
+    for (const part of sentence.split(/,? (?:and|but) |, /)) {
+      const clause = part.trim().replace(/[.!]$/, "");
+      const explicit = /^(?:@row|it|the (?:feature|change))(?::? |$)/.test(clause);
+      const predicate = clause.replace(/^(?:@row|it|the (?:feature|change)):? /, "");
+      const checks = /^(?:all |every |the )?(?:test[s]?|check[s]?|verification|testing)\b/.test(
+        predicate,
+      );
+      if (explicit) subject = true;
+      if (checks) subject = false;
+      if (
+        /^(?:(?:all |every |the )?(?:tests?|checks?|verification)(?: for @row)? (?:have |still )?(?:pass(?:ed)?|succeeded|came back green)|(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun))$/.test(
+          predicate,
+        )
+      ) {
+        facts.add("tested");
+        continue;
+      }
+      if (
+        /^(?:the )?(?:current |internal |private |test )*(?:package|build) (?:contains|includes) (?:@row|it|the (?:feature|change))$/.test(
+          clause,
+        )
+      ) {
+        if (named) facts.add("built");
+        subject = false;
+        continue;
+      }
+      if (
+        named &&
+        subject &&
+        /^(?:(?:is|are|was|were|has been|have been) )?(?:now )?(?:(?:included in|in|part of|added to) (?:the|this|a) (?:(?:private|unreleased|test|current|internal) )*build|bundled|made it into the build)$/.test(
+          predicate,
+        )
+      ) {
+        facts.add("built");
+        continue;
+      }
+      if (named && subject && milestones.merged.test(predicate)) {
+        facts.add("merged");
+        continue;
+      }
+      if (named && subject && milestones.deployed.test(predicate)) {
+        facts.add("deployed");
+        continue;
+      }
+      if (
+        named &&
+        subject &&
+        (milestones.released.test(predicate) ||
+          /^(?:went live(?: this morning)?|is now live)$/.test(predicate))
+      ) {
+        facts.add("released");
+        continue;
+      }
+      if (
+        named &&
+        (/^(?:(?:the |all |the entire )?(?:work|job|assignment)(?: on @row)? (?:is |has )?(?:complete[d]?|done|finished|concluded successfully|ends here)|nothing (?:else )?remains on the assignment|(?:the )?team signed off on @row as finished|that wraps up @row)$/.test(
+          clause,
+        ) ||
+          (explicit && /^(?:is|are) (?:complete|finished|done)$/.test(predicate)))
+      ) {
+        facts.add("complete");
+        subject = false;
+        continue;
+      }
+      if (
+        /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
+          predicate,
+        )
+      ) {
+        facts.add("packaging");
+        subject = false;
+        continue;
+      }
+      if (
+        /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
+          predicate,
+        )
+      )
+        invalid.add("tested");
+      if (
+        /^(?:(?:was |is )?(?:removed|pulled|omitted) from the build(?: for repackaging)?|the build no longer contains (?:it|@row|the change))$/.test(
+          predicate,
+        )
+      )
+        invalid.add("built");
+      if (
+        !/^(?:the [a-z -]+ arrived|disregard (?:that|the) (?:old |previous )?failure|correction|tests are still running|verification continues)$/.test(
+          clause,
+        )
+      )
+        uncertain = true;
+      subject = false;
+    }
   }
-  if (facts.has("packaging") && facts.size > 1 && !(facts.size === 2 && facts.has("tested")))
-    return;
-  return facts;
+  return { facts, invalid, uncertain };
 }
-
 function milestoneChange(
   row: ProjectStatus,
   facts: Set<Milestone>,
@@ -500,6 +621,26 @@ function activeChange(
         : {}),
     };
   }
+  if (
+    proposal.statusKind === "queued" &&
+    /\b(?:returned to (?:the )?queue|back (?:on|in) (?:the )?(?:backlog|queue))\b/i.test(scoped)
+  ) {
+    const summary = "Work is back in the queue.";
+    return { ...base, statusKind: "queued", summary, update: summary };
+  }
+  if (
+    proposal.statusKind === "in-progress" &&
+    /\b(?:reopening|open again|back in progress|retesting has begun|testing again|fix is being written|packaging is still in progress)\b/i.test(
+      body,
+    )
+  ) {
+    const summary = /fix is being written/i.test(body)
+      ? "A fix is underway."
+      : /packaging is still/i.test(body)
+        ? "Packaging is underway."
+        : "Work has resumed.";
+    return { ...base, statusKind: "in-progress", summary, update: summary };
+  }
   // A custom outcome can be confirmed or reopened by its exact existing
   // label. Never take new labels or progress values from model prose.
   if (proposal.statusKind === "in-progress" && scoped !== body && row.outcomes) {
@@ -531,15 +672,18 @@ function activeChange(
     // waitingOn field that could describe a different task or a release.
     const missing = /\bmissing ([\p{L} -]{1,36}) blocks?\b/iu.exec(body)?.[1];
     const dependency =
-      /\b(?:blocked (by|until)|waiting (on|for)|cannot proceed (until)) ([\p{L} -]{1,44})(?:[.!]|$)/iu.exec(
+      /\b(?:blocked (by|on|until)|waiting (on|for)|(?:cannot proceed|impossible) (until)) ([\p{L} -]{1,44})(?:[.!]|$)/iu.exec(
         body,
       );
-    const subject = dependency?.[4];
+    const needed = /\bmust (?:supply|provide|send) ([\p{L} -]{1,44}?)(?: before |[.!]|$)/iu.exec(
+      body,
+    )?.[1];
+    const subject = dependency?.[4] ?? needed;
     const failed =
       /^(?:(?:the )?(?:checks|tests|build|deployment|packaging) failed|failed to start|error|interrupted|stopped|open failed|lost failed)[.!]?$/i.test(
         scoped,
       );
-    const blocked = /\b(?:blocked|blocks|cannot proceed|stalled)\b/i.test(body);
+    const blocked = /\b(?:blocked|blocks|cannot proceed|impossible until|stalled)\b/i.test(body);
     if (!missing && !dependency && !failed && !blocked) return;
     const summary = missing
       ? "Missing " + missing + "."
@@ -584,10 +728,12 @@ export function validatedChanges(
   const ambiguous = new Set<string>();
   for (const event of events) {
     if (!substantiveReport(event)) continue;
-    for (const id of new Set(event.ids)) {
+    const ids = event.ids.length ? [...new Set(event.ids)] : affectedRows(rows, [], event.text);
+    const scoped = { ...event, ids };
+    for (const id of ids) {
       const prior = latest.get(id);
       if (!prior || timestamp(event.at) > timestamp(prior.at)) {
-        latest.set(id, event);
+        latest.set(id, scoped);
         ambiguous.delete(id);
       } else if (timestamp(event.at) === timestamp(prior.at) && event.text !== prior.text) {
         ambiguous.add(id);
@@ -607,10 +753,54 @@ export function validatedChanges(
       continue;
     const body = reportBody(evidence);
     const proposal = proposed.find((p) => p.id === row.id);
-    const facts = proveMilestones(row, body);
-    const change = facts
-      ? milestoneChange(row, facts, proposal)
-      : proposal && activeChange(row, body, proposal);
+    const { facts, invalid, uncertain } = observations(row, body);
+    let change: StatusChange | undefined;
+    if (!uncertain && facts.size && !(facts.has("packaging") && facts.has("complete")))
+      change = milestoneChange(row, facts, proposal);
+    if (!change && proposal) {
+      change = activeChange(row, body, proposal);
+      if (change && row.outcomes && !change.outcomes) {
+        // A later packaging blocker does not undo an earlier successful test.
+        const ordered = events
+          .filter(
+            (e) =>
+              e.ids.length === 1 &&
+              e.ids[0] === row.id &&
+              substantiveReport(e) &&
+              !e.truncated &&
+              timestamp(e.at) > timestamp(row.updatedAt) &&
+              timestamp(e.at) < timestamp(evidence.at),
+          )
+          .sort((a, b) => timestamp(a.at) - timestamp(b.at));
+        let tested = false;
+        for (const e of ordered) {
+          const seen = observations(row, reportBody(e));
+          if (
+            seen.invalid.has("tested") ||
+            /\b(?:reopen\w*|reverted|rolled back|correction|failed|invalidated)\b/i.test(e.text)
+          )
+            tested = false;
+          else if (!seen.uncertain && seen.facts.has("tested")) tested = true;
+        }
+        if (invalid.has("built") && proposal.statusKind === "in-progress") {
+          const reason = invalid.has("tested")
+            ? "Checks must run again and the change is out of the build."
+            : "The change is out of the build.";
+          change = { ...change, update: change.summary + " " + reason };
+        }
+        if (invalid.size || tested || facts.has("tested"))
+          change = {
+            ...change,
+            outcomes: row.outcomes.map((o) => {
+              const key = outcomesByLabel.get(o.label.toLowerCase());
+              if (key && invalid.has(key)) return { ...o, complete: false };
+              return key === "tested" && (tested || facts.has("tested"))
+                ? { ...o, complete: true }
+                : o;
+            }),
+          };
+      }
+    }
     if (change) result.push(change);
     if (result.length === 30) break;
   }

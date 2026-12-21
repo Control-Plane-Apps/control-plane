@@ -382,3 +382,40 @@ describe("status model", () => {
       }),
   );
 });
+
+it.effect(
+  "supersedes an in-flight result only for the corrected row and carries its evidence",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const batches: string[][] = [];
+        const enqueue = statusQueue(
+          (_, events, superseded) =>
+            Effect.gen(function* () {
+              batches.push(events.map((e) => e.text));
+              if (batches.length === 1) {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(resume);
+                expect(superseded("line")).toBe(true);
+                expect(superseded("other")).toBe(false);
+              } else expect(superseded("line")).toBe(false);
+            }),
+          () => {},
+        );
+        const task = enqueue(id, note("line"))!;
+        enqueue(id, note("other"));
+        const fiber = yield* Effect.forkScoped(task);
+        yield* Deferred.await(started);
+        enqueue(id, { ...note("line"), text: "Reopening this change", at: "2026-01-02" });
+        enqueue(id, { ...note("other"), turnOnly: true, at: "2026-01-02" });
+        yield* Deferred.succeed(resume, undefined);
+        yield* Fiber.join(fiber);
+        expect(batches).toEqual([
+          ["line", "other"],
+          ["line", "Reopening this change", "other"],
+        ]);
+      }),
+    ),
+);

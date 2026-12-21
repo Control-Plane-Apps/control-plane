@@ -1,8 +1,9 @@
-import type { ProjectStatus } from "@cp/contracts";
+import { ThreadId, type ProjectStatus } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import {
   acceptsEvidence,
+  affectedRows,
   parseChanges,
   statusWrite,
   validatedChanges,
@@ -386,3 +387,94 @@ it.effect("preserves reopening history without inferring build withdrawal from f
     }
   }),
 );
+
+describe("workstream evidence across reports", () => {
+  const active = { ...done, statusKind: "in-progress" as const };
+  it("never transfers a test suite's merge or inclusion to the feature", () => {
+    for (const text of [
+      "Calendar links tests passed and were merged into main.",
+      "Calendar links tests passed and were included in the build. Work is complete.",
+      "Calendar links checks passed. Included in this build. Work is complete.",
+      "Calendar links verification passed and was released.",
+    ]) {
+      for (const proposal of [[], [done], [active]])
+        expect(validatedChanges([row], [report(text)], proposal), text).toEqual([]);
+    }
+  });
+  it("lets named corrections supersede assigned work without an agent or status tag", () => {
+    const board = [{ ...row, agents: [ThreadId.make("worker")] }];
+    const release = report(
+      "Calendar links were released. Tests passed. Included in this build. Work is complete.",
+    );
+    for (const text of [
+      "Reopening Calendar links after a regression.",
+      "Correction: Calendar links was rolled back.",
+    ]) {
+      expect(affectedRows(board, ["coordinator"], text)).toEqual([row.id]);
+      const correction = { ...report(text, 4), ids: [], from: "Coordinator" };
+      for (const earlier of [build, release]) {
+        expect(validatedChanges(board, [correction, earlier], [done])).toEqual([]);
+      }
+    }
+  });
+  it("retains passed checks through a subsequent packaging hold unless invalidated", () => {
+    const waiting = { ...active, statusKind: "waiting" as const, waitingOn: "Access" };
+    const passed = report("Calendar links passed its tests and packaging started.", 1);
+    const hold = report("Calendar links is blocked until access returns.");
+    for (const events of [
+      [hold, passed],
+      [report("Checks for Calendar links succeeded. Packaging is blocked until access returns.")],
+    ]) {
+      expect(
+        validatedChanges([row], events, [waiting])[0]?.outcomes?.map((o) => o.complete),
+      ).toEqual([true, true, false]);
+    }
+    expect(
+      validatedChanges([row], [passed, report("Tests failed.", 2), hold], [waiting])[0]
+        ?.outcomes?.[1]?.complete,
+    ).not.toBe(true);
+  });
+  it("supports independently reported verification, packaging, queueing and reopening", () => {
+    const changes = (text: string) => validatedChanges([row], [report(text)], [active]);
+    expect(
+      changes("The build contains Calendar links. Verification continues.")[0]?.outcomes?.map(
+        (o) => o.complete,
+      ),
+    ).toEqual([true, false, true]);
+    expect(
+      changes("Calendar links passed verification. Packaging began.")[0]?.outcomes?.map(
+        (o) => o.complete,
+      ),
+    ).toEqual([true, true, false]);
+    expect(
+      validatedChanges(
+        [row],
+        [report("Calendar links returned to the queue.")],
+        [{ ...active, statusKind: "queued" }],
+      )[0]?.statusKind,
+    ).toBe("queued");
+    const previous = {
+      ...row,
+      kind: "done" as const,
+      state: "done" as const,
+      outcomes: done.outcomes,
+    };
+    const reopened = report(
+      "Reopening Calendar links. The old tests are invalid. The build no longer contains it.",
+    );
+    expect(
+      validatedChanges([previous], [reopened], [active])[0]?.outcomes?.map((o) => o.complete),
+    ).toEqual([true, false, false]);
+    expect(
+      validatedChanges(
+        [row],
+        [
+          report(
+            "All checks succeeded. The package contains Calendar links. The assignment is finished.",
+          ),
+        ],
+        [done],
+      )[0]?.statusKind,
+    ).toBe("done");
+  });
+});
