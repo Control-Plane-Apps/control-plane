@@ -84,7 +84,6 @@ function hasDecisionFields(change: UpsertChange): boolean {
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
-    change.confirmAnswer !== undefined ||
     change.secondAnswer !== undefined ||
     change.deadline !== undefined ||
     change.why !== undefined
@@ -104,7 +103,6 @@ function nextDecision(
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
-    change.confirmAnswer !== undefined ||
     change.secondAnswer !== undefined ||
     setsWhy ||
     change.deadline !== undefined;
@@ -311,6 +309,12 @@ export function applyStatusUpsert(input: {
       ? statusKindOf(stored)
       : undefined);
   const priorKind = stored && statusKindOf(stored);
+  if (
+    change.confirmAnswer &&
+    (hasDecisionFields(change) || change.clearDecision || (explicit && explicit !== priorKind))
+  ) {
+    return "Confirm an answer without changing the question or workstream stage.";
+  }
   if (explicit && explicit !== "decide" && hasDecisionFields(change)) {
     return "Questions, recommendations and deadlines belong on a decide row.";
   }
@@ -365,7 +369,7 @@ export function applyStatusUpsert(input: {
     if (!questions?.length) questions = undefined;
   } else if (questions && !stored?.decision && hasDecisionFields(change)) {
     questions = undefined;
-  } else if (questions && hasDecisionFields(change) && !change.confirmAnswer) {
+  } else if (questions && hasDecisionFields(change)) {
     return "Edit the question list together.";
   }
   const decided = change.questions
@@ -376,13 +380,18 @@ export function applyStatusUpsert(input: {
   if (typeof decided === "string") return decided;
   let { decision } = decided;
   if (change.confirmAnswer) {
+    const { messageId, openedAt } = change.confirmAnswer;
+    const target = questions?.find((q) => q.openedAt === openedAt) ?? decision;
     if (
-      !decision?.answerMessageId ||
-      decision.answerMessageId !== change.confirmAnswer.messageId ||
-      decision.openedAt !== change.confirmAnswer.openedAt
+      !target ||
+      target.openedAt !== openedAt ||
+      target.answerMessageId !== messageId ||
+      (!target.answeredAt && !target.heldAt)
     )
       return "Review the current answer before confirming receipt.";
-    decision = { ...decision, confirmedAt: decision.confirmedAt ?? now };
+    const confirmed = { ...target, confirmedAt: target.confirmedAt ?? now };
+    if (decision?.openedAt === openedAt) decision = confirmed;
+    questions = questions?.map((q) => (q.openedAt === openedAt ? confirmed : q));
   }
 
   const requested = change.state ?? stored?.state ?? "working";
@@ -556,7 +565,10 @@ export const STATUS_DECISION_OWNER_ONLY =
 export function requestsStatusDecision(change: StatusSetCommand["change"]): boolean {
   return (
     change.kind === "upsert" &&
-    (change.statusKind === "decide" || hasDecisionFields(change) || change.clearDecision === true)
+    (change.statusKind === "decide" ||
+      change.confirmAnswer !== undefined ||
+      hasDecisionFields(change) ||
+      change.clearDecision === true)
   );
 }
 
@@ -601,6 +613,17 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
+    }
+    if (
+      !model &&
+      (change.kind === "upsert"
+        ? change.nextDeploy !== undefined || change.outcomes !== undefined
+        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
+    ) {
+      return yield* invariant(
+        command.type,
+        "Only the owning Project coordinator can set deployment membership or outcomes.",
+      );
     }
     const actorProject = local
       ? readModel.projects.find((entry) => entry.id === actor.projectId)

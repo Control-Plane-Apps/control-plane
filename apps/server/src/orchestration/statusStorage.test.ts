@@ -18,6 +18,7 @@ import {
   STATUS_DECISION_OWNER_ONLY,
   withStatus,
 } from "./statusDecider.ts";
+import { answerReceipts } from "./quietStatus.ts";
 import { makeStatusUpdating } from "./statusUpdates.ts";
 import * as Legacy from "../reach/status139.fixture.ts";
 
@@ -89,6 +90,28 @@ it.effect(
         answerMessageId: messageId,
         answeredWith: "recommendation",
       });
+      const acknowledge = (openedAt: string) =>
+        applyStatusUpsert({
+          readModel: model([partial]),
+          projectId,
+          statuses: [partial],
+          now,
+          change: {
+            kind: "upsert",
+            id: partial.id,
+            statusKind: "decide",
+            confirmAnswer: { messageId, openedAt },
+          },
+        });
+      expect(acknowledge(partial.decision!.openedAt)).toContain("Review the current answer");
+      const confirmed = acknowledge(answers[0]!.openedAt);
+      if (typeof confirmed === "string") throw new Error(confirmed);
+      expect(confirmed.questions?.map((q) => q.confirmedAt)).toEqual([undefined, now, undefined]);
+      expect(answerReceipts(projectId, threadId, [], [confirmed], new Map())).toMatchObject([
+        { version: answers[1]!.openedAt, stage: "received" },
+        { version: answers[0]!.openedAt, stage: "confirmed" },
+      ]);
+      expect(confirmed.decision).toEqual(partial.decision);
       const remaining = Legacy.decodeStatus(partial);
       const last = yield* statusReplyEvents(model([partial]), {
         ...input,

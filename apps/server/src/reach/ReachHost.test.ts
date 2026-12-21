@@ -528,6 +528,32 @@ describe("ReachHost", () => {
           answer: "Yes",
         };
         for (const op of ["status.set", "status.setNonDecision"] as const) {
+          for (const fields of [
+            { nextDeploy: true },
+            { outcomes: ["A", "B", "C"].map((label) => ({ label, complete: false })) },
+          ]) {
+            const denied = yield* call(
+              op,
+              {
+                projectId: ACME,
+                note: false,
+                input: {
+                  id: "work",
+                  kind: "in-progress",
+                  title: "Work",
+                  summary: "Ready",
+                  actorThreadId: ACME_COORD,
+                  actor: "status-model",
+                  ...fields,
+                },
+              },
+              Schema.Unknown,
+            );
+            expect(denied).toMatchObject({
+              ok: false,
+              error: expect.stringContaining("deployment membership or outcomes"),
+            });
+          }
           const create = yield* call(
             op,
             {

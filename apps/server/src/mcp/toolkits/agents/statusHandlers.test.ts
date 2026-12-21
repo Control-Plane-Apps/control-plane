@@ -606,6 +606,35 @@ describe("the Assistant's access to every Project's board", () => {
     ).pipe(Effect.provideService(Reach, remote.service));
   });
 
+  it.effect("prevents Assistant tools from setting deploy membership and outcomes", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const fields of [
+          { nextDeploy: false },
+          {
+            outcomes: ["Started", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: false,
+            })),
+          },
+        ]) {
+          const denied = yield* tools
+            .set(ASSISTANT, {
+              kind: "in-progress",
+              projectId: PROJECT_ID,
+              id: "release",
+              title: "Release",
+              summary: "Ready",
+              ...fields,
+            })
+            .pipe(Effect.flip);
+          expect(denied.message).toContain("deployment membership or outcomes");
+        }
+      }),
+    ),
+  );
+
   it.effect("reserves the global board's decisions for its own coordinator", () =>
     assistantTest(
       Effect.gen(function* () {

@@ -363,20 +363,21 @@ export function answerReceipts(
       byAnswer.set(key(r), r);
   }
   for (const row of statuses) {
-    const d = row.decision;
-    const answeredAt = d?.answeredAt ?? d?.heldAt;
-    if (!d?.answerMessageId || !answeredAt) continue;
-    const receipt: QuietAnswerReceipt = {
-      projectId,
-      coordinatorThreadId,
-      statusId: row.id,
-      version: d.openedAt,
-      messageId: d.answerMessageId,
-      answeredAt,
-      question: d.question,
-      stage: d.confirmedAt ? "confirmed" : "received",
-    };
-    if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    for (const d of row.questions ?? (row.decision ? [row.decision] : [])) {
+      const answeredAt = d?.answeredAt ?? d?.heldAt;
+      if (!d?.answerMessageId || !answeredAt) continue;
+      const receipt: QuietAnswerReceipt = {
+        projectId,
+        coordinatorThreadId,
+        statusId: row.id,
+        version: d.openedAt,
+        messageId: d.answerMessageId,
+        answeredAt,
+        question: d.question,
+        stage: d.confirmedAt ? "confirmed" : "received",
+      };
+      if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    }
   }
   const ordered = [...byAnswer.values()].sort(
     (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),

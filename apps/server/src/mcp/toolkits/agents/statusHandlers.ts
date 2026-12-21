@@ -520,6 +520,11 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (input.kind === "decide" || requestsStatusDecision(change)) {
             return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
           }
+          if (input.nextDeploy !== undefined || input.outcomes !== undefined)
+            return yield* new AgentToolFailedError({
+              detail:
+                "Only the owning Project coordinator can set deployment membership or outcomes.",
+            });
           // Older hosts accept unrestricted status.set. Never retry with that op.
           const { assistant } = yield* settings.getSettings.pipe(Effect.mapError(readFailed));
           return yield* reach
