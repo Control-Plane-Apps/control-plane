@@ -255,7 +255,8 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped();
-      const dbPath = path.join(root, "state.sqlite");
+      yield* fs.makeDirectory(path.join(root, "userdata"));
+      const dbPath = path.join(root, "userdata", "state.sqlite");
       prepareDatabase(dbPath);
       const db = new NodeSqlite.DatabaseSync(dbPath);
       try {
@@ -326,7 +327,8 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
         const runtime = path.join(root, "runtime");
-        prepareDatabase(path.join(root, "state.sqlite"));
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        prepareDatabase(path.join(root, "userdata", "state.sqlite"));
         yield* writeFakeRuntime(
           fs,
           path,
@@ -337,7 +339,7 @@ const path = require("node:path");
 const runtime = path.resolve(__dirname, "../..");
 const target = path.join(runtime, "versions", "2.0.0", "t3");
 const original = fs.readFileSync(target);
-const request = () => process.send({type: "request-update", targetVersion: "2.0.0", dbPath: path.resolve(runtime, "../state.sqlite")});
+const request = () => process.send({type: "request-update", targetVersion: "2.0.0", dbPath: path.resolve(runtime, "../userdata/state.sqlite")});
 const watcher = fs.watch(runtime, (_, name) => {
   if (name !== "service-state.json") return;
   watcher.close();
@@ -385,13 +387,23 @@ process.send({type:"prepared",updateId:context.update.id});
     15_000,
   );
 
-  for (const failure of ["replaced return bundle", "unsupported target reader"]) {
+  for (const failure of [
+    "replaced return bundle",
+    "unsupported target reader",
+    "foreign database",
+  ]) {
     it.effect(`refuses handoff for ${failure} while the original child is still serving`, () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
-        const dbPath = path.join(root, "state.sqlite");
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        const dbPath = path.join(
+          root,
+          failure === "foreign database" ? "other" : "userdata",
+          "state.sqlite",
+        );
+        if (failure === "foreign database") yield* fs.makeDirectory(path.dirname(dbPath));
         prepareDatabase(dbPath);
         const db = new NodeSqlite.DatabaseSync(dbPath);
         try {
@@ -440,7 +452,8 @@ process.send({ type: "request-update", targetVersion: "2.0.0", dbPath: ${encoded
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped();
-        const dbPath = path.join(root, "state.sqlite");
+        yield* fs.makeDirectory(path.join(root, "userdata"));
+        const dbPath = path.join(root, "userdata", "state.sqlite");
         prepareDatabase(dbPath);
         // @effect-diagnostics-next-line preferSchemaOverJson:off - embeds a path in fake child source.
         const encoded = JSON.stringify(dbPath);

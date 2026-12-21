@@ -22,11 +22,13 @@ type ConfigRead = Pick<ProjectReadFileResult, "contents" | "truncated">;
 
 type ConfigResult = ConfigRead | "unreadable" | null;
 
+const isProjectReadFileError = Schema.is(ProjectReadFileError);
+
 // Only a confirmed missing target permits fallback. A failed refresh can
 // retain a previous value, so classify the failure before using cached data.
 export function projectConfigRead(data: ConfigRead | null, error: unknown): ConfigResult {
   if (error == null) return data ?? "unreadable";
-  if (Schema.is(ProjectReadFileError)(error)) {
+  if (isProjectReadFileError(error)) {
     if (error.targetMissing !== undefined) return error.targetMissing ? null : "unreadable";
     // Older servers serialize the native error as a nested Defect without its code.
     const native = error.cause instanceof Error ? error.cause.cause : null;
