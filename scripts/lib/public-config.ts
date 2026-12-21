@@ -62,6 +62,7 @@ export function loadRepoEnv({
       : {}),
     ...(config.relayUrl
       ? {
+          CP_RELAY_URL: config.relayUrl,
           T3CODE_RELAY_URL: config.relayUrl,
           VITE_T3CODE_RELAY_URL: config.relayUrl,
         }
@@ -86,12 +87,14 @@ export function loadRepoEnv({
       : {}),
     ...(config.relayClientOtlpTracesUrl
       ? {
+          CP_RELAY_CLIENT_OTLP_TRACES_URL: config.relayClientOtlpTracesUrl,
           T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: config.relayClientOtlpTracesUrl,
           VITE_RELAY_OTLP_TRACES_URL: config.relayClientOtlpTracesUrl,
         }
       : {}),
     ...(config.relayClientOtlpTracesDataset
       ? {
+          CP_RELAY_CLIENT_OTLP_TRACES_DATASET: config.relayClientOtlpTracesDataset,
           T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: config.relayClientOtlpTracesDataset,
           VITE_RELAY_OTLP_TRACES_DATASET: config.relayClientOtlpTracesDataset,
         }
@@ -124,7 +127,7 @@ export function resolvePublicConfig(...sources: readonly Environment[]): T3CodeP
       "T3CODE_CLERK_CLI_OAUTH_CLIENT_ID",
       "VITE_CLERK_CLI_OAUTH_CLIENT_ID",
     ),
-    relayUrl: firstNonEmpty(sources, "T3CODE_RELAY_URL", "VITE_T3CODE_RELAY_URL"),
+    relayUrl: firstNonEmpty(sources, "CP_RELAY_URL", "T3CODE_RELAY_URL", "VITE_T3CODE_RELAY_URL"),
     mobileOtlpTracesUrl: firstNonEmpty(
       sources,
       "T3CODE_MOBILE_OTLP_TRACES_URL",
@@ -142,11 +145,13 @@ export function resolvePublicConfig(...sources: readonly Environment[]): T3CodeP
     ),
     relayClientOtlpTracesUrl: firstNonEmpty(
       sources,
+      "CP_RELAY_CLIENT_OTLP_TRACES_URL",
       "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL",
       "VITE_RELAY_OTLP_TRACES_URL",
     ),
     relayClientOtlpTracesDataset: firstNonEmpty(
       sources,
+      "CP_RELAY_CLIENT_OTLP_TRACES_DATASET",
       "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET",
       "VITE_RELAY_OTLP_TRACES_DATASET",
     ),

@@ -49,6 +49,18 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
     Effect.provideService(HostProcessEnvironment, host.env),
   );
 
+it.effect("rejects invalid CP context instead of reviving the legacy launcher", () =>
+  Effect.gen(function* () {
+    const host = new FakeLauncherProcess({
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
+      childVersion: "1.1.0",
+    });
+    host.env.CP_SERVICE_LAUNCHER_CONTEXT = "invalid";
+    expect((yield* Effect.flip(makeClient(host, "1.1.0"))).operation).toBe("decode-context");
+  }),
+);
+
 for (const protocol of [3, 4]) {
   it.effect(
     `refuses a trial under an unpatched protocol ${protocol} launcher before reporting prepared`,

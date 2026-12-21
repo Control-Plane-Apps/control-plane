@@ -1937,6 +1937,8 @@ it.layer(
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: {
           PORT: "5173",
+          CP_PORT: "3773",
+          CP_UNRELATED: "keep",
           T3CODE_PORT: "3773",
           VITE_DEV_SERVER_URL: "http://localhost:5173",
           TEST_TERMINAL_KEEP: "keep-me",
@@ -1948,6 +1950,8 @@ it.layer(
       if (!spawnInput) return;
 
       expect(spawnInput.env.PORT).toBeUndefined();
+      expect(spawnInput.env.CP_PORT).toBeUndefined();
+      expect(spawnInput.env.CP_UNRELATED).toBe("keep");
       expect(spawnInput.env.T3CODE_PORT).toBeUndefined();
       expect(spawnInput.env.VITE_DEV_SERVER_URL).toBeUndefined();
       // Arbitrary host env vars must pass through — terminals inherit the

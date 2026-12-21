@@ -3,6 +3,7 @@ import type {
   RelayClientInstallProgressEvent,
   RelayClientInstallProgressStage,
 } from "@t3tools/contracts";
+import { runtimeConfig } from "./runtimeConfig.ts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -114,7 +115,9 @@ const trimmedString = (name: string) =>
   );
 
 const CloudflaredConfig = Config.all({
-  executableOverride: trimmedString(CLOUDFLARED_PATH_ENV_NAME),
+  executableOverride: runtimeConfig("CLOUDFLARED_PATH", trimmedString).pipe(
+    Config.withDefault(Option.none<string>()),
+  ),
   path: trimmedString("PATH"),
 });
 

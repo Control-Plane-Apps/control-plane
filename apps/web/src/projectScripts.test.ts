@@ -137,7 +137,9 @@ describe("projectScripts helpers", () => {
     });
 
     expect(env).toMatchObject({
+      CP_PROJECT_ROOT: "/repo",
       T3CODE_PROJECT_ROOT: "/repo",
+      CP_WORKTREE_PATH: "/repo/worktree-a",
       T3CODE_WORKTREE_PATH: "/repo/worktree-a",
     });
   });
