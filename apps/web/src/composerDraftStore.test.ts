@@ -63,6 +63,7 @@ function selectionsByProvider(
   return result;
 }
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { collectInlineContextIds } from "./lib/composerContextReferences";
 
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
@@ -3296,6 +3297,77 @@ describe("composerDraftStore attachment references", () => {
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
   });
 
+  describe("legacy drafts with generated image chips", () => {
+    const persistedImage = (id: string, name: string) => ({
+      id,
+      name,
+      mimeType: "image/png",
+      sizeBytes: 4,
+      dataUrl: "data:image/png;base64,AQEBAQ==",
+    });
+    const restore = (draft: Record<string, unknown>) =>
+      useComposerDraftStore.persist.getOptions().merge!(
+        { draftsByThreadKey: { [threadKeyFor(threadId)]: draft } },
+        useComposerDraftStore.getInitialState(),
+      ).draftsByThreadKey[threadKeyFor(threadId)];
+
+    it("restores the images as thumbnails without their chips", () => {
+      const restored = restore({
+        prompt: `look ${imageLink} here [b.png](t3-context://v1/image/image_img-2)`,
+        attachments: [persistedImage("img-1", "shot.png"), persistedImage("img-2", "b.png")],
+      });
+      expect(restored?.prompt).toBe("look here");
+      expect(restored?.images.map((image) => image.id)).toEqual(["img-1", "img-2"]);
+    });
+
+    it("sends the restored draft without image references but with its images", () => {
+      const restored = restore({
+        prompt: `${imageLink} fix this`,
+        attachments: [persistedImage("img-1", "shot.png")],
+      });
+      // The composer sends the draft prompt as is, so no X click is needed to drop the chip.
+      expect(collectInlineContextIds(restored?.prompt ?? "")).toEqual([]);
+      expect(restored?.prompt).toBe("fix this");
+      expect(restored?.images).toHaveLength(1);
+      const imageOnly = restore({
+        prompt: imageLink,
+        attachments: [persistedImage("img-1", "shot.png")],
+      });
+      expect(imageOnly?.prompt).toBe("");
+      expect(imageOnly?.images).toHaveLength(1);
+    });
+
+    it("keeps typed text that matches an image file name", () => {
+      const restored = restore({
+        prompt: `shot.png is wrong ${imageLink}`,
+        attachments: [persistedImage("img-1", "shot.png")],
+      });
+      expect(restored?.prompt).toBe("shot.png is wrong");
+      expect(restored?.images).toHaveLength(1);
+    });
+
+    it("keeps non-image chips and chips for images the draft does not own", () => {
+      const terminalLink = "[Terminal 1 line 2](t3-context://v1/terminal/terminal_term-1)";
+      const otherImageLink = "[other.png](t3-context://v1/image/image_img-9)";
+      const restored = restore({
+        prompt: `see ${imageLink} and ${fileLink} ${terminalLink} ${otherImageLink}`,
+        attachments: [persistedImage("img-1", "shot.png")],
+        files: [
+          {
+            id: "file-1",
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: 3,
+            attachmentId: "upload-1",
+            environmentId: TEST_ENVIRONMENT_ID,
+          },
+        ],
+      });
+      expect(restored?.prompt).toBe(`see and ${fileLink} ${terminalLink} ${otherImageLink}`);
+      expect(restored?.files.map((file) => file.id)).toEqual(["file-1"]);
+    });
+  });
+
   it("strips references when an image or file is removed", () => {
     const store = useComposerDraftStore.getState();
     store.setPrompt(threadRef, `see ${imageLink} and ${fileLink} ok`);
@@ -3461,7 +3533,7 @@ describe("composerDraftStore attachment references", () => {
     expect(mergedState.draftsByThreadKey[threadKeyFor(threadId)]?.prompt).toBe(`old ${fileLink} `);
   });
 
-  it("migrates legacy image references without doubling their image marker", () => {
+  it("drops legacy producer-id image chips for the draft's own images", () => {
     const merged = useComposerDraftStore.persist.getOptions().merge!(
       {
         draftsByThreadKey: {
@@ -3482,24 +3554,27 @@ describe("composerDraftStore attachment references", () => {
       useComposerDraftStore.getInitialState(),
     );
     expect(merged.draftsByThreadKey[threadKeyFor(threadId, TEST_ENVIRONMENT_ID)]?.prompt).toBe(
-      "see ![shot.png](t3-context://v1/image/image_img-1) after",
+      "see after",
     );
+    expect(
+      merged.draftsByThreadKey[threadKeyFor(threadId, TEST_ENVIRONMENT_ID)]?.images,
+    ).toHaveLength(1);
   });
 
   it("preserves canonical references when another producer ID matches their namespace", () => {
     const prompt =
-      "![x.png](t3-context://v1/image/image_x) ![image_x.png](t3-context://v1/image/image_image_x)";
+      "[x.txt](t3-context://v1/file/file_x) [file_x.txt](t3-context://v1/file/file_file_x)";
     const merged = useComposerDraftStore.persist.getOptions().merge!(
       {
         draftsByThreadKey: {
           [threadKeyFor(threadId, TEST_ENVIRONMENT_ID)]: {
             prompt,
-            attachments: ["x", "image_x"].map((id) => ({
+            attachments: [],
+            files: ["x", "file_x"].map((id) => ({
               id,
-              name: `${id}.png`,
-              mimeType: "image/png",
+              name: `${id}.txt`,
+              mimeType: "text/plain",
               sizeBytes: 1,
-              dataUrl: "data:image/png;base64,YQ==",
             })),
           },
         },
