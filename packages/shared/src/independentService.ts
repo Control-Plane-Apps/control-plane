@@ -53,7 +53,7 @@ export interface ServiceStatus extends BackendIdentity {
   lease?: string;
   result?: "blocked" | "stopping";
 }
-type Operation = "status" | "attach" | "quit" | "retire";
+type Operation = "watch" | "status" | "attach" | "quit" | "retire";
 const random = () => NodeCrypto.randomBytes(32).toString("hex");
 const mac = (key: Buffer, value: string) =>
   NodeCrypto.createHmac("sha256", key).update(value).digest("hex");
@@ -66,14 +66,19 @@ function matches(proof: unknown, expected: string) {
 }
 const controlPath = (root: string) => NodePath.join(root, "service.sock");
 
-export function contact(
+export async function contact(
   root: string,
   operation: Operation = "status",
   lease = "",
   protocol = serviceProtocol,
+  signal?: AbortSignal,
 ): Promise<ServiceStatus> {
-  privateRoot(root);
-  const key = NodeFS.readFileSync(NodePath.join(root, "key"));
+  const timeout = AbortSignal.timeout(operation === "retire" ? 15000 : 2500);
+  const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const stat = await NodeFS.promises.lstat(root);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
+    throw Error("Desktop service directory must be private and owned by this user");
+  const key = await NodeFS.promises.readFile(NodePath.join(root, "key"), { signal: bounded });
   const nonce = random();
   const query = [protocol, operation, lease, Date.now(), nonce].join(":");
   return new Promise((resolve, reject) => {
@@ -83,7 +88,7 @@ export function contact(
         path: "/",
         method: "POST",
         agent: false,
-        signal: AbortSignal.timeout(operation === "retire" ? 15000 : 2500),
+        signal: bounded,
         headers: { "x-query": query, "x-proof": mac(key, query) },
       },
       (res) => {
@@ -136,6 +141,7 @@ export async function serveControl(
   const key = NodeCrypto.randomBytes(32);
   const generation = random();
   const seen = new Map<string, number>();
+  let revokeWatch: (() => void) | undefined;
   let ready = false,
     lease = "",
     stopping = false;
@@ -192,9 +198,28 @@ export async function serveControl(
       reply(409);
       return;
     }
+    // Hold one authenticated status request so losing the socket or changing
+    // the desktop lease invalidates the reader without waiting for a poll.
+    if (op === "watch" && lease && owner === lease) {
+      revokeWatch?.();
+      const finish = (code: number) => {
+        clearTimeout(timer);
+        if (revokeWatch === revoke) revokeWatch = undefined;
+        if (!res.destroyed) reply(code);
+      };
+      const revoke = () => finish(403);
+      const timer = setTimeout(() => finish(200), 750);
+      revokeWatch = revoke;
+      res.once("close", () => {
+        clearTimeout(timer);
+        if (revokeWatch === revoke) revokeWatch = undefined;
+      });
+      return;
+    }
     if (op === "attach") {
       try {
         const credential = hooks.credential();
+        revokeWatch?.();
         lease = random();
         reply(200, { lease, credential });
       } catch {
@@ -207,6 +232,7 @@ export async function serveControl(
       return;
     }
     stopping = true;
+    revokeWatch?.();
     if (op === "retire") {
       let drained = false;
       try {
@@ -239,6 +265,9 @@ export async function serveControl(
     markReady: () => {
       ready = true;
     },
-    close: () => server.close(),
+    close: () => {
+      revokeWatch?.();
+      server.close();
+    },
   };
 }
