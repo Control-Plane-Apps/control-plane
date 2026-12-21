@@ -248,6 +248,7 @@ interface PendingCompaction {
   readonly providerInstanceId: ProviderInstanceId;
   readonly requestId: MessageId | undefined;
   readonly earlyEvents: ProviderRuntimeEvent[];
+  earlyStart?: Extract<ProviderRuntimeEvent, { type: "turn.started" }>;
   compactedEventObserved: boolean;
   expectedTurnId: TurnId | undefined;
 }
@@ -1051,6 +1052,27 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       : event.type === "runtime.error" || event.type === "turn.aborted"
         ? event.type
         : null;
+  // ACP agents expose the command turn, not a dedicated compaction lifecycle.
+  // Require both its actual start and the returned turn id, in either order.
+  const publishCompactionStart = (
+    pending: PendingCompaction,
+    event: Extract<ProviderRuntimeEvent, { type: "turn.started" }>,
+  ) =>
+    event.turnId !== undefined &&
+    event.turnId === pending.expectedTurnId &&
+    pendingCompactions.get(event.threadId) === pending
+      ? publishRuntimeEvent(
+          withCompactionRequestId(
+            {
+              ...event,
+              type: "item.started",
+              eventId: EventId.make(`${event.eventId}:compaction-start`),
+              payload: { itemType: "context_compaction", status: "inProgress" },
+            },
+            pending,
+          ),
+        )
+      : Effect.void;
   const processFallbackCompactionEvent = (
     pending: PendingCompaction,
     event: ProviderRuntimeEvent,
@@ -1067,6 +1089,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         return;
       }
       yield* publishRuntimeEvent(event);
+      if (event.type === "turn.started" && event.provider !== "claudeAgent") {
+        if (pending.expectedTurnId === undefined) pending.earlyStart = event;
+        else yield* publishCompactionStart(pending, event);
+      }
       const terminal = compactionTerminal(event);
       if (!matchesTurn || terminal === null) return;
       const settled = yield* settleCompaction(event.threadId, pending, terminal);
@@ -1212,8 +1238,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (pendingCompaction.native) {
         const compacted = isCompactedEvent(canonicalEvent);
         const terminal = compacted ? "completed" : compactionTerminal(canonicalEvent);
+        const starting =
+          canonicalEvent.type === "item.started" &&
+          canonicalEvent.payload.itemType === "context_compaction";
         yield* publishRuntimeEvent(
-          compacted ? withCompactionRequestId(canonicalEvent, pendingCompaction) : canonicalEvent,
+          compacted || starting
+            ? withCompactionRequestId(canonicalEvent, pendingCompaction)
+            : canonicalEvent,
         );
         if (terminal !== null)
           yield* settleCompaction(canonicalEvent.threadId, pendingCompaction, terminal);
@@ -2003,6 +2034,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 ),
               );
               pending.expectedTurnId = turn.turnId;
+              if (pending.earlyStart) yield* publishCompactionStart(pending, pending.earlyStart);
               const earlyEvents = pending.earlyEvents.splice(0);
               for (const earlyEvent of earlyEvents) {
                 yield* processFallbackCompactionEvent(pending, earlyEvent);

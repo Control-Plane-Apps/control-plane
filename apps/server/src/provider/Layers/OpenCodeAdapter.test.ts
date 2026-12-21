@@ -1273,13 +1273,31 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;
       const threadId = asThreadId("thread-opencode-compact");
+      const sessionID = "http://127.0.0.1:9999/session";
+      runtimeMock.state.subscribedEvents.push(
+        {
+          type: "session.next.compaction.started",
+          id: "start",
+          properties: { sessionID, reason: "auto", timestamp: 1 },
+        },
+        {
+          type: "message.part.updated",
+          id: "mirror",
+          properties: {
+            sessionID,
+            part: { type: "compaction", sessionID, messageID: "msg", id: "part", auto: true },
+          },
+        },
+      );
       runtimeMock.state.subscribedEvents.push({
         type: "session.compacted",
         properties: { sessionID: "http://127.0.0.1:9999/session" },
       });
       const eventsFiber = yield* adapter.streamEvents.pipe(
         Stream.filter((event) => event.threadId === threadId),
-        Stream.take(3),
+        Stream.takeUntil(
+          (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
+        ),
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -1297,6 +1315,12 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       NodeAssert.equal(summarizeCall.modelID, "gpt-5");
       const events = Array.from(yield* Fiber.join(eventsFiber));
       yield* adapter.stopSession(threadId);
+      NodeAssert.equal(
+        events.filter(
+          (e) => e.type === "item.started" && e.payload.itemType === "context_compaction",
+        ).length,
+        1,
+      );
       const compacted = events.some(
         (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
       );

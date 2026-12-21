@@ -283,3 +283,76 @@ describe("runtimeEventToActivities tool streaming persistence", () => {
     expect(projectActivityPayload(codexFileChange)).toEqual(codexFileChange);
   });
 });
+
+describe("live context compaction", () => {
+  const item = {
+    ...base,
+    eventId: EventId.make("auto-boundary"),
+    itemId: RuntimeItemId.make("boundary"),
+    payload: { itemType: "context_compaction", status: "inProgress" },
+  } as const;
+  it("projects the actual start independently of the token reset", () => {
+    const start = { ...item, type: "item.started" } as const;
+    const [activity] = runtimeEventToActivities(start);
+    expect(activity).toMatchObject({
+      kind: "context-compaction.started",
+      id: start.eventId,
+      payload: { state: "compacting" },
+    });
+    expect(runtimeEventToActivities(start)).toEqual([activity]);
+    expect(runtimeEventToActivities({ ...item, type: "item.updated" })).toEqual([]);
+    expect(
+      runtimeEventToActivities({
+        ...item,
+        type: "item.completed",
+        payload: { ...item.payload, status: "completed" },
+      }),
+    ).toEqual([]);
+    expect(
+      runtimeEventToActivities({
+        ...base,
+        eventId: EventId.make("compacted"),
+        type: "thread.state.changed",
+        payload: { state: "compacted" },
+      }).map((a) => a.kind),
+    ).toEqual(["context-compaction"]);
+  });
+
+  it("distinguishes Claude compaction from ordinary waiting and status resets", () => {
+    const event = {
+      ...base,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      type: "session.state.changed",
+      eventId: EventId.make("status"),
+    } as const;
+    expect(
+      runtimeEventToActivities({ ...event, payload: { state: "waiting", reason: "approval" } }),
+    ).toEqual([]);
+    expect(
+      runtimeEventToActivities({
+        ...event,
+        payload: { state: "waiting", reason: "status:compacting" },
+      })[0]?.kind,
+    ).toBe("context-compaction.started");
+    expect(
+      runtimeEventToActivities({
+        ...event,
+        payload: { state: "running", reason: "status:compaction-ended" },
+      })[0]?.kind,
+    ).toBe("context-compaction.ended");
+  });
+
+  it("projects only successful Muse outcomes as compactions", () => {
+    for (const status of ["failed", "declined", "completed"] as const) {
+      const activities = runtimeEventToActivities({
+        ...item,
+        provider: ProviderDriverKind.make("muse"),
+        type: "item.completed",
+        payload: { ...item.payload, status },
+      });
+      expect(activities.map((a) => a.kind)).toEqual([
+        status === "completed" ? "context-compaction" : "context-compaction.failed",
+      ]);
+    }
+  });
+});

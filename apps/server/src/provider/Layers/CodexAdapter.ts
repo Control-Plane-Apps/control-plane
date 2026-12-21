@@ -2317,6 +2317,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             : {}),
         };
         const turnTokenUsage = makeCodexTurnTokenUsageState();
+        // The legacy thread/compacted and item/completed can describe the
+        // same boundary. Pair only opposite sources in the same native turn.
+        let lastCompaction: { turn: string; legacy: boolean; item?: string } | undefined;
         // Codex reports a usage-limit stop as OpenAI's own sentence, which on a
         // Business workspace blames credits for a window that ran out. The
         // snapshot naming that window arrives in its own notification, before or
@@ -2464,9 +2467,39 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               return runtimeEvent;
             });
+            const distinctEvents =
+              event.method !== "thread/compacted" && event.method !== "item/completed"
+                ? mappedEvents
+                : mappedEvents.filter((runtimeEvent) => {
+                    if (
+                      runtimeEvent.type !== "thread.state.changed" ||
+                      runtimeEvent.payload.state !== "compacted"
+                    )
+                      return true;
+                    const legacy = event.method === "thread/compacted";
+                    const turn =
+                      runtimeEvent.turnId ??
+                      (legacy
+                        ? readPayload(
+                            EffectCodexSchema.V2ContextCompactedNotification,
+                            event.payload,
+                          )?.turnId
+                        : undefined);
+                    if (!turn) return true;
+                    const item = runtimeEvent.itemId;
+                    if (lastCompaction?.turn === turn) {
+                      if (item && lastCompaction.item === item) return false;
+                      if (lastCompaction.legacy !== legacy) {
+                        lastCompaction = undefined;
+                        return false;
+                      }
+                    }
+                    lastCompaction = { turn, legacy, ...(item ? { item } : {}) };
+                    return true;
+                  });
             const runtimeEvents = usageLimitError
-              ? [usageLimitError, ...mappedEvents]
-              : mappedEvents;
+              ? [usageLimitError, ...distinctEvents]
+              : distinctEvents;
             if (runtimeEvents.length === 0) {
               yield* Effect.logDebug("ignoring unhandled Codex provider event", {
                 method: event.method,
