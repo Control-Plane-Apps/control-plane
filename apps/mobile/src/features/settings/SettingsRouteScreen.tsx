@@ -1,4 +1,4 @@
-import { useClaudeProjectsPlanLabel } from "../claude-plans/ClaudePlansSection";
+import { useClaudePlanLabel } from "../claude-plans/ClaudePlansSection";
 import { isIPhone } from "../../lib/isIPhone";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { useAuth, useUser } from "@clerk/expo";
@@ -150,9 +150,9 @@ function LocalSettingsRouteScreen() {
   );
 }
 
-/** Accounts leads Connections; it names the Claude plan Projects run on (Set-Main). */
+/** Accounts leads Connections; it names the Claude plan in use (Set-Main). */
 function AccountsSettingsRow() {
-  const planLabel = useClaudeProjectsPlanLabel();
+  const planLabel = useClaudePlanLabel();
   return (
     <SettingsRow
       glyph="account"

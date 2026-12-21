@@ -3,7 +3,7 @@ import { useFocusEffect } from "@react-navigation/native";
 import type { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
 import type {
-  ClaudePlanRole,
+  ClaudePlanState,
   ExecutionEnvironmentDescriptor,
   ProviderInstanceId,
   SetClaudePlanInput,
@@ -18,7 +18,13 @@ import { showPillNotice } from "../../components/PillNotice";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { isIPhone } from "../../lib/isIPhone";
 import { useServerConfigs } from "../../state/entities";
-import { findPlanTarget, MobilePlanSelection, planInput } from "./mobileClaudePlans";
+import {
+  activePlanAccountId,
+  findPlanTarget,
+  isPlanSplit,
+  MobilePlanSelection,
+  rolesToSwitch,
+} from "./mobileClaudePlans";
 
 const selections = Atom.family((_key: string) => Atom.make(() => new MobilePlanSelection()));
 function ownerRequest<A, E>(
@@ -69,58 +75,67 @@ export function useMobileClaudePlans(refreshWaitingMachines = false) {
   );
 
   const accounts = state?.accounts ?? target?.accounts ?? [];
-  async function change(input: SetClaudePlanInput, undo = false, quiet = false) {
+  const write = (value: SetClaudePlanInput) =>
+    ownerRequest(ownerId, instanceId, (owner) => setClaudePlan(owner, value));
+  const labelOf = (current: ClaudePlanState) =>
+    current.accounts.find((a) => a.id === activePlanAccountId(current))?.label ?? "Default";
+
+  async function undo(inputs: readonly SetClaudePlanInput[]) {
     try {
-      const result = await selection.change(
-        input,
-        (value) => ownerRequest(ownerId, instanceId, (owner) => setClaudePlan(owner, value)),
-        read,
-      );
-      if (!result || undo) return;
-      if (quiet) {
-        const label =
-          result.state.accounts.find((a) => a.id === result.state[input.role].accountId)?.label ??
-          "Default";
-        showPillNotice(`Now using Claude ${label}`, () => void change(result.undo, true));
-        return;
-      }
-      const current = result.state;
-      const role = input.role;
-      const label = (choice: ClaudePlanRole) =>
-        current.accounts.find((a) => a.id === current[choice].accountId)?.label ?? "Default";
-      showPillNotice(
-        role === "projects" ? `Now using ${label(role)}` : `Assistant now uses ${label(role)}`,
-        () => void change(result.undo, true),
-      );
+      await selection.undo(inputs, write, read);
     } catch (failure) {
       Alert.alert(
-        "Could not switch Claude plans",
+        "Could not undo the Claude switch",
         failure instanceof Error ? failure.message : String(failure),
       );
     }
   }
+
   /**
-   * Switches the plan behind one role. `quiet` names the provider in the
-   * Undo pill ("Now using Claude Personal", Phone-Accounts-Switched).
+   * Switches the one Claude account the Assistant and Projects run on. An
+   * older owner that still keeps a choice per role gets both roles moved, so
+   * picking the account Projects already use finishes a split.
    */
-  function choose(role: ClaudePlanRole, accountId: string, quiet = false) {
+  function choose(accountId: string) {
     if (pending) return;
     if (!state || !hasOwner) {
       Alert.alert(
-        "Claude plans unavailable",
+        "Claude account unavailable",
         error ||
           (hasOwner
-            ? "Loading the current choices. Try again."
+            ? "Loading the current account. Try again."
             : "Connect your phone to the Claude plan owner and try again."),
       );
       void selection.refresh(read);
-    } else if (state[role].accountId !== accountId) {
-      void change(planInput(state, role, accountId), false, quiet);
+      return;
+    }
+    void switchTo(state, accountId);
+  }
+
+  async function switchTo(current: ClaudePlanState, accountId: string) {
+    try {
+      const result = await selection.change(
+        accountId,
+        rolesToSwitch(current, accountId),
+        write,
+        read,
+      );
+      if (!result) return;
+      showPillNotice(`Now using Claude ${labelOf(result.state)}`, () => void undo(result.undo));
+    } catch (failure) {
+      Alert.alert(
+        "Could not switch Claude account",
+        failure instanceof Error ? failure.message : String(failure),
+      );
     }
   }
   return {
     accounts: target && accounts.length >= 2 ? accounts : [],
     state,
+    /** The account the Assistant and Projects run on, or null before the first read. */
+    activeAccountId: state ? activePlanAccountId(state) : null,
+    /** An older owner whose Assistant still runs on another account. */
+    split: !!state && isPlanSplit(state),
     pending,
     choose,
     error,

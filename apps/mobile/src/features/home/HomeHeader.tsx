@@ -229,16 +229,16 @@ function IphoneHomeHeader(props: HomeHeaderProps) {
 
 function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUsageRing | null }) {
   const plans = useMobileClaudePlans();
-  const projectPlans = plans.accounts.map((account) => {
+  const claudePlans = plans.accounts.map((account) => {
     const details = plans.state?.accounts.find((entry) => entry.id === account.id);
     const description = details && claudePlanUsageText(details);
     return {
       type: "action" as const,
       label: account.label,
       ...(description ? { description } : {}),
-      ...(plans.state?.projects.accountId === account.id ? { state: "on" as const } : {}),
+      ...(plans.activeAccountId === account.id && !plans.split ? { state: "on" as const } : {}),
       disabled: plans.pending,
-      onPress: () => plans.choose("projects", account.id),
+      onPress: () => plans.choose(account.id),
     };
   });
   const connectionStatus = useWorkspaceConnectionStatus();
@@ -264,8 +264,9 @@ function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUs
   return (
     <NativeStackScreenOptions
       optionsVersion={[
-        projectPlans,
+        claudePlans,
         plans.state?.projects.revision,
+        plans.state?.assistant.revision,
         filterMenu.items,
         showBack,
         backTitle,
@@ -313,7 +314,7 @@ function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUs
         unstable_headerRightItems: () =>
           // The iPhone Main screen searches from its bottom pill, so its header keeps More only.
           createHomeListHeaderItems({
-            projectPlans,
+            claudePlans,
             filterIcon: hasCustomListOptions
               ? "line.3.horizontal.decrease.circle.fill"
               : "line.3.horizontal.decrease",

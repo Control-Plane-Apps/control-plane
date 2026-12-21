@@ -14,14 +14,16 @@ import {
 } from "../usage/usageMeter";
 import { UsageRings } from "../usage/UsageRings";
 import { useMeterColors, useMinuteClock, useUsageMeter } from "../usage/useUsageMeter";
+import { SettingsChevron } from "../settings/components/SettingsRow";
+import { showClaudeAccountPicker } from "./ClaudePlansSection";
 
 /**
  * Every provider account with what it has left (Phone-Accounts): a titled
  * card per provider with several accounts, then one untitled card for the
- * rest. Claude plans are switchable: tapping one moves Projects to it (the
- * Assistant keeps its own plan, chosen under Claude account in Settings > Accounts). Codex and
- * other providers' accounts are read-only until the server can select them
- * (GAPS E3), so they show no check mark and do not press.
+ * rest. Claude plans show as one row, the plan the Assistant and Projects run
+ * on; tapping it opens the picker with every plan. Codex and other
+ * providers' accounts are read-only until the server can select them
+ * (GAPS E3), so they do not press.
  *
  * Shared by the Accounts sheet and the Settings > Accounts page, which cannot
  * use the app-root overlay because the Settings form sheet covers it.
@@ -29,6 +31,7 @@ import { useMeterColors, useMinuteClock, useUsageMeter } from "../usage/useUsage
 export function AccountsList(props: {
   readonly providers: readonly MeterProvider[];
   readonly pending: boolean;
+  readonly accounts: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   readonly onChooseClaude: (accountId: string) => void;
 }) {
   const sections = accountsSections(props.providers);
@@ -60,7 +63,7 @@ export function AccountsList(props: {
                 label={row.label}
                 last={index === section.rows.length - 1}
                 disabled={props.pending}
-                onChoose={props.onChooseClaude}
+                onPick={() => showClaudeAccountPicker(props.accounts, props.onChooseClaude)}
               />
             ))}
           </View>
@@ -78,6 +81,7 @@ export function AccountsList(props: {
 export function AccountsSheet(props: {
   readonly providers: readonly MeterProvider[];
   readonly pending: boolean;
+  readonly accounts: ReadonlyArray<{ readonly id: string; readonly label: string }>;
   readonly onChooseClaude: (accountId: string) => void;
   readonly onClose: () => void;
 }) {
@@ -129,6 +133,7 @@ export function AccountsSheet(props: {
           <AccountsList
             providers={props.providers}
             pending={props.pending}
+            accounts={props.accounts}
             onChooseClaude={props.onChooseClaude}
           />
         </ScrollView>
@@ -139,8 +144,9 @@ export function AccountsSheet(props: {
 
 /**
  * The Accounts sheet with its own usage and plans: the Main screen's
- * Accounts tile opens this. Choosing a Claude plan moves Projects to it,
- * closes the sheet and shows the Undo pill (Phone-Accounts-Switched).
+ * Accounts tile opens this. Choosing a Claude plan moves the Assistant and
+ * Projects to it, closes the sheet and shows the Undo pill
+ * (Phone-Accounts-Switched).
  */
 export function UsageAccountsSheet(props: { readonly onClose: () => void }) {
   const { providers, plans } = useUsageMeter();
@@ -148,8 +154,9 @@ export function UsageAccountsSheet(props: { readonly onClose: () => void }) {
     <AccountsSheet
       providers={providers}
       pending={plans.pending}
+      accounts={plans.accounts}
       onChooseClaude={(accountId) => {
-        plans.choose("projects", accountId, true);
+        plans.choose(accountId);
         props.onClose();
       }}
       onClose={props.onClose}
@@ -163,7 +170,7 @@ function AccountRow(props: {
   readonly label: string;
   readonly last: boolean;
   readonly disabled: boolean;
-  readonly onChoose: (accountId: string) => void;
+  readonly onPick: () => void;
 }) {
   const colors = useMeterColors();
   const now = useMinuteClock();
@@ -202,11 +209,13 @@ function AccountRow(props: {
         >
           {percent}
         </Text>
-        <View className="w-[19px] items-center">
-          {switchable && account.selected ? (
-            <AppGlyph name="done" size={19} colorClassName="accent-icon" />
-          ) : null}
-        </View>
+        {switchable ? (
+          <View className="w-[19px] items-center">
+            <SettingsChevron />
+          </View>
+        ) : (
+          <View className="w-[19px]" />
+        )}
       </View>
     </>
   );
@@ -224,15 +233,13 @@ function AccountRow(props: {
   }
   return (
     <Pressable
-      accessibilityRole="radio"
+      accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityHint={account.selected ? undefined : "Projects switch to this account"}
-      accessibilityState={{ checked: account.selected, disabled: props.disabled }}
+      accessibilityHint="Choose the Claude account for the Assistant and Projects"
+      accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       className="h-[62px] flex-row items-center gap-[13px] pl-4 active:bg-subtle"
-      onPress={() => {
-        if (!account.selected && account.planAccountId) props.onChoose(account.planAccountId);
-      }}
+      onPress={props.onPick}
     >
       {content}
     </Pressable>

@@ -92,7 +92,7 @@ describe("buildUsageMeter", () => {
     expect(meterSummary(meter)).toBe("Claude 41% left, Codex 73% left, Grok 96% left");
   });
 
-  it("uses Claude plans in place of native reads and follows the Projects plan", () => {
+  it("uses Claude plans in place of native reads and follows the plan in use", () => {
     const meter = buildUsageMeter(
       [account("claudeAgent", "native", [window("session", 10)])],
       plans("work"),
@@ -110,7 +110,7 @@ describe("buildUsageMeter", () => {
     expect(suggestion?.alternative?.remaining).toBe(88);
   });
 
-  it("suggests nothing while the Projects plan still has room", () => {
+  it("suggests nothing while the plan in use still has room", () => {
     expect(claudeOutSuggestion(buildUsageMeter([], plans("personal")))).toBeNull();
   });
 
@@ -157,7 +157,7 @@ describe("pickMeterRing", () => {
     );
   });
 
-  it("reads the Projects plan and says out when it is empty", () => {
+  it("reads the plan in use and says out when it is empty", () => {
     const pick = pickMeterRing(buildUsageMeter([], plans("work")), null);
     expect(pick?.out).toBe(true);
     expect(meterRingLabel(pick)).toBe("Usage. Claude out");
@@ -169,7 +169,7 @@ describe("pickMeterRing", () => {
 });
 
 describe("accountsSections", () => {
-  it("titles multi-account providers and groups single accounts last", () => {
+  it("titles multi-account providers and shows only the Claude plan in use", () => {
     const sections = accountsSections(
       buildUsageMeter(
         [
@@ -181,13 +181,26 @@ describe("accountsSections", () => {
         plans("work"),
       ),
     );
-    expect(sections.map((section) => section.title)).toEqual(["Claude", "Codex", null]);
-    expect(sections[2]!.rows.map((row) => row.label)).toEqual(["Antigravity", "Grok"]);
-    expect(sections[0]!.rows.map((row) => row.account.selected)).toEqual([true, false]);
+    expect(sections.map((section) => section.title)).toEqual(["Codex", null]);
+    expect(sections[1]!.rows.map((row) => row.label)).toEqual([
+      "Claude Work",
+      "Antigravity",
+      "Grok",
+    ]);
+    expect(sections[1]!.rows[0]!.account).toMatchObject({ selected: true, planAccountId: "work" });
+  });
+
+  it("follows the switch: the other plan replaces the row, never joins it", () => {
+    const rows = (projects: string) =>
+      accountsSections(buildUsageMeter([], plans(projects))).flatMap((section) =>
+        section.rows.map((row) => row.label),
+      );
+    expect(rows("work")).toEqual(["Claude Work"]);
+    expect(rows("personal")).toEqual(["Claude Personal"]);
   });
 
   it("keeps Codex accounts read-only until the server can select them (E3)", () => {
-    const [, codex] = accountsSections(
+    const [codex] = accountsSections(
       buildUsageMeter(
         [
           account("codex", "c1", [window("weekly", 27)], "Work"),

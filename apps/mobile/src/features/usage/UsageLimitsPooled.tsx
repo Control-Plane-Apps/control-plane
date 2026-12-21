@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type ClaudePlanState } from "@t3tools/contracts";
 import {
   claudePlanLimitAccounts,
   collectLimitAccounts,
@@ -22,6 +22,7 @@ import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
+import { activePlanAccountId, hideInactivePlanAccounts } from "../claude-plans/mobileClaudePlans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
 import { ResetCredits } from "./UsageLimitsSection";
 import { useProviderColors } from "./usageProviders";
@@ -35,18 +36,30 @@ const DRIVER_LABEL: Partial<Record<string, string>> = {
   opencode: "OpenCode",
 };
 /**
- * One Claude card per plan when the plan owner reports two or more plans,
- * shown while the owner is among the selected environments.
+ * The Claude plan in use as its own card when the plan owner reports two or
+ * more plans, shown while the owner is among the selected environments. Plans
+ * not in use stay out of Usage; the Claude account picker still offers them.
  */
-function usePlanLimitAccounts(selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null) {
+function usePlanLimitAccounts(
+  presentations: Parameters<typeof collectLimitAccounts>[0],
+  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
+) {
   const { state } = useMobileClaudePlans();
+  return hideInactivePlanAccounts(
+    collectLimitAccounts(presentations, planLimitAccounts(state, selectedEnvironmentIds)),
+    state,
+  );
+}
+
+function planLimitAccounts(
+  state: ClaudePlanState | null,
+  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
+) {
   if (!state) return [];
   if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(state.ownerEnvironmentId))
     return [];
-  return claudePlanLimitAccounts(state, {
-    projects: state.projects.accountId,
-    assistant: state.assistant.accountId,
-  });
+  const active = activePlanAccountId(state);
+  return claudePlanLimitAccounts(state, { projects: active, assistant: active });
 }
 
 const PACE_LABEL = { ahead: "Ahead of pace", on: "On pace", under: "Under pace" } as const;
@@ -230,8 +243,7 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const planAccounts = usePlanLimitAccounts(selectedEnvironmentIds);
-  const pools = collectLimitPools(collectLimitAccounts(selected, planAccounts), now);
+  const pools = collectLimitPools(usePlanLimitAccounts(selected, selectedEnvironmentIds), now);
   const notices = collectLimitNotices(selected);
   const colors = useProviderColors();
   return (
@@ -251,14 +263,6 @@ export function UsageLimitsSection({
               {DRIVER_LABEL[pool.driver] ?? pool.driver}
               {pool.planGroup ? ` · ${pool.planGroup.label}` : ""}
             </Text>
-            {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
-              <Text numberOfLines={1} className="ms-auto text-xs text-foreground-muted">
-                Used by{" "}
-                {pool.planGroup.inUse
-                  .map((role) => (role === "projects" ? "Projects" : "Assistant"))
-                  .join(" and ")}
-              </Text>
-            ) : null}
           </View>
           {pool.driver === "antigravity" && pool.windows.length === 0 ? (
             <Text className="px-1 text-xs text-foreground-muted">No Gemini limits reported.</Text>
@@ -329,8 +333,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
     selectedIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
-  const planAccounts = usePlanLimitAccounts(selectedIds);
-  const accounts = collectLimitAccounts(selected, planAccounts);
+  const accounts = usePlanLimitAccounts(selected, selectedIds);
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const pool = collectLimitPools(accounts, now)
     .find((candidate) => candidate.accounts.some((entry) => entry.key === accountKey))
