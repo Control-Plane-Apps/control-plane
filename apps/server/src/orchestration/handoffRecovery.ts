@@ -10,7 +10,11 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { assignmentEvidence } from "./assignmentReceipts.ts";
-import { agentCreateIds } from "./agentProtocol.ts";
+import {
+  recoveryPrefix as resumePrefix,
+  stoppedNoticePrefix,
+} from "./Services/OrchestrationEngine.ts";
+import { agentCreateIds, agentPushId } from "./agentProtocol.ts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 export type Handoff = {
@@ -240,6 +244,34 @@ export function recoveryWake(row: Handoff, now: number, minutes: number) {
   ].join(" ");
   return { id, text };
 }
+
+// An empty provider interruption already has an owner notification. A second
+// review would supersede that delivery before the guarded five-minute claim.
+// Leave the gap before completion writes the notice private too. A delivered
+// result without the engine's proof still follows the normal review path.
+export const pendingInterruption = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  row: Handoff,
+) {
+  if (
+    row.machine ||
+    row.completed ||
+    (row.state !== "accepted" && row.state !== "working") ||
+    (row.reason !== "Owner turn failed" && row.reason !== "Owner turn ended without verification")
+  )
+    return false;
+  const push = agentPushId(row.target, row.request);
+  const [pending] = yield* sql`SELECT 1 FROM projection_turns t
+    WHERE t.thread_id=${row.target} AND t.row_id=(SELECT max(row_id) FROM projection_turns WHERE thread_id=${row.target})
+      AND ((t.pending_message_id=${resumePrefix + row.request} AND t.state IN ('pending','running'))
+        OR (t.pending_message_id=${row.request} AND t.state='interrupted'
+          AND t.turn_id IS NOT NULL AND t.assistant_message_id IS NULL
+          AND (NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id=${push})
+            OR EXISTS (SELECT 1 FROM orchestration_command_receipts proof
+              WHERE proof.command_id=${stoppedNoticePrefix + push} || ':' || t.turn_id
+                AND proof.aggregate_id=t.thread_id AND proof.status='accepted'))))`;
+  return !!pending;
+});
 
 export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): ProjectStatus {
   if (

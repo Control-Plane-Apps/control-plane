@@ -1,4 +1,4 @@
-import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
+import { currentHandoffs, pendingInterruption, recoveryWake } from "./handoffRecovery.ts";
 import { makeStatusOwnership } from "./statusOwnership.ts";
 /**
  * Handles a Status decision's deadline once it passes without a reply.
@@ -538,7 +538,7 @@ export const make = Effect.gen(function* () {
 
     for (const row of handoffs) {
       const wake = recoveryWake(row, nowMs, stallMinutes);
-      if (!wake || nudged.has(wake.id)) continue;
+      if (!wake || nudged.has(wake.id) || (yield* pendingInterruption(sql, row))) continue;
       const entry = {
         projectId: row.project,
         coordinatorThreadId: row.coordinator,
