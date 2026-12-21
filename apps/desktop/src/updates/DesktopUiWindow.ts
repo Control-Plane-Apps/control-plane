@@ -46,6 +46,7 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
     let connected = false;
     let waiting = false;
     let trialState: "pending" | "recovering" | undefined;
+    let trialDeadline = 0;
     let probe: string | undefined;
     let cancelTrial = none;
     let cancelTimer = none;
@@ -53,7 +54,15 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
     let loaded = false;
 
     function challengeBridge() {
-      if (!evidence || !loaded || !rendered || !connected || !ticket || contents.isDestroyed())
+      if (
+        trialState ||
+        !evidence ||
+        !loaded ||
+        !rendered ||
+        !connected ||
+        !ticket ||
+        contents.isDestroyed()
+      )
         return;
       if (active && !served.has(ticket)) return;
       cancelEvidence();
@@ -185,11 +194,13 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
       // Only an explicit activation starts this deadline. An outage can also
       // affect the fallback, so never repeat the switch or quarantine on time alone.
       trialState = "pending";
+      trialDeadline = performance.now() + TRIAL_LIMIT_MS;
       cancelTrial = after(TRIAL_LIMIT_MS, () => {
         if (rendered) {
           // A mounted window may have new drafts or sends. Let it checkpoint
           // safely before switching back. Polling retries a missed signal.
           trialState = "recovering";
+          connected = false;
           monitorResponsiveness();
           try {
             if (!contents.isDestroyed()) contents.send(UI_STAGED);
@@ -249,13 +260,38 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
           endWait();
           rendered = true;
         }
+        // A receipt may be dispatched ahead of an already due timeout.
+        // Keep the responsiveness probe above alive during safe recovery.
+        if (
+          trialState === "recovering" ||
+          (trialState === "pending" && performance.now() >= trialDeadline)
+        )
+          return;
         if (phase === "connected") connected = true;
         if (rendered && connected) {
           endWait();
-          cancelTrial();
-          trialState = undefined;
-          if (active && active !== evidence?.validation)
-            void loader.healthy(active).catch(() => undefined);
+          if (active && trialState === "pending") {
+            const expected = ticket;
+            const trial = active;
+            void loader
+              .healthy(trial, () => {
+                if (
+                  ticket !== expected ||
+                  trialState !== "pending" ||
+                  performance.now() >= trialDeadline ||
+                  !loader.eligible(trial)
+                )
+                  return false;
+                cancelTrial();
+                trialState = undefined;
+                return true;
+              })
+              .then(() => {
+                if (ticket === expected) challengeBridge();
+              })
+              .catch(() => undefined);
+            return;
+          }
           challengeBridge();
         }
       },

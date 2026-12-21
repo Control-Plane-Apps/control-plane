@@ -356,6 +356,13 @@ describe("signed UI selection", () => {
           yield* awaitP(vi.advanceTimersByTimeAsync(1));
           const recovery = yield* awaitP(window.check());
           expect(recovery).toEqual({ recover: trial.searchParams.get("__uiTicket") });
+          // Authentication can finish while drafts still block the recovery checkpoint.
+          window.receipt("connected");
+          yield* awaitP(loader.drain());
+          expect((yield* open()).current()).toBe(previous);
+          yield* awaitP(vi.advanceTimersByTimeAsync(45_000));
+          expect(window.send).toHaveBeenCalledWith(UI_PROBE, expect.any(String));
+          expect(yield* awaitP(window.check())).toEqual(recovery);
           expect(window.activate({ recover: "stale" })).toBe(false);
           expect(window.activate(recovery)).toBe(true);
           expect(window.url().hash).toBe("#/env/second");
@@ -376,6 +383,37 @@ describe("signed UI selection", () => {
         }),
       ),
   );
+  for (const race of ["receipt", "queued promotion"] as const) {
+    it.effect("rejects a " + race + " at the deadline before the timeout runs", () =>
+      withFiles(
+        Effect.gen(function* () {
+          const { open, stage } = yield* fixture();
+          const loader = yield* open();
+          vi.useFakeTimers();
+          const window = createWindow(createUiWindows(loader));
+          const candidate = yield* stage(1);
+          expect(window.activate(yield* awaitP(window.check()))).toBe(true);
+          window.receipt("rendered");
+          const ticket = window.url().searchParams.get("__uiTicket");
+          yield* awaitP(vi.advanceTimersByTimeAsync(149_999));
+          if (race === "queued promotion") window.receipt("connected");
+          // Move the monotonic clock ahead before the event loop runs timers or promises.
+          const clock = vi.spyOn(performance, "now").mockReturnValue(150_000);
+          try {
+            if (race === "receipt") window.receipt("connected");
+            yield* awaitP(loader.drain());
+            expect((yield* open()).current()).toBeNull();
+          } finally {
+            clock.mockRestore();
+          }
+          yield* awaitP(vi.advanceTimersByTimeAsync(1));
+          expect(yield* awaitP(window.check())).toEqual({ recover: ticket });
+          expect((yield* awaitP(loader.candidate()))?.revision).toBe(candidate.revision);
+          window.close();
+        }),
+      ),
+    );
+  }
   it.effect(
     "recovers a frozen renderer after the verification deadline only when its probe fails",
     () =>
