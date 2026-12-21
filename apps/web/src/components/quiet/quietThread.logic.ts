@@ -7,6 +7,8 @@ import {
   quietLine,
   quietFold,
   quietIntervals,
+  quietRevisionText,
+  quietVersions,
 } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
@@ -30,7 +32,7 @@ export function quietTimeline(
   assistant = false,
 ) {
   const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
-  if (!state) return { messages, work, hidden, automated, tail: [], lastSend: undefined };
+  if (!state) return { messages, work, hidden, automated };
   const normal = work.filter(
     (e) =>
       !e.turnId ||
@@ -43,8 +45,6 @@ export function quietTimeline(
       work: normal,
       hidden: [],
       automated,
-      tail: [],
-      lastSend: undefined,
     };
 
   // Provider commands already carry their own lifecycle and call identity. Never
@@ -107,38 +107,95 @@ export function quietTimeline(
   ]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(-200);
-  const { before, tail, lastSend } = quietIntervals(
+  const { before, tail } = quietIntervals(
     visible,
     rows,
     (e) => e.toolLifecycleStatus === "inProgress",
   );
-  const folded: WorkLogEntry[] = [];
-  for (const [id, entries] of before) {
+  const fold = (id: string, entries: readonly WorkLogEntry[], active: boolean): WorkLogEntry => {
     const events = state.activity.filter(
       (e) =>
         e.action !== "Direct steer" &&
         e.at >= entries[0]!.createdAt &&
         e.at <= entries.at(-1)!.createdAt,
     );
-    folded.push({
-      id: "quiet:before:" + id,
+    return {
+      id,
       createdAt: entries[0]!.createdAt,
       turnId: null,
       tone: "tool",
-      label: events.length ? quietFold(events) : "Coordinated work",
-      quietReceipt: { entries },
+      label:
+        active && state.activeCount > 0
+          ? "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents")
+          : events.length
+            ? quietFold(events)
+            : "Coordinated work",
+      quietReceipt: { entries, active },
+    };
+  };
+  const inline: WorkLogEntry[] = [];
+  for (const [id, entries] of before) inline.push(fold("quiet:before:" + id, entries, false));
+  // Work since the last direct message sits inline too, never in a footer above the composer.
+  const active = state.activeCount > 0 || tail.some((e) => e.toolLifecycleStatus === "inProgress");
+  if (tail.length) inline.push(fold("quiet:tail", tail, active));
+  else if (state.activeCount > 0)
+    inline.push({
+      id: "quiet:tail",
+      createdAt: state.updatedAt,
+      turnId: null,
+      tone: "tool",
+      label: quietLine({ ...state, items: [], decisions: [] })?.text ?? "Coordinating work",
+      quietReceipt: { entries: [], active: true },
     });
-  }
+  inline.push(...quietUpdates(state));
   return {
     messages: visible,
-    work: folded.length
-      ? [...normal, ...folded].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      : normal,
+    work: [...normal, ...inline].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
     hidden,
     automated,
-    tail,
-    lastSend,
   };
+}
+
+/**
+ * Each coordinator update becomes one row at the time it was published, so
+ * reading history never needs a footer. Unchanged repeats are skipped.
+ */
+export function quietUpdates(state: QuietThreadState): WorkLogEntry[] {
+  const versions = quietVersions(state);
+  const rows: WorkLogEntry[] = [];
+  let previous: string | undefined;
+  versions.forEach((version, index) => {
+    const latest = index === versions.length - 1;
+    const line = quietLine(
+      {
+        ...state,
+        ...version,
+        activeCount: 0,
+        readRevision: version.revision - 1,
+        history: versions.slice(0, index),
+      },
+      false,
+      Date.parse(version.updatedAt),
+    );
+    if (!line) return;
+    const detail = [
+      ...version.decisions.map((d) => d.question + "\n" + d.recommendation),
+      ...version.items.filter((i) => !i.id.startsWith("handoff:")).map((i) => quietRevisionText(i)),
+    ].join("\n\n");
+    const key = line.visibleText + "\n" + detail;
+    if (key === previous) return;
+    previous = key;
+    rows.push({
+      id: "quiet:update:" + version.revision,
+      createdAt: version.updatedAt,
+      turnId: null,
+      tone: "tool",
+      label: line.visibleText,
+      ...(detail && detail !== line.visibleText ? { detail } : {}),
+      quietReceipt: latest && state.decisions.length ? { decisions: state.decisions } : {},
+    });
+  });
+  return rows;
 }
 
 export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target: QuietDecision) {

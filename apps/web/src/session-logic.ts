@@ -8,7 +8,7 @@ import {
   requestKindFromRequestType,
   type PendingApproval,
 } from "@t3tools/client-runtime/pending-requests";
-import { UserInputAttachmentAnswerPayload } from "@t3tools/contracts";
+import { UserInputAttachmentAnswerPayload, type QuietDecision } from "@t3tools/contracts";
 import { foldUserInputActivities } from "@t3tools/client-runtime/work-log/user-input";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -65,7 +65,14 @@ export {
 } from "@t3tools/client-runtime/work-log/presentation";
 
 export interface WorkLogEntry {
-  quietReceipt?: { threadId?: string; entries?: readonly WorkLogEntry[] };
+  quietReceipt?: {
+    threadId?: string;
+    entries?: readonly WorkLogEntry[];
+    /** Coordinating work that is still running. */
+    active?: boolean;
+    /** Open decisions in the current quiet update, answered from the Status panel. */
+    decisions?: readonly QuietDecision[];
+  };
   questionAnswer?: UserInputAttachmentAnswerPayload;
   id: string;
   createdAt: string;

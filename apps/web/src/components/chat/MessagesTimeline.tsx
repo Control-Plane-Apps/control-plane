@@ -25,6 +25,7 @@ import {
   parseStatusReply,
   statusReplyDisplayTitle,
   type AssistantCitation,
+  type QuietDecision,
   type QuietThreadState,
   type EnvironmentId,
   MessageId,
@@ -351,6 +352,9 @@ interface TimelineRowSharedState {
   onRemoveQueuedMessage: (id: string) => void;
   /** Set in a Project's threads, for its coordinator and agent handoff rows. */
   assistantTimeline: AssistantTimeline | null;
+  onAnswerQuietDecision:
+    | ((decision: QuietDecision, order: readonly QuietDecision[]) => void)
+    | null;
   /** Starts a quote reply in the composer; null where the composer cannot take one. */
   onReplyToMessage: ((request: QuoteReplyRequest) => void) | null;
   replyShortcutLabel: string | null;
@@ -531,6 +535,10 @@ interface MessagesTimelineProps {
   hideEmptyPlaceholder?: boolean;
   emptyPlaceholder?: ReactNode;
   quietFooter?: ReactNode;
+  /** Opens a quiet coordinator decision in the Status panel. */
+  onAnswerQuietDecision?:
+    | ((decision: QuietDecision, order: readonly QuietDecision[]) => void)
+    | null;
   topFadeEnabled?: boolean;
   /** A 32px gap above the first row (the Assistant), instead of 12 to 16px. */
   roomyTop?: boolean;
@@ -605,6 +613,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   retryQuietAnswer,
   answerReceipts,
   quietFooter,
+  onAnswerQuietDecision = null,
   topFadeEnabled = false,
   roomyTop = false,
   loadEarlier = null,
@@ -1218,6 +1227,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
       assistantTimeline,
+      onAnswerQuietDecision,
       onReplyToMessage,
       replyShortcutLabel,
       jumpToMessage,
@@ -1262,6 +1272,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
       assistantTimeline,
+      onAnswerQuietDecision,
       onReplyToMessage,
       replyShortcutLabel,
       jumpToMessage,
@@ -4835,21 +4846,48 @@ export function QuietRows({ entries }: { entries: readonly TimelineWorkEntry[] }
   );
 }
 function FoldedQuietRows({ entry }: { entry: TimelineWorkEntry }) {
+  const { timestampFormat } = use(TimelineRowCtx);
   const [open, setOpen] = useState(false);
+  const entries = entry.quietReceipt!.entries!;
+  const active = entry.quietReceipt!.active === true;
+  const canExpand = entries.length > 0;
+  // Same row anatomy as a command: icon column, label, time, chevron.
   return (
-    <>
+    <div className={cn("flex flex-col", open && "mb-1")}>
       <button
         type="button"
-        className="flex items-center gap-2 text-sm text-(--text-3)"
-        aria-expanded={open}
+        disabled={!canExpand}
+        aria-expanded={canExpand ? open : undefined}
         onClick={() => setOpen(!open)}
+        className="group/timeline-row relative flex min-h-6 w-full items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left text-sm leading-relaxed transition-colors enabled:cursor-pointer enabled:hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
-        <AgentMessagesIcon aria-hidden className="size-4 shrink-0" />
-        {entry.label}
-        <ChevronRightIcon aria-hidden className={open ? "size-3 rotate-90" : "size-3"} />
+        <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
+          <AgentMessagesIcon aria-hidden className="size-4 shrink-0" />
+        </span>
+        <span
+          ref={active ? observeVisibleAnimation : undefined}
+          className={cn("min-w-0 flex-1 truncate text-secondary-label", active && "text-shimmer")}
+        >
+          {entry.label}
+        </span>
+        <TimelineRowTimestamp createdAt={entry.createdAt} timestampFormat={timestampFormat} />
+        <span
+          className={cn(
+            "flex size-4 shrink-0 items-center justify-center",
+            !canExpand && "invisible",
+          )}
+          aria-hidden
+        >
+          <ChevronRightIcon
+            className={cn(
+              "size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200",
+              open && "rotate-90",
+            )}
+          />
+        </span>
       </button>
-      {open && <QuietRows entries={entry.quietReceipt!.entries!} />}
-    </>
+      {open && <QuietRows entries={entries} />}
+    </div>
   );
 }
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
@@ -5043,8 +5081,10 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   onToggleEntry?: ((collapsed: boolean) => void) | undefined;
 }) {
   const { workEntry, workspaceRoot, isExpandedToolGroupEntry, displayLabel } = props;
-  const { threadRef, onImageExpand, timestampFormat, assistantTimeline } = use(TimelineRowCtx);
+  const { threadRef, onImageExpand, timestampFormat, assistantTimeline, onAnswerQuietDecision } =
+    use(TimelineRowCtx);
   const groupView = use(WorkGroupViewCtx);
+  const quietDecisions = workEntry.quietReceipt?.decisions;
   // In a Project, "Messaged <Agent>" opens the thread it reached.
   const handoffThreadId = useMemo(
     () =>
@@ -5246,6 +5286,19 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           !showDestructiveRowStyle &&
           !toolIconAcceptsTint(entryToolIcon) ? (
             <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
+          ) : null}
+          {quietDecisions?.[0] && onAnswerQuietDecision ? (
+            <button
+              type="button"
+              className="shrink-0 cursor-pointer text-[13px] font-medium hover:underline"
+              onClick={(event) => {
+                event.stopPropagation();
+                onAnswerQuietDecision(quietDecisions[0]!, quietDecisions);
+              }}
+              onKeyDown={stopRowToggle}
+            >
+              Answer
+            </button>
           ) : null}
           <TimelineRowTimestamp createdAt={workEntry.createdAt} timestampFormat={timestampFormat} />
           <span

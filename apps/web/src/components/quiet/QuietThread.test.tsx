@@ -1,5 +1,4 @@
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "./AnswerReceipt";
-import { quietTimeline } from "./quietThread.logic";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -112,46 +111,6 @@ it("retains the draft revision across an update, then releases it for the next d
   await act(() => renderer.update(<Draft revision={2} editing={false} />));
   expect(captured).toBe(2);
 });
-it("keeps decisions reachable and does not collapse an expanded rollup on routine updates", async () => {
-  const decisions = [first, second, choice("three"), choice("four")];
-  const view = (activeCount: number) => (
-    <QuietThread
-      state={{ ...state, decisions, activeCount }}
-      conversation={false}
-      openDecision={() => {}}
-    />
-  );
-  await act(() => {
-    renderer = create(view(3));
-  });
-  expect(renderer.root.findAllByType("li")).toHaveLength(3);
-  await act(() => renderer.root.findAllByType("button").at(-1)?.props.onClick());
-  await act(() => renderer.update(view(4)));
-  expect(renderer.root.findAllByType("li")).toHaveLength(4);
-  expect(renderer.root.findAllByType("article")).toHaveLength(1);
-});
-it("keeps routine progress compact while typing, and prioritizes a hold on the line", async () => {
-  const view = (kind: string) => (
-    <QuietThread
-      state={{
-        ...state,
-        decisions: [],
-        items: [
-          { id: "x", projectId: "p", statusId: "release", updatedAt: at, text: "Release", kind },
-        ],
-      }}
-      conversation
-      openDecision={() => {}}
-    />
-  );
-  await act(() => {
-    renderer = create(view("in-progress"));
-  });
-  expect(renderer.root.findAllByType("article")).toHaveLength(0);
-  await act(() => renderer.update(view("hold")));
-  expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Release");
-});
-
 it("keeps waiting-only Assistant threads silent and never renders raw Assistant activity", async () => {
   const view = (kind: string) => (
     <QuietThread
@@ -163,7 +122,6 @@ it("keeps waiting-only Assistant threads silent and never renders raw Assistant 
         ],
         items: [{ id: "i", projectId: "p", statusId: "s", updatedAt: at, text: "Review", kind }],
       }}
-      conversation
       projectName={() => "Project"}
       openDecision={() => {}}
     />
@@ -179,99 +137,12 @@ it("keeps waiting-only Assistant threads silent and never renders raw Assistant 
   expect(renderer.root.findByProps({ role: "region" })).toBeDefined();
 });
 
-it("distinguishes coordinator revisions and keeps only history when the Assistant stop clears", async () => {
-  const item = {
-    id: "i",
-    projectId: "p",
-    statusId: "s",
-    updatedAt: at,
-    text: "Review",
-    kind: "risk",
-  };
-  const prior = { revision: 1, updatedAt: at, items: [item], decisions: [] };
-  const view = (assistant: boolean) => (
-    <QuietThread
-      state={{
-        ...state,
-        decisions: [],
-        revision: 2,
-        history: [prior],
-        items: [{ ...item, kind: assistant ? "waiting" : "hold" }],
-      }}
-      conversation
-      {...(assistant ? { projectName: () => "Site" } : {})}
-      openDecision={() => {}}
-    />
-  );
-  await act(() => {
-    renderer = create(view(false));
-  });
-  expect(JSON.stringify(renderer.toJSON())).toContain("Hold · Review");
-  await act(() => renderer.root.findAllByType("button")[0]!.props.onClick());
-  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
-  expect(JSON.stringify(renderer.toJSON())).toContain("Risk · Review");
-  await act(() => renderer.update(view(true)));
-  expect(renderer.toJSON()).toBeNull();
-});
-
-it("keeps an older page selected on an incoming update and excludes later activity", async () => {
-  const revision = (revision: number) => ({
-    revision,
-    updatedAt: "2026-12-19T21:0" + revision + ":00Z",
-    items: [
-      {
-        id: "id",
-        kind: "done",
-        text: "body" + revision,
-        projectId: "p",
-        statusId: "s",
-        updatedAt: at,
-      },
-    ],
-    decisions: [],
-  });
-  const view = (n: number) => {
-    const value = {
-      ...state,
-      ...revision(n),
-      history: Array.from({ length: n - 1 }, (_, i) => revision(i + 1)),
-      activity: Array.from({ length: n }, (_, i) => ({
-        id: String(i),
-        source: "Agent",
-        action: "Result" + (i + 1),
-        at: revision(i + 1).updatedAt,
-      })),
-    };
-    return (
-      <QuietThread
-        state={value}
-        conversation={false}
-        timeline={quietTimeline(value, [], [])}
-        openDecision={() => {}}
-        renderRows={(rows) => rows.map((r) => r.label).join(" ")}
-      />
-    );
-  };
-  await act(() => {
-    renderer = create(view(4));
-  });
-  await act(() => renderer.root.findAllByType("button")[0]!.props.onClick());
-  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
-  await act(() => renderer.update(view(5)));
-  const output = JSON.stringify(renderer.toJSON());
-  expect(output).toContain("body3");
-  expect(output).toContain("Result3");
-  expect(output).not.toContain("Result4");
-  expect(output).not.toContain("Result5");
-});
-
-it.each([true, false])(
+it.each([true])(
   "moves the unread dot off the line while scrolled up (Assistant %s)",
   async (assistant) => {
     const view = (scrollCaretVisible: boolean) => (
       <QuietThread
         state={state}
-        conversation
         scrollCaretVisible={scrollCaretVisible}
         {...(assistant ? { projectName: () => "Site" } : {})}
         openDecision={() => {}}
@@ -327,7 +198,7 @@ it("shows only project stops and decisions through the Assistant pager", async (
   };
   await act(() => {
     renderer = create(
-      <QuietThread state={data} projectName={() => "Atlas"} conversation openDecision={() => {}} />,
+      <QuietThread state={data} projectName={() => "Atlas"} openDecision={() => {}} />,
     );
   });
   const trigger = renderer.root.findByType("button");
