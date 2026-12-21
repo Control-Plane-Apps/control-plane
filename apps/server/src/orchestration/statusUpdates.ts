@@ -22,6 +22,10 @@ export const projectStatusUpdate = Effect.fnUntraced(function* (
 ) {
   const { projectId, statusId, update, status } = payload;
   if (!status) {
+    yield* sql`DELETE FROM projection_status_latest WHERE project_id=${projectId}
+      AND status_id=${statusId} AND sequence <= ${sequence}`.pipe(
+      Effect.mapError(toPersistenceSqlError("removeLatestStatusUpdate")),
+    );
     yield* sql`DELETE FROM projection_status_updates WHERE project_id=${projectId}
       AND status_id=${statusId} AND sequence <= ${sequence}`.pipe(
       Effect.mapError(toPersistenceSqlError("removeStatusUpdates")),
@@ -31,6 +35,15 @@ export const projectStatusUpdate = Effect.fnUntraced(function* (
   if (!update) return;
   const cutoff = yield* pruneStatusUpdates(sql);
   const at = Date.parse(update.at);
+  // Replaying an older event must never replace a later update. A stage-only
+  // event (including completion) leaves the last attributed text in place.
+  yield* sql`INSERT INTO projection_status_latest(project_id,status_id,sequence,at_ms,actor,text)
+    VALUES (${projectId},${statusId},${sequence},${at},${update.actor},${update.text})
+    ON CONFLICT(project_id,status_id) DO UPDATE SET
+      sequence=excluded.sequence, at_ms=excluded.at_ms, actor=excluded.actor, text=excluded.text
+    WHERE excluded.sequence > projection_status_latest.sequence`.pipe(
+    Effect.mapError(toPersistenceSqlError("projectLatestStatusUpdate")),
+  );
   if (at <= cutoff) return;
   yield* sql`INSERT INTO projection_status_updates(sequence,project_id,status_id,at_ms,actor,text)
     VALUES (${sequence},${projectId},${statusId},${at},${update.actor},${update.text})
@@ -45,6 +58,8 @@ export const readStatusUpdates = Effect.fnUntraced(function* (
 ) {
   const cutoff = yield* pruneStatusUpdates(sql);
   const limit = Math.min(50, Math.max(1, Math.trunc(input.limit ?? 10)));
+  // The first page includes the current update once. Only the current update
+  // can outlive the window, and it never appears on a continuation page.
   const rows = yield* sql<{
     sequence: number;
     at_ms: number;
@@ -54,6 +69,10 @@ export const readStatusUpdates = Effect.fnUntraced(function* (
     SELECT sequence,at_ms,actor,text FROM projection_status_updates
     WHERE project_id=${input.projectId} AND status_id=${input.statusId}
       AND sequence < ${input.before ?? Number.MAX_SAFE_INTEGER} AND at_ms > ${cutoff}
+    UNION ALL
+    SELECT sequence,at_ms,actor,text FROM projection_status_latest
+    WHERE project_id=${input.projectId} AND status_id=${input.statusId}
+      AND ${input.before === undefined ? 1 : 0} = 1 AND at_ms <= ${cutoff}
     ORDER BY sequence DESC LIMIT ${limit + 1}`.pipe(
     Effect.mapError(toPersistenceSqlError("readStatusUpdates")),
   );
