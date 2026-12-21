@@ -1,4 +1,4 @@
-import type { QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import type { ProjectStatus, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
 
 export interface AgentPlanStep {
   readonly step: string;
@@ -14,6 +14,7 @@ export interface AgentProgressRow {
   readonly lastError: string | null;
   readonly pendingInput: number;
   readonly turnState: string | null;
+  readonly requestId?: string | null;
   readonly turnAt: string | null;
   readonly plan: readonly AgentPlanStep[] | null;
   readonly planAt: string | null;
@@ -29,8 +30,7 @@ export const AGENT_ITEM_PREFIX = "agent:";
 // of finished agents. A live item already shown keeps updating while it lives;
 // finishes and failures leave once stale, so settled agents never pile up.
 const FRESH_MS = 15 * 60_000;
-const LIVE_KINDS = new Set(["needs-input", "progress"]);
-const TERMINAL_KINDS = new Set(["failed"]);
+
 const ACTIVE_PHASES = new Set(["starting", "running", "waiting_for_approval", "waiting_for_input"]);
 
 /**
@@ -122,6 +122,7 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
   let latest = now - 5 * 60_000;
   let observedAt = row.updatedAt;
   let description: string | undefined;
+  let child: string | undefined;
   for (const source of [...children, row]) {
     if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
     if (source !== row && source.session !== "running") continue;
@@ -139,25 +140,26 @@ function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[]
     if (!label) continue;
     latest = at;
     observedAt = source.planAt;
+    child = source !== row ? source.threadId : undefined;
     description = active ? label : "Next: " + label;
   }
-  return description ? { text: description, at: observedAt } : undefined;
+  return description ? { text: description, at: observedAt, child } : undefined;
 }
 
-/**
- * Derive coordinator progress rows from child agent state. A row exists only
- * for something worth saying: input needed, a failure, a named next step, or plan
- * progress while running. Identical state yields identical rows, so the quiet
- * engine's value comparison suppresses empty or replayed updates. Live rows
- * (input needed, progress, a manager still waiting on workers) come before
- * failures.
- */
+/** Publish only current plan evidence with a named next step. */
 export function agentProgress(
   rows: readonly AgentProgressRow[],
   shown: ReadonlySet<string>,
   now: number,
+  statuses: readonly ProjectStatus[] = [],
 ): QuietSummaryItem[] {
   const items: QuietSummaryItem[] = [];
+  const streams = new Map<string, string>();
+  for (const status of statuses) {
+    if (status.dismissedAt || status.scheduleId || status.kind === "done") continue;
+    for (const id of status.agents ?? []) streams.set(id, status.id);
+  }
+  const summarized = new Set<string>();
   const children = new Map<string, AgentProgressRow[]>();
   for (const row of rows) {
     if (!row.coordinator) continue;
@@ -171,21 +173,13 @@ export function agentProgress(
     let kind: string;
     let text: string;
     let at: string;
-    if (row.pendingInput > 0) {
-      kind = "needs-input";
-      text = "An agent needs input. Review the pending request";
-      at = row.updatedAt;
-    } else if (row.session === "error" || row.turnState === "error") {
-      kind = "failed";
-      const error = row.lastError?.trim().split("\n", 1)[0];
-      const reason = error && publicPhrase(error);
-      text = reason
-        ? "Run failed: " + reason
-        : "The run failed. Check the provider error before retrying";
-      at = row.turnAt ?? row.updatedAt;
-    } else if (row.turnState === "completed" && !running) {
+    // Provider errors and input counts carry neither a verified next action
+    // nor a safe description. Keep them private until the owner reports one.
+    if (row.pendingInput || row.session === "error" || row.turnState === "error") continue;
+    if (row.turnState === "completed" && !running) {
       const report = reportLine(row, children.get(row.threadId) ?? [], now);
       if (!report) continue;
+      if (report.child) summarized.add(AGENT_ITEM_PREFIX + report.child);
       kind = "reported";
       text = report.text;
       at = report.at;
@@ -206,19 +200,19 @@ export function agentProgress(
     const time = Date.parse(at);
     if (!Number.isFinite(time) || time > now) continue;
     const fresh = now - time < FRESH_MS;
-    if (!fresh && !(LIVE_KINDS.has(kind) && shown.has(id))) continue;
+    if (!fresh && !(kind === "progress" && shown.has(id))) continue;
     items.push({
       id,
       projectId: row.projectId,
-      statusId: id,
+      statusId:
+        streams.get(row.threadId) ?? (row.coordinator && streams.get(row.coordinator)) ?? id,
       kind,
       ...(kind === "reported" && row.workers ? { workerCount: row.workers } : {}),
       text,
       updatedAt: at,
     });
   }
-  // Stable sort keeps the input order within each group.
-  return items.sort(
-    (a, b) => Number(TERMINAL_KINDS.has(a.kind)) - Number(TERMINAL_KINDS.has(b.kind)),
-  );
+  // A completed manager may be quoting its running child's exact next
+  // step. Retain a single source even if the two rows arrived out of order.
+  return items.filter((item) => !summarized.has(item.id));
 }

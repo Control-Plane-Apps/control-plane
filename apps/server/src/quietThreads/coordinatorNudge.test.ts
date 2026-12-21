@@ -135,6 +135,15 @@ describe("nudgeDue", () => {
     expect(nudgeDue({ ...idle, lastUpdateAt: later - NUDGE_INTERVAL_MS }, t0, later)).toBe(true);
   });
 
+  it("does not let another assignment’s update postpone the five-minute check", () => {
+    const now = t0 + 300_000;
+    const recent = { ...idle, lastUpdateAt: now - 1, lastNudgeAt: now - 2 };
+    expect(nudgeDue(recent, t0, now)).toBe(false);
+    expect(nudgeDue(recent, t0, now, true)).toBe(true);
+    expect(nudgeDue({ ...recent, queued: true }, t0, now, true)).toBe(false);
+    expect(nudgeDue({ ...recent, activeTurn: true }, t0, now, true)).toBe(false);
+  });
+
   it("skips a busy, queued, stopped, waiting or snoozed coordinator", () => {
     const at = t0 + 5 * NUDGE_INTERVAL_MS;
     for (const state of [
@@ -149,15 +158,28 @@ describe("nudgeDue", () => {
       expect(nudgeDue(state, t0, at)).toBe(false);
   });
 
-  it("allows one delayed recheck per observation across restarts", () => {
+  it("bounds repeated checks without exhausting unchanged evidence across restarts", () => {
     const first = nextInvestigation("c", "key", [], t0)!;
     expect(isNudgeMessageId(first)).toBe(true);
     const seen = [{ id: first, at: "1970-01-01T00:20:00.000Z" }];
-    expect(nextInvestigation("c", "key", seen, t0 + 179999)).toBeUndefined();
-    const second = nextInvestigation("c", "key", seen, t0 + 180000)!;
+    expect(nextInvestigation("c", "key", seen, t0 + NUDGE_INTERVAL_MS - 1)).toBeUndefined();
+    const second = nextInvestigation("c", "key", seen, t0 + NUDGE_INTERVAL_MS)!;
     expect(second).not.toBe(first);
-    seen.push({ id: second, at: "1970-01-01T00:23:00.000Z" });
-    expect(nextInvestigation("c", "key", seen, t0 + 86400000)).toBeUndefined();
+    seen.push({ id: second, at: "1970-01-01T00:22:00.000Z" });
+    expect(nextInvestigation("c", "key", seen, t0 + 2 * NUDGE_INTERVAL_MS - 1)).toBeUndefined();
+    expect(nextInvestigation("c", "key", seen, t0 + 2 * NUDGE_INTERVAL_MS)).not.toBe(second);
     expect(nextInvestigation("c", "new", seen, t0 + 86400000)).toBeDefined();
   });
+});
+
+it("investigates at minute five despite a private check at three and reply at four", () => {
+  const min = 60_000;
+  const current = { ...idle, lastNudgeAt: 3 * min, lastUpdateAt: 4 * min };
+  const id = nextInvestigation("c", "overdue", [], 5 * min)!;
+  expect(nudgeDue(current, 0, 5 * min, true)).toBe(true);
+  const persisted = [{ id, at: "1970-01-01T00:05:00.000Z" }];
+  expect(nextInvestigation("c", "overdue", persisted, 6 * min)).toBeUndefined();
+  expect(nextInvestigation("c", "overdue", persisted, 7 * min)).toBeDefined();
+  expect(nudgeDue({ ...current, stopped: true }, 0, 5 * min, true)).toBe(false);
+  expect(nudgeDue({ ...current, pendingInput: 1 }, 0, 5 * min, true)).toBe(false);
 });

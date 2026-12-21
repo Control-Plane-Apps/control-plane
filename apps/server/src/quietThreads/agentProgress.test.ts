@@ -5,14 +5,25 @@ import * as TestClock from "effect/testing/TestClock";
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
-import type { RemoteAgentRecord } from "@t3tools/contracts";
+import {
+  QUOTE_REPLY_EXCERPT_MAX_CHARS,
+  normalizeQuoteReplyText,
+  clarificationDestinationMatches,
+  quoteReplyText,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 import {
   activeWorkers,
   agentProgress,
   linkedAgentRows,
   type AgentProgressRow,
 } from "./agentProgress.ts";
-import { coordinatorPulse, projectAgents, readPlacements } from "./coordinatorPulse.ts";
+import {
+  coordinatorPulse,
+  materialRows,
+  projectAgents,
+  readPlacements,
+} from "./coordinatorPulse.ts";
 import { AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -68,7 +79,7 @@ it("says nothing for a running agent without a plan, and nothing for stale finis
   expect(agentProgress([slow], new Set(["agent:e"]), now)).toEqual([]);
 });
 
-it("lists live rows ahead of failures and omits turn endings", () => {
+it("keeps failures, input counts and turn endings private", () => {
   const items = agentProgress(
     [
       row("f", { session: "ready", turnState: "completed" }),
@@ -80,9 +91,7 @@ it("lists live rows ahead of failures and omits turn endings", () => {
     now,
   );
   expect(items.map((i) => [i.kind, i.text])).toEqual([
-    ["needs-input", "An agent needs input. Review the pending request"],
     ["progress", "2 of 5 steps done. Next: Step 3"],
-    ["failed", "Run failed: Provider crashed"],
   ]);
 });
 
@@ -131,34 +140,15 @@ it("keeps local and linked turn endings silent for managers and workers, includi
   }
 });
 
-it("publishes failures and input requests at once and never replays them", () => {
-  const file = ":memory:";
-  let engine = start(file);
-  const failed = [row("a", { session: "error", lastError: "Lost the worktree" })];
-  expect(engine.sync("c", { agents: derive(engine, failed) }).revision).toBe(1);
-  // Reconnect, a requested recap and a repeated derivation keep one update.
-  expect(engine.sync("c", { agents: derive(engine, failed), reconnect: true }).revision).toBe(1);
-  expect(engine.sync("c", { agents: derive(engine, failed), requested: true }).revision).toBe(1);
-  const published = engine.read("c")!;
-  // A restored sidecar starts from what clients already saw.
-  db.close();
-  engine = start(file);
-  engine.reconcile("c", published, false);
-  expect(engine.sync("c", { agents: derive(engine, failed) }).revision).toBe(1);
-  const input = [row("a", { pendingInput: 1 })];
-  expect(engine.sync("c", { agents: derive(engine, input) })).toMatchObject({
-    revision: 2,
-    items: [{ kind: "needs-input" }],
-  });
-});
-
-it("lets a finished agent leave without publishing an empty revision", () => {
+it("keeps errors and pending input private through reconnect and recap", () => {
   const engine = start();
-  const done = [row("a", { session: "error" })];
-  expect(engine.sync("c", { agents: derive(engine, done) }).revision).toBe(1);
-  now += HOUR;
-  expect(engine.sync("c", { agents: [] }).revision).toBe(1);
-  expect(engine.nextDeadline()).toBeNull();
+  const agents = derive(engine, [
+    row("a", { session: "error", lastError: "Lost the worktree" }),
+    row("b", { pendingInput: 1 }),
+  ]);
+  expect(agents).toEqual([]);
+  for (const event of [{}, { reconnect: true }, { requested: true }])
+    expect(engine.sync("c", { agents, ...event }).activity).toEqual([]);
 });
 
 const linked = (threadId: string, patch: Partial<RemoteAgentRecord> = {}): RemoteAgentRecord => ({
@@ -180,7 +170,7 @@ const linked = (threadId: string, patch: Partial<RemoteAgentRecord> = {}): Remot
   ...patch,
 });
 
-it("only maps verified linked input and failure signals without a plan", () => {
+it("keeps linked input and failure signals private without context", () => {
   const rows = linkedAgentRows(
     [
       linked("a", { lastPhase: "waiting_for_input" }),
@@ -195,11 +185,7 @@ it("only maps verified linked input and failure signals without a plan", () => {
     "c",
     new Set(),
   );
-  expect(agentProgress(rows, new Set(), now).map((i) => [i.id, i.kind, i.text])).toEqual([
-    ["agent:a", "needs-input", "An agent needs input. Review the pending request"],
-    ["agent:b", "needs-input", "An agent needs input. Review the pending request"],
-    ["agent:d", "failed", "The run failed. Check the provider error before retrying"],
-  ]);
+  expect(agentProgress(rows, new Set(), now)).toEqual([]);
 });
 
 it("lists a thread known locally and in the linked store once, from the local row", () => {
@@ -283,11 +269,11 @@ it("coalesces changing objectives in one chronological pulse without replaying o
   expect(snapshot.activity[0]).toMatchObject({
     at: iso(now),
     id: "pulse:c:1",
-    result: "2 of 5 steps done. Next: Step 3.",
+    result: "• 2 of 5 steps done. Next: Step 3.",
   });
   expect(snapshot.items[0]).toMatchObject({
     id: "agent:pulse",
-    text: "2 of 5 steps done. Next: Step 3.",
+    text: "• 2 of 5 steps done. Next: Step 3.",
   });
   db.close();
   engine = start();
@@ -331,23 +317,16 @@ it("finds linked children of idle managers and respects holds, project scope and
   expect(agents.map((r) => r.threadId)).toEqual(["local", "w"]);
   expect(work.map((r) => r.id).sort()).toEqual(["held", "local", "w"]);
   const engine = start();
-  expect(engine.sync("c", { work }).activity[0]?.result).toContain("is on hold");
+  expect(engine.sync("c", { work }).activity).toEqual([]);
   now += 300_000;
-  expect(engine.sync("c", { work }).activity).toHaveLength(1);
+  expect(engine.sync("c", { work }).activity).toEqual([]);
   expect(engine.sync("c", { work }).alertIds).toEqual([]);
 });
 
-it("publishes failures and decisions immediately and ignores empty turn receipts", () => {
+it("publishes decisions immediately even when failure evidence is private", () => {
   const engine = start();
-  const finished = row("a", { session: "ready", turnState: "completed" });
-  const changes = { agents: derive(engine, [finished, row("b", { session: "error" })]), work: [] };
-  const first = engine.sync("c", changes);
-  expect(first.revision).toBe(1);
-  expect(first.activity[0]?.result).not.toContain("finished");
-  expect(first.items.some((i) => i.kind === "failed")).toBe(true);
-  const stale = row("a", { plan: plan(1, 3), planAt: iso(now - 1) });
-  engine.sync("c", { agents: derive(engine, [stale, row("b", { session: "error" })]), work: [] });
-  expect(engine.nextDeadline()).toBeNull();
+  const failed = row("b", { session: "error" });
+  expect(engine.sync("c", { agents: derive(engine, [failed]), work: [] }).activity).toEqual([]);
   const choice = {
     id: "d",
     projectId: "p",
@@ -426,7 +405,7 @@ it("distinguishes placement waits from stalls and skips recovery already reporte
   expect(work.map((w) => w.id)).toEqual(["pending"]);
   expect(engine.sync("c", { work }).activity).toEqual([]);
   now += 300_000;
-  expect(engine.sync("c", { work }).activity[0]?.result).toContain("Placement is queued");
+  expect(engine.sync("c", { work }).activity).toEqual([]);
   expect(engine.nextDeadline()).toBeNull();
 });
 
@@ -451,12 +430,12 @@ it("does not replay a linked failure after an unrelated publication during an ou
     const { agents, work } = projectAgents("c", "p", [], records, new Map(), verified);
     return engine.sync("c", { agents: derive(engine, [...agents, ...local]), work });
   };
-  expect(sync(true, []).revision).toBe(1);
+  expect(sync(true, []).activity).toEqual([]);
   now += 1000;
   const failure = row("local", { session: "error" });
-  expect(sync(false, [failure]).revision).toBe(2);
+  expect(sync(false, [failure]).activity).toEqual([]);
   now += 1000;
-  expect(sync(true, [failure]).revision).toBe(2);
+  expect(sync(true, [failure]).activity).toEqual([]);
   expect(engine.nextDeadline()).toBeNull();
 });
 
@@ -480,7 +459,7 @@ it("publishes the latest verified project step once and omits raw titles and cou
   const engine = start();
   const input = { agents: derive(engine, agents), work };
   const snapshot = engine.sync("c", input);
-  expect(snapshot.items[0]?.text).toBe("Testing expandable details.");
+  expect(snapshot.items[0]?.text).toBe("• Testing expandable details.");
   expect(snapshot.activity[0]?.result).toBe(snapshot.items[0]?.text);
   expect(engine.sync("c", { ...input, reconnect: true }).revision).toBe(snapshot.revision);
 });
@@ -542,7 +521,7 @@ it("uses verified linked work without promoting completed plan steps or quoting 
   };
   expect(
     coordinatorPulse("c", 3, iso(now), agentProgress([failed], new Set(), now), [])?.item.text,
-  ).toBe("The run failed. Check the provider error before retrying.");
+  ).toBeUndefined();
 });
 
 it("shows the recorded review step after a turn, then only the explicit Status outcome", () => {
@@ -559,7 +538,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     ],
   });
   const review = engine.sync("c", { agents: derive(engine, [report]), work: [] });
-  expect(review.items[0]?.text).toBe("Next: Review PDF layout.");
+  expect(review.items[0]?.text).toBe("• Next: Review PDF layout.");
   now += 300_000;
   expect(derive(engine, [report])).toEqual([]);
   expect(engine.sync("c", { agents: [], work: [], reconnect: true }).revision).toBe(
@@ -575,7 +554,7 @@ it("shows the recorded review step after a turn, then only the explicit Status o
     updatedAt: iso(now),
   };
   const verified = engine.sync("c", { items: [outcome], agents: [], work: [] });
-  expect(verified.items[0]?.text).toBe("PDF delivered.");
+  expect(verified.items[0]?.text).toBe("• PDF delivered.");
   expect(
     engine.sync("c", { items: [outcome], agents: [], work: [], reconnect: true }).revision,
   ).toBe(verified.revision);
@@ -639,5 +618,110 @@ it("keeps the verified version and next action without duplicating a title", () 
     ],
     [],
   );
-  expect(update?.item.text).toBe("0.0.140 passed verification. Signing the Mac build next.");
+  expect(update?.item.text).toBe("• 0.0.140 passed verification. Signing the Mac build next.");
+});
+
+it("freezes grouped workstream bullets through silent cycles, reload and a later decision", () => {
+  let engine = start();
+  const stream = (id: string, text: string) => ({
+    id,
+    statusId: id,
+    projectId: "p",
+    title: "manager: private job title",
+    kind: "in-progress",
+    text,
+    updatedAt: iso(now),
+  });
+  const build = stream("build", "Build passed. Sign the package next.");
+  const review = stream("review", "Review paused. The owner needs the final PDF.");
+  const sync = (items: (typeof build)[], reconnect = false) =>
+    engine.sync("c", {
+      items: materialRows(items, engine.read("c")?.items ?? []),
+      work: [],
+      reconnect,
+    });
+  sync([build, review]);
+  now += AGENT_PROGRESS_INTERVAL_MS;
+  const published = sync([build, review]);
+  const text =
+    "• Build passed. Sign the package next.\n• Review paused. The owner needs the final PDF.";
+  expect(published.items[0]?.text).toBe(text);
+  expect(published.activity.map((event) => event.result)).toEqual([text]);
+  expect(published.alertIds).toEqual([]);
+  db.close();
+  engine = start();
+  engine.reconcile("c", published, false);
+  for (let i = 0; i < 5; i++) {
+    now += AGENT_PROGRESS_INTERVAL_MS;
+    const edited = {
+      ...build,
+      title: "Changed job title",
+      text: "Build passed.  Sign the package next",
+      updatedAt: iso(now),
+    };
+    expect(sync([{ ...review, updatedAt: iso(now) }, edited], true)).toEqual(published);
+  }
+  const question = {
+    id: "q",
+    statusId: "q",
+    projectId: "p",
+    version: iso(now),
+    openedAt: iso(now),
+    question: "Ship?",
+    recommendation: "Wait",
+  };
+  const decision = engine.sync("c", { work: [], decisions: [question] });
+  expect(decision.revision).toBe(published.revision + 1);
+  expect(decision.decisions).toEqual([question]);
+  expect(decision.activity).toEqual(published.activity);
+  const ref = {
+    messageId: `agent:pulse:${published.revision}:${published.updatedAt}:c`,
+    label: "coordinator update " + published.revision,
+    text,
+  };
+  expect(clarificationDestinationMatches(quoteReplyText(ref, "Which PDF?"), "c", decision)).toBe(
+    true,
+  );
+  expect(
+    clarificationDestinationMatches(
+      quoteReplyText({ ...ref, text: "Changed" }, "Which PDF?"),
+      "c",
+      decision,
+    ),
+  ).toBe(false);
+});
+
+it("chooses the explicit workstream update over duplicate worker progress", () => {
+  const status = {
+    id: "build",
+    projectId: "p",
+    statusId: "build",
+    kind: "done",
+    text: "Signed build ready",
+    updatedAt: iso(now),
+  };
+  const worker = { ...status, id: "agent:w", kind: "progress", text: "Signing the build" };
+  expect(coordinatorPulse("c", 1, iso(now), [worker, status], [])?.item.text).toBe(
+    "• Signed build ready.",
+  );
+});
+
+it("keeps complete bullets within the quote limit and fits later short workstreams", () => {
+  const rows = Array.from({ length: 9 }, (_, index) => ({
+    id: String(index),
+    projectId: "p",
+    statusId: String(index),
+    kind: "in-progress",
+    text:
+      index === 8
+        ? "Review awaits approval."
+        : "Build " + index + " " + "x".repeat(240) + ". Check signatures next.",
+    updatedAt: iso(now),
+  }));
+  const pulse = coordinatorPulse("c", 1, iso(now), rows, []);
+  const text = pulse?.item.text ?? "";
+  expect(text.length).toBeLessThanOrEqual(QUOTE_REPLY_EXCERPT_MAX_CHARS);
+  expect(normalizeQuoteReplyText(text)).toBe(text);
+  expect(text.split("\n")).toEqual(rows.filter((_, i) => i !== 7).map((r) => "• " + r.text));
+  expect(pulse?.activity.result).toBe(text);
 });

@@ -1,4 +1,9 @@
-import type { QuietActivity, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import {
+  QUOTE_REPLY_EXCERPT_MAX_CHARS,
+  type QuietActivity,
+  type QuietSummaryItem,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { linkedAgentRows, type AgentProgressRow } from "./agentProgress.ts";
 
@@ -158,30 +163,45 @@ export function reconcileWork(previous: readonly Watch[], work: readonly PulseWo
     } else if (old && old.reason === row.reason && Date.parse(old.at) > at) {
       watch = old;
     } else {
-      watch = { ...row, due: row.reason === "is on hold" ? now : (old ? now : at) + CHECK_MS };
+      watch = { ...row, due: row.reason === "is on hold" ? now : at + CHECK_MS };
     }
     watches.push(watch);
     if (watch.due > now) continue;
     watch.reported = true;
-    // A quiet clock is a reason to investigate privately, never a diagnosis.
-    if (!watch.reason || watch.unverified) continue;
-    const id = "agent:quiet:" + watch.id + ":" + watch.at;
-    const text =
-      watch.reason === "is on hold"
-        ? "Work is on hold. Resolve the hold before resuming."
-        : watch.reason === "is waiting for placement"
-          ? "Placement is queued. The scheduler will recheck capacity."
-          : "The linked machine lost contact. Waiting for it to reconnect.";
-    delays.push({
-      id,
-      statusId: id,
-      projectId: watch.projectId,
-      kind: "quiet-delay",
-      updatedAt: watch.at,
-      text,
-    });
+    // Holds and placement state stay private until the owner supplies
+    // a concrete blocker and next action.
   }
   return { watches, delays };
+}
+
+// Presentation edits, source order and activity timestamps do not change the
+// evidence. Reuse the frozen row, including its original publication time.
+const normalized = (text: string) =>
+  text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/[.!]+$/, "");
+
+export function materialRows(
+  rows: readonly QuietSummaryItem[],
+  previous: readonly QuietSummaryItem[],
+) {
+  const prior = new Map(previous.map((item, index) => [item.id, { item, index }]));
+  return rows
+    .map((row) => {
+      const old = prior.get(row.id)?.item;
+      return old &&
+        old.projectId === row.projectId &&
+        old.statusId === row.statusId &&
+        old.kind === row.kind &&
+        old.url === row.url &&
+        old.waitingOn === row.waitingOn &&
+        old.answerMessageId === row.answerMessageId &&
+        normalized(old.text) === normalized(row.text)
+        ? old
+        : row;
+    })
+    .sort((a, b) => (prior.get(a.id)?.index ?? Infinity) - (prior.get(b.id)?.index ?? Infinity));
 }
 
 export function coordinatorPulse(
@@ -199,25 +219,39 @@ export function coordinatorPulse(
       i.kind !== "queued" &&
       i.kind !== "waiting",
   );
-  const lead =
-    rows.find((i) =>
-      ["failed", "hold", "risk", "needs-input", "quiet-delay", "your-move"].includes(i.kind),
-    ) ??
-    rows.find((i) => i.kind === "review") ??
-    rows.find((i) => i.kind === "done") ??
-    rows.find((i) => i.kind === "reported") ??
-    rows[0];
-  if (!lead) return;
-  // Completion comes only from an explicit Status outcome. Never append
-  // a guessed next step from a different assignment in the same burst.
-  const summary = lead.text.trim().replace(/\s+/g, " ");
-  if (!summary || /^manager\s*:/i.test(summary)) return;
-  // Preserve versions and the next sentence. Leave long source text in its
-  // original Status row instead of publishing a cut-off copy.
-  const sentences = summary.split(/(?<=[.!?])\s+/);
-  const concise = sentences.slice(0, 2).join(" ");
-  if (concise.length > 280) return;
-  const text = /[.!?]$/.test(concise) ? concise : concise + ".";
+  // Each workstream owns its own next step. Prefer the explicit board
+  // outcome over a manager and worker both describing that same objective.
+  const groups = new Map<string, QuietSummaryItem[]>();
+  const lines = new Set<string>();
+  let remaining = QUOTE_REPLY_EXCERPT_MAX_CHARS;
+  for (const row of rows) {
+    const key = JSON.stringify([row.projectId, row.statusId]);
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const source =
+      group.find((r) => !r.id.startsWith("agent:")) ??
+      group.find((r) => r.kind === "reported") ??
+      group[0];
+    if (!source) continue;
+    const summary = source.text.trim().replace(/\s+/g, " ");
+    if (!summary || /^(?:manager|worker|agent)\s*:/i.test(summary)) continue;
+    const sentences = summary.split(/(?<=[.!?])\s+/);
+    const concise = sentences.length <= 2 ? summary : [sentences[0], sentences.at(-1)].join(" ");
+    if (concise.length > 280) continue;
+    // The Reply quote must round-trip exactly. Leave overflow in the
+    // source rows instead of cutting a workstream or its next step in half.
+    const line = "• " + (/[.!?]$/.test(concise) ? concise : concise + ".");
+    const length = line.length + (lines.size ? 1 : 0);
+    if (lines.has(line) || length > remaining) continue;
+    lines.add(line);
+    remaining -= length;
+  }
+  const lead = rows[0];
+  if (!lead || !lines.size) return;
+  const text = [...lines].join("\n");
   const item: QuietSummaryItem = {
     id: PULSE_ID,
     statusId: PULSE_ID,

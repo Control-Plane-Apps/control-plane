@@ -13,6 +13,7 @@ import {
   type ProjectStatus,
   type AssistantStatusBoard,
   type ThreadId,
+  type TurnId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -28,7 +29,13 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
-import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
+import {
+  materialRows,
+  projectAgents,
+  readPlacements,
+  reconcileWork,
+  type Watch,
+} from "../quietThreads/coordinatorPulse.ts";
 import {
   investigationEvidence,
   type InvestigationPhase,
@@ -37,13 +44,23 @@ import {
   NUDGE_SOURCE_TITLE,
   NUDGE_TEXT,
   nudgeDue,
-  investigationId,
   nextInvestigation,
 } from "../quietThreads/coordinatorNudge.ts";
+import { currentHandoffs } from "./handoffRecovery.ts";
+import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
+import {
+  dueAssignments,
+  interruptedCandidate,
+  reconcileAssignments,
+  INVESTIGATION_MS,
+} from "../quietThreads/assignmentRecovery.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
-import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  recoverInterruptedAssignment,
+} from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
@@ -148,6 +165,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig;
     const settings = yield* ServerSettingsService;
+    const completion = Option.getOrUndefined(yield* Effect.serviceOption(AgentCompletionReactor));
     const commands = yield* OrchestrationEngineService;
     const snapshots = yield* ProjectionSnapshotQuery;
     const sql = yield* SqlClient.SqlClient;
@@ -252,6 +270,8 @@ export const layer = Layer.effect(
           pendingInput: number;
           turnState: string | null;
           turnAt: string | null;
+          requestId: string | null;
+          turnId: TurnId | null;
           plan: string | null;
           planAt: string | null;
           updatedAt: string;
@@ -259,7 +279,7 @@ export const layer = Layer.effect(
           coalesce(t.created_by_thread_id,t.thread_id) AS coordinator,t.title,s.status AS session,
           s.last_error AS "lastError",
           t.pending_approval_count+t.pending_user_input_count AS "pendingInput",
-          lt.state AS "turnState",coalesce(lt.completed_at,lt.started_at,lt.requested_at) AS "turnAt",
+          lt.turn_id AS "turnId",lt.pending_message_id AS "requestId",lt.state AS "turnState",coalesce(lt.completed_at,lt.started_at,lt.requested_at) AS "turnAt",
           pa.payload_json AS plan,pa.created_at AS "planAt",t.updated_at AS "updatedAt"
         FROM projection_threads t
         LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
@@ -660,6 +680,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
+              items: global ? outcome.items : materialRows(outcome.items, previous?.items ?? []),
               answerReceipts: receipts,
               resume: true,
               ...(global
@@ -682,7 +703,10 @@ export const layer = Layer.effect(
               ...(global
                 ? {}
                 : {
-                    agents: agentProgress(agents, shown, now()),
+                    agents: materialRows(
+                      agentProgress(agents, shown, now(), p.assistant!.statuses ?? []),
+                      previous?.items ?? [],
+                    ),
                     work,
                     progress: progress ?? null,
                   }),
@@ -714,7 +738,9 @@ export const layer = Layer.effect(
         // spinning after their board disappears.
         for (const id of due) engine.sync(id, { offline: true });
       });
-      // A coordinator sees each observation at most twice, including across restarts.
+      // Investigation clocks are independent of the coordinator publication clock.
+      const recheck = new Map<string, number>();
+      const watches = new Map<ThreadId, Watch[]>();
       const activeSince = new Map<ThreadId, number>();
       const pushes = makeAgentPushQueries(sql);
       const nudge = Effect.fn("quiet.nudge")(function* () {
@@ -723,6 +749,7 @@ export const layer = Layer.effect(
             p.assistant && !p.assistant.archivedAt && !p.assistant.retiredAt && !p.assistant.scope,
         );
         if (!projects.length) {
+          watches.clear();
           activeSince.clear();
           return;
         }
@@ -734,13 +761,36 @@ export const layer = Layer.effect(
           if (read) records = read;
         }
         const ids = projects.map((p) => p.assistant!.coordinatorThreadId);
+        for (const id of watches.keys()) if (!ids.includes(id)) watches.delete(id);
         const local = yield* loadAgents(ids, records);
         const at = now();
+        for (const [key, deadline] of recheck) if (deadline <= at) recheck.delete(key);
         const windowStart = DateTime.formatIso(DateTime.makeUnsafe(at - NUDGE_INTERVAL_MS));
         for (const p of projects) {
           const threadId = p.assistant!.coordinatorThreadId;
-          // A failed linked read leaves only local projection rows as evidence.
-          const { agents } = projectAgents(threadId, p.id, local, records, new Map(), ok);
+          // Cached placements can identify missing observations, never authorize a wake.
+          const { agents, work } = projectAgents(threadId, p.id, local, records, new Map(), ok);
+          const assignments = yield* currentHandoffs(sql, records, p.id);
+          // A legacy or temporarily unavailable receipt still merits inspection.
+          // It can never be used as the authority for a continuation.
+          const covered = new Set<string>(assignments.map((a) => a.target));
+          const unbound = reconcileWork(
+            watches.get(threadId) ?? [],
+            work.filter((w) => !covered.has(w.id) && w.reason !== "is on hold"),
+            at,
+          ).watches;
+          watches.set(threadId, unbound);
+          const inspect = unbound
+            .filter((w) => w.due <= at)
+            .map((w) => ({ target: w.id, since: w.at, key: encodeJson([p.id, w.id, w.at]) }))
+            .filter(({ key }) => !recheck.has(key));
+          const overdue = dueAssignments(assignments, agents, at)
+            .map(({ row, since }) => ({
+              row,
+              since,
+              key: encodeJson([p.id, row.request, row.version, row.revision, since]),
+            }))
+            .filter(({ key }) => !recheck.has(key));
           const phases = yield* sql<InvestigationPhase>`
             SELECT q.manager_id AS owner,coalesce(q.next_worker_id,q.manager_id) AS target,
               q.request_id AS request,q.receipt_revision AS revision,q.receipt_state AS receipt,
@@ -767,7 +817,7 @@ export const layer = Layer.effect(
               AND q.receipt_state IS NOT NULL AND q.receipt_state!='verified'
               AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
                 AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
-            ORDER BY q.rowid DESC LIMIT 40`;
+            ORDER BY q.rowid DESC`;
           const evidence = investigationEvidence(
             threadId,
             p.id,
@@ -777,13 +827,14 @@ export const layer = Layer.effect(
             p.assistant!.statuses ?? [],
             phases,
           );
-          if (!evidence) {
+          const investigating = overdue.length > 0 || inspect.length > 0;
+          if (!evidence && !investigating) {
             activeSince.delete(threadId);
             continue;
           }
           const since = activeSince.get(threadId) ?? at;
           activeSince.set(threadId, since);
-          if (at - since < NUDGE_INTERVAL_MS) continue;
+          if (!investigating && at - since < NUDGE_INTERVAL_MS) continue;
           const [row] = yield* sql<{
             session: string | null;
             activeTurn: string | null;
@@ -816,8 +867,7 @@ export const layer = Layer.effect(
                 ON pm.thread_id=r.thread_id AND pm.message_id=r.pending_message_id
               WHERE m.thread_id=t.thread_id AND m.role='assistant' AND m.is_streaming=0
               AND m.created_at>=${windowStart} AND length(trim(m.text))>0
-              AND (pm.message_id GLOB ${NUDGE_MESSAGE_PREFIX + "*"}
-                OR coalesce(json_extract(pm.source_json,'$.kind'),'')<>'agent')) AS "lastReply"
+              AND coalesce(json_extract(pm.source_json,'$.kind'),'')<>'agent') AS "lastReply"
           FROM projection_threads t
           LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
           WHERE t.thread_id=${threadId} AND t.deleted_at IS NULL AND t.archived_at IS NULL`;
@@ -846,19 +896,67 @@ export const layer = Layer.effect(
             lastNudgeAt: parse(row.lastNudge),
             lastUpdateAt: Math.max(lastReply ?? -Infinity, statusAt),
           };
-          if (!nudgeDue(state, since, at)) continue;
+          if (!nudgeDue(state, since, at, investigating)) continue;
           // A held delivery, including the previous check, means the
           // coordinator already has a backlog. Never stack another behind it.
           if (yield* pushes.hasHeldDelivery(threadId)) continue;
-          const facts = encodeJson(evidence);
-          const key = NodeCrypto.createHash("sha256").update(facts).digest("hex");
-          const first = investigationId(threadId, key, 0);
-          const second = investigationId(threadId, key, 1);
+          if (ok && completion && overdue.length) {
+            yield* reconcileAssignments(
+              sql,
+              p.id,
+              overdue,
+              p.assistant!.statuses ?? [],
+              completion.enqueueProject,
+            );
+          }
+          const claimed = new Set<string>();
+          for (const { row: assignment } of overdue) {
+            const turnId = interruptedCandidate(
+              assignment,
+              local,
+              p.assistant!.statuses ?? [],
+              ok && remoteAgents ? records : undefined,
+            );
+            if (!turnId) continue;
+            const receipt = yield* recoverInterruptedAssignment(
+              commands,
+              assignment,
+              turnId,
+              DateTime.formatIso(DateTime.makeUnsafe(at)),
+            ).pipe(
+              Effect.tapError((error) =>
+                Effect.logDebug("Interrupted assignment claim deferred", error._tag),
+              ),
+              Effect.option,
+            );
+            if (Option.isSome(receipt)) claimed.add(assignment.request);
+          }
+          const reviews = overdue.map(({ row, since }) => ({
+            owner: row.manager,
+            target: row.target,
+            request: row.request,
+            scopeVersion: row.version,
+            revision: row.revision,
+            receipt: row.state,
+            since,
+            completed: !!row.completed,
+            continuationAccepted: claimed.has(row.request),
+          }));
+          const facts = encodeJson({
+            ...evidence,
+            reviews,
+            inspectOnly: inspect.map(({ target, since }) => ({ target, since })),
+            linkedRead: ok ? "current" : "unavailable",
+          });
+          const key = NodeCrypto.createHash("sha256")
+            .update(investigating ? encodeJson([reviews, inspect]) : facts)
+            .digest("hex");
           const observed = yield* sql<{
             id: string;
             at: string;
           }>`SELECT message_id AS id,created_at AS at FROM projection_thread_messages
-            WHERE thread_id=${threadId} AND message_id IN (${first},${second})`;
+            WHERE thread_id=${threadId} AND message_id GLOB ${NUDGE_MESSAGE_PREFIX + threadId + ":" + key + ":*"}
+            ORDER BY created_at DESC LIMIT 1`;
           const id = nextInvestigation(threadId, key, observed, at);
           if (!id) continue;
           yield* commands
@@ -876,6 +974,12 @@ export const layer = Layer.effect(
               createdAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
             })
             .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  for (const { key } of [...overdue, ...inspect])
+                    recheck.set(key, at + INVESTIGATION_MS);
+                }),
+              ),
               Effect.asVoid,
               Effect.catchIf(isOrchestrationCommandRejection, (error) =>
                 Effect.logDebug("coordinator progress check skipped", threadId, error.message),
