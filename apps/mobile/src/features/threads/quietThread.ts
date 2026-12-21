@@ -146,13 +146,38 @@ export function quietMobileHistory(
       .map((e) => ({ ...e, createdAt: e.at })),
     (e) => running.has(e.id),
   );
-  const updates = quietIntervals(visible, quietMobileUpdates(state));
+  const updates = beforeNextMessage(visible, quietMobileUpdates(state));
   return {
     ...work,
     // Work after the last direct message is live while anything still runs.
     active: state.activeCount > 0 || work.tail.some((e) => running.has(e.id)),
     updates: { before: updates.before, tail: updates.tail },
   };
+}
+
+/**
+ * Places each row before the first visible message (any role) created after
+ * it, so an update published between a direct message and the coordinator's
+ * reply reads above that reply. A message at the same instant stays first, and
+ * rows keep their input order. Rows after the last message form the tail.
+ */
+export function beforeNextMessage<T extends { createdAt: string }>(
+  messages: readonly { id: string; createdAt: string }[],
+  rows: readonly T[],
+) {
+  const before = new Map<string, T[]>();
+  const tail: T[] = [];
+  for (const row of rows) {
+    const next = messages.find((m) => m.createdAt > row.createdAt);
+    if (!next) {
+      tail.push(row);
+      continue;
+    }
+    const group = before.get(next.id) ?? [];
+    group.push(row);
+    before.set(next.id, group);
+  }
+  return { before, tail };
 }
 
 /**

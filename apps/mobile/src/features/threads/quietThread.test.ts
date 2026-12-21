@@ -336,3 +336,67 @@ it("places each coordinator update inline at its time and keeps decisions on the
   expect(history.active).toBe(false);
   expect(quietMobileHistory({ ...updates, activeCount: 2 }, [reply], []).active).toBe(true);
 });
+
+it("places an update between a direct message and the coordinator's reply before that reply", () => {
+  const t = (minute: number) => `2026-12-19T21:${String(minute).padStart(2, "0")}:00.000Z`;
+  const item = (id: string, text: string) => ({
+    id,
+    kind: "update" as const,
+    text,
+    projectId: "site",
+    statusId: id,
+    updatedAt: at,
+  });
+  const revision = (n: number, minute: number, text: string) => ({
+    ...state,
+    revision: n,
+    updatedAt: t(minute),
+    decisions: [],
+    items: [item("u", text)],
+  });
+  const updates: QuietThreadState = {
+    ...state,
+    revision: 6,
+    readRevision: 2,
+    activeCount: 0,
+    updatedAt: t(30),
+    // Work from an automated turn between the two direct messages.
+    activity: [
+      { id: "w", messageId: "w", turnId, at: t(12), source: "worker", action: "Agent turn" },
+    ],
+    items: [item("u", "Last update")],
+    history: [
+      revision(1, 12, "Between ask and reply"),
+      // Unchanged repeat, still before the reply: not shown twice.
+      revision(2, 13, "Between ask and reply"),
+      // Same instant as the reply: the reply stays first.
+      revision(3, 15, "Tied with reply"),
+      revision(4, 16, "After reply A"),
+      revision(5, 16, "After reply B"),
+    ],
+  };
+  const direct = TurnId.make("direct");
+  const ask = { ...message("ask", "user"), createdAt: t(10), turnId: direct };
+  const reply = { ...message("reply", "assistant"), createdAt: t(15), turnId: direct };
+  const next = {
+    ...message("next", "user"),
+    createdAt: t(20),
+    turnId: TurnId.make("direct-2"),
+  };
+  const worker = { ...message("w", "assistant"), createdAt: t(12) };
+  const history = quietMobileHistory(updates, [ask, worker, reply, next], []);
+  const ids = (key: string) => (history.updates.before.get(key) ?? []).map((u) => u.id);
+  expect(ids("ask")).toEqual([]);
+  expect(ids("reply")).toEqual(["quiet:update:1"]);
+  // Stable ties keep publish order.
+  expect(ids("next")).toEqual(["quiet:update:3", "quiet:update:4", "quiet:update:5"]);
+  expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:6"]);
+  // Decisions stay on the latest update only, and no row shows an unread dot.
+  const all = [...history.updates.before.values()].flat().concat(history.updates.tail);
+  expect(all.filter((u) => u.decisions.length).map((u) => u.id)).toEqual(["quiet:update:6"]);
+  expect(all.every((u) => !u.line.unread)).toBe(true);
+  // Work still folds by direct message: the hidden worker turn sits before the next send.
+  expect((history.before.get("next") ?? []).map((e) => e.id)).toEqual(["w"]);
+  expect(history.before.get("reply")).toBeUndefined();
+  expect(history.tail).toEqual([]);
+});
