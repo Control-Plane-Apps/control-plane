@@ -10,6 +10,7 @@
  * @module ProviderAdapter
  */
 import type {
+  ProviderInstanceId,
   ApprovalRequestId,
   ProviderApprovalDecision,
   ProviderDriverKind,
@@ -131,7 +132,15 @@ export interface ProviderAdapterShape<TError> {
   readonly listSessions: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
 
   /** Only a live provider acknowledgement qualifies. Never echo the requested selection. */
-  readonly confirmedModel?: (threadId: ThreadId) => Effect.Effect<string | undefined>;
+  readonly confirmedModel?: (threadId: ThreadId) => Effect.Effect<
+    | string
+    | {
+        readonly model: string;
+        readonly instanceId: ProviderInstanceId;
+        readonly isCurrent: () => boolean;
+      }
+    | undefined
+  >;
 
   /**
    * Check whether this adapter owns an active session id.

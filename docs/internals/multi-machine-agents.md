@@ -266,9 +266,12 @@ the newest detail page for an explicit failure before dispatch. A session can re
 `starting` after that failure. Only a matching request, sender, placement and model with
 no conflicting turn evidence can close the request. A transport error leaves delivery unknown.
 
-Claude SDK initialization and model selection do not prove the active session's exact model
-both before dispatch and when the SDK consumes input. Required-model Claude assignments
-therefore fail before input, including on resume. Ordinary Claude turns are unaffected.
+For assigned Claude Opus 5.6, the adapter checks the first-party query's summary model
+before dispatch and again when its input iterator requests the message. Control Plane binds
+the query to the selected instance, thread, explicit session and dispatch generation. A
+resume needs fresh proof. The last check covers Control Plane's handoff only. Main-loop
+assistant output confirms the actual model separately. Missing or conflicting evidence
+after handoff fails the turn without reporting a pre-send refusal or replaying it.
 
 - **A request is done** (`judgeRequest`) when the session is not busy and either
   (a) the peer's `latestTurn` differs from the `baselineTurnId` recorded before the send and is

@@ -1861,13 +1861,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 "ProviderService.sendTurn",
                 "Approved phase stopped or ownership changed before delivery.",
               );
+            let beforeDispatch = guard?.phaseAuthorized;
+            if (guard?.expectedTurnId && routed.adapter.provider === "claudeAgent") {
+              beforeDispatch = Effect.gen(function* () {
+                if (guard.phaseAuthorized && !(yield* guard.phaseAuthorized)) return false;
+                return (yield* routed.adapter.listSessions()).some(
+                  (session) =>
+                    session.threadId === input.threadId &&
+                    session.status === "running" &&
+                    session.activeTurnId === guard.expectedTurnId,
+                );
+              });
+            }
             if (guard?.requiredModel !== undefined) {
               const required = guard.requiredModel;
-              const actual = yield* (
+              const confirmation = yield* (
                 routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
               );
+              const actual = typeof confirmation === "string" ? confirmation : confirmation?.model;
+              if (typeof confirmation === "object") {
+                const authorized = beforeDispatch;
+                beforeDispatch = Effect.gen(function* () {
+                  if (authorized && !(yield* authorized)) return false;
+                  return confirmation.isCurrent();
+                });
+              }
               if (
                 !actual ||
+                (routed.adapter.provider === "claudeAgent" && typeof confirmation !== "object") ||
+                (typeof confirmation === "object" &&
+                  confirmation.instanceId !== routed.instanceId) ||
                 actual !== required ||
                 (input.modelSelection &&
                   (input.modelSelection.instanceId !== routed.instanceId ||
@@ -1880,9 +1903,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 });
             }
             const turn = yield* guard?.requiredModel !== undefined
-              ? routed.adapter.sendTurn(input, guard.phaseAuthorized, guard.requiredModel)
-              : guard?.phaseAuthorized
-                ? routed.adapter.sendTurn(input, guard.phaseAuthorized)
+              ? routed.adapter.sendTurn(input, beforeDispatch, guard.requiredModel).pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "ProviderAdapterValidationError" && error.modelRefusedBeforeSend
+                      ? new ProviderValidationError({
+                          operation: "ProviderService.sendTurn",
+                          modelRefusedBeforeSend: true,
+                          issue: error.issue,
+                        })
+                      : error,
+                  ),
+                )
+              : beforeDispatch
+                ? routed.adapter.sendTurn(input, beforeDispatch)
                 : routed.adapter.sendTurn(input);
             yield* associateTurnAnalytics({
               providerInstanceId: routed.instanceId,

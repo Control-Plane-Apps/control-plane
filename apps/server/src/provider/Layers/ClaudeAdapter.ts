@@ -91,6 +91,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
@@ -252,10 +253,20 @@ function encodeJsonStringForDiagnostics(input: unknown): string | undefined {
   return Exit.isSuccess(result) ? result.value : undefined;
 }
 
+const assignedOpus = "claude-opus-5-6";
+const firstParty = Schema.is(
+  Schema.Struct({ account: Schema.Struct({ apiProvider: Schema.Literal("firstParty") }) }),
+);
+
 type PromptQueueItem =
   | {
       readonly type: "message";
       readonly message: SDKUserMessage;
+      readonly handoff?: {
+        readonly ready: () => void;
+        readonly allowed: Promise<boolean>;
+        readonly commit: () => boolean;
+      };
     }
   | {
       readonly type: "terminate";
@@ -270,6 +281,8 @@ interface ClaudeResumeState {
 }
 
 interface ClaudeTurnState {
+  assigned?: { confirmed: boolean };
+  finishing?: boolean;
   compacting?: boolean;
   readonly turnId: TurnId;
   readonly startedAt: string;
@@ -460,6 +473,11 @@ interface ClaudeSessionContext {
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
+  readonly sends: Semaphore.Semaphore;
+  readonly querySessionId: string | undefined;
+  pinned: boolean;
+  dispatchGeneration: number;
+  cancelPending?: (() => void) | undefined;
   readonly query: ClaudeQueryRuntime;
   readonly messages: AsyncIterable<SDKMessage>;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
@@ -504,6 +522,7 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
+  readonly getContextUsage?: (options: { detail: "summary" }) => Promise<{ model: string }>;
   readonly initializationResult: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
@@ -2533,6 +2552,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
     const nextThreadId = message.session_id;
+    if (nextThreadId !== context.querySessionId) context.pinned = false;
     context.resumeSessionId = message.session_id;
     yield* updateResumeCursor(context);
 
@@ -2738,6 +2758,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     errorMessage?: string,
     result?: SDKResultMessage,
   ) {
+    if (context.turnState) {
+      context.turnState.finishing = true;
+      context.cancelPending?.();
+    }
     const resultContextWindow = maxClaudeContextWindowFromModelUsage(result?.modelUsage);
     if (resultContextWindow !== undefined) {
       context.lastKnownContextWindow = resultContextWindow;
@@ -2749,7 +2773,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.lastKnownTotalProcessedTokens = accumulatedTotalProcessedTokens;
     }
 
-    // Avoid getContextUsage because its token-count fallback can make extra model requests.
+    // Full context usage can make token-count requests. Assignment checks use summary only.
     const resultUsageRecord =
       result?.usage && typeof result.usage === "object" && !Array.isArray(result.usage)
         ? (result.usage as Record<string, unknown>)
@@ -2884,6 +2908,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     context.turns.push(turnState.turnId);
+    context.dispatchGeneration++;
 
     yield* emitThreadTokenUsage(context, usageSnapshot, {
       rawMethod: "claude/result",
@@ -3580,6 +3605,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       (turn && (turn.rejectedRateLimitTypes.size > 0 || turn.latestAssistantRateLimited)
         ? "Claude usage limit reached. Send the message again once the limit resets."
         : undefined);
+    if (
+      turn?.assigned &&
+      (!turn.assigned.confirmed || !context.pinned || message.session_id !== context.querySessionId)
+    ) {
+      const reason =
+        "Claude did not confirm the assigned model and session after dispatch. Delivery may have occurred.";
+      yield* emitRuntimeError(context, reason);
+      yield* completeTurn(context, "failed", reason, message);
+      return;
+    }
     const { status, errorMessage } = resultOutcome(message, failureHint);
 
     if (status === "failed") {
@@ -4254,6 +4289,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     message: SDKMessage,
   ) {
+    // Only main-loop assistant output proves the actual turn model. Usage
+    // aggregates may include tools and subagents using unrelated models.
+    const assigned = context.turnState?.assigned;
+    if (
+      message.type === "system" &&
+      (message.subtype === "model_refusal_fallback" ||
+        (message.subtype === "init" && message.model !== assignedOpus))
+    )
+      context.pinned = false;
+    if (message.type === "assistant" && !message.parent_tool_use_id) {
+      if (message.message.model !== assignedOpus || message.session_id !== context.querySessionId) {
+        context.pinned = false;
+      } else if (assigned) assigned.confirmed = true;
+    }
     yield* logNativeSdkMessage(context, message);
     yield* ensureThreadId(context, message);
 
@@ -4338,6 +4387,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     exit: Exit.Exit<void, ProviderAdapterProcessError>,
   ) {
+    context.pinned = false;
+    context.cancelPending?.();
     if (context.stopped) {
       return;
     }
@@ -4373,6 +4424,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   ) {
     if (context.stopped) return;
 
+    context.pinned = false;
+    context.cancelPending?.();
     // Schedule process termination before any cleanup that can wait on the
     // provider. The SDK closes stdin, then escalates from SIGTERM to SIGKILL.
     yield* Effect.try({
@@ -4559,14 +4612,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const runPromise = Effect.runPromiseWith(runtimeContext);
 
       const promptQueue = yield* Queue.unbounded<PromptQueueItem>();
-      const prompt = Stream.fromQueue(promptQueue).pipe(
+      const items = Stream.fromQueue(promptQueue).pipe(
         Stream.filter((item) => item.type === "message"),
-        Stream.map((item) => item.message),
         Stream.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause) ? Stream.empty : Stream.failCause(cause),
         ),
         Stream.toAsyncIterable,
       );
+
+      const prompt: AsyncIterable<SDKUserMessage> = {
+        async *[Symbol.asyncIterator]() {
+          for await (const item of items) {
+            // The output pump remains free to process SDK control replies.
+            // No await or additional stream buffer between commit and yield.
+            if (item.handoff) {
+              item.handoff.ready();
+              if (!(await item.handoff.allowed) || !item.handoff.commit()) continue;
+            }
+            yield item.message;
+          }
+        },
+      };
 
       const pendingApprovals = new Map<ApprovalRequestId, PendingApproval>();
       const pendingUserInputs = new Map<ApprovalRequestId, PendingUserInput>();
@@ -5250,6 +5316,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ? [...resumeState.turnStartMessageIds]
           : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
         promptQueue,
+        sends: Semaphore.makeUnsafe(1),
+        dispatchGeneration: 0,
+        querySessionId: sessionId,
+        pinned:
+          apiModelId === assignedOpus &&
+          !!sessionId &&
+          !queryOptions.fallbackModel &&
+          !Object.keys(extraArgs).some((key) =>
+            [
+              "fallback-model",
+              "model",
+              "session-id",
+              "resume",
+              "continue",
+              "fork-session",
+            ].includes(key),
+          ),
         query: queryRuntime,
         messages,
         streamFiber: undefined,
@@ -5353,20 +5436,86 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
-  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (
-    input,
-    ...guards
+  // Each start (including a resume of the same UUID) creates a distinct
+  // context. Never transfer readback between generations or across switches.
+  const confirmedModel = Effect.fn("claude.confirmedModel")(function* (threadId: ThreadId) {
+    const context = sessions.get(threadId);
+    if (!context || !context.pinned || !context.query.getContextUsage) return undefined;
+    const { query, querySessionId, turnState, dispatchGeneration } = context;
+    const isCurrent = () =>
+      sessions.get(threadId) === context &&
+      context.query === query &&
+      context.pinned &&
+      !context.stopped &&
+      context.turnState === turnState &&
+      !turnState?.finishing &&
+      context.dispatchGeneration === dispatchGeneration &&
+      context.session.provider === PROVIDER &&
+      context.session.providerInstanceId === boundInstanceId &&
+      context.session.threadId === threadId &&
+      context.resumeSessionId === querySessionId &&
+      context.currentApiModelId === assignedOpus;
+    if (!isCurrent()) return undefined;
+    const model = yield* Effect.tryPromise(async () => {
+      if (!firstParty(await query.initializationResult()) || !isCurrent()) return undefined;
+      return (await query.getContextUsage?.({ detail: "summary" }))?.model;
+    }).pipe(
+      Effect.timeout("10 seconds"),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    return model === assignedOpus && isCurrent()
+      ? { model, isCurrent, instanceId: boundInstanceId }
+      : undefined;
+  });
+
+  const refused = () =>
+    new ProviderAdapterValidationError({
+      provider: PROVIDER,
+      operation: "sendTurn",
+      modelRefusedBeforeSend: true,
+      issue: "Claude could not verify the assigned model, session or ownership. No work was sent.",
+    });
+
+  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(
+    function* (input, beforeDispatch, requiredModel) {
+      const context = yield* requireSession(input.threadId);
+      return yield* context.sends.withPermit(
+        sendLocked(
+          context,
+          context.turnState,
+          context.dispatchGeneration,
+          input,
+          beforeDispatch,
+          requiredModel,
+        ),
+      );
+    },
+  );
+
+  const sendLocked = Effect.fn("claude.sendLocked")(function* (
+    context: ClaudeSessionContext,
+    originalTurn: ClaudeTurnState | undefined,
+    generation: number,
+    input: ProviderSendTurnInput,
+    beforeDispatch?: Effect.Effect<boolean>,
+    requiredModel?: string,
   ) {
-    // SDK init and SessionStart do not guarantee session-bound model proof
-    // before prompt consumption. setModel only acknowledges a selection.
-    const [, requiredModel] = guards;
-    if (requiredModel !== undefined)
-      return yield* new ProviderAdapterValidationError({
-        provider: PROVIDER,
-        operation: "sendTurn",
-        issue: "Claude cannot verify the required model before SDK input.",
-      });
-    const context = yield* requireSession(input.threadId);
+    if (
+      sessions.get(input.threadId) !== context ||
+      context.stopped ||
+      ((requiredModel !== undefined || beforeDispatch) &&
+        (context.turnState !== originalTurn || context.dispatchGeneration !== generation))
+    )
+      return yield* refused();
+    if (
+      requiredModel !== undefined &&
+      (requiredModel !== assignedOpus ||
+        !context.pinned ||
+        (input.modelSelection &&
+          (input.modelSelection.instanceId !== boundInstanceId ||
+            input.modelSelection.model !== assignedOpus)))
+    )
+      return yield* refused();
     const modelCatalog = yield* modelCatalogEffect;
     const selectedModel =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
@@ -5376,6 +5525,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ? { ...selectedModel, model: resolveClaudeModelSlug(modelCatalog, selectedModel.model) }
       : undefined;
     if (modelSelection) {
+      if (
+        (requiredModel || context.turnState?.assigned) &&
+        resolveClaudeCatalogApiModelId(modelCatalog, modelSelection) !== assignedOpus
+      )
+        return yield* refused();
       context.startInput = { ...context.startInput, modelSelection };
     }
 
@@ -5393,6 +5547,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (modelSelection?.model) {
       const apiModelId = resolveClaudeCatalogApiModelId(modelCatalog, modelSelection);
       if (context.currentApiModelId !== apiModelId) {
+        context.pinned = false;
         yield* Effect.tryPromise({
           try: () => context.query.setModel(apiModelId),
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
@@ -5430,6 +5585,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = steeringTurnState?.turnId ?? TurnId.make(yield* randomUUIDv4);
+    let start: (() => void) | undefined;
+
     if (steeringTurnState === null) {
       const turnState: ClaudeTurnState = {
         turnId,
@@ -5449,25 +5606,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       };
 
       const updatedAt = yield* nowIso;
-      context.turnState = turnState;
-      context.session = {
-        ...context.session,
-        status: "running",
-        activeTurnId: turnId,
-        updatedAt,
-      };
-
       const turnStartedStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "turn.started",
-        eventId: turnStartedStamp.eventId,
-        provider: PROVIDER,
-        createdAt: turnStartedStamp.createdAt,
-        threadId: context.session.threadId,
-        turnId,
-        payload: modelSelection?.model ? { model: modelSelection.model } : {},
-        providerRefs: {},
-      });
+      start = () => {
+        context.turnState = turnState;
+        context.turnStartMessageIds.push(turnId);
+        context.session = {
+          ...context.session,
+          status: "running",
+          activeTurnId: turnId,
+          updatedAt,
+        };
+
+        Queue.offerUnsafe(runtimeEventQueue, {
+          type: "turn.started",
+          eventId: turnStartedStamp.eventId,
+          provider: PROVIDER,
+          createdAt: turnStartedStamp.createdAt,
+          threadId: context.session.threadId,
+          turnId,
+          payload: modelSelection?.model ? { model: modelSelection.model } : {},
+          providerRefs: {},
+        });
+      };
     }
 
     // Re-scan on every send: skills are added and switched off mid-session,
@@ -5495,15 +5655,93 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ),
     });
 
-    if (steeringTurnState === null) context.turnStartMessageIds.push(turnId);
+    if (
+      sessions.get(input.threadId) !== context ||
+      context.stopped ||
+      (steeringTurnState &&
+        (steeringTurnState.finishing || context.turnState !== steeringTurnState)) ||
+      ((beforeDispatch || requiredModel) && context.dispatchGeneration !== generation)
+    )
+      return yield* refused();
+    const outgoing =
+      steeringTurnState === null
+        ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
+        : message;
+    if (requiredModel !== undefined || beforeDispatch) {
+      const proof = requiredModel ? yield* confirmedModel(input.threadId) : undefined;
+      if (requiredModel && !proof) return yield* refused();
+      const ready = Promise.withResolvers<void>();
+      const allowed = Promise.withResolvers<boolean>();
+      const delivered = Promise.withResolvers<void>();
+      let pending = true;
+      let committed = false;
+      const cancel = () => {
+        pending = false;
+        ready.resolve();
+        allowed.resolve(false);
+        delivered.resolve();
+      };
+      const commit = () => {
+        if (
+          !pending ||
+          sessions.get(input.threadId) !== context ||
+          context.stopped ||
+          context.dispatchGeneration !== generation ||
+          steeringTurnState?.finishing ||
+          (proof && !proof.isCurrent()) ||
+          (context.turnState ?? null) !== steeringTurnState
+        ) {
+          cancel();
+          return false;
+        }
+        pending = false;
+        committed = true;
+        context.dispatchGeneration++;
+        start?.();
+        if (proof && context.turnState) context.turnState.assigned = { confirmed: false };
+        delivered.resolve();
+        return true;
+      };
+
+      // The sender owns the permit and runs control requests. The input
+      // iterator signals demand without taking the permit or driving output.
+      context.cancelPending = cancel;
+      yield* Effect.gen(function* () {
+        if (
+          !Queue.offerUnsafe(context.promptQueue, {
+            type: "message",
+            message: proof ? { ...outgoing, session_id: context.querySessionId! } : outgoing,
+            handoff: { ready: ready.resolve, allowed: allowed.promise, commit },
+          })
+        )
+          return;
+        yield* Effect.promise(() => ready.promise);
+        if (!pending || (proof && (!proof.isCurrent() || !(yield* confirmedModel(input.threadId)))))
+          return;
+        if (beforeDispatch && !(yield* beforeDispatch)) return;
+        allowed.resolve(true);
+        yield* Effect.promise(() => delivered.promise);
+      }).pipe(
+        Effect.raceFirst(Effect.promise(() => delivered.promise)),
+        Effect.timeout("30 seconds"),
+        Effect.catch(() => Effect.void),
+        Effect.ensuring(
+          Effect.sync(() => {
+            cancel();
+            context.cancelPending = undefined;
+          }),
+        ),
+      );
+      // A timeout racing a completed handoff must never produce a refusal.
+      if (!committed) return yield* refused();
+    } else {
+      context.dispatchGeneration++;
+      start?.();
+      yield* Queue.offer(context.promptQueue, { type: "message", message: outgoing }).pipe(
+        Effect.mapError((cause) => toRequestError(input.threadId, "turn/start", cause)),
+      );
+    }
     yield* updateResumeCursor(context);
-    yield* Queue.offer(context.promptQueue, {
-      type: "message",
-      message:
-        steeringTurnState === null
-          ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
-          : message,
-    }).pipe(Effect.mapError((cause) => toRequestError(input.threadId, "turn/start", cause)));
 
     return {
       threadId: context.session.threadId,
@@ -5806,6 +6044,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
     compaction: { type: "slash-command", command: "/compact" },
     startSession,
+    confirmedModel,
     sendTurn,
     interruptTurn,
     readThread,
