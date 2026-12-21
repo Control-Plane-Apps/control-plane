@@ -4,30 +4,54 @@ export function isCoordinatorPulse(item: QuietSummaryItem | undefined) {
   return item?.id === "agent:pulse";
 }
 
-const summarized = new Set([
-  "progress",
-  "in-progress",
-  "reported",
-  "done",
-  "completed",
-  "verified",
-  "resolved",
-  "quiet-delay",
-]);
+// Pulses carry the first and last sentences of the selected workstream.
+// Match the published bullet, not its timestamp: a long batch can overflow
+// the quote budget, and board rows can predate the publication.
+function publishedLine(text: string) {
+  const summary = text.trim().replace(/\s+/g, " ");
+  const sentences = summary.split(/(?<=[.!?])\s+/);
+  const line = sentences.length <= 2 ? summary : [sentences[0], sentences.at(-1)].join(" ");
+  return /[.!?]$/.test(line) ? line : line + ".";
+}
 
-// A pulse and its source changes share a publication time. Later snapshots
-// retain unchanged sources even after the pulse leaves the current revision.
 export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
-  const times = new Set(
-    revisions.flatMap((r) => r.items.filter(isCoordinatorPulse).map((item) => item.updatedAt)),
-  );
-  return (item: QuietSummaryItem) =>
-    visibleProgress(item) &&
-    (!times.has(item.updatedAt) ||
-      isCoordinatorPulse(item) ||
-      item.id.startsWith("handoff:") ||
-      !!item.url ||
-      !summarized.has(item.kind));
+  const covered = new Set<QuietSummaryItem>();
+  let previous = new Set<string>();
+  for (const revision of [...revisions].sort((a, b) => a.revision - b.revision)) {
+    const pulse = revision.items.find(isCoordinatorPulse);
+    const lines = new Set(pulse && visibleProgress(pulse) ? progressBullets(pulse.text) : []);
+    const current = new Set<string>();
+    for (const item of revision.items) {
+      if (
+        isCoordinatorPulse(item) ||
+        item.url ||
+        item.waitingOn ||
+        item.answerMessageId ||
+        (item.environmentId && item.coordinatorThreadId) ||
+        item.id.startsWith("handoff:") ||
+        item.id.startsWith("checkpoint:") ||
+        ["your-move", "waiting", "queued", "needs-input"].includes(item.kind)
+      )
+        continue;
+      const key = JSON.stringify([
+        item.projectId,
+        item.id,
+        item.statusId,
+        item.kind,
+        item.text,
+        item.updatedAt,
+      ]);
+      if (
+        previous.has(key) ||
+        (pulse?.projectId === item.projectId && lines.has(publishedLine(item.text)))
+      ) {
+        covered.add(item);
+        current.add(key);
+      }
+    }
+    previous = current;
+  }
+  return (item: QuietSummaryItem) => visibleProgress(item) && !covered.has(item);
 }
 
 // Older servers published the watchdog notice as both a source and a pulse.
