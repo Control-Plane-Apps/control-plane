@@ -156,7 +156,7 @@ const make = Effect.gen(function* () {
       const contents = encodeStoreFile({ version: 1, agents: kept });
       yield* Effect.try({
         try: () => {
-          const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+          const temp = `${filePath}.${process.pid}.${DateTime.toEpochMillis(now)}.tmp`;
           try {
             NodeFS.writeFileSync(temp, contents);
             NodeFS.renameSync(temp, filePath);

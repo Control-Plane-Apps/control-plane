@@ -30,6 +30,8 @@ import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
 
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
@@ -677,7 +679,9 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       const file = yield* (yield* FileSystem.FileSystem).readFileString(
         (yield* ServerConfig.ServerConfig).settingsPath,
       );
-      const persisted = JSON.parse(file);
+      const persisted = decodeJson(file) as {
+        readonly providerInstances: { readonly claudeAgent: { readonly config: { readonly accounts: unknown } } };
+      };
       assert.deepEqual(persisted.providerInstances.claudeAgent.config.accounts, [account]);
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );

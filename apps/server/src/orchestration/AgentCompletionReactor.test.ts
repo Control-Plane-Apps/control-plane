@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as NodeSqlite from "node:sqlite";
 import * as FileSystem from "effect/FileSystem";
 import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
@@ -82,6 +83,8 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSna
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 // One fake host reading shared by the engine's real admission. Tests that
 // refuse launches set it back to roomy before they end.
@@ -3537,7 +3540,7 @@ describe("Causal agent replies", () => {
             SELECT json_extract(source_json,'$.replyPath') AS path, json_extract(source_json,'$.replyTo') AS recipient
             FROM projection_thread_messages WHERE message_id=${messages[1]!.id}`;
           assert.deepStrictEqual(answer, {
-            path: JSON.stringify([owner, asker, owner]),
+            path: encodeJson([owner, asker, owner]),
             recipient: null,
           });
           if (mode === "completed") {

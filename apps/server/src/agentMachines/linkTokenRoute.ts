@@ -1,7 +1,7 @@
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { checkManagerProof, ManagerProof, MANAGER_PROOF_PATH } from "./remoteManager.ts";
 import { runningOnPreviousAccount } from "../claudePlans/running.ts";
-import * as NodePath from "node:path";
+import * as Path from "effect/Path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
@@ -135,8 +135,9 @@ const receivePlan = Effect.gen(function* () {
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
   const { instanceId, role, revision, identity } = body.value;
   const stateDir = (yield* ServerConfig).stateDir;
+  const choicesPath = (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite");
   const appliedAccount = yield* Effect.sync(() => {
-    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(choicesPath);
     try {
       return store.appliedAccount(owner, self, instanceId, role, revision, identity);
     } finally {
@@ -155,7 +156,7 @@ const receivePlan = Effect.gen(function* () {
     (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
   );
   const result = yield* Effect.try(() => {
-    const store = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(choicesPath);
     try {
       return store.receive(
         owner,

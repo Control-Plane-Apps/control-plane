@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import {
   CheckpointRef,
   CommandId,
@@ -67,6 +68,8 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSna
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 // The real admission layer reads this synthetic host instead of the machine.
 const environmentId = EnvironmentId.make("reactor-test");
@@ -648,7 +651,7 @@ for (const tool of ["cp_thread_send", "cp_agent_message", "mismatch"]) {
           SELECT json_extract(source_json,'$.replyPath') AS path,
             json_extract(source_json,'$.clarificationOf') AS brief
           FROM projection_thread_messages WHERE thread_id=${COORDINATOR} AND role='user'`;
-        assert.deepStrictEqual(JSON.parse(question!.path), [COORDINATOR, manager]);
+        assert.deepStrictEqual(decodeJson(question!.path), [COORDINATOR, manager]);
         assert.equal(question!.brief, ids.messageId);
         const answer = "Capacity confirmed for the existing work.";
         if (tool === "mismatch") {
