@@ -12,8 +12,8 @@ browser.
 
 You can add more computers before continuing. **Add a computer** connects
 directly to a server on your tailnet or network. Start the server with
-`t3 serve`, then run `t3 pair --tailscale` and paste the pairing link. You can
-also run `t3 serve --host <address>` and use `t3 pair` when the server is
+`cplane serve`, then run `cplane pair --tailscale` and paste the pairing link. You can
+also run `cplane serve --host <address>` and use `cplane pair` when the server is
 already reachable on your network.
 
 Saved computers are selected by default. Uncheck any you do not want to set up;

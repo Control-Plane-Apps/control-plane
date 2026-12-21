@@ -80,7 +80,7 @@ agentPlacement: {
 - **Machine links.** Only a token born from a pairing link made for machine linking can renew:
   session subject `agent-machine:<holder id>` (tagged, minted when the holder is known: link back,
   one-click relink) or `agent-machine-link` (untagged: Agent machines, **Create link**, or
-  `t3 pair --machine-link`). Migration 59 tags 0.0.91 link sessions as untagged:
+  `cplane pair --machine-link`). Migration 59 tags 0.0.91 link sessions as untagged:
   `one-time-token`, bearer, exact read and operate scopes, not revoked, and either the labels this
   fork gave them (`Agent placement from`/`Link back from`) or user agent `node` (the server's own
   HTTP client; a pairing link's label replaces the fork's).

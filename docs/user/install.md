@@ -14,6 +14,18 @@ launch Control Plane and configure providers afterwards.
 
 ## Command line
 
+The Control Plane server package provides both `cplane` and the existing `t3`
+command. Run `cplane --help` if the package is on your PATH. From a built
+checkout, use `node apps/server/dist/bin.mjs --help` instead.
+
+To select a separate data directory, use `--base-dir` on the server or set
+`CPLANE_HOME`, `CP_HOME` or `T3CODE_HOME`, in that order of precedence.
+Runtime state lives in the selected directory's `userdata` folder.
+On compatible installations, `~/.cp` points to the same data as the old home.
+Keep the existing directories and links in place for older clients.
+
+### Upstream T3 Code CLI
+
 ```bash
 curl -fsSL https://t3.codes/install.sh | sh
 ```
@@ -76,16 +88,16 @@ there. Install the provider CLIs inside that distro. The upstream app installs i
 server runtime there automatically; the first launch after an app update can
 take longer.
 
-### Open a workspace from a terminal
+### Open a Control Plane workspace from a terminal
 
 With the desktop app already running on the same machine:
 
 ```bash
-t3 app
+cplane app
 ```
 
 This opens a new thread for the current directory, adding the workspace if needed.
-Pass a path, such as `t3 app ../my-project`, to open another directory. It requires
+Pass a path, such as `cplane app ../my-project`, to open another directory. It requires
 the desktop app, so a standalone server or an SSH session is not enough. If the
 command cannot reach the app, start or update the desktop app and try again.
 

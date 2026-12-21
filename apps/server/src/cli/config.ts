@@ -36,7 +36,7 @@ const hostFlag = Flag.String("host").pipe(
 );
 export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.withDescription(
-    "Explicit Control Plane data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).",
+    "Explicit Control Plane data directory; runtime state is stored under userdata (overrides CPLANE_HOME, CP_HOME and T3CODE_HOME).",
   ),
   Flag.optional,
 );

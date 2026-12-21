@@ -19,13 +19,13 @@ For a command-line host, replace `<private-ip>` with the host's LAN or tailnet
 address:
 
 ```bash
-t3 serve --host <private-ip>
+cplane serve --host <private-ip>
 ```
 
 If a server is already running, generate a fresh link without restarting it:
 
 ```bash
-t3 pair
+cplane pair
 ```
 
 Scan the QR code on your phone or paste the pairing URL into **Add environment**
@@ -64,7 +64,7 @@ same tailnet. Set this up in **Settings → Connections → Agent machines** whi
 the machine the coordinator runs on.
 
 To link a machine, create a pairing link on it (in **Settings → Connections** there, or
-with `t3 pair --tailscale`), then choose **Add machine** and paste the link. If the
+with `cplane pair --tailscale`), then choose **Add machine** and paste the link. If the
 link's address is not reachable from the coordinator's machine, enter one that is under
 **Address**. Linking lets the coordinator's machine run agents there with full access,
 so link only machines you trust it with.
@@ -88,7 +88,7 @@ machine instead. Turn off **Use this machine if no other is available** to fail 
 Standing agents always stay on the coordinator's machine.
 
 Link with a **machine link**: on the other machine open **Settings → Connections → Agent
-machines → Create link** (or run `t3 pair --machine-link`) and paste it under **Add machine**.
+machines → Create link** (or run `cplane pair --machine-link`) and paste it under **Add machine**.
 Access renews automatically while both machines are online; the row shows when it was last
 renewed. A general pairing link also links, but its access does not renew. A machine that stays offline until its access expires shows **Needs relink**: click
 **Relink** (one click when this window is also connected to that machine, otherwise paste a new
@@ -105,13 +105,13 @@ HTTPS** in **Settings → Connections**, then create a pairing link that uses it
 To start a command-line server with Tailscale HTTPS:
 
 ```bash
-t3 serve --tailscale-serve
+cplane serve --tailscale-serve
 ```
 
 For an already-running server:
 
 ```bash
-t3 pair --tailscale
+cplane pair --tailscale
 ```
 
 The pairing link uses an address such as `https://machine.tailnet.ts.net/`.
@@ -123,7 +123,7 @@ tailscale serve --https=443 off
 ```
 
 If that port is already in use, choose another with
-`--tailscale-serve-port`. See `t3 pair --help` for other pairing options.
+`--tailscale-serve-port`. See `cplane pair --help` for other pairing options.
 
 ### Hosted web app
 
@@ -165,7 +165,7 @@ For Antigravity's Google callback on a remote host, see
 On the host, **Settings → Connections** lets authorized administrators create
 pairing links and revoke client sessions. Revoking an unused link prevents new
 pairings; revoke a device's session to remove its existing access. Command-line
-management is available through `t3 auth --help`.
+management is available through `cplane auth --help`.
 
 A session with an open connection stays listed after its access credential
 expires.
