@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import {
   asMoveArchiveError,
@@ -14,10 +15,12 @@ import {
 
 const maxRecord = 1024 * 1024;
 const signature = Buffer.from("CPMOVE02");
+// Same compact JSON as before, so existing archive file names still match.
+const encodeBinding = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 export const archivePath = Effect.fnUntraced(function* (root: string, binding: readonly string[]) {
   return (yield* Path.Path).join(
     root,
-    NodeCrypto.createHash("sha256").update(JSON.stringify(binding)).digest("hex") + ".history",
+    NodeCrypto.createHash("sha256").update(encodeBinding(binding)).digest("hex") + ".history",
   );
 });
 

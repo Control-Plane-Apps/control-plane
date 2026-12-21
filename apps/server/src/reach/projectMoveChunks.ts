@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import type { PlatformError } from "effect/PlatformError";
 
 // Leave space for the Reach envelope and base64 expansion even on a relay.
@@ -29,6 +30,11 @@ export const asMoveArchiveError = <A, E extends MoveArchiveError | PlatformError
   Effect.mapError(effect, (error) =>
     error._tag === "MoveArchiveError" ? error : new MoveArchiveError({ message: error.message }),
   );
+
+// Same compact JSON as before, so partial transfers resume across versions.
+const encodeTransferKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(Schema.Union([Schema.String, Schema.Finite]))),
+);
 
 const hash = (bytes: Uint8Array | string) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
@@ -103,7 +109,7 @@ export const incomingMove = Effect.fnUntraced(function* (
 ) {
   yield* asMoveArchiveError(validate(archive));
   const fs = yield* FileSystem.FileSystem;
-  const key = hash(JSON.stringify([...binding, archive.sha256, archive.bytes]));
+  const key = hash(encodeTransferKey([...binding, archive.sha256, archive.bytes]));
   const path = (yield* Path.Path).join(root, key + ".part");
   const resume = Effect.gen(function* () {
     yield* fs.makeDirectory(root, { recursive: true, mode: 0o700 });

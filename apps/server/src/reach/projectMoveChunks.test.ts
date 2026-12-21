@@ -4,7 +4,10 @@ import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { incomingMove, moveChunkBytes, readMoveChunk } from "./projectMoveChunks.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const failure = <A, E extends { readonly message: string }, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.map(Effect.flip(effect), (error) => error.message);
@@ -73,7 +76,7 @@ it.layer(NodeServices.layer)("move archive chunks", (it) => {
         let offset = yield* transfer.resume;
         while (offset < archive.bytes) {
           const chunk = yield* readMoveChunk(path, archive, offset);
-          assert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 1024 * 1024);
+          assert.ok(Buffer.byteLength(encodeJson(chunk)) < 1024 * 1024);
           offset = yield* transfer.append(chunk);
           if (offset === moveChunkBytes * 121) {
             transfer = yield* incomingMove(root, binding, archive);
