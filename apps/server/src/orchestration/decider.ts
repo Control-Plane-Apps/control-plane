@@ -1,6 +1,6 @@
 import { isProgressQuestion } from "./progressClarification.ts";
 import { clarificationDestinationMatches, quietRetryCommand } from "@cp/contracts";
-import { numberedChoices } from "./quietStatus.ts";
+import { matchesAnswerVersion, numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   EventId,
@@ -1092,15 +1092,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           quietRetryCommand(thread.id, command.messageId, command.createdAt).commandId ||
         !receipts?.length ||
         !receipts.every((r) => {
-          const d = owner.statuses?.find((s) => s.id === r.statusId && !s.dismissedAt)?.decision;
           return (
             r.projectId === project.id &&
             r.coordinatorThreadId === thread.id &&
             r.stage === "failed" &&
             r.retryable &&
-            d?.answerMessageId === command.messageId &&
-            d.openedAt === r.version &&
-            !d.confirmedAt
+            owner.statuses?.some((row) => matchesAnswerVersion(row, r))
           );
         }) ||
         thread.activities.some(

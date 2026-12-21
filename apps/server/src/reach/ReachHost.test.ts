@@ -1,7 +1,10 @@
+import { answerReceipts } from "../orchestration/quietStatus.ts";
 import * as Legacy from "./status139.fixture.ts";
 import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
 import { TestClock } from "effect/testing";
 import {
+  quietRetryCommand,
+  MessageId,
   AssistantNeedsYouReplyResult,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
@@ -780,6 +783,42 @@ describe("ReachHost", () => {
           expect(messages[0]?.text).toContain("First?\nYes\n\nSecond?\nYes");
           const partial = yield* read;
           expect(partial.decision?.question).toBe("Third?");
+          const messageId = MessageId.make(messages[0]!.messageId);
+          const receipts = answerReceipts(
+            ACME,
+            ACME_COORD,
+            [],
+            [partial],
+            new Map([[messageId, "dropped"]]),
+          );
+          expect(receipts.map((r) => r.retryable)).toEqual([true, true]);
+          yield* dispatch({
+            type: "thread.quiet.publish",
+            threadId: ACME_COORD,
+            commandId: cid(),
+            createdAt: AT,
+            quietThread: {
+              revision: 1,
+              updatedAt: AT,
+              items: [],
+              decisions: [],
+              readRevision: 0,
+              activity: [],
+              activeCount: 0,
+              alertIds: [],
+              history: [],
+              answerReceipts: receipts,
+            },
+          });
+          const retry = quietRetryCommand(ACME_COORD, messageId, AT);
+          const receipt = yield* dispatch(retry);
+          expect(yield* dispatch(retry)).toEqual(receipt);
+          expect(
+            yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+              threadId: ACME_COORD,
+            }),
+          ).toEqual(messages);
+          expect((yield* read).decision?.question).toBe("Third?");
           const move = (updatedAt: string) =>
             call("status.move", { ...target, updatedAt, nextDeploy: true }, Schema.Unknown);
           expect((yield* move(row.updatedAt)).ok).toBe(false);
@@ -791,6 +830,114 @@ describe("ReachHost", () => {
           });
         }),
       ),
+  );
+
+  it.effect("keeps removed versions stale across same-tick replacement and recreation", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        const write = (names: string[]) =>
+          dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            createdAt: AT,
+            change: names.length
+              ? {
+                  kind: "upsert",
+                  id: "same",
+                  title: "Work",
+                  summary: "Ready",
+                  questions: names.map((question) => ({
+                    question,
+                    recommendation: "Yes",
+                    answer: "Yes",
+                  })),
+                }
+              : { kind: "remove", id: "same" },
+          });
+        const read = Effect.gen(function* () {
+          const project = Option.getOrThrow(
+            yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+          );
+          return project.assistant!.statuses![0]!;
+        });
+        yield* write(["A", "B", "C", "D", "E"]);
+        const original = yield* read;
+        const last = original.questions!.at(-1)!.openedAt;
+        const stale = (openedAt: string) =>
+          call(
+            "status.submit",
+            {
+              environmentId: SELF,
+              projectId: ACME,
+              coordinatorThreadId: ACME_COORD,
+              statusId: "same",
+              answers: [{ openedAt, response: "Yes" }],
+            },
+            AssistantNeedsYouReplyResult,
+          );
+        yield* write(["A"]);
+        yield* write(["A", "Replacement", "Another", "Third"]);
+        const replacement = yield* read;
+        expect(replacement.questions![0]!.openedAt).toBe(original.questions![0]!.openedAt);
+        expect(Date.parse(replacement.questions![1]!.openedAt)).toBeGreaterThan(Date.parse(last));
+        expect((yield* stale(last)).ok).toBe(false);
+        yield* write([]);
+        yield* write(["Recreated"]);
+        expect(Date.parse((yield* read).decision!.openedAt)).toBeGreaterThan(
+          Date.parse(replacement.questions!.at(-1)!.openedAt),
+        );
+        expect((yield* stale(original.questions![0]!.openedAt)).ok).toBe(false);
+        expect(
+          yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+            threadId: ACME_COORD,
+          }),
+        ).toHaveLength(0);
+      }),
+    ),
+  );
+
+  it.effect("checks the terminal outcomes before moving work to the next deploy", () =>
+    run(
+      Effect.gen(function* () {
+        const write = (labels: string[]) =>
+          dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            createdAt: AT,
+            change: {
+              kind: "upsert",
+              id: "work",
+              title: "Work",
+              summary: "Ready",
+              outcomes: labels.map((label) => ({ label, complete: false })),
+            },
+          });
+        const read = Effect.gen(function* () {
+          const project = Option.getOrThrow(
+            yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+          );
+          return project.assistant!.statuses![0]!;
+        });
+        const move = (updatedAt: string) =>
+          call(
+            "status.move",
+            { environmentId: SELF, projectId: ACME, statusId: "work", updatedAt, nextDeploy: true },
+            Schema.Unknown,
+          );
+        yield* write(["Started", "In the build", "Tested"]);
+        const invalid = yield* read;
+        expect((yield* move(invalid.updatedAt)).ok).toBe(false);
+        expect(yield* read).toEqual(invalid);
+        yield* write(["Started", "Tested", "In the build"]);
+        expect((yield* move((yield* read).updatedAt)).ok).toBe(true);
+        expect((yield* read).nextDeploy).toBe(true);
+      }),
+    ),
   );
 
   it.effect("refuses a remote Status write whose actor does not match", () =>

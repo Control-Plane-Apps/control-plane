@@ -86,7 +86,7 @@ import {
   HttpServer,
 } from "effect/unstable/http";
 import { OtlpSerialization, OtlpTracer } from "effect/unstable/observability";
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
+import { Rpc, RpcClient, RpcGroup, RpcSerialization } from "effect/unstable/rpc";
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as Socket from "effect/unstable/socket/Socket";
 import { vi } from "vite-plus/test";
@@ -7367,6 +7367,68 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const persisted = yield* fs.readFileString(path.join(workspaceDir, "nested", "created.txt"));
       assert.equal(persisted, "written-by-rpc");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "rejects server-only Status commands at websocket dispatch before reaching the engine",
+    () =>
+      Effect.gen(function* () {
+        const dispatched: string[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                  return { sequence: dispatched.length };
+                }),
+            },
+          },
+        });
+        const wsUrl = yield* getWsServerUrl("/ws");
+        // A permissive test encoder makes the actual server decode each wire payload.
+        const tag = ORCHESTRATION_WS_METHODS.dispatchCommand;
+        yield* RpcClient.make(
+          RpcGroup.make(
+            Rpc.make(tag, {
+              payload: Schema.Unknown,
+              success: Schema.Unknown,
+              error: Schema.Unknown,
+            }),
+          ),
+        ).pipe(
+          Effect.flatMap((client) =>
+            Effect.gen(function* () {
+              for (const identity of [
+                {},
+                { actor: "status-model", expectedRevision: null },
+                { actorThreadId: "owner" },
+              ]) {
+                const result = yield* Effect.exit(
+                  client[tag]({
+                    type: "project.status.set",
+                    projectId: "acme",
+                    commandId: "client-write",
+                    createdAt: "2026-12-21T00:00:00.000Z",
+                    change: { kind: "upsert", id: "ship", title: "Ship", summary: "Ready" },
+                    ...identity,
+                  }),
+                );
+                assert.strictEqual(result._tag, "Failure");
+              }
+              assert.deepStrictEqual(dispatched, []);
+              yield* client[tag]({
+                type: "project.meta.update",
+                projectId: "acme",
+                commandId: "valid",
+                title: "Renamed",
+              });
+              assert.deepStrictEqual(dispatched, ["project.meta.update"]);
+            }),
+          ),
+          Effect.provide(wsRpcProtocolLayer(wsUrl)),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("creates a missing workspace root during websocket project.create dispatch", () =>

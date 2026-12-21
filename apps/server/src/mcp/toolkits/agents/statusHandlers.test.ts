@@ -452,7 +452,7 @@ describe("cp_status_set", () => {
           title: "Payouts",
           state: "working",
           summary: "Flag going on for three pilots.",
-          updatedAt: NOW,
+          updatedAt: "2026-10-28T12:00:00.001Z",
         });
       }),
     ),
@@ -1139,7 +1139,7 @@ describe("StatusDeadlineReactor", () => {
         );
         yield* restarted.sweep;
         expect(yield* reminders).toHaveLength(1);
-        yield* tools.set(COORDINATOR, {
+        const edited = yield* tools.set(COORDINATOR, {
           kind: "decide",
           id: "payouts",
           question: "Release to everyone?",
@@ -1147,7 +1147,11 @@ describe("StatusDeadlineReactor", () => {
         });
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(1);
-        yield* TestClock.setTime(firstDue + threeDays);
+        const revisedDue = Date.parse(edited.status!.decision!.openedAt) + threeDays;
+        yield* TestClock.setTime(revisedDue - 1);
+        yield* reactor.sweep;
+        expect(yield* reminders).toHaveLength(1);
+        yield* TestClock.setTime(revisedDue);
         yield* reactor.sweep;
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(2);

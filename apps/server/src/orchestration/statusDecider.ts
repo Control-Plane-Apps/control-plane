@@ -102,6 +102,7 @@ function nextDecision(
   change: UpsertChange,
   stored: ProjectStatusDecision | undefined,
   now: string,
+  versionFloor: string | undefined,
 ): { readonly decision: ProjectStatusDecision | undefined } | string {
   // An empty "why" only clears; it never opens or reshapes a decision.
   const setsWhy = change.why !== undefined && change.why.trim().length > 0;
@@ -193,7 +194,7 @@ function nextDecision(
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
       ...(blocking ? { blocking } : {}),
-      openedAt: nextStatusVersion(stored?.openedAt, now),
+      openedAt: nextStatusVersion(versionFloor, now),
     },
   };
 }
@@ -204,6 +205,28 @@ function nextStatusVersion(prior: string | undefined, now: string): string {
   if (!prior) return now;
   const previous = Date.parse(prior);
   return Date.parse(now) > previous ? now : DateTime.formatIso(DateTime.makeUnsafe(previous + 1));
+}
+
+function latestVersion(...versions: Array<string | undefined>) {
+  return versions.reduce<string | undefined>(
+    (latest, value) =>
+      value && (!latest || Date.parse(value) > Date.parse(latest)) ? value : latest,
+    undefined,
+  );
+}
+
+function rowVersion(status: ProjectStatus | undefined) {
+  return latestVersion(
+    status?.updatedAt,
+    status?.decision?.openedAt,
+    ...(status?.questions ?? []).map((q) => q.openedAt),
+  );
+}
+
+function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
+  return (
+    !outcomes || (outcomes.at(-2)?.label === "Tested" && outcomes.at(-1)?.label === "In the build")
+  );
 }
 
 /** The record one upsert produces, or why it is refused. */
@@ -295,14 +318,7 @@ export function applyStatusUpsert(input: {
   ) {
     return "Use three to six distinct outcomes with short labels.";
   }
-  if (
-    nextDeploy &&
-    (change.nextDeploy !== undefined ||
-      change.outcomes?.some((item, i) => item.label !== stored?.outcomes?.[i]?.label) ||
-      (change.outcomes && change.outcomes.length !== stored?.outcomes?.length)) &&
-    outcomes &&
-    (outcomes.at(-2)?.label !== "Tested" || outcomes.at(-1)?.label !== "In the build")
-  )
+  if (nextDeploy && !hasDeployOutcomes(outcomes))
     return "Next deploy outcomes must end with Tested and In the build.";
   if (change.update !== undefined && !validStatusUpdate(change.update))
     return "An update needs one or two sentences of at most 600 characters total.";
@@ -325,6 +341,7 @@ export function applyStatusUpsert(input: {
     return "action and url belong on a your-move row.";
   if (explicit !== "waiting" && change.waitingOn !== undefined)
     return "waitingOn belongs on a waiting row.";
+  const versionFloor = latestVersion(rowVersion(stored), project?.assistant?.removedStatusVersion);
   let questions = stored?.questions;
   if (change.questions) {
     const { questions: incoming, ...single } = change;
@@ -336,10 +353,7 @@ export function applyStatusUpsert(input: {
     )
       return "Send a nonempty question list without single decision fields.";
     const prior = questions ?? (stored?.decision ? [stored.decision] : []);
-    let version = prior.reduce<string | undefined>(
-      (v, q) => (!v || q.openedAt > v ? q.openedAt : v),
-      stored?.updatedAt,
-    );
+    let version = versionFloor;
     const batch: ProjectStatusDecision[] = [];
     for (const item of incoming) {
       if (
@@ -379,7 +393,7 @@ export function applyStatusUpsert(input: {
     ? { decision: currentQuestion(questions!) }
     : explicit && explicit !== "decide"
       ? { decision: undefined }
-      : nextDecision(change, stored?.decision, now);
+      : nextDecision(change, stored?.decision, now, versionFloor);
   if (typeof decided === "string") return decided;
   let { decision } = decided;
   if (change.confirmAnswer) {
@@ -478,7 +492,11 @@ export function applyStatusUpsert(input: {
     ...(detail !== undefined ? { detail } : {}),
     ...(agents !== undefined ? { agents } : {}),
     ...(decision !== undefined ? { decision } : {}),
-    updatedAt: nextStatusVersion(stored?.updatedAt, now),
+    updatedAt: latestVersion(
+      nextStatusVersion(rowVersion(stored), now),
+      decision?.openedAt,
+      ...(questions ?? []).map((q) => q.openedAt),
+    )!,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
   if (
@@ -1043,7 +1061,18 @@ export function withStatus(
         ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
         : [...stored, normalized];
   const { statuses: _statuses, ...marker } = assistant;
-  return next.length > 0 ? { ...marker, statuses: next } : marker;
+  const removedStatusVersion =
+    normalized === null
+      ? latestVersion(
+          marker.removedStatusVersion,
+          rowVersion(stored.find((entry) => entry.id === statusId)),
+        )
+      : marker.removedStatusVersion;
+  return {
+    ...marker,
+    ...(removedStatusVersion ? { removedStatusVersion } : {}),
+    ...(next.length ? { statuses: next } : {}),
+  };
 }
 
 /** Recheck the user's observed action version in the serialized command queue. */
@@ -1065,6 +1094,11 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     return yield* invariant(command.type, "This workstream is no longer available.");
   }
   if (command.action === "next-deploy" || command.action === "everything-else") {
+    if (command.action === "next-deploy" && !hasDeployOutcomes(status.outcomes))
+      return yield* invariant(
+        command.type,
+        "Next deploy outcomes must end with Tested and In the build.",
+      );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
     return yield* statusEvent(command, status.id, {
