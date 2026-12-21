@@ -6,7 +6,7 @@ only runs while the server is running on that host.
 
 ## One entry per home
 
-[`ScheduleHost`](../../apps/server/src/schedules/ScheduleHost.ts) keeps a single OS entry per T3
+[`ScheduleHost`](../../apps/server/src/schedules/ScheduleHost.ts) keeps a single OS entry per Control Plane
 home, labeled `<appId>.schedules.<homeKey>` (`homeKey` hashes the environment id, so it survives a
 home move). Its calendar is the union of every enabled schedule in an unarchived Project, and it is
 removed when none is left. The entry runs the hidden
