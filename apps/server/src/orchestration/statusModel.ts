@@ -276,19 +276,28 @@ export function affectedRows(
   threads: readonly string[],
   text: string,
 ) {
-  const body = reportBody({ text }).toLowerCase();
+  const original = reportBody({ text });
+  const body = original.toLowerCase();
   const named = board.filter((row) => {
     const title = row.title.toLowerCase();
-    const at = body.indexOf(title);
+    const matches = original.matchAll(
+      new RegExp(
+        "(?<![\\p{L}\\p{N}])" + title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{N}])",
+        "giu",
+      ),
+    );
     return (
       text.includes("[status:" + row.id + "]") ||
       text.includes("[status:" + row.id + "@") ||
-      (at >= 0 &&
-        (at === 0 ||
+      Array.from(matches).some(
+        (match) =>
+          match.index === 0 ||
           title.includes(" ") ||
-          /(?:correction|reopen|rollback|rolled back|revert)/.test(body)) &&
-        !/[\p{L}\p{N}]/u.test(body[at - 1] ?? "") &&
-        !/[\p{L}\p{N}]/u.test(body[at + title.length] ?? ""))
+          match[0] === row.title ||
+          /\b(?:correction|reopen\w*|rollback|rolled back|revert\w*|pulled|removed|withdrew|withdrawn|reviewing|testing)\b/.test(
+            body,
+          ),
+      )
     );
   });
   return (
@@ -420,6 +429,12 @@ function scopedReport(row: ProjectStatus, body: string) {
     : body;
 }
 
+function failedVerification(text: string) {
+  return /\b(?:(?:test(?:s|ing)?|checks?|verification|re-?runs?|retests?) (?:has |have |still )?(?:failed|failing|did not pass)\b|failed (?:the |a |its )?(?:tests?|checks?|verification|re-?run|retest)\b)/i.test(
+    text,
+  );
+}
+
 // Bind predicates to their subject. In "tests passed and were merged" the
 // second predicate still describes tests, not the deliverable.
 function observations(row: ProjectStatus, body: string) {
@@ -433,6 +448,9 @@ function observations(row: ProjectStatus, body: string) {
   const invalid = new Set<Milestone>();
   let uncertain = false;
   let subject = false;
+  // A pronoun may refer back to the feature only while it remains the
+  // established referent. Naming a test belonging to it changes that referent.
+  let featureReferent = false;
   for (const sentence of text.split(/[.!;]\s+/)) {
     // An omitted subject in a new sentence may continue a named feature,
     // but never a test suite or another explicit subject.
@@ -443,13 +461,20 @@ function observations(row: ProjectStatus, body: string) {
       const checks = /^(?:all |every |the )?(?:test[s]?|check[s]?|verification|testing)\b/.test(
         predicate,
       );
-      if (explicit) subject = true;
-      if (checks) subject = false;
+      if (explicit) {
+        if (!clause.startsWith("it ")) featureReferent = true;
+        subject = featureReferent;
+      }
+      if (checks) {
+        subject = false;
+        if (explicit || /^(?:the )?(?:test|check|rerun)\b/.test(predicate)) featureReferent = false;
+      }
       if (
-        /^(?:(?:all |every |the )?(?:tests?|checks?|verification)(?: for @row)? (?:have |still )?(?:pass(?:ed)?|succeeded|came back green)|(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun))$/.test(
+        /^(?:(?:all |every |the )?(?:tests?|checks?|verification|re-?runs?|retests?)(?: for @row)? (?:have |still )?(?:pass(?:ed)?|succeeded|came back green)|(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun))$/.test(
           predicate,
         )
       ) {
+        invalid.delete("tested");
         facts.add("tested");
         continue;
       }
@@ -458,7 +483,10 @@ function observations(row: ProjectStatus, body: string) {
           clause,
         )
       ) {
-        if (named) facts.add("built");
+        if (named && (!clause.endsWith(" it") || featureReferent)) {
+          featureReferent = true;
+          facts.add("built");
+        } else uncertain = true;
         subject = false;
         continue;
       }
@@ -491,12 +519,14 @@ function observations(row: ProjectStatus, body: string) {
       }
       if (
         named &&
+        (featureReferent || clause.includes("@row")) &&
         (/^(?:(?:the |all |the entire )?(?:work|job|assignment)(?: on @row)? (?:is |has )?(?:complete[d]?|done|finished|concluded successfully|ends here)|nothing (?:else )?remains on the assignment|(?:the )?team signed off on @row as finished|that wraps up @row)$/.test(
           clause,
         ) ||
-          (explicit && /^(?:is|are) (?:complete|finished|done)$/.test(predicate)))
+          (explicit && subject && /^(?:is|are) (?:complete|finished|done)$/.test(predicate)))
       ) {
         facts.add("complete");
+        if (clause.includes("@row")) featureReferent = true;
         subject = false;
         continue;
       }
@@ -512,9 +542,12 @@ function observations(row: ProjectStatus, body: string) {
       if (
         /^(?:(?:the )?(?:old |prior )?test(?:s| results) (?:are invalid|were withdrawn|failed)|failed (?:the )?(?:first )?test(?:s|ing)?)$/.test(
           predicate,
-        )
-      )
+        ) ||
+        failedVerification(predicate)
+      ) {
+        facts.delete("tested");
         invalid.add("tested");
+      }
       if (
         /^(?:(?:was |is )?(?:removed|pulled|omitted) from the build(?: for repackaging)?|the build no longer contains (?:it|@row|the change))$/.test(
           predicate,
@@ -594,6 +627,41 @@ function activeChange(
 ): StatusChange | undefined {
   const base = { id: row.id, title: row.title };
   const scoped = scopedReport(row, body);
+  // A custom outcome can be confirmed or reopened by its exact existing
+  // label. Never take new labels or progress values from model prose.
+  if (proposal.statusKind === "in-progress" && scoped !== body && row.outcomes) {
+    for (const outcome of row.outcomes) {
+      if (outcomesByLabel.has(outcome.label.toLowerCase())) continue;
+      const fact = scoped.replace(/[.!]$/, "");
+      const complete = fact === outcome.label + " is complete";
+      if (!complete && fact !== outcome.label + " was reopened") continue;
+      if (
+        outcome.complete === complete ||
+        (complete && row.outcomes.every((o) => o === outcome || o.complete))
+      )
+        return;
+      const summary = complete ? "An outcome is complete." : "An outcome was reopened.";
+      return {
+        ...base,
+        statusKind: "in-progress",
+        summary,
+        update: fact + ".",
+        outcomes: row.outcomes.map((o) => (o === outcome ? { ...o, complete } : o)),
+      };
+    }
+  }
+  // A future plan after a confirmed queue change does not qualify that change.
+  const stage = proposal.statusKind === "queued" ? scoped.split(/[.!;]/, 1)[0]! : scoped;
+  if (
+    proposal.statusKind !== "waiting" &&
+    /\b(?:not|never|no longer|neither|without|if|might|may|would|could|should|will)\b|n['’]t\b|\?/i.test(
+      stage.replace(
+        /(?:the change is |it is |the build )no longer (?:in the build|contains it)/gi,
+        "",
+      ),
+    )
+  )
+    return;
   // A reopened change may invalidate checks without withdrawing a build.
   // Lower only the milestones explicitly contradicted by this report.
   if (
@@ -623,7 +691,7 @@ function activeChange(
   }
   if (
     proposal.statusKind === "queued" &&
-    /\b(?:returned to (?:the )?queue|back (?:on|in) (?:the )?(?:backlog|queue))\b/i.test(scoped)
+    /\b(?:returned to (?:the )?queue|back (?:on|in) (?:the )?(?:backlog|queue))\b/i.test(stage)
   ) {
     const summary = "Work is back in the queue.";
     return { ...base, statusKind: "queued", summary, update: summary };
@@ -641,29 +709,6 @@ function activeChange(
         : "Work has resumed.";
     return { ...base, statusKind: "in-progress", summary, update: summary };
   }
-  // A custom outcome can be confirmed or reopened by its exact existing
-  // label. Never take new labels or progress values from model prose.
-  if (proposal.statusKind === "in-progress" && scoped !== body && row.outcomes) {
-    for (const outcome of row.outcomes) {
-      if (outcomesByLabel.has(outcome.label.toLowerCase())) continue;
-      const fact = scoped.replace(/[.!]$/, "");
-      const complete = fact === outcome.label + " is complete";
-      if (!complete && fact !== outcome.label + " was reopened") continue;
-      if (
-        outcome.complete === complete ||
-        (complete && row.outcomes.every((o) => o === outcome || o.complete))
-      )
-        return;
-      const summary = complete ? "An outcome is complete." : "An outcome was reopened.";
-      return {
-        ...base,
-        statusKind: "in-progress",
-        summary,
-        update: fact + ".",
-        outcomes: row.outcomes.map((o) => (o === outcome ? { ...o, complete } : o)),
-      };
-    }
-  }
   if (
     proposal.statusKind === "waiting" &&
     !/\b(?:not|never|no longer|unblocked|resolved|previous|earlier|older|resumed)\b|\?/i.test(body)
@@ -680,6 +725,7 @@ function activeChange(
     )?.[1];
     const subject = dependency?.[4] ?? needed;
     const failed =
+      failedVerification(scoped) ||
       /^(?:(?:the )?(?:checks|tests|build|deployment|packaging) failed|failed to start|error|interrupted|stopped|open failed|lost failed)[.!]?$/i.test(
         scoped,
       );
@@ -703,6 +749,30 @@ function activeChange(
     };
   }
   if (proposal.statusKind !== "in-progress") return;
+  // Retain an ordinary, source-backed activity report even when it
+  // carries no milestone or outcome change.
+  const action =
+    /^(?:(?:we|i|the team) (?:have |has )?(?:started|began|continued|are|am|is) )(reviewing|testing|checking|implementing|packaging|designing|investigating) (.+?)[.!]?$/i.exec(
+      body,
+    );
+  const underway =
+    /^(?:is |are )?(?:undergoing|under|in) (review|testing|development|design|investigation|verification)[.!]?$/i.exec(
+      scoped,
+    );
+  if (
+    (action && action[2]?.toLowerCase() === row.title.toLowerCase()) ||
+    (underway && scoped !== body)
+  ) {
+    const summary = action
+      ? action[1]!.slice(0, 1).toUpperCase() + action[1]!.slice(1) + " is underway."
+      : "The change is under " + underway![1] + ".";
+    return {
+      ...base,
+      statusKind: "in-progress",
+      summary: body.length <= 60 ? body : summary,
+      update: body,
+    };
+  }
   const activity =
     /^(?:(?:is|are) )?being (tested|reviewed|packaged|implemented|checked)[.!]?$/i.exec(scoped);
   if (activity) {
@@ -772,14 +842,14 @@ export function validatedChanges(
               timestamp(e.at) < timestamp(evidence.at),
           )
           .sort((a, b) => timestamp(a.at) - timestamp(b.at));
-        let tested = false;
+        let tested: boolean | undefined;
         for (const e of ordered) {
           const seen = observations(row, reportBody(e));
           if (
             seen.invalid.has("tested") ||
             /\b(?:reopen\w*|reverted|rolled back|correction|failed|invalidated)\b/i.test(e.text)
           )
-            tested = false;
+            tested = seen.invalid.has("tested") ? false : undefined;
           else if (!seen.uncertain && seen.facts.has("tested")) tested = true;
         }
         if (invalid.has("built") && proposal.statusKind === "in-progress") {
@@ -788,6 +858,7 @@ export function validatedChanges(
             : "The change is out of the build.";
           change = { ...change, update: change.summary + " " + reason };
         }
+        if (tested === false && !facts.has("tested")) invalid.add("tested");
         if (invalid.size || tested || facts.has("tested"))
           change = {
             ...change,

@@ -408,13 +408,34 @@ it.effect(
         enqueue(id, note("other"));
         const fiber = yield* Effect.forkScoped(task);
         yield* Deferred.await(started);
-        enqueue(id, { ...note("line"), text: "Reopening this change", at: "2026-01-02" });
+        const text = "We pulled Search from the build.";
+        const ids = affectedRows(
+          [
+            {
+              id: "line",
+              title: "Search",
+              summary: "Testing.",
+              state: "working",
+              updatedAt: "2026-01-01",
+            },
+            {
+              id: "other",
+              title: "Research",
+              summary: "Testing.",
+              state: "working",
+              updatedAt: "2026-01-01",
+            },
+          ],
+          ["coordinator"],
+          text,
+        );
+        enqueue(id, { ...note("line"), ids, text, at: "2026-01-02" });
         enqueue(id, { ...note("other"), turnOnly: true, at: "2026-01-02" });
         yield* Deferred.succeed(resume, undefined);
         yield* Fiber.join(fiber);
         expect(batches).toEqual([
           ["line", "other"],
-          ["line", "Reopening this change", "other"],
+          ["line", text, "other"],
         ]);
       }),
     ),

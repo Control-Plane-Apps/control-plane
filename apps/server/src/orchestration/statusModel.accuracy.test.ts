@@ -478,3 +478,87 @@ describe("workstream evidence across reports", () => {
     ).toBe("done");
   });
 });
+
+describe("subjects and current activity", () => {
+  const active = { ...done, statusKind: "in-progress" as const };
+  it("keeps test pronouns separate from the feature, including in omitted edits", () => {
+    for (const claim of [
+      "It was included in the build. Work is complete.",
+      "It was merged into main.",
+      "It was released.",
+      "The build contains it. Work is complete.",
+    ]) {
+      const event = report("Calendar links test passed. " + claim);
+      for (const proposals of [[], [done], [active]])
+        expect(validatedChanges([row], [event], proposals), claim).toEqual([]);
+    }
+    expect(
+      validatedChanges(
+        [row],
+        [report("Calendar links passed tests. It was included in the build. Work is complete.")],
+        [],
+      )[0]?.statusKind,
+    ).toBe("done");
+  });
+  it("maps a later withdrawal in the middle of a sentence to one whole title", () => {
+    const search = { ...row, title: "Search", agents: [ThreadId.make("worker")] };
+    const correction = {
+      ...report("We pulled Search from the build.", 4),
+      ids: [],
+      from: "Coordinator",
+    };
+    expect(
+      affectedRows(
+        [search, { ...row, id: "other", title: "Research" }],
+        ["coordinator"],
+        correction.text,
+      ),
+    ).toEqual([row.id]);
+    expect(
+      validatedChanges([search], [correction, report(build.text.replace(row.title, "Search"))], []),
+    ).toEqual([]);
+  });
+  it("withdraws prior credit after a failed rerun until a new pass", () => {
+    const passed = report("Calendar links passed tests.", 1);
+    const failed = report("The rerun failed.", 2);
+    const waiting = report("Calendar links is blocked until access returns.", 4);
+    const prior = {
+      ...row,
+      outcomes: row.outcomes!.map((o) => ({ ...o, complete: o.label !== "In the build" })),
+    };
+    for (const events of [
+      [failed, passed],
+      [waiting, failed, passed],
+      [report("Tests passed but the rerun failed.")],
+      [waiting, report("The rerun passed.", 3), failed, passed],
+    ]) {
+      const result = validatedChanges([prior], events, [{ ...done, statusKind: "waiting" }]);
+      expect(result[0]?.statusKind).toBe("waiting");
+      expect(result[0]?.outcomes?.[1]?.complete).toBe(events.length === 4);
+    }
+  });
+  it("rejects negative or hypothetical activity and keeps affirmative review reports", () => {
+    for (const text of [
+      "Calendar links is not back in progress.",
+      "Calendar links might be open again.",
+      "We never started reviewing Calendar links.",
+    ])
+      expect(validatedChanges([row], [report(text)], [active])).toEqual([]);
+    for (const text of [
+      "We started reviewing Calendar links.",
+      "Calendar links is undergoing review.",
+      "The team continued implementing Calendar links.",
+    ])
+      expect(validatedChanges([row], [report(text)], [active])[0]).toMatchObject({
+        statusKind: "in-progress",
+        update: text,
+      });
+    expect(
+      validatedChanges(
+        [row],
+        [report("Calendar links is back on the backlog. Work will restart later.")],
+        [{ ...active, statusKind: "queued" }],
+      )[0]?.statusKind,
+    ).toBe("queued");
+  });
+});
