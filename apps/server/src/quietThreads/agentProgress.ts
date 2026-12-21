@@ -23,8 +23,10 @@ export interface AgentProgressRow {
 export const AGENT_ITEM_PREFIX = "agent:";
 
 // Older events stay out so an upgrade or a reconnect never replays a backlog
-// of finished agents. An item already shown keeps updating while it lives.
+// of finished agents. A live item already shown keeps updating while it lives;
+// finishes and failures leave once stale, so settled agents never pile up.
 const FRESH_MS = 15 * 60_000;
+const LIVE_KINDS = new Set(["needs-input", "progress"]);
 
 const clip = (text: string, max: number) =>
   text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
@@ -33,7 +35,8 @@ const clip = (text: string, max: number) =>
  * Derive coordinator progress rows from child agent state. A row exists only
  * for something worth saying: input needed, a failure, a finish, or plan
  * progress while running. Identical state yields identical rows, so the quiet
- * engine's value comparison suppresses empty or replayed updates.
+ * engine's value comparison suppresses empty or replayed updates. Live rows
+ * (input needed, progress) come before finishes and failures.
  */
 export function agentProgress(
   rows: readonly AgentProgressRow[],
@@ -74,7 +77,8 @@ export function agentProgress(
       at = row.planAt;
     } else continue;
     const time = Date.parse(at);
-    if (!shown.has(id) && !(Number.isFinite(time) && now - time < FRESH_MS)) continue;
+    const fresh = Number.isFinite(time) && now - time < FRESH_MS;
+    if (!fresh && !(LIVE_KINDS.has(kind) && shown.has(id))) continue;
     items.push({
       id,
       projectId: row.projectId,
@@ -84,5 +88,6 @@ export function agentProgress(
       updatedAt: at,
     });
   }
-  return items;
+  // Stable sort keeps the input order within each group.
+  return items.sort((a, b) => Number(!LIVE_KINDS.has(a.kind)) - Number(!LIVE_KINDS.has(b.kind)));
 }

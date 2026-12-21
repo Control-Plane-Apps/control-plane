@@ -43,13 +43,20 @@ it("says nothing for a running agent without a plan, and nothing for stale finis
   expect(agentProgress([row("a")], new Set(), now)).toEqual([]);
   const old = row("b", { session: "ready", turnState: "completed", turnAt: iso(now - HOUR) });
   expect(agentProgress([old], new Set(), now)).toEqual([]);
-  // Once shown, the row stays so its later changes are visible.
-  expect(agentProgress([old], new Set(["agent:b"]), now)).toMatchObject([{ kind: "done" }]);
+  // A stale finish or failure leaves even after it was shown.
+  expect(agentProgress([old], new Set(["agent:b"]), now)).toEqual([]);
+  const failed = row("d", { session: "error", turnAt: iso(now - HOUR), updatedAt: iso(now - HOUR) });
+  expect(agentProgress([failed], new Set(["agent:d"]), now)).toEqual([]);
+  // A shown live row stays so its later changes are visible.
+  const slow = row("e", { plan: plan(1, 3), planAt: iso(now - HOUR) });
+  expect(agentProgress([slow], new Set(), now)).toEqual([]);
+  expect(agentProgress([slow], new Set(["agent:e"]), now)).toMatchObject([{ kind: "progress" }]);
 });
 
-it("reports input requests and failures before progress", () => {
+it("lists live rows ahead of finishes and failures", () => {
   const items = agentProgress(
     [
+      row("f", { session: "ready", turnState: "completed" }),
       row("a", { pendingInput: 1, plan: plan(1, 3), planAt: iso(now) }),
       row("b", { session: "error", lastError: "Provider crashed\nstack" }),
       row("c", { plan: plan(2, 5), planAt: iso(now) }),
@@ -59,8 +66,9 @@ it("reports input requests and failures before progress", () => {
   );
   expect(items.map((i) => [i.kind, i.text])).toEqual([
     ["needs-input", "Worker a needs input"],
-    ["failed", "Worker b failed: Provider crashed"],
     ["progress", "Worker c: 2 of 5 steps done, 3 left. Next: Step 3"],
+    ["done", "Worker f finished"],
+    ["failed", "Worker b failed: Provider crashed"],
   ]);
 });
 
