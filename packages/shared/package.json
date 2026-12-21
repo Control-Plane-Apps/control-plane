@@ -335,6 +335,10 @@
       "types": "./src/devHome.ts",
       "import": "./src/devHome.ts"
     },
+    "./homeMigration": {
+      "types": "./src/homeMigration.ts",
+      "import": "./src/homeMigration.ts"
+    },
     "./home": {
       "types": "./src/home.ts",
       "import": "./src/home.ts"
