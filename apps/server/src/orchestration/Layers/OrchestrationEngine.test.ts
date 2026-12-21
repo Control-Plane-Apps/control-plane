@@ -1462,34 +1462,32 @@ describe("OrchestrationEngine", () => {
               };
               yield* reconcileProviderSessions.pipe(
                 Effect.provide(
-                  ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
-                ),
-                Effect.provide(
-                  Layer.mock(ProviderSessionDirectory)({
-                    listBindings: () => Effect.succeed([]),
-                    getBinding: () => Effect.sync(() => Option.some(binding)),
-                    upsert: (next) =>
-                      Effect.sync(() => {
-                        binding = next;
-                        preparations.push(id);
-                      }),
-                  }),
-                ),
-                Effect.provide(
-                  Layer.mock(ProviderService)({
-                    listSessions: () => Effect.succeed([]),
-                    getCapabilities: () =>
-                      Effect.succeed({
-                        sessionModelSwitch: "in-session" as const,
-                        promptlessTurnContinuation: true,
-                      }),
-                    sendTurn: () =>
-                      Effect.gen(function* () {
-                        sends.push(id);
-                        yield* Deferred.succeed(sent, undefined);
-                        return { threadId, turnId: asTurnId("resumed") };
-                      }),
-                  }),
+                  Layer.mergeAll(
+                    ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+                    Layer.mock(ProviderSessionDirectory)({
+                      listBindings: () => Effect.succeed([]),
+                      getBinding: () => Effect.sync(() => Option.some(binding)),
+                      upsert: (next) =>
+                        Effect.sync(() => {
+                          binding = next;
+                          preparations.push(id);
+                        }),
+                    }),
+                    Layer.mock(ProviderService)({
+                      listSessions: () => Effect.succeed([]),
+                      getCapabilities: () =>
+                        Effect.succeed({
+                          sessionModelSwitch: "in-session" as const,
+                          promptlessTurnContinuation: true,
+                        }),
+                      sendTurn: () =>
+                        Effect.gen(function* () {
+                          sends.push(id);
+                          yield* Deferred.succeed(sent, undefined);
+                          return { threadId, turnId: asTurnId("resumed") };
+                        }),
+                    }),
+                  ),
                 ),
               );
               if (preparations.includes(id)) yield* Deferred.await(sent);
