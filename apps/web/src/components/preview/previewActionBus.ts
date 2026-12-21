@@ -15,7 +15,7 @@ export type PreviewAction =
   | "bookmark"
   | "bookmarks";
 
-const EVENT_NAME = "t3code:preview-action";
+const EVENT_NAME = "control-plane:preview-action";
 
 export function dispatchPreviewAction(action: PreviewAction): void {
   if (typeof window === "undefined") return;
