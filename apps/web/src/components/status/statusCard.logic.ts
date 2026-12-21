@@ -1,5 +1,8 @@
 import {
+  AuthOrchestrationOperateScope,
+  recommendedAnswerLabel,
   showsYourMoveAsStuck,
+  type AuthSessionState,
   type ProjectStatus,
   type ProjectStatusDecision,
 } from "@cp/contracts";
@@ -55,11 +58,20 @@ export type Choices = Readonly<Record<string, { custom: boolean; text: string }>
 export function selectedAnswers(questions: readonly ProjectStatusDecision[], choices: Choices) {
   return questions.flatMap((q) => {
     const choice = choices[q.openedAt];
-    const response = choice?.custom
-      ? choice.text.trim()
-      : choice
-        ? (q.answer ?? q.recommendation)
-        : "";
+    const response = choice?.custom ? choice.text.trim() : choice ? recommendedAnswerLabel(q) : "";
     return response ? [{ openedAt: q.openedAt, response }] : [];
   });
+}
+
+export function canWriteStatusCard(
+  supported: boolean,
+  desktopPrimary: boolean,
+  session: Pick<AuthSessionState, "authenticated" | "scopes"> | null,
+) {
+  return (
+    supported &&
+    (desktopPrimary ||
+      (session?.authenticated === true &&
+        session.scopes?.includes(AuthOrchestrationOperateScope) === true))
+  );
 }

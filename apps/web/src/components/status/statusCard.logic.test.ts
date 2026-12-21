@@ -1,6 +1,10 @@
-import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type ProjectStatus,
+  type ProjectStatusDecision,
+} from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
-import { cardLines, openQuestions, selectedAnswers } from "./statusCard.logic";
+import { canWriteStatusCard, cardLines, openQuestions, selectedAnswers } from "./statusCard.logic";
 
 const first = {
   question: "Ship?",
@@ -92,4 +96,26 @@ it("places user actions after questions and before other blocked lines", () => {
     ["waiting", "stuck"],
   ]);
   expect(lines[1]?.questions).toEqual([]);
+});
+
+it("requires Status support and an operating session on the owning environment", () => {
+  const operator = { authenticated: true, scopes: [AuthOrchestrationOperateScope] };
+  expect(canWriteStatusCard(false, false, operator)).toBe(false);
+  expect(canWriteStatusCard(false, true, null)).toBe(false);
+  expect(canWriteStatusCard(true, false, null)).toBe(false);
+  expect(canWriteStatusCard(true, false, { authenticated: true })).toBe(false);
+  expect(canWriteStatusCard(true, false, { authenticated: true, scopes: [] })).toBe(false);
+  expect(canWriteStatusCard(true, false, { ...operator, authenticated: false })).toBe(false);
+  expect(canWriteStatusCard(true, false, operator)).toBe(true);
+  expect(canWriteStatusCard(true, true, null)).toBe(true);
+});
+it("submits the shared legacy button label instead of the recommendation text", () => {
+  const legacy = {
+    question: first.question,
+    recommendation: first.recommendation,
+    openedAt: first.openedAt,
+  };
+  expect(selectedAnswers([legacy], { [legacy.openedAt]: { custom: false, text: "" } })).toEqual([
+    { openedAt: legacy.openedAt, response: "Go with recommendation" },
+  ]);
 });

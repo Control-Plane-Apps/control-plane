@@ -1,5 +1,11 @@
 import { useEffect, useState, useMemo, useRef } from "react";
-import type { ProjectStatus, ProjectStatusUpdate } from "@cp/contracts";
+import { create } from "zustand";
+import {
+  recommendedAnswerLabel,
+  type AssistantNeedsYouReplyResult,
+  type ProjectStatus,
+  type ProjectStatusUpdate,
+} from "@cp/contracts";
 import { cardLines, selectedAnswers, type CardLine, type Choices } from "./statusCard.logic";
 import "./statusCard.css";
 
@@ -10,7 +16,10 @@ export interface CardActions {
     before?: number,
   ) => Promise<{ updates: readonly ProjectStatusUpdate[]; before?: number }>;
   move?: (row: ProjectStatus, nextDeploy: boolean) => Promise<void>;
-  answer: (row: ProjectStatus, answers: ReturnType<typeof selectedAnswers>) => Promise<void>;
+  answer?: (
+    row: ProjectStatus,
+    answers: ReturnType<typeof selectedAnswers>,
+  ) => Promise<AssistantNeedsYouReplyResult>;
 }
 const bucket = (next: boolean) => (next ? "Next deploy" : "Everything else");
 function Mark({ line }: { line: CardLine }) {
@@ -239,44 +248,68 @@ function Move({ row, move }: { row: ProjectStatus; move: NonNullable<CardActions
     </div>
   );
 }
+// Keep the draft and submission lock across closing the card, moving a line and
+// remounting the coordinator. A choice belongs to one openedAt version only.
+type LineDraft = {
+  choices: Choices;
+  sending: boolean;
+  confirmed: readonly string[];
+};
+const emptyDraft: LineDraft = { choices: {}, sending: false, confirmed: [] };
+const useDrafts = create<Record<string, LineDraft>>(() => ({}));
+
 function Detail({
   line,
   actions,
-  drafts,
+  draftKey,
 }: {
   line: CardLine;
   actions: CardActions;
-  drafts: Map<string, Choices>;
+  draftKey: string;
 }) {
   const { row, questions } = line;
   const actionUrl = line.yourMove && row.url && /^https?:\/\//i.test(row.url) ? row.url : undefined;
-  const [choices, renderChoices] = useState<Choices>(() => drafts.get(row.id) ?? {});
-  function setChoices(next: Choices) {
-    if (Object.keys(next).length) drafts.set(row.id, next);
-    else drafts.delete(row.id);
-    renderChoices(next);
+  const { choices, sending, confirmed } = useDrafts((drafts) => drafts[draftKey] ?? emptyDraft);
+  const current = () => useDrafts.getState()[draftKey] ?? emptyDraft;
+  function updateChoice(version: string, value?: Choices[string]) {
+    const draft = current();
+    if (!actions.answer || draft.sending || draft.confirmed.includes(version)) return;
+    const next = { ...draft.choices };
+    if (value) next[version] = value;
+    else delete next[version];
+    useDrafts.setState({ [draftKey]: { ...draft, choices: next } });
+    if (value && !multiple && !value.custom) void submit(selectedAnswers(questions, next));
   }
-  const [sending, setSending] = useState(false);
   const answers = selectedAnswers(questions, choices);
   const multiple = questions.length > 1;
   const updating = actions.updating.includes(row.id);
-  function submit(batch: typeof answers) {
-    if (sending || !batch.length) return;
-    setSending(true);
-    void actions
-      .answer(row, batch)
-      .then(
-        () => {
-          const remaining = Object.fromEntries(
-            Object.entries(drafts.get(row.id) ?? {}).filter(
-              ([key]) => !batch.some((a) => a.openedAt === key),
-            ),
-          );
-          setChoices(remaining);
+  async function submit(batch: typeof answers) {
+    const draft = current();
+    if (
+      !actions.answer ||
+      draft.sending ||
+      !batch.length ||
+      batch.some((a) => draft.confirmed.includes(a.openedAt))
+    )
+      return;
+    useDrafts.setState({ [draftKey]: { ...draft, sending: true } });
+    try {
+      const result = await actions.answer(row, batch);
+      if (typeof result?.queued !== "boolean") return;
+      const remaining = { ...draft.choices };
+      for (const answer of batch) delete remaining[answer.openedAt];
+      useDrafts.setState({
+        [draftKey]: {
+          choices: remaining,
+          sending: false,
+          confirmed: [...draft.confirmed, ...batch.map((a) => a.openedAt)],
         },
-        () => {},
-      )
-      .finally(() => setSending(false));
+      });
+    } catch {
+      // The command reports the failure. Keep all choices for a retry.
+    } finally {
+      if (current().sending) useDrafts.setState({ [draftKey]: draft });
+    }
   }
   return (
     <>
@@ -302,11 +335,7 @@ function Detail({
           <ol className="sc-decisions" aria-label="Decisions">
             {questions.map((q) => {
               const choice = choices[q.openedAt];
-              const select = (custom: boolean, text: string) => {
-                const next = { ...choices, [q.openedAt]: { custom, text } };
-                setChoices(next);
-                if (!multiple && !custom) submit(selectedAnswers(questions, next));
-              };
+              const disabled = !actions.answer || sending || confirmed.includes(q.openedAt);
               return (
                 <li key={q.openedAt}>
                   <p>{q.question}</p>
@@ -323,19 +352,14 @@ function Detail({
                           key={String(custom)}
                           type="button"
                           aria-pressed={selected}
-                          disabled={sending}
+                          disabled={disabled}
                           onClick={() => {
-                            if (multiple && selected)
-                              setChoices(
-                                Object.fromEntries(
-                                  Object.entries(choices).filter(([key]) => key !== q.openedAt),
-                                ),
-                              );
-                            else select(custom, choice?.text ?? "");
+                            if (multiple && selected) updateChoice(q.openedAt);
+                            else updateChoice(q.openedAt, { custom, text: choice?.text ?? "" });
                           }}
                         >
                           {multiple && selected && <Check />}
-                          {custom ? "Something else" : (q.answer ?? q.recommendation)}
+                          {custom ? "Something else" : recommendedAnswerLabel(q)}
                         </button>
                       );
                     })}
@@ -344,13 +368,15 @@ function Detail({
                     <input
                       aria-label="Your answer"
                       autoFocus
-                      disabled={sending}
+                      disabled={disabled}
                       value={choice.text}
-                      onChange={(e) => select(true, e.target.value)}
+                      onChange={(e) =>
+                        updateChoice(q.openedAt, { custom: true, text: e.target.value })
+                      }
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                           e.preventDefault();
-                          if (!multiple) submit(answers);
+                          if (!multiple) void submit(answers);
                         }
                       }}
                     />
@@ -370,8 +396,8 @@ function Detail({
           )}
           <button
             type="button"
-            disabled={sending || !answers.length}
-            onClick={() => submit(answers)}
+            disabled={!actions.answer || sending || !answers.length}
+            onClick={() => void submit(answers)}
           >
             Submit
           </button>
@@ -382,8 +408,6 @@ function Detail({
 }
 export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActions, scope: string) {
   const lines = useMemo(() => cardLines(rows), [rows]);
-  // Keep custom answers while moving between lines without rerendering the thread on each key.
-  const drafts = useMemo(() => ({ scope, byLine: new Map<string, Choices>() }), [scope]);
   const [page, setPage] = useState<{ scope: string; next: boolean; id?: string }>();
   const visible = !!lines.length && page?.scope === scope;
   const line = visible ? lines.find((l) => l.row.id === page?.id) : undefined;
@@ -464,10 +488,10 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
       </header>
       {line ? (
         <Detail
-          key={drafts.scope + ":" + line.row.id}
+          key={JSON.stringify([scope, line.row.id])}
           line={line}
           actions={actions}
-          drafts={drafts.byLine}
+          draftKey={JSON.stringify([scope, line.row.id])}
         />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>

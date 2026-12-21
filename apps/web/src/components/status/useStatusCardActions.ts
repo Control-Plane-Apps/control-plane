@@ -4,12 +4,16 @@ import { Atom } from "effect/unstable/reactivity";
 import { useCallback, useMemo } from "react";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { environmentSession } from "~/state/session";
+import { canWriteStatusCard } from "./statusCard.logic";
 import type { CardActions } from "./StatusCard";
+
+const noSession = Atom.make(null);
 
 export function useStatusCardActions(
   project: ScopedProjectRef | null,
   coordinatorThreadId: ThreadId | undefined,
-  legacyAnswer: CardActions["answer"],
+  desktopPrimary: boolean,
 ): CardActions {
   const history = useAtomCommand(serverEnvironment.statusHistory, { reportFailure: false });
   const move = useAtomCommand(serverEnvironment.statusMove);
@@ -41,7 +45,16 @@ export function useStatusCardActions(
     },
     [history, project],
   );
-  if (!project || !coordinatorThreadId) return { updating, answer: legacyAnswer };
+  const session = useAtomValue(
+    project && !desktopPrimary
+      ? environmentSession.sessionStateValueAtom(project.environmentId)
+      : noSession,
+  );
+  const canWrite = canWriteStatusCard(project !== null, desktopPrimary, session);
+  if (!project) return { updating };
+  if (!coordinatorThreadId || !canWrite) {
+    return { updating, history: load };
+  }
   const { environmentId } = project;
   return {
     updating,
@@ -59,6 +72,8 @@ export function useStatusCardActions(
         input: { ...project, statusId: row.id, coordinatorThreadId, answers },
       });
       if (result._tag === "Failure") throw result.cause;
+      // Both immediate delivery and queued delivery confirm the complete batch.
+      return result.value;
     },
   };
 }

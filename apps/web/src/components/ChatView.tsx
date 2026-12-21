@@ -81,6 +81,7 @@ import {
 } from "@cp/client-runtime/state/threads";
 import {
   parseScopedThreadKey,
+  scopedProjectKey,
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
@@ -4941,15 +4942,13 @@ export default function ChatView(props: ChatViewProps) {
       ? activeProjectRef
       : null,
     activeThreadRef?.threadId,
-    (row, answers) => {
-      const answer = answers[0];
-      if (answer && row.decision?.openedAt === answer.openedAt) {
-        enqueueStatusReply(applyStatusReplyTag(answer.response, statusReplyTagFor(row)));
-      }
-      return Promise.resolve();
-    },
+    isElectron && activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget",
   );
-  const statusCard = useStatusCard(projectStatuses, statusActions, activeThreadKey ?? "");
+  const statusCard = useStatusCard(
+    projectStatuses,
+    statusActions,
+    activeProjectRef ? scopedProjectKey(activeProjectRef) : "",
+  );
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
   const startQuoteReply = useCallback(
     (request: QuoteReplyRequest) => {
