@@ -8,9 +8,11 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { OrchestrationProjectionPipeline } from "../orchestration/Services/ProjectionPipeline.ts";
 
@@ -31,6 +33,9 @@ import {
   type ReadHistory,
 } from "./projectMoveRecords.ts";
 import { makeProjectMoveData } from "./projectMoveData.ts";
+
+class HistoryReadError extends Data.TaggedError("HistoryReadError")<{ message: string }> {}
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const setup = (name: string) =>
   Layer.build(
@@ -109,9 +114,10 @@ it.effect(
         const incoming = yield* src.data.capture(original);
         const sql = yield* Effect.provide(SqlClient.SqlClient, target);
         yield* Effect.provide(acquireProjectMoveFence(destination, moveId), target);
+        const backupJson = yield* encodeJson({ ...backup, localFileModes });
         yield* sql`INSERT INTO project_move_receipts
       (project_id,move_id,peer_id,peer_project_id,role,phase,backup)
-      VALUES(${destination},${moveId},'peer',${original},'target','staging',${JSON.stringify({ ...backup, localFileModes })})`;
+      VALUES(${destination},${moveId},'peer',${original},'target','staging',${backupJson})`;
         const stage = () => dst.data.install(destination, moveId, incoming, undefined, true);
         // The first install must compare against the receipt, not adopt an edit
         // made while the archive was arriving as the original state.
@@ -362,7 +368,9 @@ it.effect(
         let passes = 0;
         const interrupted: ReadHistory = (index) => {
           if (index === 0) passes++;
-          return passes === 3 && index === 2 ? Effect.fail(new Error("interrupted")) : read(index);
+          return passes === 3 && index === 2
+            ? Effect.fail(new HistoryReadError({ message: "interrupted" }))
+            : read(index);
         };
         const refused = yield* Effect.result(
           dst.data.install(
@@ -684,7 +692,8 @@ it.effect(
         let bytes = 0;
         const manifest = yield* src.data.capture(original, (index, text) => {
           const length = Buffer.byteLength(text);
-          if (length > 1024 * 1024) return Effect.fail(new Error("Oversized history block."));
+          if (length > 1024 * 1024)
+            return Effect.fail(new HistoryReadError({ message: "Oversized history block." }));
           bytes += length;
           return src.fs.writeFileString(path(index), text);
         });
