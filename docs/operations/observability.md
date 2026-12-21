@@ -155,7 +155,7 @@ Packaged desktop app:
 
 Launch the actual app executable from the same shell so the desktop app and embedded backend inherit `T3CODE_OTLP_*`.
 
-macOS app bundle example:
+For Control Plane on macOS, use `/Applications/Control Plane.app/Contents/MacOS/Control Plane` as the executable in the upstream example below.
 
 ```bash
 T3CODE_OTLP_TRACES_URL=http://localhost:4318/v1/traces \
