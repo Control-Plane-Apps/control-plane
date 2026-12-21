@@ -1096,6 +1096,8 @@ describe("isControlPlaneCoordinationCall", () => {
       { label: "x", toolData: { server: "cplane", tool: "link_pull_request" } },
       { label: "x", toolData: { server: "cplane", tool: "cp_task_propose" } },
       { label: "x", toolData: { server: "notes", tool: "memory_record" } },
+      { label: "x", toolData: { server: "cplane", tool: "cp_progress_update" } },
+      { label: "x", toolData: { server: "cplane", tool: "cp_assistant_ping" } },
       { label: "memory_record" },
       { label: "cplane · cp_agent_list", itemType: "command_execution" },
     ];

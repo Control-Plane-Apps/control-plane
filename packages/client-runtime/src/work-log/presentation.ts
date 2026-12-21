@@ -188,8 +188,8 @@ const CONTROL_PLANE_SERVER_NAME = new RegExp(`^${CONTROL_PLANE_SERVER}$`, "i");
  * True for Control Plane's own coordination calls: messaging, starting and
  * reading agents, status, tasks, schedules and memory. A coordinator folds
  * these into its "Coordinated" summary. Browser, device and pull request
- * tools are hands-on work, and a task proposal has its own card, so they stay
- * visible. Requires the Control Plane server
+ * tools are hands-on work, a task proposal has its own card, and progress
+ * updates or any unlisted tool are meant to be read, so they stay visible. Requires the Control Plane server
  * in the call, so another server's `memory_*` tool never matches.
  */
 export function isControlPlaneCoordinationCall(
@@ -211,10 +211,51 @@ export function isControlPlaneCoordinationCall(
     CONTROL_PLANE_SERVER_NAME.test(data.server)
   )
     names.push(data.tool);
-  return names.some(
-    (name) => /^(?:cp_|memory_|t3_thread_)/.test(name) && name !== "cp_task_propose",
-  );
+  return names.some((name) => ROUTINE_COORDINATION_TOOLS.has(name));
 }
+
+// Listed by name, never by prefix: a new Control Plane tool, such as one that
+// posts a progress update, stays visible until it is added here on purpose.
+const ROUTINE_COORDINATION_TOOLS = new Set([
+  "cp_thread_send",
+  "t3_thread_send",
+  "cp_agent_message",
+  "cp_agent_create",
+  "cp_agent_read",
+  "cp_agent_list",
+  "cp_agent_peers",
+  "cp_agent_peer_read",
+  "cp_agent_stop",
+  "cp_agent_settle",
+  "cp_agent_reassign",
+  "cp_agent_submit_backlog",
+  "cp_status_set",
+  "cp_status_list",
+  "cp_task_list",
+  "cp_task_update",
+  "cp_task_bulk",
+  "cp_task_delete",
+  "cp_task_restore",
+  "cp_task_reorder",
+  "cp_task_handoff",
+  "cp_task_intent_set",
+  "cp_task_proposal_respond",
+  "cp_schedule_list",
+  "cp_schedule_create",
+  "cp_schedule_update",
+  "cp_schedule_delete",
+  "memory_recall",
+  "memory_record",
+  "memory_supersede",
+  "memory_inbox",
+  "memory_accept",
+  "memory_drop",
+  "t3_thread_start",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_wait",
+  "t3_thread_interrupt",
+]);
 
 function resolveT3McpToolPresentation(
   value: string | undefined,
