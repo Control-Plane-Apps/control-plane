@@ -14,6 +14,8 @@ import {
   ProjectStatus,
   ProjectId,
   ProjectStatusId,
+  ProjectStatusRank,
+  ProjectStatusOutcome,
   ProjectStatusKind,
   Task,
   TaskHorizon,
@@ -541,6 +543,20 @@ export const StatusListInput = Schema.Struct({
 export type StatusListInput = typeof StatusListInput.Type;
 
 export const StatusSetInput = Schema.Struct({
+  update: Schema.optionalKey(TrimmedNonEmptyString),
+  nextDeploy: Schema.optionalKey(Schema.Boolean),
+  outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+  rank: Schema.optionalKey(ProjectStatusRank),
+  questions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        question: TrimmedNonEmptyString,
+        recommendation: TrimmedNonEmptyString,
+        answer: TrimmedNonEmptyString,
+        rank: Schema.optionalKey(ProjectStatusRank),
+      }),
+    ),
+  ),
   kind: Schema.optional(
     ProjectStatusKind.annotate({
       description:

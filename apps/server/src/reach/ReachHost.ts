@@ -9,6 +9,8 @@
  *
  * @module ReachHost
  */
+import { makeStatusCard } from "./statusCard.ts";
+import { StatusHistoryInput, StatusMoveInput, StatusSubmitInput } from "@cp/contracts";
 import {
   AssistantStatusActionInput,
   assistantAskMessageText,
@@ -125,6 +127,7 @@ export const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
+  const card = yield* makeStatusCard;
   const statusAction = yield* makeStatusUserAction;
   const holdAnswer = yield* makeStatusAnswerHold;
   const statusQuestionReply = yield* makeStatusQuestionReply;
@@ -512,6 +515,9 @@ export const make = Effect.gen(function* () {
         return statusSet(request);
       case "thread.find":
         return threadFind(request);
+      case "status.history":
+      case "status.move":
+      case "status.submit":
       case "status.action":
       case "status.hold":
       case "status.reply":
@@ -526,6 +532,17 @@ export const make = Effect.gen(function* () {
               "Only the machine running the Assistant may send a user answer.",
             );
           }
+          if (request.op === "status.history")
+            return yield* card.history(yield* decode(StatusHistoryInput)(request.input));
+          if (request.op === "status.move")
+            return yield* card.move(yield* decode(StatusMoveInput)(request.input));
+          if (request.op === "status.submit")
+            return yield* card.submit(yield* decode(StatusSubmitInput)(request.input), {
+              kind: "remote-user",
+              environmentId: assistant.value.machineId,
+              label: assistant.value.machineLabel,
+              threadId: ThreadId.make(assistant.value.threadId),
+            });
           if (request.op === "status.hold")
             return yield* holdAnswer(yield* decode(StatusHoldInput)(request.input));
           if (request.op === "status.action")

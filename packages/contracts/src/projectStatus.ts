@@ -17,7 +17,6 @@ import {
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
 // assistants.ts can embed it without a cycle.
 
-export const PROJECT_STATUS_LIMIT = 30;
 export const PROJECT_STATUS_TITLE_MAX = 60;
 /** Longest stored text for older records and expanded-only fields. */
 export const PROJECT_STATUS_LINE_MAX = 240;
@@ -107,6 +106,11 @@ export type ProjectStatusUpdate = typeof ProjectStatusUpdate.Type;
  * deadline restamps it, which drops the user's opt-in and owes a fresh
  * deadline handling.
  */
+export const StatusResponse = Schema.Struct({
+  openedAt: IsoDateTime,
+  response: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+});
+
 export const ProjectStatusDecision = Schema.Struct({
   rank: Schema.optionalKey(ProjectStatusRank),
   response: Schema.optionalKey(TrimmedNonEmptyString),
@@ -236,6 +240,11 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
   if (row.state === "needs-you")
     return row.decision?.question && row.decision.recommendation ? "decide" : "your-move";
   return row.state === "working" ? "in-progress" : row.state;
+}
+
+/** Presentation only. A user action does not change the underlying stall state. */
+export function showsYourMoveAsStuck(row: KindRow): boolean {
+  return statusKindOf(row) === "your-move";
 }
 
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {

@@ -1,3 +1,4 @@
+import { subscribeStatusUpdating } from "./statusLive.ts";
 import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
@@ -3021,6 +3022,10 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverAssistantNeedsYou, assistantNeedsYou.read, {
             "rpc.aggregate": "server",
           }),
+        [WS_METHODS.serverStatusHistory]: (input) => assistantNeedsYou.statusHistory!(input),
+        [WS_METHODS.serverStatusMove]: (input) => assistantNeedsYou.statusMove!(input),
+        [WS_METHODS.serverStatusSubmit]: (input) => assistantNeedsYou.statusSubmit!(input),
+        [WS_METHODS.subscribeStatusUpdating]: (input) => subscribeStatusUpdating(input.projectId),
         [WS_METHODS.serverAssistantStatusAction]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAssistantStatusAction,

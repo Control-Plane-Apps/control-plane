@@ -58,7 +58,7 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
+import { answerReceipts, assistantBoards, quietStatus, statusQuestions } from "./quietStatus.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadPullRequestSnapshot));
@@ -291,7 +291,10 @@ export const layer = Layer.effect(
         for (const event of events) {
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
-            if (event.payload.status?.decision?.answerMessageId) {
+            if (
+              event.payload.status &&
+              statusQuestions(event.payload.status).some((q) => q.answerMessageId)
+            ) {
               const rows = answered.get(event.payload.projectId) ?? [];
               rows.push(event.payload.status);
               answered.set(event.payload.projectId, rows);
@@ -442,7 +445,7 @@ export const layer = Layer.effect(
             !activity.has(threadId) &&
             !(
               sessions.has(threadId) &&
-              p.assistant?.statuses?.some((s) => s.decision?.answerMessageId)
+              p.assistant?.statuses?.some((s) => statusQuestions(s).some((q) => q.answerMessageId))
             ) &&
             !requested.has(threadId) &&
             !boards.some((board) => dirty.has(board.id))
@@ -477,7 +480,9 @@ export const layer = Layer.effect(
                   .filter((r) => r.stage === "received" || r.stage === "queued")
                   .map((r) => r.messageId),
                 ...statuses.flatMap((row) =>
-                  row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+                  statusQuestions(row).flatMap((q) =>
+                    q.answerMessageId ? [q.answerMessageId] : [],
+                  ),
                 ),
               ]),
             ];
@@ -610,7 +615,9 @@ export const layer = Layer.effect(
                   p.assistant?.statuses ?? [],
                 );
             if (!global) {
-              const failed = receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []));
+              const failed = [
+                ...new Set(receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []))),
+              ];
               if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
                 failedAnswers.set(threadId, failed);
                 dirty.add(p.id);

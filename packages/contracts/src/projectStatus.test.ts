@@ -12,6 +12,7 @@ import {
   StatusRemoteAgent,
   ProjectStatus,
   ProjectStatusKind,
+  showsYourMoveAsStuck,
   statusStateForKind,
   isStatusBoardVisible,
   composerReplyLabel,
@@ -37,6 +38,18 @@ import {
 } from "./projectStatus.ts";
 
 describe("project status helpers", () => {
+  it("shows the stuck indicator for current and legacy user actions only", () => {
+    expect(showsYourMoveAsStuck({ state: "needs-you", kind: "your-move" })).toBe(true);
+    expect(showsYourMoveAsStuck({ state: "needs-you" })).toBe(true);
+    expect(showsYourMoveAsStuck({ state: "working" })).toBe(false);
+    expect(
+      showsYourMoveAsStuck({
+        state: "needs-you",
+        decision: { question: "Ship?", recommendation: "Yes", openedAt: "2026-12-21T00:00:00Z" },
+      }),
+    ).toBe(false);
+  });
+
   it("uses a single linked thread title and falls back when the destination is ambiguous or gone", () => {
     const a = ThreadId.make("a");
     const b = ThreadId.make("b");

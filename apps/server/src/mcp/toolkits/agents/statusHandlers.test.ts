@@ -22,7 +22,6 @@ import {
   quietRetryCommand,
   CheckpointRef,
   CommandId,
-  PROJECT_STATUS_LIMIT,
   countStatusesNeedingUser,
   visibleProjectStatuses,
   EnvironmentId,
@@ -329,6 +328,31 @@ describe("status tool access", () => {
     ),
   );
 
+  it.effect(
+    "uses the MCP invocation identity even when a payload claims a coordinator or model",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const before = yield* readMarker(PROJECT_ID);
+          const input = {
+            kind: "in-progress",
+            id: "identity",
+            title: "Identity",
+            summary: "Ready",
+            actor: "status-model",
+            actorThreadId: COORDINATOR,
+            expectedRevision: null,
+          } as const;
+          const denied = yield* tools.set(SALES, input).pipe(Effect.flip);
+          expect(denied._tag).toBe("StatusCoordinatorOnlyError");
+          expect(yield* readMarker(PROJECT_ID)).toEqual(before);
+          yield* tools.set(COORDINATOR, input);
+          expect(statusOf(yield* readMarker(PROJECT_ID), "identity").summary).toBe("Ready");
+        }),
+      ),
+  );
+
   it.effect("keeps each coordinator to its own Project's board", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -427,7 +451,7 @@ describe("cp_status_set", () => {
           title: "Payouts",
           state: "working",
           summary: "Flag going on for three pilots.",
-          updatedAt: NOW,
+          updatedAt: "2026-10-28T12:00:00.001Z",
         });
       }),
     ),
@@ -557,20 +581,20 @@ describe("the Assistant's access to every Project's board", () => {
         }
         expect(yield* readMarker(PROJECT_ID)).toEqual(before);
         yield* tools.set(COORDINATOR, { id: PAYOUTS.id, kind: "queued" });
-        const moved = yield* tools.set(ASSISTANT, {
-          projectId: PROJECT_ID,
+        const action = {
           id: PAYOUTS.id,
           kind: "your-move",
           action: "Sign in",
           agents: [PDF],
-        });
+        } as const;
+        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, ...action }).pipe(Effect.flip);
+        const moved = yield* tools.set(COORDINATOR, action);
         expect(moved.status).toMatchObject({ kind: "your-move", agents: [PDF] });
-        yield* tools.set(ASSISTANT_CHANNEL, {
-          projectId: PROJECT_ID,
-          id: PAYOUTS.id,
-          kind: "done",
-          remove: true,
-        });
+        const removal = { id: PAYOUTS.id, kind: "done", remove: true } as const;
+        yield* tools
+          .set(ASSISTANT_CHANNEL, { projectId: PROJECT_ID, ...removal })
+          .pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, removal);
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
       }),
     ),
@@ -605,6 +629,35 @@ describe("the Assistant's access to every Project's board", () => {
       }),
     ).pipe(Effect.provideService(Reach, remote.service));
   });
+
+  it.effect("prevents Assistant tools from setting deploy membership and outcomes", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const fields of [
+          { nextDeploy: false },
+          {
+            outcomes: ["Started", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: false,
+            })),
+          },
+        ]) {
+          const denied = yield* tools
+            .set(ASSISTANT, {
+              kind: "in-progress",
+              projectId: PROJECT_ID,
+              id: "release",
+              title: "Release",
+              summary: "Ready",
+              ...fields,
+            })
+            .pipe(Effect.flip);
+          expect(denied.message).toContain("deployment membership or outcomes");
+        }
+      }),
+    ),
+  );
 
   it.effect("reserves the global board's decisions for its own coordinator", () =>
     assistantTest(
@@ -712,19 +765,6 @@ describe("the Assistant's access to every Project's board", () => {
           (yield* refuse({ kind: "decide", id: "x", title: "X", summary: "ok", deadline: "nope" }))
             .message,
         ).toContain("ISO");
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
-          yield* tools.set(ASSISTANT, {
-            kind: "in-progress",
-            projectId: PROJECT_ID,
-            id: `row-${index}`,
-            title: `Row ${index}`,
-            summary: "s",
-          });
-        }
-        expect(
-          (yield* refuse({ kind: "in-progress", id: "one-more", title: "One more", summary: "s" }))
-            .message,
-        ).toContain("at most");
       }),
     ),
   );
@@ -1085,7 +1125,7 @@ describe("StatusDeadlineReactor", () => {
         );
         yield* restarted.sweep;
         expect(yield* reminders).toHaveLength(1);
-        yield* tools.set(COORDINATOR, {
+        const edited = yield* tools.set(COORDINATOR, {
           kind: "decide",
           id: "payouts",
           question: "Release to everyone?",
@@ -1093,7 +1133,11 @@ describe("StatusDeadlineReactor", () => {
         });
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(1);
-        yield* TestClock.setTime(firstDue + threeDays);
+        const revisedDue = Date.parse(edited.status!.decision!.openedAt) + threeDays;
+        yield* TestClock.setTime(revisedDue - 1);
+        yield* reactor.sweep;
+        expect(yield* reminders).toHaveLength(1);
+        yield* TestClock.setTime(revisedDue);
         yield* reactor.sweep;
         yield* reactor.sweep;
         expect(yield* reminders).toHaveLength(2);
@@ -1751,11 +1795,11 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("keeps checked-off history without consuming visible board slots", () =>
+  it.effect("keeps checked-off history when adding a workstream", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
+        for (let index = 0; index < 4; index += 1) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `w${index}`,
@@ -1774,7 +1818,7 @@ describe("checking off finished workstreams", () => {
           summary: "Starting.",
         });
         const ids = ((yield* readMarker(PROJECT_ID)).statuses ?? []).map((status) => status.id);
-        expect(ids).toHaveLength(PROJECT_STATUS_LIMIT + 1);
+        expect(ids).toHaveLength(5);
         expect(ids).toContain("w3");
         expect(ids).toContain("w1");
         expect(ids).toContain("next");
@@ -2389,7 +2433,7 @@ describe("board hygiene on tool calls", () => {
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index++) {
+        for (let index = 0; index < 30; index++) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `d${index}`,
@@ -2443,13 +2487,8 @@ describe("board hygiene on tool calls", () => {
             summary: "Waiting",
             state: "queued",
           });
-          if (index === 14) expect(saved.boardWarning).toBeUndefined();
-          if (index === 15) {
-            expect(saved.boardWarning).toContain("16 visible");
-            expect(saved.stale).toEqual([
-              { id: "q15", title: "Queued 15", reason: "Visible board exceeds 15 rows" },
-            ]);
-          }
+          expect(saved).not.toHaveProperty("boardWarning");
+          expect(saved.stale).toEqual([]);
         }
         yield* TestClock.adjust("3 days");
         const removed = yield* tools.set(COORDINATOR, { kind: "queued", id: "q15", remove: true });

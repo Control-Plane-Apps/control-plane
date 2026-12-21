@@ -35,6 +35,7 @@ import {
 } from "./assistants.ts";
 import {
   ProjectStatus,
+  StatusResponse,
   ProjectStatusChange,
   ProjectStatusUpdate,
   ProjectStatusDeadlineOutcome,
@@ -2164,6 +2165,7 @@ const ThreadHistoryImportCommand = Schema.Struct({
  */
 const ThreadMessageUserAppendCommand = Schema.Struct({
   type: Schema.Literal("thread.message.user.append"),
+  statusAnswers: Schema.optionalKey(Schema.Array(StatusResponse)),
   commandId: CommandId,
   threadId: ThreadId,
   message: Schema.Struct({
@@ -2294,6 +2296,7 @@ const ProjectStatusSetCommand = Schema.Struct({
   commandId: CommandId,
   projectId: ProjectId,
   actorThreadId: Schema.optionalKey(ThreadId),
+  expectedRevision: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
@@ -2309,7 +2312,14 @@ const ProjectStatusActionCommand = Schema.Struct({
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
   version: IsoDateTime,
-  action: Schema.Literals(["done", "prepare-task", "task-added", "undo-done"]),
+  action: Schema.Literals([
+    "done",
+    "prepare-task",
+    "task-added",
+    "undo-done",
+    "next-deploy",
+    "everything-else",
+  ]),
   taskId: TaskId,
   createdAt: IsoDateTime,
 });

@@ -62,8 +62,6 @@ export function agentStatusReminder(
   return `${EVENT_TEXT[event]}, and ${plural ? "these Status workstreams list" : "Status workstream"} ${named} ${plural ? "it" : "lists it"}. ${review}`;
 }
 
-export const STATUS_BOARD_SOFT_CAP = 15;
-
 export function statusDecisionNudgeAt(status: ProjectStatus): number | null {
   const kind = statusKindOf(status);
   if (
@@ -79,7 +77,6 @@ export function statusStaleReason(
   status: ProjectStatus,
   agents: ReadonlyArray<StatusAgentShell | null>,
   nowMs: number,
-  overCap: boolean,
 ): string | undefined {
   if (!isStatusBoardVisible(status)) return undefined;
   const reasons: string[] = [];
@@ -102,6 +99,5 @@ export function statusStaleReason(
   )
     reasons.push("All linked agents settled or completed");
   if (isStatusStale(status.updatedAt, nowMs)) reasons.push("No update for 3+ days");
-  if (overCap) reasons.push("Visible board exceeds 15 rows");
   return reasons.length ? reasons.join(". ") : undefined;
 }

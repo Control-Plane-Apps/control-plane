@@ -18,6 +18,7 @@ import {
   STATUS_DECISION_OWNER_ONLY,
   withStatus,
 } from "./statusDecider.ts";
+import { answerReceipts } from "./quietStatus.ts";
 import { makeStatusUpdating } from "./statusUpdates.ts";
 import * as Legacy from "../reach/status139.fixture.ts";
 
@@ -50,6 +51,34 @@ const create = () => {
   if (typeof result === "string") throw new Error(result);
   return result;
 };
+
+it("adds, reopens and asks questions alongside a thousand visible workstreams", () => {
+  const statuses: ProjectStatus[] = Array.from({ length: 1000 }, (_, i) => ({
+    id: `row-${i}`,
+    title: `Row ${i}`,
+    summary: "Started",
+    state: "working",
+    updatedAt: now,
+  }));
+  statuses.push({ id: "old", title: "Old", state: "done", summary: "Finished", updatedAt: now });
+  const write = (change: Extract<ProjectStatusChange, { kind: "upsert" }>) => {
+    const result = applyStatusUpsert({
+      readModel: model(statuses),
+      projectId,
+      statuses,
+      change,
+      now,
+    });
+    if (typeof result === "string") throw new Error(result);
+    return result;
+  };
+  statuses.push(write({ ...row, statusKind: "queued" }));
+  const reopened = write({ kind: "upsert", id: "old", statusKind: "in-progress" });
+  expect(reopened.kind).toBe("in-progress");
+  const asked = write({ ...row, id: "review", title: "Review", questions });
+  expect(asked.questions).toHaveLength(3);
+  expect(Legacy.decodeStatus(asked).decision?.question).toBe("Release?");
+});
 
 it.effect(
   "ranks open questions, projects one message atomically and accepts the remaining legacy reply",
@@ -89,6 +118,28 @@ it.effect(
         answerMessageId: messageId,
         answeredWith: "recommendation",
       });
+      const acknowledge = (openedAt: string) =>
+        applyStatusUpsert({
+          readModel: model([partial]),
+          projectId,
+          statuses: [partial],
+          now,
+          change: {
+            kind: "upsert",
+            id: partial.id,
+            statusKind: "decide",
+            confirmAnswer: { messageId, openedAt },
+          },
+        });
+      expect(acknowledge(partial.decision!.openedAt)).toContain("Review the current answer");
+      const confirmed = acknowledge(answers[0]!.openedAt);
+      if (typeof confirmed === "string") throw new Error(confirmed);
+      expect(confirmed.questions?.map((q) => q.confirmedAt)).toEqual([undefined, now, undefined]);
+      expect(answerReceipts(projectId, threadId, [], [confirmed], new Map())).toMatchObject([
+        { version: answers[1]!.openedAt, stage: "received" },
+        { version: answers[0]!.openedAt, stage: "confirmed" },
+      ]);
+      expect(confirmed.decision).toEqual(partial.decision);
       const remaining = Legacy.decodeStatus(partial);
       const last = yield* statusReplyEvents(model([partial]), {
         ...input,
@@ -114,6 +165,7 @@ it.effect("rejects indirect decision changes and untrusted model writes", () =>
       commandId,
       projectId,
       actor: "status-model",
+      expectedRevision: null,
       createdAt: now,
     } as const;
     const blocked: ProjectStatusChange[] = [
@@ -172,3 +224,98 @@ it("forgets live indicators on restart and ignores stale completions", () => {
   current();
   expect(live.has(projectId, row.id)).toBe(false);
 });
+
+it("keeps question versions on reorder and changes only the edited version", () => {
+  const original = create();
+  const result = applyStatusUpsert({
+    readModel: model([original]),
+    projectId,
+    statuses: [original],
+    now,
+    change: { ...row, questions: [questions[2], { ...questions[1], answer: "Go" }, questions[0]] },
+  });
+  if (typeof result === "string") throw new Error(result);
+  expect(result.questions?.[0]?.openedAt).toBe(original.questions?.[2]?.openedAt);
+  expect(result.questions?.[2]?.openedAt).toBe(original.questions?.[0]?.openedAt);
+  expect(original.questions?.map((q) => q.openedAt)).not.toContain(result.questions?.[1]?.openedAt);
+});
+
+it.effect(
+  "refuses anonymous and stale writes and preserves answered versions after work resumes",
+  () =>
+    Effect.gen(function* () {
+      const original = create();
+      const answered = original.questions!.map((question) => ({
+        ...question,
+        answeredAt: now,
+        response: "Yes",
+      }));
+      const status = { ...original, decision: answered[0]!, questions: answered };
+      const command = {
+        type: "project.status.set",
+        commandId,
+        projectId,
+        createdAt: now,
+        change: { ...row, statusKind: "in-progress" },
+      } as const;
+      yield* Effect.flip(decideStatusSet(model([]), command));
+      const write = {
+        ...command,
+        actor: "status-model",
+        expectedRevision: status.updatedAt,
+      } as const;
+      yield* Effect.flip(
+        decideStatusSet(model([{ ...status, updatedAt: "2026-12-22T00:00:00.000Z" }]), write),
+      );
+      expect(yield* decideStatusSet(model([status]), write)).toMatchObject({
+        payload: { status: { kind: "in-progress", questions: answered } },
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("allows only attributed history on open questions and legacy user actions", () =>
+  Effect.gen(function* () {
+    const action: ProjectStatus = {
+      id: row.id,
+      title: row.title,
+      summary: "Sign in",
+      state: "needs-you",
+      action: "Sign in",
+      url: "https://example.org",
+      updatedAt: now,
+    };
+    for (const stored of [create(), action]) {
+      const write = {
+        type: "project.status.set",
+        commandId,
+        projectId,
+        actor: "status-model",
+        expectedRevision: stored.updatedAt,
+        createdAt: "2026-12-21T00:05:00.000Z",
+        change: { kind: "upsert", id: stored.id, update: "The next check is ready." },
+      } as const;
+      const event = yield* decideStatusSet(model([stored]), write);
+      if (!("payload" in event) || !("statusId" in event.payload) || !("status" in event.payload))
+        throw new Error("Missing history event");
+      expect(event.payload.status).toEqual(stored);
+      expect(event.payload).toMatchObject({
+        update: { actor: "status-model", text: write.change.update, at: write.createdAt },
+      });
+      for (const change of [
+        { statusKind: "in-progress" as const },
+        { title: "Renamed" },
+        { action: "Changed" },
+        { url: "https://example.com" },
+        { summary: "Edited" },
+        { clearDecision: true },
+        { update: "One. Two. Three." },
+      ]) {
+        yield* Effect.flip(
+          decideStatusSet(model([stored]), { ...write, change: { ...write.change, ...change } }),
+        );
+      }
+      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, expectedRevision: null }));
+      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, actorThreadId: threadId }));
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

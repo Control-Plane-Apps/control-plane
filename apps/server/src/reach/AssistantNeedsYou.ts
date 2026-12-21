@@ -1,3 +1,11 @@
+import { makeStatusCard } from "./statusCard.ts";
+import {
+  StatusHistoryInput,
+  StatusMoveInput,
+  StatusSubmitInput,
+  StatusHistoryResult,
+  StatusMoveResult,
+} from "@cp/contracts";
 import {
   reconciledStatusAction,
   AssistantNeedsYouError,
@@ -50,6 +58,15 @@ import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionR
 const scopedKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 export interface AssistantNeedsYouShape {
+  readonly statusHistory?: (
+    input: StatusHistoryInput,
+  ) => Effect.Effect<typeof StatusHistoryResult.Type, AssistantNeedsYouError>;
+  readonly statusMove?: (
+    input: StatusMoveInput,
+  ) => Effect.Effect<typeof StatusMoveResult.Type, AssistantNeedsYouError>;
+  readonly statusSubmit?: (
+    input: StatusSubmitInput,
+  ) => Effect.Effect<typeof AssistantNeedsYouReplyResult.Type, AssistantNeedsYouError>;
   readonly hold?: (input: StatusHoldInput) => Effect.Effect<boolean, AssistantNeedsYouError>;
   readonly action: (
     input: AssistantStatusActionInput,
@@ -70,6 +87,9 @@ export const AssistantNeedsYou = Context.Reference<AssistantNeedsYouShape>(
   "cp/reach/AssistantNeedsYou",
   {
     defaultValue: () => ({
+      statusHistory: () => Effect.succeed({ updates: [] }),
+      statusMove: () => unavailable,
+      statusSubmit: () => unavailable,
       action: () => unavailable,
       read: unavailable,
       reply: () => unavailable,
@@ -132,6 +152,7 @@ export const make = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const settings = yield* ServerSettingsService;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const card = yield* makeStatusCard;
   const actLocally = yield* makeStatusUserAction;
   const holdLocally = yield* makeStatusAnswerHold;
   const replyLocally = yield* makeStatusQuestionReply;
@@ -317,6 +338,7 @@ export const make = Effect.gen(function* () {
           environmentId: EnvironmentId.make(machine.id),
           label: machine.label,
           ...(statusActions === undefined ? {} : { statusActions }),
+          statusCard: reach.statusCardFor?.(machine.id) === true,
           statusQuestions: reach.statusQuestionsFor?.(machine.id) === true,
           ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
           state: overview.stale
@@ -386,6 +408,7 @@ export const make = Effect.gen(function* () {
       {
         environmentId: self.environmentId,
         label: self.label,
+        statusCard: true,
         statusActions: true,
         statusQuestions: true,
         snapshotSequence: current.snapshotSequence,
@@ -588,18 +611,56 @@ export const make = Effect.gen(function* () {
         ),
       );
     });
-  const hold = (input: StatusHoldInput) => Effect.gen(function* () {
-    const current = yield* context;
-    if (!isProjectInAssistantReach(current.settings, input.projectId)) return false;
-    if (input.environmentId === (yield* environment.getEnvironmentId))
-      return (yield* holdLocally(input)).recorded;
-    const machine = (yield* reach.machines).find((m) => m.id === input.environmentId);
-    if (!machine) return false;
-    const result = yield* reach.call(machine, "status.hold", input, current.caller, StatusHoldResult, {
-      fresh: true,
-    }).pipe(Effect.option);
-    return Option.isSome(result) && result.value.recorded;
-  });
+  const routeCard =
+    <I extends StatusHistoryInput, A, Encoded>(
+      op: "status.history" | "status.move" | "status.submit",
+      local: (input: I) => Effect.Effect<A, AssistantNeedsYouError>,
+      result: Schema.Codec<A, Encoded>,
+      legacy?: A,
+    ) =>
+    (input: I) =>
+      Effect.gen(function* () {
+        if (input.environmentId === (yield* environment.getEnvironmentId))
+          return yield* local(input);
+        const current = yield* context;
+        const machine = (yield* reach.machines).find((m) => m.id === input.environmentId);
+        if (!machine || !isProjectInAssistantReach(current.settings, input.projectId))
+          return yield* new AssistantNeedsYouError({
+            detail: "This Project is outside the Assistant's reach.",
+          });
+        if (reach.statusCardFor?.(machine.id) !== true) {
+          if (legacy !== undefined) return legacy;
+          return yield* new AssistantNeedsYouError({
+            detail: `Update Control Plane on ${machine.label} to use this.`,
+          });
+        }
+        const value = yield* reach
+          .call(machine, op, input, current.caller, result, { fresh: true })
+          .pipe(Effect.mapError((error) => new AssistantNeedsYouError({ detail: error.detail })));
+        if (op !== "status.history") {
+          const cached = peerReads.get(machine.id);
+          if (cached) {
+            cached.generation++;
+            delete cached.value;
+          }
+        }
+        return value;
+      });
+  const hold = (input: StatusHoldInput) =>
+    Effect.gen(function* () {
+      const current = yield* context;
+      if (!isProjectInAssistantReach(current.settings, input.projectId)) return false;
+      if (input.environmentId === (yield* environment.getEnvironmentId))
+        return (yield* holdLocally(input)).recorded;
+      const machine = (yield* reach.machines).find((m) => m.id === input.environmentId);
+      if (!machine) return false;
+      const result = yield* reach
+        .call(machine, "status.hold", input, current.caller, StatusHoldResult, {
+          fresh: true,
+        })
+        .pipe(Effect.option);
+      return Option.isSome(result) && result.value.recorded;
+    });
   // A numbered answer must not resolve against the five-second overview
   // cache. Invalidate in-flight generations as well as completed reads.
   const readFresh = Effect.suspend(() => {
@@ -609,7 +670,16 @@ export const make = Effect.gen(function* () {
     }
     return read;
   });
-  return { read, readFresh, reply, action, hold } satisfies AssistantNeedsYouShape;
+  return {
+    read,
+    readFresh,
+    reply,
+    action,
+    hold,
+    statusHistory: routeCard("status.history", card.history, StatusHistoryResult, { updates: [] }),
+    statusSubmit: routeCard("status.submit", card.submit, AssistantNeedsYouReplyResult),
+    statusMove: routeCard("status.move", card.move, StatusMoveResult),
+  } satisfies AssistantNeedsYouShape;
 });
 
 export const AssistantNeedsYouLive = Layer.effect(AssistantNeedsYou, make).pipe(

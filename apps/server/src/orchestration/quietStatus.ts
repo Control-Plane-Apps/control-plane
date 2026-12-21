@@ -346,6 +346,23 @@ export const holdAssistantAnswers = Effect.fn("holdAssistantAnswers")(function* 
   return guidance.join(" ");
 });
 
+export function statusQuestions(row: ProjectStatus) {
+  return row.questions ?? (row.decision ? [row.decision] : []);
+}
+
+export function matchesAnswerVersion(row: ProjectStatus, receipt: QuietAnswerReceipt) {
+  return (
+    row.id === receipt.statusId &&
+    !row.dismissedAt &&
+    statusQuestions(row).some(
+      (question) =>
+        question.openedAt === receipt.version &&
+        question.answerMessageId === receipt.messageId &&
+        !question.confirmedAt,
+    )
+  );
+}
+
 /** Preserve completed receipts when Status moves on. A completed provider turn proves
  * adoption only. A correction or an uncertain interruption must never offer replay. */
 export function answerReceipts(
@@ -363,20 +380,21 @@ export function answerReceipts(
       byAnswer.set(key(r), r);
   }
   for (const row of statuses) {
-    const d = row.decision;
-    const answeredAt = d?.answeredAt ?? d?.heldAt;
-    if (!d?.answerMessageId || !answeredAt) continue;
-    const receipt: QuietAnswerReceipt = {
-      projectId,
-      coordinatorThreadId,
-      statusId: row.id,
-      version: d.openedAt,
-      messageId: d.answerMessageId,
-      answeredAt,
-      question: d.question,
-      stage: d.confirmedAt ? "confirmed" : "received",
-    };
-    if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    for (const d of statusQuestions(row)) {
+      const answeredAt = d?.answeredAt ?? d?.heldAt;
+      if (!d?.answerMessageId || !answeredAt) continue;
+      const receipt: QuietAnswerReceipt = {
+        projectId,
+        coordinatorThreadId,
+        statusId: row.id,
+        version: d.openedAt,
+        messageId: d.answerMessageId,
+        answeredAt,
+        question: d.question,
+        stage: d.confirmedAt ? "confirmed" : "received",
+      };
+      if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    }
   }
   const ordered = [...byAnswer.values()].sort(
     (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),
@@ -389,14 +407,7 @@ export function answerReceipts(
     if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
       return { ...r, stage: "replaced" };
     const state = delivery.get(r.messageId);
-    const eligible = current.some(
-      (row) =>
-        row.id === r.statusId &&
-        !row.dismissedAt &&
-        row.decision?.openedAt === r.version &&
-        row.decision.answerMessageId === r.messageId &&
-        !row.decision.confirmedAt,
-    );
+    const eligible = current.some((row) => matchesAnswerVersion(row, r));
     if (r.stage === "confirmed" || r.stage === "replaced" || state === "correction-requested")
       return r;
     if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };

@@ -45,10 +45,7 @@ import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
 import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeStatusPlacements } from "../../../agentMachines/statusPlacements.ts";
-import {
-  statusStaleReason,
-  STATUS_BOARD_SOFT_CAP,
-} from "../../../orchestration/statusFreshness.ts";
+import { statusStaleReason } from "../../../orchestration/statusFreshness.ts";
 import {
   requestsStatusDecision,
   STATUS_DECISION_OWNER_ONLY,
@@ -162,6 +159,11 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
+    ...(input.update !== undefined ? { update: input.update } : {}),
+    ...(input.nextDeploy !== undefined ? { nextDeploy: input.nextDeploy } : {}),
+    ...(input.outcomes !== undefined ? { outcomes: input.outcomes } : {}),
+    ...(input.rank !== undefined ? { rank: input.rank } : {}),
+    ...(input.questions !== undefined ? { questions: input.questions } : {}),
     statusKind: input.kind,
     ...(input.scheduleId !== undefined ? { scheduleId: input.scheduleId?.trim() || null } : {}),
     state: statusStateForKind(input.kind),
@@ -310,7 +312,6 @@ export const makeStatusCore = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       const minutes = yield* stallMinutes;
-      let visibleCount = 0;
       const scope = includeHidden ? statuses : statuses.filter(isStatusBoardVisible);
       // A placement without proven ownership must not fall back to a local namesake.
       const placed = new Set(
@@ -322,14 +323,8 @@ export const makeStatusCore = Effect.gen(function* () {
         Effect.gen(function* () {
           const status = withStatusKind(raw);
           const hidden = !isStatusBoardVisible(status);
-          if (!hidden) visibleCount++;
           const agents = hidden ? [] : yield* agentShells(projectId, status, nowMs, placed);
-          const stale = statusStaleReason(
-            status,
-            agents,
-            nowMs,
-            visibleCount > STATUS_BOARD_SOFT_CAP,
-          );
+          const stale = statusStaleReason(status, agents, nowMs);
           // An idle linked manager whose workers still run is not stalled. The
           // returned agents stay the linked ones.
           const children = hidden
@@ -398,7 +393,6 @@ export const makeStatusCore = Effect.gen(function* () {
       const statuses = yield* readStatuses(projectId);
       const rows = yield* inspectBoard(projectId, statuses, Date.parse(createdAt));
       const saved = rows.find((row) => row.status.id === input.id);
-      const visibleCount = rows.length;
       const rawSaved = saved?.status ?? statuses.find((row) => row.id === input.id);
       const warning = saved && statusWriteWarning(saved.status, saved.agents, yield* stallMinutes);
       const stale = rows.flatMap(({ status, stale: reason }) =>
@@ -409,11 +403,6 @@ export const makeStatusCore = Effect.gen(function* () {
         status: rawSaved ? withStatusKind(rawSaved) : null,
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
-        ...(visibleCount > STATUS_BOARD_SOFT_CAP
-          ? {
-              boardWarning: `Board has ${visibleCount} visible rows (soft cap ${STATUS_BOARD_SOFT_CAP}).`,
-            }
-          : {}),
         ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),
         ...(warning !== undefined ? { warning } : {}),
       } satisfies StatusSetResult;
@@ -515,6 +504,11 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (input.kind === "decide" || requestsStatusDecision(change)) {
             return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
           }
+          if (input.nextDeploy !== undefined || input.outcomes !== undefined)
+            return yield* new AgentToolFailedError({
+              detail:
+                "Only the owning Project coordinator can set deployment membership or outcomes.",
+            });
           // Older hosts accept unrestricted status.set. Never retry with that op.
           const { assistant } = yield* settings.getSettings.pipe(Effect.mapError(readFailed));
           return yield* reach

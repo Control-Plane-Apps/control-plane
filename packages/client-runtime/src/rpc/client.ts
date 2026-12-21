@@ -54,6 +54,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribePreviewEvents
   | typeof WS_METHODS.subscribeDiscoveredLocalServers
   | typeof WS_METHODS.subscribeDeviceState
+  | typeof WS_METHODS.subscribeStatusUpdating
   | typeof WS_METHODS.subscribeResourceTelemetry
   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
   | typeof WS_METHODS.previewAutomationConnect
@@ -197,6 +198,15 @@ export const request = Effect.fn("EnvironmentRpc.request")(function* <
     "rpc.method": tag,
   });
   const session = yield* currentSession();
+  if (
+    tag === WS_METHODS.serverStatusHistory &&
+    !(yield* session.initialConfig.pipe(
+      Effect.map((config) => config.environment.capabilities.statusCard === true),
+      Effect.orElseSucceed(() => false),
+    ))
+  ) {
+    return { updates: [] } as EnvironmentRpcSuccess<TTag>;
+  }
   const observer = yield* EnvironmentRpcRequestObserver;
   const method = session.client[tag] as (
     input: EnvironmentRpcInput<TTag>,
