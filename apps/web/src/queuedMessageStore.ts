@@ -5,7 +5,11 @@ import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 import { create } from "zustand";
 
 import type { ComposerSubmissionIntent } from "./composer-logic";
-import type { ComposerFileAttachment, ComposerImageAttachment } from "./composerDraftStore";
+import {
+  draftsReadyForRefresh,
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+} from "./composerDraftStore";
 import type { TerminalContextDraft } from "./lib/terminalContext";
 import { randomUUID } from "./lib/utils";
 import type { ReviewCommentContext } from "./reviewCommentContext";
@@ -223,6 +227,7 @@ export const desktopUpdateBarrier = makeUpdateBarrier(
   () =>
     !refreshIdle() ||
     pendingDraftWork.hasAny() ||
+    !draftsReadyForRefresh() ||
     Object.values(useQueuedMessageStore.getState().queuesByThreadKey).some(
       (queue) => queue.length > 0,
     ),
