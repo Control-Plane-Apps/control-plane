@@ -66,6 +66,10 @@ import {
   isContinuation,
 } from "../orchestration/agentProtocol.ts";
 
+/** Matches JSON.stringify output, so retry digests stay stable. */
+const encodeJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJson = (value: unknown) => encodeJsonString(value).pipe(Effect.orDie);
+
 export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("RemoteAgentError", {
   detail: Schema.String,
   capacityDeferred: Schema.optional(Schema.Literal(true)),
@@ -2151,7 +2155,7 @@ const make = Effect.gen(function* () {
       if (answering) {
         // Retry the same command if the peer accepted the reply but the acknowledgment was lost.
         const digest = NodeCrypto.createHash("sha256")
-          .update(JSON.stringify([answering, input.text]))
+          .update(yield* encodeJson([answering, input.text]))
           .digest("hex");
         messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }

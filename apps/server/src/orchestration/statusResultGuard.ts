@@ -11,9 +11,11 @@ import {
   type OrchestrationReadModel,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Option from "effect/Option";
 import type { AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
+import type { RemoteAgentStoreError } from "../agentMachines/RemoteAgentStore.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
 import { isActiveManager, remotePhase, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
@@ -60,6 +62,9 @@ function matchesReportingChild(child: RemoteAgentRecord, manager: RemoteAgentRec
     creator.peerProjectId === manager.peerProjectId
   );
 }
+
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeStoredJson = (json: string) => decodeJson(json).pipe(Effect.orDie);
 
 const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
   coordinator,
@@ -134,7 +139,7 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
   command: Extract<OrchestrationCommand, { type: "project.status.set" }>,
-  placements: Effect.Effect<readonly RemoteAgentRecord[], unknown>,
+  placements: Effect.Effect<readonly RemoteAgentRecord[], RemoteAgentStoreError>,
   lineage: AgentLineageShape,
   peer: Pick<AgentMachinesShape, "thread" | "shell"> | undefined,
 ) {
@@ -401,11 +406,11 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
           AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${sender})
           AND delivery.sequence > revision.sequence`;
       const [match] = rows;
+      if (rows.length !== 1 || !match?.assignment) return false;
+      // Stored JSON is written by the server; a parse failure is a defect, as before.
       return (
-        rows.length === 1 &&
-        !!match?.assignment &&
-        NodeUtil.isDeepStrictEqual(JSON.parse(match.assignment), expected) &&
-        NodeUtil.isDeepStrictEqual(JSON.parse(match.original), source)
+        NodeUtil.isDeepStrictEqual(yield* decodeStoredJson(match.assignment), expected) &&
+        NodeUtil.isDeepStrictEqual(yield* decodeStoredJson(match.original), source)
       );
     });
   }
