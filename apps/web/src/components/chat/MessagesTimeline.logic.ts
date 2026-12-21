@@ -1,3 +1,4 @@
+import type { QuietUpdate } from "../quiet/quietUpdates";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 export { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import * as Equal from "effect/Equal";
@@ -382,6 +383,7 @@ function isActivityEntry(entry: TimelineEntry): entry is ActivityEntry {
 }
 
 export type MessagesTimelineRow =
+  | QuietUpdate
   | {
       kind: "activity-group";
       id: string;
@@ -1647,6 +1649,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
   if (a.kind !== b.kind || a.id !== b.id) return false;
 
   switch (a.kind) {
+    case "quiet-update":
+      return a === b;
     case "activity-group": {
       const group = b as typeof a;
       return (

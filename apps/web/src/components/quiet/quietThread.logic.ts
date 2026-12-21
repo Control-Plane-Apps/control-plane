@@ -7,8 +7,6 @@ import {
   quietLine,
   quietFold,
   quietIntervals,
-  quietRevisionText,
-  quietVersions,
 } from "@t3tools/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
@@ -147,55 +145,12 @@ export function quietTimeline(
       label: "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents"),
       quietReceipt: { entries: [], active: true },
     });
-  inline.push(...quietUpdates(state));
   return {
     messages: visible,
     work: [...normal, ...inline].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
     hidden,
     automated,
   };
-}
-
-/**
- * Each coordinator update becomes one row at the time it was published, so
- * reading history never needs a footer. Unchanged repeats are skipped.
- */
-export function quietUpdates(state: QuietThreadState): WorkLogEntry[] {
-  const versions = quietVersions(state);
-  const rows: WorkLogEntry[] = [];
-  let previous: string | undefined;
-  versions.forEach((version, index) => {
-    const latest = index === versions.length - 1;
-    const line = quietLine(
-      {
-        ...state,
-        ...version,
-        activeCount: 0,
-        readRevision: version.revision - 1,
-        history: versions.slice(0, index),
-      },
-      false,
-      Date.parse(version.updatedAt),
-    );
-    if (!line) return;
-    const detail = [
-      ...version.decisions.map((d) => d.question + "\n" + d.recommendation),
-      ...version.items.filter((i) => !i.id.startsWith("handoff:")).map((i) => quietRevisionText(i)),
-    ].join("\n\n");
-    const key = line.visibleText + "\n" + detail;
-    if (key === previous) return;
-    previous = key;
-    rows.push({
-      id: "quiet:update:" + version.revision,
-      createdAt: version.updatedAt,
-      turnId: null,
-      tone: "tool",
-      label: line.visibleText,
-      ...(detail && detail !== line.visibleText ? { detail } : {}),
-      quietReceipt: latest && state.decisions.length ? { decisions: state.decisions } : {},
-    });
-  });
-  return rows;
 }
 
 export function matchDecision(entries: readonly AssistantNeedsYouEntry[], target: QuietDecision) {

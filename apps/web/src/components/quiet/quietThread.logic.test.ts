@@ -1,3 +1,4 @@
+import { assistantUpdateState, quietUpdates, insertQuietUpdates } from "./quietUpdates";
 import { describe, expect, it } from "vite-plus/test";
 import {
   MessageId,
@@ -9,7 +10,7 @@ import {
 } from "@t3tools/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
-import { quietTimeline, quietState, quietUpdates, matchDecision } from "./quietThread.logic";
+import { quietTimeline, quietState, matchDecision } from "./quietThread.logic";
 
 // Work since the last direct send folds into one inline row, never a footer.
 const tailOf = (view: { work: readonly WorkLogEntry[] }) =>
@@ -172,96 +173,6 @@ describe("quiet coordinator timeline", () => {
     // Agents still running after the send keep an inline progress row.
     expect(result.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.active).toBe(true);
   });
-  it("places each coordinator update inline at its own time, with decisions only on the latest", () => {
-    const item = (kind: string, text: string, updatedAt: string) => ({
-      id: "i",
-      projectId: "p",
-      statusId: "s",
-      updatedAt,
-      text,
-      kind,
-    });
-    const t = (m: number) => "2026-12-19T22:0" + m + ":00.000Z";
-    const revision = (revision: number, kind: string, text: string) => ({
-      revision,
-      updatedAt: t(revision),
-      items: [item(kind, text, t(revision))],
-      decisions: [],
-    });
-    const snapshot: QuietThreadState = {
-      ...state,
-      ...revision(4, "done", "Shipped"),
-      decisions: [question],
-      activeCount: 0,
-      readRevision: 4,
-      // Revision 2 repeats revision 1 and adds no new row.
-      history: [
-        revision(1, "risk", "Review"),
-        revision(2, "risk", "Review"),
-        revision(3, "hold", "Release"),
-      ],
-    };
-    const rows = quietUpdates(snapshot);
-    expect(rows.map((r) => [r.id, r.createdAt])).toEqual([
-      ["quiet:update:1", t(1)],
-      ["quiet:update:3", t(3)],
-      ["quiet:update:4", t(4)],
-    ]);
-    expect(rows.map((r) => r.label)).toEqual(["Review", "Release", "Keep one project?"]);
-    expect(rows.slice(0, 2).every((r) => !r.quietReceipt?.decisions)).toBe(true);
-    expect(rows[2]!.quietReceipt?.decisions).toEqual([question]);
-    expect(rows[2]!.detail).toContain("Shipped");
-    // A reply written after an update stays below it: updates never trail the conversation.
-    const late = { ...message("later", "user", "direct2"), createdAt: t(5) };
-    const view = quietTimeline(snapshot, [...messages, late], []);
-    expect(view.work.at(-1)?.id).toBe("quiet:update:4");
-    expect(view.work.every((e) => e.createdAt <= late.createdAt)).toBe(true);
-    expect(view.work.some((e) => e.id === "quiet:tail")).toBe(false);
-  });
-  it("appends a live reply and update below rows already on screen, so a reader's anchor holds", () => {
-    const t = (m: number) => "2026-12-19T22:1" + m + ":00.000Z";
-    const version = (revision: number, text: string) => ({
-      revision,
-      updatedAt: t(revision),
-      items: [
-        { id: "i", projectId: "p", statusId: "s", updatedAt: t(revision), text, kind: "risk" },
-      ],
-      decisions: [],
-    });
-    const quiet = (revision: number, history: ReturnType<typeof version>[]) =>
-      ({
-        ...state,
-        ...version(revision, "Update " + revision),
-        activity: [],
-        activeCount: 0,
-        readRevision: revision - 1,
-        history,
-      }) satisfies QuietThreadState;
-    const talk = [
-      { ...message("ask", "user", "d1"), createdAt: t(0) },
-      { ...message("answer", "assistant", "d1"), createdAt: t(1) },
-    ];
-    const before = quietTimeline(quiet(2, [version(1, "Update 1")]), talk, []);
-    const reply = { ...message("live", "assistant", "d2"), createdAt: t(3) };
-    const after = quietTimeline(
-      quiet(3, [version(1, "Update 1"), version(2, "Update 2")]),
-      [...talk, reply],
-      [],
-    );
-    const ids = (view: typeof before) => [
-      ...view.messages.map((m) => m.id as string),
-      ...view.work.map((w) => w.id),
-    ];
-    expect(ids(after).slice(0, 2)).toEqual(ids(before).slice(0, 2));
-    expect(after.work.slice(0, before.work.length).map((w) => [w.id, w.createdAt])).toEqual(
-      before.work.map((w) => [w.id, w.createdAt]),
-    );
-    const newest = before.work.at(-1)!.createdAt;
-    const added = after.work.slice(before.work.length);
-    expect(added.map((w) => w.id)).toEqual(["quiet:update:3"]);
-    expect(added.every((w) => w.createdAt > newest)).toBe(true);
-    expect(after.messages.at(-1)?.id).toBe("live");
-  });
   it("shows running agents as one inline progress row with no work yet", () => {
     const view = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 2 }, [], []);
     const progress = view.work.filter((e) => e.quietReceipt?.active);
@@ -311,4 +222,96 @@ describe("quiet coordinator timeline", () => {
       matchDecision([entry("one", { openedAt: "2026-12-19T22:01:00.000Z" })], question),
     ).toBeUndefined();
   });
+});
+
+it.each(["Assistant", "Coordinator"])("interleaves %s changes once after reload", (role) => {
+  const time = (minute: number) => new Date(Date.parse(at) + minute * 60000).toISOString();
+  const hold = {
+    id: "site",
+    statusId: "site",
+    projectId: "one",
+    kind: "hold",
+    text: "Preview batch",
+    updatedAt: time(1),
+    ...(role === "Assistant"
+      ? { environmentId: "remote", coordinatorThreadId: "coordinator", projectTitle: "Project" }
+      : {}),
+  };
+  const first = { ...state, items: [hold, hold], updatedAt: time(2) };
+  const repeated = {
+    ...first,
+    revision: 2,
+    updatedAt: time(4),
+    items: [{ ...hold, updatedAt: time(4) }],
+  };
+  const resolved = {
+    ...repeated,
+    revision: 3,
+    updatedAt: time(6),
+    decisions: [],
+    items:
+      role === "Assistant" ? [] : [{ ...hold, kind: "done", text: "Complete", updatedAt: time(5) }],
+    history: [first, first, repeated],
+  };
+  const updates = quietUpdates(structuredClone(resolved));
+  expect(updates.map((row) => row.createdAt)).toEqual(
+    role === "Assistant" ? [at, time(1)] : [at, time(1), time(5)],
+  );
+  expect(
+    updates.flatMap((row) => row.snapshot.items).filter((item) => item.kind === "hold"),
+  ).toEqual([hold]);
+  const rows = [3, 7].map((minute) => ({ createdAt: time(minute), id: "message" + minute }));
+  expect(insertQuietUpdates(rows, updates).map((row) => row.id)).toEqual([
+    updates[0]!.id,
+    updates[1]!.id,
+    "message3",
+    ...(updates[2] ? [updates[2].id] : []),
+    "message7",
+  ]);
+});
+
+it("ignores replayed holds across an empty revision but keeps a new occurrence", () => {
+  const hold = {
+    id: "x",
+    projectId: "p",
+    statusId: "x",
+    kind: "hold",
+    text: "Preview",
+    updatedAt: at,
+  };
+  const initial = { ...state, decisions: [], items: [hold] };
+  const empty = { ...initial, revision: 2, items: [] };
+  const replay = { ...initial, revision: 3 };
+  const next = {
+    ...initial,
+    revision: 5,
+    history: [initial, empty, replay, { ...empty, revision: 4 }],
+  };
+  expect(quietUpdates(next)).toHaveLength(1);
+  expect(
+    quietUpdates({ ...next, items: [{ ...hold, updatedAt: "2026-12-20T01:00:00Z" }] }),
+  ).toHaveLength(2);
+});
+
+it("keeps Assistant history scoped and preserves a new hold after an empty revision", () => {
+  const hold = {
+    id: "i",
+    projectId: "p",
+    statusId: "s",
+    updatedAt: at,
+    text: "Private worker output",
+    kind: "hold",
+  };
+  const first = { ...state, decisions: [], items: [hold], revision: 1 };
+  const safe = assistantUpdateState({
+    ...first,
+    revision: 3,
+    history: [first, { ...first, revision: 2, items: [] }],
+    items: [{ ...hold, updatedAt: "2026-12-20T01:00:00Z" }],
+  });
+  expect(safe.activity).toEqual([]);
+  expect(quietUpdates(safe).map((row) => row.snapshot.items[0]?.text)).toEqual([
+    "On hold",
+    "On hold",
+  ]);
 });

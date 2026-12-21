@@ -1,3 +1,4 @@
+import { quietUpdates } from "./quietUpdates";
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "./AnswerReceipt";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@t3tools/contracts";
 import { act, useLayoutEffect } from "react";
@@ -111,109 +112,111 @@ it("retains the draft revision across an update, then releases it for the next d
   await act(() => renderer.update(<Draft revision={2} editing={false} />));
   expect(captured).toBe(2);
 });
-it("keeps waiting-only Assistant threads silent and never renders raw Assistant activity", async () => {
+it("keeps decisions reachable and does not collapse an expanded rollup on routine updates", async () => {
+  const decisions = [first, second, choice("three"), choice("four")];
+  const view = (activeCount: number) => (
+    <QuietThread
+      state={{ ...state, decisions, activeCount }}
+      conversation
+      openDecision={() => {}}
+    />
+  );
+  await act(() => {
+    renderer = create(view(3));
+  });
+  expect(renderer.root.findAllByType("li")).toHaveLength(3);
+  await act(() => renderer.root.findAllByType("button").at(-1)?.props.onClick());
+  await act(() => renderer.update(view(4)));
+  expect(renderer.root.findAllByType("li")).toHaveLength(4);
+  expect(renderer.root.findAllByType("article")).toHaveLength(1);
+});
+it("keeps routine progress compact while typing, but shows a hold immediately", async () => {
   const view = (kind: string) => (
     <QuietThread
       state={{
         ...state,
         decisions: [],
-        activity: [
-          { id: "1", at, source: "Private worker", action: "Agent turn", result: "Private result" },
+        items: [
+          { id: "x", projectId: "p", statusId: "release", updatedAt: at, text: "Release", kind },
         ],
-        items: [{ id: "i", projectId: "p", statusId: "s", updatedAt: at, text: "Review", kind }],
       }}
-      projectName={() => "Project"}
+      conversation
       openDecision={() => {}}
     />
   );
   await act(() => {
-    renderer = create(view("waiting"));
+    renderer = create(view("in-progress"));
   });
-  expect(renderer.toJSON()).toBeNull();
-  await act(() => renderer.update(view("risk")));
-  const trigger = renderer.root.findByType("button");
-  await act(() => trigger.props.onClick());
-  expect(JSON.stringify(renderer.toJSON())).not.toContain("Private");
-  expect(renderer.root.findByProps({ role: "region" })).toBeDefined();
+  expect(renderer.root.findAllByType("article")).toHaveLength(0);
+  await act(() => renderer.update(view("hold")));
+  expect(renderer.root.findAllByType("article")).toHaveLength(1);
 });
 
-it.each([true])(
-  "moves the unread dot off the line while scrolled up (Assistant %s)",
-  async (assistant) => {
-    const view = (scrollCaretVisible: boolean) => (
-      <QuietThread
-        state={state}
-        scrollCaretVisible={scrollCaretVisible}
-        {...(assistant ? { projectName: () => "Site" } : {})}
-        openDecision={() => {}}
-      />
-    );
-    await act(() => {
-      renderer = create(view(false));
-    });
-    const dots = () =>
-      renderer.root.findAll(
-        (node) => node.type === "span" && node.props.className?.includes("dot-done"),
-      );
-    expect(dots()).toHaveLength(1);
-    await act(() => renderer.update(view(true)));
-    expect(dots()).toHaveLength(0);
-    await act(() => renderer.update(view(false)));
-    expect(dots()).toHaveLength(1);
-  },
-);
+it("uses live decision order for older updates and retires closed actions", async () => {
+  const openDecision = vi.fn();
+  const snapshot = { ...state, decisions: [second] };
+  const view = (decisions: QuietDecision[]) => (
+    <QuietThread
+      state={{ ...state, revision: 2, decisions, history: [snapshot] }}
+      snapshot={snapshot}
+      conversation={false}
+      openDecision={openDecision}
+    />
+  );
+  await act(() => {
+    renderer = create(view([first, second]));
+  });
+  await act(() => renderer.root.findByType("li").findByType("button").props.onClick());
+  expect(openDecision).toHaveBeenCalledWith(second, [first, second]);
+  await act(() => renderer.update(view([first])));
+  expect(renderer.root.findByType("li").findAllByType("button")).toHaveLength(0);
+  const history = renderer.root.findByType("button");
+  await act(() => history.props.onClick());
+  expect(renderer.root.findAllByType("details")).toHaveLength(1);
+  expect(history.props["aria-expanded"]).toBe(true);
+});
 
-it("shows only project stops and decisions through the Assistant pager", async () => {
-  const row = {
-    id: JSON.stringify(["e", "p", "c", "s"]),
-    projectId: "p",
-    environmentId: "e",
-    coordinatorThreadId: "c",
-    projectTitle: "Atlas",
-    statusId: "s",
-    updatedAt: at,
-    kind: "risk",
-    title: "Review rollout",
-    text: "Private result",
-    url: "https://private.invalid",
-  };
-  const progress = { ...row, kind: "in-progress", title: "3 of 4 checks passed" };
-  const legacy = {
-    id: "checkpoint:x",
+it.each([
+  [at, ["On hold"]],
+  ["2026-12-20T01:00:00Z", ["Previous hold", "On hold"]],
+  [null, ["Previous hold"]],
+] as const)("labels only the current hold after reloading %s", async (updatedAt, labels) => {
+  const hold = {
+    id: "x",
     projectId: "p",
     statusId: "x",
     kind: "hold",
+    text: "Preview",
     updatedAt: at,
-    text: "Private worker",
-    url: row.url,
   };
-  const data = {
-    ...state,
+  const initial = { ...state, decisions: [], items: [hold] };
+  const empty = { ...initial, revision: 2, items: [] };
+  const current = structuredClone({
+    ...initial,
     revision: 3,
-    items: [progress, row, legacy],
-    history: [
-      { ...state, decisions: [choice("prior")], items: [progress, legacy] },
-      { ...state, revision: 2, decisions: [], items: [progress] },
-    ],
-  };
+    history: [initial, empty],
+    items: updatedAt ? [{ ...hold, updatedAt }] : [],
+  });
   await act(() => {
     renderer = create(
-      <QuietThread state={data} projectName={() => "Atlas"} openDecision={() => {}} />,
+      <>
+        {quietUpdates(current).map(({ id, snapshot }) => (
+          <QuietThread
+            key={id}
+            state={current}
+            snapshot={snapshot}
+            conversation={false}
+            openDecision={() => {}}
+          />
+        ))}
+      </>,
     );
   });
-  const trigger = renderer.root.findByType("button");
-  expect(trigger.props["aria-label"]).toContain("Risk · Atlas · Review rollout");
-  await act(() => trigger.props.onClick());
-  const check = () => {
-    expect(JSON.stringify(renderer.toJSON())).not.toMatch(/Private|private.invalid|checks passed/);
-    expect(renderer.root.findAllByType("a")).toHaveLength(0);
-  };
-  check();
-  await act(() => renderer.root.findByProps({ "aria-label": "Earlier version" }).props.onClick());
-  check();
-  expect(JSON.stringify(renderer.toJSON())).toContain("Choose prior?");
-  expect(JSON.stringify(renderer.toJSON())).toContain("On hold");
-  expect(trigger.props["aria-label"]).toContain("Review rollout");
+  expect(
+    renderer.root
+      .findAllByType("article")
+      .map((article) => article.findByType("p").findByType("span").children[0]),
+  ).toEqual(labels);
 });
 it("retries only failed answers from the matching user bubble", async () => {
   const retry = vi.fn();

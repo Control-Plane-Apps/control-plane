@@ -1,3 +1,5 @@
+import { QuietThread, type QuietProps } from "../quiet/QuietThread";
+import { insertQuietUpdates, type QuietUpdate } from "../quiet/quietUpdates";
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "../quiet/AnswerReceipt";
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import "./timeline.css";
@@ -25,7 +27,6 @@ import {
   parseStatusReply,
   statusReplyDisplayTitle,
   type AssistantCitation,
-  type QuietDecision,
   type QuietThreadState,
   type EnvironmentId,
   MessageId,
@@ -352,9 +353,6 @@ interface TimelineRowSharedState {
   onRemoveQueuedMessage: (id: string) => void;
   /** Set in a Project's threads, for its coordinator and agent handoff rows. */
   assistantTimeline: AssistantTimeline | null;
-  onAnswerQuietDecision:
-    | ((decision: QuietDecision, order: readonly QuietDecision[]) => void)
-    | null;
   /** Starts a quote reply in the composer; null where the composer cannot take one. */
   onReplyToMessage: ((request: QuoteReplyRequest) => void) | null;
   replyShortcutLabel: string | null;
@@ -386,6 +384,7 @@ interface TimelineRowActivityState {
   backgroundWorktreeSetup: WorktreeSetupSnapshot | null;
 }
 
+const QuietCtx = createContext<QuietProps | undefined>(undefined);
 const TimelineRowCtx = createContext<TimelineRowSharedState>(null!);
 const TimelineRowActivityCtx = createContext<TimelineRowActivityState>(null!);
 
@@ -534,11 +533,8 @@ interface MessagesTimelineProps {
   onManualNavigation: () => void;
   hideEmptyPlaceholder?: boolean;
   emptyPlaceholder?: ReactNode;
-  quietFooter?: ReactNode;
-  /** Opens a quiet coordinator decision in the Status panel. */
-  onAnswerQuietDecision?:
-    | ((decision: QuietDecision, order: readonly QuietDecision[]) => void)
-    | null;
+  quietUpdates?: readonly QuietUpdate[] | undefined;
+  quietProps?: QuietProps | undefined;
   topFadeEnabled?: boolean;
   /** A 32px gap above the first row (the Assistant), instead of 12 to 16px. */
   roomyTop?: boolean;
@@ -612,8 +608,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   emptyPlaceholder,
   retryQuietAnswer,
   answerReceipts,
-  quietFooter,
-  onAnswerQuietDecision = null,
+  quietUpdates,
+  quietProps,
   topFadeEnabled = false,
   roomyTop = false,
   loadEarlier = null,
@@ -888,8 +884,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         : null,
     );
     rowsProjectionRef.current = { threadKey: listIdentityKey, workspaceRoot, projection };
-    return projection.rows;
+    return quietUpdates ? insertQuietUpdates(projection.rows, quietUpdates) : projection.rows;
   }, [
+    quietUpdates,
     rowsProjectionRef,
     listIdentityKey,
     workspaceRoot,
@@ -949,13 +946,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return config ? { ...config, onReady: handleAnchorReady } : undefined;
   }, [anchorMessageId, handleAnchorReady, rows]);
   const timelineListFooter = useMemo(
-    () => (
-      <>
-        {quietFooter && <div className="px-3 sm:px-5">{quietFooter}</div>}
-        <TimelineListFooter composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment} />
-      </>
-    ),
-    [anchoredEndSpace, contentInsetEndAdjustment, quietFooter],
+    () => <TimelineListFooter composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment} />,
+    [anchoredEndSpace, contentInsetEndAdjustment],
   );
 
   // A reused list can start many viewports away from its new end. Legend's
@@ -1227,7 +1219,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
       assistantTimeline,
-      onAnswerQuietDecision,
       onReplyToMessage,
       replyShortcutLabel,
       jumpToMessage,
@@ -1272,7 +1263,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       steerQueuedMessageShortcutLabel,
       onRemoveQueuedMessage,
       assistantTimeline,
-      onAnswerQuietDecision,
       onReplyToMessage,
       replyShortcutLabel,
       jumpToMessage,
@@ -1327,7 +1317,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [],
   );
 
-  if (rows.length === 0 && !isWorking && !quietFooter) {
+  if (rows.length === 0 && !isWorking) {
     if (hideEmptyPlaceholder) {
       // Occupy the pane with the theme surface so a thread switch cannot
       // punch a hole through to the window chrome (white in light mode).
@@ -1346,89 +1336,91 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   return (
     <RetryAnswer value={retryQuietAnswer}>
       <AnswerReceipts value={answerReceipts}>
-        <TimelineRowCtx value={sharedState}>
-          <TimelineRowActivityCtx value={activityState}>
-            <div
-              ref={setTimelineViewportElement}
-              className="relative h-full min-h-0"
-              data-assistant-citation-viewport="true"
-            >
-              {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
-                <AssistantSelectionToolbar
-                  viewport={timelineViewportElement}
-                  threadRef={citationThreadRef}
-                  onCite={onCiteAssistantText}
-                  {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
+        <QuietCtx value={quietProps}>
+          <TimelineRowCtx value={sharedState}>
+            <TimelineRowActivityCtx value={activityState}>
+              <div
+                ref={setTimelineViewportElement}
+                className="relative h-full min-h-0"
+                data-assistant-citation-viewport="true"
+              >
+                {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
+                  <AssistantSelectionToolbar
+                    viewport={timelineViewportElement}
+                    threadRef={citationThreadRef}
+                    onCite={onCiteAssistantText}
+                    {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
+                  />
+                ) : null}
+                <LegendList<MessagesTimelineRow>
+                  ref={listRef}
+                  data={rows}
+                  extraData={`${listIdentityKey}:${rows.length}`}
+                  keyExtractor={keyExtractor}
+                  getItemType={getItemType}
+                  renderItem={renderItem}
+                  estimatedItemSize={90}
+                  initialScrollAtEnd={citationRequest === null}
+                  // Legend needs a data refresh to mount new pins without a scroll event.
+                  dataVersion={readyCitationRequest?.key ?? listIdentityKey}
+                  {...(alwaysRender ? { alwaysRender } : {})}
+                  onLoad={onCitationListLoad}
+                  {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                  contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
+                  maintainScrollAtEnd={
+                    citationPositioning ||
+                    anchoredEndSpace ||
+                    !liveFollowEnabled ||
+                    disclosureToggleSettling
+                      ? false
+                      : isWorking && !prefersReducedMotion && settlingListIdentity === null
+                        ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
+                        : TIMELINE_MAINTAIN_SCROLL_AT_END
+                  }
+                  maintainVisibleContentPosition={
+                    citationPositioning ? false : maintainVisibleContentPosition
+                  }
+                  maintainScrollAtEndThreshold={1}
+                  onScroll={handleScroll}
+                  onItemSizeChanged={reportContentOverflow}
+                  className={cn(
+                    "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                    topFadeEnabled && "topbar-scroll-fade",
+                  )}
+                  ListHeaderComponent={
+                    loadEarlier !== null ? (
+                      <TimelineLoadEarlierHeader
+                        loading={loadEarlier.loading}
+                        onLoadEarlier={loadEarlier.onLoadEarlier}
+                        fade={topFadeEnabled}
+                      />
+                    ) : roomyTop ? (
+                      TIMELINE_LIST_ROOMY_HEADER
+                    ) : topFadeEnabled ? (
+                      TIMELINE_LIST_FADE_HEADER
+                    ) : (
+                      TIMELINE_LIST_HEADER
+                    )
+                  }
+                  ListFooterComponent={timelineListFooter}
                 />
-              ) : null}
-              <LegendList<MessagesTimelineRow>
-                ref={listRef}
-                data={rows}
-                extraData={`${listIdentityKey}:${rows.length}`}
-                keyExtractor={keyExtractor}
-                getItemType={getItemType}
-                renderItem={renderItem}
-                estimatedItemSize={90}
-                initialScrollAtEnd={citationRequest === null}
-                // Legend needs a data refresh to mount new pins without a scroll event.
-                dataVersion={readyCitationRequest?.key ?? listIdentityKey}
-                {...(alwaysRender ? { alwaysRender } : {})}
-                onLoad={onCitationListLoad}
-                {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-                contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
-                maintainScrollAtEnd={
-                  citationPositioning ||
-                  anchoredEndSpace ||
-                  !liveFollowEnabled ||
-                  disclosureToggleSettling
-                    ? false
-                    : isWorking && !prefersReducedMotion && settlingListIdentity === null
-                      ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-                      : TIMELINE_MAINTAIN_SCROLL_AT_END
-                }
-                maintainVisibleContentPosition={
-                  citationPositioning ? false : maintainVisibleContentPosition
-                }
-                maintainScrollAtEndThreshold={1}
-                onScroll={handleScroll}
-                onItemSizeChanged={reportContentOverflow}
-                className={cn(
-                  "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
-                  topFadeEnabled && "topbar-scroll-fade",
-                )}
-                ListHeaderComponent={
-                  loadEarlier !== null ? (
-                    <TimelineLoadEarlierHeader
-                      loading={loadEarlier.loading}
-                      onLoadEarlier={loadEarlier.onLoadEarlier}
-                      fade={topFadeEnabled}
-                    />
-                  ) : roomyTop ? (
-                    TIMELINE_LIST_ROOMY_HEADER
-                  ) : topFadeEnabled ? (
-                    TIMELINE_LIST_FADE_HEADER
-                  ) : (
-                    TIMELINE_LIST_HEADER
-                  )
-                }
-                ListFooterComponent={timelineListFooter}
-              />
-              <TimelineMinimap
-                items={minimapItems}
-                currentIndex={minimapCurrentIndex}
-                stripMap={minimapStripMap}
-                onSelect={(item) => {
-                  onManualNavigation();
-                  void listRef.current?.scrollToIndex({
-                    index: item.rowIndex,
-                    animated: true,
-                    viewOffset: 24,
-                  });
-                }}
-              />
-            </div>
-          </TimelineRowActivityCtx>
-        </TimelineRowCtx>
+                <TimelineMinimap
+                  items={minimapItems}
+                  currentIndex={minimapCurrentIndex}
+                  stripMap={minimapStripMap}
+                  onSelect={(item) => {
+                    onManualNavigation();
+                    void listRef.current?.scrollToIndex({
+                      index: item.rowIndex,
+                      animated: true,
+                      viewOffset: 24,
+                    });
+                  }}
+                />
+              </div>
+            </TimelineRowActivityCtx>
+          </TimelineRowCtx>
+        </QuietCtx>
       </AnswerReceipts>
     </RetryAnswer>
   );
@@ -1758,6 +1750,10 @@ type TimelineWorkEntry = Extract<MessagesTimelineRow, { kind: "work" }>["grouped
 type TimelineRow = MessagesTimelineRow;
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
+  if (row.kind === "quiet-update") {
+    const props = use(QuietCtx);
+    return props ? <QuietThread {...props} snapshot={row.snapshot} /> : null;
+  }
   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
   const isExpandedToolGroupHeader =
     (row.kind === "work-toggle" && row.expanded) || (row.kind === "work-live" && row.expanded);
@@ -5081,10 +5077,9 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   onToggleEntry?: ((collapsed: boolean) => void) | undefined;
 }) {
   const { workEntry, workspaceRoot, isExpandedToolGroupEntry, displayLabel } = props;
-  const { threadRef, onImageExpand, timestampFormat, assistantTimeline, onAnswerQuietDecision } =
-    use(TimelineRowCtx);
+  const { threadRef, onImageExpand, timestampFormat, assistantTimeline } = use(TimelineRowCtx);
   const groupView = use(WorkGroupViewCtx);
-  const quietDecisions = workEntry.quietReceipt?.decisions;
+
   // In a Project, "Messaged <Agent>" opens the thread it reached.
   const handoffThreadId = useMemo(
     () =>
@@ -5286,19 +5281,6 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           !showDestructiveRowStyle &&
           !toolIconAcceptsTint(entryToolIcon) ? (
             <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
-          ) : null}
-          {quietDecisions?.[0] && onAnswerQuietDecision ? (
-            <button
-              type="button"
-              className="shrink-0 cursor-pointer text-[13px] font-medium hover:underline"
-              onClick={(event) => {
-                event.stopPropagation();
-                onAnswerQuietDecision(quietDecisions[0]!, quietDecisions);
-              }}
-              onKeyDown={stopRowToggle}
-            >
-              Answer
-            </button>
           ) : null}
           <TimelineRowTimestamp createdAt={workEntry.createdAt} timestampFormat={timestampFormat} />
           <span
