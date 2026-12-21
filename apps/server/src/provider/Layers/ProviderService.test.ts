@@ -1064,6 +1064,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         threadId,
         runtimeMode: "full-access",
       });
+      const started = yield* provider.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.threadId === threadId &&
+            event.type === "item.started" &&
+            event.payload.itemType === "context_compaction",
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
       const compactedEventFiber = yield* provider.streamEvents.pipe(
         Stream.filter(
           (event) => event.threadId === threadId && event.type === "thread.state.changed",
@@ -1075,6 +1085,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         .compactThread(threadId, modelSelection, requestId)
         .pipe(Effect.forkChild);
       yield* advanceTestClock(50);
+      customSlashCompaction.emit({
+        type: "turn.started",
+        eventId: asEventId("slash-start"),
+        provider: customCompactionDriver,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        threadId,
+        turnId: asTurnId(`turn-${threadId}`),
+        payload: {},
+      });
+      assert.equal(Option.getOrThrow(yield* Fiber.join(started)).requestId, String(requestId));
       customSlashCompaction.emit({
         type: "turn.completed",
         eventId: asEventId("custom-slash-completed"),

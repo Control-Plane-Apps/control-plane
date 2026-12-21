@@ -457,6 +457,12 @@ export function deriveWorkLogEntries(
     if (activity.kind === "task.updated" && !isTerminalTaskUpdate(activity)) continue;
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
+    if (
+      activity.kind === "session-rotation.started" ||
+      activity.kind === "context-compaction.started" ||
+      activity.kind === "context-compaction.ended"
+    )
+      continue;
     // The Assistant's task log and its undo records feed the Tasks reply's Undo, not the chat.
     if (activity.kind === ASSISTANT_TASK_CHANGE_ACTIVITY_KIND) continue;
     if (activity.kind === ASSISTANT_TASK_UNDO_ACTIVITY_KIND) continue;

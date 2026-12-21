@@ -1,3 +1,4 @@
+import { isCoordinatorPulse } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
@@ -121,7 +122,7 @@ function Toggle({
         />
       ) : (
         <Text
-          numberOfLines={open ? undefined : 1}
+          numberOfLines={open || isCoordinatorPulse(line?.item) ? undefined : 1}
           className={
             line?.ink
               ? "shrink text-[15px] text-foreground"
@@ -256,7 +257,9 @@ export function QuietInline({
                   state.activeCount +
                   (state.activeCount === 1 ? " agent" : " agents")
                 : events.length
-                  ? quietFold(events)
+                  ? events.some((e) => e.id.startsWith("coordination:"))
+                    ? "Coordinating agents"
+                    : quietFold(events)
                   : "Coordinating work"
             }
           >

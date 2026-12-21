@@ -270,6 +270,7 @@ interface ClaudeResumeState {
 }
 
 interface ClaudeTurnState {
+  compacting?: boolean;
   readonly turnId: TurnId;
   readonly startedAt: string;
   /**
@@ -3716,19 +3717,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           },
         });
         return;
-      case "status":
+      case "status": {
+        const wasCompacting = context.turnState?.compacting;
+        if (context.turnState) context.turnState.compacting = message.status === "compacting";
         yield* offerRuntimeEvent({
           ...base,
           type: "session.state.changed",
           payload: {
             state: message.status === "compacting" ? "waiting" : "running",
-            reason: `status:${message.status ?? "active"}`,
+            reason:
+              wasCompacting && !message.status
+                ? "status:compaction-ended"
+                : `status:${message.status ?? "active"}`,
             detail: message,
           },
         });
         return;
+      }
       case "compact_boundary": {
         if (context.turnState) {
+          context.turnState.compacting = false;
           context.turnState.latestAssistantUsage = undefined;
           context.turnState.compactedSinceLatestAssistantUsage = true;
         }

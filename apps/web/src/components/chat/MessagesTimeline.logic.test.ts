@@ -1116,13 +1116,22 @@ describe("resolveAssistantMessageCopyState", () => {
 
 describe("liveActivityLabel", () => {
   it("reads Thinking unless setup or compaction owns the live row", () => {
-    const base = { settingUp: false, isPreparingWorktree: false, isCompacting: false };
+    const base = { settingUp: false, isPreparingWorktree: false, sessionActivity: null };
     expect(liveActivityLabel(base)).toBe("Thinking");
-    expect(liveActivityLabel({ ...base, isCompacting: true })).toBe("Compacting…");
-    expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
-    expect(liveActivityLabel({ ...base, isPreparingWorktree: true, isCompacting: true })).toBe(
-      "Setting up worktree…",
+    expect(liveActivityLabel({ ...base, sessionActivity: "Rotating coordinator session…" })).toBe(
+      "Rotating coordinator session…",
     );
+    expect(liveActivityLabel({ ...base, sessionActivity: "Compacting context…" })).toBe(
+      "Compacting context…",
+    );
+    expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
+    expect(
+      liveActivityLabel({
+        ...base,
+        isPreparingWorktree: true,
+        sessionActivity: "Compacting context…",
+      }),
+    ).toBe("Setting up worktree…");
   });
 });
 
@@ -2741,7 +2750,7 @@ describe("deriveMessagesTimelineRows", () => {
   });
 
   it("keeps an actually running tool in the shared activity row", () => {
-    const rows = deriveMessagesTimelineRows({
+    const input: Parameters<typeof deriveMessagesTimelineRows>[0] = {
       timelineEntries: [
         {
           id: "running-command-entry",
@@ -2799,7 +2808,14 @@ describe("deriveMessagesTimelineRows", () => {
       activeTurnStartedAt: "2026-01-01T00:00:00Z",
       turnDiffSummaries: [],
       supportsConversationRollback: false,
+    };
+    const rows = deriveMessagesTimelineRows(input);
+    const compacting = deriveMessagesTimelineRows({
+      ...input,
+      sessionActivity: "Compacting context…",
     });
+    expect(compacting.map((row) => row.kind)).toEqual(["work-live", "thinking"]);
+    expect(new Set(compacting.map((row) => row.id)).size).toBe(compacting.length);
 
     expect(rows.map((row) => row.kind)).toEqual(["work-live"]);
     expect(rows.some((row) => row.kind === "thinking")).toBe(false);

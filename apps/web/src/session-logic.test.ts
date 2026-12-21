@@ -2050,6 +2050,13 @@ describe("deriveWorkLogEntries context window handling", () => {
   it("keeps context compaction activities as normal work log entries", () => {
     const entries = deriveWorkLogEntries([
       makeActivity({
+        id: "compaction-start",
+        turnId: "turn-1",
+        kind: "context-compaction.started",
+        summary: "Compacting context…",
+        tone: "info",
+      }),
+      makeActivity({
         id: "compaction-1",
         turnId: "turn-1",
         kind: "context-compaction",

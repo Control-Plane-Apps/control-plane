@@ -465,6 +465,14 @@ describe("buildThreadFeed", () => {
       title: "Context compaction",
       activities: [
         makeActivity({
+          id: EventId.make("context-compaction-start"),
+          kind: "context-compaction.started",
+          tone: "info",
+          summary: "Compacting context…",
+          createdAt: "2026-08-31T23:59:00.000Z",
+          turnId: TurnId.make("turn-context-compaction"),
+        }),
+        makeActivity({
           id: EventId.make("context-compaction"),
           kind: "context-compaction",
           tone: "info",

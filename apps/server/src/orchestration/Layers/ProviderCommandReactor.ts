@@ -53,6 +53,7 @@ import {
 } from "@t3tools/shared/git";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
 import * as Crypto from "effect/Crypto";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -798,6 +799,57 @@ const make = Effect.gen(function* () {
     return { text, tasksEnabled: settings.assistant.tasks !== "off" };
   });
 
+  // Rotation runs before a turn exists. Both edges use the same durable
+  // request sequence so replay cannot create a second start or terminal.
+  const rotationActivity = (threadId: ThreadId, sequence: number) => {
+    const rotationId = `session-rotation:${threadId}:${sequence}`;
+    const labels = {
+      started: "Rotating coordinator session…",
+      completed: "Coordinator session rotated",
+      cancelled: "Coordinator session rotation cancelled",
+      failed: "Coordinator session rotation failed",
+    };
+    let started = false;
+    let outcome: "cancelled" | "failed" | undefined;
+    const append = (state: keyof typeof labels) =>
+      Effect.gen(function* () {
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        const id = rotationId + (state === "started" ? ":start" : ":end");
+        yield* orchestrationEngine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make("server:" + id),
+          threadId,
+          createdAt,
+          activity: {
+            id: EventId.make(id),
+            kind: "session-rotation." + state,
+            tone: state === "failed" ? "error" : "info",
+            summary: labels[state],
+            payload: { rotationId, state },
+            turnId: null,
+            createdAt,
+          },
+        });
+      }).pipe(Effect.ignoreCause({ log: true, message: "Failed to record session rotation" }));
+    return {
+      start: Effect.suspend(() => {
+        started = true;
+        return append("started");
+      }),
+      cancel: () => {
+        outcome = "cancelled";
+      },
+      rollback: () => {
+        outcome = "failed";
+      },
+      finish: (exit: Exit.Exit<unknown, unknown>) => {
+        if (!started) return Effect.void;
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return append("cancelled");
+        return append(outcome ?? (Exit.isSuccess(exit) ? "completed" : "failed"));
+      },
+    };
+  };
+
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
     createdAt: string,
@@ -807,6 +859,7 @@ const make = Effect.gen(function* () {
       /** Only a user turn can carry the earlier conversation to a new provider. */
       readonly allowProviderHandoff?: boolean;
       readonly rotationInput?: string;
+      readonly rotationActivity?: ReturnType<typeof rotationActivity>;
     },
   ) {
     const thread = yield* resolveThreadShell(threadId);
@@ -1275,6 +1328,11 @@ const make = Effect.gen(function* () {
         ),
       );
       if (prepared) {
+        const activity =
+          project?.assistant?.coordinatorThreadId === threadId
+            ? options?.rotationActivity
+            : undefined;
+        if (activity) yield* activity.start;
         // The reactor has reserved this turn as starting. Recheck both the
         // projection and the adapter after the asynchronous snapshot/readback.
         const latest = yield* resolveThreadShell(threadId);
@@ -1359,6 +1417,7 @@ const make = Effect.gen(function* () {
                   yield* verify(restored, true);
                   yield* bindSessionToThread(restored);
                 }
+                activity?.rollback();
                 yield* rotation.cancel(threadId, sourceKey);
                 yield* Effect.logWarning("Session rotation rolled back", { threadId });
               }).pipe(
@@ -1369,6 +1428,7 @@ const make = Effect.gen(function* () {
           );
           return { manager, rotated: true };
         }
+        activity?.cancel();
         yield* rotation.cancel(threadId, sourceKey);
       }
     }
@@ -1561,6 +1621,7 @@ const make = Effect.gen(function* () {
   });
 
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
+    readonly rotationActivity: ReturnType<typeof rotationActivity>;
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly turnSequence: number;
@@ -1584,7 +1645,7 @@ const make = Effect.gen(function* () {
       pendingTurnStart: true,
       allowProviderHandoff: true,
       ...(!input.moved && !input.messageText.trimStart().startsWith("/")
-        ? { rotationInput: input.messageText }
+        ? { rotationInput: input.messageText, rotationActivity: input.rotationActivity }
         : {}),
     });
     if (input.modelSelection !== undefined) {
@@ -1693,6 +1754,7 @@ const make = Effect.gen(function* () {
               (snapshot?.tasksEnabled &&
                 (yield* serverSettingsService.getSettings).assistant.tasks === "off")
             ) {
+              input.rotationActivity.cancel();
               return yield* new ProviderAdapterRequestError({
                 provider: providerErrorLabel(activeSession?.provider),
                 method: "thread.turn.start",
@@ -2497,7 +2559,9 @@ const make = Effect.gen(function* () {
           projectId: thread.projectId,
           messageId: event.payload.messageId,
         });
+    const activity = rotationActivity(event.payload.threadId, event.sequence);
     const sendTurnRequest = yield* buildSendTurnRequestForThread({
+      rotationActivity: activity,
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
@@ -2519,6 +2583,7 @@ const make = Effect.gen(function* () {
       interactionMode: event.payload.interactionMode,
       createdAt: event.payload.createdAt,
     }).pipe(
+      Effect.onExit((exit) => activity.finish(exit)),
       Effect.map(Option.some),
       Effect.catchCause((cause) => {
         if (

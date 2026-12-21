@@ -1,4 +1,5 @@
-import { quietAssistantState } from "@t3tools/contracts";
+import { visibleCoordinatorItem } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { quietAssignmentState, quietAssistantState } from "@t3tools/contracts";
 import type {
   QuietDecision,
   QuietRevision,
@@ -48,8 +49,13 @@ export function decisionValue(item: QuietDecision) {
 
 // Snapshots include unchanged rows. Only adjacent changes are events, so a
 // hold that ends and later returns can appear again.
-export function quietUpdates(state: QuietThreadState): QuietUpdate[] {
-  const revisions = new Map([...state.history, state].map((r) => [r.revision, r]));
+export function quietUpdates(raw: QuietThreadState): QuietUpdate[] {
+  const state = quietAssignmentState(raw);
+  const revisions = new Map(
+    state.history.filter((r) => r.revision < state.revision).map((r) => [r.revision, r]),
+  );
+  revisions.set(state.revision, state);
+  const visible = visibleCoordinatorItem([...revisions.values()]);
   const updates: QuietUpdate[] = [];
   const latestHold = new Map<string, Set<string>>();
   const seen = new Set<string>();
@@ -67,6 +73,7 @@ export function quietUpdates(state: QuietThreadState): QuietUpdate[] {
       return value;
     }
     for (const item of revision.items) {
+      if (!visible(item)) continue;
       const key = itemValue(item);
       const event = "item:" + item.updatedAt + key;
       if (!items.has(key) && !seen.has(event)) group(item.updatedAt).items.push(item);

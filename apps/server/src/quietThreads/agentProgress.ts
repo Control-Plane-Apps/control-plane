@@ -20,6 +20,7 @@ export interface AgentProgressRow {
   readonly updatedAt: string;
   /** Its own workers still active, local and linked. A manager's turn ending is not its finish. */
   readonly workers?: number;
+  readonly coordinator?: string;
 }
 
 export const AGENT_ITEM_PREFIX = "agent:";
@@ -29,7 +30,7 @@ export const AGENT_ITEM_PREFIX = "agent:";
 // finishes and failures leave once stale, so settled agents never pile up.
 const FRESH_MS = 15 * 60_000;
 const LIVE_KINDS = new Set(["needs-input", "progress"]);
-const TERMINAL_KINDS = new Set(["done", "failed"]);
+const TERMINAL_KINDS = new Set(["failed"]);
 const ACTIVE_PHASES = new Set(["starting", "running", "waiting_for_approval", "waiting_for_input"]);
 
 /**
@@ -62,6 +63,7 @@ export function linkedAgentRows(
     const waiting = r.lastPhase === "waiting_for_approval" || r.lastPhase === "waiting_for_input";
     rows.push({
       threadId: r.threadId,
+      coordinator: r.creatorThreadId,
       projectId: r.homeProjectId,
       title: r.title,
       session:
@@ -100,13 +102,69 @@ export function activeWorkers(
 const clip = (text: string, max: number) =>
   text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
 
+// Only show single, human-readable plan steps. Logs, commands, identifiers
+// and a manager's last prose response are not progress evidence.
+function publicPhrase(value: string) {
+  const line = value.trim().replace(/[.!?]+$/, "");
+  if (
+    !line ||
+    line.length > 72 ||
+    !/^[\p{L}\p{N}][\p{L}\p{N} ’',&()+-]*$/u.test(line.replace(/(\d)\.(?=\d)/g, "$1")) ||
+    /\b(?:cp|mcp|threadId|turnId|requestId|pnpm|npm|git|node|bash|ssh|curl|[a-f0-9]{8,})\b/i.test(
+      line,
+    )
+  )
+    return;
+  return line;
+}
+
+function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[], now: number) {
+  const project = publicPhrase(row.title.replace(/^manager\s*:\s*/i, "")) ?? "Project";
+  let latest = now - 5 * 60_000;
+  let observedAt = row.updatedAt;
+  let description: string | undefined;
+  for (const source of [...children, row]) {
+    if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
+    if (source !== row && source.session !== "running") continue;
+    if (!source.plan?.length || !source.planAt) {
+      // Linked agents do not expose a plan. Only a recent, active assignment
+      // can supply a task name, never a cached title alone.
+      const assigned = Date.parse(source.turnAt ?? "");
+      if (source.session !== "running" || !(assigned > latest && assigned <= now)) continue;
+      const task = publicPhrase(source.title);
+      if (!task || /^(worker|agent|manager|linked)\b/i.test(task)) continue;
+      description = task;
+      latest = assigned;
+      observedAt = source.turnAt!;
+      continue;
+    }
+    const at = Date.parse(source.planAt);
+    if (!Number.isFinite(at) || at <= latest || at > now) continue;
+    const active =
+      source.session === "running"
+        ? source.plan.find((step) => step.status === "inProgress")
+        : undefined;
+    // A recorded plan can name the next step. A turn boundary, settlement
+    // or empty worker list cannot establish that the assignment is done.
+    const step = active ?? source.plan.find((step) => step.status === "pending");
+    const label = step && publicPhrase(step.step);
+    if (!label) continue;
+    latest = at;
+    observedAt = source.planAt;
+    description = active ? label : "Next: " + label;
+  }
+  return description
+    ? { text: clip(project, 44) + " · " + description, at: observedAt }
+    : undefined;
+}
+
 /**
  * Derive coordinator progress rows from child agent state. A row exists only
- * for something worth saying: input needed, a failure, a finish, or plan
+ * for something worth saying: input needed, a failure, a named next step, or plan
  * progress while running. Identical state yields identical rows, so the quiet
  * engine's value comparison suppresses empty or replayed updates. Live rows
  * (input needed, progress, a manager still waiting on workers) come before
- * finishes and failures.
+ * failures.
  */
 export function agentProgress(
   rows: readonly AgentProgressRow[],
@@ -114,9 +172,19 @@ export function agentProgress(
   now: number,
 ): QuietSummaryItem[] {
   const items: QuietSummaryItem[] = [];
+  const children = new Map<string, AgentProgressRow[]>();
+  for (const row of rows) {
+    if (!row.coordinator) continue;
+    const owned = children.get(row.coordinator) ?? [];
+    owned.push(row);
+    children.set(row.coordinator, owned);
+  }
   for (const row of rows) {
     const id = AGENT_ITEM_PREFIX + row.threadId;
-    const title = clip(row.title.trim() || "Agent", 80);
+    const manager = /^manager\s*:/i.test(row.title.trim());
+    const title = manager
+      ? (publicPhrase(row.title.trim().replace(/^manager\s*:\s*/i, "")) ?? "Project")
+      : clip(row.title.trim() || "Agent", 80);
     const running = row.session === "running" || row.session === "starting";
     let kind: string;
     let text: string;
@@ -127,22 +195,24 @@ export function agentProgress(
       at = row.updatedAt;
     } else if (row.session === "error" || row.turnState === "error") {
       kind = "failed";
-      const reason = row.lastError?.trim().split("\n", 1)[0];
+      const error = row.lastError?.trim().split("\n", 1)[0];
+      const reason = error && publicPhrase(error);
       text = `${title} failed` + (reason ? `: ${clip(reason, 160)}` : "");
       at = row.turnAt ?? row.updatedAt;
     } else if (row.turnState === "completed" && !running) {
-      const workers = row.workers ?? 0;
-      kind = workers ? "reported" : "done";
-      text = workers
-        ? `${title} reported, ${workers} ${workers === 1 ? "worker" : "workers"} still running`
-        : `${title} finished`;
-      at = row.turnAt ?? row.updatedAt;
+      const report = reportLine(row, children.get(row.threadId) ?? [], now);
+      if (!report) continue;
+      kind = "reported";
+      text = report.text;
+      at = report.at;
     } else if (running && row.plan?.length && row.planAt) {
+      if (row.turnAt && Date.parse(row.planAt) < Date.parse(row.turnAt)) continue;
       const total = row.plan.length;
       const completed = row.plan.filter((s) => s.status === "completed").length;
       const next =
         row.plan.find((s) => s.status === "inProgress") ??
         row.plan.find((s) => s.status !== "completed");
+      if (!next || !publicPhrase(next.step) || now - Date.parse(row.planAt) >= 5 * 60_000) continue;
       kind = "progress";
       text =
         `${title}: ${completed} of ${total} steps done, ${total - completed} left` +
@@ -150,13 +220,15 @@ export function agentProgress(
       at = row.planAt;
     } else continue;
     const time = Date.parse(at);
-    const fresh = Number.isFinite(time) && now - time < FRESH_MS;
+    if (!Number.isFinite(time) || time > now) continue;
+    const fresh = now - time < FRESH_MS;
     if (!fresh && !(LIVE_KINDS.has(kind) && shown.has(id))) continue;
     items.push({
       id,
       projectId: row.projectId,
       statusId: id,
       kind,
+      ...(kind === "reported" && row.workers ? { workerCount: row.workers } : {}),
       text,
       updatedAt: at,
     });
