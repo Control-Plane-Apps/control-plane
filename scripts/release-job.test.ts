@@ -352,6 +352,33 @@ it("does not reconsider a wait until release of its exact claim is confirmed", a
       },
     ),
   ).rejects.toThrow("Capacity release unconfirmed");
-  expect(tokens).toHaveLength(2);
-  expect(tokens[0]).toBe(tokens[1]);
+  expect(tokens).toHaveLength(6);
+  expect(new Set(tokens.slice(0, 3)).size).toBe(3);
+  expect(tokens.slice(3).sort()).toEqual(tokens.slice(0, 3).sort());
+});
+
+it("starts independent preparations together and blocks publication on rejected checks", async () => {
+  using f = fixture();
+  const started = new Set<string>();
+  const ready = Promise.withResolvers<void>();
+  await expect(
+    runJob(
+      f.directory,
+      async ({ phase, action }) => {
+        if (action === "inspect") return { status: "missing" };
+        if (action !== "run") return { status: "done" };
+        started.add(phase);
+        if (started.size === 3) ready.resolve();
+        await ready.promise;
+        return {
+          status: "done",
+          evidence: phase,
+          build: { commit, signed: true, notarized: true, packaged: true },
+        };
+      },
+      undefined,
+      () => {},
+    ),
+  ).rejects.toThrow("Missing exact-tree checks");
+  expect([...started].sort()).toEqual(["build", "checks", "prepareLinux"]);
 });

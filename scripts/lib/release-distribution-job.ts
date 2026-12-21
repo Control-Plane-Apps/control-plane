@@ -12,7 +12,12 @@ import {
 // Structural subset of release-job's external adapter protocol.
 interface JobRequest {
   directory: string;
-  scope: { commit: string; version: string; destinations: string[] };
+  scope: {
+    commit: string;
+    version: string;
+    destinations: string[];
+    independent?: { approvedAtMs: number };
+  };
   verifiedPublic?: string | undefined;
   phase: string;
   action: string;
@@ -91,6 +96,9 @@ export async function distributionJob(
     }
   }
   function checkpoint(row: DistributionRow) {
+    // Freeze the first verified time even if a peer stays offline for days.
+    if (row.state === "healthy" && scope.independent && row.lastCheck !== null)
+      row.approvalToVerifiedMs = row.lastCheck - scope.independent.approvedAtMs;
     rows.set(row.host, row);
     const temp = evidence + ".tmp";
     NodeFS.writeFileSync(temp, JSON.stringify({ commit: scope.commit, rows: [...rows.values()] }), {
@@ -101,6 +109,7 @@ export async function distributionJob(
   }
   const options = {
     targets,
+    independent: scope.independent !== undefined,
     stopped,
     checkpoint: async (row: DistributionRow) => checkpoint(row),
     notify: actions.notify,

@@ -33,6 +33,8 @@ export interface Transport {
     request: Request,
     estimate: { workload: string; bytes: number; millicores: number },
   ): Promise<Reply & { acquisition: string }>;
+  // For independent releases, verify inputsSha256 against actual build inputs
+  // before reuse and sign proofBytes only after validating the final outputs.
   // Inspect by stable job and phase, independent of transient capacity ownership.
   prepare(request: Request, groups: ReturnType<typeof planBuilds>): Promise<Reply>;
   notify(host: Host, version: string): Promise<void>;
@@ -96,6 +98,11 @@ export async function adapt(request: Request, transport: Transport): Promise<Rep
     Boolean(groups.length) !== scope.linux
   )
     throw Error("Invalid release host map");
+  if (scope.independent) {
+    const macs = planBuilds(hosts.filter((h) => h.role !== "office"));
+    if (macs.length !== 1 || macs[0]?.profile.arch !== "arm64")
+      throw Error("Incompatible hosts for shared arm64 desktop package");
+  }
   if (["checks", "build", "prepareLinux"].includes(phase)) {
     const reply = await transport.prepare(request, groups);
     if (phase === "prepareLinux" && reply.status === "done") {
@@ -149,6 +156,8 @@ export async function adapt(request: Request, transport: Transport): Promise<Rep
       const { h, asset } = files.get(t.host)!;
       const endpoint = await transport.connect(h);
       if (!endpoint) return { state: "offline", blocker: "Host unavailable" };
+      if (blocker() || endpoint.held())
+        return { state: "offline", blocker: "Staging stopped or held" };
       const source = NodePath.join(
         t.role === "office" ? NodePath.join(directory, "linux") : verified,
         asset.name,

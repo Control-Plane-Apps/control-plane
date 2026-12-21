@@ -6,7 +6,9 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
 import { releaseCapacity } from "./release-adapter-capacity.ts";
 import type { Transport } from "./release-adapter.ts";
-import type { Request } from "./release-job.ts";
+import { proofBytes } from "./lib/release-proof.ts";
+import { desktopAssets } from "./lib/fork-publication.ts";
+import type { Reply, Request } from "./release-job.ts";
 export default function fixture({ directory: root, scope, phase }: Request): Transport {
   const at = (file: string) => NodePath.join(root, file);
   const exists = (file: string) => NodeFS.existsSync(at(file));
@@ -29,9 +31,19 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
     }),
     async prepare({ action, phase }, groups) {
       if (action === "inspect") return { status: "missing" };
+      const sign = (receipt: Reply) => {
+        if (!scope.independent) return receipt;
+        const signature = NodeCrypto.sign(
+          null,
+          proofBytes({ scope, phase }, receipt),
+          NodeFS.readFileSync(at("fixture.pem")),
+        );
+        if (exists(phase + ".tamper")) signature.fill(0);
+        return { ...receipt, signature: signature.toString("base64") };
+      };
       const done = { status: "done", evidence: phase } as const;
       if (phase === "checks")
-        return {
+        return sign({
           ...done,
           checks: {
             testedTree: scope.testedTree,
@@ -42,14 +54,23 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
             comparison: "ok",
             typecheck: "ok",
           },
-        };
+        });
       if (phase === "build")
-        return {
+        return sign({
           ...done,
-          build: { signed: true, packaged: true, notarized: true, commit: scope.commit },
-        };
+          build: {
+            signed: true,
+            packaged: true,
+            notarized: true,
+            commit: scope.commit,
+            stapled: true,
+            packagingMs: 11,
+            notarizationMs: 7,
+            assets: await desktopAssets(at("artifacts"), scope.version),
+          },
+        });
       NodeFS.mkdirSync(at("linux"));
-      return {
+      return sign({
         ...done,
         linuxAssets: groups.map(({ hosts }, i) => {
           const name = "package" + i;
@@ -62,9 +83,12 @@ export default function fixture({ directory: root, scope, phase }: Request): Tra
             sha512: NodeCrypto.createHash("sha512").update(name).digest("base64"),
           };
         }),
-      };
+      });
     },
-    async notify() {},
+    async notify({ host }) {
+      NodeFS.appendFileSync(at("notifications"), host + "\n");
+      if (exists(host + ".offline")) throw Error("Lost notification");
+    },
     async connect({ host, installed: old }) {
       if (exists(host + ".offline")) return undefined;
       const directory = at(host);
