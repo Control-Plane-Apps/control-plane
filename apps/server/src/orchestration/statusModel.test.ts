@@ -159,6 +159,21 @@ describe("status model", () => {
         expect(
           acceptsEvidence("w", latest?.occurred_at, [{ ...note("w"), at: "2026-01-05" }]),
         ).toBe(true);
+        yield* insert(5, "mcp-status:rollback", {
+          kind: "in-progress",
+          outcomes: [{ label: "Ready", complete: false }],
+        });
+        expect(
+          acceptsEvidence("w", (yield* readCorrections(id)).get("w")?.occurred_at, [
+            { ...note("w"), at: "2026-01-04" },
+          ]),
+        ).toBe(false);
+        yield* insert(6, "mcp-status:remove", null);
+        const removed = (yield* statusCorrections(sql)(id)).get("w");
+        expect(removed?.command_id).toBe("mcp-status:remove");
+        expect(
+          acceptsEvidence("w", removed?.occurred_at, [{ ...note("w"), at: "2026-01-05" }]),
+        ).toBe(false);
       }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
   it("wakes on finished, failed, stopped agents and linked reports, ignoring streams and tools", () => {
@@ -261,8 +276,16 @@ describe("status model", () => {
     }
     expect(
       statusWrite({ ...base, kind: "decide", decision: answered }, change)?.change,
-    ).toStrictEqual({ kind: "upsert", ...change });
-    expect(statusWrite(undefined, change)?.expectedRevision).toBeNull();
+    ).toStrictEqual({
+      kind: "upsert",
+      id: change.id,
+      summary: change.summary,
+      update: change.update,
+      statusKind: change.statusKind,
+      waitingOn: change.waitingOn,
+      signal: change.signal,
+    });
+    expect(statusWrite(undefined, change)).toBeUndefined();
   });
   it("protects corrections against stale evidence and unrelated work", () => {
     expect(acceptsEvidence("w", "2026-01-02", [note("w")])).toBe(false);
