@@ -169,6 +169,7 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       expect(first.orchestrationProtocolVersion).toBe(ORCHESTRATION_PROTOCOL_VERSION);
       expect(second.capabilities.repositoryIdentity).toBe(true);
       expect(second.capabilities.connectionProbe).toBe(true);
+      expect(second.capabilities.claudePlanGlobalChoice).toBe(true);
       expect(second.capabilities.assistantStatusQuestions).toBe(true);
       expect(second.capabilities.remoteManagerV1).toBe(true);
       expect(second.capabilities.attachmentUploads).toBe(true);

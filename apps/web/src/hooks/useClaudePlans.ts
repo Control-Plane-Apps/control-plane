@@ -1,6 +1,11 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
-import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
+import {
+  claudePlanSelectedAccountId,
+  claudePlanSwitchInput,
+  getClaudePlans,
+  setClaudePlan,
+} from "@t3tools/client-runtime/claude-plans";
 import {
   createRuntimeCommand,
   squashAtomCommandFailure,
@@ -63,7 +68,7 @@ const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 /** The one account every thread uses. The owner mirrors it under both legacy roles. */
 function selectedAccountId(state: ClaudePlanState | undefined, defaultFolder: string | undefined) {
   if (!state) return null;
-  const selected = state.projects.accountId;
+  const selected = claudePlanSelectedAccountId(state);
   if (selected !== null)
     return state.accounts.some((account) => account.id === selected) ? selected : null;
   const matches = state.accounts.filter((account) => account.configDir.trim() === defaultFolder);
@@ -217,17 +222,14 @@ export function useClaudePlans(
   function select(accountId: string) {
     const current = view.state;
     if (!current || !current.accounts.some((account) => account.id === accountId)) return;
-    if (current.projects.accountId === accountId && current.assistant.accountId === accountId)
-      return;
-    // Projects first: it is the global choice. Assistant follows only on an older owner.
-    return change(
-      (["projects", "assistant"] as const).map((role) => ({
-        instanceId,
-        role,
-        accountId,
-        expectedRevision: current[role].revision,
-      })),
-    );
+    const first = claudePlanSwitchInput(current, accountId);
+    if (!first) return;
+    // Projects first: it is the global choice. The Assistant write is skipped
+    // unless the owner's reply shows an older owner that kept it separate.
+    return change([
+      first,
+      { ...first, role: "assistant", expectedRevision: current.assistant.revision },
+    ]);
   }
 
   return {
