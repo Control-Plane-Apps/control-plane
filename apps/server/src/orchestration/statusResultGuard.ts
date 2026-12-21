@@ -289,7 +289,15 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       )
         return "The report does not match the accepted assignment. Reconcile the original request and child result receipts." as const;
     } else if (
-      binding.requestId !== manager.firstMessageId ||
+      (binding.requestId !== manager.firstMessageId &&
+        (manager.statusFollowUp?.requestId !== binding.requestId ||
+          manager.statusFollowUp.assignment !== manager.firstMessageId ||
+          manager.statusFollowUp.coordinator !== actorThreadId ||
+          !NodeUtil.isDeepStrictEqual(request.source.replyPath, manager.statusFollowUp.replyPath) ||
+          !NodeUtil.isDeepStrictEqual(source.replyPath, [
+            ...(manager.statusFollowUp.replyPath ?? [actorThreadId]),
+            sender,
+          ]))) ||
       from !== actorThreadId ||
       source.replyPath.at(-2) !== actorThreadId
     )
