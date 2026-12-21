@@ -49,8 +49,12 @@ export interface PulseSelection {
 }
 
 export function pulseReply({ item, revision }: PulseSelection, threadId: string) {
+  const publication = `agent:pulse:${revision}:${item.updatedAt}`;
+  const scoped = `${publication}:${encodeURIComponent(threadId)}`;
   return {
-    messageId: `agent:pulse:${revision}:${item.updatedAt}:${encodeURIComponent(threadId)}`,
+    // quoteReplyText drops the entire quote above 200 characters. The
+    // composer already scopes the publication to its owning thread.
+    messageId: scoped.length <= 200 ? scoped : publication,
     label: `coordinator update ${revision} (clarification only, no approval or replay)`,
     displayLabel: `Coordinator update ${revision}`,
     text: item.text,
