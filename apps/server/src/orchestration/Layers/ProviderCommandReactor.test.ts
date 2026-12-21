@@ -869,6 +869,7 @@ describe("ProviderCommandReactor", () => {
 
   const runPhase = (
     timing:
+      | "scope mismatch"
       | "before claim"
       | "during startup"
       | "during recovery"
@@ -1139,6 +1140,9 @@ describe("ProviderCommandReactor", () => {
       } as const;
       expect(yield* phases.bind(messageId, projectId, threadId, grant.action, source)).toBe(true);
       expect(yield* phases.reason(messageId)).toBeNull();
+      if (timing === "scope mismatch")
+        yield* sql`UPDATE manager_phases SET scope_json='{"requestedModel":"claude-opus-5-6"}'
+          WHERE request_id=${messageId}`;
       yield* Effect.promise(harness.startReactor);
       if (timing === "before claim") yield* promote(replacement);
       const start = dispatch(
@@ -1163,6 +1167,16 @@ describe("ProviderCommandReactor", () => {
         return { adapterCalls: 0, pendingTurns: 0, attempt: 0, claimCount: 0 };
       }
       yield* start;
+      if (timing === "scope mismatch") {
+        expect(yield* Deferred.await(outcome)).toBe("failed");
+        expect(yield* sql`SELECT kind FROM projection_thread_activities
+          WHERE json_extract(payload_json,'$.requestId')=${messageId}
+            AND json_extract(payload_json,'$.refusedBeforeSend')=1`).toEqual([
+          { kind: "provider.turn.start.failed" },
+        ]);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        return { adapterCalls: 0, pendingTurns: 0, attempt: 1, claimCount: 1 };
+      }
       yield* Effect.raceFirst(
         Deferred.await(starting),
         Deferred.await(outcome).pipe(
@@ -1327,6 +1341,7 @@ describe("ProviderCommandReactor", () => {
     );
   }
   effectIt.effect.each([
+    "scope mismatch",
     "before claim",
     "during startup",
     "during routing",
@@ -4732,7 +4747,7 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
-  it.each(["model", "startup", "transport"])(
+  it.each(["model", "startup", "transport", "native"])(
     "records definitive assignment failures before send (%s)",
     async (scenario) => {
       const receipt = Promise.withResolvers<void>();
@@ -4768,7 +4783,7 @@ describe("ProviderCommandReactor", () => {
       );
       await dispatchUserTurn(harness, {
         id: "assigned",
-        text: "work",
+        text: scenario === "native" ? "/compact" : "work",
         requiredModel: "claude-opus-5-6",
         modelSelection: claudeSelection,
       });
@@ -4780,7 +4795,9 @@ describe("ProviderCommandReactor", () => {
       if (scenario === "transport")
         expect(failure?.payload).not.toHaveProperty("refusedBeforeSend");
       else expect(failure?.payload).toMatchObject({ refusedBeforeSend: true });
-      expect(harness.sendTurn).toHaveBeenCalledTimes(scenario === "startup" ? 0 : 1);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(
+        scenario === "startup" || scenario === "native" ? 0 : 1,
+      );
     },
   );
   it("records a user steer only after the provider accepts it on the same turn", async () => {

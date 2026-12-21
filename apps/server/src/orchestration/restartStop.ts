@@ -3,12 +3,11 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 // A restart has no pending message. Only walk server receipts for this
 // incarnation, one adjacent turn at a time. Decreasing row IDs bound the
 // walk even for corrupt cycles. Never infer a parent from recency alone.
-export const restartAllowedByStop = (
+export const restartAuthorization = (
   sql: SqlClient.SqlClient,
   threadId: string,
   previous: string | null,
-) => sql`NOT EXISTS (
-  WITH RECURSIVE ancestry(row_id,turn_id,message_id) AS (
+) => sql`WITH RECURSIVE ancestry(row_id,turn_id,message_id) AS (
     SELECT row_id,turn_id,pending_message_id FROM projection_turns
     WHERE thread_id=${threadId} AND turn_id=${previous}
     UNION ALL
@@ -23,7 +22,7 @@ export const restartAllowedByStop = (
       AND NOT EXISTS (SELECT 1 FROM projection_turns gap WHERE gap.thread_id=l.thread_id
         AND gap.row_id>p.row_id AND gap.row_id<child.row_id)
   ), authorization AS (
-    SELECT min(start.sequence) AS seq FROM ancestry root
+    SELECT min(start.sequence) AS seq, min(root.message_id) AS message_id FROM ancestry root
     JOIN orchestration_events start ON start.aggregate_kind='thread' AND start.stream_id=${threadId}
       AND start.event_type='thread.turn-start-requested'
       AND json_extract(start.payload_json,'$.messageId')=root.message_id
@@ -33,7 +32,14 @@ export const restartAllowedByStop = (
       AND NOT EXISTS (SELECT 1 FROM projection_turns other WHERE other.thread_id=${threadId}
         AND other.pending_message_id=root.message_id AND other.turn_id<>root.turn_id)
     HAVING count(*)=1
-  )
+  )`;
+
+export const restartAllowedByStop = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  previous: string | null,
+) => sql`NOT EXISTS (
+  ${restartAuthorization(sql, threadId, previous)}
   SELECT 1 FROM orchestration_events stop
   WHERE stop.aggregate_kind='thread' AND stop.stream_id=${threadId}
     AND (stop.event_type='thread.session-stop-requested'

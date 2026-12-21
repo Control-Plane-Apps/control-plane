@@ -1,10 +1,13 @@
-import { restartAllowedByStop } from "./orchestration/restartStop.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, MANAGER_PHASE_PREFIX } from "./orchestration/agentProtocol.ts";
+import { managerPhases } from "./orchestration/managerPhases.ts";
+import { restartAllowedByStop, restartAuthorization } from "./orchestration/restartStop.ts";
 import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
 import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
 import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
 import { drainEnabled, installDrain, linkedQueueIdle, persistedIdle } from "./serviceDrain.ts";
 import {
   CommandId,
+  MessageId,
   EventId,
   DEFAULT_MODEL,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -362,7 +365,7 @@ class ProviderSessionContinuationError extends Schema.TaggedError<ProviderSessio
   },
 ) {
   override get message(): string {
-    return `Could not continue thread '${this.threadId}': the provider instance is missing.`;
+    return `Could not continue thread '${this.threadId}': the provider instance or assignment could not be verified.`;
   }
 }
 
@@ -782,10 +785,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               readRuntimePayload(live.runtimePayload).continueAfterServerUpdatePrepared !== true
             )
               return false;
-            const [claim] = yield* sql`INSERT INTO provider_restart_attempts
-              (thread_id,thread_created_at,previous_turn)
-              SELECT ${thread.id},${thread.createdAt},${previous}
-              WHERE ${restartAllowedByStop(sql, thread.id, previous)}
+            const eligible = sql`${restartAllowedByStop(sql, thread.id, previous)}
               AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
                 WHERE thread_id=${thread.id} AND (status IN ('stopped','interrupted','error') OR active_turn_id IS NOT NULL))
               AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${thread.id}
@@ -793,16 +793,85 @@ export const reconcileProviderSessions = Effect.gen(function* () {
                   OR pending_approval_count>0 OR pending_user_input_count>0))
               AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
                 AND stream_id=${thread.id} AND sequence>${snapshotSequence}
-                AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested'))
+                AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested'))`;
+            const [claim] = yield* sql`INSERT INTO provider_restart_attempts
+              (thread_id,thread_created_at,previous_turn)
+              SELECT ${thread.id},${thread.createdAt},${previous}
+              WHERE ${eligible}
               ON CONFLICT DO NOTHING RETURNING previous_turn`;
             if (!claim) return false;
-            const resumed = yield* providerService.sendTurn({
-              threadId: thread.id,
-              ...(capabilities.promptlessTurnContinuation === true
-                ? { continuation: true }
-                : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
-              interactionMode: thread.interactionMode,
-            });
+            // Restart turns have no message of their own. Only a proven root
+            // can identify the assignment, including after multiple restarts.
+            const readAssignment = sql<{
+              id: string | null;
+              model: string | null;
+              scope: string | null;
+              protectedHistory: number;
+            }>`${restartAuthorization(sql, thread.id, previous)}
+              SELECT m.message_id AS id,
+                CASE WHEN json_extract(m.source_json,'$.kind')='agent' THEN
+                  coalesce(json_extract(m.source_json,'$.requiredModel'), (
+                    SELECT json_extract(first.source_json,'$.requiredModel')
+                    FROM projection_thread_messages first WHERE first.thread_id=${thread.id}
+                      AND first.role='user' AND first.message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"}
+                      AND json_extract(first.source_json,'$.kind')='agent'
+                    ORDER BY first.created_at,first.message_id LIMIT 1)) END AS model,
+                json_extract(q.scope_json,'$.requestedModel') AS scope,
+                m.message_id IS NULL AND (
+                  EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=${thread.id}
+                    AND (v.pending_message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"}
+                      OR v.pending_message_id GLOB ${MANAGER_PHASE_PREFIX + "*"}))
+                  OR EXISTS (SELECT 1 FROM projection_thread_messages h WHERE h.thread_id=${thread.id}
+                    AND h.role='user' AND (json_extract(h.source_json,'$.requiredModel') IS NOT NULL
+                      OR h.message_id GLOB ${MANAGER_PHASE_PREFIX + "*"}))) AS protectedHistory
+              FROM (SELECT 1) seed LEFT JOIN authorization a ON true
+              LEFT JOIN projection_thread_messages m ON m.thread_id=${thread.id}
+                AND m.message_id=a.message_id AND m.role='user'
+              LEFT JOIN manager_phases q ON q.request_id=m.message_id
+              WHERE ${eligible}`;
+            const [assignment] = yield* readAssignment;
+            if (!assignment) return false;
+            const { id, model, scope, protectedHistory } = assignment;
+            if (protectedHistory || (scope !== null && scope !== model))
+              return yield* new ProviderSessionContinuationError({ threadId: thread.id });
+            const phase = id?.startsWith(MANAGER_PHASE_PREFIX)
+              ? managerPhases(sql).canDeliver(MessageId.make(id), thread.projectId, thread.id)
+              : undefined;
+            const phaseAuthorized = Effect.gen(function* () {
+              const [current] = yield* readAssignment;
+              if (!current || current.id !== id || current.model !== model || current.scope !== scope)
+                return false;
+              const [owner] = yield* sql`SELECT 1 FROM projection_threads t
+                WHERE t.thread_id=${thread.id} AND t.created_at=${thread.createdAt}
+                  AND t.settled_at IS NULL AND t.settled_override IS NOT 'settled'
+                  AND NOT EXISTS (SELECT 1 FROM projection_threads manager
+                    WHERE manager.thread_id=t.created_by_thread_id AND manager.project_id=t.project_id
+                      AND (manager.pending_approval_count>0 OR manager.pending_user_input_count>0
+                        OR manager.archived_at IS NOT NULL OR manager.deleted_at IS NOT NULL
+                        OR manager.settled_at IS NOT NULL OR manager.settled_override='settled'
+                        OR EXISTS (SELECT 1 FROM orchestration_events e
+                          JOIN projection_thread_messages m ON m.message_id=${id} AND m.thread_id=t.thread_id
+                          WHERE e.aggregate_kind='thread' AND e.stream_id=manager.thread_id
+                            AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
+                            AND e.occurred_at>=m.created_at)))`;
+              if (!owner) return false;
+              return phase ? yield* phase : true;
+            }).pipe(Effect.catch(() => Effect.succeed(false)));
+            const guarded = model !== null || phase !== undefined;
+            if (guarded && !(yield* phaseAuthorized))
+              return yield* new ProviderSessionContinuationError({ threadId: thread.id });
+            const resumed = yield* providerService.sendTurn(
+              {
+                threadId: thread.id,
+                ...(capabilities.promptlessTurnContinuation === true
+                  ? { continuation: true }
+                  : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
+                interactionMode: thread.interactionMode,
+              },
+              guarded
+                ? { phaseAuthorized, ...(model !== null ? { requiredModel: model } : {}) }
+                : undefined,
+            );
             if (resumed.threadId !== thread.id || resumed.turnId === previous) return false;
             return yield* sql`INSERT INTO provider_restart_lineage
               (thread_id,thread_created_at,previous_turn,resumed_turn)

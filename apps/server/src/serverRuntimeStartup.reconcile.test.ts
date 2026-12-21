@@ -1030,6 +1030,8 @@ it.effect("settles failed opt-in recovery without retrying the provider turn", (
 );
 
 for (const scenario of [
+  "assigned restart",
+  "broken assignment lineage",
   "concurrent",
   "lost response",
   "receipt before cleanup",
@@ -1054,8 +1056,30 @@ for (const scenario of [
         resumeCursor: { threadId: thread.id },
         runtimePayload: { activeTurnId: previous },
       };
+      const assigned = scenario === "assigned restart" || scenario === "broken assignment lineage";
+      if (assigned) {
+        yield* sql`INSERT INTO projection_threads
+          (thread_id,project_id,title,model_selection_json,runtime_mode,created_at,updated_at)
+          VALUES (${thread.id},'project','Worker','{}','full-access',${updatedAt},${updatedAt})`;
+        yield* sql`INSERT INTO projection_thread_messages
+          (message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+          VALUES ('cp-agent-message:work',${thread.id},'user','work',0,${updatedAt},${updatedAt},
+            '{"kind":"agent","requiredModel":"claude-opus-5-6"}')`;
+        yield* sql`INSERT INTO projection_turns
+          (thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+          VALUES (${thread.id},'root','cp-agent-message:work','interrupted',${updatedAt},'[]'),
+            (${thread.id},${previous},NULL,'running',${updatedAt},'[]')`;
+        yield* sql`INSERT INTO orchestration_events
+          (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+          VALUES (1,'start','thread',${thread.id},1,'thread.turn-start-requested',${updatedAt},
+            'client','{"messageId":"cp-agent-message:work"}','{}')`;
+        yield* sql`INSERT INTO provider_restart_attempts VALUES (${thread.id},${updatedAt},'root')`;
+        if (scenario === "assigned restart")
+          yield* sql`INSERT INTO provider_restart_lineage VALUES (${thread.id},${updatedAt},'root',${previous})`;
+      }
+      let guard: Parameters<ProviderService.ProviderService["Service"]["sendTurn"]>[1];
       const run = reconcileWithSql({
-        snapshotSequence: scenario === "persisted stop before claim" ? 1 : 0,
+        snapshotSequence: assigned || scenario === "persisted stop before claim" ? 1 : 0,
         threads: [thread],
         continueAfterRestart: true,
         providerService: {
@@ -1067,8 +1091,9 @@ for (const scenario of [
                 promptlessTurnContinuation: true,
               }),
             ),
-          sendTurn: (input) =>
+          sendTurn: (input, options) =>
             Effect.gen(function* () {
+              guard = options;
               sends++;
               yield* Deferred.succeed(attempted, undefined);
               yield* Deferred.await(release);
@@ -1096,6 +1121,33 @@ for (const scenario of [
             return { sequence: 1 };
           }),
       });
+      if (assigned) {
+        yield* run;
+        const fiber = yield* Deferred.await(recovering);
+        if (scenario === "assigned restart") {
+          yield* Deferred.await(attempted);
+          assert.equal(guard?.requiredModel, "claude-opus-5-6");
+          assert.ok(guard?.phaseAuthorized);
+          assert.isTrue(yield* guard.phaseAuthorized);
+          yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id=${thread.id}`;
+          assert.isFalse(yield* guard.phaseAuthorized);
+          yield* sql`UPDATE projection_threads SET pending_approval_count=0 WHERE thread_id=${thread.id}`;
+          yield* sql`INSERT INTO orchestration_events
+            (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            VALUES (2,'stop','thread',${thread.id},2,'thread.turn-interrupt-requested',${updatedAt},
+              'client','{"turnId":"root"}','{}')`;
+          assert.isFalse(yield* guard.phaseAuthorized);
+          yield* Fiber.interrupt(fiber);
+        } else {
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.await(fiber);
+          assert.equal(sends, 0);
+        }
+        const receipts =
+          yield* sql`SELECT * FROM provider_restart_lineage WHERE previous_turn=${previous}`;
+        assert.equal(receipts.length, 0);
+        return;
+      }
       if (scenario === "stop before dispatch" || scenario === "persisted stop before claim") {
         // This fixture bypasses engine preparation so the atomic claim has
         // to reject an already-projected Stop independently.

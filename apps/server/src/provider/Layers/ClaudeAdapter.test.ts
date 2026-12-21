@@ -536,6 +536,17 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(all.filter((event) => event.type === "turn.started").length, 1);
         const end = all.find((event) => event.type === "turn.completed");
         assert.equal(end?.payload.state, scenario === "match" ? "completed" : "failed");
+        const cursor = (yield* adapter.listSessions())[0]?.resumeCursor as {
+          resume?: string;
+          resumeSessionAt?: string;
+        };
+        assert.equal(cursor.resume, session);
+        assert.equal(cursor.resumeSessionAt, scenario === "match" ? "response" : undefined);
+        assert.isFalse(
+          all.some(
+            (event) => event.type === "thread.started" && event.payload.providerThreadId === "other",
+          ),
+        );
         assert.equal(confirmation.isCurrent(), false);
       }).pipe(Effect.provide(harness.layer));
     },

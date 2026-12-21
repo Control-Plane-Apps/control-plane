@@ -2315,17 +2315,21 @@ const make = Effect.gen(function* () {
         WHERE request_id=${event.payload.messageId}
         AND json_extract(scope_json,'$.requestedModel') IS NOT NULL
         AND json_extract(scope_json,'$.requestedModel') IS NOT ${requiredModel ?? null}`;
-      if (mismatch)
+      if (mismatch) {
+        refusedBeforeSend = true;
         return yield* appendTurnStartFailure(
           "Assignment blocked",
           "The delivered model requirement differs from the approved scope.",
         );
+      }
     }
-    if (requiredModel !== undefined && message.text.trimStart().startsWith("/"))
+    if (requiredModel !== undefined && message.text.trimStart().startsWith("/")) {
+      refusedBeforeSend = true;
       return yield* appendTurnStartFailure(
         "Assignment blocked",
         "Cannot verify a required model for a native command.",
       );
+    }
     const phaseAuthorized = event.payload.messageId.startsWith(MANAGER_PHASE_PREFIX)
       ? managerPhases(sql).canDeliver(event.payload.messageId, thread.projectId, thread.id)
       : undefined;

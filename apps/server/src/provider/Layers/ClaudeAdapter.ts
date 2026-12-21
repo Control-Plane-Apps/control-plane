@@ -4303,7 +4303,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         context.pinned = false;
       } else if (assigned) assigned.confirmed = true;
     }
+    if (
+      assigned &&
+      hasDurableClaudeSessionId(message) &&
+      message.session_id &&
+      message.session_id !== context.querySessionId
+    )
+      context.pinned = false;
     yield* logNativeSdkMessage(context, message);
+    // A conflicting response must not redirect the next resume. Still consume
+    // the terminal result so the uncertain turn ends without a retry.
+    if (assigned && !context.pinned) {
+      if (message.type === "result") yield* handleResultMessage(context, message);
+      return;
+    }
     yield* ensureThreadId(context, message);
 
     // Wire-only command bookkeeping has no user-facing Control Plane lifecycle.
