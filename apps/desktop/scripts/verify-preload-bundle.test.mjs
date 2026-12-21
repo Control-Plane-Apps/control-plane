@@ -40,6 +40,56 @@ describe("desktop preload bundle verifier", () => {
     }
   });
 
+  it("provides the window, document and webFrame a sandboxed preload uses", () => {
+    assert.doesNotThrow(() =>
+      verifyPreloadBundle(`
+        ${validPreload}
+        const sync = () => {
+          document.documentElement.style.setProperty(
+            "--desktop-window-controls-inset",
+            \`\${90 / electron.webFrame.getZoomFactor()}px\`,
+          );
+        };
+        window.addEventListener("DOMContentLoaded", sync, { once: true });
+        window.addEventListener("resize", sync);
+        window.removeEventListener("resize", sync);
+        if (window.location.protocol === "t3code:") {
+          new URL(window.location.href).searchParams.get("__uiTicket");
+          electron.ipcRenderer.send("ui:health", "ticket", "rendered");
+        }
+      `),
+    );
+  });
+
+  it("checks macOS-only preload code even when verifying on another host", () => {
+    assert.throws(
+      () =>
+        verifyPreloadBundle(`
+          ${validPreload}
+          if (process.platform === "darwin") missingMacGlobal.install();
+        `),
+      /failed in the darwin sandbox: missingMacGlobal is not defined/,
+    );
+  });
+
+  it("runs registered page lifecycle listeners and reports their failures", () => {
+    assert.throws(
+      () =>
+        verifyPreloadBundle(`
+          ${validPreload}
+          window.addEventListener("DOMContentLoaded", () => missingDomGlobal.read());
+        `),
+      /missingDomGlobal is not defined/,
+    );
+  });
+
+  it("does not expose Node globals to the preload", () => {
+    assert.throws(
+      () => verifyPreloadBundle(`${validPreload}\nBuffer.from("x");`),
+      /Buffer is not defined/,
+    );
+  });
+
   it("rejects required API names that only appear in strings", () => {
     assert.throws(
       () =>
@@ -61,7 +111,7 @@ describe("desktop preload bundle verifier", () => {
             "getClientPlatform: undefined,",
           ),
         ),
-      /missing executable APIs: getClientPlatform/,
+      /missing executable APIs on darwin: getClientPlatform/,
     );
   });
 
