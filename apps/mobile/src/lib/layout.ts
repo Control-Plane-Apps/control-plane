@@ -22,6 +22,14 @@ export const AUXILIARY_PANE_MIN_CONTENT_WIDTH = 960;
 export const CHAT_CONTENT_MAX_WIDTH = 960;
 // min-h-8 uses the 14px rem configured in metro.config.js.
 export const THREAD_WORK_ROW_MIN_HEIGHT = 28;
+/**
+ * Space below each work entry in the thread feed (Thinking, Thought, tool groups and their
+ * toggles, subagent cards, the turn fold), so neighboring work rows and messages do not touch.
+ * Fixed feed row heights include it, so change both through this constant.
+ */
+export const THREAD_WORK_ENTRY_GAP = 8;
+/** Space between the last feed row at rest and the top of the composer. */
+export const THREAD_FEED_COMPOSER_GAP = 12;
 
 export function deriveThreadWorkLogSizing(input: {
   readonly baseFontSize: number;
