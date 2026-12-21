@@ -541,3 +541,24 @@ it("folds turn markers and excludes old generated finishes without hiding verifi
     expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
   }
 });
+
+it("drops old watchdog and clipped progress without hiding the decision", () => {
+  const pulse = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    projectId: "one",
+    kind: "progress",
+    updatedAt: at,
+    text: "Packaging has no confirmed progress in five minutes. The reason is unknown",
+  };
+  for (const text of [pulse.text, "New desktop build 0.0.14…", "manager: release review"]) {
+    const updates = quietUpdates({
+      ...state,
+      history: [],
+      decisions: [question],
+      items: [{ ...pulse, text }],
+    });
+    expect(updates.flatMap((u) => u.snapshot.items)).toEqual([]);
+    expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
+  }
+});

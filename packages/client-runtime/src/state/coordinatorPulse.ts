@@ -22,23 +22,42 @@ export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
     revisions.flatMap((r) => r.items.filter(isCoordinatorPulse).map((item) => item.updatedAt)),
   );
   return (item: QuietSummaryItem) =>
-    !times.has(item.updatedAt) ||
-    isCoordinatorPulse(item) ||
-    item.id.startsWith("handoff:") ||
-    !!item.url ||
-    !summarized.has(item.kind);
+    visibleProgress(item) &&
+    (!times.has(item.updatedAt) ||
+      isCoordinatorPulse(item) ||
+      item.id.startsWith("handoff:") ||
+      !!item.url ||
+      !summarized.has(item.kind));
 }
 
-export function pulseDetail(
-  activity: readonly import("@t3tools/contracts").QuietActivity[],
-  revision: number,
-  item: QuietSummaryItem,
-) {
-  if (!isCoordinatorPulse(item)) return;
-  return activity.find(
-    (event) =>
-      event.at === item.updatedAt &&
-      event.id.startsWith("pulse:") &&
-      event.id.endsWith(":" + revision),
-  )?.result;
+// Older servers published the watchdog notice as both a source and a pulse.
+export function visibleProgress(item: QuietSummaryItem) {
+  if (item.kind === "quiet-delay")
+    return !item.text.includes("has no confirmed progress in five minutes");
+  if (!isCoordinatorPulse(item)) return true;
+  return (
+    !!item.text.trim() &&
+    !/has no confirmed progress in five minutes|…$|^manager\s*:/i.test(item.text.trim())
+  );
+}
+
+// The scoped composer owns the destination. Capture the publication, never
+// look up the latest pulse when the user sends or the outbox drains.
+export interface PulseSelection {
+  readonly item: QuietSummaryItem;
+  readonly revision: number;
+}
+
+export function pulseReply({ item, revision }: PulseSelection, threadId: string) {
+  return {
+    messageId: `agent:pulse:${revision}:${item.updatedAt}:${encodeURIComponent(threadId)}`,
+    label: `coordinator update ${revision} (clarification only, no approval or replay)`,
+    displayLabel: `Coordinator update ${revision}`,
+    text: item.text,
+    excerpt: true,
+  };
+}
+
+export function isPulseReply(quote: { messageId: string } | null) {
+  return quote?.messageId.startsWith("agent:pulse:") ?? false;
 }

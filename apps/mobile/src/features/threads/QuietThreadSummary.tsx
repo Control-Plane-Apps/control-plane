@@ -1,4 +1,9 @@
-import { isCoordinatorPulse } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { setQuoteReply } from "./replyContextStore";
+import {
+  isCoordinatorPulse,
+  pulseReply,
+  type PulseSelection,
+} from "@t3tools/client-runtime/state/coordinatorPulse";
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { ProjectMark } from "../../components/ProjectMark";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
@@ -290,6 +295,26 @@ function QuietUpdateRow({
   project: EnvironmentProject;
   reading?: ((open: boolean) => void) | undefined;
 }) {
+  const reply = update.reply;
+  if (reply)
+    return (
+      <View className="py-2">
+        <Text selectable className="text-[15px] leading-[21px]">
+          {reply.item.text}
+        </Text>
+        <View className="flex-row items-center gap-3">
+          <Text className="text-[13px] text-foreground-muted">{timestamp(update.createdAt)}</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Reply to update ${reply.revision}`}
+            hitSlop={8}
+            onPress={() => deck.reply(reply)}
+          >
+            <Text className="text-[13px] text-foreground-muted">Reply</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
   const decision = update.decisions.length
     ? (update.line.decision ?? update.decisions[0])
     : undefined;
@@ -502,6 +527,12 @@ export function useQuietDeck(
       decisions,
       sent,
       boards,
+      reply: (selection: PulseSelection) => {
+        const owner = project?.assistant?.coordinatorThreadId;
+        if (project && owner && threadKey === `${project.environmentId}:${owner}`) {
+          setQuoteReply(threadKey, pulseReply(selection, owner));
+        }
+      },
       open: (decision: QuietDecision, position: number, total: number) => {
         const item = cardForDecision(decision, decisions);
         if (!item) {
@@ -527,7 +558,7 @@ export function useQuietDeck(
         />
       ) : null,
     }),
-    [decisions, sent, boards, actions, threadKey, focused, current, changed],
+    [decisions, sent, boards, actions, threadKey, focused, current, changed, project],
   );
 }
 

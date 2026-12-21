@@ -1,7 +1,9 @@
+import { pulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { parseQuoteReply, parseStatusReply } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { useStatusReplyStore } from "../status/statusReplyStore";
 import { clearComposerReply, setComposerReply } from "./composerReplyContext";
-import { readQuoteReplyDraft } from "./quoteReplyStore";
+import { applyQuoteReply, readQuoteReplyDraft } from "./quoteReplyStore";
 
 describe("composer reply context", () => {
   it("replaces a reply in either direction and clears only the active thread", () => {
@@ -26,4 +28,29 @@ describe("composer reply context", () => {
     expect(readQuoteReplyDraft("other")).toEqual(quote);
     clearComposerReply("other");
   });
+});
+
+it("keeps a clarification tied to the selected update until sent or removed", () => {
+  const item = {
+    id: "agent:pulse",
+    statusId: "agent:pulse",
+    kind: "progress",
+    projectId: "p",
+    text: "Desktop checks passed. Mobile checks are running.",
+    updatedAt: "2026-12-21T20:00:00Z",
+  };
+  const draft = pulseReply({ item, revision: 4 }, "owner/1");
+  setComposerReply("env:owner/1", { kind: "quote", draft });
+  item.text = "Mobile checks passed.";
+  const question = "Yes to 1?";
+  const sent = applyQuoteReply(question, readQuoteReplyDraft("env:owner/1"));
+  expect(parseQuoteReply(sent)).toMatchObject({
+    messageId: "agent:pulse:4:2026-12-21T20:00:00Z:owner%2F1",
+    text: "Desktop checks passed. Mobile checks are running.",
+    body: question,
+  });
+  expect(parseStatusReply(sent)).toBeNull();
+  expect(readQuoteReplyDraft("env:owner/2")).toBeNull();
+  clearComposerReply("env:owner/1");
+  expect(applyQuoteReply(question, readQuoteReplyDraft("env:owner/1"))).toBe(question);
 });

@@ -1,4 +1,8 @@
-import { isCoordinatorPulse, pulseDetail } from "@t3tools/client-runtime/state/coordinatorPulse";
+import {
+  isCoordinatorPulse,
+  type PulseSelection,
+  visibleProgress,
+} from "@t3tools/client-runtime/state/coordinatorPulse";
 import { decisionValue, type QuietSnapshot } from "./quietUpdates";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -14,6 +18,7 @@ function timestamp(value: string) {
 
 export interface QuietProps {
   state: QuietThreadState;
+  reply?: ((draft: PulseSelection) => void) | undefined;
   latestSnapshot?: QuietRevision | undefined;
   conversation: boolean;
   reading?: (open: boolean) => void;
@@ -46,23 +51,25 @@ const agentProgress = (item: QuietRevision["items"][number]) => item.id.startsWi
 
 function Revision({
   snapshot,
+  reply,
   projectName,
   openDecision,
   current,
   ownerAction,
 }: {
   snapshot: QuietSnapshot;
+  reply?: QuietProps["reply"];
   projectName: QuietProps["projectName"];
   openDecision?: QuietProps["openDecision"];
   current?: QuietThreadState;
   ownerAction?: QuietProps["ownerAction"];
 }) {
-  const [expandedPulse, setExpandedPulse] = useState<number | null>(null);
   const [showAll, setShowAll] = useState(false);
   const count = snapshot.decisions.length;
-  const total = count + snapshot.items.length;
+  const visible = snapshot.items.filter(visibleProgress);
+  const total = count + visible.length;
   const limit = showAll ? total : 3;
-  const items = snapshot.items.filter(
+  const items = visible.filter(
     (item, index) => index < limit - count || urgent(item) || isCoordinatorPulse(item),
   );
   const hidden = total - Math.min(3, count) - items.length;
@@ -117,8 +124,6 @@ function Revision({
       )}
       {items.map((item) => {
         const open = ownerAction?.(item);
-        const detail = current && pulseDetail(current.activity, snapshot.revision, item);
-        const expanded = expandedPulse === snapshot.revision;
         return (
           <p key={item.id} className="mt-3 first:mt-0">
             {(item.kind === "hold" || item.kind === "release-hold") && (
@@ -136,24 +141,15 @@ function Revision({
             {item.text === "On hold" && projectName
               ? (item.projectTitle ?? projectName(item.projectId))
               : item.text}
-            {detail && (
-              <>
-                {" "}
-                <button
-                  type="button"
-                  aria-expanded={expanded}
-                  aria-label={`Details for ${item.text}`}
-                  className="cursor-pointer text-sm text-(--text-2) hover:underline"
-                  onClick={() => setExpandedPulse(expanded ? null : snapshot.revision)}
-                >
-                  {expanded ? "Hide details" : "Show details"}
-                </button>
-                {expanded && (
-                  <span className="mt-1 block whitespace-pre-wrap text-sm text-(--text-2)">
-                    {detail}
-                  </span>
-                )}
-              </>
+            {reply && isCoordinatorPulse(item) && (
+              <button
+                type="button"
+                aria-label={`Reply to update ${snapshot.revision}`}
+                className="ms-2 cursor-pointer text-xs text-(--text-2) hover:underline focus-visible:underline"
+                onClick={() => reply({ item, revision: snapshot.revision })}
+              >
+                Reply
+              </button>
             )}
             {item.waitingOn && <> · {item.waitingOn}</>}
             {open && (
@@ -268,6 +264,7 @@ export function QuietThread(props: QuietProps & { snapshot?: QuietSnapshot }) {
           <article aria-label="Work summary" ref={content}>
             <Revision
               snapshot={snapshot}
+              reply={props.reply}
               current={state}
               ownerAction={props.ownerAction}
               projectName={props.projectName}
@@ -292,7 +289,11 @@ export function QuietThread(props: QuietProps & { snapshot?: QuietSnapshot }) {
                   <summary className="cursor-pointer">
                     Revision {snapshot.revision} · {timestamp(snapshot.updatedAt)}
                   </summary>
-                  <Revision snapshot={snapshot} projectName={props.projectName} />
+                  <Revision
+                    reply={props.reply}
+                    snapshot={snapshot}
+                    projectName={props.projectName}
+                  />
                 </details>
               ))}
           </article>

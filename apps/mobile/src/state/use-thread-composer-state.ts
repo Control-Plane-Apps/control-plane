@@ -1,3 +1,4 @@
+import { isPulseReply } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
@@ -386,7 +387,11 @@ export function useThreadComposerState() {
     const provider = serverConfig?.providers.find(
       (entry) => entry.instanceId === modelSelection.instanceId,
     );
+    const reply = readReplyContext(threadKey);
+    const replyTag = reply?.kind === "status" ? reply.tag : null;
+    const quote = reply?.kind === "quote" ? reply.quote : null;
     const feedbackCommand =
+      !isPulseReply(quote) &&
       attachments.length === 0 &&
       (provider?.driver === "codex" || thread.session?.providerName === "codex")
         ? parseCodexFeedbackCommand(text)
@@ -435,16 +440,15 @@ export function useThreadComposerState() {
     // the tap frame instead of after file I/O. If the write fails the message
     // is rolled out of the queue and the content is merged back into the
     // draft, preserving anything typed since.
-    const reply = readReplyContext(threadKey);
-    const replyTag = reply?.kind === "status" ? reply.tag : null;
-    const quote = reply?.kind === "quote" ? reply.quote : null;
     const enqueuePromise = enqueueThreadOutboxMessage({
       environmentId: selectedThreadShell.environmentId,
       threadId: selectedThreadShell.id,
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: composeReplyText(text, quote, replyTag),
-      ...(quietThread && !replyTag ? { quietRevision: draft.quietRevision ?? 0 } : {}),
+      ...(quietThread && !replyTag && !isPulseReply(quote)
+        ? { quietRevision: draft.quietRevision ?? 0 }
+        : {}),
       attachments,
       context: draft.context,
       modelSelection,
