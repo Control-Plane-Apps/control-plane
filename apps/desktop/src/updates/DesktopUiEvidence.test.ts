@@ -225,50 +225,42 @@ for (const selection of ["validation", "bundled", "active"] as const) {
               Buffer.from(signature, "base64"),
             ),
           ).toBe(true);
-          // The transport arrives separately on the integration branch.
-          const scripts =
-            process.env.UI_CONTRACT_SCRIPTS ??
-            NodePath.resolve(import.meta.dirname, "../../../../scripts");
-          if (
-            process.env.UI_CONTRACT_SCRIPTS ||
-            NodeFS.existsSync(NodePath.join(scripts, "lib/desktop-ui-transport.mjs"))
-          ) {
-            const job = await import(
-              /* @vite-ignore */ NodePath.join(scripts, "lib/desktop-ui-job.mjs")
-            );
-            const request = {
-              action: kind === "validation" ? "validate" : "inspect",
-              scopeId: sha(scope),
-              host: "test",
-              manifest:
-                selection === "active"
-                  ? sha(
-                      NodeFS.readFileSync(
-                        NodePath.join(root, "revisions", revision, "manifest.json"),
-                        "utf8",
-                      ),
-                    )
-                  : undefined,
-            };
-            const observe = () => job.observeDesktopUi(request, client, root, directory);
-            const result = await observe();
-            expect(result.current).toBe(data.current);
-            expect(result.observedAt).toBe(data.at);
-            if (kind === "validation") {
-              expect(NodeFS.existsSync(NodePath.join(root, "revisions"))).toBe(false);
-              expect(NodeFS.existsSync(NodePath.join(root, "candidate.json"))).toBe(false);
-              expect(NodeFS.existsSync(NodePath.join(root, "selection.json"))).toBe(false);
-            } else {
-              expect(result.status).toBe(selection === "active" ? "active" : "missing");
-            }
-            const now = vi
-              .spyOn(Date, "now")
-              .mockReturnValue(data.at + (kind === "validation" ? 300001 : 5001));
-            try {
-              await expect(observe()).rejects.toThrow("expired");
-            } finally {
-              now.mockRestore();
-            }
+          const scripts = NodePath.resolve(import.meta.dirname, "../../../../scripts");
+          const job = await import(
+            /* @vite-ignore */ NodePath.join(scripts, "lib/desktop-ui-job.mjs")
+          );
+          const request = {
+            action: kind === "validation" ? "validate" : "inspect",
+            scopeId: sha(scope),
+            host: "test",
+            manifest:
+              selection === "active"
+                ? sha(
+                    NodeFS.readFileSync(
+                      NodePath.join(root, "revisions", revision, "manifest.json"),
+                      "utf8",
+                    ),
+                  )
+                : undefined,
+          };
+          const observe = () => job.observeDesktopUi(request, client, root, directory);
+          const result = await observe();
+          expect(result.current).toBe(data.current);
+          expect(result.observedAt).toBe(data.at);
+          if (kind === "validation") {
+            expect(NodeFS.existsSync(NodePath.join(root, "revisions"))).toBe(false);
+            expect(NodeFS.existsSync(NodePath.join(root, "candidate.json"))).toBe(false);
+            expect(NodeFS.existsSync(NodePath.join(root, "selection.json"))).toBe(false);
+          } else {
+            expect(result.status).toBe(selection === "active" ? "active" : "missing");
+          }
+          const now = vi
+            .spyOn(Date, "now")
+            .mockReturnValue(data.at + (kind === "validation" ? 300001 : 5001));
+          try {
+            await expect(observe()).rejects.toThrow("expired");
+          } finally {
+            now.mockRestore();
           }
           NodeFS.unlinkSync(output);
           const challengeAgain = () => {
