@@ -52,9 +52,11 @@ const finite = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
 
 /**
- * Rank score from memory headroom, scaled down by CPU and I/O busyness. The
- * readings are already averaged over minutes, so a momentary spike moves the
- * score little. Missing or invalid readings are neutral.
+ * Rank score from memory headroom, scaled down by CPU and I/O busyness. Only
+ * live readings count: no agent counts, estimates or reservations. The
+ * destination smooths its readings, and memory ranks on the lower of the
+ * current and smoothed headroom, so a brief spike moves the score little and a
+ * real drop counts at once. Missing or invalid readings are neutral.
  */
 export function placementScore(offer: { headroom: number; load?: OfferLoad } | null): {
   readonly lowDisk: boolean;
@@ -64,9 +66,11 @@ export function placementScore(offer: { headroom: number; load?: OfferLoad } | n
   const cpu = Math.min(finite(offer.load?.cpuBusy) ?? 0, 1);
   const io = Math.min((finite(offer.load?.ioSome) ?? 0) / 100, 1);
   const disk = finite(offer.load?.diskFreeGiB);
+  const smoothed = finite(offer.load?.headroomGiB);
+  const memory = Math.max(Math.min(offer.headroom, smoothed ?? offer.headroom), 0);
   return {
     lowDisk: disk !== undefined && disk < LOW_DISK_GIB,
-    score: Math.max(offer.headroom, 0) * (1 - cpu / 2) * (1 - io / 2),
+    score: memory * (1 - cpu / 2) * (1 - io / 2),
   };
 }
 
@@ -262,7 +266,10 @@ export function placeAgent(input: {
   });
   const best = automatic
     .filter((candidate) => candidate.ineligibleReason === null)
-    .map((candidate) => ({ candidate, rank: placementScore(candidate.capacity) }))
+    .map((candidate) => ({
+      candidate,
+      rank: placementScore(candidate.capacity),
+    }))
     .sort(
       ({ candidate: a, rank: ra }, { candidate: b, rank: rb }) =>
         Number(ra.lowDisk) - Number(rb.lowDisk) ||
