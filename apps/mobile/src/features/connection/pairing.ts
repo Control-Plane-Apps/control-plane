@@ -83,7 +83,8 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
     // Older t3code QR wrappers carried the URL without requiring a route.
     const pairingRoute =
       (url.host === "pair" && (url.pathname === "" || url.pathname === "/")) ||
-      (!url.host && url.pathname === "/pair");
+      (url.host === "connections" && url.pathname === "/new") ||
+      (!url.host && (url.pathname === "/pair" || url.pathname === "/connections/new"));
     if (
       url.protocol === "t3code:" ||
       (mobilePrefixes.includes(url.protocol + "//") && pairingRoute)

@@ -61,7 +61,13 @@ describe("extractPairingUrlFromQrPayload", () => {
     ).toBe("https://remote.example.com/pair#token=pairing-token");
   });
 
-  it.each(["t3code://", "controlplane-dev:///pair"])("accepts %s QR wrappers", (prefix) => {
+  it.each([
+    "t3code://",
+    "controlplane-dev:///pair",
+    "controlplane-dev://connections/new",
+    "controlplane-preview:///connections/new",
+    "t3code-dev://connections/new",
+  ])("accepts %s QR wrappers", (prefix) => {
     expect(extractPairingUrlFromQrPayload(prefix + "?pairingUrl=https%3A%2F%2Fexample.com")).toBe(
       "https://example.com",
     );
