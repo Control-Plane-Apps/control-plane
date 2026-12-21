@@ -1357,7 +1357,16 @@ describe("OrchestrationEngine", () => {
     }
   });
 
-  it("respects a committed Stop across SQLite reopen until a different turn is authorized", async () => {
+  it.each([
+    "authorized",
+    "intervening stop",
+    "interrupted ancestor",
+    "missing attempt",
+    "missing proof",
+    "wrong incarnation",
+    "unrelated turn",
+    "ambiguous start",
+  ] as const)("committed Stop across SQLite restarts: %s", async (scenario) => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "restart-stop-"));
     const db = NodePath.join(dir, "state.sqlite");
     let system = await createOrchestrationSystem(db);
@@ -1451,7 +1460,7 @@ describe("OrchestrationEngine", () => {
         system.runWithServices(
           Effect.scoped(
             Effect.gen(function* () {
-              const sent = yield* Deferred.make<void>();
+              const cleared = yield* Deferred.make<void>();
               let binding: ProviderRuntimeBinding = {
                 threadId,
                 provider: ProviderDriverKind.make("codex"),
@@ -1469,9 +1478,11 @@ describe("OrchestrationEngine", () => {
                     listBindings: () => Effect.succeed([]),
                     getBinding: () => Effect.sync(() => Option.some(binding)),
                     upsert: (next) =>
-                      Effect.sync(() => {
+                      Effect.gen(function* () {
                         binding = next;
-                        preparations.push(id);
+                        if (next.status === "starting" && !sends.includes(id))
+                          preparations.push(id);
+                        if (sends.includes(id)) yield* Deferred.succeed(cleared, undefined);
                       }),
                   }),
                 ),
@@ -1484,25 +1495,74 @@ describe("OrchestrationEngine", () => {
                         promptlessTurnContinuation: true,
                       }),
                     sendTurn: () =>
-                      Effect.gen(function* () {
+                      Effect.sync(() => {
                         sends.push(id);
-                        yield* Deferred.succeed(sent, undefined);
-                        return { threadId, turnId: asTurnId("resumed") };
+                        return { threadId, turnId: asTurnId("resumed-" + id) };
                       }),
                   }),
                 ),
               );
-              if (preparations.includes(id)) yield* Deferred.await(sent);
+              if (preparations.includes(id)) yield* Deferred.await(cleared);
             }),
           ),
         );
       await recover("first");
       expect(sends).toEqual([]);
       expect(preparations).toEqual([]);
-      await session("settled", null);
+      const settled = Option.getOrThrow(await system.readThread(threadId));
+      expect(settled.session?.status).toBe("stopped");
+      expect(settled.session?.activeTurnId).toBeNull();
+      expect(settled.latestTurn?.state).toBe("interrupted");
       await start("second");
       await recover("second");
       expect(sends).toEqual(["second"]);
+      if (scenario === "unrelated turn") await start("other");
+      if (scenario === "interrupted ancestor")
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make("interrupt-second"),
+            threadId,
+            turnId: asTurnId("second"),
+            createdAt,
+          }),
+        );
+      await session("continued", asTurnId("resumed-second"));
+      if (scenario === "intervening stop")
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.session.stop",
+            commandId: CommandId.make("stop-again"),
+            threadId,
+            createdAt,
+          }),
+        );
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(
+            yield* sql`SELECT pending_message_id FROM projection_turns
+          WHERE thread_id=${threadId} AND turn_id='resumed-second'`,
+          ).toEqual([{ pending_message_id: null }]);
+          if (scenario === "missing attempt") yield* sql`DELETE FROM provider_restart_attempts`;
+          if (scenario === "missing proof") yield* sql`DELETE FROM provider_restart_lineage`;
+          if (scenario === "wrong incarnation")
+            yield* sql`UPDATE provider_restart_lineage SET thread_created_at='other'`;
+          if (scenario === "ambiguous start")
+            yield* sql`INSERT INTO orchestration_events
+            (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            SELECT 'duplicate',aggregate_kind,stream_id,999,event_type,occurred_at,actor_kind,payload_json,metadata_json
+            FROM orchestration_events WHERE command_id='start-second' AND event_type='thread.turn-start-requested'`;
+        }),
+      );
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      await recover("resumed-second");
+      const expected = scenario === "authorized" ? ["second", "resumed-second"] : ["second"];
+      expect(sends).toEqual(expected);
+      expect(preparations).toEqual(expected);
+      await recover("resumed-second");
+      expect(sends).toEqual(expected);
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });
@@ -1560,7 +1620,7 @@ describe("OrchestrationEngine", () => {
 
       let snapshotSequence = yield* engine.latestSequence;
       let writes = 0;
-      const prepare = (id: string) =>
+      const prepare = (id: string, status: "starting" | "stopped" = "starting") =>
         engine.dispatch(
           {
             type: "thread.session.set",
@@ -1569,7 +1629,7 @@ describe("OrchestrationEngine", () => {
             createdAt,
             session: {
               threadId,
-              status: "starting",
+              status,
               providerName: "codex",
               runtimeMode: "full-access",
               activeTurnId: null,
@@ -1618,6 +1678,28 @@ describe("OrchestrationEngine", () => {
       yield* prepare("after-stop-request");
       expect(writes).toBe(1);
       expect(yield* engine.latestSequence).toBe(requested);
+      snapshotSequence = requested;
+      // A new session can reuse the same status and timestamp. The event
+      // fence must still prevent settlement using the earlier Stop.
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("newer-session"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          activeTurnId: null,
+          providerName: "codex",
+          runtimeMode: "full-access",
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      const newer = yield* engine.latestSequence;
+      yield* prepare("stale-settlement", "stopped");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(newer);
       yield* engine.dispatch({
         type: "thread.session.set",
         commandId: CommandId.make("new-stop"),

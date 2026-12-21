@@ -681,63 +681,65 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           });
         continue;
       }
-      const prepared = yield* Effect.gen(function* () {
-        let persisted = false;
-        const persist = directory
-          .upsert({
-            ...binding.value,
-            status: "starting",
-            runtimePayload: {
-              ...readRuntimePayload(binding.value.runtimePayload),
-              // Keep recovery durable if this process also exits before sending.
-              [SERVER_UPDATE_CONTINUATION_KEY]: session.activeTurnId ?? continuationTurnId,
-              continueAfterServerUpdatePrepared: true,
-              activeTurnId: null,
-            },
-          })
-          .pipe(
-            Effect.mapError(
-              () =>
-                new OrchestrationCommandInvariantError({
-                  commandType: "thread.session.set",
-                  detail: "Failed to persist restart preparation.",
+      const transition = (stopped: boolean) =>
+        Effect.gen(function* () {
+          let persisted = false;
+          const persist = directory
+            .upsert({
+              ...binding.value,
+              status: stopped ? "stopped" : "starting",
+              runtimePayload: {
+                ...readRuntimePayload(binding.value.runtimePayload),
+                // Keep recovery durable if this process also exits before sending.
+                [SERVER_UPDATE_CONTINUATION_KEY]: stopped ? null : previous,
+                continueAfterServerUpdatePrepared: stopped ? null : true,
+                activeTurnId: null,
+              },
+            })
+            .pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestrationCommandInvariantError({
+                    commandType: "thread.session.set",
+                    detail: "Failed to persist restart preparation.",
+                  }),
+              ),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  persisted = true;
                 }),
-            ),
-            Effect.tap(() =>
-              Effect.sync(() => {
-                persisted = true;
-              }),
-            ),
+              ),
+            );
+          const resumedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* orchestrationEngine.dispatch(
+            {
+              type: "thread.session.set",
+              commandId: CommandId.make(yield* crypto.randomUUIDv4),
+              threadId: thread.id,
+              session: {
+                ...session,
+                status: stopped ? "stopped" : "starting",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: resumedAt,
+              },
+              createdAt: resumedAt,
+            },
+            {
+              restartPreparation: {
+                previousTurnId: previous,
+                snapshotSequence,
+                status: session.status,
+                activeTurnId: session.activeTurnId,
+                updatedAt: session.updatedAt,
+                createdAt: thread.createdAt,
+                persist,
+              },
+            },
           );
-        const resumedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* orchestrationEngine.dispatch(
-          {
-            type: "thread.session.set",
-            commandId: CommandId.make(yield* crypto.randomUUIDv4),
-            threadId: thread.id,
-            session: {
-              ...session,
-              status: "starting",
-              activeTurnId: null,
-              lastError: null,
-              updatedAt: resumedAt,
-            },
-            createdAt: resumedAt,
-          },
-          {
-            restartPreparation: {
-              previousTurnId: previous,
-              snapshotSequence,
-              status: session.status,
-              activeTurnId: session.activeTurnId,
-              updatedAt: session.updatedAt,
-              createdAt: thread.createdAt,
-              persist,
-            },
-          },
-        );
-        return persisted;
-      }).pipe(Effect.retry({ times: 1 }), Effect.exit);
+          return persisted;
+        });
+      const prepared = yield* transition(false).pipe(Effect.retry({ times: 1 }), Effect.exit);
       if (Exit.isFailure(prepared)) {
         if (Cause.hasInterrupts(prepared.cause)) {
           return yield* Effect.failCause(prepared.cause);
@@ -750,7 +752,17 @@ export const reconcileProviderSessions = Effect.gen(function* () {
         continue;
       }
 
-      if (!prepared.value) continue;
+      if (!prepared.value) {
+        // A committed Stop can outlive its provider. The same transaction
+        // guard checks the inverse Stop condition and exact snapshot owner.
+        yield* transition(true).pipe(
+          Effect.retry({ times: 1 }),
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to settle a stopped restart", { threadId: thread.id, cause }),
+          ),
+        );
+        continue;
+      }
       yield* forkParked(
         Effect.gen(function* () {
           const continuation = Effect.gen(function* () {
