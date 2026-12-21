@@ -411,15 +411,16 @@ export class QuietThreadEngine {
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
         if (item.id.startsWith(AGENT_ITEM_PREFIX)) {
-          // Input and failures publish now, finishes coalesce briefly, and plan
-          // progress waits for the five-minute check. A later change never
-          // pushes an earlier deadline back. Agent rows never raise alerts.
+          // Input and failures publish now, finishes and manager reports
+          // coalesce briefly, and plan progress waits for the five-minute
+          // check. A later change never pushes an earlier deadline back.
+          // Agent rows never raise alerts.
           schedule(
             "item:" + itemKey(item),
             now +
               (item.kind === "progress"
                 ? AGENT_PROGRESS_INTERVAL_MS
-                : item.kind === "done"
+                : item.kind === "done" || item.kind === "reported"
                   ? AGENT_FINISH_WINDOW_MS
                   : 0),
           );

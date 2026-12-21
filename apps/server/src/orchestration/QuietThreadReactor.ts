@@ -24,7 +24,13 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
-import { agentProgress, type AgentProgressRow } from "../quietThreads/agentProgress.ts";
+import {
+  activeWorkers,
+  agentProgress,
+  linkedAgentRows,
+  type AgentProgressRow,
+} from "../quietThreads/agentProgress.ts";
+import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
@@ -91,6 +97,7 @@ export const layer = Layer.effect(
     const needsYou = yield* AssistantNeedsYou;
     const reach = yield* Reach;
     const environment = yield* ServerEnvironment;
+    const remoteAgents = Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore));
     return Effect.gen(function* () {
       const db = yield* Effect.acquireRelease(
         Effect.sync(
@@ -148,6 +155,9 @@ export const layer = Layer.effect(
       // Last derived agent rows per coordinator, to skip coordinators whose
       // agents did not change. In memory only: the engine owns what was shown.
       const agentValues = new Map<ThreadId, string>();
+      // Linked agents live only in the home's remote agent store. A failed read
+      // keeps the last records so shown rows never flap on a slow disk.
+      let linkedRecords: readonly RemoteAgentRecord[] = [];
       const failedAnswers = new Map<ThreadId, string[]>();
       const retry = new Map<
         ThreadId,
@@ -286,6 +296,24 @@ export const layer = Layer.effect(
         const coordinatorIds = projects.flatMap((p) =>
           p.assistant?.scope ? [] : [p.assistant!.coordinatorThreadId],
         );
+        if (coordinatorIds.length && remoteAgents) {
+          const read = yield* Effect.suspend(() => remoteAgents.listForStatus).pipe(
+            Effect.timeout("2 seconds"),
+            Effect.option,
+          );
+          if (Option.isSome(read)) linkedRecords = read.value;
+        }
+        // Running local workers, so a manager whose turn ended is not called finished.
+        const localWorkers = coordinatorIds.length
+          ? yield* sql<{
+              threadId: string;
+              creator: string;
+            }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator
+        FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
+        WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND t.created_by_thread_id IS NOT NULL`
+          : [];
+        const workers = activeWorkers(localWorkers, linkedRecords);
         const agentRows = coordinatorIds.length
           ? yield* sql<{
               threadId: string;
@@ -317,19 +345,24 @@ export const layer = Layer.effect(
         AND t.created_by_thread_id IN (SELECT value FROM json_each(${encodeJson(coordinatorIds)}))
         ORDER BY t.created_at,t.thread_id`
           : [];
+        // One row per agent: a thread the local projection lists keeps its local row.
+        const localIds = new Set(agentRows.map((row) => row.threadId));
         const agentsOf = (threadId: ThreadId): AgentProgressRow[] =>
-          agentRows.flatMap(({ coordinator, plan, ...row }) =>
-            coordinator === threadId
-              ? [
-                  {
-                    ...row,
-                    plan: plan
-                      ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan))
-                      : null,
-                  },
-                ]
-              : [],
-          );
+          [
+            ...agentRows.flatMap(({ coordinator, plan, ...row }) =>
+              coordinator === threadId
+                ? [
+                    {
+                      ...row,
+                      plan: plan
+                        ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan))
+                        : null,
+                    },
+                  ]
+                : [],
+            ),
+            ...linkedAgentRows(linkedRecords, threadId, localIds),
+          ].map((row) => ({ ...row, workers: workers.get(row.threadId) ?? 0 }));
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -378,7 +411,8 @@ export const layer = Layer.effect(
             const visible = new Set(previous?.items.map((item) => item.id));
             // Keep a newly completed item through the coalescing window, even
             // when unrelated events arrive before its publication deadline.
-            for (const item of pending) if (item.kind === "done") visible.add(item.id);
+            for (const item of pending)
+              if (item.kind === "done" || item.kind === "reported") visible.add(item.id);
             const statuses = [...(answered.get(p.id) ?? []), ...(p.assistant?.statuses ?? [])];
             const prior = previous?.answerReceipts ?? [];
             const answers = [

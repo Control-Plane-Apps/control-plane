@@ -1,7 +1,13 @@
 import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
-import { agentProgress, type AgentProgressRow } from "./agentProgress.ts";
+import type { RemoteAgentRecord } from "@t3tools/contracts";
+import {
+  activeWorkers,
+  agentProgress,
+  linkedAgentRows,
+  type AgentProgressRow,
+} from "./agentProgress.ts";
 import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -138,4 +144,116 @@ it("lets a finished agent leave without publishing an empty revision", () => {
   now += HOUR;
   expect(engine.sync("c", { agents: [] }).revision).toBe(1);
   expect(engine.nextDeadline()).toBeNull();
+});
+
+const linked = (threadId: string, patch: Partial<RemoteAgentRecord> = {}): RemoteAgentRecord => ({
+  threadId,
+  machineId: "m",
+  machineLabel: "Office",
+  peerProjectId: "peer",
+  homeProjectId: "p",
+  title: "Linked " + threadId,
+  creatorThreadId: "c",
+  runtimeMode: "auto",
+  createdAt: iso(now - HOUR),
+  state: "open",
+  endedAt: null,
+  inFlight: null,
+  queuedSends: [],
+  lastPhase: "running",
+  lastActivityAt: iso(now),
+  ...patch,
+});
+
+it("maps linked agents to input, failure and finish milestones without a plan", () => {
+  const rows = linkedAgentRows(
+    [
+      linked("a", { lastPhase: "waiting_for_input" }),
+      linked("b", { lastPhase: "waiting_for_approval" }),
+      linked("d", { lastPhase: "failed" }),
+      linked("e", { lastPhase: "completed" }),
+      // Running without a local plan says nothing.
+      linked("f", { lastPhase: "running" }),
+      // Another coordinator's agent stays out.
+      linked("g", { lastPhase: "completed", creatorThreadId: "other" }),
+    ],
+    "c",
+    new Set(),
+  );
+  expect(agentProgress(rows, new Set(), now).map((i) => [i.id, i.kind, i.text])).toEqual([
+    ["agent:a", "needs-input", "Linked a needs input"],
+    ["agent:b", "needs-input", "Linked b needs input"],
+    ["agent:d", "failed", "Linked d failed"],
+    ["agent:e", "done", "Linked e finished"],
+  ]);
+});
+
+it("lists a thread known locally and in the linked store once, from the local row", () => {
+  const local = row("a", { session: "ready", turnState: "completed", title: "Local a" });
+  const remote = linkedAgentRows([linked("a", { lastPhase: "failed" })], "c", new Set(["a"]));
+  expect(remote).toEqual([]);
+  expect(agentProgress([local, ...remote], new Set(), now)).toMatchObject([
+    { id: "agent:a", kind: "done", text: "Local a finished" },
+  ]);
+  // A worker known both ways counts once.
+  const counts = activeWorkers(
+    [{ threadId: "w", creator: "m" }],
+    [linked("w", { creatorThreadId: "m" })],
+  );
+  expect(counts.get("m")).toBe(1);
+});
+
+it("reports a manager with running workers instead of calling it finished", () => {
+  const counts = activeWorkers(
+    [{ threadId: "w1", creator: "m" }],
+    [
+      linked("w2", { creatorThreadId: "m", lastPhase: "waiting_for_input" }),
+      linked("w3", { creatorThreadId: "m", state: "pending", lastPhase: "starting" }),
+      // Finished, settled or stale workers are not active.
+      linked("w4", { creatorThreadId: "m", lastPhase: "completed" }),
+      linked("w5", { creatorThreadId: "m", state: "settled", lastPhase: "running" }),
+      linked("w6", { creatorThreadId: "m", lastPhase: "stale" }),
+    ],
+  );
+  expect(counts.get("m")).toBe(3);
+  const manager = (workers: number) => [
+    { ...row("m", { session: "ready", turnState: "completed", title: "Manager" }), workers },
+  ];
+  expect(agentProgress(manager(3), new Set(), now)).toMatchObject([
+    { kind: "reported", text: "Manager reported, 3 workers still running" },
+  ]);
+  expect(agentProgress(manager(0), new Set(), now)).toMatchObject([
+    { kind: "done", text: "Manager finished" },
+  ]);
+  // A linked manager follows the same rule.
+  const remote = linkedAgentRows([linked("m", { lastPhase: "completed" })], "c", new Set());
+  expect(
+    agentProgress(
+      remote.map((r) => ({ ...r, workers: 1 })),
+      new Set(),
+      now,
+    ),
+  ).toMatchObject([{ kind: "reported", text: "Linked m reported, 1 worker still running" }]);
+});
+
+it("stays silent for stale, unreachable or unknown linked agents", () => {
+  const silent = [
+    linked("a", { state: "pending", lastPhase: "waiting_for_input" }),
+    linked("b", { state: "lost", lastPhase: "failed" }),
+    linked("d", { lastPhase: "stale" }),
+    linked("e", { lastPhase: "idle" }),
+    linked("f", { lastPhase: "failed", unreachableSince: iso(now) }),
+    linked("g", { lastPhase: "completed", lastActivityAt: null }),
+  ];
+  expect(linkedAgentRows(silent, "c", new Set())).toEqual([]);
+  // Linked finishes and failures expire like local ones, even once shown.
+  const old = linkedAgentRows(
+    [
+      linked("h", { lastPhase: "completed", lastActivityAt: iso(now - HOUR) }),
+      linked("i", { lastPhase: "failed", lastActivityAt: iso(now - HOUR) }),
+    ],
+    "c",
+    new Set(),
+  );
+  expect(agentProgress(old, new Set(["agent:h", "agent:i"]), now)).toEqual([]);
 });

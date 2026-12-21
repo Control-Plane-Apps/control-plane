@@ -1,4 +1,4 @@
-import type { QuietSummaryItem } from "@t3tools/contracts";
+import type { QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
 
 export interface AgentPlanStep {
   readonly step: string;
@@ -18,6 +18,8 @@ export interface AgentProgressRow {
   readonly plan: readonly AgentPlanStep[] | null;
   readonly planAt: string | null;
   readonly updatedAt: string;
+  /** Its own workers still active, local and linked. A manager's turn ending is not its finish. */
+  readonly workers?: number;
 }
 
 export const AGENT_ITEM_PREFIX = "agent:";
@@ -27,6 +29,73 @@ export const AGENT_ITEM_PREFIX = "agent:";
 // finishes and failures leave once stale, so settled agents never pile up.
 const FRESH_MS = 15 * 60_000;
 const LIVE_KINDS = new Set(["needs-input", "progress"]);
+const TERMINAL_KINDS = new Set(["done", "failed"]);
+const ACTIVE_PHASES = new Set(["starting", "running", "waiting_for_approval", "waiting_for_input"]);
+
+/**
+ * Linked agents a coordinator started, read from the home's remote agent
+ * store, as progress rows. A thread the local projection already lists keeps
+ * its local row. Pending, lost, unreachable, stale, idle or undated records
+ * say nothing: Status checkpoints already cover offline agents. Plans are
+ * local only, so a running linked agent adds no row of its own.
+ */
+export function linkedAgentRows(
+  records: readonly RemoteAgentRecord[],
+  coordinator: string,
+  local: ReadonlySet<string>,
+): AgentProgressRow[] {
+  const rows: AgentProgressRow[] = [];
+  for (const r of records.toSorted(
+    (a, b) => a.createdAt.localeCompare(b.createdAt) || a.threadId.localeCompare(b.threadId),
+  )) {
+    const at = r.lastActivityAt;
+    if (
+      r.creatorThreadId !== coordinator ||
+      local.has(r.threadId) ||
+      r.state !== "open" ||
+      r.unreachableSince ||
+      !at ||
+      r.lastPhase === "stale" ||
+      r.lastPhase === "idle"
+    )
+      continue;
+    const waiting = r.lastPhase === "waiting_for_approval" || r.lastPhase === "waiting_for_input";
+    rows.push({
+      threadId: r.threadId,
+      projectId: r.homeProjectId,
+      title: r.title,
+      session:
+        r.lastPhase === "failed" ? "error" : r.lastPhase === "completed" ? "ready" : "running",
+      lastError: null,
+      pendingInput: waiting ? 1 : 0,
+      turnState: r.lastPhase === "completed" ? "completed" : null,
+      turnAt: at,
+      plan: null,
+      planAt: null,
+      updatedAt: at,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Active workers per creating thread, counting a thread known both locally and
+ * through the linked store once. Local workers count while their session runs;
+ * linked ones while pending or open in a non-terminal phase.
+ */
+export function activeWorkers(
+  local: readonly { readonly threadId: string; readonly creator: string }[],
+  records: readonly RemoteAgentRecord[],
+): Map<string, number> {
+  const byCreator = new Map<string, Set<string>>();
+  const add = (creator: string, threadId: string) =>
+    byCreator.set(creator, (byCreator.get(creator) ?? new Set()).add(threadId));
+  for (const w of local) add(w.creator, w.threadId);
+  for (const r of records)
+    if ((r.state === "open" || r.state === "pending") && ACTIVE_PHASES.has(r.lastPhase))
+      add(r.creatorThreadId, r.threadId);
+  return new Map([...byCreator].map(([creator, ids]) => [creator, ids.size]));
+}
 
 const clip = (text: string, max: number) =>
   text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
@@ -36,7 +105,8 @@ const clip = (text: string, max: number) =>
  * for something worth saying: input needed, a failure, a finish, or plan
  * progress while running. Identical state yields identical rows, so the quiet
  * engine's value comparison suppresses empty or replayed updates. Live rows
- * (input needed, progress) come before finishes and failures.
+ * (input needed, progress, a manager still waiting on workers) come before
+ * finishes and failures.
  */
 export function agentProgress(
   rows: readonly AgentProgressRow[],
@@ -61,8 +131,11 @@ export function agentProgress(
       text = `${title} failed` + (reason ? `: ${clip(reason, 160)}` : "");
       at = row.turnAt ?? row.updatedAt;
     } else if (row.turnState === "completed" && !running) {
-      kind = "done";
-      text = `${title} finished`;
+      const workers = row.workers ?? 0;
+      kind = workers ? "reported" : "done";
+      text = workers
+        ? `${title} reported, ${workers} ${workers === 1 ? "worker" : "workers"} still running`
+        : `${title} finished`;
       at = row.turnAt ?? row.updatedAt;
     } else if (running && row.plan?.length && row.planAt) {
       const total = row.plan.length;
@@ -89,5 +162,7 @@ export function agentProgress(
     });
   }
   // Stable sort keeps the input order within each group.
-  return items.sort((a, b) => Number(!LIVE_KINDS.has(a.kind)) - Number(!LIVE_KINDS.has(b.kind)));
+  return items.sort(
+    (a, b) => Number(TERMINAL_KINDS.has(a.kind)) - Number(TERMINAL_KINDS.has(b.kind)),
+  );
 }
