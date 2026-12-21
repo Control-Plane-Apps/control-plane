@@ -126,6 +126,15 @@ async function verifySignedUi(
     digests.set(file.path, file.sha256);
   }
   if (actual.size || !digests.has("index.html")) throw Error("Incomplete UI");
-  const filesSha256 = NodeCrypto.createHash("sha256").update(JSON.stringify(manifest.files)).digest("hex");
-  return { directory, revision, sequence: manifest.sequence, files: digests, filesSha256, compatible };
+  const filesSha256 = NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(manifest.files))
+    .digest("hex");
+  return {
+    directory,
+    revision,
+    sequence: manifest.sequence,
+    files: digests,
+    filesSha256,
+    compatible,
+  };
 }

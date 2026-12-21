@@ -99,7 +99,7 @@ function createWindow(windows: ReturnType<typeof createUiWindows>) {
     },
     nextLoad: () => new Promise<void>((resolve) => navigations.once("loaded", resolve)),
     check: () => invoke(UI_CHECK),
-    activate: (revision: string) => invoke(UI_ACTIVATE, revision),
+    activate: (revision: string | { recover: string }) => invoke(UI_ACTIVATE, revision),
     receipt: (phase: string, source = new URL(url), nonce?: string) =>
       ipc.emit(UI_HEALTH, event, source.searchParams.get("__uiTicket"), phase, nonce),
     close: () => contents.emit("destroyed"),

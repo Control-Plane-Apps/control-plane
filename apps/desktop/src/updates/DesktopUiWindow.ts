@@ -53,7 +53,8 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
     let loaded = false;
 
     function challengeBridge() {
-      if (!evidence || !loaded || !rendered || !connected || !ticket || contents.isDestroyed()) return;
+      if (!evidence || !loaded || !rendered || !connected || !ticket || contents.isDestroyed())
+        return;
       if (active && !served.has(ticket)) return;
       cancelEvidence();
       cancelEvidence = after(2000, challengeBridge);
@@ -128,13 +129,16 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
         url.searchParams.set("__uiTicket", NodeCrypto.randomUUID());
       }
       const expected = ticket;
-      void contents.loadURL(url.href).then(() => {
-        if (expected !== ticket || contents.isDestroyed()) return;
-        loaded = true;
-        challengeBridge();
-      }).catch(() => {
-        if (expected === ticket) void fail();
-      });
+      void contents
+        .loadURL(url.href)
+        .then(() => {
+          if (expected !== ticket || contents.isDestroyed()) return;
+          loaded = true;
+          challengeBridge();
+        })
+        .catch(() => {
+          if (expected === ticket) void fail();
+        });
     }
 
     async function fail(crash = false) {
@@ -199,49 +203,63 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
       });
       return true;
     });
-    contents.ipc.on(UI_HEALTH, (event, receipt: unknown, phase: unknown, nonce: unknown, bridge: unknown) => {
-      if (!trusted(event) || !ticket || receipt !== ticket) return;
-      if (phase === "evidence" && evidence) {
-        const expected = ticket;
-        const stillCurrent = () =>
-          loaded && rendered && connected && ticket === expected &&
-          !contents.isDestroyed() && contents.getURL().startsWith(home);
-        void evidence.respond(event, expected, nonce, bridge, stillCurrent).catch(() => undefined);
-        return;
-      }
-      if (rendered && connected) return;
-      if (!active && phase !== "rendered" && phase !== "connected") return;
-      if (!rendered && !waiting && phase === "auth-wait") {
-        cancelTimer();
-        waiting = true;
-        monitorResponsiveness();
-        return;
-      }
-      if (phase === "responsive" && probe && nonce === probe) {
-        cancelTimer();
-        probe = undefined;
-        monitorResponsiveness();
-        return;
-      }
-      if (!rendered && phase === "auth-settled" && waiting) {
-        endWait();
-        armRenderDeadline();
-        return;
-      }
-      // A mount satisfies the renderer watchdog, but not the trial deadline.
-      if (!rendered && phase === "rendered") {
-        endWait();
-        rendered = true;
-      }
-      if (phase === "connected") connected = true;
-      if (rendered && connected) {
-        endWait();
-        cancelTrial();
-        trialState = undefined;
-        if (active && active !== evidence?.validation) void loader.healthy(active).catch(() => undefined);
-        challengeBridge();
-      }
-    });
+    contents.ipc.on(
+      UI_HEALTH,
+      (event, receipt: unknown, phase: unknown, nonce: unknown, bridge: unknown) => {
+        if (!trusted(event) || !ticket || receipt !== ticket) return;
+        if (phase === "evidence-lost") {
+          evidence?.cancel(contents);
+          return;
+        }
+        if (phase === "evidence" && evidence) {
+          const expected = ticket;
+          const stillCurrent = () =>
+            loaded &&
+            rendered &&
+            connected &&
+            ticket === expected &&
+            !contents.isDestroyed() &&
+            contents.getURL().startsWith(home);
+          void evidence
+            .respond(event, expected, nonce, bridge, stillCurrent)
+            .catch(() => undefined);
+          return;
+        }
+        if (rendered && connected) return;
+        if (!active && phase !== "rendered" && phase !== "connected") return;
+        if (!rendered && !waiting && phase === "auth-wait") {
+          cancelTimer();
+          waiting = true;
+          monitorResponsiveness();
+          return;
+        }
+        if (phase === "responsive" && probe && nonce === probe) {
+          cancelTimer();
+          probe = undefined;
+          monitorResponsiveness();
+          return;
+        }
+        if (!rendered && phase === "auth-settled" && waiting) {
+          endWait();
+          armRenderDeadline();
+          return;
+        }
+        // A mount satisfies the renderer watchdog, but not the trial deadline.
+        if (!rendered && phase === "rendered") {
+          endWait();
+          rendered = true;
+        }
+        if (phase === "connected") connected = true;
+        if (rendered && connected) {
+          endWait();
+          cancelTrial();
+          trialState = undefined;
+          if (active && active !== evidence?.validation)
+            void loader.healthy(active).catch(() => undefined);
+          challengeBridge();
+        }
+      },
+    );
     contents.on("did-start-navigation", (event) => {
       if (event.isMainFrame && !event.isSameDocument) {
         cancelEvidence();
@@ -264,7 +282,11 @@ export function createUiWindows(loader: UiLoader, evidence?: DesktopUiEvidence) 
       clear();
     });
     return () => {
-      navigate(evidence?.validation ?? loader.current(), recoveryLocation ?? home, !!recoveryLocation);
+      navigate(
+        evidence?.validation ?? loader.current(),
+        recoveryLocation ?? home,
+        !!recoveryLocation,
+      );
       recoveryLocation = undefined;
     };
   }

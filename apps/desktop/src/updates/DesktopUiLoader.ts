@@ -190,7 +190,11 @@ async function createUiLoader(
       });
     },
     quarantined(revision: string, sequence: number) {
-      return failedRevisions.has(revision) && state.highest === sequence && state.active?.revision !== revision;
+      return (
+        failedRevisions.has(revision) &&
+        state.highest === sequence &&
+        state.active?.revision !== revision
+      );
     },
     quarantine(ui: VerifiedUi) {
       failedRevisions.add(ui.revision);

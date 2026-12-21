@@ -10,6 +10,7 @@ import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
+import { installUiProbe } from "./preloadUiProbe.ts";
 import { createPreloadSyncCache } from "./preloadSyncCache.ts";
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
@@ -460,24 +461,12 @@ if (
   window.location.protocol === "t3code:"
 ) {
   const uiTicket = new URL(window.location.href).searchParams.get("__uiTicket");
-  let evidenceReady: (() => boolean) | undefined;
-  if (uiTicket) {
-    ipcRenderer.on(IpcChannels.UI_PROBE, (_event, nonce: string, kind?: string) => {
-      if (kind === "evidence") {
-        if (document.getElementById("root")?.childElementCount && evidenceReady?.() === true)
-          ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "evidence", nonce, 1);
-        return;
-      }
-      ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "responsive", nonce);
-    });
-  }
   contextBridge.exposeInMainWorld("desktopUiUpdates", {
-    onEvidenceProbe: (ready: () => boolean) => {
-      evidenceReady = ready;
-      return () => {
-        if (evidenceReady === ready) evidenceReady = undefined;
-      };
-    },
+    onEvidenceProbe: installUiProbe(
+      ipcRenderer,
+      uiTicket,
+      () => !!document.getElementById("root")?.childElementCount,
+    ),
     onStaged: (check: () => void) => {
       const listener = () => check();
       ipcRenderer.on(IpcChannels.UI_STAGED, listener);
