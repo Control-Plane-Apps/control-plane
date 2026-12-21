@@ -21,6 +21,7 @@ import {
   quietItemLabel,
   quietVisibleItemLabel,
   quietStopList,
+  quietProgressLine,
 } from "@t3tools/contracts";
 import type {
   OrchestrationThread,
@@ -232,9 +233,12 @@ export function QuietInline({
     ...updates.map((update) => ({ at: update.createdAt, update })),
     ...(events.length || active ? [{ at: events[0]?.at ?? state.updatedAt }] : []),
   ].sort((a, b) => a.at.localeCompare(b.at));
-  if (!rows.length) return null;
+  // Phones show the collapsed progress line only. Details stay on desktop.
+  const progress = tail && state.progress?.items.length ? quietProgressLine(state.progress) : null;
+  if (!rows.length && !progress) return null;
   return (
     <View className={tail ? "px-4 pb-3" : undefined}>
+      {progress ? <Text className="py-1 text-[13px] text-foreground-muted">{progress}</Text> : null}
       {rows.map((row) =>
         row.update ? (
           <QuietUpdateRow

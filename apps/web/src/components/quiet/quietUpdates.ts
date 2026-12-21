@@ -1,6 +1,7 @@
 import { visibleCoordinatorItem } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { quietAssignmentState, quietAssistantState } from "@t3tools/contracts";
 import type {
+  QuietProgress,
   QuietDecision,
   QuietRevision,
   QuietSummaryItem,
@@ -14,6 +15,8 @@ export type QuietUpdate = {
   id: string;
   createdAt: string;
   snapshot: QuietSnapshot;
+  /** The coordinator's progress section, one row that updates in place. */
+  progress?: QuietProgress;
 };
 
 export function itemValue(item: QuietSummaryItem) {
@@ -106,6 +109,20 @@ export function quietUpdates(raw: QuietThreadState): QuietUpdate[] {
     if (item.kind === "hold" || item.kind === "release-hold")
       latestHold.get(itemValue(item))?.add(item.id);
   }
+  const progress = raw.progress;
+  if (progress?.items.length)
+    updates.push({
+      kind: "quiet-update",
+      id: "quiet:progress",
+      createdAt: progress.updatedAt,
+      snapshot: {
+        revision: state.revision,
+        updatedAt: progress.updatedAt,
+        items: [],
+        decisions: [],
+      },
+      progress,
+    });
   return updates.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }
 

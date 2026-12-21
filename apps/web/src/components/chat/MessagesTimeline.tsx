@@ -1,5 +1,6 @@
 import type { SessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { QuietThread, type QuietProps } from "../quiet/QuietThread";
+import { DeployProgress } from "../quiet/DeployProgress";
 import { insertQuietUpdates, type QuietUpdate } from "../quiet/quietUpdates";
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "../quiet/AnswerReceipt";
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
@@ -1754,6 +1755,7 @@ type TimelineRow = MessagesTimelineRow;
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
   if (row.kind === "quiet-update") {
+    if (row.progress) return <DeployProgress progress={row.progress} />;
     const props = use(QuietCtx);
     return props ? <QuietThread {...props} snapshot={row.snapshot} /> : null;
   }

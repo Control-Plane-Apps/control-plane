@@ -97,7 +97,30 @@ export const QuietAnswerReceipt = Schema.Struct({
 });
 export type QuietAnswerReceipt = typeof QuietAnswerReceipt.Type;
 
+/** One scoped work item toward the coordinator's next deploy or milestone.
+ * Stage is open text so older clients still decode newer stages. */
+export const QuietProgressItem = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  stage: Schema.String,
+  next: Schema.optionalKey(Schema.String),
+  url: Schema.optionalKey(Schema.String),
+});
+export type QuietProgressItem = typeof QuietProgressItem.Type;
+
+/** Derived from linked pull requests, agent phases and this host's version.
+ * Replaced in place: it never creates a revision or an unread update. */
+export const QuietProgress = Schema.Struct({
+  kind: Schema.Literals(["deploy", "milestone"]),
+  target: Schema.optionalKey(Schema.String),
+  updatedAt: IsoDateTime,
+  items: Schema.Array(QuietProgressItem),
+  release: Schema.optionalKey(QuietProgressItem),
+});
+export type QuietProgress = typeof QuietProgress.Type;
+
 export const QuietThreadState = Schema.Struct({
+  progress: Schema.optionalKey(QuietProgress),
   receiptRevision: Schema.optionalKey(NonNegativeInt),
   answerReceipts: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
   ...QuietRevision.fields,
@@ -623,4 +646,42 @@ export function quietReceiptLabel(
     failed: stages.includes("failed"),
     retryable: entries.every((r) => r.stage === "failed" && r.retryable),
   };
+}
+
+const progressStages: Record<string, string> = {
+  unknown: "Unknown",
+  waiting: "Waiting for a machine",
+  "in-progress": "In progress",
+  "needs-input": "Needs input",
+  failed: "Failed",
+  reported: "Reported, not verified",
+  draft: "Draft PR",
+  "pr-open": "PR open",
+  "in-review": "In review",
+  "changes-requested": "Changes requested",
+  "checks-failing": "Checks failing",
+  approved: "Approved",
+  merged: "Merged",
+  installed: "Installed",
+};
+
+/** Unknown stages read as unknown, never as progress. */
+export function quietProgressStage(stage: string) {
+  return progressStages[stage] ?? "Unknown";
+}
+
+export function quietProgressLine(progress: QuietProgress) {
+  const total = progress.items.length;
+  const merged = progress.items.filter((i) => i.stage === "merged").length;
+  const prs = progress.items.some((i) => i.url);
+  const head =
+    progress.kind === "deploy"
+      ? "Next deploy" + (progress.target ? " " + progress.target : "")
+      : "Next milestone";
+  const active = progress.items.filter((i) => i.stage === "in-progress").length;
+  const count = prs
+    ? `${merged} of ${total} ${total === 1 ? "item" : "items"} merged`
+    : `${total} ${total === 1 ? "item" : "items"}` + (active ? `, ${active} in progress` : "");
+  const release = progress.release?.stage === "installed" ? " · " + progress.release.title : "";
+  return head + ": " + count + release;
 }
