@@ -38,6 +38,15 @@ it("treats stable installs as direct invocations", () => {
   ]) {
     assert.equal(
       formatCliCommand({ subcommand: "serve", entryPath, version: "0.0.31" }),
+      "cplane serve",
+    );
+  }
+});
+
+it("preserves standalone t3 commands when the executable has no cplane alias", () => {
+  for (const entryPath of ["/usr/local/bin/t3", String.raw`C:\tools\t3.exe`]) {
+    assert.equal(
+      formatCliCommand({ subcommand: "serve", entryPath, version: "0.0.31" }),
       "t3 serve",
     );
   }
@@ -84,6 +93,6 @@ it("formats serve suggestions to match the launching command", () => {
       entryPath: "/usr/local/lib/node_modules/t3/dist/bin.mjs",
       version: "0.0.31-nightly.20260729",
     }),
-    "t3 serve",
+    "cplane serve",
   );
 });

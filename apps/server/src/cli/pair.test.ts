@@ -234,7 +234,7 @@ describe("t3 pair", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("directs to t3 serve and Tailscale when no server is running", () =>
+  it.effect("directs to cplane serve and Tailscale when no server is running", () =>
     Effect.gen(function* () {
       const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-none-test-"));
 
@@ -245,11 +245,12 @@ describe("t3 pair", () => {
       const rendered = String(
         typeof error === "object" && error !== null && "cause" in error ? error.cause : error,
       );
-      assert.include(rendered, "No running T3 Code server found.");
+      assert.include(rendered, "No running Control Plane server found.");
       assert.include(rendered, "npx t3 serve");
+      assert.include(rendered, "cplane serve");
       // T3 Connect is off in Control Plane, so pairing never suggests it.
       assert.include(rendered, "--tailscale-serve");
-      assert.notInclude(rendered, "t3 connect");
+      assert.notInclude(rendered, "cplane connect");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -278,7 +279,7 @@ describe("t3 pair", () => {
         const rendered = String(
           typeof error === "object" && error !== null && "cause" in error ? error.cause : error,
         );
-        assert.include(rendered, "No running T3 Code server found.");
+        assert.include(rendered, "No running Control Plane server found.");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -304,7 +305,7 @@ describe("t3 pair", () => {
       const rendered = String(
         typeof error === "object" && error !== null && "cause" in error ? error.cause : error,
       );
-      assert.include(rendered, "No running T3 Code server found.");
+      assert.include(rendered, "No running Control Plane server found.");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
