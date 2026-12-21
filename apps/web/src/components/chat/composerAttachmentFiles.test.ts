@@ -12,6 +12,7 @@ import {
   inferImageMimeTypeFromName,
   isPreviewableComposerVideo,
   normalizeComposerImageFileMimeType,
+  pastedTextAlongsideFiles,
   shouldHandleComposerAttachmentPaste,
 } from "./composerAttachmentFiles";
 
@@ -347,5 +348,39 @@ describe("composer attachment files", () => {
         plainText: "Image caption",
       }),
     ).toBe(true);
+  });
+
+  describe("pastedTextAlongsideFiles", () => {
+    const png = (name: string) => new File([new Uint8Array([1])], name, { type: "image/png" });
+
+    it("keeps genuine text from a mixed clipboard as typed text", () => {
+      expect(pastedTextAlongsideFiles("Look at this bug", [png("image.png")])).toBe(
+        "Look at this bug",
+      );
+    });
+
+    it("drops nothing-but-whitespace text so an image-only paste writes no text", () => {
+      expect(pastedTextAlongsideFiles("", [png("image.png")])).toBeNull();
+      expect(pastedTextAlongsideFiles("  \n ", [png("image.png")])).toBeNull();
+    });
+
+    it("drops file names, paths and file URLs a file manager echoes into text/plain", () => {
+      const files = [png("pasted-image-1.png"), png("screen shot.png")];
+      expect(pastedTextAlongsideFiles("pasted-image-1.png", files)).toBeNull();
+      expect(pastedTextAlongsideFiles("pasted-image-1.png\nscreen shot.png", files)).toBeNull();
+      expect(
+        pastedTextAlongsideFiles("/Users/me/Desktop/pasted-image-1.png\r\n", files),
+      ).toBeNull();
+      expect(pastedTextAlongsideFiles("C:\\Users\\me\\screen shot.png", files)).toBeNull();
+      expect(
+        pastedTextAlongsideFiles("file:///Users/me/Desktop/screen%20shot.png", files),
+      ).toBeNull();
+    });
+
+    it("keeps text that only mentions a file name among other words", () => {
+      expect(pastedTextAlongsideFiles("see image.png\nimage.png", [png("image.png")])).toBe(
+        "see image.png\nimage.png",
+      );
+    });
   });
 });

@@ -1671,6 +1671,13 @@ describe("buildRunningThreadTurnInterruptInput", () => {
 });
 
 describe("deriveComposerSendState", () => {
+  it("allows an image-only send with no text", () => {
+    const state = deriveComposerSendState({ prompt: "", imageCount: 1, terminalContexts: [] });
+
+    expect(state.trimmedPrompt).toBe("");
+    expect(state.hasSendableContent).toBe(true);
+  });
+
   it("treats expired terminal pills as non-sendable content", () => {
     const state = deriveComposerSendState({
       prompt: "[Terminal 1 line 4](t3-context://v1/terminal/ctx-expired)",
