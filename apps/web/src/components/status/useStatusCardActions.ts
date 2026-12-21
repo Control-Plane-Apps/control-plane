@@ -14,6 +14,8 @@ export function useStatusCardActions(
   project: ScopedProjectRef | null,
   coordinatorThreadId: ThreadId | undefined,
   desktopPrimary: boolean,
+  supportsCard: boolean,
+  legacy: NonNullable<CardActions["legacy"]>,
 ): CardActions {
   const history = useAtomCommand(serverEnvironment.statusHistory, { reportFailure: false });
   const move = useAtomCommand(serverEnvironment.statusMove);
@@ -21,7 +23,7 @@ export function useStatusCardActions(
   const live = useMemo(
     () =>
       Atom.make((get) => {
-        if (!project) return [];
+        if (!project || !supportsCard) return [];
         const result = get(
           serverEnvironment.statusUpdating({
             environmentId: project.environmentId,
@@ -30,7 +32,7 @@ export function useStatusCardActions(
         );
         return result._tag === "Success" ? result.value.ids : [];
       }),
-    [project],
+    [project, supportsCard],
   );
   const updating = useAtomValue(live);
   const load = useCallback(
@@ -52,6 +54,9 @@ export function useStatusCardActions(
   );
   const canWrite = canWriteStatusCard(project !== null, desktopPrimary, session);
   if (!project) return { updating };
+  if (!supportsCard) {
+    return coordinatorThreadId && canWrite ? { updating, legacy } : { updating };
+  }
   if (!coordinatorThreadId || !canWrite) {
     return { updating, history: load };
   }

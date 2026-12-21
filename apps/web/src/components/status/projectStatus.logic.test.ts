@@ -354,10 +354,10 @@ describe("replies", () => {
     expect(isRecommendationQueued([{ prompt: `Ultrathink:\n${go.prompt}` }], payouts)).toBe(true);
     // Removed, restored or failed: the queue no longer holds it.
     expect(isRecommendationQueued([{ prompt: "something else" }], payouts)).toBe(false);
-    // Another reply to the same question is not the recommendation.
+    // A custom answer also reserves the same version.
     expect(
       isRecommendationQueued([{ prompt: go.prompt.replace("Pilot 5", "Hold off") }], payouts),
-    ).toBe(false);
+    ).toBe(true);
     // A newer version of the question is a different message.
     const reworded = {
       ...payouts,

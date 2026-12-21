@@ -1,10 +1,28 @@
 import {
+  recommendationReplyText,
+  sentRecommendationKeys,
+  isRecommendationPending,
+} from "./projectStatus.logic";
+import {
+  applyStatusReplyTag,
+  restoreStatusReplyPrompts,
+  splitStatusDrafts,
+  statusReplyTagFor,
+} from "./statusReplyStore";
+import {
   AuthOrchestrationOperateScope,
   type ProjectStatus,
   type ProjectStatusDecision,
 } from "@cp/contracts";
 import { expect, it } from "vite-plus/test";
-import { canWriteStatusCard, cardLines, openQuestions, selectedAnswers } from "./statusCard.logic";
+import {
+  canWriteStatusCard,
+  currentLegacyDecision,
+  canDeliverDecision,
+  cardLines,
+  openQuestions,
+  selectedAnswers,
+} from "./statusCard.logic";
 
 const first = {
   question: "Ship?",
@@ -119,3 +137,87 @@ it("submits the shared legacy button label instead of the recommendation text", 
     { openedAt: legacy.openedAt, response: "Go with recommendation" },
   ]);
 });
+
+it("only accepts the single open legacy decision shown at click time", () => {
+  const shown = row("one", { state: "needs-you", decision: first });
+  expect(currentLegacyDecision(shown, { ...shown })).toBe(true);
+  for (const changed of [
+    undefined,
+    { ...shown, id: "other" },
+    { ...shown, decision: second },
+    { ...shown, decision: { ...first, answeredAt: second.openedAt } },
+    { ...shown, dismissedAt: second.openedAt },
+    { ...shown, questions: [first, second] },
+    { ...shown, questions: [second] },
+    { ...shown, questions: [] },
+  ]) {
+    expect(currentLegacyDecision(shown, changed)).toBe(false);
+  }
+});
+
+it.each(["custom", "recommended"])(
+  "blocks either competing answer while a %s reply is pending and rechecks its own drain",
+  (kind) => {
+    const status = row("release", { state: "needs-you", decision: first });
+    const replacement = { ...status, decision: second };
+    const reply = { statusId: status.id, revision: Date.parse(first.openedAt) };
+    const updated = { statusId: status.id, revision: Date.parse(second.openedAt) };
+    const prompt =
+      kind === "custom"
+        ? applyStatusReplyTag("Only after review", statusReplyTagFor(status))
+        : recommendationReplyText(status, first);
+    const entry = { id: "pending", prompt };
+    const none = new Set<string>();
+    expect(canDeliverDecision(reply, status, [], none)).toBe(true);
+    expect(canDeliverDecision(reply, replacement, [], none)).toBe(false);
+    expect(isRecommendationPending({ status, queue: [entry], sentKeys: none })).toBe(true);
+    expect(canDeliverDecision(reply, status, [entry], none)).toBe(false);
+    expect(canDeliverDecision(reply, status, [entry], none, entry.id)).toBe(true);
+    expect(canDeliverDecision(reply, replacement, [entry], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(reply, undefined, [], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(reply, replacement, [], none, entry.id)).toBe(false);
+    expect(canDeliverDecision(updated, replacement, [entry], none)).toBe(true);
+    const sent = sentRecommendationKeys([{ role: "user", text: prompt }], [status]);
+    expect(isRecommendationPending({ status, queue: [], sentKeys: sent })).toBe(true);
+    expect(canDeliverDecision(reply, status, [], sent, entry.id)).toBe(false);
+    expect(canDeliverDecision(updated, replacement, [], sent)).toBe(true);
+  },
+);
+
+it.each([true, false])(
+  "keeps stopped answers versioned on 139 with prose first: %s",
+  (proseFirst) => {
+    const status = row("release", { state: "needs-you", decision: first });
+    const other = row("other", { state: "needs-you", decision: second });
+    const prose = { prompt: "Ordinary message" };
+    const answer = { prompt: applyStatusReplyTag("Only after review", statusReplyTagFor(status)) };
+    const another = { prompt: recommendationReplyText(other, second) };
+    const queued = proseFirst ? [prose, answer, another] : [answer, another, prose];
+    const stopped = splitStatusDrafts(queued, null, true);
+    expect(stopped.messages).toEqual([prose]);
+    expect(stopped.held).toEqual([answer, another]);
+    expect(splitStatusDrafts(stopped.held, null, false).messages).toEqual([]);
+    const editing = splitStatusDrafts(stopped.held, null, true);
+    expect(editing.held).toEqual([another]);
+    const restored = restoreStatusReplyPrompts(
+      editing.messages.map((m) => m.prompt),
+      null,
+      true,
+    );
+    expect(restored.prompts).toEqual(["Only after review"]);
+    expect(applyStatusReplyTag(restored.prompts[0]!, restored.tag)).toBe(answer.prompt);
+    expect(splitStatusDrafts([prose, another], restored.tag, false).held).toEqual([prose, another]);
+    const reply = {
+      statusId: restored.tag!.statusId!,
+      revision: Date.parse(restored.tag!.openedAt!),
+    };
+    const sent = sentRecommendationKeys([{ role: "user", text: answer.prompt }], [status]);
+    expect(canDeliverDecision(reply, { ...status, decision: second }, [], new Set())).toBe(false);
+    expect(canDeliverDecision(reply, status, [], new Set())).toBe(true);
+    expect(canDeliverDecision(reply, status, [], sent)).toBe(false);
+    expect(canDeliverDecision(reply, status, [{ id: "duplicate", ...answer }], new Set())).toBe(
+      false,
+    );
+    expect(splitStatusDrafts([prose, prose], null, true).messages).toEqual([prose, prose]);
+  },
+);

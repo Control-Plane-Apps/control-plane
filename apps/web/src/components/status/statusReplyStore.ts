@@ -306,3 +306,23 @@ export function restoreStatusReplyPrompts(
     tag,
   };
 }
+
+// A composer can carry only one versioned answer. Prefer ordinary prose for
+// editing, leaving answers intact for Send now or a later individual restore.
+export function splitStatusDrafts<T extends { prompt: string }>(
+  queued: readonly T[],
+  liveTag: StatusReplyTag | null,
+  canAdoptAnswer: boolean,
+) {
+  if (liveTag?.openedAt && !liveTag.asking) return { messages: [], held: queued };
+  const messages: T[] = [];
+  const held: T[] = [];
+  for (const entry of queued) {
+    if (parseStatusReply(entry.prompt)?.revision !== undefined) held.push(entry);
+    else messages.push(entry);
+  }
+  if (!liveTag && canAdoptAnswer && messages.length === 0 && held.length > 0) {
+    messages.push(held.shift()!);
+  }
+  return { messages, held };
+}

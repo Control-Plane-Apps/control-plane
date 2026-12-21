@@ -7,9 +7,15 @@ import {
   type ProjectStatusUpdate,
 } from "@cp/contracts";
 import { cardLines, selectedAnswers, type CardLine, type Choices } from "./statusCard.logic";
+import { DecisionCard } from "./DecisionDeck";
 import "./statusCard.css";
 
 export interface CardActions {
+  legacy?: {
+    pending: (status: ProjectStatus) => boolean;
+    answer: (status: ProjectStatus, second?: boolean) => void;
+    other: (status: ProjectStatus) => void;
+  };
   updating: readonly string[];
   history?: (
     id: string,
@@ -252,10 +258,10 @@ function Move({ row, move }: { row: ProjectStatus; move: NonNullable<CardActions
 // remounting the coordinator. A choice belongs to one openedAt version only.
 type LineDraft = {
   choices: Choices;
-  sending: boolean;
+  sending: readonly string[];
   confirmed: readonly string[];
 };
-const emptyDraft: LineDraft = { choices: {}, sending: false, confirmed: [] };
+const emptyDraft: LineDraft = { choices: {}, sending: [], confirmed: [] };
 const useDrafts = create<Record<string, LineDraft>>(() => ({}));
 
 function Detail({
@@ -273,7 +279,8 @@ function Detail({
   const current = () => useDrafts.getState()[draftKey] ?? emptyDraft;
   function updateChoice(version: string, value?: Choices[string]) {
     const draft = current();
-    if (!actions.answer || draft.sending || draft.confirmed.includes(version)) return;
+    if (!actions.answer || draft.sending.includes(version) || draft.confirmed.includes(version))
+      return;
     const next = { ...draft.choices };
     if (value) next[version] = value;
     else delete next[version];
@@ -287,28 +294,30 @@ function Detail({
     const draft = current();
     if (
       !actions.answer ||
-      draft.sending ||
       !batch.length ||
-      batch.some((a) => draft.confirmed.includes(a.openedAt))
+      batch.some((a) => draft.sending.includes(a.openedAt) || draft.confirmed.includes(a.openedAt))
     )
       return;
-    useDrafts.setState({ [draftKey]: { ...draft, sending: true } });
+    const versions = batch.map((a) => a.openedAt);
+    useDrafts.setState({ [draftKey]: { ...draft, sending: [...draft.sending, ...versions] } });
+    let accepted = false;
     try {
       const result = await actions.answer(row, batch);
-      if (typeof result?.queued !== "boolean") return;
-      const remaining = { ...draft.choices };
-      for (const answer of batch) delete remaining[answer.openedAt];
-      useDrafts.setState({
-        [draftKey]: {
-          choices: remaining,
-          sending: false,
-          confirmed: [...draft.confirmed, ...batch.map((a) => a.openedAt)],
-        },
-      });
+      accepted = typeof result?.queued === "boolean";
     } catch {
       // The command reports the failure. Keep all choices for a retry.
     } finally {
-      if (current().sending) useDrafts.setState({ [draftKey]: draft });
+      // Other versions may have been edited or submitted while this request ran.
+      const latest = current();
+      const remaining = { ...latest.choices };
+      if (accepted) for (const version of versions) delete remaining[version];
+      useDrafts.setState({
+        [draftKey]: {
+          choices: remaining,
+          sending: latest.sending.filter((version) => !versions.includes(version)),
+          confirmed: accepted ? [...latest.confirmed, ...versions] : latest.confirmed,
+        },
+      });
     }
   }
   return (
@@ -335,7 +344,8 @@ function Detail({
           <ol className="sc-decisions" aria-label="Decisions">
             {questions.map((q) => {
               const choice = choices[q.openedAt];
-              const disabled = !actions.answer || sending || confirmed.includes(q.openedAt);
+              const disabled =
+                !actions.answer || sending.includes(q.openedAt) || confirmed.includes(q.openedAt);
               return (
                 <li key={q.openedAt}>
                   <p>{q.question}</p>
@@ -396,7 +406,11 @@ function Detail({
           )}
           <button
             type="button"
-            disabled={!actions.answer || sending || !answers.length}
+            disabled={
+              !actions.answer ||
+              answers.some((a) => sending.includes(a.openedAt)) ||
+              !answers.length
+            }
             onClick={() => void submit(answers)}
           >
             Submit
@@ -460,6 +474,32 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
       </svg>
     </button>
   ) : null;
+  if (
+    actions.legacy &&
+    line?.questions.length === 1 &&
+    line.row.decision &&
+    line.questions[0]?.openedAt === line.row.decision.openedAt
+  ) {
+    const legacy = actions.legacy;
+    const card = (
+      <div className="pb-2.5">
+        <DecisionCard
+          key={JSON.stringify([scope, line.row.id, line.row.decision.openedAt])}
+          status={line.row}
+          position={1}
+          total={1}
+          sending={legacy.pending(line.row)}
+          onAnswer={legacy.answer}
+          onOther={(row) => {
+            legacy.other(row);
+            hide();
+          }}
+          onClose={hide}
+        />
+      </div>
+    );
+    return { card, button, hide, line: line.row };
+  }
   const card = visible ? (
     <section className="sc-card" aria-label="Status">
       <header>
