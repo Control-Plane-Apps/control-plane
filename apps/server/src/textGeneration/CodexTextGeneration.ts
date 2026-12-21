@@ -21,6 +21,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "../pathExpansion.ts";
 import { codexExecLaunchArgs, resolveCodexLaunchArgs } from "../provider/Layers/codexLaunchArgs.ts";
+import { answerError, type CoordinatorAnswerInput } from "./CoordinatorAnswer.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
@@ -418,6 +419,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     });
 
   return {
+    // Ephemeral read-only exec still exposes native tools, even with user config disabled.
+    generateCoordinatorAnswer: (_input: CoordinatorAnswerInput) =>
+      Effect.fail(
+        answerError("Codex cannot disable all built-in tools for an isolated coordinator answer."),
+      ),
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

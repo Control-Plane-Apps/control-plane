@@ -1,3 +1,4 @@
+import type { CoordinatorAnswerInput } from "./CoordinatorAnswer.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -83,6 +84,11 @@ export interface ThreadTitleGenerationResult {
 export class TextGeneration extends Context.Service<
   TextGeneration,
   {
+    /** Optional only on providers with a tool-free, independent generation path. */
+    readonly generateCoordinatorAnswer?: (
+      input: CoordinatorAnswerInput,
+    ) => Effect.Effect<string, TextGenerationError>;
+
     /**
      * Generate a commit message from staged change context.
      */
@@ -140,6 +146,20 @@ export const make = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const sourceControl = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   return TextGeneration.of({
+    generateCoordinatorAnswer: Effect.fnUntraced(function* (input: CoordinatorAnswerInput) {
+      const instance = yield* registry.getInstance(input.modelSelection.instanceId);
+      if (
+        !instance?.enabled ||
+        instance.instanceId !== input.modelSelection.instanceId ||
+        !instance.textGeneration.generateCoordinatorAnswer
+      ) {
+        return yield* new TextGenerationError({
+          operation: "generateCoordinatorAnswer",
+          detail: "The coordinator’s provider is unavailable or cannot answer without tools.",
+        });
+      }
+      return yield* instance.textGeneration.generateCoordinatorAnswer(input);
+    }),
     generateCommitMessage: (input) =>
       resolveInstance(registry, "generateCommitMessage", input.modelSelection.instanceId).pipe(
         Effect.flatMap((textGeneration) => textGeneration.generateCommitMessage(input)),

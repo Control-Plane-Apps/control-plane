@@ -1,3 +1,4 @@
+import { answerPrompt, generateCoordinatorAnswer } from "./CoordinatorAnswer.ts";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as PubSub from "effect/PubSub";
@@ -174,6 +175,78 @@ describe("TextGeneration.make", () => {
         expect(result.failure.operation).toBe("generateBranchName");
         expect(result.failure.detail).toContain("missing_instance");
       }
+    }),
+  );
+});
+
+describe("isolated coordinator answers", () => {
+  const instanceId = ProviderInstanceId.make("coordinator");
+  const input = {
+    modelSelection: createModelSelection(instanceId, "gpt-6.3-astra"),
+    frozenPublication: "One build is queued.",
+    verifiedContext: "The build passed.",
+    recentDiscussion: [{ role: "user", text: "Which build?" }],
+    question: "What changed?",
+  } as const;
+
+  const run = (instances: ReadonlyArray<ProviderInstance>) =>
+    generateCoordinatorAnswer(input).pipe(
+      Effect.provide(TextGeneration.layer),
+      Effect.provideService(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        makeStubRegistry(instances),
+      ),
+      Effect.provide(Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({})),
+    );
+
+  it.effect("routes only to the exact coordinator instance and model", () =>
+    Effect.gen(function* () {
+      const service = makeStubTextGeneration({
+        generateCoordinatorAnswer: (request) => {
+          expect(request).toEqual(input);
+          return Effect.succeed("  The build passed.  ");
+        },
+      });
+      const other = makeStubInstance(ProviderInstanceId.make("other"), makeStubTextGeneration({}));
+      expect(yield* run([other, makeStubInstance(instanceId, service)])).toBe("The build passed.");
+    }),
+  );
+
+  it.effect("never redirects to another provider or uses a disabled instance", () =>
+    Effect.gen(function* () {
+      const service = makeStubTextGeneration({
+        generateCoordinatorAnswer: () => Effect.die("Unexpected fallback"),
+      });
+      const other = makeStubInstance(ProviderInstanceId.make("other"), service);
+      for (const instances of [
+        [other],
+        [other, { ...makeStubInstance(instanceId, service), enabled: false }],
+        [other, makeStubInstance(instanceId, makeStubTextGeneration({}))],
+      ]) {
+        const error = yield* Effect.flip(run(instances));
+        expect(error.operation).toBe("generateCoordinatorAnswer");
+      }
+    }),
+  );
+
+  it.effect("bounds discussion and excludes unrelated fields without truncating the question", () =>
+    Effect.gen(function* () {
+      const prompt = yield* answerPrompt({
+        ...input,
+        recentDiscussion: Array.from({ length: 10 }, (_, i) => ({
+          role: "assistant" as const,
+          text: "message-" + i + "x".repeat(1_500) + "trailing",
+          privateMetadata: "not-for-provider",
+        })),
+      });
+      expect(prompt).toContain("message-2");
+      expect(prompt).toContain("message-9");
+      expect(prompt).not.toMatch(/message-0|message-1|trailing|not-for-provider/);
+      expect(prompt).toContain(input.frozenPublication);
+      expect(prompt).toContain(input.verifiedContext);
+      expect(prompt).toContain(input.question);
+      const error = yield* Effect.flip(answerPrompt({ ...input, question: "x".repeat(4_001) }));
+      expect(error.detail).toContain("limit");
     }),
   );
 });
