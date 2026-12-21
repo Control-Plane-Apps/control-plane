@@ -9,12 +9,12 @@ import {
   type ToolActivityIcon,
   type ToolActivitySource,
   type ToolLifecycleItemType,
-} from "@t3tools/contracts";
-import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
-import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
-import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
-import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+} from "@cp/contracts";
+import { classifyMarkdownImageSource } from "@cp/client-runtime/markdown-images";
+import { commandProgramName } from "@cp/client-runtime/work-log/command-label";
+import { resolveMediaSource } from "@cp/client-runtime/media-source";
+import { parseChangeRequestUrl } from "@cp/shared/changeRequestUrl";
+import { isWorkspaceImagePreviewPath } from "@cp/shared/filePreview";
 
 /**
  * Activities the worktree setup card already represents. The settled record

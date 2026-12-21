@@ -27,8 +27,8 @@ import {
   PreviewAutomationSnapshot,
   DEFAULT_BROWSER_PROFILE_ID,
   INCOGNITO_BROWSER_PROFILE_ID,
-} from "@t3tools/contracts";
-import { previewFailureReason } from "@t3tools/shared/previewFailureReason";
+} from "@cp/contracts";
+import { previewFailureReason } from "@cp/shared/previewFailureReason";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as NodeURL from "node:url";

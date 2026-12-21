@@ -10,7 +10,7 @@ import {
   ThreadId,
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";

@@ -1,4 +1,4 @@
-import type { FleetResourcesSnapshot } from "@t3tools/contracts";
+import type { FleetResourcesSnapshot } from "@cp/contracts";
 import {
   formatDiskFree,
   machineCapacityLines,
@@ -11,7 +11,7 @@ import {
   isDiskFreeLow,
   hasFleetAttention,
   type fleetMachineRows,
-} from "@t3tools/shared/fleetResources";
+} from "@cp/shared/fleetResources";
 
 export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now: number) {
   return hasFleetAttention(snapshot, now);

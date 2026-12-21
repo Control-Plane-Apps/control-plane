@@ -9,7 +9,7 @@ import {
   HostProcessInvokedAs,
   HostProcessPlatform,
   HostProcessWorkingDirectory,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 
 import { repointLauncher, resolveLauncherPath } from "./update.ts";
 

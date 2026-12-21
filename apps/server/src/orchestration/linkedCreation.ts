@@ -1,4 +1,4 @@
-import type { AuthEnvironmentScope, ClientOrchestrationCommand } from "@t3tools/contracts";
+import type { AuthEnvironmentScope, ClientOrchestrationCommand } from "@cp/contracts";
 import {
   isLinkTokenScopes,
   linkSubjectHolder,

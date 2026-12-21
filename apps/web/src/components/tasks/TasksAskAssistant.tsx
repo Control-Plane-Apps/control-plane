@@ -1,14 +1,14 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   describeAssistantTaskChanges,
   selectAssistantLatestReply,
   type AssistantLatestReply,
-} from "@t3tools/client-runtime/state/assistant-ask";
-import { encodeTaskHighlight } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/assistant-ask";
+import { encodeTaskHighlight } from "@cp/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   assistantTaskAskText,
@@ -18,7 +18,7 @@ import {
   type OrchestrationMessage,
   type ScopedThreadRef,
   type Task,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpIcon, ListChecksIcon, Maximize2Icon, XIcon } from "~/icons";
 import {

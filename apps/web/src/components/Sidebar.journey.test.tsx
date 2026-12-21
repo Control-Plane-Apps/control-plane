@@ -2,7 +2,7 @@ import {
   makeRecordingProvider,
   type Connections,
   type JourneyFixture,
-} from "@t3tools/client-runtime/testing/s4-journey";
+} from "@cp/client-runtime/testing/s4-journey";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
@@ -153,7 +153,7 @@ vi.mock("./tasks/SidebarTasksSection", () => ({ SidebarTasksSection: () => null 
 import chatSource from "./ChatView.tsx?raw";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
-import { ApprovalRequestId } from "@t3tools/contracts";
+import { ApprovalRequestId } from "@cp/contracts";
 import * as React from "react";
 import {
   cloneElement,
@@ -244,7 +244,7 @@ import {
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 
 // Load the real server fixture through Vitest without compiling the server
 // and its private dependencies as part of the composite web project.

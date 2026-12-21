@@ -30,7 +30,7 @@
  *
  * @module taskAuthority
  */
-import type { ExecutionEnvironmentDescriptor, TaskAuthorityStatus } from "@t3tools/contracts";
+import type { ExecutionEnvironmentDescriptor, TaskAuthorityStatus } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 

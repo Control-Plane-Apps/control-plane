@@ -1,13 +1,13 @@
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { claudePlanStatusText } from "@t3tools/client-runtime/claude-plans";
+import { claudePlanStatusText } from "@cp/client-runtime/claude-plans";
 import {
   ClaudeAccountList,
   EnvironmentId,
   type ClaudeAccountConfig,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+} from "@cp/contracts";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState, type ReactNode } from "react";
 import { quotaLabel, quotaWindows } from "../usage/providerQuota";

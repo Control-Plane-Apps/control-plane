@@ -1,5 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, ProviderInstanceId, type ClaudePlanState } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, type ClaudePlanState } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, AtomRegistry } from "effect/unstable/reactivity";
 import { act } from "react";

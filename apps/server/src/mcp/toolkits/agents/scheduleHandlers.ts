@@ -28,8 +28,8 @@ import {
   type ProjectAssistant,
   type ProjectScheduleAgentChange,
   type ProjectScheduleTarget,
-} from "@t3tools/contracts";
-import { describeCadence, newScheduleId, nextScheduleRuns } from "@t3tools/shared/schedules";
+} from "@cp/contracts";
+import { describeCadence, newScheduleId, nextScheduleRuns } from "@cp/shared/schedules";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";

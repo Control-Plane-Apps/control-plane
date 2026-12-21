@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

@@ -2,7 +2,7 @@ import {
   CommandId,
   ORCHESTRATION_WS_METHODS,
   type ClientOrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";

@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import { EventId, MessageId, ProjectId, ThreadId, TurnId } from "@t3tools/contracts";
+import { EventId, MessageId, ProjectId, ThreadId, TurnId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";

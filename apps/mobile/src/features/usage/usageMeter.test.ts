@@ -1,5 +1,5 @@
-import type { ClaudePlanState } from "@t3tools/contracts";
-import type { LimitAccount } from "@t3tools/shared/usageLimits";
+import type { ClaudePlanState } from "@cp/contracts";
+import type { LimitAccount } from "@cp/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

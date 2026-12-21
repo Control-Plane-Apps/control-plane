@@ -14,14 +14,14 @@ import {
   type SchedulePreset,
   type SchedulePresetKind,
   type ScheduleTargetOption,
-} from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/schedules";
 import {
   PROJECT_SCHEDULE_NAME_MAX,
   PROJECT_SCHEDULE_PROMPT_MAX,
   type ProjectSchedule,
   type ProjectScheduleTarget,
-} from "@t3tools/contracts";
-import { describeCron } from "@t3tools/shared/schedules";
+} from "@cp/contracts";
+import { describeCron } from "@cp/shared/schedules";
 import { useId, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";

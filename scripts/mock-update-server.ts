@@ -1,4 +1,4 @@
-import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - NodeHttpServer.layer takes `NodeHttp.createServer` as arg
 import * as NodeHttp from "node:http";
 

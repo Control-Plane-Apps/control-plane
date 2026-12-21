@@ -6,9 +6,9 @@
  *
  * @module AnalyticsService
  */
-import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import type { ClientOs } from "@t3tools/contracts";
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
+import type { ClientOs } from "@cp/contracts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

@@ -1,5 +1,5 @@
 import * as NodeOS from "node:os";
-import { prepareStartupHome, sameHomeDirectory } from "@t3tools/shared/homeMigration";
+import { prepareStartupHome, sameHomeDirectory } from "@cp/shared/homeMigration";
 import packageJson from "../../package.json" with { type: "json" };
 import * as Effect from "effect/Effect";
 import { Command } from "effect/unstable/cli";

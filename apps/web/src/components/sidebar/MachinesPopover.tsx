@@ -1,4 +1,4 @@
-import { formatResourcePercent } from "@t3tools/shared/fleetResources";
+import { formatResourcePercent } from "@cp/shared/fleetResources";
 import { useRef } from "react";
 import { cn } from "~/lib/utils";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";

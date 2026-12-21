@@ -8,7 +8,7 @@ import {
   Unlink2Icon,
   TriangleAlertIcon,
 } from "~/icons";
-import type { PullRequestState } from "@t3tools/contracts";
+import type { PullRequestState } from "@cp/contracts";
 
 // The design names one Pull request glyph app-wide (Icons board).
 export const PullRequestGlyph = {

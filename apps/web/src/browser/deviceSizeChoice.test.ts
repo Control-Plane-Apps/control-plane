@@ -1,4 +1,4 @@
-import type { PreviewViewportSetting } from "@t3tools/contracts";
+import type { PreviewViewportSetting } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

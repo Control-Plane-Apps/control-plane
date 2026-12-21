@@ -6,7 +6,7 @@
  * code use to normalize addresses they already know are URLs.
  */
 
-import type { BrowserSearchEngine } from "@t3tools/contracts";
+import type { BrowserSearchEngine } from "@cp/contracts";
 
 import { TOP_LEVEL_DOMAINS } from "./topLevelDomains.ts";
 

@@ -22,7 +22,7 @@ import {
   type TaskRecurrence,
   type TaskSyncStatus,
   type TaskSyncSubscription,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   controlPlaneIntentsFromLucive,
   controlPlaneTasksFromLucive,

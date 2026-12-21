@@ -1,10 +1,10 @@
-import { projectSourceLabel } from "@t3tools/contracts";
+import { projectSourceLabel } from "@cp/contracts";
 import type {
   AssistantAskCard,
   AssistantAskTargetView,
-} from "@t3tools/client-runtime/state/assistant-home";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectStatus } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/assistant-home";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import type { EnvironmentId, ProjectStatus } from "@cp/contracts";
 import { useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 

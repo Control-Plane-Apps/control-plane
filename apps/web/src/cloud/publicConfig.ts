@@ -1,6 +1,6 @@
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import { relayClerkTokenOptions } from "@cp/shared/relayAuth";
+import { normalizeSecureRelayUrl } from "@cp/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(

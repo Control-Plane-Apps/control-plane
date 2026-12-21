@@ -4,7 +4,7 @@
 // working across server versions, so it stays on Node built-ins with no Effect
 // runtime: it is the one part of the executable that cannot depend on the
 // rest of it being loadable.
-import { runtimeChildPatch } from "@t3tools/shared/runtimeEnv";
+import { runtimeChildPatch } from "@cp/shared/runtimeEnv";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

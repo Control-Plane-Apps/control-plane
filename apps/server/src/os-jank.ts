@@ -1,14 +1,14 @@
-import { prepareStartupHome } from "@t3tools/shared/homeMigration";
+import { prepareStartupHome } from "@cp/shared/homeMigration";
 import packageJson from "../package.json" with { type: "json" };
-import { type HomeVariant, logHomeWarnings, resolveHome } from "@t3tools/shared/home";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { type HomeVariant, logHomeWarnings, resolveHome } from "@cp/shared/home";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   listLoginShellCandidates,
   mergePathEntries,
   readPathFromLoginShell,
   readPathFromLaunchctl,
   resolveWindowsEnvironment,
-} from "@t3tools/shared/shell";
+} from "@cp/shared/shell";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

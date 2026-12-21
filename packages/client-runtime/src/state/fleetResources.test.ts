@@ -1,4 +1,4 @@
-import { EnvironmentId, type FleetResourcesSnapshot } from "@t3tools/contracts";
+import { EnvironmentId, type FleetResourcesSnapshot } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

@@ -1,8 +1,8 @@
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
 import { useMemo } from "react";
 import { View } from "react-native";

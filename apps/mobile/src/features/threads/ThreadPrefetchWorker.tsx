@@ -1,5 +1,5 @@
-import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadState } from "@cp/client-runtime/state/threads";
+import { EnvironmentId, ThreadId } from "@cp/contracts";
 import * as Notifications from "expo-notifications";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/unstable/reactivity";

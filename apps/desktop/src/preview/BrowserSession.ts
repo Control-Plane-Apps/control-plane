@@ -132,7 +132,7 @@ export class BrowserSession extends Context.Service<
       activeSessions?: ReadonlySet<Session>,
     ) => Effect.Effect<void>;
   }
->()("@t3tools/desktop/preview/BrowserSession") {}
+>()("@cp/desktop/preview/BrowserSession") {}
 
 const isEphemeralPartition = (partition: string): boolean =>
   partition.startsWith(PREVIEW_EPHEMERAL_PARTITION_PREFIX);

@@ -2,7 +2,7 @@ import type {
   AssistantStatusBoard,
   ProjectStatus,
   ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

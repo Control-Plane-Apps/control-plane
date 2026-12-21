@@ -1,4 +1,4 @@
-import type { QuietRevision, QuietSummaryItem } from "@t3tools/contracts";
+import type { QuietRevision, QuietSummaryItem } from "@cp/contracts";
 
 export function isCoordinatorPulse(item: QuietSummaryItem | undefined) {
   return item?.id === "agent:pulse";
@@ -30,7 +30,7 @@ export function visibleCoordinatorItem(revisions: readonly QuietRevision[]) {
 }
 
 export function pulseDetail(
-  activity: readonly import("@t3tools/contracts").QuietActivity[],
+  activity: readonly import("@cp/contracts").QuietActivity[],
   revision: number,
   item: QuietSummaryItem,
 ) {

@@ -15,7 +15,7 @@ import type {
   ProviderOptionSelection,
   RuntimeMode,
   ServerProvider,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   CommandId,
   isGlobalAssistant,
@@ -27,13 +27,13 @@ import {
   CP_PROJECT_FILE_NAME,
   T3_PROJECT_FILE_NAME,
   ThreadId,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { projectConfigRead, resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
+import { projectConfigRead, resolveProjectConfig } from "@cp/shared/t3ProjectFile";
 import {
   isDefaultThreadEnvModeSettled,
   resolveDefaultThreadEnvMode,
-} from "@t3tools/shared/threadEnvMode";
+} from "@cp/shared/threadEnvMode";
 import * as Arr from "effect/Array";
 import { pipe } from "effect/Function";
 
@@ -92,9 +92,9 @@ import {
   setPendingConnectionError,
   useSavedRemoteConnections,
 } from "../../state/use-remote-environment-registry";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { type VcsRef } from "@t3tools/client-runtime/state/vcs";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { type VcsRef } from "@cp/client-runtime/state/vcs";
 import {
   buildHomeProjectScopes,
   sortHomeProjectScopes,

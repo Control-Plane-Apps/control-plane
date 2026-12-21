@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 // Only a not-yet-adopted delivery can be held. A steer may already have a

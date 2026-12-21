@@ -3,7 +3,7 @@ import {
   type ProviderDriverKind,
   type ProviderSession,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AGENT_STOP_PREFIX } from "./agentProtocol.ts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";

@@ -10,7 +10,7 @@ import "vite-plus/test/config";
 import { defineConfig, type Connect, type Plugin } from "vite-plus";
 import pkg from "./package.json" with { type: "json" };
 
-import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
+import { DEV_PROXIED_PATH_PREFIXES } from "@cp/shared/devProxy";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
@@ -82,7 +82,7 @@ const unitTestProject = {
   test: {
     name: "unit",
     alias: {
-      "@t3tools/client-runtime/testing/s4-journey": NodeURL.fileURLToPath(
+      "@cp/client-runtime/testing/s4-journey": NodeURL.fileURLToPath(
         new URL("../../packages/client-runtime/src/testing/s4Journey.ts", import.meta.url),
       ),
     },

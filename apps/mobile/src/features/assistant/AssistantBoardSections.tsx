@@ -1,6 +1,6 @@
 import { OverviewQuestionAction } from "./OverviewQuestionAction";
-import { statusKindSince, type AssistantStatusBoard } from "@t3tools/contracts";
-import { todayTasks } from "@t3tools/client-runtime/state/projects";
+import { statusKindSince, type AssistantStatusBoard } from "@cp/contracts";
+import { todayTasks } from "@cp/client-runtime/state/projects";
 import { useState } from "react";
 import { OverviewStatusDisclosure } from "./OverviewStatusDisclosure";
 import { Pressable, View } from "react-native";

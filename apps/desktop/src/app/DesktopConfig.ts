@@ -1,5 +1,5 @@
-import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
-import { OtlpHeadersFromString, OtlpProtocol } from "@t3tools/shared/observability";
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
+import { OtlpHeadersFromString, OtlpProtocol } from "@cp/shared/observability";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Option from "effect/Option";

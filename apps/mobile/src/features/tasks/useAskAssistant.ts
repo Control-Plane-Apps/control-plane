@@ -1,5 +1,5 @@
-import { sendAskAssistant } from "@t3tools/client-runtime/state/assistant-ask";
-import { findGlobalAssistantProject, isProposedTask } from "@t3tools/contracts";
+import { sendAskAssistant } from "@cp/client-runtime/state/assistant-ask";
+import { findGlobalAssistantProject, isProposedTask } from "@cp/contracts";
 import { useCallback } from "react";
 import { Alert } from "react-native";
 

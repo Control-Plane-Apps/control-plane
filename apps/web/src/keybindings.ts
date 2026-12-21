@@ -9,7 +9,7 @@ import {
   type ModelPickerJumpKeybindingCommand,
   type TaskRangeKeybindingCommand,
   type ThreadJumpKeybindingCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { isElectron } from "./env";
 import { isMacPlatform } from "./lib/utils";
 

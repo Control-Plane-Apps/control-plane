@@ -2,7 +2,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   resolveEnvironmentMachineKind,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { CheckIcon, LayersIcon } from "~/icons";
 import * as Equal from "effect/Equal";
 

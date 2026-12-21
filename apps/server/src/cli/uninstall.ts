@@ -8,9 +8,9 @@ import {
   HostProcessEnvironment,
   HostProcessIsExecutable,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import * as Console from "effect/Console";
-import { sameHomeDirectory } from "@t3tools/shared/homeMigration";
+import { sameHomeDirectory } from "@cp/shared/homeMigration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";

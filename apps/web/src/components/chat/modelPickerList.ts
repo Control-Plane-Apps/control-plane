@@ -1,4 +1,4 @@
-import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderDriverKind, ProviderInstanceId } from "@cp/contracts";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import { buildModelPickerSearchText, scoreModelPickerSearch } from "./modelPickerSearch";
 

@@ -6,8 +6,8 @@ import {
   taskAgentState,
   type TaskLifecycleProject,
   type TaskLifecycleThread,
-} from "@t3tools/client-runtime/state/projects";
-import { projectSourceLabel, type Task } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import { projectSourceLabel, type Task } from "@cp/contracts";
 import { PlusIcon } from "~/icons";
 import { useId, useMemo, useState, type ReactNode, type MouseEvent } from "react";
 

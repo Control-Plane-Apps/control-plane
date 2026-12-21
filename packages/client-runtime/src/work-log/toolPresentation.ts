@@ -3,7 +3,7 @@ import type {
   ToolActivityNativeAppReference,
   ToolActivitySource,
   ToolActivitySurface,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export interface ExtractedToolActivityPresentation {
   readonly toolSurface?: ToolActivitySurface;

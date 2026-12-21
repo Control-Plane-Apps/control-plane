@@ -1,11 +1,11 @@
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
 import { useAtomValue } from "@effect/atom-react";
 import {
   scopedProjectKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import { DEFAULT_SERVER_SETTINGS, type ScopedProjectRef, type ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/environment";
+import { DEFAULT_SERVER_SETTINGS, type ScopedProjectRef, type ThreadId } from "@cp/contracts";
 import { useParams, useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 import {
@@ -23,8 +23,8 @@ import {
   getProjectOrderKey,
   selectProjectGroupingSettings,
 } from "../logicalProject";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { resolveDefaultThreadEnvMode } from "@t3tools/shared/threadEnvMode";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
+import { resolveDefaultThreadEnvMode } from "@cp/shared/threadEnvMode";
 import { readProjects, readThreadShell, useThread, useWorkspaceProjects } from "../state/entities";
 import {
   hasExplicitComposerModelSelection,

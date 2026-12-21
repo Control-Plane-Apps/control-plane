@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 
 import { MCP_SERVER_NAME } from "../mcp/McpProviderSession.ts";
 import { readAssistantRuntime, renderInstructionsFile } from "./assistantRuntime.ts";

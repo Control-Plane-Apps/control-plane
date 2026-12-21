@@ -16,7 +16,7 @@ import {
   type OrchestrationThread,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";

@@ -1,16 +1,16 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   countRunningAgents,
   rollupAssistantStatus,
-} from "@t3tools/client-runtime/state/assistants";
-import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { ProjectAssistant } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/assistants";
+import { hasScheduleAttention } from "@cp/client-runtime/state/schedules";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import type { ProjectAssistant } from "@cp/contracts";
 import {
   hasUnseenCompletion,
   resolveSidebarThreadStatus,
   type SidebarThreadStatus,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import { useMemo } from "react";
 
 import { cn } from "../../lib/utils";

@@ -1,4 +1,4 @@
-import { TaskId, type Task } from "@t3tools/contracts";
+import { TaskId, type Task } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createLocalTask, deleteLocalTask, patchLocalTask } from "./localTasks.ts";

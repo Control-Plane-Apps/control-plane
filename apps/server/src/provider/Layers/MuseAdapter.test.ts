@@ -10,7 +10,7 @@ import {
   type ProviderRuntimeEvent,
   type ServerProviderModel,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";

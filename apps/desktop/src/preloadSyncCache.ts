@@ -1,4 +1,4 @@
-import type { DesktopBridge } from "@t3tools/contracts";
+import type { DesktopBridge } from "@cp/contracts";
 
 import * as IpcChannels from "./ipc/channels.ts";
 

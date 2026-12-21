@@ -10,7 +10,7 @@ import {
   isRunningAgent,
   type OrchestrationThreadShell,
   type RemoteAgentRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";

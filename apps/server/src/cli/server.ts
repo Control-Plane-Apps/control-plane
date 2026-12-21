@@ -1,6 +1,6 @@
 import * as NodeOS from "node:os";
 
-import { isLegacyDefaultHome, writeOwnerMarker } from "@t3tools/shared/home";
+import { isLegacyDefaultHome, writeOwnerMarker } from "@cp/shared/home";
 import * as Effect from "effect/Effect";
 import { Command, GlobalFlag } from "effect/unstable/cli";
 

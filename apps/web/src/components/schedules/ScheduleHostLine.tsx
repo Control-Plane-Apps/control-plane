@@ -1,8 +1,8 @@
 import {
   scheduleHostProblems,
   scheduleHostProblemText,
-} from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentId, ProjectScheduler, ScheduleHostStatus } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/schedules";
+import type { EnvironmentId, ProjectScheduler, ScheduleHostStatus } from "@cp/contracts";
 import { CopyIcon, EllipsisIcon } from "~/icons";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";

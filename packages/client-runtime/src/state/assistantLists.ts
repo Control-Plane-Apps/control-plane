@@ -3,7 +3,7 @@ import type {
   OrchestrationThreadShell,
   StatusRemoteAgent,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
 import { rollupAssistantStatus, type AssistantAgentSections } from "./assistants.ts";

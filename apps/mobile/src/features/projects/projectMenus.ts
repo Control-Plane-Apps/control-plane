@@ -1,5 +1,5 @@
 import type { MenuAction } from "@react-native-menu/menu";
-import { isRunningAgent } from "@t3tools/contracts";
+import { isRunningAgent } from "@cp/contracts";
 
 import { buildThreadTitleRegenerationMenuItems } from "../threads/thread-title-regeneration-menu";
 

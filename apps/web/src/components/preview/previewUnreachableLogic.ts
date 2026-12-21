@@ -1,4 +1,4 @@
-import { isLoopbackHost } from "@t3tools/shared/preview";
+import { isLoopbackHost } from "@cp/shared/preview";
 
 const NAME_NOT_FOUND_ERRORS = new Set([
   "ERR_NAME_NOT_RESOLVED",

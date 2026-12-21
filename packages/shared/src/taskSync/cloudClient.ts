@@ -8,7 +8,7 @@ import { hmac } from "@noble/hashes/hmac";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex, randomBytes, utf8ToBytes } from "@noble/hashes/utils";
 
-import type { TaskSyncErrorReason, TaskSyncSubscription } from "@t3tools/contracts";
+import type { TaskSyncErrorReason, TaskSyncSubscription } from "@cp/contracts";
 
 import type { LuciveWireMembership, LuciveWirePeriod, LuciveWireTask } from "../taskSyncRecords.ts";
 

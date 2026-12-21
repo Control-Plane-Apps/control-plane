@@ -1,4 +1,4 @@
-import type { ProjectMoveBundle } from "@t3tools/contracts";
+import type { ProjectMoveBundle } from "@cp/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";

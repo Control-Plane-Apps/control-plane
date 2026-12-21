@@ -25,8 +25,8 @@ import {
   type ProjectScheduleRun,
   type ProjectScheduleTarget,
   type ThreadId,
-} from "@t3tools/contracts";
-import { validateScheduleCron } from "@t3tools/shared/schedules";
+} from "@cp/contracts";
+import { validateScheduleCron } from "@cp/shared/schedules";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import type * as PlatformError from "effect/PlatformError";

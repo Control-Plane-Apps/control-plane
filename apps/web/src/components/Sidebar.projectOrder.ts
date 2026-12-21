@@ -1,4 +1,4 @@
-import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
+import { planPinnedReorder } from "@cp/client-runtime/state/thread-sort";
 
 /** Arrange a folder's section without writing keys belonging to other projects. */
 export function planProjectThreadReorder(input: {

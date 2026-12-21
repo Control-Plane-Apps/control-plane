@@ -11,7 +11,7 @@ import {
   ProjectAssistant,
   ProjectIconOverride,
   ProjectScript,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { toPersistenceSqlError } from "../Errors.ts";
 import {
   DeleteProjectionProjectInput,

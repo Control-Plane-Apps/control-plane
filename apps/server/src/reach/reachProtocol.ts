@@ -5,9 +5,9 @@
  *
  * @module reachProtocol
  */
-import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@t3tools/contracts";
+import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@cp/contracts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, ProjectId, ThreadId } from "@t3tools/contracts";
+import { NonNegativeInt, ProjectId, ThreadId } from "@cp/contracts";
 
 export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 

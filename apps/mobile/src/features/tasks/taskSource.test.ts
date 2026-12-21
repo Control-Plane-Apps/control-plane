@@ -1,8 +1,8 @@
 import {
   filterTasksByProject,
   resolveTaskAssignedProject,
-} from "@t3tools/client-runtime/state/projects";
-import { ProjectId, ThreadId, type Task, type TaskId, type TaskPatch } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import { ProjectId, ThreadId, type Task, type TaskId, type TaskPatch } from "@cp/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {

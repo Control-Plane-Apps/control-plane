@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { ClaudeAccount } from "@t3tools/contracts";
+import type { ClaudeAccount } from "@cp/contracts";
 import { formatResetIn, quotaLabel, quotaWindows, shortWindowLabel } from "./providerQuota";
 
 const account: ClaudeAccount = {

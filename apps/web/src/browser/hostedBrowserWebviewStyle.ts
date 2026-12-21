@@ -1,4 +1,4 @@
-import type { PreviewViewportSetting } from "@t3tools/contracts";
+import type { PreviewViewportSetting } from "@cp/contracts";
 
 import type { BrowserSurfaceRect } from "./browserSurfaceStore";
 import { DEFAULT_HIDDEN_BROWSER_VIEWPORT } from "./browserViewportLayout";

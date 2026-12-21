@@ -6,9 +6,9 @@ import type {
   TaskId,
   TaskPatch,
   TaskSyncStatus,
-} from "@t3tools/contracts";
-import type { HandoffDelivery } from "@t3tools/client-runtime/state/projects";
-import type { LocalTaskInput } from "@t3tools/shared/taskSync/localTasks";
+} from "@cp/contracts";
+import type { HandoffDelivery } from "@cp/client-runtime/state/projects";
+import type { LocalTaskInput } from "@cp/shared/taskSync/localTasks";
 
 // Fork-owned. Where the phone's task list comes from, and how its writes are
 // split between the phone's own Task Sync copy and the paired Mac. Pure (no

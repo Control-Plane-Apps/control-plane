@@ -2,7 +2,7 @@ import * as Clock from "effect/Clock";
 import type {
   RelayClientInstallProgressEvent,
   RelayClientInstallProgressStage,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { runtimeConfig } from "./runtimeConfig.ts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -135,7 +135,7 @@ export interface RelayClientShape {
 }
 
 export class RelayClient extends Context.Service<RelayClient, RelayClientShape>()(
-  "@t3tools/shared/relayClient",
+  "@cp/shared/relayClient",
 ) {}
 
 function executableFileName(platform: NodeJS.Platform): string {

@@ -12,7 +12,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp2 from "node:http2";
 
-import type { PushApsEnvironment } from "@t3tools/contracts";
+import type { PushApsEnvironment } from "@cp/contracts";
 
 export const DEFAULT_APNS_TEAM_ID = "37FM6MWUPG";
 const KEY_FILE_PATTERN = /^AuthKey_([A-Z0-9]{10})\.p8$/;

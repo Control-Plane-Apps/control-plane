@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId, type ProjectStatus } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, type ProjectStatus } from "@cp/contracts";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";

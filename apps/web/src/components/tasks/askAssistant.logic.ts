@@ -1,5 +1,5 @@
-import type { AssistantLatestReply } from "@t3tools/client-runtime/state/assistant-ask";
-import type { OrchestrationSession } from "@t3tools/contracts";
+import type { AssistantLatestReply } from "@cp/client-runtime/state/assistant-ask";
+import type { OrchestrationSession } from "@cp/contracts";
 
 import type { TasksView } from "./tasksRange";
 

@@ -1,10 +1,10 @@
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
-import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
+import { derivePhysicalProjectKey } from "@cp/client-runtime/state/project-grouping";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/shell";
+import { threadSearchMatchKey } from "@cp/client-runtime/state/thread-search";
 import {
   CommandId,
   EnvironmentId,
@@ -13,7 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type ServerConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { commandPaletteThreadRows } from "../keyboard/commandPaletteItems";

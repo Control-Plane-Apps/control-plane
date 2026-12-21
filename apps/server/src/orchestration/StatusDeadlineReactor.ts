@@ -47,8 +47,8 @@ import {
   statusStallOf,
   type ThreadId,
   isStatusAgentLive,
-} from "@t3tools/contracts";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+} from "@cp/contracts";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

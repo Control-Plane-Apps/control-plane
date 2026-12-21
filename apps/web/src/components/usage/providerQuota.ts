@@ -1,5 +1,5 @@
-import type { ClaudeAccount, ClaudePlanState, ServerProviderUsageLimits } from "@t3tools/contracts";
-import { limitsNotice, remainingPercent } from "@t3tools/shared/usageLimits";
+import type { ClaudeAccount, ClaudePlanState, ServerProviderUsageLimits } from "@cp/contracts";
+import { limitsNotice, remainingPercent } from "@cp/shared/usageLimits";
 
 export function quotaWindows(limits?: ServerProviderUsageLimits) {
   if (!limits || limitsNotice(limits)) return [];

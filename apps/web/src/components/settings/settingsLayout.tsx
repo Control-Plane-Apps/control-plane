@@ -1,6 +1,6 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { ChevronRightIcon, InfoIcon, Undo2Icon } from "~/icons";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@cp/contracts";
 import * as Equal from "effect/Equal";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {

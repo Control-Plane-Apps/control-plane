@@ -7,7 +7,7 @@ import {
   GLOBAL_INSTRUCTIONS_CAP_CHARS,
   type GlobalInstructionsScopes,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";

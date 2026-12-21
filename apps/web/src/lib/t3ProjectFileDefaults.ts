@@ -4,9 +4,9 @@ import {
   T3_PROJECT_FILE_NAME,
   type EnvironmentId,
   type ThreadEnvMode,
-} from "@t3tools/contracts";
-import { projectConfigRead, resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
-import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
+} from "@cp/contracts";
+import { projectConfigRead, resolveProjectConfig } from "@cp/shared/t3ProjectFile";
+import { executeAtomQuery } from "@cp/client-runtime/state/runtime";
 
 import {
   getProjectFileQueryAtom,

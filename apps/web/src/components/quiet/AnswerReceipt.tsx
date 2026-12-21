@@ -1,5 +1,5 @@
 import { createContext, use } from "react";
-import { quietReceiptLabel, type QuietThreadState } from "@t3tools/contracts";
+import { quietReceiptLabel, type QuietThreadState } from "@cp/contracts";
 export const RetryAnswer = createContext<((id: string) => void) | undefined>(undefined);
 export const AnswerReceipts = createContext<QuietThreadState["answerReceipts"]>(undefined);
 export function AnswerReceipt({ messageId }: { messageId: string }) {

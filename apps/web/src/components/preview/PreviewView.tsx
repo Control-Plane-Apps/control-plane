@@ -1,10 +1,10 @@
 "use client";
 
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey } from "@cp/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_BROWSER_PROFILE_ID,
   FILL_PREVIEW_VIEWPORT,
@@ -13,13 +13,13 @@ import {
   type ProjectId,
   type ProjectScript,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   type BrowserAddressTarget,
   browserSearchQueryFromUrl,
   browserSearchUrl,
   resolveBrowserAddress,
-} from "@t3tools/shared/browserAddress";
+} from "@cp/shared/browserAddress";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {

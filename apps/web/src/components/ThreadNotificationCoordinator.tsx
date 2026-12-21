@@ -1,11 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   diffScheduleRunAlerts,
   type ScheduleRunsSeen,
-} from "@t3tools/client-runtime/state/schedules";
-import { assistantThreadRole, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/schedules";
+import { assistantThreadRole, type EnvironmentId, type ThreadId } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { useCallback, useEffect, useRef } from "react";
 

@@ -1,18 +1,18 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   partitionAssistants,
   remoteAgentConnectionHint,
   searchableAssistantAgents,
-} from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/models";
+} from "@cp/client-runtime/state/models";
 import {
   statusRemoteAgentOfflineAt,
   type EnvironmentId,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";

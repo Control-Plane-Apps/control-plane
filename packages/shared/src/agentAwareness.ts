@@ -3,7 +3,7 @@ import type {
   OrchestrationProjectShell,
   OrchestrationThreadShell,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export type AgentAwarenessPhase =
   | "starting"

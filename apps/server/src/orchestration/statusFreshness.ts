@@ -15,7 +15,7 @@ import {
   statusKindSince,
   statusStaleAt,
   isStatusStale,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /** Rows still moving (not done, not checked off) that list `agentId`. */
 export function openStatusesForAgent(

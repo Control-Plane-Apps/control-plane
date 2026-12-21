@@ -1,4 +1,4 @@
-import type { StatusRemoteAgent, ThreadId } from "@t3tools/contracts";
+import type { StatusRemoteAgent, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 

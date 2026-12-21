@@ -1,4 +1,4 @@
-import { type ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import { type ResolvedKeybindingsConfig } from "@cp/contracts";
 import { ChevronRightIcon } from "~/icons";
 import { shortcutLabelForCommand } from "../keybindings";
 import {

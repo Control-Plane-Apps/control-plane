@@ -3,7 +3,7 @@
  * due slots, next runs and plain-words cadence text. Crons are five fields and
  * read in the host's IANA time zone.
  */
-import { assistantSlug } from "@t3tools/contracts";
+import { assistantSlug } from "@cp/contracts";
 import * as Cron from "effect/Cron";
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";

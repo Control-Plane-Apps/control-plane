@@ -11,7 +11,7 @@
  *
  * @module usageMeterPick
  */
-import type { ServerProviderUsageWindow, UsageProviderKind } from "@t3tools/contracts";
+import type { ServerProviderUsageWindow, UsageProviderKind } from "@cp/contracts";
 
 export type MeterWindowKind = ServerProviderUsageWindow["kind"];
 

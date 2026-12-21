@@ -5,7 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { AgentMachinesError, type AgentIntegration } from "@t3tools/contracts";
+import { AgentMachinesError, type AgentIntegration } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 const run = NodeUtil.promisify(NodeChildProcess.execFile);

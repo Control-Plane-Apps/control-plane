@@ -1,9 +1,9 @@
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
-import type { AssistantStatusBoard, ProjectStatus, EnvironmentId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@cp/client-runtime/state/statusActionSupport";
+import type { AssistantStatusBoard, ProjectStatus, EnvironmentId } from "@cp/contracts";
 import { useRef, useState, type ReactNode } from "react";
 import { Alert } from "react-native";
 import { scopedThreadKey } from "../../lib/scopedEntities";

@@ -3,7 +3,7 @@ import type {
   QuietProgressItem,
   RemoteAgentRecord,
   ThreadPullRequestSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { AgentProgressRow } from "./agentProgress.ts";
 
 /** A local thread in a coordinator's reach, with its creator and settlement. */

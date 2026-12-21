@@ -1,4 +1,4 @@
-import type { HomeResolution } from "@t3tools/shared/home";
+import type { HomeResolution } from "@cp/shared/home";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
 

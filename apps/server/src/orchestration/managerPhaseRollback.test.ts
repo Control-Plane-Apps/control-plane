@@ -1,8 +1,8 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
-import { CommandId, RemoteAgentRecord, ThreadId } from "@t3tools/contracts";
-import * as Client from "@t3tools/shared/nodeSqliteClient";
+import { CommandId, RemoteAgentRecord, ThreadId } from "@cp/contracts";
+import * as Client from "@cp/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";

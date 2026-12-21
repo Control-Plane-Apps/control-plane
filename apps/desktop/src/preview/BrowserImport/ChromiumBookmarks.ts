@@ -9,8 +9,8 @@
  *
  * @module ChromiumBookmarks
  */
-import type { BrowserBookmarkNode, BrowserBookmarks } from "@t3tools/contracts";
-import { normalizeBookmarkUrl } from "@t3tools/shared/browserBookmarks";
+import type { BrowserBookmarkNode, BrowserBookmarks } from "@cp/contracts";
+import { normalizeBookmarkUrl } from "@cp/shared/browserBookmarks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";

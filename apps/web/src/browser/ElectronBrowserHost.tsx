@@ -1,6 +1,6 @@
 "use client";
 
-import { FILL_PREVIEW_VIEWPORT } from "@t3tools/contracts";
+import { FILL_PREVIEW_VIEWPORT } from "@cp/contracts";
 import { useEffect, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 

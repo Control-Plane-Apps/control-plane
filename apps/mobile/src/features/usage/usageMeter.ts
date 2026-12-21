@@ -1,11 +1,11 @@
-import type { ClaudePlanState, ServerProviderUsageWindow } from "@t3tools/contracts";
-import { limitsNotice, remainingPercent, type LimitAccount } from "@t3tools/shared/usageLimits";
+import type { ClaudePlanState, ServerProviderUsageWindow } from "@cp/contracts";
+import { limitsNotice, remainingPercent, type LimitAccount } from "@cp/shared/usageLimits";
 import {
   meterWindowPhrase,
   pickMeterProvider,
   type MeterPick,
   type MeterUsageTotal,
-} from "@t3tools/shared/usageMeterPick";
+} from "@cp/shared/usageMeterPick";
 
 /**
  * What the usage meter, the Usage card, the Accounts sheet and the "Claude is

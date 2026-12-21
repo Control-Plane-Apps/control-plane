@@ -1,9 +1,9 @@
-import { isGlobalAssistant } from "@t3tools/contracts";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { isGlobalAssistant } from "@cp/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
-} from "@t3tools/shared/projectFavicon";
+} from "@cp/shared/projectFavicon";
 import { FolderCodeIcon } from "~/icons";
 import type { IconName } from "lucide-react/dynamic";
 import { lazy, Suspense, useState } from "react";

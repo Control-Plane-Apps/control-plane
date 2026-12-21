@@ -9,7 +9,7 @@ import {
   type ResolvedKeybindingsConfig,
   TASK_RANGE_KEYBINDING_COMMANDS,
   THREAD_JUMP_KEYBINDING_COMMANDS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 type WhenToken =
   | { type: "identifier"; value: string }

@@ -1,14 +1,14 @@
 import { isIPhone } from "../../lib/isIPhone";
-import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
+import type { SidebarTitleState } from "@cp/client-runtime/state/thread-status";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   threadSearchMatchKey,
   type EnvironmentThreadSearchMatch,
-} from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/thread-search";
 import { LegendList, type LegendListProps } from "@legendapp/list/react-native";
 import { type ReactElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";

@@ -1,4 +1,4 @@
-import type { ProjectStatus } from "@t3tools/contracts";
+import type { ProjectStatus } from "@cp/contracts";
 import { CloseIcon } from "~/icons";
 import { useCallback, useState, useRef, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";

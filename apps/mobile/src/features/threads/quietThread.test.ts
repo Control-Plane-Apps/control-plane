@@ -1,4 +1,4 @@
-import { collectAskCards } from "@t3tools/client-runtime/state/assistant-home";
+import { collectAskCards } from "@cp/client-runtime/state/assistant-home";
 import {
   quietRevisionText,
   quietHasStopHistory,
@@ -12,7 +12,7 @@ import {
   type QuietThreadState,
   type OrchestrationMessage,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   cardForDecision,

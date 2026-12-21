@@ -1,4 +1,4 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
+import type { AssistantAskCard } from "@cp/client-runtime/state/assistant-home";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";

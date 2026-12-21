@@ -1,4 +1,4 @@
-import { parseStatusReply, type AssistantNeedsYouEntry } from "@t3tools/contracts";
+import { parseStatusReply, type AssistantNeedsYouEntry } from "@cp/contracts";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import type { threadOutboxManager } from "./thread-outbox";
 import { Atom } from "effect/unstable/reactivity";

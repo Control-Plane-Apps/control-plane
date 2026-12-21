@@ -8,10 +8,10 @@
  * Targets are ordered most-reachable first (tailnet name works from anywhere
  * on the tailnet; `<hostname>.local` only on the same LAN).
  */
-import { type RemoteOpenTarget } from "@t3tools/contracts";
-import { HostProcessHostname } from "@t3tools/shared/hostProcess";
-import * as NetService from "@t3tools/shared/Net";
-import { readTailscaleStatus } from "@t3tools/tailscale";
+import { type RemoteOpenTarget } from "@cp/contracts";
+import { HostProcessHostname } from "@cp/shared/hostProcess";
+import * as NetService from "@cp/shared/Net";
+import { readTailscaleStatus } from "@cp/tailscale";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";

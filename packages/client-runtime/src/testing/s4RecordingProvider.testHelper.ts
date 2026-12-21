@@ -8,7 +8,7 @@ import {
   type ProviderSession,
   type ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { DateTime, Deferred, Effect, Exit, Fiber, Stream } from "effect";
 
 type RecordedCall =

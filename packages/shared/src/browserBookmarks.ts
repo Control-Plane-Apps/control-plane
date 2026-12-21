@@ -11,7 +11,7 @@ import {
   BROWSER_BOOKMARK_URL_MAX_LENGTH,
   type BrowserBookmarkNode,
   type BrowserBookmarks,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export const EMPTY_BROWSER_BOOKMARKS: BrowserBookmarks = { nodes: [] };
 

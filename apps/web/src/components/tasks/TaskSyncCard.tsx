@@ -1,4 +1,4 @@
-import type { EnvironmentId, TaskSyncStatus } from "@t3tools/contracts";
+import type { EnvironmentId, TaskSyncStatus } from "@cp/contracts";
 import { CloudIcon, RefreshCwIcon } from "~/icons";
 import { useState, type FormEvent } from "react";
 

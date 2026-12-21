@@ -1,4 +1,4 @@
-import type { TaskHome, TaskRecurrence } from "@t3tools/contracts";
+import type { TaskHome, TaskRecurrence } from "@cp/contracts";
 import {
   formatTaskHome,
   formatTaskRecurrence,
@@ -8,9 +8,9 @@ import {
   withTaskRecurrenceCadence,
   withTaskRecurrenceEnd,
   type TaskMoveTarget,
-} from "@t3tools/client-runtime/state/projects";
-import { TASK_RECURRENCE_COUNT_MAX } from "@t3tools/contracts";
-import { addTaskDays, localTaskDate, taskWeekday } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import { TASK_RECURRENCE_COUNT_MAX } from "@cp/contracts";
+import { addTaskDays, localTaskDate, taskWeekday } from "@cp/contracts";
 import { CalendarIcon, CheckIcon } from "~/icons";
 import { useRef, useState, type ReactNode } from "react";
 

@@ -9,9 +9,9 @@
  *
  * @module agentProtocol
  */
-import { AGENT_PUSH_MESSAGE_PREFIX, DEFAULT_PEER_MESSAGE_LIMITS } from "@t3tools/contracts";
+import { AGENT_PUSH_MESSAGE_PREFIX, DEFAULT_PEER_MESSAGE_LIMITS } from "@cp/contracts";
 
-export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@t3tools/contracts";
+export { AGENT_PUSH_MESSAGE_PREFIX, isAgentPushMessageId } from "@cp/contracts";
 
 // No agent-supplied additions to the assignment or its authority.
 export const resumeAssignment = "Continue the existing assignment within its original scope.";

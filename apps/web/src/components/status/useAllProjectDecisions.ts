@@ -1,10 +1,10 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { assistantNeedsYouKey } from "@t3tools/client-runtime/state/assistant-home";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import { assistantNeedsYouKey } from "@cp/client-runtime/state/assistant-home";
 import {
   summaryDecisionCountAcrossProjects,
   summaryDecisionQueueAcrossProjects,
-} from "@t3tools/client-runtime/state/projectSummary";
-import type { AssistantNeedsYouEntry } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projectSummary";
+import type { AssistantNeedsYouEntry } from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 

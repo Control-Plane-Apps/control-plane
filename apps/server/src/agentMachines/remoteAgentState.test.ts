@@ -3,7 +3,7 @@ import {
   TurnId,
   type OrchestrationLatestTurn,
   type OrchestrationSession,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 

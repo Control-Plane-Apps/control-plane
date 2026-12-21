@@ -3,11 +3,11 @@ import type {
   ProjectScript,
   ResolvedKeybindingsConfig,
   EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { ChevronDownIcon, DownloadIcon, SettingsIcon } from "~/icons";
 import { useCallback, useMemo, useState } from "react";
 

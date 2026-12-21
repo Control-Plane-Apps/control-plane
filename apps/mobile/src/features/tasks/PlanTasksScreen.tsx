@@ -1,8 +1,8 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   allTasks,
   backlogTasks,
@@ -26,7 +26,7 @@ import {
   upcomingTasks,
   type TaskBacklogFilter,
   type TaskLifecycleProject,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   recommendationReplyText,
   findGlobalAssistantProject,
@@ -37,7 +37,7 @@ import {
   taskDaysBetween,
   type TaskHorizon,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { allTasksSections } from "./taskRowMeta";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {

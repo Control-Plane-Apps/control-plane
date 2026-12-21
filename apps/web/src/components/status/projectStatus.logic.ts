@@ -1,4 +1,4 @@
-import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import { resolveSidebarThreadStatus } from "@cp/client-runtime/state/thread-status";
 import {
   isStatusDecisionButtonBody,
   isAutoAcceptArmed,
@@ -15,7 +15,7 @@ import {
   type OrchestrationThreadShell,
   type ProjectStatus,
   type ProjectStatusDecision,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 
@@ -133,7 +133,7 @@ export function formatStatusAge(updatedAt: string, nowMs: number): string {
   return `${label} ago`;
 }
 
-export { isStatusStale } from "@t3tools/contracts";
+export { isStatusStale } from "@cp/contracts";
 
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -215,7 +215,7 @@ export function canToggleAutoAccept(
 
 export type LiveAgentTone = "working" | "attention" | "idle";
 
-export { describeRemoteAgent } from "@t3tools/client-runtime/state/assistants";
+export { describeRemoteAgent } from "@cp/client-runtime/state/assistants";
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,
@@ -267,7 +267,7 @@ export function describeLiveAgent(shell: LiveAgentShell | null, nowMs: number) {
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 
 // Shared with the server, which sends the same answer from an iPhone notification.
-export { recommendationReplyText } from "@t3tools/contracts";
+export { recommendationReplyText } from "@cp/contracts";
 
 /** `<statusId>@<revision>`: one version of one workstream's question. */
 export function recommendationKey(

@@ -1,8 +1,8 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   hasUnseenCompletion,
   resolveSidebarThreadStatus,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 

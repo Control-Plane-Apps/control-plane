@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { BrowserBookmarks } from "@t3tools/contracts";
+import type { BrowserBookmarks } from "@cp/contracts";
 
 import {
   EMPTY_BROWSER_BOOKMARKS,

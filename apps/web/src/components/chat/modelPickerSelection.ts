@@ -2,8 +2,8 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderDriverKind,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { resolveSelectableModel } from "@cp/shared/model";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import type { ModelEsque } from "./providerIconUtils";

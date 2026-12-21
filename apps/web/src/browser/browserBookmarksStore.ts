@@ -2,7 +2,7 @@
  * The in-app browser's bookmarks in the renderer. One set for the whole
  * desktop app: it is not keyed by Project, thread or environment. The desktop
  * main process owns the file (`DesktopBrowserBookmarks`); this store loads it
- * once, applies edits with the pure helpers in `@t3tools/shared/browserBookmarks`
+ * once, applies edits with the pure helpers in `@cp/shared/browserBookmarks`
  * and saves the whole set after each change.
  *
  * Outside the desktop app there is no in-app browser, so the store stays empty.
@@ -11,7 +11,7 @@ import type {
   BrowserBookmarkImportInput,
   BrowserBookmarkNode,
   BrowserBookmarks,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   EMPTY_BROWSER_BOOKMARKS,
   addBrowserBookmark,
@@ -21,7 +21,7 @@ import {
   normalizeBrowserBookmarks,
   removeBrowserBookmark,
   updateBrowserBookmark,
-} from "@t3tools/shared/browserBookmarks";
+} from "@cp/shared/browserBookmarks";
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 

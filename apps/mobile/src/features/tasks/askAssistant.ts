@@ -3,8 +3,8 @@ import {
   describeAssistantTaskChanges,
   selectAssistantLatestReply,
   type AssistantLatestReply,
-} from "@t3tools/client-runtime/state/assistant-ask";
-import type { OrchestrationThread, TaskId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/assistant-ask";
+import type { OrchestrationThread, TaskId } from "@cp/contracts";
 
 // Fork-owned. Talk to the Assistant from Tasks (boards Ask-Phone*), the phone
 // side of the shared `assistant-ask` model the desktop Tasks box uses: what

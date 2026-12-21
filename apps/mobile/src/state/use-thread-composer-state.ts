@@ -1,4 +1,4 @@
-import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
+import { sessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
@@ -17,16 +17,16 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
   type ThreadId,
-} from "@t3tools/contracts";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import { nextPastedTextFileName, pastedTextDisposition } from "@t3tools/client-runtime/text-paste";
+} from "@cp/contracts";
+import { clampFileAttachmentUploadBytes } from "@cp/client-runtime/state/attachments";
+import { nextPastedTextFileName, pastedTextDisposition } from "@cp/client-runtime/text-paste";
 import {
   parseCodexFeedbackCommand,
   submitCodexFeedback,
   type CodexFeedbackSubmission,
-} from "@t3tools/client-runtime/state/threads";
-import { deriveActiveWorkStartedAt } from "@t3tools/shared/orchestrationTiming";
-import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
+} from "@cp/client-runtime/state/threads";
+import { deriveActiveWorkStartedAt } from "@cp/shared/orchestrationTiming";
+import { upgradeLegacyContextMessage } from "@cp/shared/composerContextLegacy";
 import { composerContextSendBlockReason, reidentifyComposerContext } from "../lib/composerContext";
 import { uuidv4 } from "../lib/uuid";
 

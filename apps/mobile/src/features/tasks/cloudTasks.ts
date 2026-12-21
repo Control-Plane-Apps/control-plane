@@ -8,24 +8,24 @@ import {
   type TaskIntent,
   type TaskPatch,
   type TaskSyncStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   makeTaskSyncCloudClient,
   TaskSyncCloudError,
   type TaskSyncConfig,
-} from "@t3tools/shared/taskSync/cloudClient";
+} from "@cp/shared/taskSync/cloudClient";
 import {
   emptyTaskSyncState,
   TaskSyncEngine,
   type TaskSyncApply,
   type TaskSyncPersistedState,
-} from "@t3tools/shared/taskSync/engine";
+} from "@cp/shared/taskSync/engine";
 import {
   createLocalTask,
   deleteLocalTask,
   patchLocalTask,
   type LocalTaskInput,
-} from "@t3tools/shared/taskSync/localTasks";
+} from "@cp/shared/taskSync/localTasks";
 import Constants from "expo-constants";
 import * as ExpoCrypto from "expo-crypto";
 import { Directory, File, Paths } from "expo-file-system";

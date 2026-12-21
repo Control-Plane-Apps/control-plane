@@ -6,7 +6,7 @@ import {
   type EnvironmentId,
   type ServerConfig,
   type SetClaudePlanInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 export function findPlanTarget(configs: ReadonlyMap<EnvironmentId, ServerConfig>) {

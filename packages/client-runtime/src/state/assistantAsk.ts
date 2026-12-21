@@ -12,7 +12,7 @@ import {
   type TaskHandoff,
   type TaskId,
   type TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 import { sendDeliveredHandoff, type HandoffDelivery } from "./taskViews.ts";

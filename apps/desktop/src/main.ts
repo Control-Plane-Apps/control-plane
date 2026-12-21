@@ -15,10 +15,10 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import * as NetService from "@t3tools/shared/Net";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import type { RemoteT3RunnerOptions } from "@t3tools/ssh/tunnel";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import * as NetService from "@cp/shared/Net";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
+import type { RemoteT3RunnerOptions } from "@cp/ssh/tunnel";
 import serverPackageJson from "../../server/package.json" with { type: "json" };
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
@@ -54,7 +54,7 @@ import * as DesktopBrowserBookmarks from "./settings/DesktopBrowserBookmarks.ts"
 import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
 import * as DesktopSnapShot from "./snapShot/DesktopSnapShot.ts";
 import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
-import { prepareStartupHome } from "@t3tools/shared/homeMigration";
+import { prepareStartupHome } from "@cp/shared/homeMigration";
 import * as DesktopEarlyElectronStartup from "./app/DesktopEarlyElectronStartup.ts";
 import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
 import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";

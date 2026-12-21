@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 
 /** What the Tasks home resolver needs to know about one enabled environment. */
 export interface TaskEnvironmentCandidate {

@@ -2,7 +2,7 @@ import {
   type ApprovalRequestId,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { memo } from "react";
 import { EllipsisIcon, TriangleAlertIcon } from "~/icons";
 import { Button } from "../ui/button";

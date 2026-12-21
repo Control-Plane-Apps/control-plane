@@ -8,7 +8,7 @@ import {
   T3_PROJECT_FILE_NAME,
   T3ProjectFile,
   T3_PROJECT_FILE_SCHEMA_URL,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { fromLenientJson } from "./schemaJson.ts";
 

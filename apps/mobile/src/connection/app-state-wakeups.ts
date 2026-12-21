@@ -1,4 +1,4 @@
-import type { Wakeups } from "@t3tools/client-runtime/connection";
+import type { Wakeups } from "@cp/client-runtime/connection";
 
 /**
  * How long the app can sit in the background before a resume throws the

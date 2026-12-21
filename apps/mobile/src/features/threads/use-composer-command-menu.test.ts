@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@cp/contracts";
 vi.mock("react-native", () => ({
   Alert: { alert: vi.fn() },
   Platform: { OS: "ios", isPad: false },

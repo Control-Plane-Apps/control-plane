@@ -5,7 +5,7 @@ import type {
   ProjectId,
   ProjectScript,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { ComposerImageAttachment } from "~/composerDraftStore";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";

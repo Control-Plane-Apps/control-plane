@@ -2,8 +2,8 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   mapRemoteEnvironmentError,
-} from "@t3tools/client-runtime/connection";
-import { RemoteEnvironmentAuthUndeclaredStatusError } from "@t3tools/client-runtime/rpc";
+} from "@cp/client-runtime/connection";
+import { RemoteEnvironmentAuthUndeclaredStatusError } from "@cp/client-runtime/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

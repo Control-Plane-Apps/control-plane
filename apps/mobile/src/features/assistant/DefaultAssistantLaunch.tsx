@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@cp/contracts";
 import type { NavigationState } from "@react-navigation/native";
 import { useCallback, useEffect, useRef } from "react";
 import { AppState } from "react-native";

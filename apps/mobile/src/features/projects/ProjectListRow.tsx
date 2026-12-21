@@ -1,10 +1,10 @@
 import {
   SIDEBAR_TITLE_LABEL,
   type SidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/thread-status";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
 import { memo } from "react";
 import { Platform, Pressable, View } from "react-native";
 

@@ -3,13 +3,13 @@ import {
   WS_METHODS,
   type ExecutionEnvironmentDescriptor,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { EnvironmentRegistry } from "./connection/registry.ts";
 import { EnvironmentSupervisor } from "./connection/supervisor.ts";
-import type { ClaudePlanState, SetClaudePlanInput } from "@t3tools/contracts";
+import type { ClaudePlanState, SetClaudePlanInput } from "@cp/contracts";
 
 /** The one Claude account every thread uses. Owners mirror it under both legacy roles. */
 export function claudePlanSelectedAccountId(state: ClaudePlanState): string | null {

@@ -1,4 +1,4 @@
-import type { OrchestrationEvent } from "@t3tools/contracts";
+import type { OrchestrationEvent } from "@cp/contracts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 // Read the attestation from the exact journal append. Command deduplication

@@ -8,7 +8,7 @@ import { DeviceHostsSettings } from "./DeviceHostsSettings";
  *
  * @module IntegrationsSettings
  */
-import { type EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId } from "@cp/contracts";
 import { useState } from "react";
 
 import { AnimatedHeight } from "~/components/AnimatedHeight";

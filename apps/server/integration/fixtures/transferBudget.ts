@@ -1,4 +1,4 @@
-import { EventId, ProviderDriverKind } from "@t3tools/contracts";
+import { EventId, ProviderDriverKind } from "@cp/contracts";
 
 import type {
   FixtureProviderRuntimeEvent,

@@ -1,4 +1,4 @@
-import type { AgentMachineStatus, ScopedThreadRef } from "@t3tools/contracts";
+import type { AgentMachineStatus, ScopedThreadRef } from "@cp/contracts";
 import {
   createMemoryHistory,
   createRootRoute,

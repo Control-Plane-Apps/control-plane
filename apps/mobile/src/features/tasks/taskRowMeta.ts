@@ -3,8 +3,8 @@ import {
   formatTaskRecurrence,
   formatTaskShortDate,
   formatTaskTime,
-} from "@t3tools/client-runtime/state/projects";
-import type { Task } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import type { Task } from "@cp/contracts";
 
 /** The one detail a task row shows at its right: a date, a time, a repeat or its Project. */
 export type TaskRowDetail =

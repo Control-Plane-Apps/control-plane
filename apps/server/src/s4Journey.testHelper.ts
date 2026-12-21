@@ -34,7 +34,7 @@ import {
   EventId,
   ProjectId,
   ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   Effect,
   Fiber,

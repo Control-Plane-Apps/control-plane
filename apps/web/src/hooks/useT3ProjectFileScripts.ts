@@ -4,8 +4,8 @@ import {
   type EnvironmentId,
   type T3ProjectFile,
   type T3ProjectFileScript,
-} from "@t3tools/contracts";
-import { projectConfigRead, resolveProjectConfig } from "@t3tools/shared/t3ProjectFile";
+} from "@cp/contracts";
+import { projectConfigRead, resolveProjectConfig } from "@cp/shared/t3ProjectFile";
 import { useMemo } from "react";
 
 import { useProjectFileQuery } from "~/components/files/projectFilesQueryState";

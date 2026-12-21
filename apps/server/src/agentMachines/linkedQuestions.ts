@@ -1,4 +1,4 @@
-import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@cp/contracts";
 import type {
   OrchestrationAgentMessageSource,
   OrchestrationMessageSource,
@@ -6,7 +6,7 @@ import type {
   ProjectId,
   RemoteAgentRecord,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { ProjectionThreadMessage } from "../persistence/Services/ProjectionThreadMessages.ts";

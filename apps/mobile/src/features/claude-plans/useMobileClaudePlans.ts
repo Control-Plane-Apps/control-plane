@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useFocusEffect } from "@react-navigation/native";
-import type { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
-import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
+import type { EnvironmentRegistry } from "@cp/client-runtime/connection";
+import { getClaudePlans, setClaudePlan } from "@cp/client-runtime/claude-plans";
 import type {
   ClaudePlanState,
   ExecutionEnvironmentDescriptor,
   ProviderInstanceId,
   SetClaudePlanInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";

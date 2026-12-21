@@ -35,7 +35,7 @@ export class ConnectionDriver extends Context.Service<
       reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
     ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>;
   }
->()("@t3tools/client-runtime/connection/driver/ConnectionDriver") {}
+>()("@cp/client-runtime/connection/driver/ConnectionDriver") {}
 
 /**
  * Lets a platform serve an environment from an in-process session instead of
@@ -48,7 +48,7 @@ export class ConnectionDriverOverride extends Context.Reference<{
   ) => Option.Option<
     Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>
   >;
-}>("@t3tools/client-runtime/connection/driver/ConnectionDriverOverride", {
+}>("@cp/client-runtime/connection/driver/ConnectionDriverOverride", {
   defaultValue: () => ({ connect: () => Option.none() }),
 }) {}
 

@@ -4,14 +4,14 @@ import {
   collectAskCards,
   isGlobalAssistant,
   showsTodayHome,
-} from "@t3tools/client-runtime/state/assistant-home";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/assistant-home";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type {
   NativeStackHeaderItem,
   NativeStackHeaderItemButton,
 } from "@react-navigation/native-stack";
-import type { OrchestrationThread, ThreadId } from "@t3tools/contracts";
-import { statusKindSince } from "@t3tools/contracts";
+import type { OrchestrationThread, ThreadId } from "@cp/contracts";
+import { statusKindSince } from "@cp/contracts";
 import { useIsFocused } from "@react-navigation/native";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AppState } from "react-native";

@@ -1,4 +1,4 @@
-import type { SnapShotSource } from "@t3tools/contracts";
+import type { SnapShotSource } from "@cp/contracts";
 import { ImageIcon, TextIcon } from "~/icons";
 import { Suspense, use, useMemo, type CSSProperties } from "react";
 

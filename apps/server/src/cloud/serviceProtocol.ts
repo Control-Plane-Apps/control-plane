@@ -1,4 +1,4 @@
-import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import type { ServerSelfUpdateOutcome } from "@cp/contracts";
 
 // Protocol 4 requires the launcher to verify retained dispatch evidence before rollback.
 // Launchers survive self-updates, so protocol 3 needs a local service update first.

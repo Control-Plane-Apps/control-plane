@@ -1,5 +1,5 @@
-import type { MemoryInboxInput, MemoryInboxResult } from "@t3tools/contracts";
-import { MemoryInboxError } from "@t3tools/contracts";
+import type { MemoryInboxInput, MemoryInboxResult } from "@cp/contracts";
+import { MemoryInboxError } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 import { listCurrent } from "./ledgerReader.ts";

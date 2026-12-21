@@ -1,4 +1,4 @@
-import { ThreadId, type ProjectAssistant, type RemoteAgentRecord } from "@t3tools/contracts";
+import { ThreadId, type ProjectAssistant, type RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";

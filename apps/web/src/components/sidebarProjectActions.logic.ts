@@ -1,4 +1,4 @@
-import type { ContextMenuItem } from "@t3tools/contracts";
+import type { ContextMenuItem } from "@cp/contracts";
 
 export interface ProjectFolderMenuMember {
   readonly physicalProjectKey: string;

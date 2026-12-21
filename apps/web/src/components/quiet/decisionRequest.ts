@@ -1,4 +1,4 @@
-import type { QuietDecision } from "@t3tools/contracts";
+import type { QuietDecision } from "@cp/contracts";
 import { create } from "zustand";
 
 export interface DecisionRequest {

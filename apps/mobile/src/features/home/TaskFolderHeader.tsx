@@ -1,5 +1,5 @@
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { memo, useMemo } from "react";
 import { Pressable, View } from "react-native";
 

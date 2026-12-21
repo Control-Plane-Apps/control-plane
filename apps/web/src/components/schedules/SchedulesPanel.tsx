@@ -1,4 +1,4 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   buildScheduleRows,
   resolveScheduleHost,
@@ -7,15 +7,15 @@ import {
   SCHEDULES_HELP_URL,
   storedSchedulePrompt,
   type ScheduleRowView,
-} from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/schedules";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   PROJECT_SCHEDULE_LIMIT,
   type ProjectSchedule,
   type ProjectScheduler,
   type ScopedThreadRef,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { EllipsisIcon, PlayIcon, PlusIcon } from "~/icons";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";

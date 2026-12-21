@@ -1,4 +1,4 @@
-import type { FleetResourcesSnapshot } from "@t3tools/contracts";
+import type { FleetResourcesSnapshot } from "@cp/contracts";
 import {
   fleetMachineRows,
   nativeCapacityExpired,
@@ -11,7 +11,7 @@ import {
   hasFleetAttention,
   isDiskFreeLow,
   isMemoryTight,
-} from "@t3tools/shared/fleetResources";
+} from "@cp/shared/fleetResources";
 
 export function machinesView(
   snapshot: FleetResourcesSnapshot | null,

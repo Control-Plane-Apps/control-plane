@@ -1,6 +1,6 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
-import { listScheduleProjects } from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { listScheduleProjects } from "@cp/client-runtime/state/schedules";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 

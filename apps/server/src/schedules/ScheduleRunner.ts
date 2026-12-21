@@ -33,14 +33,14 @@ import {
   type ProjectScheduleRun,
   type SchedulesRunResult,
   type ThreadId,
-} from "@t3tools/contracts";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+} from "@cp/contracts";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import {
   BUSY_HOLD_MS,
   HOLD_RECHECK_MS,
   LATE_LIMIT_MS,
   scheduleSlotAt,
-} from "@t3tools/shared/schedules";
+} from "@cp/shared/schedules";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

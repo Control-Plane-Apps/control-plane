@@ -1,5 +1,5 @@
 import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
-import { QuietThreadState } from "@t3tools/contracts";
+import { QuietThreadState } from "@cp/contracts";
 import { makeStatusOwnershipWithOptions, type StatusRecord } from "../statusOwnership.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import {
@@ -42,9 +42,9 @@ import {
   ThreadPullRequestStack,
   type ThreadPullRequestLink,
   withoutSchedulePrompts,
-} from "@t3tools/contracts";
-import { noticeExcerpt } from "@t3tools/shared/noticeExcerpt";
-import { legacyLinkedPullRequestOf } from "@t3tools/shared/threadPullRequests";
+} from "@cp/contracts";
+import { noticeExcerpt } from "@cp/shared/noticeExcerpt";
+import { legacyLinkedPullRequestOf } from "@cp/shared/threadPullRequests";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

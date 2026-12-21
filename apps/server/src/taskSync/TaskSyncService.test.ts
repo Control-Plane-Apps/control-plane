@@ -17,8 +17,8 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as TaskSync from "./TaskSyncService.ts";
 
 vi.mock("./config.ts", () => ({ readTaskSyncConfig: () => ({}) }));
-vi.mock("@t3tools/shared/taskSync/cloudClient", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@t3tools/shared/taskSync/cloudClient")>()),
+vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@cp/shared/taskSync/cloudClient")>()),
   makeTaskSyncCloudClient: () => ({
     availability: async () => true,
     verify: async () => ({ email: "test@example.com", token: "test" }),

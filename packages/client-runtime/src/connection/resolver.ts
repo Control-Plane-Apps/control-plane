@@ -2,8 +2,8 @@ import type {
   AuthClientPresentationMetadata,
   EnvironmentId,
   ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+} from "@cp/contracts";
+import { withRelayClientTracing } from "@cp/shared/relayTracing";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -56,7 +56,7 @@ export class ConnectionResolver extends Context.Service<
       entry: ConnectionCatalogEntry,
     ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
   }
->()("@t3tools/client-runtime/connection/resolver/ConnectionResolver") {}
+>()("@cp/client-runtime/connection/resolver/ConnectionResolver") {}
 
 export const DESCRIPTOR_CACHE_TTL_MS = 5 * 60_000;
 

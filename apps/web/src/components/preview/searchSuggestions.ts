@@ -2,8 +2,8 @@ import {
   type BrowserProfile,
   INCOGNITO_BROWSER_PROFILE_ID,
   findBrowserProfile,
-} from "@t3tools/contracts";
-import { browserSearchSuggestionQuery } from "@t3tools/shared/browserAddress";
+} from "@cp/contracts";
+import { browserSearchSuggestionQuery } from "@cp/shared/browserAddress";
 import { useEffect, useMemo, useState } from "react";
 
 import { useClientSettings } from "~/hooks/useSettings";

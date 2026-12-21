@@ -1,6 +1,6 @@
-import { claudePlanUsageText } from "@t3tools/client-runtime/claude-plans";
+import { claudePlanUsageText } from "@cp/client-runtime/claude-plans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 
 import { NativeStackScreenOptions } from "../../native/StackHeader";

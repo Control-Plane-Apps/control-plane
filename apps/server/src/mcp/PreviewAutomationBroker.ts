@@ -24,7 +24,7 @@ import {
   type PreviewAutomationHostFocus,
   type PreviewAutomationResponse,
   type PreviewAutomationStreamEvent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -39,7 +39,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import {
   previewFailureReason,
   sanitizePreviewFailureText,
-} from "@t3tools/shared/previewFailureReason";
+} from "@cp/shared/previewFailureReason";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 

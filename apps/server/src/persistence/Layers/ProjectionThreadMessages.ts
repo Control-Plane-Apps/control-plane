@@ -9,7 +9,7 @@ import {
   ChatAttachment,
   OrchestrationMessageSource,
   OrchestrationMessageContext,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   AGENT_DELIVERY_START_PREFIX,

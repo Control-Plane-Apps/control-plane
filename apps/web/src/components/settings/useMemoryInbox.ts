@@ -1,9 +1,9 @@
-import type { MemoryInboxInput, MemoryProposalView } from "@t3tools/contracts";
-import { WS_METHODS } from "@t3tools/contracts";
+import type { MemoryInboxInput, MemoryProposalView } from "@cp/contracts";
+import { WS_METHODS } from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { useCallback, useEffect, useState } from "react";
 
 import { usePrimaryEnvironment } from "~/state/environments";

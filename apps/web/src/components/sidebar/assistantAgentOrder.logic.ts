@@ -1,11 +1,11 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   planAssistantAgentReorder,
   type AssistantAgentReorderPlan,
-} from "@t3tools/client-runtime/state/assistant-lists";
-import type { AssistantAgentSections } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/assistant-lists";
+import type { AssistantAgentSections } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
+import type { EnvironmentId, ScopedThreadRef } from "@cp/contracts";
 
 // Fork-owned. Arranging agents inside a Project: standing agents among
 // themselves, active agents among themselves, never across Projects or into

@@ -1,8 +1,8 @@
-import { setTaskWeekStartsOn, type EnvironmentId, type TaskSyncStatus } from "@t3tools/contracts";
+import { setTaskWeekStartsOn, type EnvironmentId, type TaskSyncStatus } from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { useCallback, useEffect, useState } from "react";
 import { create } from "zustand";
 

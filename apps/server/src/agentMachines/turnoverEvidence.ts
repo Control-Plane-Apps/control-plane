@@ -1,4 +1,4 @@
-import type { AgentMachineTurnover } from "@t3tools/contracts";
+import type { AgentMachineTurnover } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 
 export interface TurnoverAttempt {
