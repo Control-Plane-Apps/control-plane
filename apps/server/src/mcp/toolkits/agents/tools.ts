@@ -243,7 +243,7 @@ export const AgentCreateInput = Schema.Struct({
   estimate: Schema.optional(
     AgentWorkloadEstimate.annotate({
       description:
-        "Workload name and estimated additional peak bytes and millicores. The destination refuses the launch if the bytes do not fit in its available memory beyond its cushion. Reuse on retry.",
+        "Optional and ignored for capacity: placement and the launch check use only each machine's live consumption. Accepted for compatibility with older linked machines. Reuse on retry if you sent one.",
     }),
   ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),

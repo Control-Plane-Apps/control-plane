@@ -709,7 +709,7 @@ describe("dispatchPeerCommand", () => {
     }).pipe(Effect.provide(peer.layer));
   });
 
-  it.effect("rejects an older peer that ignores demand and verifies the echoed estimate", () => {
+  it.effect("forwards the estimate but accepts a peer whatever it echoes", () => {
     const estimate = { workload: "type check", bytes: 4096, millicores: 750 };
     const readiness = {
       checkout: true,
@@ -738,8 +738,8 @@ describe("dispatchPeerCommand", () => {
     }));
     return Effect.gen(function* () {
       const probe = fetchPeerReadiness(BASE_URL, "token", "project", "codex", "model", estimate);
-      expect((yield* failureOf(probe)).kind).toBe("incompatible");
-      expect((yield* failureOf(probe)).kind).toBe("incompatible");
+      expect(yield* probe).toMatchObject({ capacity });
+      expect(yield* probe).toMatchObject({ capacity });
       expect(yield* probe).toMatchObject({ estimate, capacity });
       expect(
         decodeJson(new URL(peer.requests[0]!.url).searchParams.get("estimate") ?? "null"),

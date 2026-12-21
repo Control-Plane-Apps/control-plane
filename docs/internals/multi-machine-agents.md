@@ -165,17 +165,18 @@ snapshots cannot authorize a launch. A destination defers work under any of thes
   and its non-root ancestors (PSI `full avg10` above 10 or `some avg10` above 40). System PSI
   can reflect unrelated jobs confined to their own scopes.
 - Swap traffic reaches 4 MiB/s. A cold check samples twice, 500 ms apart.
-- The estimated incremental demand would exhaust memory beyond the cushion. The host cushion
+- Spare memory is gone: what the machine is consuming right now leaves nothing beyond the
+  cushion. No supplied, recorded, phase or learned per-task estimate is added. The host cushion
   is 4 GiB on a MacBook, 6 GiB on a Mac mini and initially 8 GiB on Linux, capped at a quarter
   of RAM. After several recent observations Linux varies the cushion between half and all
   of its cold value according to drops in MemAvailable. Pressure or a gap restores the cold value.
   Each bounded cgroup keeps the greater of 512 MiB and 5% of its limit. The smallest spare
   budget across host and service limits binds because these budgets overlap.
 
-Linux uses 512 MiB when the caller supplies no estimate. For named workloads the recent
-growth of a Codex session's private pages can raise the declared estimate. It excludes child
-processes. Machines reports individual CPU and memory only for verified dedicated scopes.
-A shared service's usage cannot be attributed to an agent.
+Workload estimates (`estimate` on create, `nextPhase` on backlog phases) are still accepted
+and forwarded so linked machines on 0.0.135 and earlier keep working, but they never change a
+decision on this version. Machines reports individual CPU and memory only for verified
+dedicated scopes. A shared service's usage cannot be attributed to an agent.
 
 A confirmed refusal allows the guarded queue to reconsider the same request after checking
 ownership, holds, Stop and existing receipts. Uncertain sends need reconciliation. A failed
