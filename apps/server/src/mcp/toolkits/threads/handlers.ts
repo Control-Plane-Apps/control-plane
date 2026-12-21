@@ -1285,7 +1285,9 @@ const make = Effect.gen(function* () {
           runtimeMode: record.runtimeMode,
           peer: true,
           peerMessageLimits: scope.project.assistant?.peerMessageLimits,
-          receiptId: record.manager && reply.completedAnswer ? reply.parent : receiptId,
+          // Only a caller identity keys duplicates. A generated id would make an
+          // identical retry look like a new handoff, so those match by text.
+          ...(record.manager && reply.completedAnswer ? { receiptId: reply.parent } : {}),
         })
         .pipe(
           // Only a matched rejected turn receipt or a cached pre-dispatch
