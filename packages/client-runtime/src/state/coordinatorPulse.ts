@@ -1,4 +1,4 @@
-import type { QuietRevision, QuietSummaryItem } from "@t3tools/contracts";
+import { pulseReplyId, type QuietRevision, type QuietSummaryItem } from "@t3tools/contracts";
 
 export function isCoordinatorPulse(item: QuietSummaryItem | undefined) {
   return item?.id === "agent:pulse";
@@ -49,12 +49,8 @@ export interface PulseSelection {
 }
 
 export function pulseReply({ item, revision }: PulseSelection, threadId: string) {
-  const publication = `agent:pulse:${revision}:${item.updatedAt}`;
-  const scoped = `${publication}:${encodeURIComponent(threadId)}`;
   return {
-    // quoteReplyText drops the entire quote above 200 characters. The
-    // composer already scopes the publication to its owning thread.
-    messageId: scoped.length <= 200 ? scoped : publication,
+    messageId: pulseReplyId(revision, item.updatedAt, threadId),
     label: `coordinator update ${revision} (clarification only, no approval or replay)`,
     displayLabel: `Coordinator update ${revision}`,
     text: item.text,

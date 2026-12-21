@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as Effect from "effect/Effect";
 import {
+  pulseReplyId,
   quoteReplyText,
   quoteReplyForProvider,
   clarificationDestinationMatches,
@@ -380,6 +381,10 @@ it("binds a clarification to the seen update without answering or withdrawing a 
     text: item.text,
   };
   const reply = quoteReplyText(ref, "yes 2");
+  const owner = "team/".repeat(60);
+  const longReply = quoteReplyText({ ...ref, messageId: pulseReplyId(7, at, owner) }, "why?");
+  expect(clarificationDestinationMatches(longReply, owner, current)).toBe(true);
+  expect(clarificationDestinationMatches(longReply, owner + "other", current)).toBe(false);
   expect(clarificationDestinationMatches(reply, "team", current)).toBe(true);
   expect(clarificationDestinationMatches(reply, "team-other", current)).toBe(false);
   expect(

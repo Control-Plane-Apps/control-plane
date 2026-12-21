@@ -1,3 +1,4 @@
+import * as Hash from "effect/Hash";
 import { normalizeQuoteReplyText, parseQuoteReply } from "./quoteReply.ts";
 import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt } from "./baseSchemas.ts";
@@ -692,6 +693,14 @@ export function quietProgressLine(progress: QuietProgress) {
   return head + ": " + count + release;
 }
 
+export function pulseReplyId(revision: number, updatedAt: string, threadId: string) {
+  const publication = `agent:pulse:${revision}:${updatedAt}`;
+  const scoped = `${publication}:${encodeURIComponent(threadId)}`;
+  // quoteReplyText drops identifiers longer than 200 characters. The thread
+  // still owns the history against which the quoted publication is checked.
+  return scoped.length <= 200 ? scoped : `${publication}:#${Hash.string(threadId)}`;
+}
+
 // Match the selected publication, never whichever update is newest when the
 // outbox drains. A quote is not an answer to a decision in the same revision.
 export function clarificationDestinationMatches(
@@ -706,8 +715,7 @@ export function clarificationDestinationMatches(
     snapshot.items.some(
       (item) =>
         item.id === "agent:pulse" &&
-        reply.messageId ===
-          `agent:pulse:${snapshot.revision}:${item.updatedAt}:${encodeURIComponent(threadId)}` &&
+        reply.messageId === pulseReplyId(snapshot.revision, item.updatedAt, threadId) &&
         reply.text === normalizeQuoteReplyText(item.text),
     ),
   );

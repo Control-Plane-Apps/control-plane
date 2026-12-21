@@ -52,7 +52,7 @@ it("keeps a clarification tied to the selected update until sent or removed", ()
   expect(parseStatusReply(sent)).toBeNull();
   const longOwner = pulseReply({ item, revision: 5 }, "owner/".repeat(50));
   expect(parseQuoteReply(applyQuoteReply(question, longOwner))).toMatchObject({
-    messageId: "agent:pulse:5:2026-12-21T20:00:00Z",
+    messageId: longOwner.messageId,
     text: "Mobile checks passed.",
     body: question,
   });
