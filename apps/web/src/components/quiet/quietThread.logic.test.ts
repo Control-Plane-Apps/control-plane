@@ -218,6 +218,59 @@ describe("quiet coordinator timeline", () => {
     expect(view.work.every((e) => e.createdAt <= late.createdAt)).toBe(true);
     expect(view.work.some((e) => e.id === "quiet:tail")).toBe(false);
   });
+  it("appends a live reply and update below rows already on screen, so a reader's anchor holds", () => {
+    const t = (m: number) => "2026-12-19T22:1" + m + ":00.000Z";
+    const version = (revision: number, text: string) => ({
+      revision,
+      updatedAt: t(revision),
+      items: [
+        { id: "i", projectId: "p", statusId: "s", updatedAt: t(revision), text, kind: "risk" },
+      ],
+      decisions: [],
+    });
+    const quiet = (revision: number, history: ReturnType<typeof version>[]) =>
+      ({
+        ...state,
+        ...version(revision, "Update " + revision),
+        activity: [],
+        activeCount: 0,
+        readRevision: revision - 1,
+        history,
+      }) satisfies QuietThreadState;
+    const talk = [
+      { ...message("ask", "user", "d1"), createdAt: t(0) },
+      { ...message("answer", "assistant", "d1"), createdAt: t(1) },
+    ];
+    const before = quietTimeline(quiet(2, [version(1, "Update 1")]), talk, []);
+    const reply = { ...message("live", "assistant", "d2"), createdAt: t(3) };
+    const after = quietTimeline(
+      quiet(3, [version(1, "Update 1"), version(2, "Update 2")]),
+      [...talk, reply],
+      [],
+    );
+    const ids = (view: typeof before) => [
+      ...view.messages.map((m) => m.id as string),
+      ...view.work.map((w) => w.id),
+    ];
+    expect(ids(after).slice(0, 2)).toEqual(ids(before).slice(0, 2));
+    expect(after.work.slice(0, before.work.length).map((w) => [w.id, w.createdAt])).toEqual(
+      before.work.map((w) => [w.id, w.createdAt]),
+    );
+    const newest = before.work.at(-1)!.createdAt;
+    const added = after.work.slice(before.work.length);
+    expect(added.map((w) => w.id)).toEqual(["quiet:update:3"]);
+    expect(added.every((w) => w.createdAt > newest)).toBe(true);
+    expect(after.messages.at(-1)?.id).toBe("live");
+  });
+  it("shows running agents as one inline progress row with no work yet", () => {
+    const view = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 2 }, [], []);
+    const progress = view.work.filter((e) => e.quietReceipt?.active);
+    expect(progress.map((e) => [e.id, e.label, e.createdAt])).toEqual([
+      ["quiet:tail", "Coordinating 2 agents", at],
+    ]);
+    const idle = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 0 }, [], []);
+    expect(idle.work.some((e) => e.quietReceipt?.active)).toBe(false);
+  });
   it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
