@@ -1,26 +1,26 @@
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { expect, it } from "vite-plus/test";
+import { NodeServices } from "@effect/platform-node";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
 import { claudeAccountHistoryMode } from "./ClaudeAccountHistory.ts";
 
-it("requires a shared, resolvable projects directory for native resume", async () => {
-  const root = await mkdtemp(join(tmpdir(), "claude-plan-history-"));
-  try {
-    const first = join(root, "first");
-    const second = join(root, "second");
-    await mkdir(join(first, "projects"), { recursive: true });
-    await mkdir(second);
-    expect(await claudeAccountHistoryMode(first, second)).toBe("handover");
-    await mkdir(join(second, "projects"));
-    expect(await claudeAccountHistoryMode(first, second)).toBe("handover");
-    const alias = join(root, "alias");
-    await mkdir(alias);
-    await symlink(join(first, "projects"), join(alias, "projects"), "dir");
-    expect(await claudeAccountHistoryMode(first, alias)).toBe("nativeResume");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+it.effect("requires a shared, resolvable projects directory for native resume", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "claude-plan-history-" });
+    const first = path.join(root, "first");
+    const second = path.join(root, "second");
+    yield* fs.makeDirectory(path.join(first, "projects"), { recursive: true });
+    yield* fs.makeDirectory(second);
+    expect(yield* claudeAccountHistoryMode(first, second)).toBe("handover");
+    yield* fs.makeDirectory(path.join(second, "projects"));
+    expect(yield* claudeAccountHistoryMode(first, second)).toBe("handover");
+    const alias = path.join(root, "alias");
+    yield* fs.makeDirectory(alias);
+    yield* fs.symlink(path.join(first, "projects"), path.join(alias, "projects"));
+    expect(yield* claudeAccountHistoryMode(first, alias)).toBe("nativeResume");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

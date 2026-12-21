@@ -952,8 +952,10 @@ const make = Effect.gen(function* () {
           ).pipe(Effect.provideService(Path.Path, path));
           accountHandover =
             Boolean(previousAccountId && !previous) ||
-            (yield* Effect.promise(() => claudeAccountHistoryMode(previousHome, nextHome))) ===
-              "handover";
+            (yield* claudeAccountHistoryMode(previousHome, nextHome).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            )) === "handover";
         }
       }
     }
