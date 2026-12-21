@@ -36,7 +36,7 @@ import {
   toMcpElicitationResponse,
 } from "./CodexSessionRuntime.ts";
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
-const runtimeThreadId = ThreadId.make("t3-thread-1");
+const runtimeThreadId = ThreadId.make("cp-thread-1");
 
 /** The Project block as Codex receives it: its context parts, in key order. */
 function projectContext(params: {
@@ -340,7 +340,7 @@ describe("buildTurnStartParams", () => {
     );
   });
 
-  it.effect("adds the Project block registered for the T3 thread, not the Codex thread", () =>
+  it.effect("adds the Project block registered for the CP thread, not the Codex thread", () =>
     Effect.gen(function* () {
       const codexThreadId = ThreadId.make("provider-thread-1");
       setAssistantRuntime(runtimeThreadId, {
@@ -821,7 +821,7 @@ describe("Codex MCP elicitation approvals", () => {
 });
 
 describe("buildCodexDeveloperInstructions", () => {
-  it("keeps T3 context out of the mode prompt, which the model catalog can replace", () => {
+  it("keeps CP context out of the mode prompt, which the model catalog can replace", () => {
     for (const mode of ["default", "plan"] as const) {
       const instructions = buildCodexDeveloperInstructions(mode);
       NodeAssert.match(instructions, /^<collaboration_mode>[\s\S]*<\/collaboration_mode>$/);
@@ -872,7 +872,7 @@ describe("buildCodexAdditionalContext", () => {
   });
 });
 
-describe("T3 tool instructions", () => {
+describe("CP tool instructions", () => {
   const runtime = { model: "gpt-5.3-codex", reasoningEffort: "high" };
 
   it("prefers the product-native preview tools when they are attached", () => {

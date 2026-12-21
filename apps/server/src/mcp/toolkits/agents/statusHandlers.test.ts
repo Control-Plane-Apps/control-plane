@@ -121,7 +121,7 @@ const TestEngine = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-status-tools-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-status-tools-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 const TestLayer = TestHandlers.pipe(

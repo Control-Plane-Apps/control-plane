@@ -66,7 +66,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(RepositoryIdentityResolver.layer),
 );
 const Database = SqlitePersistenceMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-urgent-rotation-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-urgent-rotation-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

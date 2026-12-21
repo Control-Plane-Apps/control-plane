@@ -27,7 +27,7 @@ const makeProbeRuntime = Effect.gen(function* () {
     environment: process.env,
     childProcessSpawner,
     cwd: process.cwd(),
-    clientInfo: { name: "t3-grok-probe", version: "0.0.0" },
+    clientInfo: { name: "cp-grok-probe", version: "0.0.0" },
   });
 });
 
@@ -105,7 +105,7 @@ describe.runIf(process.env.T3_GROK_ACP_PROBE === "1")("Grok ACP CLI probe", () =
           childProcessSpawner,
           cwd,
           runtimeMode: "approval-required",
-          clientInfo: { name: "t3-grok-probe", version: "0.0.0" },
+          clientInfo: { name: "cp-grok-probe", version: "0.0.0" },
         });
         yield* runtime.start();
         const chunks: string[] = [];
@@ -119,11 +119,11 @@ describe.runIf(process.env.T3_GROK_ACP_PROBE === "1")("Grok ACP CLI probe", () =
           return Effect.void;
         }).pipe(Effect.forkChild);
         const result = yield* runtime.prompt({
-          prompt: [{ type: "text", text: "Reply exactly GROK_T3_OK. Do not use any tools." }],
+          prompt: [{ type: "text", text: "Reply exactly GROK_CP_OK. Do not use any tools." }],
         });
         yield* runtime.drainEvents;
         expect(result.stopReason).toBe("end_turn");
-        expect(chunks.join("")).toContain("GROK_T3_OK");
+        expect(chunks.join("")).toContain("GROK_CP_OK");
         yield* Fiber.interrupt(events);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

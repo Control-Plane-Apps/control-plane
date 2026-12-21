@@ -69,7 +69,7 @@ const BaseEngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(RepositoryIdentityResolver.layer),
 );
 const Database = SqlitePersistenceMemory.pipe(
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-size-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-linked-size-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 

@@ -44,7 +44,7 @@ const engineLayer = it.layer(
     Layer.provide(RepositoryIdentityResolver.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-projection-snapshot-agents-" }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-projection-snapshot-agents-" }),
     ),
     Layer.provideMerge(NodeServices.layer),
   ),

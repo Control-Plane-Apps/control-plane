@@ -13,7 +13,7 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-uninstall-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-uninstall-" });
       const versionsDir = path.join(root, "runtime/versions");
       const exe = path.join(versionsDir, "1.0.0/t3");
       const otherExe = path.join(root, "other/runtime/versions/1.0.0/t3");
@@ -42,7 +42,7 @@ it.layer(NodeServices.layer)("t3 uninstall schedule entry", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-uninstall-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-uninstall-" });
       const environmentIdPath = path.join(stateDir, "environment-id");
       const installed = new Set<string>();
       const probed: Array<string> = [];

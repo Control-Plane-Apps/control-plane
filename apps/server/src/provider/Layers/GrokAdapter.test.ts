@@ -90,7 +90,7 @@ async function readJsonLines(filePath: string) {
 }
 
 const grokAdapterTestLayer = ServerConfig.layerTest(process.cwd(), {
-  prefix: "t3code-grok-adapter-test-",
+  prefix: "cp-grok-adapter-test-",
 }).pipe(Layer.provideMerge(NodeServices.layer));
 
 const makeTestAdapter = (binaryPath: string, options?: Parameters<typeof makeGrokAdapter>[1]) =>
@@ -224,7 +224,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
         );
         const log = NodePath.join(workspace, "requests.ndjson");
         const wrapper = yield* Effect.promise(() =>
-          makeMockGrokWrapper({ T3_ACP_REQUEST_LOG_PATH: log }),
+          makeMockGrokWrapper({ CP_ACP_REQUEST_LOG_PATH: log }),
         );
         const adapter = yield* makeTestAdapter(wrapper);
         yield* useProjectRole(threadId, role);
@@ -266,8 +266,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
         const wrapperPath = yield* Effect.promise(() =>
           makeMockGrokWrapper({
             [taskType === "monitor"
-              ? "T3_ACP_EMIT_GROK_MONITOR_POST_TURN_POLL"
-              : "T3_ACP_EMIT_GROK_BACKGROUND_TASK_STARTED"]: "1",
+              ? "CP_ACP_EMIT_GROK_MONITOR_POST_TURN_POLL"
+              : "CP_ACP_EMIT_GROK_BACKGROUND_TASK_STARTED"]: "1",
           }),
         );
         const adapter = yield* makeTestAdapter(wrapperPath);
@@ -326,7 +326,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       );
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({ T3_ACP_REQUEST_LOG_PATH: requestLogPath }),
+        makeMockGrokWrapper({ CP_ACP_REQUEST_LOG_PATH: requestLogPath }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
       yield* adapter.startSession({
@@ -398,8 +398,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapper = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_CRASH_PROMPT: "1",
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_CRASH_PROMPT: "1",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapper);
@@ -524,7 +524,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
 
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EXIT_LOG_PATH: exitLogPath,
+          CP_ACP_EXIT_LOG_PATH: exitLogPath,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -549,7 +549,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-session-ready-after-prompt");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_TOOL_CALLS: "1",
+          CP_ACP_EMIT_TOOL_CALLS: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -658,8 +658,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-xai-prompt-complete-fallback");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
-          T3_ACP_EMIT_FOREIGN_SESSION_UPDATES: "1",
+          CP_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
+          CP_ACP_EMIT_FOREIGN_SESSION_UPDATES: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -793,7 +793,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-watchdog-silent-turn");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_PROMPT_FOREVER: "1",
+          CP_ACP_HANG_PROMPT_FOREVER: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
@@ -872,7 +872,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-watchdog-content-stall");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_CONTENT_THEN_HANG: "1",
+          CP_ACP_EMIT_CONTENT_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
@@ -945,7 +945,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-watchdog-plan-stall");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_PLAN_THEN_HANG: "1",
+          CP_ACP_EMIT_PLAN_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
@@ -1000,7 +1000,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-watchdog-active-tool");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_ACTIVE_TOOL_THEN_HANG: "1",
+          CP_ACP_EMIT_ACTIVE_TOOL_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
@@ -1075,7 +1075,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-send-turn-interrupt-after-prompt");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
+          CP_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1123,8 +1123,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-xai-prompt-complete-missing-stop-reason");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
-          T3_ACP_OMIT_XAI_PROMPT_COMPLETE_STOP_REASON: "1",
+          CP_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
+          CP_ACP_OMIT_XAI_PROMPT_COMPLETE_STOP_REASON: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1176,7 +1176,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-stop-after-full-silence");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
+          CP_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1255,8 +1255,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1337,8 +1337,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1427,8 +1427,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1517,7 +1517,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-interrupt-before-prompt-start");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
+          CP_ACP_HANG_FIRST_PROMPT_FOREVER: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1579,8 +1579,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-drop-late-cancelled-notifications");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_HANG_PROMPT_FOREVER: "1",
-          T3_ACP_EMIT_LATE_UPDATE_AFTER_CANCEL: "1",
+          CP_ACP_HANG_PROMPT_FOREVER: "1",
+          CP_ACP_EMIT_LATE_UPDATE_AFTER_CANCEL: "1",
         }),
       );
       const lateNativeUpdate = yield* Deferred.make<void>();
@@ -1662,7 +1662,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-stop-during-completion-drain");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
+          CP_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1800,7 +1800,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-prompt-failure-ready");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_FAIL_PROMPT: "1",
+          CP_ACP_FAIL_PROMPT: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1851,7 +1851,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-usage-limit-error");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_RATE_LIMIT_THEN_HANG: "1",
+          CP_ACP_EMIT_XAI_RATE_LIMIT_THEN_HANG: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -1910,7 +1910,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-load-replay-filter");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_LOAD_REPLAY: "1",
+          CP_ACP_EMIT_LOAD_REPLAY: "1",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -2015,9 +2015,9 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
-          T3_ACP_EMIT_TOOL_CALLS: "1",
-          T3_ACP_ALLOW_ONCE_OPTION_ID: "agent-defined-approval-id",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_EMIT_TOOL_CALLS: "1",
+          CP_ACP_ALLOW_ONCE_OPTION_ID: "agent-defined-approval-id",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -2063,7 +2063,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-xai-exit-plan-mode");
       const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({ T3_ACP_EMIT_XAI_EXIT_PLAN_MODE: "1" }),
+        makeMockGrokWrapper({ CP_ACP_EMIT_XAI_EXIT_PLAN_MODE: "1" }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
       const proposed =
@@ -2107,7 +2107,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-xai-plan-md-write");
       const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({ T3_ACP_EMIT_XAI_PLAN_MD_WRITE: "1" }),
+        makeMockGrokWrapper({ CP_ACP_EMIT_XAI_PLAN_MD_WRITE: "1" }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
       const proposed =
@@ -2153,10 +2153,10 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
-          T3_ACP_EMIT_TOOL_CALLS: "1",
-          T3_ACP_OMIT_ALLOW_ALWAYS: "1",
-          T3_ACP_PERMISSION_REQUEST_COUNT: "2",
+          CP_ACP_REQUEST_LOG_PATH: requestLogPath,
+          CP_ACP_EMIT_TOOL_CALLS: "1",
+          CP_ACP_OMIT_ALLOW_ALWAYS: "1",
+          CP_ACP_PERMISSION_REQUEST_COUNT: "2",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -2223,11 +2223,11 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       const threadId = ThreadId.make("grok-session-approval-scope");
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_TOOL_CALLS: "1",
-          T3_ACP_OMIT_ALLOW_ALWAYS: "1",
-          T3_ACP_PERMISSION_REQUEST_COUNT: "2",
-          T3_ACP_PERMISSION_TITLE: "Terminal",
-          T3_ACP_SECOND_PERMISSION_COMMAND: "rm server/package.json",
+          CP_ACP_EMIT_TOOL_CALLS: "1",
+          CP_ACP_OMIT_ALLOW_ALWAYS: "1",
+          CP_ACP_PERMISSION_REQUEST_COUNT: "2",
+          CP_ACP_PERMISSION_TITLE: "Terminal",
+          CP_ACP_SECOND_PERMISSION_COMMAND: "rm server/package.json",
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
@@ -2266,8 +2266,8 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
       );
       const wrapperPath = yield* Effect.promise(() =>
         makeMockGrokWrapper({
-          T3_ACP_EMIT_XAI_PLAN_MD_WRITE: "1",
-          T3_ACP_PLAN_ROOT: grokHome,
+          CP_ACP_EMIT_XAI_PLAN_MD_WRITE: "1",
+          CP_ACP_PLAN_ROOT: grokHome,
         }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
@@ -2304,7 +2304,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-xai-ask-user-question");
       const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({ T3_ACP_EMIT_XAI_ASK_USER_QUESTION: "1" }),
+        makeMockGrokWrapper({ CP_ACP_EMIT_XAI_ASK_USER_QUESTION: "1" }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath);
       const requested =
@@ -2366,7 +2366,7 @@ it.layer(grokAdapterTestLayer)("GrokAdapterLive", (it) => {
     Effect.gen(function* () {
       const threadId = ThreadId.make("grok-xai-ask-user-question");
       const wrapperPath = yield* Effect.promise(() =>
-        makeMockGrokWrapper({ T3_ACP_EMIT_XAI_ASK_USER_QUESTION_THEN_HANG: "1" }),
+        makeMockGrokWrapper({ CP_ACP_EMIT_XAI_ASK_USER_QUESTION_THEN_HANG: "1" }),
       );
       const adapter = yield* makeTestAdapter(wrapperPath, {
         turnInactivityTimeoutMs: 1_000,

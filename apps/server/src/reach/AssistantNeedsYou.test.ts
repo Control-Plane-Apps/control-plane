@@ -128,7 +128,7 @@ const TestLayer = ReachHostDependencies.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-host-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-host-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

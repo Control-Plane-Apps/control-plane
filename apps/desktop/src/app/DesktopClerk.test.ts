@@ -46,7 +46,7 @@ const encodeHomeMigrationRecord = Schema.encodeSync(Schema.fromJsonString(HomeMi
 
 const makeDesktopClerkLayer = (isDevelopment = true, events: string[] = []) => {
   const environment = DesktopEnvironment.DesktopEnvironment.of({
-    stateDir: "/tmp/t3-state",
+    stateDir: "/tmp/cp-state",
     isDevelopment,
     appDataDirectory: "/tmp/app-data",
     path: { join: (...parts: ReadonlyArray<string>) => parts.join("/") },
@@ -121,7 +121,7 @@ describe("DesktopClerk", () => {
       const fs = yield* FileSystem.FileSystem;
       // A moved home and profile make the resolvers read the most: symlink
       // checks, the move record, and both profile directories.
-      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clerk-home-" });
+      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-clerk-home-" });
       const appDataDirectory = `${homeDirectory}/Library/Application Support`;
       yield* fs.makeDirectory(`${homeDirectory}/.cplane/userdata`, { recursive: true });
       yield* fs.makeDirectory(`${appDataDirectory}/cplane`, { recursive: true });
@@ -187,12 +187,12 @@ describe("DesktopClerk", () => {
       const error = yield* Effect.scoped(Layer.build(makeDesktopClerkLayer())).pipe(Effect.flip);
 
       assert.instanceOf(error, DesktopClerk.DesktopClerkBridgeInitializationError);
-      assert.equal(error.stateDir, "/tmp/t3-state");
+      assert.equal(error.stateDir, "/tmp/cp-state");
       assert.equal(error.isDevelopment, true);
       assert.strictEqual(error.cause, cause);
       assert.equal(
         error.message,
-        'Failed to initialize the desktop Clerk bridge for state directory "/tmp/t3-state" (development: true).',
+        'Failed to initialize the desktop Clerk bridge for state directory "/tmp/cp-state" (development: true).',
       );
     });
   });
@@ -213,12 +213,12 @@ describe("DesktopClerk", () => {
       if (exit._tag === "Failure") {
         const error = Cause.squash(exit.cause);
         assert.instanceOf(error, DesktopClerk.DesktopClerkBridgeCleanupError);
-        assert.equal(error.stateDir, "/tmp/t3-state");
+        assert.equal(error.stateDir, "/tmp/cp-state");
         assert.equal(error.isDevelopment, false);
         assert.strictEqual(error.cause, cause);
         assert.equal(
           error.message,
-          'Failed to clean up the desktop Clerk bridge for state directory "/tmp/t3-state" (development: false).',
+          'Failed to clean up the desktop Clerk bridge for state directory "/tmp/cp-state" (development: false).',
         );
       }
     });
@@ -285,7 +285,7 @@ describe("DesktopClerk", () => {
 describe("DesktopClerk without T3 Connect", () => {
   const makeLayerWithoutBridge = (platform: NodeJS.Platform, events: string[] = []) => {
     const environment = DesktopEnvironment.DesktopEnvironment.of({
-      stateDir: "/tmp/t3-state",
+      stateDir: "/tmp/cp-state",
       isDevelopment: true,
       platform,
       appDataDirectory: "/tmp/app-data",

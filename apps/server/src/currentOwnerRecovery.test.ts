@@ -68,5 +68,5 @@ it.effect("restart selects the promoted coordinator's work only when given the c
     assert.strictEqual(stale.owner, original);
     assert.strictEqual(stale.decisionId, "allow-review");
     assert.deepStrictEqual(stale.receipts, []);
-  }).pipe(Effect.scoped, Effect.provide(makeScheduleEngineLayer("t3-owner-recovery-"))),
+  }).pipe(Effect.scoped, Effect.provide(makeScheduleEngineLayer("cp-owner-recovery-"))),
 );

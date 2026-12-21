@@ -41,7 +41,7 @@ const movedRecord = (state: "complete" | "rolled-back", from: string) =>
 /** A throwaway user home directory. Nothing here ever looks at the real one. */
 const makeUserHome = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-home-test-" });
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-home-test-" });
   const at = (...segments: ReadonlyArray<string>) => NodePath.join(home, ...segments);
   const mkdir = (...segments: ReadonlyArray<string>) =>
     fs.makeDirectory(at(...segments), { recursive: true });
