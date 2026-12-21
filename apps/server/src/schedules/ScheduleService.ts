@@ -37,7 +37,7 @@ export class ScheduleService extends Context.Service<
     /** A fire from the host's OS entry: every due slot runs. */
     readonly requestFire: (now: Date) => Effect.Effect<void, ScheduleUnavailableError>;
   }
->()("cp/schedules/ScheduleService") {}
+>()("t3/schedules/ScheduleService") {}
 
 const unavailableHost = (): ScheduleHostStatus => ({
   scheduler: "none",

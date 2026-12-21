@@ -120,7 +120,7 @@ export class ScheduleHostBackend extends Context.Service<
     readonly probe: (label: string) => Effect.Effect<ScheduleEntryState>;
     readonly remove: (label: string) => Effect.Effect<void>;
   }
->()("cp/schedules/ScheduleHost/ScheduleHostBackend") {}
+>()("t3/schedules/ScheduleHost/ScheduleHostBackend") {}
 
 export class ScheduleHost extends Context.Service<
   ScheduleHost,
@@ -131,7 +131,7 @@ export class ScheduleHost extends Context.Service<
     /** Resolves once every event committed so far has been handled. */
     readonly drain: Effect.Effect<void>;
   }
->()("cp/schedules/ScheduleHost") {}
+>()("t3/schedules/ScheduleHost") {}
 
 /**
  * `<appId>.schedules.<first 8 hex of sha256(environmentId)>`: stable across a

@@ -42,7 +42,7 @@ export class StorageCleanup extends Context.Service<
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
   }
->()("cp/storageCleanup") {}
+>()("t3/storageCleanup") {}
 
 const DAY_MS = 86_400_000;
 

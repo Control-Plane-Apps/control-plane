@@ -92,4 +92,4 @@ export interface ProjectionCheckpointRepositoryShape {
 export class ProjectionCheckpointRepository extends Context.Service<
   ProjectionCheckpointRepository,
   ProjectionCheckpointRepositoryShape
->()("cp/persistence/Services/ProjectionCheckpoints/ProjectionCheckpointRepository") {}
+>()("t3/persistence/Services/ProjectionCheckpoints/ProjectionCheckpointRepository") {}

@@ -257,12 +257,12 @@ it.layer(TestLayer, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           yield* workspace.writeFile({
             cwd,
             relativePath,
-            contents: JSON.stringify({ iconPath: relativePath }),
+            contents: `{"iconPath":"${relativePath}"}`,
           });
         }
         for (const relativePath of ["cp.json", "t3.json"]) {
           expect((yield* workspace.readFile({ cwd, relativePath })).contents).toBe(
-            JSON.stringify({ iconPath: relativePath }),
+            `{"iconPath":"${relativePath}"}`,
           );
         }
       }),

@@ -28,7 +28,7 @@ import { ServerConfig } from "../config.ts";
 export class HostResources extends Context.Service<
   HostResources,
   { readonly read: Effect.Effect<HostResourcesSnapshot> }
->()("cp/resourceTelemetry/HostResources") {}
+>()("t3/resourceTelemetry/HostResources") {}
 
 export interface DiskUsageSample {
   readonly diskTotalBytes: number | null;

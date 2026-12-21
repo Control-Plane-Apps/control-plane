@@ -142,4 +142,4 @@ export class SourceControlProvider extends Context.Service<
       readonly force?: boolean;
     }) => Effect.Effect<void, SourceControlProviderError>;
   }
->()("cp/sourceControl/SourceControlProvider") {}
+>()("t3/sourceControl/SourceControlProvider") {}

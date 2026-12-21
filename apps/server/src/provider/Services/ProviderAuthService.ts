@@ -61,4 +61,4 @@ export interface ProviderAuthServiceShape {
 export class ProviderAuthService extends Context.Service<
   ProviderAuthService,
   ProviderAuthServiceShape
->()("cp/provider/Services/ProviderAuthService") {}
+>()("t3/provider/Services/ProviderAuthService") {}

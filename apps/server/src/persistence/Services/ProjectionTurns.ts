@@ -189,4 +189,4 @@ export interface ProjectionTurnRepositoryShape {
 export class ProjectionTurnRepository extends Context.Service<
   ProjectionTurnRepository,
   ProjectionTurnRepositoryShape
->()("cp/persistence/Services/ProjectionTurns/ProjectionTurnRepository") {}
+>()("t3/persistence/Services/ProjectionTurns/ProjectionTurnRepository") {}

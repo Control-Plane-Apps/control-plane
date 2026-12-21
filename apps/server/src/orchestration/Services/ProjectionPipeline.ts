@@ -48,4 +48,4 @@ export interface OrchestrationProjectionPipelineShape {
 export class OrchestrationProjectionPipeline extends Context.Service<
   OrchestrationProjectionPipeline,
   OrchestrationProjectionPipelineShape
->()("cp/orchestration/Services/ProjectionPipeline/OrchestrationProjectionPipeline") {}
+>()("t3/orchestration/Services/ProjectionPipeline/OrchestrationProjectionPipeline") {}

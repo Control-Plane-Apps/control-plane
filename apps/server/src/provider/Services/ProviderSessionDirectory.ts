@@ -79,4 +79,4 @@ export interface ProviderSessionDirectoryShape {
 export class ProviderSessionDirectory extends Context.Service<
   ProviderSessionDirectory,
   ProviderSessionDirectoryShape
->()("cp/provider/Services/ProviderSessionDirectory") {}
+>()("t3/provider/Services/ProviderSessionDirectory") {}

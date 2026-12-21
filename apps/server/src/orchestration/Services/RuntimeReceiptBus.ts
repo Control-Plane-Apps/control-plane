@@ -62,5 +62,5 @@ export interface RuntimeReceiptBusShape {
 }
 
 export class RuntimeReceiptBus extends Context.Service<RuntimeReceiptBus, RuntimeReceiptBusShape>()(
-  "cp/orchestration/Services/RuntimeReceiptBus",
+  "t3/orchestration/Services/RuntimeReceiptBus",
 ) {}

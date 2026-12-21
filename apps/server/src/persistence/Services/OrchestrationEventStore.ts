@@ -109,4 +109,4 @@ export interface OrchestrationEventStoreShape {
 export class OrchestrationEventStore extends Context.Service<
   OrchestrationEventStore,
   OrchestrationEventStoreShape
->()("cp/persistence/Services/OrchestrationEventStore") {}
+>()("t3/persistence/Services/OrchestrationEventStore") {}

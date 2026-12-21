@@ -12,4 +12,4 @@ export interface ProviderSessionReaperShape {
 export class ProviderSessionReaper extends Context.Service<
   ProviderSessionReaper,
   ProviderSessionReaperShape
->()("cp/provider/Services/ProviderSessionReaper") {}
+>()("t3/provider/Services/ProviderSessionReaper") {}

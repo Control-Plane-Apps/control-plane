@@ -185,7 +185,7 @@ export const makeAdmission = Effect.gen(function* () {
 export class AgentAdmission extends Context.Service<
   AgentAdmission,
   Effect.Success<typeof makeAdmission>
->()("cp/agentMachines/admission/AgentAdmission") {}
+>()("t3/agentMachines/admission/AgentAdmission") {}
 export const admissionLayer = Layer.effect(AgentAdmission, makeAdmission);
 export const inspectAdmission = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(AgentAdmission);

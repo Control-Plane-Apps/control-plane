@@ -509,7 +509,7 @@ export class ExternalLauncher extends Context.Service<
      */
     readonly launchEditor: (input: LaunchEditorInput) => Effect.Effect<void, ExternalLauncherError>;
   }
->()("cp/process/externalLauncher") {}
+>()("t3/process/externalLauncher") {}
 
 // ==============================
 // Implementations

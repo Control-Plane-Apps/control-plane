@@ -95,5 +95,5 @@ export interface ProviderRegistryShape {
 }
 
 export class ProviderRegistry extends Context.Service<ProviderRegistry, ProviderRegistryShape>()(
-  "cp/provider/Services/ProviderRegistry",
+  "t3/provider/Services/ProviderRegistry",
 ) {}

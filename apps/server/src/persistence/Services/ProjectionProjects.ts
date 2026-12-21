@@ -94,4 +94,4 @@ export interface ProjectionProjectRepositoryShape {
 export class ProjectionProjectRepository extends Context.Service<
   ProjectionProjectRepository,
   ProjectionProjectRepositoryShape
->()("cp/persistence/Services/ProjectionProjects/ProjectionProjectRepository") {}
+>()("t3/persistence/Services/ProjectionProjects/ProjectionProjectRepository") {}

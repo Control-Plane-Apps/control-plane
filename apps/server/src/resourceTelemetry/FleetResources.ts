@@ -34,7 +34,7 @@ export interface FleetResourcesShape {
 }
 
 export class FleetResources extends Context.Service<FleetResources, FleetResourcesShape>()(
-  "cp/resourceTelemetry/FleetResources",
+  "t3/resourceTelemetry/FleetResources",
 ) {}
 
 /**

@@ -84,4 +84,4 @@ export interface ProviderInstanceRegistryShape {
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
   ProviderInstanceRegistryShape
->()("cp/provider/Services/ProviderInstanceRegistry") {}
+>()("t3/provider/Services/ProviderInstanceRegistry") {}
