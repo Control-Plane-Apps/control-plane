@@ -513,16 +513,12 @@ export function quietLine(
   return waiting ? result(itemText(waiting), "waiting", false, false, waiting) : null;
 }
 
-/** Source of Control Plane's own progress checks. They are routine, never an agent. */
-export const QUIET_NUDGE_SOURCE = "Control Plane";
-
 export function quietFold(events: readonly QuietActivity[]) {
   const reports = events.filter((e) => e.action === "Reported");
   const agents = new Set(
-    (reports.length
-      ? reports
-      : events.filter((e) => e.action === "Agent turn" && e.source !== QUIET_NUDGE_SOURCE)
-    ).map((e) => e.threadId ?? e.source),
+    (reports.length ? reports : events.filter((e) => e.action === "Agent turn")).map(
+      (e) => e.threadId ?? e.source,
+    ),
   );
   if (!agents.size) return "Coordinated work";
   const count = agents.size;

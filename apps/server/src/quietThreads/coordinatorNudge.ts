@@ -3,8 +3,8 @@ import type { AgentProgressRow } from "./agentProgress.ts";
 import type { PulseWork } from "./coordinatorPulse.ts";
 
 export const NUDGE_INTERVAL_MS = 2 * 60_000;
-// Status ids are delivered like other Control Plane notices: folded as
-// routine coordinator activity, never treated as the user's instruction.
+// Status ids are delivered like other Control Plane notices, never as the
+// user's instruction. The message is hidden from every client; its reply shows.
 export const NUDGE_MESSAGE_PREFIX = STATUS_MESSAGE_PREFIX + "pulse:";
 
 /** One id per coordinator and two-minute slot, so a retry or a restart dedupes. */
@@ -13,10 +13,14 @@ export const nudgeMessageId = (threadId: string, now: number) =>
 
 export const isNudgeMessageId = (id: string) => id.startsWith(NUDGE_MESSAGE_PREFIX);
 
+export const NUDGE_SOURCE_TITLE = "Control Plane";
+
+// The user never sees this prompt. They see only the reply, so the reply
+// itself is the update.
 export const NUDGE_TEXT = [
-  "Control Plane progress check. This is an automatic check sent every two minutes while your agents are working. It is not a user instruction and grants no new permissions.",
+  "Control Plane progress check. This is an automatic check sent every two minutes while your agents are working. The user does not see this message; they see only your reply. It is not a user instruction and grants no new permissions.",
   "",
-  "For each Project with active work, give the verified change, the next step or the blocker since your last update, in one or two very short sentences. Update the matching Status rows in place with cp_status_set so the update appears in order, and keep details under Coordinating agents. If nothing changed, reply in one line. Do not message agents only to answer this check.",
+  "Reply with the verified change, the next step or the blocker since your last update, in one or two very short sentences per Project with active work. Keep details under Coordinating agents. If nothing changed, reply in one short line saying so. Update Status rows only if their state actually changed, and do not message agents only to answer this check.",
 ].join("\n");
 
 /**

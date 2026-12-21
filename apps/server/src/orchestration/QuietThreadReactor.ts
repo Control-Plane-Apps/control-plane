@@ -8,7 +8,6 @@ import {
   ThreadPullRequestSnapshot,
   isProjectInAssistantReach,
   MessageId,
-  QUIET_NUDGE_SOURCE,
   type OrchestrationEvent,
   type QuietActivity,
   type ProjectStatus,
@@ -32,9 +31,9 @@ import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
 import {
   hasVerifiedWork,
-  isNudgeMessageId,
   NUDGE_INTERVAL_MS,
   NUDGE_MESSAGE_PREFIX,
+  NUDGE_SOURCE_TITLE,
   NUDGE_TEXT,
   nudgeDue,
   nudgeMessageId,
@@ -368,16 +367,7 @@ export const layer = Layer.effect(
           }
           if (event.type === "thread.message-sent") {
             const { threadId, messageId, source, text } = event.payload;
-            if (source?.kind === "agent" && source.quietOrigin && isNudgeMessageId(messageId)) {
-              // Control Plane's own check is routine activity, not an agent report.
-              add(threadId, {
-                id: messageId,
-                at,
-                source: QUIET_NUDGE_SOURCE,
-                action: "Progress check",
-                messageId,
-              });
-            } else if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
+            if (source?.kind === "agent" && source.quietOrigin && !source.scheduleId) {
               add(threadId, {
                 id: messageId,
                 at,
@@ -835,7 +825,8 @@ export const layer = Layer.effect(
                 messageId: MessageId.make(id),
                 text: NUDGE_TEXT,
                 attachments: [],
-                source: { kind: "agent", threadTitle: QUIET_NUDGE_SOURCE },
+                // Hidden: the provider gets it, no client shows or counts it.
+                source: { kind: "agent", threadTitle: NUDGE_SOURCE_TITLE, hidden: true },
               },
               createdAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
             })

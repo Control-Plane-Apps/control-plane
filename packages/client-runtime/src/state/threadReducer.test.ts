@@ -575,6 +575,29 @@ describe("applyThreadDetailEvent", () => {
       }
     });
 
+    it("never shows a hidden Control Plane prompt", () => {
+      const result = applyThreadDetailEvent(baseThread, {
+        ...baseEventFields,
+        sequence: 6,
+        occurredAt: "2026-04-01T06:00:00.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-1"),
+        type: "thread.message-sent",
+        payload: {
+          threadId: ThreadId.make("thread-1"),
+          messageId: MessageId.make("cp-status:pulse:thread-1:1"),
+          role: "user",
+          text: "Control Plane progress check.",
+          source: { kind: "agent", threadTitle: "Control Plane", hidden: true },
+          turnId: null,
+          streaming: false,
+          createdAt: "2026-04-01T06:00:00.000Z",
+          updatedAt: "2026-04-01T06:00:00.000Z",
+        },
+      });
+      expect(result.kind).toBe("unchanged");
+    });
+
     it("appends a new message", () => {
       const result = applyThreadDetailEvent(baseThread, {
         ...baseEventFields,

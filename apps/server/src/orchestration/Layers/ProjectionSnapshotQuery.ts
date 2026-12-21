@@ -1101,10 +1101,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     lower(json_extract(${payload}, '$.detail')) LIKE '%unknown pending codex user input request%'
   )`;
   // NULL for ordinary turns, false for an automated request steered by a user.
+  // A hidden progress check counts as routine too: no unread, no completion notice.
   const agentTurn = sql`CASE WHEN coordinator.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projection_thread_messages request
         WHERE request.thread_id = turns.thread_id AND request.message_id = turns.pending_message_id
           AND request.role = 'user' AND json_extract(request.source_json, '$.kind') = 'agent'
-          AND json_extract(request.source_json, '$.quietOrigin')=1
+          AND (json_extract(request.source_json, '$.quietOrigin')=1
+            OR json_extract(request.source_json, '$.hidden')=1)
           AND json_extract(request.source_json, '$.scheduleId') IS NULL)
       THEN NOT EXISTS (SELECT 1 FROM projection_thread_activities steer
         WHERE steer.thread_id=turns.thread_id AND steer.turn_id=turns.turn_id
