@@ -145,6 +145,6 @@ export const startLocalStallMeter: Effect.Effect<() => number, never, Scope.Scop
  * its lifetime; tests set it to simulate a slow home.
  */
 export const LocalStallMeter = Context.Reference<(() => number) | undefined>(
-  "t3/agentMachines/LocalStallMeter",
+  "cp/agentMachines/LocalStallMeter",
   { defaultValue: () => undefined },
 );

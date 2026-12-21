@@ -72,7 +72,7 @@ export interface MemoryLedgerShape {
 }
 
 export class MemoryLedger extends Context.Service<MemoryLedger, MemoryLedgerShape>()(
-  "t3/memory/MemoryLedger",
+  "cp/memory/MemoryLedger",
 ) {}
 
 const attempt = <A>(what: string, run: () => Promise<A>) =>
