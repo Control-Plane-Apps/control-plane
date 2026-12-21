@@ -6,6 +6,8 @@ import * as DateTime from "effect/DateTime";
 import * as NodeSqlite from "node:sqlite";
 import { afterEach, expect, it } from "vite-plus/test";
 import {
+  QUOTE_REPLY_EXCERPT_MAX_CHARS,
+  normalizeQuoteReplyText,
   clarificationDestinationMatches,
   quoteReplyText,
   type RemoteAgentRecord,
@@ -702,4 +704,24 @@ it("chooses the explicit workstream update over duplicate worker progress", () =
   expect(coordinatorPulse("c", 1, iso(now), [worker, status], [])?.item.text).toBe(
     "• Signed build ready.",
   );
+});
+
+it("keeps complete bullets within the quote limit and fits later short workstreams", () => {
+  const rows = Array.from({ length: 9 }, (_, index) => ({
+    id: String(index),
+    projectId: "p",
+    statusId: String(index),
+    kind: "in-progress",
+    text:
+      index === 8
+        ? "Review awaits approval."
+        : "Build " + index + " " + "x".repeat(240) + ". Check signatures next.",
+    updatedAt: iso(now),
+  }));
+  const pulse = coordinatorPulse("c", 1, iso(now), rows, []);
+  const text = pulse?.item.text ?? "";
+  expect(text.length).toBeLessThanOrEqual(QUOTE_REPLY_EXCERPT_MAX_CHARS);
+  expect(normalizeQuoteReplyText(text)).toBe(text);
+  expect(text.split("\n")).toEqual(rows.filter((_, i) => i !== 7).map((r) => "• " + r.text));
+  expect(pulse?.activity.result).toBe(text);
 });

@@ -1,4 +1,9 @@
-import type { QuietActivity, QuietSummaryItem, RemoteAgentRecord } from "@t3tools/contracts";
+import {
+  QUOTE_REPLY_EXCERPT_MAX_CHARS,
+  type QuietActivity,
+  type QuietSummaryItem,
+  type RemoteAgentRecord,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { linkedAgentRows, type AgentProgressRow } from "./agentProgress.ts";
 
@@ -218,6 +223,7 @@ export function coordinatorPulse(
   // outcome over a manager and worker both describing that same objective.
   const groups = new Map<string, QuietSummaryItem[]>();
   const lines = new Set<string>();
+  let remaining = QUOTE_REPLY_EXCERPT_MAX_CHARS;
   for (const row of rows) {
     const key = JSON.stringify([row.projectId, row.statusId]);
     const group = groups.get(key) ?? [];
@@ -235,7 +241,13 @@ export function coordinatorPulse(
     const sentences = summary.split(/(?<=[.!?])\s+/);
     const concise = sentences.length <= 2 ? summary : [sentences[0], sentences.at(-1)].join(" ");
     if (concise.length > 280) continue;
-    lines.add("• " + (/[.!?]$/.test(concise) ? concise : concise + "."));
+    // The Reply quote must round-trip exactly. Leave overflow in the
+    // source rows instead of cutting a workstream or its next step in half.
+    const line = "• " + (/[.!?]$/.test(concise) ? concise : concise + ".");
+    const length = line.length + (lines.size ? 1 : 0);
+    if (lines.has(line) || length > remaining) continue;
+    lines.add(line);
+    remaining -= length;
   }
   const lead = rows[0];
   if (!lead || !lines.size) return;
