@@ -237,6 +237,7 @@ import { quietOwner } from "@t3tools/contracts";
 import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
 import { useQuietClock, useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
+import { useQuietReadWhenSeen } from "./quiet/useQuietReadWhenSeen";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
 import {
   quietAutoDecision,
@@ -6028,38 +6029,15 @@ export default function ChatView(props: ChatViewProps) {
   // The caret's dot marks messages that arrived below while it was showing.
   const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
   const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
-  const unreadQuietUpdate = quiet && quiet.revision > quiet.readRevision;
-  // A coordinator update is read once its row is on screen: the thread is at
-  // its end, visible and focused. The Assistant's list marks itself read.
-  const quietRevision = quiet?.revision;
-  useEffect(() => {
-    if (
-      !unreadQuietUpdate ||
-      quietAssistant ||
-      scrollCaretVisible ||
-      threadSyncPhase !== null ||
-      quietRevision === undefined
-    )
-      return;
-    const read = () => {
-      if (document.visibilityState === "visible" && document.hasFocus())
-        markQuietRead(quietRevision);
-    };
-    read();
-    window.addEventListener("focus", read);
-    document.addEventListener("visibilitychange", read);
-    return () => {
-      window.removeEventListener("focus", read);
-      document.removeEventListener("visibilitychange", read);
-    };
-  }, [
-    unreadQuietUpdate,
-    quietAssistant,
-    scrollCaretVisible,
-    threadSyncPhase,
-    quietRevision,
-    markQuietRead,
-  ]);
+  const unreadQuietUpdate = !!quiet && quiet.revision > quiet.readRevision;
+  useQuietReadWhenSeen({
+    revision: quiet?.revision,
+    unread: unreadQuietUpdate,
+    assistant: quietAssistant,
+    scrolledUp: scrollCaretVisible,
+    syncing: threadSyncPhase !== null,
+    markRead: markQuietRead,
+  });
   const visibleTimelineMessageCount = visibleTimelineMessages.length;
   useEffect(() => {
     const baseline = scrollCaretBaselineRef.current;
