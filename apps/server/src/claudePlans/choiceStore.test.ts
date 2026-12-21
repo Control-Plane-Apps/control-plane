@@ -1,8 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { expect, it } from "vitest";
+import { NodeServices } from "@effect/platform-node";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
 import { ClaudeAccountProbeCache } from "./accountProbeCache.ts";
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
@@ -34,11 +34,13 @@ it("undo compares the revision and changing Projects preserves the Assistant", (
   }
 });
 
-it("keeps the previous account until sign-in and fences old deliveries across restart", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "claude-plans-"));
-  const path = join(folder, "choices.sqlite");
-  let peer = new ClaudePlanChoiceStore(path);
-  try {
+it.effect("keeps the previous account until sign-in and fences old deliveries across restart", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.makeTempDirectoryScoped({ prefix: "claude-plans-" });
+    const path = (yield* Path.Path).join(folder, "choices.sqlite");
+    let peer = new ClaudePlanChoiceStore(path);
+    yield* Effect.addFinalizer(() => Effect.sync(() => peer.close()));
     peer.receive("home", "claudeAgent", "projects", 2, "old", "local-old");
     expect(peer.receive("home", "claudeAgent", "projects", 5, "new", null)).toBe("needsSignIn");
     peer.close();
@@ -48,11 +50,8 @@ it("keeps the previous account until sign-in and fences old deliveries across re
     expect(peer.receive("home", "claudeAgent", "projects", 5, "new", "local-new")).toBe("switched");
     expect(peer.get("home", "claudeAgent", "projects").accountId).toBe("local-new");
     expect(peer.get("home", "claudeAgent", "assistant").revision).toBe(0);
-  } finally {
-    peer.close();
-    await rm(folder, { recursive: true, force: true });
-  }
-});
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it("keeps last-revision offline and older-peer receipts separate", () => {
   const owner = new ClaudePlanChoiceStore(":memory:");

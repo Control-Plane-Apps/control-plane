@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
-import { expect, it } from "vitest";
+import { expect, it } from "vite-plus/test";
 
 import { ClaudePlanChoiceStore } from "./choiceStore.ts";
 import { reconcileClaudePlans } from "./reconcile.ts";
