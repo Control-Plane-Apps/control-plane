@@ -24,10 +24,10 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import { projectAgents, readPlacements } from "../quietThreads/coordinatorPulse.ts";
-import { deployProgress } from "../quietThreads/deployProgress.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -45,6 +45,47 @@ const decodePlan = Schema.decodeUnknownOption(
     }),
   ),
 );
+
+// Threads and linked pull requests in one coordinator's reach, settled ones
+// included so merged work still counts toward its deploy.
+function loadProgress(
+  sql: SqlClient.SqlClient,
+  coordinator: string,
+  linkedManagers: readonly RemoteAgentRecord[],
+) {
+  return Effect.gen(function* () {
+    const managers = encodeJson(linkedManagers.map((r) => r.threadId));
+    const threads = (yield* sql<{
+      threadId: string;
+      creator: string | null;
+      title: string;
+      settled: number;
+    }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
+      (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
+    FROM projection_threads t
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+    AND (t.thread_id=${coordinator} OR t.created_by_thread_id=${coordinator}
+      OR t.created_by_thread_id IN (SELECT value FROM json_each(${managers}))
+      OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
+        WHERE created_by_thread_id=${coordinator} AND archived_at IS NULL AND deleted_at IS NULL))`).map(
+      (t) => ({ ...t, settled: !!t.settled }),
+    );
+    const ids = encodeJson(threads.map((t) => t.threadId));
+    const pullRequests = (yield* sql<{
+      threadId: string;
+      url: string;
+      number: number;
+      snapshot: string | null;
+    }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
+    FROM projection_thread_pull_requests
+    WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${ids}))
+    ORDER BY linked_at`).map((pr) => ({
+      ...pr,
+      snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
+    }));
+    return { threads, pullRequests };
+  });
+}
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -383,44 +424,6 @@ export const layer = Layer.effect(
           ...row,
           plan: plan ? Option.getOrNull(Option.map(decodePlan(plan), (p) => p.plan)) : null,
         }));
-        const phases = new Map(local.map((row) => [row.threadId, row]));
-        // Threads and linked pull requests in each coordinator's reach,
-        // settled ones included so merged work still counts toward its deploy.
-        const progressThreads = coordinatorIds.length
-          ? (yield* sql<{
-              threadId: string;
-              creator: string | null;
-              title: string;
-              settled: number;
-            }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
-          (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
-        FROM projection_threads t
-        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND (t.thread_id IN (SELECT value FROM json_each(${roots}))
-          OR t.created_by_thread_id IN (SELECT value FROM json_each(${roots}))
-          OR t.created_by_thread_id IN (SELECT value FROM json_each(${linkedManagers}))
-          OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
-            WHERE created_by_thread_id IN (SELECT value FROM json_each(${roots}))
-              AND archived_at IS NULL AND deleted_at IS NULL))`).map((t) => ({
-              ...t,
-              settled: !!t.settled,
-            }))
-          : [];
-        const progressIds = encodeJson(progressThreads.map((t) => t.threadId));
-        const progressPullRequests = progressThreads.length
-          ? (yield* sql<{
-              threadId: string;
-              url: string;
-              number: number;
-              snapshot: string | null;
-            }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
-        FROM projection_thread_pull_requests
-        WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${progressIds}))
-        ORDER BY linked_at`).map((pr) => ({
-              ...pr,
-              snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
-            }))
-          : [];
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -440,9 +443,12 @@ export const layer = Layer.effect(
             : (deployProgress({
                 coordinator: threadId,
                 projectId: p.id,
-                threads: progressThreads,
-                phases,
-                pullRequests: progressPullRequests,
+                ...(yield* loadProgress(
+                  sql,
+                  threadId,
+                  linkedRecords.filter((r) => r.creatorThreadId === threadId && r.state === "open"),
+                )),
+                phases: new Map(local.map((row) => [row.threadId, row])),
                 records: linkedRecords,
                 verified,
                 self: { version: self.serverVersion, label: self.label },
