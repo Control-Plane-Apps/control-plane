@@ -79,7 +79,7 @@ export class TaskSyncService extends Context.Service<
     /** Emits after a sync applied pulled records or first heard the week start. */
     readonly applied: Stream.Stream<void>;
   }
->()("t3/taskSync/TaskSyncService") {}
+>()("cp/taskSync/TaskSyncService") {}
 
 /** Same account on two servers, same key; the address itself never leaves this server. */
 export function taskSyncAccountKey(email: string): string {

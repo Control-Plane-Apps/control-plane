@@ -54,7 +54,7 @@ function escapeXmlText(value: string): string {
 export const launchAgentPath = (path: Path.Path, homeDir: string, label: string) =>
   path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`);
 
-/** Where launchd appends the fire's output. `~/Library/Logs` outlives any T3 home. */
+/** Where launchd appends the fire's output. `~/Library/Logs` outlives any Control Plane home. */
 export const launchAgentLogPath = (path: Path.Path, homeDir: string, label: string) =>
   path.join(homeDir, "Library", "Logs", `${label}.log`);
 

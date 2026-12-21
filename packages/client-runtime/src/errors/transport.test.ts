@@ -30,7 +30,10 @@ describe("isTransportConnectionErrorMessage", () => {
     expect(isTransportConnectionErrorMessage("ClientProtocolError: socket closed")).toBe(true);
   });
 
-  it("returns true for the T3 server WebSocket message", () => {
+  it("hides current and legacy server WebSocket failures", () => {
+    expect(
+      sanitizeThreadErrorMessage("Unable to connect to the Control Plane server WebSocket."),
+    ).toBeNull();
     expect(isTransportConnectionErrorMessage("Unable to connect to the T3 server WebSocket.")).toBe(
       true,
     );

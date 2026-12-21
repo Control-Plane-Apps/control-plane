@@ -128,7 +128,7 @@ export class PushNotifier extends Context.Service<
     /** Waits for queued sends. Tests use this. */
     readonly drain: Effect.Effect<void>;
   }
->()("t3/push/PushNotifier") {}
+>()("cp/push/PushNotifier") {}
 
 /** The open question a Status record asks the user, if it should be (re)sent. */
 export function questionToSend(

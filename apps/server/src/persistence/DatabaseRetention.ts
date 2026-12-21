@@ -416,7 +416,7 @@ export interface DatabaseRetentionShape {
 }
 
 export class DatabaseRetention extends Context.Service<DatabaseRetention, DatabaseRetentionShape>()(
-  "t3/persistence/DatabaseRetention",
+  "cp/persistence/DatabaseRetention",
 ) {}
 
 export function emptyDeletedRows() {

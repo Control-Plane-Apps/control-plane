@@ -69,7 +69,7 @@ export interface RemoteAgentStoreShape {
 }
 
 export class RemoteAgentStore extends Context.Service<RemoteAgentStore, RemoteAgentStoreShape>()(
-  "t3/agentMachines/RemoteAgentStore",
+  "cp/agentMachines/RemoteAgentStore",
 ) {}
 
 const isRemoteAgentStoreError = Schema.is(RemoteAgentStoreError);

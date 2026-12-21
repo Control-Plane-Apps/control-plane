@@ -77,7 +77,7 @@ export function normalizeCompactToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
 }
 
-const T3_MCP_TOOL_LABELS: Record<
+const CP_MCP_TOOL_LABELS: Record<
   string,
   readonly [action: string, running: string, completed: string, detail: string]
 > = {
@@ -272,16 +272,16 @@ const ROUTINE_COORDINATION_TOOLS = new Set([
   "t3_thread_interrupt",
 ]);
 
-function resolveT3McpToolPresentation(
+function resolveControlPlaneMcpToolPresentation(
   value: string | undefined,
   status: string | undefined,
   data?: unknown,
 ): WorkEntryToolPresentation | null {
   if (!value) return null;
   const name = normalizeCompactToolLabel(value).replace(CONTROL_PLANE_TOOL_PREFIX, "");
-  if (!Object.hasOwn(T3_MCP_TOOL_LABELS, name)) return null;
+  if (!Object.hasOwn(CP_MCP_TOOL_LABELS, name)) return null;
 
-  const [action, running, completed, detail] = T3_MCP_TOOL_LABELS[name]!;
+  const [action, running, completed, detail] = CP_MCP_TOOL_LABELS[name]!;
   const verb =
     status === "inProgress"
       ? running
@@ -377,16 +377,16 @@ export function resolveWorkEntryToolPresentation(
       "tool" in data &&
       typeof data.tool === "string"
     ) {
-      return resolveT3McpToolPresentation(`${data.server}.${data.tool}`, status, data);
+      return resolveControlPlaneMcpToolPresentation(`${data.server}.${data.tool}`, status, data);
     }
     if ("toolName" in data && typeof data.toolName === "string") {
-      return resolveT3McpToolPresentation(data.toolName, status, data);
+      return resolveControlPlaneMcpToolPresentation(data.toolName, status, data);
     }
   }
 
   return (
-    resolveT3McpToolPresentation(entry.toolTitle, status, data) ??
-    resolveT3McpToolPresentation(entry.label, status, data)
+    resolveControlPlaneMcpToolPresentation(entry.toolTitle, status, data) ??
+    resolveControlPlaneMcpToolPresentation(entry.label, status, data)
   );
 }
 

@@ -65,6 +65,6 @@ export function hasZoneMismatch(zone: HostTimeZone): boolean {
 
 /** Tests replace the reader to pin a zone. */
 export const HostTimeZoneSource = Context.Reference<() => HostTimeZone>(
-  "t3/schedules/hostZone/HostTimeZoneSource",
+  "cp/schedules/hostZone/HostTimeZoneSource",
   { defaultValue: () => () => resolveHostTimeZone() },
 );

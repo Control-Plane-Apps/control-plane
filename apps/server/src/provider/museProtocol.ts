@@ -177,7 +177,7 @@ export const MuseDelta = Schema.Struct({
   field: Schema.optional(Schema.String),
 });
 
-/** The T3 decision for one native Muse choice, or none when T3 has no equivalent. */
+/** The Control Plane decision for one native Muse choice, or none when Control Plane has no equivalent. */
 export function museApprovalDecision(
   choice: Pick<MuseApproval["availableChoices"][number], "decision" | "scope">,
 ): ProviderApprovalDecision | undefined {

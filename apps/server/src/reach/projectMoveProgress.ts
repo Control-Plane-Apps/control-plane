@@ -53,7 +53,7 @@ export const makeMoveProgress = Effect.fnUntraced(function* (
 });
 
 export class MoveReporter extends Context.Reference<(progress: CoordinatorMoveProgress) => void>(
-  "t3/ProjectMoveReporter", { defaultValue: () => () => {} },
+  "cp/ProjectMoveReporter", { defaultValue: () => () => {} },
 ) {}
 
 // Short, read-only status requests can rejoin an in-flight check after a socket

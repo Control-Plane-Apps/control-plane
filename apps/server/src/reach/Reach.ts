@@ -139,7 +139,7 @@ export const unlinkedReach: ReachShape = {
 };
 
 /** A reference, so code and tests that never link a machine need not provide it. */
-export const Reach = Context.Reference<ReachShape>("t3/reach/Reach", {
+export const Reach = Context.Reference<ReachShape>("cp/reach/Reach", {
   defaultValue: () => unlinkedReach,
 });
 

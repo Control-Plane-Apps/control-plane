@@ -92,7 +92,7 @@ export class StatusDeadlineReactor extends Context.Service<
     /** Waits for queued sweeps. */
     readonly drain: Effect.Effect<void>;
   }
->()("t3/orchestration/StatusDeadlineReactor") {}
+>()("cp/orchestration/StatusDeadlineReactor") {}
 
 export interface DueDeadline {
   readonly receiptProjectId: string;

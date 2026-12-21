@@ -68,7 +68,7 @@ export interface ReachBridgeShape {
 }
 
 /** A reference whose default tracks nothing, for code and tests that never link a machine. */
-export const ReachBridge = Context.Reference<ReachBridgeShape>("t3/reach/ReachBridge", {
+export const ReachBridge = Context.Reference<ReachBridgeShape>("cp/reach/ReachBridge", {
   defaultValue: () => ({
     track: () => Effect.void,
     dropFor: () => Effect.void,

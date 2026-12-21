@@ -42,7 +42,7 @@ export type Offer = {
  * Smoothed ranking readings. On Linux `cpuBusy` is the CPU busy share and
  * `ioSome` the I/O wait percent from /proc/stat; on a Mac `cpuBusy` is the 5
  * minute load average per core. `headroomGiB` is smoothed spare memory,
- * `diskFreeGiB` free space under the T3 home. Each field may be missing; a
+ * `diskFreeGiB` free space under the Control Plane home. Each field may be missing; a
  * missing field counts as neutral.
  */
 export type OfferLoad = {
@@ -73,12 +73,12 @@ const decodeCreationMetadata = Schema.decodeUnknownEffect(
 /** Tests replace the load reading. */
 export const OfferLoadReader = Context.Reference<
   ((platform: NodeJS.Platform) => Promise<OfferLoad>) | undefined
->("t3/agentMachines/OfferLoadReader", { defaultValue: () => undefined });
+>("cp/agentMachines/OfferLoadReader", { defaultValue: () => undefined });
 
 /** Tests replace the host reading. */
 export const HostMemoryReader = Context.Reference<
   ((platform: NodeJS.Platform) => Promise<HostMemory>) | undefined
->("t3/agentMachines/HostMemoryReader", { defaultValue: () => undefined });
+>("cp/agentMachines/HostMemoryReader", { defaultValue: () => undefined });
 
 export const makeAdmission = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -185,7 +185,7 @@ export const makeAdmission = Effect.gen(function* () {
 export class AgentAdmission extends Context.Service<
   AgentAdmission,
   Effect.Success<typeof makeAdmission>
->()("t3/agentMachines/admission/AgentAdmission") {}
+>()("cp/agentMachines/admission/AgentAdmission") {}
 export const admissionLayer = Layer.effect(AgentAdmission, makeAdmission);
 export const inspectAdmission = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(AgentAdmission);

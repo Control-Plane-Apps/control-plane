@@ -35,7 +35,7 @@ export function buildRuntimeInstructions(runtime: {
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
-  /** The T3 thread; its stored Project role block, if any, is appended. */
+  /** The Control Plane thread; its stored Project role block, if any, is appended. */
   readonly threadId?: ThreadId | undefined;
   /** Overrides the harness default: the full block, or the short pointer to its files. */
   readonly projectForm?: "inline" | "pointer" | undefined;

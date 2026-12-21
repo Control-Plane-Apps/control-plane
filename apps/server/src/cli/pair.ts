@@ -1,5 +1,5 @@
 /**
- * `t3 pair` - mint a pairing token for an already-running server and print it
+ * `cplane pair` - mint a pairing token for an already-running server and print it
  * as a QR code, without restarting anything.
  *
  * Discovery reads the `server-runtime.json` a live server persists next to its
@@ -200,14 +200,14 @@ const formatPairOutput = (input: {
   ].join("\n");
 
 /**
- * Three outcomes, because they drive different decisions: a T3 descriptor
+ * Three outcomes, because they drive different decisions: a Control Plane descriptor
  * (pair with it), nothing answering (safe to configure Tailscale Serve), or
- * something answering that is not a T3 server (do NOT overwrite its mapping).
+ * something answering that is not a Control Plane server (do NOT overwrite its mapping).
  */
 type EnvironmentProbeResult =
   | { readonly _tag: "descriptor"; readonly descriptor: ExecutionEnvironmentDescriptor }
   | { readonly _tag: "unreachable" }
-  | { readonly _tag: "not-a-t3-server" };
+  | { readonly _tag: "not-a-control-plane-server" };
 
 const probeEnvironmentDescriptor = (
   baseUrl: string,
@@ -222,7 +222,7 @@ const probeEnvironmentDescriptor = (
     );
     // Bad-gateway family means a proxy (Tailscale Serve) answered for a
     // backend that is gone — a stale mapping, not a live occupant. Treating
-    // it as unreachable lets `t3 pair --tailscale` repair its own mapping
+    // it as unreachable lets `cplane pair --tailscale` repair its own mapping
     // after the server's port changed.
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       return { _tag: "unreachable" } as const;
@@ -231,7 +231,7 @@ const probeEnvironmentDescriptor = (
     // some other service.
     const descriptor = yield* HttpClientResponse.filterStatusOk(response).pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-      Effect.mapError(() => ({ _tag: "not-a-t3-server" }) as const),
+      Effect.mapError(() => ({ _tag: "not-a-control-plane-server" }) as const),
     );
     return { _tag: "descriptor", descriptor } as const;
   }).pipe(Effect.catch((outcome) => Effect.succeed(outcome)));
@@ -250,7 +250,7 @@ const discoverPairTarget = Effect.fn("pair.discoverPairTarget")(function* (
   const hasExplicitBaseDir = explicitBaseDir !== undefined && explicitBaseDir.trim().length > 0;
   if (!hasExplicitBaseDir) {
     // Same precedence as dev-runner: inside a linked worktree its own home
-    // outranks the shared one, so `t3 pair` in a worktree pairs with the dev
+    // outranks the shared one, so `cplane pair` in a worktree pairs with the dev
     // server under test rather than the daily-driver install.
     const worktreeHome = yield* resolveWorktreeT3Home(process.cwd());
     if (worktreeHome !== undefined) {
@@ -382,8 +382,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
     });
 
     // Only an unreachable port, or a mapping already fronting this exact
-    // environment, is safe to (re)configure. Any other responder — T3 or not
-    // — must not have its mapping silently replaced.
+    // environment, is safe to configure. Preserve all other mappings.
     const existing = yield* probeEnvironmentDescriptor(baseUrl);
     if (existing._tag === "descriptor") {
       if (existing.descriptor.environmentId !== input.target.descriptor.environmentId) {
@@ -398,7 +397,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
         return { baseUrl, notes };
       }
     }
-    if (existing._tag === "not-a-t3-server") {
+    if (existing._tag === "not-a-control-plane-server") {
       return yield* new ServePortOccupiedError({ servePort: input.servePort });
     }
 
@@ -447,13 +446,13 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
             // A link another machine redeems under Agent machines: read and operate only, renewable.
             scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
             subject: UNTAGGED_LINK_SUBJECT,
-            label: Option.getOrElse(input.label, () => "Machine link (t3 pair)"),
+            label: Option.getOrElse(input.label, () => "Machine link (cplane pair)"),
             ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
           }
         : {
             scopes: AuthStandardClientScopes,
             subject: "one-time-token",
-            label: Option.getOrElse(input.label, () => "t3 pair"),
+            label: Option.getOrElse(input.label, () => "cplane pair"),
             ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
           },
     );

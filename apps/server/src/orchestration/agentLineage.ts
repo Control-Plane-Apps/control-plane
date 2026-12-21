@@ -69,7 +69,7 @@ export const makeAgentLineage = Effect.gen(function* () {
 });
 
 export class AgentLineage extends Context.Service<AgentLineage, AgentLineageShape>()(
-  "t3/orchestration/agentLineage",
+  "cp/orchestration/agentLineage",
 ) {
   static readonly layer = Layer.effect(AgentLineage, makeAgentLineage);
 }
