@@ -1,3 +1,4 @@
+import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - NodeHttpServer.layer takes `NodeHttp.createServer` as arg
 import * as NodeHttp from "node:http";
 
@@ -18,8 +19,10 @@ const resolveMockUpdateServerConfig = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* Config.all({
-    port: Config.Port("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.withDefault(3000)),
-    root: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_ROOT").pipe(
+    port: runtimeConfig("DESKTOP_MOCK_UPDATE_SERVER_PORT", Config.Port).pipe(
+      Config.withDefault(3000),
+    ),
+    root: runtimeConfig("DESKTOP_MOCK_UPDATE_SERVER_ROOT", Config.String).pipe(
       Config.withDefault("../release-mock"),
     ),
   });

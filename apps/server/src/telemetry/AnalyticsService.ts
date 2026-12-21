@@ -6,6 +6,7 @@
  *
  * @module AnalyticsService
  */
+import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import type { ClientOs } from "@t3tools/contracts";
 import * as Config from "effect/Config";
@@ -36,9 +37,11 @@ const TelemetryEnvConfig = Config.all({
   posthogHost: Config.String("T3CODE_POSTHOG_HOST").pipe(
     Config.withDefault("https://us.i.posthog.com"),
   ),
-  enabled: Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.withDefault(true)),
-  flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
-  maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
+  enabled: runtimeConfig("TELEMETRY_ENABLED", Config.Boolean).pipe(Config.withDefault(true)),
+  flushBatchSize: runtimeConfig("TELEMETRY_FLUSH_BATCH_SIZE", Config.Number).pipe(
+    Config.withDefault(20),
+  ),
+  maxBufferedEvents: runtimeConfig("TELEMETRY_MAX_BUFFERED_EVENTS", Config.Number).pipe(
     Config.withDefault(1_000),
   ),
   wslDistroName: Config.String("WSL_DISTRO_NAME").pipe(Config.option),

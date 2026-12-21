@@ -359,6 +359,7 @@ request();
           path,
           path.join(runtime, "versions", "2.0.0"),
           `
+if (process.env.CP_SERVICE_LAUNCHER_CONTEXT !== process.env.T3_SERVICE_LAUNCHER_CONTEXT) process.exit(3);
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 process.on("message", message => { if (message.type === "committed") process.exit(0); });
 process.send({type:"prepared",updateId:context.update.id});

@@ -1,3 +1,4 @@
+import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
 import {
   connectLoopbackRedirectUri,
   CONNECT_OAUTH_SCOPES,
@@ -86,9 +87,13 @@ export function resolveRelayClientTracingConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
   fallback = buildTimeRelayClientTracing,
 ) {
-  const tracesUrl = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() || fallback.tracesUrl;
+  const tracesUrl =
+    (env.CP_RELAY_CLIENT_OTLP_TRACES_URL ?? env.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL)?.trim() ||
+    fallback.tracesUrl;
   const tracesDataset =
-    env.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() || fallback.tracesDataset;
+    (
+      env.CP_RELAY_CLIENT_OTLP_TRACES_DATASET ?? env.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET
+    )?.trim() || fallback.tracesDataset;
   const tracesToken = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() || fallback.tracesToken;
   const normalizedTracesUrl = normalizeSecureUrl(tracesUrl);
   return normalizedTracesUrl && tracesDataset && tracesToken
@@ -97,8 +102,8 @@ export function resolveRelayClientTracingConfig(
 }
 
 export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
-  const runtimeConfig = Config.NonEmptyString("T3CODE_RELAY_URL");
-  return (fallback ? runtimeConfig.pipe(Config.withDefault(fallback)) : runtimeConfig).pipe(
+  const configured = runtimeConfig("RELAY_URL", Config.NonEmptyString);
+  return (fallback ? configured.pipe(Config.withDefault(fallback)) : configured).pipe(
     Config.mapEffect(validateRelayUrl),
   );
 }
@@ -110,10 +115,10 @@ export const relayUrlConfig = makeRelayUrlConfig();
  * machines. Overridable so staging/nightly builds can point their CLIs at a
  * matching hosted deployment.
  */
-export const hostedAppUrlConfig = makePublicValueConfig(
-  "T3CODE_HOSTED_APP_URL",
-  DEFAULT_HOSTED_APP_URL,
-).pipe(Config.mapEffect(validateHostedAppUrl));
+export const hostedAppUrlConfig = runtimeConfig("HOSTED_APP_URL", Config.NonEmptyString).pipe(
+  Config.withDefault(DEFAULT_HOSTED_APP_URL),
+  Config.mapEffect((value) => validateHostedAppUrl(value.trim())),
+);
 
 function validateHostedAppUrl(value: string) {
   try {
@@ -144,8 +149,8 @@ function validateHostedAppUrl(value: string) {
 }
 
 function makePublicValueConfig(name: string, fallback: string) {
-  const runtimeConfig = Config.NonEmptyString(name);
-  return (fallback ? runtimeConfig.pipe(Config.withDefault(fallback)) : runtimeConfig).pipe(
+  const configured = Config.NonEmptyString(name);
+  return (fallback ? configured.pipe(Config.withDefault(fallback)) : configured).pipe(
     Config.map((value) => value.trim()),
   );
 }
@@ -214,7 +219,8 @@ export const cloudCliOAuthConfig = makeCloudCliOAuthConfig();
 
 export const hasCloudPublicConfig = Boolean(
   T3_CONNECT_ENABLED &&
-  (normalizeSecureRelayUrl(process.env.T3CODE_RELAY_URL ?? "") ?? buildTimeRelayUrl) &&
+  (normalizeSecureRelayUrl(process.env.CP_RELAY_URL ?? process.env.T3CODE_RELAY_URL ?? "") ??
+    buildTimeRelayUrl) &&
   (process.env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() || buildTimeClerkPublishableKey) &&
   (process.env.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || buildTimeClerkCliOAuthClientId),
 );

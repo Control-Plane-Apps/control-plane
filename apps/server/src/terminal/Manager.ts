@@ -6,6 +6,7 @@
  *
  * @module TerminalManager
  */
+import { isRuntimeEnvName } from "@t3tools/shared/runtimeEnv";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   acquireProjectWriter,
@@ -1280,7 +1281,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
 
 function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
-  if (normalizedKey.startsWith("T3CODE_")) {
+  if (normalizedKey.startsWith("T3CODE_") || isRuntimeEnvName(normalizedKey)) {
     return true;
   }
   if (normalizedKey.startsWith("VITE_")) {

@@ -106,19 +106,32 @@ function shellSingleQuote(value) {
 }
 
 export function makeDevelopmentEnvironmentScript(environment) {
+  // A live override under either name outranks the captured fallback.
+  const runtimeLines = [
+    "PORT",
+    "DESKTOP_STATIC_RENDERER",
+    "COMMIT_HASH",
+    "OTLP_TRACES_URL",
+    "OTLP_EXPORT_INTERVAL_MS",
+    "OTLP_PROTOCOL",
+  ].flatMap((key) => {
+    const name = `CP_${key}`;
+    const legacy = `T3CODE_${key}`;
+    const value = environment[name] ?? environment[legacy];
+    if (typeof value !== "string") return [];
+    return [
+      `export ${name}=\${${name}-\${${legacy}-${shellSingleQuote(value)}}}`,
+      `export ${legacy}="$${name}"`,
+    ];
+  });
   const envEntries = [
     ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
-    ["T3CODE_PORT", environment.T3CODE_PORT],
     ["T3CODE_HOME", environment.T3CODE_HOME],
-    ["T3CODE_DESKTOP_STATIC_RENDERER", environment.T3CODE_DESKTOP_STATIC_RENDERER],
-    ["T3CODE_COMMIT_HASH", environment.T3CODE_COMMIT_HASH],
-    ["T3CODE_OTLP_TRACES_URL", environment.T3CODE_OTLP_TRACES_URL],
-    ["T3CODE_OTLP_EXPORT_INTERVAL_MS", environment.T3CODE_OTLP_EXPORT_INTERVAL_MS],
     ["T3CODE_OTLP_HEADERS", environment.T3CODE_OTLP_HEADERS],
-    ["T3CODE_OTLP_PROTOCOL", environment.T3CODE_OTLP_PROTOCOL],
     ["T3CODE_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
   return [
+    ...runtimeLines,
     ...envEntries.map(
       ([name, value]) =>
         `if [ -z "\${${name}:-}" ]; then export ${name}=${shellSingleQuote(value)}; fi`,

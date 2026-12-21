@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { legacyRuntimeEnv, runtimeChildPatch } from "@t3tools/shared/runtimeEnv";
+import { runtimeConfig } from "@t3tools/shared/runtimeConfig";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
@@ -203,29 +205,11 @@ export const DevRunnerError = Schema.Union([
 export type DevRunnerError = typeof DevRunnerError.Type;
 export const isDevRunnerError = Schema.is(DevRunnerError);
 
-const optionalStringConfig = (name: string): Config.Config<string | undefined> =>
-  Config.String(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalBooleanConfig = (name: string): Config.Config<boolean | undefined> =>
-  Config.Boolean(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalPortConfig = (name: string): Config.Config<number | undefined> =>
-  Config.Port(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
-const optionalIntegerConfig = (name: string): Config.Config<number | undefined> =>
-  Config.Int(name).pipe(
-    Config.option,
-    Config.map((value) => Option.getOrUndefined(value)),
-  );
+const optionalRuntimeConfig = <A>(config: Config.Config<A>) =>
+  config.pipe(Config.option, Config.map(Option.getOrUndefined));
 const OffsetConfig = Config.all({
-  portOffset: optionalIntegerConfig("T3CODE_PORT_OFFSET"),
-  devInstance: optionalStringConfig("T3CODE_DEV_INSTANCE"),
+  portOffset: optionalRuntimeConfig(runtimeConfig("PORT_OFFSET", Config.Int)),
+  devInstance: optionalRuntimeConfig(runtimeConfig("DEV_INSTANCE", Config.String)),
 });
 
 export function resolveOffset(config: {
@@ -317,7 +301,7 @@ export function createDevRunnerEnv({
     const isDesktopMode = mode === "dev:desktop";
 
     const output: NodeJS.ProcessEnv = {
-      ...baseEnv,
+      ...legacyRuntimeEnv(baseEnv),
       PORT: String(webPort),
       VITE_DEV_SERVER_URL:
         devUrl?.toString() ??
@@ -339,6 +323,8 @@ export function createDevRunnerEnv({
     // agent working inside T3 Code), these leak through and the child server
     // fails startup with "The service launcher started a different t3 version"
     // (serviceLauncherClient.ts resolveStartup).
+    delete output.CP_SERVICE_LAUNCHER_CONTEXT;
+    delete output.CP_BOOT_SERVICE_UNIT;
     delete output.T3_SERVICE_LAUNCHER_CONTEXT;
     delete output.T3_BOOT_SERVICE_UNIT;
     // Dev renders the schedule entry to disk and never installs it with the
@@ -442,7 +428,7 @@ export function createDevRunnerEnv({
       delete output.T3CODE_DESKTOP_WS_URL;
     }
 
-    return output;
+    return { ...output, ...runtimeChildPatch(output) };
   });
 }
 
@@ -840,7 +826,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
           // The app is reached from the tailnet origin. Vite already allows
           // *.ts.net hosts; the backend needs the origin for credentialed
           // requests that bypass the proxy (desktop renderer, direct calls).
-          env.T3CODE_DEV_ALLOWED_ORIGINS = [
+          env.CP_DEV_ALLOWED_ORIGINS = env.T3CODE_DEV_ALLOWED_ORIGINS = [
             env.T3CODE_DEV_ALLOWED_ORIGINS,
             new URL(shared.url).origin,
           ]
@@ -858,7 +844,7 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
           // a few chunk requests. Only defaulted, so T3CODE_BUNDLED_DEV=0
           // still opts a --share run back out.
           if (env.T3CODE_BUNDLED_DEV === undefined) {
-            env.T3CODE_BUNDLED_DEV = "1";
+            env.CP_BUNDLED_DEV = env.T3CODE_BUNDLED_DEV = "1";
           }
           yield* Effect.logInfo(`[dev-runner] shared on tailnet: ${shared.url}`);
         }
@@ -937,21 +923,23 @@ const devRunnerCli = Command.make("dev-runner", {
     Flag.withDescription(
       "Auto-bootstrap toggle (equivalent to T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD).",
     ),
-    Flag.withFallbackConfig(optionalBooleanConfig("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD")),
+    Flag.withFallbackConfig(
+      optionalRuntimeConfig(runtimeConfig("AUTO_BOOTSTRAP_PROJECT_FROM_CWD", Config.Boolean)),
+    ),
   ),
   logWebSocketEvents: Flag.Boolean("log-websocket-events").pipe(
     Flag.withDescription("WebSocket event logging toggle (equivalent to T3CODE_LOG_WS_EVENTS)."),
     Flag.withAlias("log-ws-events"),
-    Flag.withFallbackConfig(optionalBooleanConfig("T3CODE_LOG_WS_EVENTS")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("LOG_WS_EVENTS", Config.Boolean))),
   ),
   host: Flag.String("host").pipe(
     Flag.withDescription("Server host/interface override (forwards to T3CODE_HOST)."),
-    Flag.withFallbackConfig(optionalStringConfig("T3CODE_HOST")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("HOST", Config.String))),
   ),
   port: Flag.Int("port").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
     Flag.withDescription("Server port override (forwards to T3CODE_PORT)."),
-    Flag.withFallbackConfig(optionalPortConfig("T3CODE_PORT")),
+    Flag.withFallbackConfig(optionalRuntimeConfig(runtimeConfig("PORT", Config.Port))),
   ),
   devUrl: Flag.String("dev-url").pipe(
     Flag.withSchema(Schema.URLFromString),

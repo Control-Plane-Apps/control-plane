@@ -471,7 +471,11 @@ export interface LaunchCheckInput {
  * logs a warning and allows the launch.
  */
 export const launchCheck = (input: LaunchCheckInput): Effect.Effect<LaunchDecision> => {
-  if (input.env.T3CODE_AGENT_LAUNCH_CHECK?.trim().toLowerCase() === "off")
+  if (
+    (input.env.CP_AGENT_LAUNCH_CHECK ?? input.env.T3CODE_AGENT_LAUNCH_CHECK)
+      ?.trim()
+      .toLowerCase() === "off"
+  )
     return Effect.succeed({ ok: true });
   return Effect.tryPromise(input.read).pipe(
     Effect.timeout("2 seconds"),
