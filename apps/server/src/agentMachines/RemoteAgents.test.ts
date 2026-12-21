@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { formatPeerMessage } from "../orchestration/agentPeers.ts";
 import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
@@ -3288,6 +3289,11 @@ describe("user decision delivery", () => {
   for (const scenario of [
     "current",
     "ack lost",
+    "ack after replacement",
+    "prepared before crash",
+    "unconfirmed dispatch",
+    "dependent after dispatch",
+    "repeated peer answer",
     "forged",
     "stale",
     "scope",
@@ -3361,12 +3367,43 @@ describe("user decision delivery", () => {
           VALUES ('coordinator','running','turn',${TEST_NOW})`;
           yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
           VALUES ('coordinator','turn','answer','running',${TEST_NOW},'[]')`;
+          const asPeer = scenario === "repeated peer answer";
+          const text = asPeer
+            ? formatPeerMessage({
+                senderThreadId: sender.id,
+                senderTitle: sender.title,
+                senderIsCoordinator: true,
+                resultReturns: true,
+                message: "Approved",
+              })
+            : "Approved";
           const send = remote.send(record, {
-            text: "Approved",
+            text,
+            peer: asPeer,
             sender,
             replyTo: sender.id,
             runtimeMode: "approval-required",
           });
+          if (asPeer) {
+            const get = store.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
+            // Keep the agent busy through three identical answers to different questions.
+            peer.threads.set(view.id, { ...view, hasPendingUserInput: true });
+            for (const id of ["answer", "second", "third"]) {
+              yield* sql`UPDATE projection_thread_messages SET message_id=${id} WHERE thread_id='coordinator'`;
+              yield* sql`UPDATE projection_turns SET pending_message_id=${id} WHERE turn_id='turn'`;
+              yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].decision.answerMessageId',${id})`;
+              expect((yield* send).duplicate).not.toBe(true);
+              expect((yield* send).duplicate).toBe(true);
+              const queued = yield* get;
+              expect(queued.queuedSends[0]?.decision?.answer).toBe(id);
+              if (id !== "third")
+                yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].decision.answerMessageId','other')`;
+              yield* remote.startQueued(queued, view);
+              if (id !== "third") expect((yield* get).peerReceipts).toHaveLength(0);
+            }
+            expect(peer.commands).toHaveLength(1);
+            return;
+          }
           yield* send;
           const get = store.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
           const queued = yield* get;
@@ -3385,16 +3422,54 @@ describe("user decision delivery", () => {
             ...(scenario === "hold" ? { waitId: "manual" } : {}),
             ...(scenario === "scope" ? { assignment: { ...saved.assignment!, version: 2 } } : {}),
           });
-          if (scenario === "ack lost") {
+          if (
+            scenario === "prepared before crash" ||
+            scenario === "unconfirmed dispatch" ||
+            scenario === "dependent after dispatch"
+          ) {
+            const head = {
+              ...saved.queuedSends[0]!,
+              baselineTurnId: null,
+              ...(scenario === "prepared before crash" ? { decisionPrepared: true as const } : {}),
+            };
+            const pending = decodeRemoteAgent({
+              ...saved,
+              queuedSends: [
+                head,
+                ...(scenario === "dependent after dispatch"
+                  ? [{ ...peers[0]!, sender }, ...peers.slice(1)]
+                  : peers),
+              ],
+            });
+            yield* store.put(pending);
+            yield* remote.startQueued(pending, view);
+            yield* remote.startQueued(yield* get, view);
+            if (scenario === "dependent after dispatch") expect(peer.commands).toHaveLength(0);
+            else
+              expect(peer.commands).toMatchObject([
+                {
+                  message: {
+                    messageId:
+                      scenario === "prepared before crash" ? head.messageId : peers[0]!.messageId,
+                  },
+                },
+              ]);
+            return;
+          }
+          if (scenario === "ack lost" || scenario === "ack after replacement") {
             const first = saved.queuedSends[0]!;
             const pending = {
               ...saved,
               queuedSends: [{ ...first, baselineTurnId: null }, ...peers],
             };
-            yield* store.put(pending);
-            yield* remote.startQueued(pending, view);
-            expect(peer.commands).toHaveLength(0);
-            expect((yield* get).queuedSends).toHaveLength(36);
+            yield* store.put(
+              scenario === "ack lost"
+                ? pending
+                : {
+                    ...pending,
+                    assignment: { ...record.assignment!, version: 2, requestId: "newer" },
+                  },
+            );
             evidence.push({
               requestId: MessageId.make(first.messageId),
               turnId: TurnId.make("adopted"),
@@ -3416,6 +3491,15 @@ describe("user decision delivery", () => {
             });
             yield* remote.startQueued(pending, view);
             expect(peer.commands).toHaveLength(0);
+            if (scenario === "ack after replacement") {
+              expect(yield* get).toMatchObject({
+                inFlight: null,
+                assignment: { version: 2, requestId: "newer" },
+                reconciledDecisions: [first.messageId],
+                queuedSends: peers,
+              });
+              return;
+            }
             expect(yield* get).toMatchObject({
               inFlight: { messageId: first.messageId },
               assignment: { requestId: first.messageId },

@@ -40,6 +40,7 @@ export const RemoteAgentRequest = Schema.Struct({
 export type RemoteAgentRequest = typeof RemoteAgentRequest.Type;
 
 export const RemoteAgentQueuedSend = Schema.Struct({
+  decisionPrepared: Schema.optionalKey(Schema.Literal(true)),
   decision: Schema.optionalKey(
     Schema.Struct({
       machine: Schema.String,
@@ -87,6 +88,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
 export type RemoteAgentQueuedSend = typeof RemoteAgentQueuedSend.Type;
 
 export const RemoteAgentRecord = Schema.Struct({
+  reconciledDecisions: Schema.optionalKey(Schema.Array(Schema.String)),
   deliveredDecision: Schema.optionalKey(Schema.String),
   assignment: Schema.optionalKey(
     Schema.Struct({

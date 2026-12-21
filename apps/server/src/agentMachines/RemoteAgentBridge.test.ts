@@ -1255,9 +1255,17 @@ describe("RemoteAgentBridge delivery", () => {
         Effect.gen(function* () {
           const bridge = yield* RemoteAgentBridge;
           const store = yield* RemoteAgentStore;
-          yield* seed(h, {}, { latestTurn: completedTurn() }, unverifiedMessages);
+          yield* seed(
+            h,
+            { assignment: { requestId: request().messageId, action: "work", since: TEST_NOW } },
+            { latestTurn: completedTurn() },
+            unverifiedMessages,
+          );
           yield* waitOutUnverified(bridge);
-          expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
+          const record = Option.getOrThrow(yield* store.get("remote-1"));
+          expect(record.assignment?.requestId).toBe(request().messageId);
+          expect(record.assignment?.outcome).toBeUndefined();
+          expect(record).toMatchObject({
             inFlight: null,
             lastPhase: "completed",
           });

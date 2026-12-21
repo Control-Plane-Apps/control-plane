@@ -456,6 +456,7 @@ export const markRunningProviderSessionsForContinuation = Effect.gen(function* (
 const clearContinuationMarkers = (
   directory: ProviderSessionDirectory.ProviderSessionDirectory["Service"],
   threadIds: ReadonlyArray<ThreadId>,
+  expected?: string,
 ) =>
   Effect.forEach(
     threadIds,
@@ -465,14 +466,16 @@ const clearContinuationMarkers = (
           Option.match({
             onNone: () => Effect.void,
             onSome: (binding) =>
-              directory.upsert({
-                ...binding,
-                runtimePayload: {
-                  ...readRuntimePayload(binding.runtimePayload),
-                  [SERVER_UPDATE_CONTINUATION_KEY]: null,
-                  continueAfterServerUpdatePrepared: null,
-                },
-              }),
+              expected && readServerUpdateContinuationTurnId(binding.runtimePayload) !== expected
+                ? Effect.void
+                : directory.upsert({
+                    ...binding,
+                    runtimePayload: {
+                      ...readRuntimePayload(binding.runtimePayload),
+                      [SERVER_UPDATE_CONTINUATION_KEY]: null,
+                      continueAfterServerUpdatePrepared: null,
+                    },
+                  }),
           }),
         ),
       ),
@@ -486,6 +489,7 @@ const clearProviderSessionContinuationMarkers = (threadIds: ReadonlyArray<Thread
   }).pipe(Effect.mapError(toServerUpdateThreadContinuationError));
 
 export const reconcileProviderSessions = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
   const crypto = yield* Crypto.Crypto;
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
   const orchestrationEngine = yield* OrchestrationEngine.OrchestrationEngineService;
@@ -658,6 +662,23 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       thread.archivedAt === null &&
       thread.deletedAt === null
     ) {
+      const previous = session.activeTurnId ?? continuationTurnId;
+      if (!previous) continue;
+      const [prior] = yield* sql<{ resumed: string | null }>`SELECT l.resumed_turn AS resumed
+        FROM provider_restart_attempts a LEFT JOIN provider_restart_lineage l
+          USING(thread_id,thread_created_at,previous_turn)
+        WHERE a.thread_id=${thread.id} AND a.thread_created_at=${thread.createdAt} AND a.previous_turn=${previous}`;
+      if (prior) {
+        // A provider call cannot share our transaction. Only an exact
+        // receipt permits cleanup. An unresolved attempt must never replay.
+        if (prior.resumed && continuationMarked)
+          yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(Effect.ignore);
+        else if (!prior.resumed)
+          yield* Effect.logWarning("Unconfirmed provider restart, withholding replay", {
+            threadId: thread.id,
+          });
+        continue;
+      }
       const prepared = yield* Effect.gen(function* () {
         yield* directory.upsert({
           ...binding.value,
@@ -707,6 +728,25 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               });
             }
             const capabilities = yield* providerService.getCapabilities(providerInstanceId);
+            const live = Option.getOrUndefined(yield* directory.getBinding(thread.id));
+            if (
+              !live ||
+              live.status !== "starting" ||
+              live.providerInstanceId !== providerInstanceId ||
+              readServerUpdateContinuationTurnId(live.runtimePayload) !== previous ||
+              readRuntimePayload(live.runtimePayload).continueAfterServerUpdatePrepared !== true
+            )
+              return false;
+            const [claim] = yield* sql`INSERT INTO provider_restart_attempts
+              (thread_id,thread_created_at,previous_turn)
+              SELECT ${thread.id},${thread.createdAt},${previous}
+              WHERE NOT EXISTS (SELECT 1 FROM projection_thread_sessions
+                WHERE thread_id=${thread.id} AND (status IN ('stopped','interrupted','error') OR active_turn_id IS NOT NULL))
+              AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${thread.id}
+                AND (created_at<>${thread.createdAt} OR archived_at IS NOT NULL OR deleted_at IS NOT NULL
+                  OR pending_approval_count>0 OR pending_user_input_count>0))
+              ON CONFLICT DO NOTHING RETURNING previous_turn`;
+            if (!claim) return false;
             const resumed = yield* providerService.sendTurn({
               threadId: thread.id,
               ...(capabilities.promptlessTurnContinuation === true
@@ -714,26 +754,22 @@ export const reconcileProviderSessions = Effect.gen(function* () {
                 : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
               interactionMode: thread.interactionMode,
             });
-            const previous = session.activeTurnId ?? continuationTurnId;
-            if (previous && resumed.threadId === thread.id && resumed.turnId !== previous) {
-              // A failed receipt must never cause another provider send.
-              const database = yield* Effect.serviceOption(SqlClient.SqlClient);
-              if (Option.isSome(database)) {
-                const sql = database.value;
-                yield* sql`INSERT INTO provider_restart_lineage
-                  (thread_id, thread_created_at, previous_turn, resumed_turn)
-                  VALUES (${thread.id}, ${thread.createdAt}, ${previous}, ${resumed.turnId})`.pipe(
-                  Effect.catch(() =>
-                    Effect.logWarning("Could not record restart lineage", { threadId: thread.id }),
-                  ),
-                );
-              }
-            }
+            if (resumed.threadId !== thread.id || resumed.turnId === previous) return false;
+            return yield* sql`INSERT INTO provider_restart_lineage
+              (thread_id,thread_created_at,previous_turn,resumed_turn)
+              VALUES (${thread.id},${thread.createdAt},${previous},${resumed.turnId})`.pipe(
+              Effect.as(true),
+              Effect.catch(() =>
+                Effect.logWarning("Could not record restart lineage", { threadId: thread.id }).pipe(
+                  Effect.as(false),
+                ),
+              ),
+            );
           });
           const continuationExit = yield* Effect.exit(continuation);
           if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
-            if (Exit.isSuccess(continuationExit)) {
-              yield* clearContinuationMarkers(directory, [thread.id]).pipe(
+            if (Exit.isSuccess(continuationExit) && continuationExit.value) {
+              yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
                 Effect.uninterruptible,
                 Effect.catchCause((cause) =>
                   Effect.logWarning("failed to clear completed provider session continuation", {
