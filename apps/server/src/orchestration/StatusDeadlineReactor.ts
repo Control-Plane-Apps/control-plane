@@ -45,6 +45,7 @@ import {
   statusStallMinutesOf,
   statusStallOf,
   type ThreadId,
+  isStatusAgentLive,
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -62,6 +63,7 @@ import * as Stream from "effect/Stream";
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import { statusDecisionNudgeAt } from "./statusFreshness.ts";
+import { localManagerChildren, remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
@@ -247,19 +249,14 @@ export function stalledStatuses(
     const agents = linked.map(shellOf);
     // Count verified children of linked managers in the same Project. Only
     // open ones count; settled or lost children never revive a row.
-    const childIds = new Set<string>();
+    const childIds = new Set(remoteManagerChildIds(linked, entry.status.remoteAgents));
     for (const managerId of linked) {
-      for (const remote of entry.status.remoteAgents ?? []) {
-        if (remote.createdByThreadId === managerId && remote.state === "open") {
-          childIds.add(remote.threadId);
-        }
-      }
       for (const id of children.get(managerId) ?? []) childIds.add(id);
     }
     const childShells = [...childIds]
       .filter((id) => !linked.includes(id))
       .map(shellOf)
-      .filter((shell) => shell !== null);
+      .filter(isStatusAgentLive);
     const counted = childShells.length ? [...agents, ...childShells] : agents;
     // Bridge observations have no local thread event. Recheck even an already nudged stall.
     if (entry.status.remoteAgents?.length) later(nowMs + 60_000);
@@ -463,20 +460,10 @@ export const make = Effect.gen(function* () {
       }
     }
     // Local children of linked managers, so an idle manager with running
-    // workers is not marked Stalled. Deleted and archived children never count.
-    const children = new Map<string, string[]>();
-    if (ids.size > 0) {
-      const rows = yield* sql<{ thread_id: string; created_by_thread_id: string }>`
-        SELECT thread_id, created_by_thread_id FROM projection_threads
-        WHERE deleted_at IS NULL AND archived_at IS NULL
-          AND created_by_thread_id IN ${sql.in([...ids])}
-      `.pipe(Effect.catch(() => Effect.succeed([])));
-      for (const row of rows) {
-        const list = children.get(row.created_by_thread_id) ?? [];
-        list.push(row.thread_id);
-        children.set(row.created_by_thread_id, list);
-        if (!placed.has(row.thread_id)) ids.add(row.thread_id as ThreadId);
-      }
+    // workers is not marked Stalled.
+    const children = yield* localManagerChildren(sql, [...ids]);
+    for (const list of children.values()) {
+      for (const id of list) if (!placed.has(id)) ids.add(id as ThreadId);
     }
     const shells = new Map<string, OrchestrationThreadShell | null>();
     yield* Effect.forEach(
