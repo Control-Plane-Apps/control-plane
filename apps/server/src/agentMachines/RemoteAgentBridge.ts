@@ -1361,10 +1361,43 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           }
         }
         yield* remote.startQueued(record, thread, snapshot.success).pipe(
+          Effect.tapError((error) =>
+            Effect.gen(function* () {
+              const prefix = "cp-remote-send:" + record.threadId + ":instruction-";
+              if (!error.turnRefused || !next.messageId.startsWith(prefix)) return;
+              // A receiver refusal proves no adoption. Persist the release before
+              // removing the queue barrier. A transport failure keeps both intact.
+              const claim = next.messageId.slice(prefix.length);
+              const id = "cp-instruction-refused:" + claim;
+              const createdAt = yield* nowIso;
+              yield* engine.dispatch({
+                type: "thread.activity.append",
+                commandId: CommandId.make(id),
+                threadId: ThreadId.make(next.replyTo),
+                createdAt,
+                activity: {
+                  id: EventId.make(id),
+                  kind: "agent-instruction.refused",
+                  tone: "error",
+                  summary: "Linked instruction refused before delivery",
+                  payload: { claim, detail: error.detail },
+                  turnId: null,
+                  createdAt,
+                },
+              });
+              yield* update(record, (latest) =>
+                samePlacement(latest, record) &&
+                !latest.inFlight &&
+                latest.queuedSends[0]?.messageId === next.messageId
+                  ? { ...latest, queuedSends: latest.queuedSends.slice(1) }
+                  : latest,
+              );
+            }),
+          ),
           Effect.catch((error) =>
             Effect.logWarning("queued send to a remote agent was not started", {
               agentThreadId: record.threadId,
-              detail: error.detail,
+              detail: "detail" in error ? error.detail : error.message,
             }),
           ),
         );

@@ -1,3 +1,4 @@
+import { instructionBlock } from "../coordinatorInstruction.ts";
 import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
@@ -1012,6 +1013,27 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 command.type === "thread.message.user.append"
               ) {
                 const id = command.message.messageId;
+                const prefix = "cp-managed-send:instruction-";
+                const heldPrefix = "cp-send:" + command.threadId + ":managed-v2:" + prefix;
+                const held = command.type === "thread.turn.start" && id.startsWith(heldPrefix);
+                if (held || command.commandId.startsWith(prefix)) {
+                  const source = command.message.source;
+                  const reason = yield* instructionBlock(
+                    sql,
+                    held ? id.slice(heldPrefix.length) : command.commandId.slice(prefix.length),
+                    source?.kind === "agent" ? (source.threadId ?? "") : "",
+                    command.threadId,
+                    held,
+                  );
+                  if (reason) {
+                    staleResultBatch = true;
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: reason + " Nothing was sent.",
+                    });
+                  }
+                }
+
                 const [prior] = yield* sql<{ text: string; message_id: string }>`
                   SELECT message_id, text FROM projection_thread_messages
                   WHERE message_id IN (${id}, ${"clarification:" + id})

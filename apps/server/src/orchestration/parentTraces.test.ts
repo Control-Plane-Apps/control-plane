@@ -60,6 +60,7 @@ import {
   agentContinuationId,
   agentCreateIds,
   agentPushId,
+  assignmentAnswer,
   resumeAssignment,
 } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
@@ -667,6 +668,10 @@ for (const tool of ["cp_thread_send", "cp_agent_message", "mismatch"]) {
         const messages = yield* f.userMessages(manager);
         assert.lengthOf(messages, 2);
         assert.include(messages[1]!.text, answer);
+        if (tool === "cp_thread_send") {
+          const next = yield* f.send(COORDINATOR, manager, "Review the next item");
+          expect(next.at(-1)?.result).toMatchObject({ queued: true });
+        }
       }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 }
@@ -1360,3 +1365,526 @@ it.effect(
       yield* f.check("accepted");
     }).pipe(Effect.provide(recoveryLayer)),
 );
+
+it.effect(
+  "queues distinct coordinator instructions after another agent reports and bounds retries",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const other = ThreadId.make("other");
+      yield* f.createThread(other, "Other", { createdBy: COORDINATOR });
+      yield* f.startTurn(
+        COORDINATOR,
+        MessageId.make(agentPushId(other, "report")),
+        {
+          kind: "agent",
+          threadId: other,
+          replyPath: [COORDINATOR, f.manager, COORDINATOR, other],
+        },
+        agentPushId(other, "report"),
+      );
+      const turn = TurnId.make("automatic");
+      yield* f.beginTurn(COORDINATOR, turn);
+      const send = (i: number) => f.send(COORDINATOR, f.manager, "Instruction " + i);
+      const raced = yield* Effect.all([Effect.exit(send(0)), Effect.exit(send(0))], {
+        concurrency: 2,
+      });
+      assert.lengthOf(
+        raced.filter((result) => result._tag === "Success"),
+        1,
+      );
+      yield* send(0).pipe(Effect.flip);
+      yield* Effect.all([send(1), send(2)], { concurrency: 2 });
+      for (let i = 3; i < 32; i++) yield* send(i);
+      assert.lengthOf(yield* f.userMessages(f.manager), 32);
+      assert.include((yield* send(32).pipe(Effect.flip)).message, "32");
+      yield* f.send(COORDINATOR, other, "Independent");
+      yield* f.endTurn(COORDINATOR, turn, "Done");
+      yield* f.startTurn(
+        COORDINATOR,
+        MessageId.make(agentPushId(f.manager, "report")),
+        {
+          kind: "agent",
+          threadId: f.manager,
+          replyPath: [COORDINATOR, f.manager],
+        },
+        agentPushId(f.manager, "report"),
+      );
+      const report = TurnId.make("another-report");
+      yield* f.beginTurn(COORDINATOR, report);
+      assert.include((yield* send(33).pipe(Effect.flip)).message, "32");
+      yield* f.endTurn(COORDINATOR, report, "Reviewed");
+      yield* f.startTurn(COORDINATOR, MessageId.make("human-reset"));
+      yield* f.beginTurn(COORDINATOR, TurnId.make("reset"));
+      yield* send(0);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const version of ["no evidence", "no peer limits", "139 and 140"] as const) {
+  it.effect(
+    `routes instructions without peer budget to a linked manager (peer: ${version})`,
+    () => {
+      let checks = 0;
+      let refuseFinalCheck = false;
+      const hasEvidence = version !== "no evidence";
+      let loseAck = false;
+      const peer = makeFakePeer({
+        agentTurns: hasEvidence,
+        projectPeerMessageLimits: version === "139 and 140",
+      });
+      const services = RemoteAgentsLive.pipe(
+        Layer.provideMerge(
+          Layer.succeed(AgentMachines, {
+            ...peer.service,
+            dispatch: (...args) =>
+              peer.service
+                .dispatch(...args)
+                .pipe(
+                  Effect.flatMap(() =>
+                    loseAck
+                      ? Effect.fail(new PeerError({ kind: "unreachable", detail: "lost ack" }))
+                      : Effect.void,
+                  ),
+                ),
+            shell: (...args) =>
+              peer.service.shell(...args).pipe(
+                Effect.map((shell) => ({
+                  ...shell,
+                  ...(refuseFinalCheck && ++checks === 2 ? { threads: [] } : {}),
+                  projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+                })),
+              ),
+          }),
+        ),
+        Layer.provideMerge(MemoryRemoteAgentStore),
+        Layer.provideMerge(EngineLayer),
+      );
+      return Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const store = yield* RemoteAgentStore;
+        const id = ThreadId.make("linked-manager");
+        const record = makeRecord({
+          threadId: id,
+          manager: true,
+          homeProjectId: PROJECT,
+          creatorThreadId: COORDINATOR,
+          firstMessageAccepted: true,
+          peerReceipts: Array.from({ length: 6 }, (_, i) => ({
+            messageId: "old-" + i,
+            senderThreadId: COORDINATOR,
+            text: "prior " + i,
+          })),
+          firstMessageId: "initial",
+        });
+        const live = makePeerThread(id, { pinnedAt: TEST_NOW });
+        peer.threads.set(id, live);
+        yield* f.startTurn(COORDINATOR, MessageId.make("cp-schedule:review"), {
+          kind: "agent",
+          threadId: f.manager,
+          replyPath: [f.manager],
+        });
+        yield* f.beginTurn(COORDINATOR, TurnId.make("scheduled"));
+        for (const [i, closed] of [
+          { waitId: "manual" },
+          { stoppingAt: TEST_NOW },
+          { state: "settled" as const },
+          { homeProjectId: "elsewhere" },
+        ].entries()) {
+          yield* store.put({ ...record, ...closed });
+          yield* f.send(COORDINATOR, id, "blocked " + i).pipe(Effect.flip);
+        }
+        yield* store.put(record);
+        for (const blocked of [
+          { hasPendingApprovals: true },
+          { hasPendingUserInput: true },
+          { settledAt: TEST_NOW },
+        ]) {
+          peer.threads.set(id, { ...live, ...blocked });
+          yield* f.send(COORDINATOR, id, "pending " + Object.keys(blocked)[0]).pipe(Effect.flip);
+        }
+        assert.isEmpty(peer.commands);
+        peer.threads.set(id, live);
+        for (let i = 0; i < 8; i++) {
+          const send = f.send(COORDINATOR, id, "step " + i);
+          const result = yield* send;
+          expect(result.at(-1)?.result).toMatchObject({ queued: i > 0 });
+          yield* send.pipe(Effect.flip);
+        }
+        assert.lengthOf(peer.commands, 1);
+        const saved = Option.getOrThrow(yield* store.get(id));
+        assert.lengthOf(saved.queuedSends, 7);
+        assert.isEmpty(saved.peerReceipts ?? []);
+        expect(saved.inFlight?.replyTo).toBe(COORDINATOR);
+        expect(peer.commands[0]).toMatchObject({
+          type: "thread.turn.start",
+          message: { source: { threadId: COORDINATOR, replyPath: [f.manager, COORDINATOR] } },
+        });
+        const remote = yield* RemoteAgents;
+        const idle = { ...saved, inFlight: null };
+        yield* store.put(idle);
+        if (!hasEvidence) {
+          yield* store.put({ ...idle, creatorThreadId: "replacement" });
+          const changed = Option.getOrThrow(yield* store.get(id));
+          yield* remote.startQueued(changed, live).pipe(Effect.ignore);
+          assert.lengthOf(peer.commands, 1);
+          yield* store.put(idle);
+        }
+        refuseFinalCheck = true;
+        yield* remote.startQueued(idle, live).pipe(Effect.flip);
+        refuseFinalCheck = false;
+        assert.isUndefined(Option.getOrThrow(yield* store.get(id)).queuedSends[0]?.baselineTurnId);
+        loseAck = true;
+        yield* remote.startQueued(idle, live).pipe(Effect.flip);
+        loseAck = false;
+        const attempted = Option.getOrThrow(yield* store.get(id));
+        assert.isDefined(attempted.queuedSends[0]?.baselineTurnId);
+        yield* remote.startQueued(attempted, live);
+        assert.lengthOf(peer.commands, 2);
+        const head = attempted.queuedSends[0]!;
+        const adopted = TurnId.make("delivered");
+        const after = {
+          ...live,
+          latestTurn: {
+            turnId: adopted,
+            state: "completed" as const,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: NOW,
+            assistantMessageId: null,
+          },
+        };
+        peer.threads.set(id, after);
+        peer.details.set(id, {
+          messages: [
+            {
+              id: MessageId.make(head.messageId),
+              role: "user",
+              text: head.text,
+              turnId: adopted,
+              createdAt: NOW,
+              updatedAt: NOW,
+              streaming: false,
+              source: { kind: "agent", threadId: COORDINATOR },
+            },
+          ],
+        });
+        yield* remote.startQueued(attempted, after);
+        assert.lengthOf(peer.commands, 2);
+        const reconciled = Option.getOrThrow(yield* store.get(id));
+        if (hasEvidence) assert.equal(reconciled.inFlight?.messageId, head.messageId);
+        else {
+          // Without agentTurns even matching transcript text cannot prove adoption.
+          assert.isNull(reconciled.inFlight);
+          assert.equal(reconciled.queuedSends[0]?.messageId, head.messageId);
+        }
+      }).pipe(Effect.provide(services));
+    },
+  );
+}
+
+it.effect("drains a 139 home queue entry on 140 without requiring a coordinator claim", () => {
+  const peer = makeFakePeer({ agentTurns: true, projectPeerMessageLimits: true });
+  const id = ThreadId.make("legacy-manager");
+  const live = makePeerThread(id, { pinnedAt: TEST_NOW });
+  peer.threads.set(id, live);
+  return Effect.gen(function* () {
+    const store = yield* RemoteAgentStore;
+    const remote = yield* RemoteAgents;
+    const messageId = "cp-remote-send:legacy-manager:original";
+    const record = makeRecord({
+      threadId: id,
+      manager: true,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+      firstMessageAccepted: true,
+      queuedSends: [
+        {
+          messageId,
+          text: "Continue",
+          replyTo: COORDINATOR,
+          sender: { id: COORDINATOR, title: "Coordinator" },
+          queuedAt: TEST_NOW,
+        },
+      ],
+    });
+    yield* store.put(record);
+    yield* remote.startQueued(record, live);
+    yield* remote.startQueued(record, live);
+    assert.lengthOf(peer.commands, 1);
+    expect(peer.commands[0]).toMatchObject({
+      commandId: messageId,
+      message: { messageId, text: "Continue" },
+    });
+    assert.equal(Option.getOrThrow(yield* store.get(id)).inFlight?.messageId, messageId);
+  }).pipe(
+    Effect.provide(
+      RemoteAgentsLive.pipe(
+        Layer.provide(Layer.succeed(AgentMachines, peer.service)),
+        Layer.provideMerge(MemoryRemoteAgentStore),
+        Layer.provideMerge(EngineLayer),
+      ),
+    ),
+  );
+});
+
+it.effect("does not replay an uncertain coordinator instruction after rebuilding the toolkit", () =>
+  Effect.gen(function* () {
+    const id = ThreadId.make("linked-manager");
+    const record = makeRecord({
+      threadId: id,
+      manager: true,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+    });
+    let attempts = 0;
+    const remote = Layer.mock(RemoteAgents)({
+      ...localOnlyRemoteAgents,
+      find: () => Effect.succeed([record]),
+      send: () =>
+        Effect.gen(function* () {
+          attempts++;
+          return yield* new RemoteAgentError({ detail: "Acknowledgement lost" });
+        }),
+    });
+    const f = yield* makeFixture.pipe(Effect.provide(remote));
+    yield* f.startTurn(COORDINATOR, MessageId.make("request"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("automatic"));
+    yield* f.send(COORDINATOR, id, "Check").pipe(Effect.flip);
+    const toolkit = yield* ThreadsToolkit.pipe(
+      Effect.provide(ThreadsToolkitHandlersLive.pipe(Layer.provide(remote))),
+    );
+    yield* toolkit.handle("cp_thread_send", { threadId: id, message: "Check" }).pipe(
+      Stream.unwrap,
+      Stream.runCollect,
+      Effect.provideService(McpInvocationContext, {
+        environmentId: EnvironmentId.make("test"),
+        threadId: COORDINATOR,
+        providerSessionId: "reconnected",
+        providerInstanceId: CODEX,
+        capabilities: new Set<never>(),
+        issuedAt: 2,
+      }),
+      Effect.flip,
+    );
+    assert.equal(attempts, 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("requires adopted requests and coordinator ownership, and preserves worker routing", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const unknown = ThreadId.make("unknown-creator");
+    yield* f.createThread(unknown, "Unknown");
+    yield* f.send(COORDINATOR, f.manager, "No request").pipe(Effect.flip);
+    yield* f.startTurn(COORDINATOR, MessageId.make("request"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("active"));
+    yield* f.send(COORDINATOR, unknown, "Unowned").pipe(Effect.flip);
+    yield* f.send(COORDINATOR, f.worker, "Check a detail");
+    assert.isEmpty(yield* f.userMessages(f.worker));
+    assert.include((yield* f.userMessages(f.manager))[0]!.text, "Manage this follow-up");
+    yield* f.beginTurn(f.manager, TurnId.make("working"));
+    yield* f.endTurn(f.manager, TurnId.make("working"), "Stopped", "stopped");
+    yield* f.send(COORDINATOR, f.manager, "Do not restart").pipe(Effect.flip);
+    assert.lengthOf(yield* f.userMessages(f.manager), 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("rejects a malformed report even when its sender is an agent", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(f.worker, "report")), {
+      kind: "agent",
+      threadId: f.worker,
+    });
+    yield* f.beginTurn(COORDINATOR, TurnId.make("bad"));
+    yield* f.send(COORDINATOR, f.manager, "Reject").pipe(Effect.flip);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("releases confirmed refusals and retains uncertain instructions", () =>
+  Effect.gen(function* () {
+    const id = ThreadId.make("linked-manager");
+    const record = makeRecord({
+      threadId: id,
+      manager: true,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+    });
+    let attempts = 0;
+    const remote = Layer.mock(RemoteAgents)({
+      ...localOnlyRemoteAgents,
+      find: () => Effect.succeed([record]),
+      send: () =>
+        Effect.gen(function* () {
+          if (++attempts === 1)
+            return yield* new RemoteAgentError({ detail: "Refused", turnRefused: true });
+          return { queued: false };
+        }),
+    });
+    const f = yield* makeFixture.pipe(Effect.provide(remote));
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("active"));
+    const send = f.send(COORDINATOR, id, "Retry");
+    yield* send.pipe(Effect.flip);
+    yield* send;
+    yield* send.pipe(Effect.flip);
+    assert.equal(attempts, 2);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("separates inherited turns and deduplicates across an acknowledged steer", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(COORDINATOR, MessageId.make("cp-schedule:fixture"), {
+      kind: "agent",
+      threadId: f.worker,
+      replyPath: [f.worker],
+    });
+    const first = TurnId.make("event");
+    yield* f.beginTurn(COORDINATOR, first);
+    const send = f.send(COORDINATOR, f.manager, "Check");
+    yield* send;
+    yield* f.endTurn(COORDINATOR, first, "Reviewed");
+    const second = TurnId.make("continuation");
+    yield* f.beginTurn(COORDINATOR, second);
+    yield* send;
+    const steer = MessageId.make("human-steer");
+    yield* f.startTurn(COORDINATOR, steer);
+    yield* f.appendActivity(
+      COORDINATOR,
+      "provider.user-steer.accepted",
+      { requestId: steer },
+      second,
+    );
+    yield* send.pipe(Effect.flip);
+    yield* f.send(COORDINATOR, f.manager, "New detail");
+    assert.lengthOf(yield* f.userMessages(f.manager), 3);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("does not start a queued instruction after the coordinator changes", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("assign"));
+    yield* f.send(COORDINATOR, f.manager, "Start");
+    yield* f.beginTurn(f.manager, TurnId.make("busy"));
+    yield* f.send(COORDINATOR, f.manager, "Queue");
+    yield* f.endTurn(f.manager, TurnId.make("busy"), "Done");
+    yield* f.dispatch({
+      type: "project.meta.update",
+      commandId: CommandId.make("replace"),
+      projectId: PROJECT,
+      assistant: { coordinatorThreadId: f.worker },
+    });
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("keeps a refused local report answer answer-only on retry", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    const assign = TurnId.make("assign");
+    yield* f.beginTurn(COORDINATOR, assign);
+    yield* f.send(COORDINATOR, f.manager, "Review options");
+    yield* f.endTurn(COORDINATOR, assign, "Assigned");
+    yield* f.finishTurn(f.manager, TurnId.make("question"), "Which option?");
+    yield* f.drain;
+    yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
+    const answer = f.send(COORDINATOR, f.manager, "First option");
+    const admission = yield* AgentAdmission;
+    const deferred = vi.spyOn(admission, "launch").mockReturnValueOnce(Effect.succeed("held"));
+    try {
+      yield* answer.pipe(Effect.flip);
+    } finally {
+      deferred.mockRestore();
+    }
+    yield* answer;
+    yield* answer.pipe(Effect.flip);
+    const messages = yield* f.userMessages(f.manager);
+    assert.deepEqual(
+      messages.map((m) => m.text),
+      ["Review options", assignmentAnswer("First option")],
+    );
+    const sql = yield* SqlClient.SqlClient;
+    const [source] = yield* sql<{ revision: string; reply: string | null }>`
+      SELECT json_extract(source_json,'$.revisionOf') AS revision,
+        json_extract(source_json,'$.replyTo') AS reply FROM projection_thread_messages
+      WHERE message_id=${messages[1]!.id}`;
+    assert.deepEqual(source, { revision: "question", reply: null });
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const uncertain of [false, true])
+  it.effect(
+    `keeps a refused linked report answer answer-only on retry (lost ack: ${uncertain})`,
+    () =>
+      Effect.gen(function* () {
+        const manager = ThreadId.make("linked-manager");
+        const requestId = MessageId.make("cp-agent-message:coordinator:release");
+        const turnId = TurnId.make("manager-wait");
+        const record = makeRecord({
+          manager: true,
+          threadId: manager,
+          recoveredRequestId: requestId,
+          homeProjectId: PROJECT,
+          creatorThreadId: COORDINATOR,
+        });
+        let verified = true;
+        const messages: string[] = [];
+        const f = yield* makeFixture.pipe(
+          Effect.provide(
+            Layer.mock(RemoteAgents)({
+              ...localOnlyRemoteAgents,
+              find: () => Effect.succeed([record]),
+              verifyRevision: (_, proof, resume) =>
+                Effect.succeed(verified && resume === true && proof.turnId === turnId),
+              send: (_, input) =>
+                Effect.gen(function* () {
+                  assert.equal(input.revisionOf, turnId);
+                  assert.isUndefined(input.coordinatorInstruction);
+                  messages.push(input.text);
+                  if (messages.length === 1)
+                    return yield* new RemoteAgentError({ detail: "Refused", turnRefused: true });
+                  if (uncertain)
+                    return yield* new RemoteAgentError({ detail: "Lost acknowledgement" });
+                  return { queued: false };
+                }),
+            }),
+          ),
+        );
+        const push = agentPushId(manager, requestId);
+        yield* f.startTurn(
+          COORDINATOR,
+          MessageId.make(push),
+          {
+            kind: "agent",
+            threadId: manager,
+            replyPath: [COORDINATOR, manager],
+            linkedResult: {
+              requestId,
+              turnId,
+              machineId: record.machineId,
+              projectId: ProjectId.make(record.peerProjectId),
+              recipient: COORDINATOR,
+              peerCreatedAt: record.createdAt,
+            },
+          },
+          push,
+        );
+        yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
+        const answer = f.send(COORDINATOR, manager, "First option");
+        yield* answer.pipe(Effect.flip);
+        verified = false;
+        yield* answer.pipe(Effect.flip);
+        verified = true;
+        yield* uncertain ? answer.pipe(Effect.flip) : answer;
+        yield* answer.pipe(Effect.flip);
+        assert.deepEqual(messages, [
+          assignmentAnswer("First option"),
+          assignmentAnswer("First option"),
+        ]);
+      }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
