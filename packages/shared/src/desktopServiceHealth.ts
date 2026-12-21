@@ -1,4 +1,9 @@
-import { contact, serviceProtocol, type ServiceStatus } from "./independentService.ts";
+import {
+  ServiceLeaseLost,
+  contact,
+  serviceProtocol,
+  type ServiceStatus,
+} from "./independentService.ts";
 
 const validityMs = 2500;
 const fastRediscoveries = 60;
@@ -11,6 +16,7 @@ export function desktopServiceHealth(
   owner: ServiceStatus & { lease: string },
   request = contact,
   replace?: (owner: ServiceStatus, signal: AbortSignal) => Promise<void | "deferred">,
+  onHealthy?: () => void,
 ) {
   // A Mac may suspend its monotonic clock during sleep.
   let fresh = () => false;
@@ -20,17 +26,15 @@ export function desktopServiceHealth(
   let pending: AbortController | undefined;
 
   let failures = 0;
+  let revoked = false;
   const attempted = new Set<string>();
   async function rediscover(attempt: number, signal: AbortSignal) {
     if (stopped || attempt !== sequence) return;
     try {
       const next = await request(root, "status", "", serviceProtocol, signal);
-      if (
-        !signal.aborted &&
-        next.ready &&
-        next.generation !== owner.generation &&
-        !attempted.has(next.generation)
-      ) {
+      if (signal.aborted || attempt !== sequence) return;
+      if (next.generation !== owner.generation) revoked = true;
+      if (next.ready && next.generation !== owner.generation && !attempted.has(next.generation)) {
         // Only a pre-dispatch deferral permits another claim. A lost reply
         // may already have issued a lease, so never replay it on a timer.
         attempted.add(next.generation);
@@ -51,14 +55,19 @@ export function desktopServiceHealth(
     const deadline = performance.now() + validityMs;
     const wallDeadline = Date.now() + validityMs;
     const timely = () => performance.now() < deadline && Date.now() < wallDeadline;
-    const status = await request(
-      root,
-      watch ? "watch" : "status",
-      owner.lease,
-      serviceProtocol,
-      pending.signal,
-    ).catch(() => undefined);
+    const result = revoked
+      ? undefined
+      : await request(
+          root,
+          watch ? "watch" : "status",
+          owner.lease,
+          serviceProtocol,
+          pending.signal,
+        ).catch((error: unknown) => (error instanceof ServiceLeaseLost ? error : undefined));
     if (stopped || attempt !== sequence) return false;
+    const status = result instanceof ServiceLeaseLost ? undefined : result;
+    if (result instanceof ServiceLeaseLost || (status && status.generation !== owner.generation))
+      revoked = true;
     const healthy =
       timely() &&
       status?.ready === true &&
@@ -67,6 +76,7 @@ export function desktopServiceHealth(
       status.pid === owner.pid &&
       status.port === owner.port;
     fresh = healthy ? timely : () => false;
+    if (healthy && failures > 0) onHealthy?.();
     failures = healthy ? 0 : failures + 1;
     // A prolonged outage still needs a way to find a replacement without
     // restarting the desktop. Back off the read-only status probes.

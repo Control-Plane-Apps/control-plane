@@ -252,6 +252,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   spec: BackendInstanceSpec,
   launch: ServiceLaunch,
   localEnabled: Effect.Effect<boolean> = Effect.succeed(true),
+  request: typeof contact = contact,
 ) {
   const mutex = yield* Semaphore.make(1);
   let updating = false;
@@ -259,57 +260,91 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
   let recovering = false;
   let current:
     | {
+        pending: boolean;
         config: DesktopBackendStartConfig;
         session: Awaited<ReturnType<typeof connectIndependent>>;
         health: ReturnType<typeof desktopServiceHealth>;
       }
     | undefined;
-  const healthy = () => current?.health.version() != null;
-  launch.serverVersion = () => current?.health.version() ?? null;
+  launch.serverVersion = () => (current?.pending ? null : (current?.health.version() ?? null));
+  const healthy = () => !current?.pending && current?.health.version() != null;
   const ready = yield* Effect.context<import("effect/unstable/http/HttpClient").HttpClient>();
   type Session = Awaited<ReturnType<typeof connectIndependent>>;
   let detach = 0;
-  function track(config: DesktopBackendStartConfig, session: Session): Effect.Effect<void> {
+  function track(
+    config: DesktopBackendStartConfig,
+    session: Session,
+    automatic = false,
+  ): Effect.Effect<void> {
     return Effect.gen(function* () {
       const epoch = detach;
-      const health = desktopServiceHealth(launch.root, session, contact, (candidate, signal) =>
-        Effect.runPromise(
-          mutex.withPermits(1)(
-            Effect.gen(function* () {
-              const valid = () =>
-                !signal.aborted && epoch === detach && !updating && current?.session === session;
-              if (!valid() || !(yield* localEnabled) || !valid()) return "deferred" as const;
-              const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
-              checkIdentity(expected, candidate);
-              const next = yield* Effect.promise(() =>
-                contact(launch.root, "reattach", candidate.generation, undefined, signal),
-              );
-              checkIdentity(expected, next);
-              if (
-                !valid() ||
-                !next.ready ||
-                !next.lease ||
-                !next.credential ||
-                next.generation !== candidate.generation ||
-                next.pid !== candidate.pid ||
-                next.version !== candidate.version
-              )
-                return;
-              yield* track(config, { ...next, credential: next.credential, lease: next.lease });
-            }),
+      const health = desktopServiceHealth(
+        launch.root,
+        session,
+        request,
+        (candidate, signal) =>
+          Effect.runPromise(
+            mutex.withPermits(1)(
+              Effect.gen(function* () {
+                const valid = () =>
+                  !signal.aborted && epoch === detach && !updating && current?.session === session;
+                if (!valid() || !(yield* localEnabled) || !valid()) return "deferred" as const;
+                const expected = { ...config.bootstrap, appId: config.bootstrap.appId ?? "" };
+                checkIdentity(expected, candidate);
+                const next = yield* Effect.promise(() =>
+                  request(launch.root, "reattach", candidate.generation, undefined, signal),
+                );
+                checkIdentity(expected, next);
+                if (
+                  !valid() ||
+                  !next.ready ||
+                  !next.lease ||
+                  !next.credential ||
+                  next.generation !== candidate.generation ||
+                  next.pid !== candidate.pid ||
+                  next.version !== candidate.version
+                )
+                  return;
+                yield* track(
+                  config,
+                  { ...next, credential: next.credential, lease: next.lease },
+                  true,
+                );
+              }),
+            ),
           ),
-        ),
+        () => {
+          if (current?.session !== session || !current.pending) return;
+          Effect.runFork(
+            mutex.withPermits(1)(
+              Effect.gen(function* () {
+                if (
+                  epoch !== detach ||
+                  current?.session !== session ||
+                  !current.pending ||
+                  !current.health.version()
+                )
+                  return;
+                current.pending = false;
+                yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
+              }),
+            ),
+          );
+        },
       );
       yield* Effect.promise(() => health.check()).pipe(
         Effect.onInterrupt(() => Effect.sync(health.stop)),
         Effect.flatMap((valid) => {
-          if (!valid || epoch !== detach) {
+          // An acknowledged claim cannot be replayed. Keep its monitor alive
+          // through transient probe failures, with no public credentials yet.
+          if ((!valid && !automatic) || epoch !== detach) {
             health.stop();
             return Effect.die(Error("Service changed during startup"));
           }
           current?.health.stop();
           recovering = false;
           current = {
+            pending: !valid,
             config: {
               ...config,
               bootstrap: { ...config.bootstrap, desktopBootstrapToken: session.credential },
@@ -320,7 +355,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
           return Effect.void;
         }),
       );
-      yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
+      if (!current?.pending) yield* spec.onReady?.(config.httpBaseUrl) ?? Effect.void;
     });
   }
   const start = mutex.withPermits(1)(
@@ -329,7 +364,7 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
       updating = false;
       if (current) {
         const { health } = current;
-        if (yield* Effect.promise(() => health.check())) return;
+        if ((yield* Effect.promise(() => health.check())) || current.pending) return;
         health.stop();
         current = undefined;
         recovering = true;
