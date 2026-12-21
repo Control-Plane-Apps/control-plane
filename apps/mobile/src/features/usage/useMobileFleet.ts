@@ -3,8 +3,8 @@ import {
   selectFleetResourcesState,
   startFleetResourcesPolling,
   type FleetResourcesPoller,
-} from "@t3tools/client-runtime/state/fleet-resources";
-import { fleetMachineRows, watchCapacityClock } from "@t3tools/shared/fleetResources";
+} from "@cp/client-runtime/state/fleet-resources";
+import { fleetMachineRows, watchCapacityClock } from "@cp/shared/fleetResources";
 import { Atom } from "effect/unstable/reactivity";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { AppState } from "react-native";

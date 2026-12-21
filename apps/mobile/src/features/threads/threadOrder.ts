@@ -1,7 +1,7 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { planPinnedReorder } from "@cp/client-runtime/state/thread-sort";
+import { effectiveSnoozed } from "@cp/client-runtime/state/thread-settled";
+import type { EnvironmentId } from "@cp/contracts";
 
 export type ThreadMoveDestination =
   | "up"

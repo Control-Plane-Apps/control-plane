@@ -23,8 +23,8 @@ import {
   ThreadId,
   TurnId,
   type ProviderRuntimeEvent,
-} from "@t3tools/contracts";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 
 import { ServerConfig } from "../../config.ts";
 import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";

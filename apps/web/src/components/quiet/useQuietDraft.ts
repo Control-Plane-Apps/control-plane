@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from "react";
-import type { QuietThreadState } from "@t3tools/contracts";
+import type { QuietThreadState } from "@cp/contracts";
 import { resolveStorage } from "../../lib/storage";
 
 // Store the revision alongside the persisted draft, never a second copy

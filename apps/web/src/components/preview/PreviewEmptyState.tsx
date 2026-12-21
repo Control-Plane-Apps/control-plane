@@ -1,5 +1,5 @@
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
+import type { EnvironmentId, ScopedThreadRef } from "@cp/contracts";
+import { resolveProjectScripts } from "@cp/shared/projectScripts";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";

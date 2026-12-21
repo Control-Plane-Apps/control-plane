@@ -1,4 +1,4 @@
-import { PROJECT_MARK_IDS, ThreadId, type ProjectMarkId } from "@t3tools/contracts";
+import { PROJECT_MARK_IDS, ThreadId, type ProjectMarkId } from "@cp/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 import { AssistantMark } from "./assistant/AssistantMark";

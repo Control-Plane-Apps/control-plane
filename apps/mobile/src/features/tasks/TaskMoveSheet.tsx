@@ -3,8 +3,8 @@ import {
   homeForMove,
   isHomeAtTarget,
   type TaskMoveTarget,
-} from "@t3tools/client-runtime/state/projects";
-import type { Task } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import type { Task } from "@cp/contracts";
 import { useLayoutEffect, useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

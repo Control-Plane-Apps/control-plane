@@ -1,5 +1,5 @@
-import { resolveAssistantThreadChrome } from "@t3tools/client-runtime/state/assistant-thread-view";
-import type { AssistantThreadRole } from "@t3tools/contracts";
+import { resolveAssistantThreadChrome } from "@cp/client-runtime/state/assistant-thread-view";
+import type { AssistantThreadRole } from "@cp/contracts";
 
 // Fork-owned. What a Project thread's header offers on phone and iPad, on top
 // of the shared thread chrome. The header items themselves live in

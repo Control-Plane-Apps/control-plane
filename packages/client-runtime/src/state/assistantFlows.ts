@@ -2,13 +2,13 @@ import type {
   CreateProjectInput,
   CreateThreadInput,
   UpdateProjectInput,
-} from "@t3tools/client-runtime/operations";
-import { planAssistantScaffold } from "@t3tools/client-runtime/state/assistants";
-import { ensureBrowseDirectoryPath } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/operations";
+import { planAssistantScaffold } from "@cp/client-runtime/state/assistants";
+import { ensureBrowseDirectoryPath } from "@cp/client-runtime/state/projects";
 import {
   type AtomCommandResult,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   ModelSelection,
@@ -19,8 +19,8 @@ import type {
   ServerSettings,
   ServerSettingsPatch,
   ThreadId,
-} from "@t3tools/contracts";
-import { isWindowsAbsolutePath } from "@t3tools/shared/path";
+} from "@cp/contracts";
+import { isWindowsAbsolutePath } from "@cp/shared/path";
 import type { AsyncResult } from "effect/unstable/reactivity";
 
 export type NewProjectCommand =

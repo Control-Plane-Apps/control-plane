@@ -1,7 +1,7 @@
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
-import { createEnvironmentShellAtoms } from "@t3tools/client-runtime/state/shell";
-import { createEnvironmentThreadStateAtoms } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { managedRelaySessionAtom } from "@cp/client-runtime/relay";
+import { createEnvironmentShellAtoms } from "@cp/client-runtime/state/shell";
+import { createEnvironmentThreadStateAtoms } from "@cp/client-runtime/state/threads";
+import type { EnvironmentId } from "@cp/contracts";
 import { Atom } from "effect/unstable/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";

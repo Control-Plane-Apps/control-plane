@@ -1,5 +1,5 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId } from "@t3tools/contracts";
+import type { AssistantAskCard } from "@cp/client-runtime/state/assistant-home";
+import { EnvironmentId } from "@cp/contracts";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";

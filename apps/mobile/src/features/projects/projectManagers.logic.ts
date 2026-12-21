@@ -4,7 +4,7 @@
 import {
   sectionAssistantAgents,
   type AssistantAgentSectionInput,
-} from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/assistants";
 
 /** What a menu row's dot says: running now, finished and unseen, or nothing. */
 export type AgentRunState = "working" | "finished" | null;

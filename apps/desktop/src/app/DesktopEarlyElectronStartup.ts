@@ -3,8 +3,8 @@ import {
   type FileIdentity,
   resolveHomeSync,
   selectDesktopProfileDir,
-} from "@t3tools/shared/home";
-import { fromLenientJson } from "@t3tools/shared/schemaJson";
+} from "@cp/shared/home";
+import { fromLenientJson } from "@cp/shared/schemaJson";
 import * as Schema from "effect/Schema";
 
 import {

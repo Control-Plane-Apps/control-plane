@@ -1,4 +1,4 @@
-import type { DispatchResult, OrchestrationEvent, ThreadId } from "@t3tools/contracts";
+import type { DispatchResult, OrchestrationEvent, ThreadId } from "@cp/contracts";
 import type { Context, Fiber } from "effect";
 import type { PendingUserInput } from "../pendingRequests.ts";
 import type { createThreadEnvironmentAtoms } from "../state/threads.ts";

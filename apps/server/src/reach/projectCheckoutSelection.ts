@@ -3,7 +3,7 @@ import {
   type CoordinatorCheckoutOption,
   type OrchestrationProjectShell,
   type RepositoryIdentity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { actualPath, workspaceRootsOverlap } from "./projectWorkspacePaths.ts";

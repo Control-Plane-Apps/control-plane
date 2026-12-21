@@ -1,5 +1,5 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import { type EnvironmentId, ThreadId } from "@cp/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {

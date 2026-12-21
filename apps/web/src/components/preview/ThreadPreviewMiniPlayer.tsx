@@ -1,6 +1,6 @@
 "use client";
 
-import { FILL_PREVIEW_VIEWPORT, type ScopedThreadRef } from "@t3tools/contracts";
+import { FILL_PREVIEW_VIEWPORT, type ScopedThreadRef } from "@cp/contracts";
 import { PanelRightIcon, PictureInPicture2, XIcon } from "~/icons";
 import {
   type PointerEvent as ReactPointerEvent,

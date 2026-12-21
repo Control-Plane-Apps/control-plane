@@ -1,4 +1,4 @@
-import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
+import type { SidebarTitleState } from "@cp/client-runtime/state/thread-status";
 import { useEffect, useState } from "react";
 import { AccessibilityInfo, Animated, Easing, useWindowDimensions, View } from "react-native";
 import { AppText } from "../../components/AppText";

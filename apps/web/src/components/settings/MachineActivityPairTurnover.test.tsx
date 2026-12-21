@@ -3,7 +3,7 @@ import type {
   AgentMachinesResult,
   AgentMachineStatus,
   AgentMachineTurnover,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";

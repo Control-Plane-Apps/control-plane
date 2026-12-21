@@ -6,11 +6,11 @@ import {
   type ProjectStatus,
   type TaskId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useRef, useState } from "react";
 import { Alert, Linking, View } from "react-native";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@cp/client-runtime/state/statusActionSupport";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { AppText } from "../../components/AppText";
 import { ChatPill } from "./statusUi";

@@ -1,7 +1,7 @@
-import { projectSourceLabel } from "@t3tools/contracts";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { addAllProposalsLabel, formatTaskHome } from "@t3tools/client-runtime/state/projects";
-import type { Task } from "@t3tools/contracts";
+import { projectSourceLabel } from "@cp/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { addAllProposalsLabel, formatTaskHome } from "@cp/client-runtime/state/projects";
+import type { Task } from "@cp/contracts";
 import { Pressable, View } from "react-native";
 
 import { ProjectMark } from "../../components/ProjectMark";

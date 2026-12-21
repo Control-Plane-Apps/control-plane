@@ -4,7 +4,7 @@ import {
   type ProjectStatus,
   statusKindSince,
   statusKindOf,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { cn } from "../../lib/cn";

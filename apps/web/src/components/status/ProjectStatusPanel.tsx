@@ -2,14 +2,14 @@ import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/environment";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   type AssistantNeedsYouEntry,
   type ProjectStatus,
   type ScopedThreadRef,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useDecisionRound } from "./useDecisionRound";
 import { useEffect, useMemo, useState } from "react";

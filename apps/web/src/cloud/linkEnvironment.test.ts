@@ -3,8 +3,8 @@ import {
   EnvironmentId,
   type RelayClientInstallProgressEvent,
   WS_METHODS,
-} from "@t3tools/contracts";
-import { RelayWebClientId } from "@t3tools/contracts/relay";
+} from "@cp/contracts";
+import { RelayWebClientId } from "@cp/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,11 +18,11 @@ import {
   EnvironmentSupervisor,
   type PreparedConnection,
   PrimaryConnectionTarget,
-} from "@t3tools/client-runtime/connection";
-import { type RpcSession } from "@t3tools/client-runtime/rpc";
-import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
-import { ManagedRelay } from "@t3tools/client-runtime/relay";
-import { remoteHttpClientLayer } from "@t3tools/client-runtime/rpc";
+} from "@cp/client-runtime/connection";
+import { type RpcSession } from "@cp/client-runtime/rpc";
+import { EnvironmentRegistry } from "@cp/client-runtime/connection";
+import { ManagedRelay } from "@cp/client-runtime/relay";
+import { remoteHttpClientLayer } from "@cp/client-runtime/rpc";
 import { __resetDesktopPrimaryAuthForTests } from "../environments/primary/desktopAuth";
 
 import {

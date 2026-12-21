@@ -1,5 +1,5 @@
 import { useFocusEffect } from "@react-navigation/native";
-import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
+import { createEnvironmentRpcCommand } from "@cp/client-runtime/state/runtime";
 import {
   CommandId,
   MessageId,
@@ -10,7 +10,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   type EnvironmentId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useCallback, useRef, useEffect, useState } from "react";
 import { Alert, AppState, AccessibilityInfo, Platform } from "react-native";
 import { connectionAtomRuntime } from "../../connection/runtime";

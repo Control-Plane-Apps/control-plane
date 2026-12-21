@@ -4,14 +4,14 @@ import {
   formatTaskTime,
   homeForMove,
   parseQuickAdd,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   projectSourceLabel,
   type TaskHome,
   type TaskLinks,
   type TaskRecurrence,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -29,7 +29,7 @@ import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { resolveShortcutCommand } from "../../keybindings";
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn } from "../../lib/utils";
-import { selectTaskProjectOptions } from "@t3tools/client-runtime/state/assistants";
+import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
 import { useProjects, useThreadShells } from "../../state/entities";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useTaskToday, useTasks } from "../../state/tasks";

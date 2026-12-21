@@ -1,9 +1,9 @@
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   hasUnseenCompletion,
   resolveSidebarThreadStatus,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import { useCallback, useSyncExternalStore } from "react";
 import { View } from "react-native";
 

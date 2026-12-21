@@ -1,7 +1,7 @@
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietClock, useQuietRetry } from "./useQuietRead";
-import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
+import { quietAutoDecision, quietReceiptLabel } from "@cp/contracts";
 import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
@@ -10,7 +10,7 @@ import {
   clearComposerDraftContent,
 } from "../../state/use-composer-drafts";
 import { useWorktreeSetup } from "./use-worktree-setup";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import { worktreeSetupAgentStarted } from "@cp/client-runtime/worktree-setup";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import {
   CommonActions,
@@ -38,20 +38,20 @@ import {
   EnvironmentId,
   ThreadId,
   type ProjectScript,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   requestOlderThreadTurns,
   threadHasOlderTurns,
-} from "@t3tools/client-runtime/state/threads";
+} from "@cp/client-runtime/state/threads";
 import {
   projectScriptCwd,
   projectScriptRuntimeEnv,
   resolveProjectScripts,
-} from "@t3tools/shared/projectScripts";
+} from "@cp/shared/projectScripts";
 import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
-import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
+import { remoteAgentConnectionHint } from "@cp/client-runtime/state/assistants";
 import { useProjects } from "../../state/entities";
 import { useEnvironmentShellState } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
@@ -71,7 +71,7 @@ import {
 import { AndroidWorkspaceSidebarButton } from "../layout/workspace-sidebar-toolbar";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
+import { sidebarThreadReadAt } from "@cp/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
 import { isIPhone } from "../../lib/isIPhone";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";

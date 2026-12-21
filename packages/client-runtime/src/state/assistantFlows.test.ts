@@ -1,5 +1,5 @@
-import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
-import { EnvironmentId, ProjectId, ThreadId, type ModelSelection } from "@t3tools/contracts";
+import { executeAtomQuery } from "@cp/client-runtime/state/runtime";
+import { EnvironmentId, ProjectId, ThreadId, type ModelSelection } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity";

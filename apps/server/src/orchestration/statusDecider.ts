@@ -42,7 +42,7 @@ import {
   isStatusRecommendationBody,
   type ThreadId,
   type MessageId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";

@@ -2,13 +2,13 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
+} from "@cp/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@cp/client-runtime/state/statusActionSupport";
 import type { NeedsYouItem } from "./useMobileNeedsYou";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { StackActions } from "@react-navigation/native";
-import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, type EnvironmentId, type ThreadId } from "@cp/contracts";
 import {
   enqueueDecision,
   sentNeedsYouKeysAtom,

@@ -5,7 +5,7 @@ import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import {
   AgentMachinesResult,
@@ -16,7 +16,7 @@ import {
   ProviderInstanceId,
   TurnId,
   type OrchestrationProjectShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 

@@ -1,12 +1,12 @@
 import type {
   ToolGroupSummaryKind,
   WorkEntryToolPresentation,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 import {
   PHONE_CHAT_ROW_GLYPH_PEN,
   PHONE_CHAT_ROW_GLYPH_SIZE,
   glyphStrokeWidth,
-} from "@t3tools/shared/chatGlyphs";
+} from "@cp/shared/chatGlyphs";
 
 import type { AppGlyphName } from "../../components/AppSymbolGlyph";
 import type { ThreadFeedActivity } from "../../lib/threadActivity";

@@ -14,7 +14,7 @@ import {
   CreatorMicroSlots,
   CreatorMicroState,
   type CreatorMicroKeyPress,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";

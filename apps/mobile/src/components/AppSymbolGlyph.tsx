@@ -2,12 +2,12 @@ import type { ColorValue } from "react-native";
 import { Path, Svg } from "react-native-svg";
 import { withUniwind } from "uniwind";
 
-import { CHAT_GLYPH_PATHS, PANEL_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
+import { CHAT_GLYPH_PATHS, PANEL_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@cp/shared/chatGlyphs";
 
 /**
  * The ChatGPT look icon set (design Icons.dc.html, 2026-12-18): 24 unit
  * outlines, round caps and joins, 1.3 pen at 24px. The paths live once in
- * `@t3tools/shared/chatGlyphs`; web builds its design exports from the same
+ * `@cp/shared/chatGlyphs`; web builds its design exports from the same
  * map, so both clients draw the same glyph. Use this where the design shows
  * one of these glyphs; AppSymbol stays for platform symbols that are not part
  * of the set.

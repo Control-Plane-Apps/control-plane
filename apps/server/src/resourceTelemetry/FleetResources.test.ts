@@ -6,7 +6,7 @@ import {
   LOCAL_AGENT_MACHINE,
   type OrchestrationShellSnapshot,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

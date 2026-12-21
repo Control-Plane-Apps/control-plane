@@ -1,8 +1,8 @@
-import { isGlobalAssistant } from "@t3tools/contracts";
+import { isGlobalAssistant } from "@cp/contracts";
 import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
 import { isIPhone } from "../../lib/isIPhone";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { buildProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentId } from "@cp/contracts";
+import { buildProjectGroups } from "@cp/client-runtime/state/project-grouping";
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 
 import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";

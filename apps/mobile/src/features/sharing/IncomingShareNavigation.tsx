@@ -1,5 +1,5 @@
 import type { NavigationState } from "@react-navigation/native";
-import { type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { type EnvironmentId, type ThreadId } from "@cp/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Platform, Pressable, View } from "react-native";
 

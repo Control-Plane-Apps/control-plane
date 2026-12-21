@@ -39,7 +39,7 @@ import {
   type AssistantHomeMachine,
   type AssistantHomeStatus,
   type OrchestrationProjectShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -96,7 +96,7 @@ import {
 } from "./assistantMoves.ts";
 import { fetchPeerDescriptor } from "../agentMachines/AgentMachineClient.ts";
 import { forkParked } from "../serverActivation.ts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import { resolveRemotePairingTarget } from "@cp/shared/remote";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import {
   AdoptResult,

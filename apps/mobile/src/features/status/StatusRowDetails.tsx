@@ -1,9 +1,9 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { tasksForStatus } from "@t3tools/client-runtime/state/projects";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { tasksForStatus } from "@cp/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   isAutoAcceptArmed,
   type StatusRemoteAgent,
@@ -13,7 +13,7 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useRef, useState, useEffect } from "react";
 import { Alert, Linking, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";

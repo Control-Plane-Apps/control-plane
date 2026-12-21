@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { ProjectId, type RepositoryIdentity } from "@t3tools/contracts";
+import { ProjectId, type RepositoryIdentity } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { peerProject } from "../agentMachines/testFixtures.ts";
 import { moveOriginKey } from "../project/moveOriginKey.ts";

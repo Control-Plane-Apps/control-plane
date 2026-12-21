@@ -1,5 +1,5 @@
-import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
-import type { Task } from "@t3tools/contracts";
+import { planPinnedReorder } from "@cp/client-runtime/state/thread-sort";
+import type { Task } from "@cp/contracts";
 
 // Fork-owned. The ordering arithmetic behind dragging tasks on desktop:
 // where a dropped row lands, which order keys to write, and the optimistic

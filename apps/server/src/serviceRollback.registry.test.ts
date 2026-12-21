@@ -1,7 +1,7 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it, vi } from "@effect/vitest";
-import { RemoteAgentRecord } from "@t3tools/contracts";
+import { RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

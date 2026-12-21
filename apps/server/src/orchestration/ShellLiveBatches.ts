@@ -1,4 +1,4 @@
-import type { OrchestrationShellStreamItem } from "@t3tools/contracts";
+import type { OrchestrationShellStreamItem } from "@cp/contracts";
 import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

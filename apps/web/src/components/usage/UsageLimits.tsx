@@ -6,7 +6,7 @@ import {
   ServerProviderResetCredits,
   ServerProviderUsageWindow,
   UsageProviderKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   claudePlanLimitAccounts,
@@ -16,7 +16,7 @@ import {
   type LimitPace,
   paceOf,
   remainingPercent,
-} from "@t3tools/shared/usageLimits";
+} from "@cp/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "~/icons";
 import { Fragment, useState } from "react";
 

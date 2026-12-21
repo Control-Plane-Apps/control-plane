@@ -1,5 +1,5 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ProviderInstanceId } from "@cp/contracts";
 import { assert, it } from "@effect/vitest";
 
 import {

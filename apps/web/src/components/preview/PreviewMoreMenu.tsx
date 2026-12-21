@@ -4,7 +4,7 @@ import type {
   DesktopPreviewColorScheme,
   EnvironmentId,
   PreviewViewportSetting,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   BookmarkIcon,
   Camera,

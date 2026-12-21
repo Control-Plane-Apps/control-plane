@@ -1,4 +1,4 @@
-import type { EnvironmentId, FleetResourcesSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId, FleetResourcesSnapshot } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, type AtomRegistry } from "effect/unstable/reactivity";

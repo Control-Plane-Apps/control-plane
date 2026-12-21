@@ -1,9 +1,9 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type {
   NativeStackHeaderItem,
   NativeStackHeaderItemButton,
 } from "@react-navigation/native-stack";
-import { assistantThreadRole, type ThreadId } from "@t3tools/contracts";
+import { assistantThreadRole, type ThreadId } from "@cp/contracts";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { AppText } from "../../components/AppText";

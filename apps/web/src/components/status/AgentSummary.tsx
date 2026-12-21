@@ -1,7 +1,7 @@
 import type {
   AgentSummarySubagent,
   SummaryPullRequest,
-} from "@t3tools/client-runtime/state/projectSummary";
+} from "@cp/client-runtime/state/projectSummary";
 import { GitBranchIcon, PullRequestIcon } from "~/icons";
 import type { ReactNode } from "react";
 

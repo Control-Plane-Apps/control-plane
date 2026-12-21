@@ -1,4 +1,4 @@
-import type { OrchestrationReadModel, ProjectStatus } from "@t3tools/contracts";
+import type { OrchestrationReadModel, ProjectStatus } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyStatusUpsert } from "./statusDecider.ts";

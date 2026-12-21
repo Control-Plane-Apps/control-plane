@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import { EventId, MessageId, ThreadId, TurnId } from "@t3tools/contracts";
+import { EventId, MessageId, ThreadId, TurnId } from "@cp/contracts";
 import { linkedQuestions } from "./linkedQuestions.ts";
 import { makePeerThread, TEST_NOW } from "./testFixtures.ts";
 

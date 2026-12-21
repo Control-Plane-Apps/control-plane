@@ -7,7 +7,7 @@ import {
   EnvironmentHttpApi,
   ProviderDriverKind,
   type RepositoryIdentity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -180,10 +180,10 @@ import {
   persistServerRuntimeState,
 } from "./serverRuntimeState.ts";
 import { orchestrationHttpApiLayer } from "./orchestration/http.ts";
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import * as NetService from "@t3tools/shared/Net";
-import * as RelayClient from "@t3tools/shared/relayClient";
-import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import * as NetService from "@cp/shared/Net";
+import * as RelayClient from "@cp/shared/relayClient";
+import { disableTailscaleServe, ensureTailscaleServe } from "@cp/tailscale";
 import { forkParked, ServerActivation } from "./serverActivation.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's

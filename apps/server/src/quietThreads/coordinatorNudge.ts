@@ -1,4 +1,4 @@
-import { STATUS_MESSAGE_PREFIX } from "@t3tools/contracts";
+import { STATUS_MESSAGE_PREFIX } from "@cp/contracts";
 import type { AgentProgressRow } from "./agentProgress.ts";
 import type { PulseWork } from "./coordinatorPulse.ts";
 

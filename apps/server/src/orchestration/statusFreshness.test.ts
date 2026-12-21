@@ -1,4 +1,4 @@
-import type { ProjectStatus, ThreadId } from "@t3tools/contracts";
+import type { ProjectStatus, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { formatAgentResult } from "./agentPushes.ts";

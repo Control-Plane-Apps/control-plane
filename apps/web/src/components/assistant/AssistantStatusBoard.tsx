@@ -1,24 +1,24 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   assistantSummaryMemoriesLabel,
   assistantSummarySections,
   assistantSummaryUnreachableLine,
   assistantSummaryYourMove,
-} from "@t3tools/client-runtime/state/assistantSummary";
+} from "@cp/client-runtime/state/assistantSummary";
 import {
   summaryAgeShort,
   summaryDecisionCountAcrossProjects,
   summaryDecisionQueueAcrossProjects,
   summaryWorking,
-} from "@t3tools/client-runtime/state/projectSummary";
+} from "@cp/client-runtime/state/projectSummary";
 import {
   type AssistantNeedsYouEntry,
   type AssistantStatusBoard as StatusBoard,
   countStatusesNeedingUser,
   statusKindSince,
   type ProjectStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 

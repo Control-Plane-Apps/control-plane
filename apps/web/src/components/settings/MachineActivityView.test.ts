@@ -1,4 +1,4 @@
-import type { AgentMachineStatus } from "@t3tools/contracts";
+import type { AgentMachineStatus } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { activityForCheck, activityPresentation } from "./MachineActivityView";
 

@@ -1,4 +1,4 @@
-import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
+import type { DesktopBridge, DesktopUpdateState } from "@cp/contracts";
 
 import {
   getDesktopUpdateDownloadedVersion,

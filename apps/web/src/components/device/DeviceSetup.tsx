@@ -1,4 +1,4 @@
-import type { DevicePlatform, DeviceServiceState, EnvironmentId } from "@t3tools/contracts";
+import type { DevicePlatform, DeviceServiceState, EnvironmentId } from "@cp/contracts";
 import { Check, CircleAlert } from "~/icons";
 import { useState } from "react";
 

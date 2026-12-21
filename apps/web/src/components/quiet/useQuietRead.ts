@@ -1,6 +1,6 @@
 import { toastManager } from "../ui/toast";
 import { useCallback, useRef, useEffect, useState } from "react";
-import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
+import { createEnvironmentRpcCommand } from "@cp/client-runtime/state/runtime";
 import {
   CommandId,
   MessageId,
@@ -11,7 +11,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   type QuietThreadState,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { randomUUID } from "../../lib/utils";
 import { useAtomCommand } from "../../state/use-atom-command";

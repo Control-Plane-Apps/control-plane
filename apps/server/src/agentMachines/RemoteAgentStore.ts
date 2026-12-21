@@ -8,7 +8,7 @@
  * @module RemoteAgentStore
  */
 import { hasReturnedWorkerRoute } from "../reach/projectMoveAgentRoutes.ts";
-import { RemoteAgentRecord } from "@t3tools/contracts";
+import { RemoteAgentRecord } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,7 +26,7 @@ import * as ServerConfig from "../config.ts";
 /** Settled managers remain addressable. Lost agents and settled workers expire. */
 export const REMOTE_AGENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-export { RemoteAgentRequest, RemoteAgentQueuedSend, RemoteAgentRecord } from "@t3tools/contracts";
+export { RemoteAgentRequest, RemoteAgentQueuedSend, RemoteAgentRecord } from "@cp/contracts";
 
 const StoreFile = Schema.Struct({
   version: Schema.Literal(1),

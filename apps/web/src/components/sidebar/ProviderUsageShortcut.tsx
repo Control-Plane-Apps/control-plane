@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
+import { refreshUsageLimits } from "@cp/client-runtime/state/usage";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAtomValue } from "@effect/atom-react";
@@ -8,9 +8,9 @@ import {
   resolveProviderInstanceEnabled,
   type ServerProvider,
   type UnifiedSettings,
-} from "@t3tools/contracts";
-import { makeWindow } from "@t3tools/shared/usageFormat";
-import { pickMeterProvider, type MeterPick } from "@t3tools/shared/usageMeterPick";
+} from "@cp/contracts";
+import { makeWindow } from "@cp/shared/usageFormat";
+import { pickMeterProvider, type MeterPick } from "@cp/shared/usageMeterPick";
 import { useClaudePlans } from "../../hooks/useClaudePlans";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";

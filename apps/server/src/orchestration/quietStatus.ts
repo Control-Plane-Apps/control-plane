@@ -20,7 +20,7 @@ import {
   type OrchestrationProjectShell,
   type QuietDecision,
   type QuietSummaryItem,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /** Status owns question versions. Only its owner can produce a decision or a hold. */
 export function quietStatus(

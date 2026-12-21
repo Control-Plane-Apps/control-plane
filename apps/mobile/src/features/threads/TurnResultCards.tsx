@@ -7,8 +7,8 @@ import {
   type OrchestrationThreadShell,
   type ThreadId,
   type TurnId,
-} from "@t3tools/contracts";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+} from "@cp/contracts";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
 import { useNavigation } from "@react-navigation/native";
 import { useRef, useState, type ReactNode } from "react";
 import { Alert, View } from "react-native";

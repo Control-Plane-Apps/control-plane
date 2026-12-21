@@ -6,12 +6,12 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   squashAtomCommandFailure,
   isAtomCommandInterrupted,
-} from "@t3tools/client-runtime/state/runtime";
-import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
+} from "@cp/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@cp/client-runtime/state/statusActionSupport";
 import { useRef, useState } from "react";
 
 import { useEnvironment } from "~/state/environments";

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation, usePreventRemove, type StaticScreenProps } from "@react-navigation/native";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
 import {
   buildScheduleEditorDraft,
   formatScheduleRunTime,
@@ -19,15 +19,15 @@ import {
   toggleScheduleDay,
   type ScheduleEditorForm,
   type SchedulePreset,
-} from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/schedules";
 import {
   EnvironmentId,
   PROJECT_SCHEDULE_NAME_MAX,
   PROJECT_SCHEDULE_PROMPT_MAX,
   ProjectId,
   type ProjectSchedule,
-} from "@t3tools/contracts";
-import { describeCron } from "@t3tools/shared/schedules";
+} from "@cp/contracts";
+import { describeCron } from "@cp/shared/schedules";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import { AgentMachinesError, type CoordinatorMoveProgress, type CoordinatorMoveInput, type AgentMachinesResult } from "@t3tools/contracts";
+import { AgentMachinesError, type CoordinatorMoveProgress, type CoordinatorMoveInput, type AgentMachinesResult } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";

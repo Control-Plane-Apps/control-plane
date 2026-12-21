@@ -1,5 +1,5 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ThreadId } from "@cp/contracts";
 import { describe, expect, it, vi, afterEach } from "vite-plus/test";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";

@@ -1,5 +1,5 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import { EnvironmentId, MessageId, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { retireConfirmedRetries, useQueuedMessageStore } from "../queuedMessageStore";

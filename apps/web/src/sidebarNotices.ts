@@ -1,4 +1,4 @@
-import type { ProjectSource, resolveProjectMark } from "@t3tools/contracts";
+import type { ProjectSource, resolveProjectMark } from "@cp/contracts";
 import { create } from "zustand";
 
 /** The project whose mark leads the card. */

@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { assert, it } from "@effect/vitest";
-import { MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { MessageId, ProjectId, ThreadId } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentPushId, agentStopId, agentDeliveryStartId } from "./agentProtocol.ts";

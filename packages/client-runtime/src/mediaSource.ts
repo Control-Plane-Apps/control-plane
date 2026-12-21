@@ -1,5 +1,5 @@
-import type { AssetResource, ThreadId } from "@t3tools/contracts";
-import { mediaMimeType, mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import type { AssetResource, ThreadId } from "@cp/contracts";
+import { mediaMimeType, mediaMimeTypeFromExtension } from "@cp/shared/filePreview";
 
 import {
   classifyMarkdownImageSource,

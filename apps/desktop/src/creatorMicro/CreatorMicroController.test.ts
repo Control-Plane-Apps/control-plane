@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- These tests drive the controller with real short timers.
-import type { CreatorMicroSlot, CreatorMicroState } from "@t3tools/contracts";
+import type { CreatorMicroSlot, CreatorMicroState } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -1,9 +1,9 @@
-import type { PreviewViewportSetting } from "@t3tools/contracts";
+import type { PreviewViewportSetting } from "@cp/contracts";
 import {
   PREVIEW_VIEWPORT_PRESETS,
   resolvePreviewViewport,
   type PreviewViewportPreset,
-} from "@t3tools/shared/previewViewport";
+} from "@cp/shared/previewViewport";
 
 /** Menu value for "fill the panel": no device size. */
 export const DEVICE_SIZE_OFF = "off";

@@ -1,18 +1,18 @@
 import {
   selectAssistantDecisions,
   mergeAssistantStatusBoards,
-} from "@t3tools/client-runtime/state/assistant-home";
-import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@cp/client-runtime/state/statusActionSupport";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   visibleProjectStatuses,
   statusKindOf,
   type AssistantNeedsYouEntry,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useMemo } from "react";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
-import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
+import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import * as Option from "effect/Option";

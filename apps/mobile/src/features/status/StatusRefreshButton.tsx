@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable } from "react-native";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { cn } from "../../lib/cn";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 
 import { HeaderCircleButton } from "./statusUi";
 import { useStatusRefresh, type StatusRefresh } from "./useStatusRefresh";

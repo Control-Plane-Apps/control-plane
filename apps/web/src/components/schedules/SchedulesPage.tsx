@@ -1,4 +1,4 @@
-import { listScheduleProjects } from "@t3tools/client-runtime/state/schedules";
+import { listScheduleProjects } from "@cp/client-runtime/state/schedules";
 import { useNavigate } from "@tanstack/react-router";
 
 import { isElectron } from "../../env";

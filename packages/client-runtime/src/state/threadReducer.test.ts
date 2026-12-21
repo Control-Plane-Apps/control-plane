@@ -10,8 +10,8 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
-import type { OrchestrationThread } from "@t3tools/contracts";
+} from "@cp/contracts";
+import type { OrchestrationThread } from "@cp/contracts";
 
 import { applyThreadDetailEvent } from "./threadReducer.ts";
 

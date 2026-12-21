@@ -1,4 +1,4 @@
-import type { MemoryProposalView } from "@t3tools/contracts";
+import type { MemoryProposalView } from "@cp/contracts";
 
 import { Button } from "../ui/button";
 

@@ -1,4 +1,4 @@
-import { GLOBAL_INSTRUCTIONS_CAP_CHARS } from "@t3tools/contracts";
+import { GLOBAL_INSTRUCTIONS_CAP_CHARS } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -6,22 +6,22 @@ import {
   useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
 import {
   buildScheduleRows,
   resolveScheduleHost,
   scheduleHostSummary,
   SCHEDULES_HELP_URL,
   type ScheduleRowView,
-} from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/schedules";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   EnvironmentId,
   isGlobalAssistant,
   PROJECT_SCHEDULE_LIMIT,
   ProjectId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Linking, Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

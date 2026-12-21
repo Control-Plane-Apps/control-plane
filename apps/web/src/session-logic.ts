@@ -3,23 +3,23 @@ import {
   ASSISTANT_PING_ACTIVITY_KIND,
   ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
   ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   requestKindFromRequestType,
   type PendingApproval,
-} from "@t3tools/client-runtime/pending-requests";
-import { UserInputAttachmentAnswerPayload } from "@t3tools/contracts";
-import { foldUserInputActivities } from "@t3tools/client-runtime/work-log/user-input";
+} from "@cp/client-runtime/pending-requests";
+import { UserInputAttachmentAnswerPayload } from "@cp/contracts";
+import { foldUserInputActivities } from "@cp/client-runtime/work-log/user-input";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Arr from "effect/Array";
 import { shallow } from "zustand/vanilla/shallow";
-import { isBackgroundTaskActivity } from "@t3tools/client-runtime/state/subagentRuntime";
+import { isBackgroundTaskActivity } from "@cp/client-runtime/state/subagentRuntime";
 import {
   taskProposeCallOf,
   withTaskProposeCall,
   type TaskProposeCall,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import {
   commandDetailRepeatsCommand,
   extractCommandOutputText,
@@ -29,8 +29,8 @@ import {
   workEntryIndicatesToolSuccess,
   workLogEntryIsToolLike,
   type WorkLogToolLifecycleStatus,
-} from "@t3tools/client-runtime/work-log/presentation";
-import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
+} from "@cp/client-runtime/work-log/presentation";
+import { extractToolActivityPresentation } from "@cp/client-runtime/work-log/tool-presentation";
 import {
   isToolLifecycleItemType,
   type AssetResource,
@@ -40,7 +40,7 @@ import {
   type ToolLifecycleItemType,
   type ThreadId,
   type TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   isImageAttachment,
@@ -53,16 +53,16 @@ import {
   type TurnDiffSummary,
 } from "./types";
 
-export type { PendingApproval, PendingUserInput } from "@t3tools/client-runtime/pending-requests";
+export type { PendingApproval, PendingUserInput } from "@cp/client-runtime/pending-requests";
 
-export { formatDuration } from "@t3tools/shared/orchestrationTiming";
+export { formatDuration } from "@cp/shared/orchestrationTiming";
 
 export {
   workEntryDisplayIndicatesToolFailure,
   workEntryIndicatesToolSuccess,
   workLogEntryIsToolLike,
   type WorkLogToolLifecycleStatus,
-} from "@t3tools/client-runtime/work-log/presentation";
+} from "@cp/client-runtime/work-log/presentation";
 
 export interface WorkLogEntry {
   quietReceipt?: {
@@ -85,9 +85,9 @@ export interface WorkLogEntry {
   changedFiles?: ReadonlyArray<string>;
   tone: "thinking" | "tool" | "info" | "error";
   toolTitle?: string;
-  toolSurface?: import("@t3tools/contracts").ToolActivitySurface;
-  toolIcon?: import("@t3tools/contracts").ToolActivityIcon;
-  toolSource?: import("@t3tools/contracts").ToolActivitySource;
+  toolSurface?: import("@cp/contracts").ToolActivitySurface;
+  toolIcon?: import("@cp/contracts").ToolActivityIcon;
+  toolSource?: import("@cp/contracts").ToolActivitySource;
   toolData?: unknown;
   itemType?: ToolLifecycleItemType;
   requestKind?: PendingApproval["requestKind"];

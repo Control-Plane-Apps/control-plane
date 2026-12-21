@@ -1,13 +1,13 @@
-import type { AssistantEntry } from "@t3tools/client-runtime/state/assistants";
-import { countRunningAgents } from "@t3tools/client-runtime/state/assistants";
+import type { AssistantEntry } from "@cp/client-runtime/state/assistants";
+import { countRunningAgents } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   hasUnseenCompletion,
   resolveSidebarThreadStatus,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 

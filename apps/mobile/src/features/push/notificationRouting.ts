@@ -2,7 +2,7 @@ import {
   PUSH_ACTION_REPLY,
   type PushNotificationData,
   type PushNotificationKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 // Fork-owned. Where a tap on a Control Plane notification goes. Pure, so the
 // routing is testable without expo-notifications.

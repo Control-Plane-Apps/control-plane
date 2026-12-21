@@ -1,5 +1,5 @@
-import type { FolderResolution } from "@t3tools/client-runtime/state/assistant-flows";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { FolderResolution } from "@cp/client-runtime/state/assistant-flows";
+import type { EnvironmentId } from "@cp/contracts";
 
 // Fork-owned. The copy and gating of the New Project sheet (design A1). Same
 // rules as the desktop dialog.

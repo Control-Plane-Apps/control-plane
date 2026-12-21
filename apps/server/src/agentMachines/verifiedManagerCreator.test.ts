@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { AuthSessionId, EnvironmentId, type RemoteAgentRecord } from "@t3tools/contracts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { AuthSessionId, EnvironmentId, type RemoteAgentRecord } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

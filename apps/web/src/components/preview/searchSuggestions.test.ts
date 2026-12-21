@@ -1,4 +1,4 @@
-import { BUILT_IN_BROWSER_PROFILES, INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
+import { BUILT_IN_BROWSER_PROFILES, INCOGNITO_BROWSER_PROFILE_ID } from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("~/hooks/useSettings", () => ({ useClientSettings: vi.fn() }));

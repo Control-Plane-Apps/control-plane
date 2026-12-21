@@ -1,4 +1,4 @@
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   MessageId,
   type ManagerPhaseApproval,
@@ -8,7 +8,7 @@ import {
   type ProjectId,
   type OrchestrationEvent,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";

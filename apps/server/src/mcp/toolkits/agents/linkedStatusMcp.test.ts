@@ -16,7 +16,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AgentCreateLockLive, PlacedManagerRpcLive } from "../../../reach/placedManagerHost.ts";
 import { PlacedManagerRpc } from "../../../reach/placedManagerProtocol.ts";
 import { ServerEnvironment } from "../../../environment/ServerEnvironment.ts";

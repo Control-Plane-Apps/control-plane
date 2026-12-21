@@ -9,8 +9,8 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
-import { HostProcessEnvironment, HostProcessHostname } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessHostname } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

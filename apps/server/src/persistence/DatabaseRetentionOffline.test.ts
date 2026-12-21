@@ -13,7 +13,7 @@ import * as Layer from "effect/Layer";
 import { Command } from "effect/unstable/cli";
 import { describe, expect } from "vite-plus/test";
 
-import * as NetService from "@t3tools/shared/Net";
+import * as NetService from "@cp/shared/Net";
 import { dbPruneCommand } from "../cli/dbPrune.ts";
 import { ServerConfig } from "../config.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../orchestration/Layers/ProjectionPipeline.ts";

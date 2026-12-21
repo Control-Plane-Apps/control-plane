@@ -10,7 +10,7 @@ import {
   type ProjectId,
   type StatusRemoteAgent,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { remoteAgentCreator, remoteProjectAgentRow } from "./remoteProjectAgent.ts";

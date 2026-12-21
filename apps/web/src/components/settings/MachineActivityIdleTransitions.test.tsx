@@ -1,4 +1,4 @@
-import type { AgentMachineStatus, AgentMachineTurnover } from "@t3tools/contracts";
+import type { AgentMachineStatus, AgentMachineTurnover } from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";

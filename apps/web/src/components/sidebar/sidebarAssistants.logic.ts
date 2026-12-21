@@ -1,12 +1,12 @@
-import { visibleAssistantAgentRows } from "@t3tools/client-runtime/state/assistant-lists";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { AssistantAgentSections } from "@t3tools/client-runtime/state/assistants";
+import { visibleAssistantAgentRows } from "@cp/client-runtime/state/assistant-lists";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
+import type { AssistantAgentSections } from "@cp/client-runtime/state/assistants";
 import {
   assistantThreadRole,
   type EnvironmentId,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { orderItemsByPreferredIds } from "../Sidebar.logic";
 
@@ -21,7 +21,7 @@ export {
   visibleAssistantAgentRows,
   type AssistantAgentRow,
   type SidebarRollupStatus,
-} from "@t3tools/client-runtime/state/assistant-lists";
+} from "@cp/client-runtime/state/assistant-lists";
 
 /**
  * Applies the saved manual order of the Projects section. Projects without a

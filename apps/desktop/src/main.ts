@@ -15,10 +15,10 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import * as NetService from "@t3tools/shared/Net";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import type { RemoteT3RunnerOptions } from "@t3tools/ssh/tunnel";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import * as NetService from "@cp/shared/Net";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
+import type { RemoteT3RunnerOptions } from "@cp/ssh/tunnel";
 import serverPackageJson from "../../server/package.json" with { type: "json" };
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";

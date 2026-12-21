@@ -3,7 +3,7 @@ import type {
   DesktopAppStageLabel,
   DesktopRuntimeArch,
   DesktopRuntimeInfo,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,8 +17,8 @@ import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { syncHomeProbe } from "./DesktopHomeProbe.ts";
 import { resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
-import { logHomeWarnings, resolveHomeSync } from "@t3tools/shared/home";
-import type { OtlpProtocol } from "@t3tools/shared/observability";
+import { logHomeWarnings, resolveHomeSync } from "@cp/shared/home";
+import type { OtlpProtocol } from "@cp/shared/observability";
 
 export interface MakeDesktopEnvironmentInput {
   readonly dirname: string;
@@ -90,7 +90,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly resolvePickFolderDefaultPath: (rawOptions: unknown) => Option.Option<string>;
     readonly resolveResourcePathCandidates: (fileName: string) => readonly string[];
   }
->()("@t3tools/desktop/app/DesktopEnvironment") {}
+>()("@cp/desktop/app/DesktopEnvironment") {}
 
 const APP_BASE_NAME = "Control Plane";
 

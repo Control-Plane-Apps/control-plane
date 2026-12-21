@@ -4,14 +4,14 @@ import {
   type ScopedThreadRef,
   type ThreadId,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useAllProjectDecisionCount } from "../status/useAllProjectDecisions";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { ChevronDownIcon, ListChecksIcon } from "~/icons";
 import {
   memo,

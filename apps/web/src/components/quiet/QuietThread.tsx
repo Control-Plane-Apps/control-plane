@@ -1,6 +1,6 @@
-import { isCoordinatorPulse, pulseDetail } from "@t3tools/client-runtime/state/coordinatorPulse";
+import { isCoordinatorPulse, pulseDetail } from "@cp/client-runtime/state/coordinatorPulse";
 import { decisionValue, type QuietSnapshot } from "./quietUpdates";
-import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
+import type { QuietDecision, QuietRevision, QuietThreadState } from "@cp/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 function timestamp(value: string) {

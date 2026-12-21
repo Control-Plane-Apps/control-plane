@@ -1,4 +1,4 @@
-import { NOTICE_EXCERPT_MAX_LENGTH } from "@t3tools/contracts";
+import { NOTICE_EXCERPT_MAX_LENGTH } from "@cp/contracts";
 import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 

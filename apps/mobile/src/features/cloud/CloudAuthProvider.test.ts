@@ -4,7 +4,7 @@ import {
   managedRelayAccountChanges,
   managedRelaySessionAtom,
   managedRelaySessionBootstrapAtom,
-} from "@t3tools/client-runtime/relay";
+} from "@cp/client-runtime/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

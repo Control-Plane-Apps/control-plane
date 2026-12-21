@@ -8,7 +8,7 @@
  * fixed parameters the endpoint needs. Any failure yields no suggestions.
  */
 
-import { browserSearchSuggestionQuery } from "@t3tools/shared/browserAddress";
+import { browserSearchSuggestionQuery } from "@cp/shared/browserAddress";
 
 export const SEARCH_SUGGESTIONS_ENDPOINT = "https://suggestqueries.google.com/complete/search";
 export const MAX_SEARCH_SUGGESTIONS = 4;

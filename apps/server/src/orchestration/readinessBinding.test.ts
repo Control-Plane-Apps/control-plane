@@ -9,8 +9,8 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
-} from "@t3tools/contracts";
-import { HostProcessEnvironment, HostProcessHomeDirectory } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessHomeDirectory } from "@cp/shared/hostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

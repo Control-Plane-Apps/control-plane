@@ -1,4 +1,4 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   activeSummaryPullRequests,
   groupSummaryWaiting,
@@ -11,8 +11,8 @@ import {
   visibleSummarySections,
   type SummaryPage,
   type SummaryPullRequest,
-} from "@t3tools/client-runtime/state/projectSummary";
-import type { ProjectStatus } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projectSummary";
+import type { ProjectStatus } from "@cp/contracts";
 import { type ReactNode, useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";

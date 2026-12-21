@@ -1,18 +1,18 @@
-import { planDefaultModelOverridePatch } from "@t3tools/client-runtime/state/assistant-flows";
+import { planDefaultModelOverridePatch } from "@cp/client-runtime/state/assistant-flows";
 import {
   isAtomCommandInterrupted,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   isRunningAgent,
   type ModelSelection,
   type ProjectIconOverride,
   type ProjectMarkId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import { useMemo } from "react";
 import { Alert, Platform } from "react-native";

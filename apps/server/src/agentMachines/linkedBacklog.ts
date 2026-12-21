@@ -5,7 +5,7 @@ import {
   type ProjectId,
   type ThreadId,
   type OrchestrationAgentMessageSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";

@@ -1,4 +1,4 @@
-import { MessageId, OrchestrationCheckpointFile, ThreadId, TurnId } from "@t3tools/contracts";
+import { MessageId, OrchestrationCheckpointFile, ThreadId, TurnId } from "@cp/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import * as Effect from "effect/Effect";

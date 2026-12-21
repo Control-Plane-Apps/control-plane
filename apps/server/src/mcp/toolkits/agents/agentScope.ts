@@ -15,8 +15,8 @@ import {
   type RuntimeMode,
   RuntimeMode as RuntimeModeSchema,
   type ServerProvider,
-} from "@t3tools/contracts";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { resolveSelectableModel } from "@cp/shared/model";
 
 import { agentSendId, capUtf8 } from "../../../orchestration/agentProtocol.ts";
 import type { ProjectionThreadMessage } from "../../../persistence/Services/ProjectionThreadMessages.ts";

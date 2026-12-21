@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - resolve actual filesystem owners including aliases.
-import { GitCommandError } from "@t3tools/contracts";
+import { GitCommandError } from "@cp/contracts";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";

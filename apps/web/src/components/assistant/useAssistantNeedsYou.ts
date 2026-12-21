@@ -2,16 +2,16 @@ import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import {
   selectAssistantDecisions,
   mergeAssistantStatusBoards,
-} from "@t3tools/client-runtime/state/assistant-home";
-import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
-import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
+} from "@cp/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@cp/client-runtime/state/statusActionSupport";
+import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
 import type {
   AssistantNeedsYouEntry,
   AssistantStatusBoard,
   AssistantNeedsYouResult,
   EnvironmentId,
-} from "@t3tools/contracts";
-import { statusKindOf, visibleProjectStatuses, WS_METHODS } from "@t3tools/contracts";
+} from "@cp/contracts";
+import { statusKindOf, visibleProjectStatuses, WS_METHODS } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";

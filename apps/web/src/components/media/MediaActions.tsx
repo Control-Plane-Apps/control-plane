@@ -1,11 +1,11 @@
-import type { MediaActionId } from "@t3tools/client-runtime/media-actions";
+import type { MediaActionId } from "@cp/client-runtime/media-actions";
 import {
   mediaReferenceFileName,
   type MediaReference,
-} from "@t3tools/client-runtime/media-reference";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { AssetResource, ContextMenuItem, EnvironmentId } from "@t3tools/contracts";
+} from "@cp/client-runtime/media-reference";
+import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
+import type { AssetResource, ContextMenuItem, EnvironmentId } from "@cp/contracts";
 import { useCallback, useRef, useState, type ReactElement } from "react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";

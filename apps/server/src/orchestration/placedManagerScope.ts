@@ -1,4 +1,4 @@
-import type { OrchestrationCommand, OrchestrationReadModel } from "@t3tools/contracts";
+import type { OrchestrationCommand, OrchestrationReadModel } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import type { ValidatedPlacedManager } from "../mcp/toolkits/agents/placedManagerAuthority.ts";

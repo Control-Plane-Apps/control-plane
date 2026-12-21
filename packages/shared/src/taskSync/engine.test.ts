@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off - the engine under test takes a plain clock.
-import type { Task, TaskIntent, TaskSyncSubscription } from "@t3tools/contracts";
+import type { Task, TaskIntent, TaskSyncSubscription } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

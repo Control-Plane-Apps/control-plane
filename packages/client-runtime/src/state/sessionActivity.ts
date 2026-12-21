@@ -2,7 +2,7 @@ import type {
   OrchestrationLatestTurn,
   OrchestrationSession,
   OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export type SessionActivityLabel = "Compacting context…" | "Rotating coordinator session…" | null;
 

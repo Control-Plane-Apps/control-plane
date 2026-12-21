@@ -1,4 +1,4 @@
-import { ClaudePlanRole, NonNegativeInt, ProviderInstanceId } from "@t3tools/contracts";
+import { ClaudePlanRole, NonNegativeInt, ProviderInstanceId } from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 export const CLAUDE_PLAN_PEER_PATH = "/api/agent-machine/claude-plan";

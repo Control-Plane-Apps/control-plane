@@ -1,4 +1,4 @@
-import { CHAT_GLYPH_PATHS, type ChatGlyphName } from "@t3tools/shared/chatGlyphs";
+import { CHAT_GLYPH_PATHS, type ChatGlyphName } from "@cp/shared/chatGlyphs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";

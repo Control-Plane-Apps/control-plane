@@ -1,18 +1,18 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
+import { derivePhysicalProjectKey } from "@cp/client-runtime/state/project-grouping";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type {
   EnvironmentId,
   ProjectAssistantPatch,
   ScopedProjectRef,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 

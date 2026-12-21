@@ -4,7 +4,7 @@ import {
   QUOTE_REPLY_ASSISTANT_LABEL,
   QUOTE_REPLY_SELF_LABEL,
   quoteReplyText,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyStatusReplyTag } from "../status/statusReplyStore";

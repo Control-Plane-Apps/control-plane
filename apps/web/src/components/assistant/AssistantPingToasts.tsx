@@ -1,5 +1,5 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { collectPings } from "@t3tools/client-runtime/state/assistant-home";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { collectPings } from "@cp/client-runtime/state/assistant-home";
 import { useEffect, useMemo, useRef } from "react";
 
 import { useThreadDetail } from "~/state/entities";

@@ -1,4 +1,4 @@
-import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
+import { resolveEnvironmentMachineKind } from "@cp/contracts";
 import { ChevronDownIcon, LayersIcon } from "~/icons";
 import type { ReactNode } from "react";
 

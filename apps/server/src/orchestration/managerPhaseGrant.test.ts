@@ -6,7 +6,7 @@ import { makeFakePeer, makeRecord, MemoryRemoteAgentStore } from "../agentMachin
 import { linkedBacklog, selectLinkedHost } from "../agentMachines/linkedBacklog.ts";
 import type { PlacementInputs } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgentError, RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
-import type { RemoteAgentRecord } from "@t3tools/contracts";
+import type { RemoteAgentRecord } from "@cp/contracts";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
 import { managerPhases } from "./managerPhases.ts";
@@ -25,7 +25,7 @@ import {
   ThreadId,
   type ManagerPhaseApproval,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";

@@ -1,4 +1,4 @@
-import type { PreviewAutomationStatus } from "@t3tools/contracts";
+import type { PreviewAutomationStatus } from "@cp/contracts";
 
 /**
  * Explains a tab's `visible` flag to the agent. An `open: true` preview lives in

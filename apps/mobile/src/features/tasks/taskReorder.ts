@@ -1,5 +1,5 @@
-import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
-import type { Task } from "@t3tools/contracts";
+import { planPinnedReorder } from "@cp/client-runtime/state/thread-sort";
+import type { Task } from "@cp/contracts";
 
 // Fork-owned. The arithmetic behind long-press drag reordering in the task
 // lists. Rows report their frames; the lifted row's centre picks the slot.
