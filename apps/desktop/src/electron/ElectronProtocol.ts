@@ -299,9 +299,12 @@ export const make = Effect.gen(function* () {
           Effect.provideContext(context),
           Effect.catchCause(() => Effect.succeed(null)),
         ));
-      const evidence = loader && config && "assetDirectory" in input
-        ? yield* Effect.promise(() => openUiEvidence(config, input.assetDirectory, loader).catch(() => undefined))
-        : undefined;
+      const evidence =
+        loader && config && "assetDirectory" in input
+          ? yield* Effect.promise(() =>
+              openUiEvidence(config, input.assetDirectory, loader).catch(() => undefined),
+            )
+          : undefined;
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
       yield* Effect.acquireRelease(

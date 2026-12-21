@@ -531,10 +531,17 @@ function EventRouter() {
   useEffect(() => {
     if (
       primaryEnvironment?.connection.phase !== "connected" ||
-      primaryEnvironment.environmentId !== serverConfig?.environment.environmentId
-    ) return;
+      primaryEnvironment.environmentId !== serverConfig?.environment.environmentId ||
+      primaryEnvironment.environmentId !== serverWelcome?.environment.environmentId
+    )
+      return;
     return window.desktopUiUpdates?.onEvidenceProbe?.(desktopUiReceipts.evidenceReady);
-  }, [primaryEnvironment?.connection.phase, primaryEnvironment?.environmentId, serverConfig]);
+  }, [
+    primaryEnvironment?.connection.phase,
+    primaryEnvironment?.environmentId,
+    serverConfig?.environment.environmentId,
+    serverWelcome?.environment.environmentId,
+  ]);
 
   useEffect(() => {
     desktopUiReceipts.authenticatedWelcome(
