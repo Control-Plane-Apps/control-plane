@@ -233,10 +233,16 @@ import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
 import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+import { quietOwner } from "@t3tools/contracts";
 import { QuietThread } from "./quiet/QuietThread";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
-import { useQuietRead } from "./quiet/useQuietRead";
+import { useQuietClock, useQuietRead, useQuietRetry } from "./quiet/useQuietRead";
 import { restoreQuietDraft, useQuietDraft } from "./quiet/useQuietDraft";
+import {
+  quietAutoDecision,
+  quietDraftChanged,
+  statusDecisionButtonReplyText,
+} from "@t3tools/contracts";
 import { requestDecision } from "./quiet/decisionRequest";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { AgentSummary } from "./status/AgentSummary";
@@ -435,7 +441,7 @@ import { createPageScrollController, type PageScrollKey } from "./chat/pageScrol
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
-import { MessagesTimeline } from "./chat/MessagesTimeline";
+import { MessagesTimeline, QuietRows } from "./chat/MessagesTimeline";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import { resolveComposerTimelineInset, resolveScrollToEndClearance } from "./composerFooterLayout";
@@ -3630,23 +3636,27 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadShell?.quietThread,
     activeServerThread?.quietThread,
   );
-  const draftRevision = useQuietDraft(activeThreadKey, quiet, composerHasUnsentContent);
+  const { revision: draftRevision, switchRevision } = useQuietDraft(
+    activeThreadKey,
+    quiet,
+    composerHasUnsentContent,
+  );
+  const retryQuietAnswer = useQuietRetry(activeThreadRef);
   const markQuietRead = useQuietRead(activeThreadRef, quiet, threadSyncPhase === null);
+  const quietAssistant = activeProject?.assistant?.scope === "global" || !!globalAssistantChrome;
   const quietView = useMemo(
-    () => quietTimeline(quiet, channelMessages, workLogEntries),
-    [quiet, channelMessages, workLogEntries],
+    () => quietTimeline(quiet, channelMessages, workLogEntries, quietAssistant),
+    [quiet, channelMessages, workLogEntries, quietAssistant],
   );
   const visibleTimelineMessages = quietView.messages;
   const quietWorking = !!activeRunningTurnId && quietView.automated.has(activeRunningTurnId);
   const hasQuietFooter =
     quiet &&
-    (quiet.activeCount ||
-      quiet.activity.length ||
+    (quietView.tail.length ||
+      quiet.activeCount ||
       quiet.items.length ||
       quiet.history.length ||
-      quiet.decisions.length ||
-      quietView.hidden.length ||
-      quietView.details.length);
+      quiet.decisions.length);
   const timelineProjectionRef = useRef<{
     threadKey: string | null;
     projection: TimelineEntriesProjection;
@@ -4888,7 +4898,7 @@ export default function ChatView(props: ChatViewProps) {
   // the same send path, now when the coordinator is idle or at its next
   // boundary when it is busy. The live draft and its Re: tag stay as they are.
   const sendStatusAnswer = useCallback(
-    (status: ProjectStatus) => {
+    (status: ProjectStatus, second = false) => {
       const decision = status.decision;
       if (!activeThreadKey || decision === undefined || decision.answeredAt !== undefined) return;
       const queue = useQueuedMessageStore.getState().queuesByThreadKey[activeThreadKey] ?? [];
@@ -4899,7 +4909,10 @@ export default function ChatView(props: ChatViewProps) {
       if (recommendationsInFlightRef.current.has(key) && sendInFlightRef.current) return;
       recommendationsInFlightRef.current.add(key);
       useQueuedMessageStore.getState().enqueue(activeThreadKey, {
-        prompt: recommendationReplyText(status, decision),
+        prompt:
+          second && decision.secondAnswer
+            ? statusDecisionButtonReplyText(status, decision, decision.secondAnswer)
+            : recommendationReplyText(status, decision),
         images: [],
         files: [],
         terminalContexts: [],
@@ -6016,8 +6029,7 @@ export default function ChatView(props: ChatViewProps) {
   // The caret's dot marks messages that arrived below while it was showing.
   const scrollCaretBaselineRef = useRef<{ key: string | null; count: number } | null>(null);
   const [scrollCaretHasNewMessages, setScrollCaretHasNewMessages] = useState(false);
-  const unreadQuietUpdate =
-    quiet && quiet.revision > quiet.readRevision && (quiet.items.length || quiet.decisions.length);
+  const unreadQuietUpdate = quiet && quiet.revision > quiet.readRevision;
   const visibleTimelineMessageCount = visibleTimelineMessages.length;
   useEffect(() => {
     const baseline = scrollCaretBaselineRef.current;
@@ -6394,6 +6406,73 @@ export default function ChatView(props: ChatViewProps) {
   const supportsPinning = serverConfig?.environment.capabilities.threadPinning === true;
   const activeThreadPinned = supportsPinning && activeThreadShell?.pinnedAt != null;
   const nowMinute = useNowMinute();
+  const readingQuiet = useRef(false);
+  const markReadingQuiet = useCallback((open: boolean) => {
+    readingQuiet.current = open;
+  }, []);
+  const quietNow = useQuietClock(quiet?.decisions, Date.parse(nowMinute + ":00Z"));
+  const attemptedQuestion = useRef<string | null>(null);
+  const latestDirect = quietView.messages.findLast(
+    (message) => message.role === "user" && !message.source,
+  );
+  const autoQuestion = quietAutoDecision(
+    quiet,
+    activeProject?.assistant?.scope === "global" || !!globalAssistantChrome,
+    quietNow,
+    latestDirect?.createdAt,
+  );
+  useEffect(() => {
+    if (!activeThreadKey || !activeThreadRef || !quiet || !autoQuestion || threadSyncPhase !== null)
+      return;
+    const identity = JSON.stringify([activeThreadKey, autoQuestion.id, autoQuestion.version]);
+    if (attemptedQuestion.current === identity) return;
+    attemptedQuestion.current = identity;
+    if (
+      document.querySelector("[data-decision-deck]") ||
+      readingQuiet.current ||
+      composerHasUnsentContent ||
+      statusReplyTag ||
+      quoteReplyDraft ||
+      !timelineLiveFollowEnabled ||
+      !isAtEndRef.current ||
+      document.visibilityState !== "visible" ||
+      (isWorking && !quietWorking)
+    )
+      return;
+    requestDecision({
+      threadKey: activeThreadKey,
+      target: autoQuestion,
+      order: quiet.decisions,
+      automatic: true,
+    });
+    useRightPanelStore.getState().open(activeThreadRef, "status");
+  }, [
+    activeThreadKey,
+    activeThreadRef,
+    quiet,
+    autoQuestion,
+    threadSyncPhase,
+    composerHasUnsentContent,
+    statusReplyTag,
+    quoteReplyDraft,
+    timelineLiveFollowEnabled,
+    isWorking,
+    quietWorking,
+  ]);
+  const updatedQuestion =
+    statusReplyTag?.openedAt &&
+    !statusReplyTag.relay &&
+    !statusReplyTag.asking &&
+    statusReplySource?.decision &&
+    !statusReplySource.decision.answeredAt &&
+    statusReplySource.decision.openedAt !== statusReplyTag.openedAt
+      ? statusReplySource
+      : undefined;
+  const changedDraft =
+    !statusReplyTag &&
+    !quoteReplyDraft &&
+    composerHasUnsentContent &&
+    quietDraftChanged(quiet, draftRevision);
   const snoozeNow = new Date().toISOString();
   const activeThreadSnoozed =
     activeThreadShell !== null &&
@@ -10740,6 +10819,8 @@ export default function ChatView(props: ChatViewProps) {
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
                   listRef={legendListRef}
                   threadTitle={heldTimelineShell?.title ?? activeThread.title}
+                  retryQuietAnswer={retryQuietAnswer}
+                  answerReceipts={paintOnlyDisplayedTimeline ? undefined : quiet?.answerReceipts}
                   quietFooter={
                     !paintOnlyDisplayedTimeline &&
                     hasQuietFooter &&
@@ -10749,12 +10830,23 @@ export default function ChatView(props: ChatViewProps) {
                       <QuietThread
                         key={activeThreadKey}
                         state={quiet}
-                        draftRevision={draftRevision}
+                        scrollCaretVisible={scrollCaretVisible}
+                        reading={markReadingQuiet}
                         onRead={markQuietRead}
+                        now={quietNow}
+                        ownerAction={(item) => {
+                          const project = quietOwner(item, allProjects);
+                          const coordinator = project?.assistant?.coordinatorThreadId;
+                          if (!project || !coordinator) return;
+                          const ref = scopeThreadRef(project.environmentId, coordinator);
+                          if (readThreadShell(ref)?.projectId !== project.id) return;
+                          return () => openLinkedThread(ref);
+                        }}
                         timeline={quietView}
+                        renderRows={(entries) => <QuietRows entries={entries} />}
                         conversation={composerHasUnsentContent || (isWorking && !quietWorking)}
                         projectName={
-                          globalAssistantChrome
+                          quietAssistant
                             ? (id) =>
                                 allProjects.find(
                                   (project) =>
@@ -10762,11 +10854,6 @@ export default function ChatView(props: ChatViewProps) {
                                     project.environmentId === activeThreadRef.environmentId,
                                 )?.title ?? "Project"
                             : undefined
-                        }
-                        openThread={(id) =>
-                          openLinkedThread(
-                            scopeThreadRef(activeThreadRef.environmentId, ThreadId.make(id)),
-                          )
                         }
                         openDecision={(target, order) => {
                           requestDecision({ threadKey: activeThreadKey, target, order });
@@ -10879,7 +10966,7 @@ export default function ChatView(props: ChatViewProps) {
                     data-chat-scroll-caret="true"
                     aria-label={
                       unreadQuietUpdate
-                        ? "Update ready, scroll to summary"
+                        ? "New update, scroll to end"
                         : scrollCaretHasNewMessages
                           ? "New messages, scroll to end"
                           : "Scroll to end"
@@ -10940,6 +11027,25 @@ export default function ChatView(props: ChatViewProps) {
                     </div>
                   ) : null}
                   <DecisionDeckSlot className="pb-2.5" />
+                  {updatedQuestion || changedDraft ? (
+                    <div className="pb-2 text-[13px] text-(--text-2)" role="status">
+                      {updatedQuestion
+                        ? "This question changed. "
+                        : "The decision list changed while you were typing. "}
+                      {quiet?.decisions.length || updatedQuestion ? (
+                        <button
+                          type="button"
+                          className="cursor-pointer font-medium text-(--text) underline"
+                          onClick={() => {
+                            if (updatedQuestion) startStatusReply(updatedQuestion);
+                            switchRevision();
+                          }}
+                        >
+                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div
                     className="relative"
                     style={

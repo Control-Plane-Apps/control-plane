@@ -138,17 +138,22 @@ h2 {
   background: var(--ink);
   color: var(--on-primary);
 }
+.button.secondary,
+.button.iphone {
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.button.secondary:hover,
+.button.iphone:hover {
+  background: var(--surface);
+}
 .download-short {
+  display: none;
+}
+.free-docs {
   display: none;
 }
 .button.primary:hover {
   opacity: 0.88;
-}
-/* Apple's badge stays unaltered; the .actions gap keeps its clear space. */
-.badge img {
-  display: block;
-  width: 144px;
-  height: 48px;
 }
 .free {
   margin-left: 6px;
@@ -447,6 +452,173 @@ footer nav a {
   margin: 0;
 }
 
+/* Docs */
+.docs {
+  display: grid;
+  grid-template-columns: 5fr 7fr;
+  gap: 0 clamp(40px, 6vw, 96px);
+  padding: clamp(36px, 4vw, 56px) 0 96px;
+}
+.docs h1 {
+  grid-column: 1 / -1;
+  margin: 0 0 clamp(40px, 5vw, 72px);
+  font-size: clamp(46px, 7.6vw, 108px);
+  line-height: 0.98;
+  letter-spacing: -0.05em;
+}
+.toc {
+  position: sticky;
+  top: 32px;
+  align-self: start;
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 32px 48px;
+}
+.toc p {
+  margin: 0 0 6px;
+  font-weight: 600;
+}
+.toc ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.toc a {
+  display: block;
+  padding: 4px 0;
+}
+.docs .document {
+  min-width: 0;
+  max-width: none;
+  padding: 0;
+}
+.docs section {
+  padding-bottom: 64px;
+  scroll-margin-top: 32px;
+}
+.docs section:last-child {
+  padding-bottom: 0;
+}
+.docs h2 {
+  margin: 0 0 16px;
+  font-size: 34px;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+.docs h3 {
+  margin: 40px 0 12px;
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+.docs section p,
+.docs section li,
+.docs dd,
+.docs td {
+  font-size: 17px;
+}
+.docs section ol,
+.docs section ul {
+  padding-left: 22px;
+}
+.docs strong,
+.docs dt {
+  color: var(--ink);
+  font-weight: 600;
+}
+.docs dl {
+  margin: 24px 0;
+  border-top: 1px solid var(--line);
+}
+.docs dl div {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  gap: 4px 20px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.docs dd {
+  margin: 0;
+}
+.docs dd,
+.docs td {
+  color: var(--ink2);
+}
+.docs code {
+  font:
+    0.88em ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  overflow-wrap: anywhere;
+}
+.docs pre {
+  margin: 16px 0;
+  padding: 16px 20px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--ink);
+  line-height: 1.6;
+}
+.docs pre code {
+  display: block;
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: normal;
+}
+.docs .say-this code {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 17px;
+  white-space: normal;
+}
+.docs table {
+  width: 100%;
+  margin: 24px 0;
+  border-collapse: collapse;
+  text-align: left;
+}
+.docs th,
+.docs td {
+  padding: 14px 20px 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.docs th {
+  font-weight: 600;
+}
+.docs thead th {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.shot {
+  margin: 28px 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+/* These screens draw their own border. */
+.shot.plain {
+  border: 0;
+  border-radius: 0;
+}
+
+@media (max-width: 800px) {
+  .docs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .toc {
+    position: static;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 28px 20px;
+    margin-bottom: 64px;
+  }
+  .toc a {
+    padding: 8px 0;
+  }
+}
+
 @media (max-width: 640px) {
   .wrap {
     width: calc(100% - 40px);
@@ -462,6 +634,15 @@ footer nav a {
   }
   .document h1 {
     font-size: 40px;
+  }
+  .docs h2 {
+    font-size: 30px;
+  }
+  .docs dl div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .docs pre {
+    padding: 14px 16px;
   }
 }
 
@@ -486,28 +667,32 @@ footer nav a {
     --action-height: 48px;
     container-type: inline-size;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
-  .badge {
-    order: -1;
-  }
-  .badge img {
-    height: var(--action-height);
-  }
-  .actions .primary {
+  .actions .primary,
+  .actions .iphone {
     min-width: 0;
     height: var(--action-height);
     justify-content: center;
-    padding: 0 12px;
+    padding: 0 8px;
     font-size: 15px;
     white-space: nowrap;
-    background: var(--surface);
-    color: var(--ink);
-    box-shadow: inset 0 0 0 1px var(--line);
   }
-  /* Badge, gap, pill padding and the full 15px label need 310px together. */
-  @container (width < 310px) {
+  /* A phone can open the App Store but not a Mac download, so that leads. */
+  .actions .iphone {
+    order: -1;
+    background: var(--ink);
+    box-shadow: none;
+    color: var(--on-primary);
+  }
+  .actions .primary {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--ink);
+  }
+  /* Two full 15px labels with their padding and the gap need 318px. */
+  @container (width < 318px) {
     .download-full {
       display: none;
     }
@@ -515,8 +700,22 @@ footer nav a {
       display: inline;
     }
   }
+  /* The docs link joins the line below, so the buttons stay on one row. */
+  .actions .secondary {
+    display: none;
+  }
   .free {
     grid-column: 1 / -1;
+    margin-top: 4px;
+  }
+  .free-docs {
+    display: inline;
+  }
+  .free-docs a {
+    display: inline-block;
+    color: var(--ink);
+    font-weight: 600;
+    white-space: nowrap;
   }
   .stage {
     display: flow-root;

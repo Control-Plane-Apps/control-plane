@@ -22,6 +22,7 @@ export interface QuietCheckpoint {
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
+  answerReceipts?: QuietThreadState["answerReceipts"];
   activity?: readonly QuietActivity[];
   activeCount?: number;
   items?: readonly QuietSummaryItem[];
@@ -82,13 +83,17 @@ const key = (item: {
       : [item.projectId, item.statusId],
   );
 const urgent = new Set(["risk", "hold", "failed", "blocking", "safety", "release-hold"]);
+const explicitStop = (kind: string) =>
+  kind === "hold" || kind === "risk" || kind === "release-hold";
 const finished = new Set(["done", "resolved", "verified", "completed"]);
-const itemValue = (item: QuietSummaryItem) =>
+const itemValue = (item: QuietSummaryItem, includePresentation = true) =>
   JSON.stringify([
     key(item),
     item.kind,
     item.text,
     item.url,
+    ...(includePresentation && item.since !== undefined ? [item.since, item.projectMark] : []),
+    ...(includePresentation || item.waitingOn ? [item.title, item.waitingOn] : []),
     ...(item.answerMessageId ? [item.answerMessageId] : []),
   ]);
 const choiceValue = (d: QuietDecision) =>
@@ -96,10 +101,13 @@ const choiceValue = (d: QuietDecision) =>
     key(d),
     d.id,
     d.projectTitle,
+    d.projectMark,
     d.version,
     d.question,
     d.recommendation,
     d.answer,
+    d.secondAnswer,
+    d.blocking,
     d.why,
     d.deadline,
     d.openedAt,
@@ -321,9 +329,15 @@ export class QuietThreadEngine {
         round.blocking = input.blockingIds ?? round.blocking;
         round.checkpoints = input.checkpoints ?? round.checkpoints;
       }
+      const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
+      const deliveryChanged =
+        receipts && JSON.stringify(receipts) !== JSON.stringify(previous.answerReceipts ?? []);
       round.state = {
         ...previous,
         ...(routes ? { alertIds: [] } : {}),
+        ...(deliveryChanged
+          ? { answerReceipts: receipts, receiptRevision: (previous.receiptRevision ?? 0) + 1 }
+          : {}),
         activity: activity.slice(-200),
         activeCount: fresh ? (input.activeCount ?? previous.activeCount) : previous.activeCount,
       };
@@ -380,7 +394,10 @@ export class QuietThreadEngine {
         oldItems.delete(itemKey(item));
         if (old && itemValue(old) === itemValue(item)) continue;
         const immediate =
-          urgent.has(item.kind) || item.kind === "delayed" || item.id.startsWith("handoff:");
+          (old && explicitStop(old.kind)) ||
+          urgent.has(item.kind) ||
+          item.kind === "delayed" ||
+          item.id.startsWith("handoff:");
         const action = item.kind === "your-move" || item.kind === "review";
         schedule(
           "item:" + itemKey(item),
@@ -393,9 +410,10 @@ export class QuietThreadEngine {
                   ? 60000
                   : 300000),
         );
-        if (urgent.has(item.kind) || action) alerts.push(itemValue(item));
+        if (urgent.has(item.kind) || action) alerts.push(itemValue(item, false));
       }
-      for (const id of oldItems.keys()) schedule("item:" + id, now + 60000);
+      for (const [id, old] of oldItems)
+        schedule("item:" + id, explicitStop(old.kind) ? now : now + 60000);
       const oldChoices = new Map(previous.decisions.map((d) => [key(d), d]));
       for (const d of round.decisions) {
         const old = oldChoices.get(key(d));
@@ -430,7 +448,8 @@ export class QuietThreadEngine {
           round.decisions.some(
             (d) => round.blocking.includes(d.id) && !round.publishedBlocking.includes(d.id),
           ) ||
-          JSON.stringify(previous.items.map(itemValue)) !== JSON.stringify(items.map(itemValue)) ||
+          JSON.stringify(previous.items.map((item) => itemValue(item))) !==
+            JSON.stringify(items.map((item) => itemValue(item))) ||
           JSON.stringify(previous.decisions.map(choiceValue)) !==
             JSON.stringify(round.decisions.map(choiceValue));
         if (changed) {

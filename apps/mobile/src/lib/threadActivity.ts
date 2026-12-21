@@ -436,7 +436,7 @@ function isAgentTaskStartedActivity(activity: OrchestrationThreadActivity): bool
   return typeof payload?.taskId === "string" && payload.agentKind === "agent";
 }
 
-function deriveWorkLogEntries(
+export function deriveWorkLogEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): DerivedWorkLogEntry[] {
   const ordered = Arr.sort(activities, activityOrder);
@@ -1007,7 +1007,7 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   return "zap";
 }
 
-function buildWorkEntryExpandedBody(entry: WorkLogEntry): string | null {
+export function buildWorkEntryExpandedBody(entry: WorkLogEntry): string | null {
   if (entry.agentSpawn) return agentSpawnExpandedBody(entry.agentSpawn);
   const blocks: string[] = [];
   const visibleLabel = workEntryRowLabel(entry, true).trim();

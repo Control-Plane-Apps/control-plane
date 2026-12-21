@@ -75,6 +75,7 @@ const kindFields = {
   kind: Schema.optional(ProjectStatusKind),
   action: Schema.optional(TrimmedNonEmptyString),
   url: Schema.optional(TrimmedNonEmptyString),
+  signal: Schema.optional(Schema.Literals(["hold", "risk"])),
   waitingOn: Schema.optional(TrimmedNonEmptyString),
 };
 
@@ -103,6 +104,7 @@ export const ProjectStatusDecision = Schema.Struct({
    * label and the full recommendation in the expanded detail.
    */
   answer: Schema.optional(TrimmedNonEmptyString),
+  secondAnswer: Schema.optional(TrimmedNonEmptyString),
   /** One or two sentences on why, shown when the row is expanded. */
   why: Schema.optional(TrimmedNonEmptyString),
   blocking: Schema.optional(Schema.Boolean),
@@ -118,6 +120,8 @@ export const ProjectStatusDecision = Schema.Struct({
   answeredAt: Schema.optional(IsoDateTime),
   /** Bind delivery evidence to the exact answer, never an unrelated later turn. */
   answerMessageId: Schema.optionalKey(MessageId),
+  heldAt: Schema.optionalKey(IsoDateTime),
+  confirmedAt: Schema.optionalKey(IsoDateTime),
   /** The verified Assistant machine that forwarded this user answer. */
   answerSource: Schema.optional(OrchestrationRemoteUserMessageSource),
   /**
@@ -249,6 +253,7 @@ export const ProjectStatusChange = Schema.Union([
     scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     action: Schema.optional(TrimmedNonEmptyString),
     url: Schema.optional(Schema.String),
+    signal: Schema.optional(Schema.Literals(["hold", "risk", "clear"])),
     waitingOn: Schema.optional(TrimmedNonEmptyString),
     id: ProjectStatusId,
     title: Schema.optional(TrimmedNonEmptyString),
@@ -260,6 +265,10 @@ export const ProjectStatusChange = Schema.Union([
     question: Schema.optional(TrimmedNonEmptyString),
     recommendation: Schema.optional(TrimmedNonEmptyString),
     answer: Schema.optional(TrimmedNonEmptyString),
+    secondAnswer: Schema.optional(Schema.String),
+    confirmAnswer: Schema.optionalKey(
+      Schema.Struct({ messageId: MessageId, openedAt: IsoDateTime }),
+    ),
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
     blocking: Schema.optional(Schema.Boolean),
@@ -297,6 +306,7 @@ export function isAutoAcceptArmed(decision: ProjectStatusDecision | undefined): 
   return (
     decision?.deadline !== undefined &&
     decision.autoAccept?.openedAt === decision.openedAt &&
+    decision.heldAt === undefined &&
     decision.answeredAt === undefined &&
     decision.deadlineHandled === undefined
   );

@@ -52,11 +52,10 @@ export interface SshConnectionInput {
   readonly label?: string;
 }
 
-export interface BearerConnectionUpdateInput {
+export type BearerConnectionUpdateInput = {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly httpBaseUrl: string;
-}
+} & ({ readonly httpBaseUrl: string } | { readonly renameConnectionId: string });
 
 export class ConnectionOnboarding extends Context.Service<
   ConnectionOnboarding,
@@ -229,7 +228,7 @@ const updateBearerConnection = Effect.fn(
     entry: Option.fromUndefinedOr(entry),
     credential,
   });
-  yield* registry.register(registration);
+  yield* registry.register(registration, "renameConnectionId" in input ? entry : undefined);
 });
 
 export const prepareBearerConnectionUpdate = Effect.fn(
@@ -268,8 +267,29 @@ export const prepareBearerConnectionUpdate = Effect.fn(
       detail: "Environment label cannot be empty.",
     });
   }
+  const input = options.input;
+  if ("renameConnectionId" in input) {
+    const profile = entry.profile.value;
+    if (
+      entry.target.connectionId !== input.renameConnectionId ||
+      profile.connectionId !== input.renameConnectionId ||
+      profile.environmentId !== input.environmentId ||
+      entry.target.environmentId !== input.environmentId
+    ) {
+      return yield* new ConnectionBlockedError({
+        reason: "configuration",
+        detail: "The saved environment changed. Reopen Rename and try again.",
+      });
+    }
+    // A label edit must preserve even custom paths and independent socket endpoints.
+    return new BearerConnectionRegistration({
+      target: new BearerConnectionTarget({ ...entry.target, label }),
+      profile: new BearerConnectionProfile({ ...profile, label }),
+      credential: credential.value,
+    });
+  }
   const httpBaseUrl = yield* Effect.try({
-    try: () => normalizeHttpBaseUrl(options.input.httpBaseUrl),
+    try: () => normalizeHttpBaseUrl(input.httpBaseUrl),
     catch: (cause) =>
       new ConnectionBlockedError({
         reason: "configuration",

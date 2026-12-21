@@ -94,6 +94,14 @@ describe("compact row limits", () => {
     expect(labelled.decision?.autoAccept).toBeUndefined();
   });
 
+  it("restamps the second answer and drops prior consent", () => {
+    const labelled = upsert({ answer: "Ship", secondAnswer: "Wait" }) as ProjectStatus;
+    const next = upsert({ secondAnswer: "Keep testing" }, [labelled]) as ProjectStatus;
+    expect(next.decision?.openedAt).not.toBe(labelled.decision?.openedAt);
+    expect(next.decision?.secondAnswer).toBe("Keep testing");
+    expect(next.decision?.autoAccept).toBeUndefined();
+  });
+
   it("needs a fresh label for a new question or recommendation, not the old one", () => {
     const labelled = upsert({ question: "Ship now?", answer: "Ship now" }) as ProjectStatus;
     const statuses = [labelled];
@@ -165,4 +173,24 @@ describe("linked-machine Status agents", () => {
     expect(write("foreign")).toContain("is not a thread in this Project");
     expect(write("invented")).toContain("is not a thread in this Project");
   });
+});
+
+it("preserves explicit waiting signals until cleared or the work changes kind", () => {
+  const row = upsert(
+    {
+      statusKind: "waiting",
+      title: "Release",
+      summary: "Review",
+      waitingOn: "Review",
+      signal: "hold",
+    },
+    [],
+  ) as ProjectStatus;
+  expect(row.signal).toBe("hold");
+  expect(upsert({ statusKind: "waiting", summary: "Later" }, [row])).toMatchObject({
+    signal: "hold",
+  });
+  expect(upsert({ statusKind: "waiting", signal: "clear" }, [row])).not.toHaveProperty("signal");
+  expect(upsert({ statusKind: "done" }, [row])).not.toHaveProperty("signal");
+  expect(typeof upsert({ statusKind: "done", signal: "risk" }, [row])).toBe("string");
 });

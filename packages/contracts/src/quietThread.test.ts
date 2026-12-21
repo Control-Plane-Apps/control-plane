@@ -1,5 +1,17 @@
+import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
-import { quietVisibleMessages, type QuietThreadState } from "./quietThread.ts";
+import {
+  QuietSummaryItem,
+  quietRevisionText,
+  quietLine,
+  quietFold,
+  quietItemLabel,
+  quietHasStopHistory,
+  quietOwner,
+  quietStopList,
+  quietVisibleMessages,
+  type QuietThreadState,
+} from "./quietThread.ts";
 
 it("leaves worker history untouched and folds only linked agent requests and their exact turns", () => {
   const at = "2026-12-20T00:00:00Z";
@@ -65,4 +77,258 @@ it("keeps a directly steered reply visible live and on an older page with no use
   expect(
     quietVisibleMessages({ messages: page, quietThread: { ...state, activity: [automatic] } }),
   ).toEqual(page);
+});
+
+it("keeps 21 and 100 rows bounded, grouped by route and led by real stops", () => {
+  const updatedAt = "2026-12-20T00:00:00Z";
+  const decisions = [
+    {
+      id: "d",
+      projectId: "p",
+      statusId: "d",
+      question: "Go?",
+      recommendation: "Yes",
+      version: updatedAt,
+      openedAt: updatedAt,
+    },
+  ];
+  for (const count of [21, 100]) {
+    const need = count === 21 ? 4 : 14;
+    const items = Array.from({ length: count - 1 }, (_, i) => ({
+      id: String(i),
+      projectId: String(i % 10),
+      statusId: String(i),
+      updatedAt,
+      kind: i < need - 1 ? "your-move" : "waiting",
+      text: "Legacy: do not parse",
+    }));
+    const state = { revision: 1, updatedAt, decisions, items };
+    const list = quietStopList(state);
+    expect(list.line).toBe(need + " need you · " + (count - need) + " waiting");
+    expect(list.groups.size).toBe(10);
+    expect(list.decisions.length + list.moves.length).toBe(Math.min(5, need));
+    expect(quietStopList(state, true).moves).toHaveLength(need - 1);
+    expect(quietStopList({ ...state, decisions: [], items: items.slice(need) }).line).toBe("");
+    expect(
+      quietStopList({
+        ...state,
+        items: [...items, { ...items[0]!, kind: "risk", text: "Stop release" }],
+      }).line,
+    ).toBe("Stop release · " + list.line);
+  }
+});
+
+it("caps six actions at five and keeps an explicit hold first through a live update", () => {
+  const updatedAt = "2026-12-20T00:00:00Z";
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: String(i),
+    statusId: String(i),
+    projectId: "p",
+    text: "Review",
+    kind: "your-move",
+    updatedAt,
+  }));
+  const state = { items, updatedAt, decisions: [], revision: 1 };
+  expect(quietStopList(state)).toMatchObject({ remaining: 1, line: "6 need you" });
+  expect(quietStopList(state).moves).toHaveLength(5);
+  const hold = { ...items[0]!, id: "hold", kind: "hold", title: "Review", projectTitle: "Site" };
+  const updated = quietStopList({ ...state, items: [...items, hold] }, true);
+  expect(updated.line).toBe("Site · Review · 6 need you");
+  expect(updated.accessibleLine).toBe("Hold · Site · Review · 6 need you");
+  expect(updated.moves).toEqual(items);
+});
+it("only opens a live owner on the exact route", () => {
+  const item = {
+    id: "1",
+    statusId: "1",
+    projectId: "p",
+    environmentId: "a",
+    coordinatorThreadId: "owner",
+    text: "Review",
+    kind: "waiting",
+    updatedAt: "2026-12-20T00:00:00Z",
+  };
+  const project = { id: "p", environmentId: "a", assistant: { coordinatorThreadId: "owner" } };
+  expect(quietOwner(item, [project])).toBe(project);
+  expect(quietOwner(item, [{ ...project, environmentId: "b" }])).toBeUndefined();
+  expect(
+    quietOwner(item, [{ ...project, assistant: { coordinatorThreadId: "other" } }]),
+  ).toBeUndefined();
+  expect(
+    quietOwner(item, [
+      { ...project, assistant: { ...project.assistant, retiredAt: item.updatedAt } },
+    ]),
+  ).toBeUndefined();
+});
+
+it("sorts waiting groups by size then name and keeps each distinct stop", () => {
+  const updatedAt = "2026-12-20T00:00:00Z";
+  const row = (projectTitle: string, id: string, kind = "waiting") => ({
+    id,
+    projectId: projectTitle,
+    projectTitle,
+    statusId: id,
+    kind,
+    text: "Legacy",
+    title: "Review",
+    updatedAt,
+  });
+  const state = {
+    updatedAt,
+    revision: 1,
+    decisions: [],
+    items: [
+      row("Zulu", "1"),
+      row("Beta", "2"),
+      row("Alpha", "3"),
+      row("Zulu", "4"),
+      row("Site", "5", "risk"),
+      row("Docs", "6", "hold"),
+      row("App", "7", "risk"),
+    ],
+  };
+  const list = quietStopList(state);
+  expect([...list.groups.values()].map((group) => group[0]?.projectTitle)).toEqual([
+    "Zulu",
+    "Alpha",
+    "Beta",
+  ]);
+  expect(list.stops.map((item) => item.id)).toEqual(["5", "6", "7"]);
+  expect(list.line).toBe("Site · Review");
+  expect(list.accessibleLine).toBe("Risk · Site · Review");
+  const updated = quietStopList({ ...state, items: [...state.items, row("Beta", "8")] });
+  expect([...updated.groups.values()].map((group) => group[0]?.projectTitle)).toEqual([
+    "Beta",
+    "Zulu",
+    "Alpha",
+  ]);
+});
+
+const decodeLegacyItem = Schema.decodeUnknownSync(
+  Schema.Struct({
+    id: Schema.String,
+    projectId: Schema.String,
+    statusId: Schema.String,
+    text: Schema.String,
+    kind: Schema.String,
+    updatedAt: QuietSummaryItem.fields.updatedAt,
+  }),
+);
+const decodeItem = Schema.decodeUnknownSync(QuietSummaryItem);
+
+it("round trips explicit stops through a pre-title reader without double prefixes", () => {
+  for (const signal of ["risk", "hold"]) {
+    const label = signal === "risk" ? "Risk · Review" : "Hold · Review";
+    const old = decodeLegacyItem({
+      id: "i",
+      projectId: "p",
+      statusId: "s",
+      kind: signal,
+      title: "Review",
+      text: label,
+      updatedAt: "2026-12-20T00:00:00Z",
+    });
+    expect(old).not.toHaveProperty("title");
+    const decoded = decodeItem(old);
+    expect(quietRevisionText(decoded)).toBe(label);
+    expect(quietItemLabel(decoded)).toBe(label);
+    expect(quietRevisionText({ ...decoded, text: "Review" })).toBe(label);
+    const prior = { revision: 1, updatedAt: decoded.updatedAt, decisions: [], items: [decoded] };
+    const cleared = {
+      ...prior,
+      revision: 2,
+      items: [],
+      history: [prior],
+      activity: [],
+      readRevision: 1,
+      activeCount: 0,
+      alertIds: [],
+    };
+    expect(quietHasStopHistory(cleared)).toBe(true);
+    expect(
+      quietHasStopHistory({
+        ...cleared,
+        history: [{ ...prior, items: [{ ...decoded, kind: "waiting" }] }],
+      }),
+    ).toBe(false);
+  }
+});
+
+it("chooses the highest priority signal without changing numbered order", () => {
+  const at = "2026-12-20T00:00:00.000Z";
+  const row = (kind: string) => ({
+    kind,
+    id: kind,
+    projectId: "p",
+    projectTitle: "Site",
+    statusId: kind,
+    updatedAt: at,
+    title: kind,
+    text: "details",
+  });
+  const decision = {
+    ...row("decision"),
+    openedAt: at,
+    version: at,
+    question: "Ship?",
+    recommendation: "Wait",
+  };
+  const state: QuietThreadState = {
+    revision: 2,
+    readRevision: 1,
+    items: [
+      row("waiting"),
+      row("done"),
+      row("your-move"),
+      row("delayed"),
+      { ...row("failed"), id: "handoff:x" },
+    ],
+    decisions: [decision],
+    updatedAt: at,
+    activity: [],
+    history: [],
+    activeCount: 6,
+    alertIds: [],
+  };
+  const urgent = { ...decision, id: "u", blocking: true, question: "Stop?" };
+  const mixed = { ...state, decisions: [decision, urgent] };
+  expect(quietLine({ ...mixed, items: [...state.items, row("hold")] }, true)).toMatchObject({
+    text: "Hold · Site · hold",
+    alarm: false,
+  });
+  expect(quietLine(mixed, true)).toMatchObject({ text: "Site · Stop?", alarm: true });
+  expect(mixed.decisions[0]).toBe(decision);
+  expect(
+    quietLine(
+      { ...state, decisions: [{ ...decision, deadline: at }] },
+      false,
+      Date.parse(at) - 30000,
+    )?.alarm,
+  ).toBe(true);
+  expect(quietLine(state, true)).toMatchObject({ text: "Site · failed", alarm: true });
+  const next = { ...state, items: state.items.slice(0, 4) };
+  expect(quietLine(next)?.icon).toBe("delay");
+  const ordinary = { ...state, items: state.items.slice(0, 3) };
+  expect(quietLine(ordinary, true)?.text).toBe("2 need you · 1 waiting");
+  expect(quietLine(ordinary)?.text).toBe("Ship?");
+  expect(quietLine({ ...ordinary, decisions: [] })?.text).toBe("your-move");
+  const progress = { ...ordinary, decisions: [], items: state.items.slice(0, 2) };
+  expect(quietLine(progress)?.text).toBe("done");
+  expect(quietLine(progress, true)).toBeNull();
+  const read = { ...progress, readRevision: 2 };
+  expect(quietLine(read)?.text).toBe("Coordinating 6 agents");
+  expect(quietLine({ ...read, activeCount: 0 })?.text).toBe("waiting");
+  expect(quietLine({ ...read, activeCount: 0, items: [] })).toBeNull();
+});
+it("groups six reporting threads without counting command rows as extra agents", () => {
+  const reports = Array.from({ length: 6 }, (_, i) => ({
+    id: String(i),
+    threadId: String(i),
+    source: "Worker",
+    action: "Reported",
+    at: "2026-12-20T00:00:00Z",
+  }));
+  expect(
+    quietFold([...reports, { id: "cmd", action: "Build", source: "", at: "2026-12-20T00:46:00Z" }]),
+  ).toBe("Coordinated 6 agents for 46m");
 });

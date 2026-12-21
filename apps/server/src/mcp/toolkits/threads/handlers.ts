@@ -74,6 +74,7 @@ import {
   agentSendId,
   followUpMessage,
   isContinuation,
+  relayedReportId,
   resumeAssignment,
 } from "../../../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../../../orchestration/agentPushes.ts";
@@ -225,6 +226,7 @@ const make = Effect.gen(function* () {
     title: string,
     {
       managedRequest,
+      placedCoordinator,
       content,
       outgoing,
       peer,
@@ -232,6 +234,7 @@ const make = Effect.gen(function* () {
       intent,
       explicit,
     }: {
+      placedCoordinator?: ThreadId;
       managedRequest?: "local" | RemoteAgentRecord | undefined;
       content?: boolean;
       outgoing?: string;
@@ -384,6 +387,28 @@ const make = Effect.gen(function* () {
       (yield* claimReply(sender.id, target, active, { result: messageId }))
     )
       return { completedAnswer: !!placedAnswer, parent: messageId, route: { replyPath } };
+    const relayed =
+      valid &&
+      active &&
+      placedCoordinator &&
+      from === placedCoordinator &&
+      agent?.revisionOf &&
+      messageId &&
+      answering &&
+      !sender.hasPendingApprovals &&
+      !sender.hasPendingUserInput &&
+      !sender.archivedAt &&
+      !sender.settledAt &&
+      path.at(-2) === sender.id &&
+      path.at(-3) === target &&
+      path.at(-4) === sender.id &&
+      relayedReportId(sender.id, target, messageId);
+    if (
+      relayed &&
+      messageId &&
+      (yield* claimReply(sender.id, target, active, { result: MessageId.make(relayed) }))
+    )
+      return { completedAnswer: true, parent: messageId, route: { replyPath } };
     if (explicit && (!resume || intent !== "resume" || !push)) return yield* followUpDenied();
     // Legacy results can lack the outbound edge. Never turn a missing path
     // into permission to send the assignment back to its source.
@@ -1194,6 +1219,7 @@ const make = Effect.gen(function* () {
             input: {
               threadId: target.peer.threadId,
               message: assignmentAnswer(message),
+              adoptedMessageId: reply.parent,
               replyPath: reply.route.replyPath ?? [sender.id],
             },
           },
@@ -1259,7 +1285,7 @@ const make = Effect.gen(function* () {
           runtimeMode: record.runtimeMode,
           peer: true,
           peerMessageLimits: scope.project.assistant?.peerMessageLimits,
-          receiptId,
+          receiptId: record.manager && reply.completedAnswer ? reply.parent : receiptId,
         })
         .pipe(
           // Only a matched rejected turn receipt or a cached pre-dispatch
@@ -1752,6 +1778,7 @@ const make = Effect.gen(function* () {
               threadId = matches[0]!.threadId;
             }
             const reply = yield* resolveReply(sender.value, threadId, ref, {
+              placedCoordinator: manager.creatorThreadId,
               content: !!input.followUp && !isContinuation(input.message),
               explicit: !!input.followUp,
               intent:
@@ -1769,6 +1796,9 @@ const make = Effect.gen(function* () {
                 input: {
                   threadId,
                   message: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
+                  ...("parent" in reply && reply.parent && reply.route.replyPath
+                    ? { adoptedMessageId: reply.parent }
+                    : {}),
                   replyPath: reply.route.replyPath ?? [sender.value.id],
                 },
               },

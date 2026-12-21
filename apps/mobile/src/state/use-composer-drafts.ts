@@ -1289,6 +1289,14 @@ export function setStickyComposerModelSelection(modelSelection: ModelSelection):
   schedulePersistComposerState();
 }
 
+export function switchQuietDraft(draftKey: string, revision: number) {
+  updateComposerDrafts((current) => {
+    const existing = normalizeDraft(current[draftKey]);
+    if (!existing.text.trim()) return current;
+    return withComposerDraft(current, draftKey, { ...existing, quietRevision: revision });
+  });
+}
+
 export function setComposerDraftText(
   draftKey: string,
   value: string,
@@ -1301,7 +1309,7 @@ export function setComposerDraftText(
     const edited = withReferencedContextFiles(existing, value, context);
     const revision = value.trim()
       ? existing.text.trim()
-        ? (existing.quietRevision ?? quietRevision)
+        ? (existing.quietRevision ?? 0)
         : quietRevision
       : undefined;
     const draft =

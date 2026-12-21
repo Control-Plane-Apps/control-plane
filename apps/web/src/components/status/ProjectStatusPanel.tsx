@@ -41,7 +41,7 @@ export interface ProjectStatusActions {
   /** The same tag, with a short question when the draft is empty. */
   readonly onAskForUpdate: (status: ProjectStatus) => void;
   /** Sends the recommendation through the composer's normal send path. */
-  readonly onGoWithRecommendation: (status: ProjectStatus) => void;
+  readonly onGoWithRecommendation: (status: ProjectStatus, second?: boolean) => void;
   /** "Go with recommendation" messages already in the thread, by question version. */
   readonly sentRecommendations: ReadonlySet<string>;
 }
@@ -147,10 +147,15 @@ export function ProjectStatusPanelContent(
         total={decisions.total}
         sending={isEntryPending(current)}
         disabled={current.stale}
-        onAnswer={(status) => {
-          if (isHere(current)) props.onGoWithRecommendation(status);
+        onAnswer={(status, second) => {
+          if (isHere(current)) props.onGoWithRecommendation(status, second);
           else if (status.decision)
-            void answerElsewhere(current, recommendationButtonLabel(status.decision));
+            void answerElsewhere(
+              current,
+              second && status.decision.secondAnswer
+                ? status.decision.secondAnswer
+                : recommendationButtonLabel(status.decision),
+            );
           decisions.answered(decisionEntryKey(current));
         }}
         onOther={(status) => {

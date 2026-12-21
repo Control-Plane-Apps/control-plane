@@ -365,10 +365,18 @@ it.effect(
           }),
       });
       // Supply link services to the engine before it captures its ownership resolver.
+      let afterPlacementRead: Effect.Effect<void> = Effect.void;
+      const observedStore = Layer.effect(
+        RemoteAgentStore,
+        Effect.map(RemoteAgentStore, (store) => ({
+          ...store,
+          listForStatus: store.listForStatus.pipe(Effect.tap(() => afterPlacementRead)),
+        })),
+      ).pipe(Layer.provide(RemoteAgentStoreLive));
       const homeEngine = Engine.pipe(
         Layer.provideMerge(
           Layer.mergeAll(
-            RemoteAgentStoreLive,
+            observedStore,
             Secrets.layer,
             ServerSettings.layerTest({ agentPlacement: { machines: { [managerHost]: link } } }),
             Layer.succeed(HttpClient.HttpClient, guest.http),
@@ -503,7 +511,7 @@ it.effect(
         delete guest.state.duringProof;
         yield* sql`UPDATE projection_threads SET created_at = ${SEEDED_AT}
           WHERE thread_id = ${COORDINATOR}`;
-        // A's proof succeeds, then its placement changes while B's proof is in flight.
+        // Change A after both concurrent proofs have read their local snapshots, before commit.
         const first = Option.getOrThrow(yield* store.get(worker));
         const second = ThreadId.make("second-linked-worker");
         let requestsInTransaction = 0;
@@ -515,8 +523,13 @@ it.effect(
           yield* store.put({ ...first, threadId: second });
           const before = yield* snapshot;
           const proofs = guest.state.proofs;
-          guest.state.duringProof = Effect.gen(function* () {
-            if (guest.state.proofs === proofs + 2)
+          let completed = 0;
+          let checked = 0;
+          guest.state.duringProof = Effect.sync(() => {
+            completed++;
+          });
+          afterPlacementRead = Effect.gen(function* () {
+            if (checked < completed && ++checked === 2)
               yield* store.put({ ...first, ...change }).pipe(Effect.orDie);
           });
           const response = yield* set(COORDINATOR, {
@@ -524,6 +537,8 @@ it.effect(
             agents: [worker, second],
           });
           delete guest.state.duringProof;
+          afterPlacementRead = Effect.void;
+          expect(checked).toBe(2);
           expect(guest.state.proofs - proofs).toBe(2);
           expect(requestsInTransaction).toBe(0);
           expect(response.isError).toBe(true);

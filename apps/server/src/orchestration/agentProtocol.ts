@@ -78,6 +78,20 @@ export function agentPushId(agentThreadId: string, requestMessageId: string): st
   return `${AGENT_PUSH_MESSAGE_PREFIX}${agentThreadId}:${requestMessageId}`;
 }
 
+// A coordinator answering a placed manager's child report carries the original
+// push as its peer receipt. Both hops must claim the same child result.
+export function relayedReportId(manager: string, child: string, messageId: string) {
+  const prefix = `cp-remote-send:${manager}:peer:${agentPushId(manager, "")}`;
+  const report = messageId.slice(prefix.length);
+  if (
+    messageId.startsWith(prefix) &&
+    report.startsWith(
+      `cp-remote-send:${manager}:result:${encodeURIComponent(agentPushId(child, ""))}`,
+    )
+  )
+    return report;
+}
+
 /** Message id and command id of a `cp_thread_send` held for a busy target. */
 export function agentSendId(targetThreadId: string, uuid: string): string {
   return `${AGENT_SEND_MESSAGE_PREFIX}${targetThreadId}:${uuid}`;

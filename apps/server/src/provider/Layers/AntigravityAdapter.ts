@@ -280,10 +280,32 @@ const resolveClientFilePath = Effect.fn("AntigravityAdapter.resolveClientFilePat
     const { path } = input;
     const resolved = path.resolve(input.requestPath);
     // Follow symlinks on the parent so a link out of the workspace cannot escape it.
-    const parent = yield* input.fileSystem
-      .realPath(path.dirname(resolved))
-      .pipe(Effect.orElseSucceed(() => path.dirname(resolved)));
-    const real = path.join(parent, path.basename(resolved));
+    // New directories may not exist yet. Resolve their nearest existing ancestor
+    // so a symlinked workspace has the same spelling on both sides of the check.
+    let ancestor = path.dirname(resolved);
+    let real: string;
+    while (true) {
+      const canonical = yield* input.fileSystem
+        .realPath(ancestor)
+        .pipe(
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.succeed(null)
+              : Effect.fail(
+                  EffectAcpErrors.AcpRequestError.invalidParams("Cannot resolve session path."),
+                ),
+          ),
+        );
+      if (canonical !== null) {
+        real = path.join(canonical, path.relative(ancestor, resolved));
+        break;
+      }
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams("Cannot resolve session path.");
+      }
+      ancestor = parent;
+    }
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
       input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
     );

@@ -1,3 +1,4 @@
+import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "../quiet/AnswerReceipt";
 import type { ProposedPlanActions } from "./ComposerPlanFollowUpBanner";
 import "./timeline.css";
 import { ArrowUpIcon, ClockIcon, ReplyIcon } from "~/icons";
@@ -24,11 +25,13 @@ import {
   parseStatusReply,
   statusReplyDisplayTitle,
   type AssistantCitation,
+  type QuietThreadState,
   type EnvironmentId,
   MessageId,
   type ScopedThreadRef,
   type ServerProviderSkill,
   type ToolActivityIcon,
+  ThreadId,
   type TurnId,
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
@@ -458,6 +461,8 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
 // ---------------------------------------------------------------------------
 
 interface MessagesTimelineProps {
+  retryQuietAnswer?: (id: string) => void;
+  answerReceipts?: QuietThreadState["answerReceipts"];
   citationRequest?: AssistantCitationRequest | null;
   citationHistoryLoading?: boolean;
   onCiteAssistantText?: (
@@ -597,6 +602,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onManualNavigation,
   hideEmptyPlaceholder = false,
   emptyPlaceholder,
+  retryQuietAnswer,
+  answerReceipts,
   quietFooter,
   topFadeEnabled = false,
   roomyTop = false,
@@ -1326,89 +1333,93 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }
 
   return (
-    <TimelineRowCtx value={sharedState}>
-      <TimelineRowActivityCtx value={activityState}>
-        <div
-          ref={setTimelineViewportElement}
-          className="relative h-full min-h-0"
-          data-assistant-citation-viewport="true"
-        >
-          {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
-            <AssistantSelectionToolbar
-              viewport={timelineViewportElement}
-              threadRef={citationThreadRef}
-              onCite={onCiteAssistantText}
-              {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
-            />
-          ) : null}
-          <LegendList<MessagesTimelineRow>
-            ref={listRef}
-            data={rows}
-            extraData={`${listIdentityKey}:${rows.length}`}
-            keyExtractor={keyExtractor}
-            getItemType={getItemType}
-            renderItem={renderItem}
-            estimatedItemSize={90}
-            initialScrollAtEnd={citationRequest === null}
-            // Legend needs a data refresh to mount new pins without a scroll event.
-            dataVersion={readyCitationRequest?.key ?? listIdentityKey}
-            {...(alwaysRender ? { alwaysRender } : {})}
-            onLoad={onCitationListLoad}
-            {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-            contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
-            maintainScrollAtEnd={
-              citationPositioning ||
-              anchoredEndSpace ||
-              !liveFollowEnabled ||
-              disclosureToggleSettling
-                ? false
-                : isWorking && !prefersReducedMotion && settlingListIdentity === null
-                  ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-                  : TIMELINE_MAINTAIN_SCROLL_AT_END
-            }
-            maintainVisibleContentPosition={
-              citationPositioning ? false : maintainVisibleContentPosition
-            }
-            maintainScrollAtEndThreshold={1}
-            onScroll={handleScroll}
-            onItemSizeChanged={reportContentOverflow}
-            className={cn(
-              "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
-              topFadeEnabled && "topbar-scroll-fade",
-            )}
-            ListHeaderComponent={
-              loadEarlier !== null ? (
-                <TimelineLoadEarlierHeader
-                  loading={loadEarlier.loading}
-                  onLoadEarlier={loadEarlier.onLoadEarlier}
-                  fade={topFadeEnabled}
+    <RetryAnswer value={retryQuietAnswer}>
+      <AnswerReceipts value={answerReceipts}>
+        <TimelineRowCtx value={sharedState}>
+          <TimelineRowActivityCtx value={activityState}>
+            <div
+              ref={setTimelineViewportElement}
+              className="relative h-full min-h-0"
+              data-assistant-citation-viewport="true"
+            >
+              {(onCiteAssistantText || onReplyToMessage !== null) && citationThreadRef ? (
+                <AssistantSelectionToolbar
+                  viewport={timelineViewportElement}
+                  threadRef={citationThreadRef}
+                  onCite={onCiteAssistantText}
+                  {...(onReplyToMessage !== null ? { onReply: replyToSelection } : {})}
                 />
-              ) : roomyTop ? (
-                TIMELINE_LIST_ROOMY_HEADER
-              ) : topFadeEnabled ? (
-                TIMELINE_LIST_FADE_HEADER
-              ) : (
-                TIMELINE_LIST_HEADER
-              )
-            }
-            ListFooterComponent={timelineListFooter}
-          />
-          <TimelineMinimap
-            items={minimapItems}
-            currentIndex={minimapCurrentIndex}
-            stripMap={minimapStripMap}
-            onSelect={(item) => {
-              onManualNavigation();
-              void listRef.current?.scrollToIndex({
-                index: item.rowIndex,
-                animated: true,
-                viewOffset: 24,
-              });
-            }}
-          />
-        </div>
-      </TimelineRowActivityCtx>
-    </TimelineRowCtx>
+              ) : null}
+              <LegendList<MessagesTimelineRow>
+                ref={listRef}
+                data={rows}
+                extraData={`${listIdentityKey}:${rows.length}`}
+                keyExtractor={keyExtractor}
+                getItemType={getItemType}
+                renderItem={renderItem}
+                estimatedItemSize={90}
+                initialScrollAtEnd={citationRequest === null}
+                // Legend needs a data refresh to mount new pins without a scroll event.
+                dataVersion={readyCitationRequest?.key ?? listIdentityKey}
+                {...(alwaysRender ? { alwaysRender } : {})}
+                onLoad={onCitationListLoad}
+                {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
+                maintainScrollAtEnd={
+                  citationPositioning ||
+                  anchoredEndSpace ||
+                  !liveFollowEnabled ||
+                  disclosureToggleSettling
+                    ? false
+                    : isWorking && !prefersReducedMotion && settlingListIdentity === null
+                      ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
+                      : TIMELINE_MAINTAIN_SCROLL_AT_END
+                }
+                maintainVisibleContentPosition={
+                  citationPositioning ? false : maintainVisibleContentPosition
+                }
+                maintainScrollAtEndThreshold={1}
+                onScroll={handleScroll}
+                onItemSizeChanged={reportContentOverflow}
+                className={cn(
+                  "scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                  topFadeEnabled && "topbar-scroll-fade",
+                )}
+                ListHeaderComponent={
+                  loadEarlier !== null ? (
+                    <TimelineLoadEarlierHeader
+                      loading={loadEarlier.loading}
+                      onLoadEarlier={loadEarlier.onLoadEarlier}
+                      fade={topFadeEnabled}
+                    />
+                  ) : roomyTop ? (
+                    TIMELINE_LIST_ROOMY_HEADER
+                  ) : topFadeEnabled ? (
+                    TIMELINE_LIST_FADE_HEADER
+                  ) : (
+                    TIMELINE_LIST_HEADER
+                  )
+                }
+                ListFooterComponent={timelineListFooter}
+              />
+              <TimelineMinimap
+                items={minimapItems}
+                currentIndex={minimapCurrentIndex}
+                stripMap={minimapStripMap}
+                onSelect={(item) => {
+                  onManualNavigation();
+                  void listRef.current?.scrollToIndex({
+                    index: item.rowIndex,
+                    animated: true,
+                    viewOffset: 24,
+                  });
+                }}
+              />
+            </div>
+          </TimelineRowActivityCtx>
+        </TimelineRowCtx>
+      </AnswerReceipts>
+    </RetryAnswer>
   );
 });
 
@@ -2105,14 +2116,25 @@ function UserTimelineRow({
     quoteReply &&
     quoteReplyDisplayLabelFromStored(quoteReply.label, inCoordinator ? "Coordinator" : "Assistant");
   const board = ctx.assistantTimeline;
+  const answers = use(AnswerReceipts);
+  const frozenQuestion =
+    statusReply?.statusId && statusReply.revision !== undefined
+      ? answers?.find(
+          (r) =>
+            r.messageId === row.message.id &&
+            r.statusId === statusReply.statusId &&
+            Date.parse(r.version) === statusReply.revision,
+        )?.question
+      : undefined;
   const replyTitle =
-    statusReply && board && !(statusReply.statusId && statusReply.revision === undefined)
+    frozenQuestion ??
+    (statusReply && board && !(statusReply.statusId && statusReply.revision === undefined)
       ? statusReplyDisplayTitle(
           statusReply.title,
           board.statuses?.find((status) => status.id === statusReply.statusId),
           board.projectThreadTitle,
         )
-      : (statusReply?.title ?? (quoteReply ? ctx.threadTitle : null));
+      : (statusReply?.title ?? (quoteReply ? ctx.threadTitle : null)));
   const replyAuthor: QuoteReplyAuthor = attribution
     ? { kind: "agent", name: attribution.displayName }
     : { kind: "self" };
@@ -2307,7 +2329,7 @@ function UserTimelineRow({
       {replyTitle !== null ? (
         <div
           data-sent-reply-title
-          className="flex min-w-0 max-w-[82%] items-center gap-1 text-[0.78125rem] text-(--text-3)"
+          className="flex min-w-0 max-w-[82%] items-center gap-1 text-[13px] text-(--text-3)"
         >
           <ReplyIcon aria-hidden className="size-3 shrink-0" />
           <Tooltip>
@@ -2453,6 +2475,7 @@ function UserTimelineRow({
           </div>
         </div>
       ) : null}
+      <AnswerReceipt messageId={row.message.id} />
       {queuedFooter ?? (
         <div className="absolute end-0 top-full flex max-w-full items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
           <div className="flex shrink-0 items-center gap-2">
@@ -4561,11 +4584,7 @@ function buildToolCallExpandedBody(
   }
   const command = workEntry.command?.trim();
   const raw = workEntryRawCommand(workEntry);
-  if (command === visibleLabel.trim()) {
-    seen.add(command);
-  } else {
-    addBlock(raw ?? command);
-  }
+  addBlock(raw ?? command);
   const detail = workEntry.detail?.trim();
   if (detail !== viewedImagePath?.trim()) {
     addBlock(detail);
@@ -4587,7 +4606,7 @@ function buildToolCallExpandedBody(
   if (changedFiles.length > 0) {
     addBlock([...new Set(changedFiles)].join("\n"));
   }
-  return blocks.length > 0 ? blocks.join("\n\n") : null;
+  return blocks.length > 0 ? blocks.join("\n\n") : command || detail || null;
 }
 
 const toolCallExpandedBodyClassName =
@@ -4796,6 +4815,43 @@ function AgentSpawnMemberRow({
   );
 }
 
+export function QuietRows({ entries }: { entries: readonly TimelineWorkEntry[] }) {
+  return (
+    <div
+      role="region"
+      aria-label="Work history"
+      tabIndex={0}
+      className="max-h-[min(340px,45dvh)] overflow-auto overscroll-contain"
+    >
+      {entries.map((entry) => (
+        <PlainWorkEntryRow
+          key={entry.id}
+          workEntry={entry}
+          workspaceRoot={undefined}
+          isExpandedToolGroupEntry
+        />
+      ))}
+    </div>
+  );
+}
+function FoldedQuietRows({ entry }: { entry: TimelineWorkEntry }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className="flex items-center gap-2 text-sm text-(--text-3)"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <AgentMessagesIcon aria-hidden className="size-4 shrink-0" />
+        {entry.label}
+        <ChevronRightIcon aria-hidden className={open ? "size-3 rotate-90" : "size-3"} />
+      </button>
+      {open && <QuietRows entries={entry.quietReceipt!.entries!} />}
+    </>
+  );
+}
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   workEntry: TimelineWorkEntry;
   workspaceRoot: string | undefined;
@@ -4804,6 +4860,7 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
   onToggleEntry?: ((collapsed: boolean) => void) | undefined;
 }) {
   const { workEntry, workspaceRoot, isExpandedToolGroupEntry, displayLabel } = props;
+  if (workEntry.quietReceipt?.entries) return <FoldedQuietRows entry={workEntry} />;
   if (workEntry.assistantCard !== undefined) {
     return <AssistantTimelineCard workEntry={workEntry} />;
   }
@@ -5083,6 +5140,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
   const accessibleDisplayText = showFailedIndicator
     ? `${accessiblePreview}, tool call failed`
     : accessiblePreview;
+  const receiptThread = workEntry.quietReceipt?.threadId;
   const rowToggleProps = canExpand
     ? {
         role: "button" as const,
@@ -5091,6 +5149,7 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
         "aria-expanded": expanded,
         onClick: toggleExpanded,
         onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             toggleExpanded();
@@ -5232,6 +5291,15 @@ const PlainWorkEntryRow = memo(function PlainWorkEntryRow(props: {
           onPointerDown={stopRowToggle}
         >
           <pre className={toolCallExpandedBodyClassName}>{expandedBody}</pre>
+          {receiptThread && assistantTimeline?.projectThreadTitle(ThreadId.make(receiptThread)) && (
+            <button
+              type="button"
+              className="cursor-pointer underline"
+              onClick={() => assistantTimeline.onOpenThread(ThreadId.make(receiptThread))}
+            >
+              View thread
+            </button>
+          )}
         </div>
       ) : null}
     </div>

@@ -13,14 +13,32 @@ export const QuietActivity = Schema.Struct({
 });
 export type QuietActivity = typeof QuietActivity.Type;
 
+/** Only coordinator rows may include report output. Keep the complete result in the disclosure. */
+export function quietActivityLabel(
+  event: Pick<QuietActivity, "source" | "action" | "at">,
+  result?: string,
+) {
+  const detail = event.action === "Reported" ? result?.trim().split("\n", 1)[0]?.trim() : undefined;
+  const timestamp = Date.parse(event.at);
+  const time = Number.isFinite(timestamp)
+    ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(timestamp)
+    : undefined;
+  const description = detail && detail.length > 100 ? detail.slice(0, 99) + "…" : detail;
+  return [event.source, description || event.action, time].filter(Boolean).join(" · ");
+}
+
 export const QuietSummaryItem = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
   environmentId: Schema.optionalKey(Schema.String),
   coordinatorThreadId: Schema.optionalKey(Schema.String),
   projectTitle: Schema.optionalKey(Schema.String),
+  projectMark: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  since: Schema.optionalKey(IsoDateTime),
+  waitingOn: Schema.optionalKey(Schema.String),
   text: Schema.String,
   kind: Schema.String,
   updatedAt: IsoDateTime,
@@ -34,11 +52,14 @@ export const QuietDecision = Schema.Struct({
   environmentId: Schema.optionalKey(Schema.String),
   coordinatorThreadId: Schema.optionalKey(Schema.String),
   projectTitle: Schema.optionalKey(Schema.String),
+  projectMark: Schema.optionalKey(Schema.String),
   statusId: Schema.String,
   version: Schema.String,
   question: Schema.String,
   recommendation: Schema.String,
   answer: Schema.optionalKey(Schema.String),
+  secondAnswer: Schema.optionalKey(Schema.String),
+  blocking: Schema.optionalKey(Schema.Boolean),
   openedAt: IsoDateTime,
   why: Schema.optionalKey(Schema.String),
   deadline: Schema.optionalKey(IsoDateTime),
@@ -53,7 +74,31 @@ export const QuietRevision = Schema.Struct({
 });
 export type QuietRevision = typeof QuietRevision.Type;
 
+/** Scoped to one coordinator thread. One message can answer several versions. */
+export const QuietAnswerReceipt = Schema.Struct({
+  question: Schema.optionalKey(Schema.String),
+  messageId: Schema.String,
+  projectId: Schema.String,
+  coordinatorThreadId: Schema.String,
+  statusId: Schema.String,
+  version: IsoDateTime,
+  answeredAt: IsoDateTime,
+  stage: Schema.Literals([
+    "received",
+    "queued",
+    "delivered",
+    "confirmed",
+    "failed",
+    "held",
+    "replaced",
+  ]),
+  retryable: Schema.optionalKey(Schema.Boolean),
+});
+export type QuietAnswerReceipt = typeof QuietAnswerReceipt.Type;
+
 export const QuietThreadState = Schema.Struct({
+  receiptRevision: Schema.optionalKey(NonNegativeInt),
+  answerReceipts: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
   ...QuietRevision.fields,
   activity: Schema.Array(QuietActivity),
   activeCount: NonNegativeInt,
@@ -62,6 +107,21 @@ export const QuietThreadState = Schema.Struct({
   history: Schema.Array(QuietRevision),
 });
 export type QuietThreadState = typeof QuietThreadState.Type;
+
+// Read marks and delivery progress can arrive on separate streams without
+// advancing the work revision. Never carry receipts across a route change.
+export function latestQuietState(shell?: QuietThreadState, detail?: QuietThreadState) {
+  if (!detail || !shell) return shell ?? detail;
+  if (shell.revision !== detail.revision) return shell.revision > detail.revision ? shell : detail;
+  const current = shell.readRevision > detail.readRevision ? shell : detail;
+  const other = current === shell ? detail : shell;
+  if ((other.receiptRevision ?? 0) <= (current.receiptRevision ?? 0)) return current;
+  return {
+    ...current,
+    receiptRevision: other.receiptRevision!,
+    answerReceipts: other.answerReceipts ?? [],
+  };
+}
 
 interface QuietMessage {
   readonly quiet?: boolean | undefined;
@@ -120,4 +180,420 @@ export function quietVisibleMessages<M extends QuietMessage>(thread: {
   readonly messages: readonly M[];
 }) {
   return quietMessageGroups(thread).visible;
+}
+
+// The text field is also the entire display on older clients. Only recognize
+// our exact display prefix after the structured kind has established the signal.
+export function quietRevisionText(
+  { kind, text }: Pick<QuietSummaryItem, "kind" | "text">,
+  project?: string,
+) {
+  const prefix =
+    kind === "risk" ? "Risk · " : kind === "hold" || kind === "release-hold" ? "Hold · " : "";
+  const body = text.startsWith(prefix) ? text.slice(prefix.length) : text;
+  return prefix + (project && !body.startsWith(project + ":") ? project + " · " : "") + body;
+}
+
+// Risk rows carry a warning glyph. Keep the explicit signal in spoken
+// labels and notifications without trying to interpret the author's wording.
+export function quietVisibleItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
+  const label = item.title
+    ? [item.kind === "waiting" ? undefined : projectTitle, item.title, item.waitingOn]
+        .filter(Boolean)
+        .join(" · ")
+    : item.text;
+  if (item.kind === "risk" || item.kind === "safety") return label.replace(/^Risk · /, "");
+  if (item.kind === "hold" || item.kind === "release-hold") return label.replace(/^Hold · /, "");
+  return label;
+}
+
+export function quietItemLabel(item: QuietSummaryItem, projectTitle = item.projectTitle) {
+  const label = quietVisibleItemLabel(item, projectTitle);
+  return quietRevisionText({ kind: item.kind === "safety" ? "risk" : item.kind, text: label });
+}
+
+const stopKinds = new Set([
+  "blocked",
+  "risk",
+  "hold",
+  "failed",
+  "blocking",
+  "safety",
+  "release-hold",
+  "delayed",
+  "disconnected",
+]);
+
+// Only the status board supplies a scoped title. Older item text, checkpoints
+// and handoff receipts can contain worker output. Never use them as copy.
+export function quietAssistantState(state: QuietThreadState): QuietThreadState {
+  function projectItems(items: QuietRevision["items"]): QuietSummaryItem[] {
+    const result: QuietSummaryItem[] = [];
+    for (const item of items) {
+      const { id, environmentId, projectId, coordinatorThreadId, statusId, updatedAt, kind } = item;
+      if (!stopKinds.has(kind) && kind !== "waiting" && kind !== "your-move") continue;
+      const scoped =
+        environmentId &&
+        coordinatorThreadId &&
+        id === JSON.stringify([environmentId, projectId, coordinatorThreadId, statusId]);
+      const title =
+        (scoped && item.title?.trim()) ||
+        (kind === "risk" || kind === "safety"
+          ? "Safety concern"
+          : kind === "hold" || kind === "release-hold"
+            ? "On hold"
+            : kind === "your-move"
+              ? "Action needed"
+              : id.startsWith("handoff:")
+                ? "Delivery interrupted"
+                : kind[0]!.toUpperCase() + kind.slice(1));
+      result.push({
+        id,
+        projectId,
+        statusId,
+        updatedAt,
+        kind,
+        title,
+        text: title,
+        ...(environmentId && coordinatorThreadId ? { environmentId, coordinatorThreadId } : {}),
+        ...(item.projectTitle ? { projectTitle: item.projectTitle } : {}),
+        ...(item.projectMark ? { projectMark: item.projectMark } : {}),
+        ...(item.since ? { since: item.since } : {}),
+        ...(scoped && kind === "waiting" && item.waitingOn ? { waitingOn: item.waitingOn } : {}),
+      });
+    }
+    return result;
+  }
+  return {
+    ...state,
+    items: projectItems(state.items),
+    activity: [],
+    history: state.history
+      .map(({ revision, updatedAt, decisions, items }) => ({
+        revision,
+        updatedAt,
+        decisions,
+        items: projectItems(items),
+      }))
+      .filter((r) => r.decisions.length || r.items.length),
+  };
+}
+
+export function quietHasStopHistory(state: QuietThreadState) {
+  return state.history.some(
+    (revision) =>
+      revision.revision !== state.revision &&
+      (revision.decisions.length > 0 ||
+        revision.items.some((item) => item.kind === "your-move" || stopKinds.has(item.kind))),
+  );
+}
+
+/** Keep the decision order intact for versioned numbered replies. Legacy holds
+ * remain stops because the old wire format cannot distinguish their cause. */
+export function quietStopList(state: QuietRevision, expanded = false) {
+  const stops: QuietSummaryItem[] = [];
+  const moves: QuietSummaryItem[] = [];
+  const groups = new Map<string, QuietSummaryItem[]>();
+  const updates: QuietSummaryItem[] = [];
+  let waiting = 0;
+  for (const item of state.items) {
+    if (item.id.startsWith("handoff:")) continue;
+    if (stopKinds.has(item.kind)) stops.push(item);
+    else if (item.kind === "your-move") moves.push(item);
+    else if (item.kind === "waiting") {
+      const key = JSON.stringify([item.environmentId, item.projectId]);
+      const group = groups.get(key) ?? [];
+      group.push(item);
+      groups.set(key, group);
+      waiting++;
+    } else updates.push(item);
+  }
+  const need = state.decisions.length + moves.length;
+  const limit = expanded ? need : 5;
+  const first = stops[0];
+  const counts = need
+    ? `${need} need${need === 1 ? "s" : ""} you${waiting ? " · " + waiting + " waiting" : ""}`
+    : "";
+  const line = first ? [quietVisibleItemLabel(first), counts].filter(Boolean).join(" · ") : counts;
+  const ordered = [...groups].sort(
+    ([keyA, a], [keyB, b]) =>
+      b.length - a.length ||
+      (a[0]?.projectTitle ?? "").localeCompare(b[0]?.projectTitle ?? "", "en", {
+        sensitivity: "base",
+      }) ||
+      keyA.localeCompare(keyB, "en"),
+  );
+
+  return {
+    line,
+    stops,
+    updates,
+    groups: new Map(ordered),
+    accessibleLine: first ? [quietItemLabel(first), counts].filter(Boolean).join(" · ") : line,
+    waiting,
+    need,
+    decisions: state.decisions.slice(0, limit),
+    moves: moves.slice(0, Math.max(0, limit - state.decisions.length)),
+    remaining: Math.max(0, need - 5),
+  };
+}
+
+/** Only a currently available coordinator on the exact route owns a row.
+ * Never fall back to a similarly named project or an activity thread. */
+export function quietOwner<
+  T extends {
+    id: string;
+    environmentId: string;
+    assistant?:
+      | {
+          coordinatorThreadId?: string | null | undefined;
+          archivedAt?: string | null | undefined;
+          retiredAt?: string | null | undefined;
+        }
+      | null
+      | undefined;
+  },
+>(item: QuietSummaryItem, projects: readonly T[]) {
+  if (!item.environmentId || !item.coordinatorThreadId) return;
+  return projects.find(
+    (p) =>
+      p.id === item.projectId &&
+      p.environmentId === item.environmentId &&
+      p.assistant?.coordinatorThreadId === item.coordinatorThreadId &&
+      !p.assistant?.archivedAt &&
+      !p.assistant?.retiredAt,
+  );
+}
+
+export function quietVersions(state: QuietThreadState) {
+  return [
+    ...state.history
+      .filter((r) => r.revision < state.revision)
+      .sort((a, b) => a.revision - b.revision)
+      .slice(-10),
+    state,
+  ];
+}
+
+export function quietLine(
+  state: QuietThreadState,
+  assistant = false,
+  now = Date.parse(state.updatedAt),
+) {
+  const unread = state.revision > state.readRevision;
+  const items = state.items.filter((i) => !i.id.startsWith("handoff:") || i.kind === "failed");
+  const project = (item: QuietDecision | QuietSummaryItem) =>
+    assistant ? (item.projectTitle ?? "Project") + " · " : "";
+  const result = (
+    text: string,
+    icon: "risk" | "question" | "failure" | "delay" | "running" | "waiting" | "update" | "hold",
+    needs = false,
+    alarm = false,
+    item?: QuietSummaryItem,
+    decision?: QuietDecision,
+  ) => ({
+    text,
+    visibleText:
+      icon === "risk"
+        ? text.replace(/^Risk · /, "")
+        : icon === "hold"
+          ? text.replace(/^Hold · /, "")
+          : text,
+    icon,
+    alarm,
+    unread,
+    ink: needs || unread,
+    item,
+    decision,
+  });
+  const itemText = (i: QuietSummaryItem) =>
+    quietRevisionText(
+      { ...i, text: i.title || i.text },
+      assistant ? (i.projectTitle ?? "Project") : undefined,
+    );
+  const stop = items.find((i) => ["risk", "safety", "hold", "release-hold"].includes(i.kind));
+  if (stop) {
+    const risk = stop.kind === "risk" || stop.kind === "safety";
+    return result(
+      itemText(risk ? { ...stop, kind: "risk" } : stop),
+      risk ? "risk" : "hold",
+      risk,
+      risk,
+      stop,
+    );
+  }
+  const urgent = state.decisions.find(
+    (d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000),
+  );
+  if (urgent)
+    return result(project(urgent) + urgent.question, "question", true, true, undefined, urgent);
+  const failed = items.find((i) => i.kind === "failed");
+  if (failed) return result(itemText(failed), "failure", true, true, failed);
+  const lost = items.find((i) =>
+    ["delayed", "disconnected", "blocked", "blocking"].includes(i.kind),
+  );
+  if (lost) return result(itemText(lost), "delay", true, false, lost);
+  if (assistant) {
+    const list = quietStopList(state);
+    return list.need
+      ? result(list.line, "question", true, false, undefined, state.decisions[0])
+      : null;
+  }
+  const choice = state.decisions[0];
+  if (choice) return result(choice.question, "question", true, false, undefined, choice);
+  const move = items.find((i) => ["your-move", "review"].includes(i.kind));
+  if (move) return result(itemText(move), "question", true, false, move);
+  const updates = items
+    .filter((i) => !["waiting", "queued"].includes(i.kind))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const update = updates[0];
+  if (unread && update) return result(itemText(update), "update", false, false, update);
+  if (
+    unread &&
+    !items.length &&
+    state.history.at(-1)?.items.some((i) => !i.id.startsWith("handoff:"))
+  )
+    return result("Resolved", "update");
+  if (state.activeCount)
+    return result(
+      "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents"),
+      "running",
+    );
+  const waiting = items.find((i) => ["waiting", "queued"].includes(i.kind));
+  return waiting ? result(itemText(waiting), "waiting", false, false, waiting) : null;
+}
+
+export function quietFold(events: readonly QuietActivity[]) {
+  const reports = events.filter((e) => e.action === "Reported");
+  const agents = new Set(
+    (reports.length ? reports : events.filter((e) => e.action === "Agent turn")).map(
+      (e) => e.threadId ?? e.source,
+    ),
+  );
+  if (!agents.size) return "Coordinated work";
+  const count = agents.size;
+  const duration = Math.max(0, Date.parse(events.at(-1)!.at) - Date.parse(events[0]!.at));
+  const minutes = Math.round(duration / 60000);
+  const elapsed = [
+    minutes >= 60 ? Math.floor(minutes / 60) + "h" : "",
+    minutes % 60 ? (minutes % 60) + "m" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    "Coordinated " +
+    count +
+    (count === 1 ? " agent" : " agents") +
+    (elapsed ? " for " + elapsed : "")
+  );
+}
+
+// A direct message closes the preceding interval. Agent requests never do.
+export function quietIntervals<T extends { createdAt: string }>(
+  messages: readonly (QuietMessage & { createdAt: string })[],
+  rows: readonly T[],
+  running?: (row: T) => boolean,
+) {
+  const sends = messages.filter((m) => m.role === "user" && m.source?.kind !== "agent");
+  const before = new Map<string, T[]>();
+  const tail: T[] = [];
+  let index = 0;
+  for (const row of rows) {
+    while (index < sends.length && sends[index]!.createdAt <= row.createdAt) index++;
+    const send = sends[index];
+    if (!send || running?.(row)) {
+      tail.push(row);
+      continue;
+    }
+    const group = before.get(send.id) ?? [];
+    group.push(row);
+    before.set(send.id, group);
+  }
+  return { before, tail, lastSend: sends.at(-1)?.createdAt };
+}
+
+export function quietSummary(snapshot: QuietRevision, line: ReturnType<typeof quietLine>) {
+  const items = snapshot.items.filter((i) => !i.id.startsWith("handoff:"));
+  const lead = line?.item;
+  return {
+    ...snapshot,
+    items: lead && items.includes(lead) ? [lead, ...items.filter((i) => i !== lead)] : items,
+  };
+}
+
+export function quietDraftChanged(
+  state: QuietThreadState | undefined,
+  revision: number | undefined,
+) {
+  if (!state || revision === undefined || revision === state.revision) return false;
+  const seen = state.history.find((row) => row.revision === revision);
+  if (!seen) return state.decisions.length > 0;
+  return (
+    seen.decisions.length !== state.decisions.length ||
+    seen.decisions.some(
+      (d, i) => d.id !== state.decisions[i]?.id || d.version !== state.decisions[i]?.version,
+    )
+  );
+}
+
+export function quietUrgencyAt(decisions: readonly QuietDecision[] | undefined, now: number) {
+  let next = Infinity;
+  for (const d of decisions ?? []) {
+    if (!d.deadline || d.blocking) continue;
+    const at = Date.parse(d.deadline) - 30000;
+    if (at > now && at < next) next = at;
+  }
+  return next;
+}
+
+export function quietAutoDecision(
+  state: QuietThreadState | undefined,
+  assistant: boolean,
+  now: number,
+  lastDirectAt?: string,
+) {
+  if (
+    !state ||
+    state.items.some((i) => ["hold", "release-hold", "risk", "safety"].includes(i.kind))
+  )
+    return;
+  const pending = state.decisions.filter(
+    (d) => !lastDirectAt || Date.parse(d.openedAt) > Date.parse(lastDirectAt),
+  );
+  return (
+    pending.find((d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000)) ??
+    (assistant ? undefined : pending[0])
+  );
+}
+
+export function quietReceiptLabel(
+  receipts: readonly QuietAnswerReceipt[] | undefined,
+  messageId: string,
+) {
+  const entries = receipts?.filter((r) => r.messageId === messageId);
+  if (!entries?.length) return;
+  const labels = {
+    received: "Received",
+    queued: "Queued for the coordinator",
+    delivered: "Delivered",
+    confirmed: "Confirmed",
+    failed: "Not delivered",
+    held: "Delivery held",
+    replaced: "Replaced by your newer answer",
+  };
+  const stages = [...new Set(entries.map((r) => r.stage))];
+  const text = stages
+    .map((stage) => {
+      const count = entries.filter((r) => r.stage === stage).length;
+      if (entries.length === 1) return labels[stage];
+      if (stage === "delivered" || stage === "confirmed")
+        return count + " " + (count === 1 ? "answer" : "answers") + " " + stage;
+      return count + " " + labels[stage].toLowerCase();
+    })
+    .join(" · ");
+  return {
+    text,
+    failed: stages.includes("failed"),
+    retryable: entries.every((r) => r.stage === "failed" && r.retryable),
+  };
 }

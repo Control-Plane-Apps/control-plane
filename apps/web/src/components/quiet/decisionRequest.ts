@@ -3,6 +3,7 @@ import { create } from "zustand";
 
 export interface DecisionRequest {
   readonly threadKey: string;
+  readonly automatic?: boolean;
   readonly target: QuietDecision;
   readonly order: readonly QuietDecision[];
 }

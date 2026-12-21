@@ -1,20 +1,21 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
+  quietRevisionText,
   recommendationReplyText,
-  recommendedAnswerLabel,
+  statusDecisionButtonReplyText,
   type AssistantStatusBoard,
   type AssistantNeedsYouResult,
-  type AssistantNeedsYouReplyInput,
   type ProjectStatus,
   parseStatusReply,
   type OrchestrationProject,
   type QuietThreadState,
+  type QuietAnswerReceipt,
   isStatusBoardVisible,
   isStatusNeedingUser,
   statusKindOf,
+  statusKindSince,
   statusRemoteAgentOfflineAt,
   type OrchestrationProjectShell,
   type QuietDecision,
@@ -42,6 +43,7 @@ export function quietStatus(
           environmentId: project.environmentId,
           coordinatorThreadId: project.coordinatorThreadId,
           projectTitle: project.projectTitle,
+          ...(project.mark ? { projectMark: project.mark } : {}),
         }
       : {};
     for (const row of (scoped ? project.statuses : project.assistant?.statuses) ?? []) {
@@ -78,60 +80,57 @@ export function quietStatus(
           projectId,
           statusId,
           version: d.openedAt,
+          ...(d.blocking ? { blocking: true } : {}),
           openedAt: d.openedAt,
           question: d.question,
           recommendation: d.recommendation,
+          ...(d.secondAnswer ? { secondAnswer: d.secondAnswer } : {}),
           ...(d.answer ? { answer: d.answer } : {}),
           ...(d.why ? { why: d.why } : {}),
           ...(d.deadline ? { deadline: d.deadline } : {}),
         });
         continue;
       }
-      if (kind === "decide" && d?.answeredAt && d.answerMessageId) {
-        if (global && (!scoped || !project.failedAnswerIds?.includes(d.answerMessageId))) continue;
-        const state = global ? "error" : delivery.get(d.answerMessageId);
-        const failed = state === "corrected" || state === "error" || state === "interrupted";
-        const delivered = state === "running" || state === "completed";
-        const label =
-          state === "corrected"
-            ? "Correction received. Confirm the current instruction with the coordinator before retrying."
-            : failed
-              ? "Delivery interrupted. Check the coordinator before retrying."
-              : delivered
-                ? "Delivered to the coordinator. Verification pending."
-                : state === "pending"
-                  ? "Queued for the coordinator."
-                  : "Answer received.";
+      if (
+        kind === "decide" &&
+        d?.answerMessageId &&
+        d.answeredAt &&
+        !d.confirmedAt &&
+        (global
+          ? scoped && project.failedAnswerIds?.includes(d.answerMessageId)
+          : ["error", "interrupted", "dropped"].includes(delivery.get(d.answerMessageId) ?? ""))
+      ) {
+        // A failure can lead the quiet line. Only the owner's receipt carries the message id.
         items.push({
           ...route,
           id: "handoff:" + id,
-          answerMessageId: d.answerMessageId,
           projectId,
           statusId,
-          kind: failed
-            ? "failed"
-            : delivered
-              ? "delivered"
-              : state === "pending"
-                ? "queued"
-                : "received",
-          text: row.title + ": " + label,
+          kind: "failed",
+          text: "Answer not delivered",
           updatedAt: d.answeredAt,
+          ...(!global ? { answerMessageId: d.answerMessageId } : {}),
         });
-        continue;
       }
-      if (kind === "decide" || kind === "queued") continue;
+      if (kind === "decide" || (global && kind === "queued")) continue;
       if (kind === "done" && !previouslyVisible.has(id) && !changed.has(id)) continue;
       if (global && kind !== "your-move" && kind !== "waiting") continue;
+      const itemKind = kind === "waiting" ? (row.signal ?? kind) : kind;
       items.push({
         ...route,
         id,
         projectId,
         statusId,
-        kind: kind === "waiting" ? "hold" : kind,
-        text: global
-          ? (scoped ? project.projectTitle : project.title) + ": " + row.title
-          : [row.summary, row.action ?? row.waitingOn].filter(Boolean).join(" "),
+        kind: itemKind,
+        title: row.title,
+        ...(global ? { since: statusKindSince(row) } : {}),
+        ...(row.waitingOn ? { waitingOn: row.waitingOn } : {}),
+        text: quietRevisionText({
+          kind: itemKind,
+          text: global
+            ? (scoped ? project.projectTitle : project.title) + ": " + row.title
+            : [row.summary, row.action ?? row.waitingOn].filter(Boolean).join(" "),
+        }),
         updatedAt: row.updatedAt,
         ...(row.url ? { url: row.url } : {}),
       });
@@ -142,11 +141,12 @@ export function quietStatus(
 
 export function parseNumberedAnswers(text: string) {
   const normalized = text.trim().toLowerCase().replace(/[.!]$/, "");
-  if (!/^(?:yes|no)(?: to)? #?\d+(?:\s*(?:,|\band\b)|$)/.test(normalized)) return;
+  if (!/^(?:yes(?: to)?|no(?: to)?|hold off on) #?\d+(?:\s*(?:,|\band\b)|$)/.test(normalized))
+    return;
   const choices = new Map<number, boolean>();
   let yes = false;
   for (const part of normalized.split(/\s*(?:,\s*(?:and\s+)?|\band\b)\s*/)) {
-    const match = /^(?:(yes|no)(?: to)? )?#?([1-9]\d*)$/.exec(part);
+    const match = /^(?:(yes|no|hold off on)(?: to)? )?#?([1-9]\d*)$/.exec(part);
     if (!match) return { error: "Please give the answer for each numbered question." };
     if (match[1]) yes = match[1] === "yes";
     const n = Number(match[2]);
@@ -181,12 +181,19 @@ export function numberedChoices(
   const seen =
     state.revision === revision ? state : state.history.find((h) => h.revision === revision);
   if (!seen) return { error: "That decision list changed. Review the current questions." };
-  if (!seen.decisions.length) return;
+  if (!seen.decisions.length)
+    return state.decisions.length
+      ? {
+          error:
+            "This draft predates the questions. Choose the current questions before answering.",
+        }
+      : undefined;
   if (project.assistant.scope === "global") {
     return { error: "Answer each question on its current Project card." };
   }
   const { choices } = parsed;
   const replies: string[] = [];
+  const holds = new Set<string>();
   const receipt: string[] = [];
   for (const [n, accept] of choices) {
     const d = seen.decisions[n - 1];
@@ -206,6 +213,7 @@ export function numberedChoices(
       live.openedAt !== d.openedAt ||
       live.question !== d.question ||
       live.answer !== d.answer ||
+      live.secondAnswer !== d.secondAnswer ||
       live.recommendation !== d.recommendation ||
       live.deadline !== d.deadline ||
       live.why !== d.why
@@ -213,13 +221,17 @@ export function numberedChoices(
       return { error: "Review question " + n + " on its current Project card before answering." };
     }
     if (!accept) {
-      receipt.push(n + ". " + d.question + " No alternative authorized. Ask for clarification.");
+      const hold = "Hold. No alternative authorized. Ask for clarification.";
+      const reply = statusDecisionButtonReplyText(row, live, hold);
+      holds.add(reply);
+      replies.push(reply);
+      receipt.push(n + ". " + d.question + " " + hold);
       continue;
     }
     replies.push(recommendationReplyText(row, live));
     receipt.push(n + ". " + d.question + " Use the recommendation: " + d.recommendation);
   }
-  return { replies, text: text + "\n\n" + receipt.join("\n") };
+  return { replies, holds, text: text + "\n\n" + receipt.join("\n") };
 }
 
 export function assistantBoards(result: AssistantNeedsYouResult) {
@@ -243,122 +255,6 @@ export function assistantBoards(result: AssistantNeedsYouResult) {
   for (const key of conflicts) boards.delete(key);
   return [...boards.values()];
 }
-
-// Reach has a single-question compare-and-set, not a transaction across servers.
-function assistantAnswer(
-  d: QuietDecision | undefined,
-  state: QuietThreadState,
-  boards: readonly AssistantStatusBoard[],
-): AssistantNeedsYouReplyInput | undefined {
-  if (
-    !d ||
-    d.version !== d.openedAt ||
-    d.id !== JSON.stringify([d.environmentId, d.projectId, d.coordinatorThreadId, d.statusId])
-  )
-    return;
-  const current = state.decisions.filter((live) => live.id === d.id);
-  const now = current[0];
-  if (
-    current.length !== 1 ||
-    !now ||
-    now.version !== d.version ||
-    now.openedAt !== d.openedAt ||
-    now.statusId !== d.statusId ||
-    now.projectId !== d.projectId ||
-    now.environmentId !== d.environmentId ||
-    now.coordinatorThreadId !== d.coordinatorThreadId ||
-    now.question !== d.question ||
-    now.recommendation !== d.recommendation ||
-    now.answer !== d.answer ||
-    now.deadline !== d.deadline ||
-    now.why !== d.why
-  )
-    return;
-  const matches = boards.filter(
-    (b) =>
-      !b.stale &&
-      b.projectId === d.projectId &&
-      b.environmentId === d.environmentId &&
-      b.coordinatorThreadId === d.coordinatorThreadId,
-  );
-  const board = matches[0];
-  if (!board || matches.length !== 1) return;
-  const rows = board.statuses.filter((row) => row.id === d.statusId);
-  const row = rows[0];
-  const live = row?.decision;
-  if (
-    !row ||
-    rows.length !== 1 ||
-    !live ||
-    !isStatusNeedingUser(row) ||
-    live.openedAt !== d.openedAt ||
-    live.question !== d.question ||
-    live.recommendation !== d.recommendation ||
-    live.answer !== d.answer ||
-    live.why !== d.why ||
-    live.deadline !== d.deadline
-  )
-    return;
-  return {
-    environmentId: board.environmentId,
-    projectId: board.projectId,
-    coordinatorThreadId: board.coordinatorThreadId,
-    statusId: row.id,
-    openedAt: live.openedAt,
-    text: recommendedAnswerLabel(live),
-  };
-}
-
-// Validate the entire syntax before any delivery. Each Project still owns
-// its own compare-and-set, so report partial delivery without retrying it.
-export function assistantAnswers(
-  text: string,
-  revision: number,
-  state: QuietThreadState,
-  boards: readonly AssistantStatusBoard[],
-) {
-  const parsed = parseNumberedAnswers(text);
-  if (!parsed || !parsed.choices) return;
-  const seen =
-    state.revision === revision ? state : state.history.find((h) => h.revision === revision);
-  if (!seen) return;
-  const ids = new Set<string>();
-  const answers = [];
-  for (const [n, accept] of parsed.choices) {
-    const d = seen.decisions[n - 1];
-    if (d && ids.has(d.id)) return;
-    if (d) ids.add(d.id);
-    const input = accept ? assistantAnswer(d, state, boards) : undefined;
-    answers.push({ n, input, accept });
-  }
-  return answers;
-}
-
-export const deliverAssistantAnswers = Effect.fn("deliverAssistantAnswers")(function* (
-  answers: NonNullable<ReturnType<typeof assistantAnswers>>,
-  reply: AssistantNeedsYouShape["reply"],
-) {
-  const receipt: string[] = [];
-  for (const { n, input, accept } of answers) {
-    if (!input) {
-      receipt.push(
-        n +
-          (accept
-            ? ". Review the current question."
-            : ". No alternative authorized. Choose Other to clarify."),
-      );
-      continue;
-    }
-    const result = yield* reply(input).pipe(Effect.option);
-    if (Option.isNone(result)) {
-      receipt.push(n + ". Delivery unconfirmed. Check Status before retrying.");
-      continue;
-    }
-    const delivery = result.value.queued ? "Queued for the coordinator." : "Received by Status.";
-    receipt.push(n + ". " + input.text + ". " + delivery);
-  }
-  return receipt.join("\n") + "\nVerification pending.";
-});
 
 export function isDecisionCorrection(text: string) {
   const body = (parseStatusReply(text)?.body ?? text).trim();
@@ -449,3 +345,70 @@ export const holdAssistantAnswers = Effect.fn("holdAssistantAnswers")(function* 
   guidance.push("Verify whether work already started. No replacement authorized.");
   return guidance.join(" ");
 });
+
+/** Preserve completed receipts when Status moves on. A completed provider turn proves
+ * adoption only. A correction or an uncertain interruption must never offer replay. */
+export function answerReceipts(
+  projectId: string,
+  coordinatorThreadId: string,
+  previous: readonly QuietAnswerReceipt[],
+  statuses: readonly ProjectStatus[],
+  delivery: ReadonlyMap<string, string>,
+  current: readonly ProjectStatus[] = statuses,
+): QuietAnswerReceipt[] {
+  const byAnswer = new Map<string, QuietAnswerReceipt>();
+  const key = (r: QuietAnswerReceipt) => JSON.stringify([r.statusId, r.version, r.messageId]);
+  for (const r of previous) {
+    if (r.projectId === projectId && r.coordinatorThreadId === coordinatorThreadId)
+      byAnswer.set(key(r), r);
+  }
+  for (const row of statuses) {
+    const d = row.decision;
+    const answeredAt = d?.answeredAt ?? d?.heldAt;
+    if (!d?.answerMessageId || !answeredAt) continue;
+    const receipt: QuietAnswerReceipt = {
+      projectId,
+      coordinatorThreadId,
+      statusId: row.id,
+      version: d.openedAt,
+      messageId: d.answerMessageId,
+      answeredAt,
+      question: d.question,
+      stage: d.confirmedAt ? "confirmed" : "received",
+    };
+    if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+  }
+  const ordered = [...byAnswer.values()].sort(
+    (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),
+  );
+  const latest = new Map(
+    ordered.map((r) => [JSON.stringify([r.statusId, r.version]), r.messageId]),
+  );
+  return ordered.slice(-200).map((receipt): QuietAnswerReceipt => {
+    const { retryable: _retryable, ...r } = receipt;
+    if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
+      return { ...r, stage: "replaced" };
+    const state = delivery.get(r.messageId);
+    const eligible = current.some(
+      (row) =>
+        row.id === r.statusId &&
+        !row.dismissedAt &&
+        row.decision?.openedAt === r.version &&
+        row.decision.answerMessageId === r.messageId &&
+        !row.decision.confirmedAt,
+    );
+    if (r.stage === "confirmed" || r.stage === "replaced" || state === "correction-requested")
+      return r;
+    if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };
+    if (state === "running" || state === "completed") return { ...r, stage: "delivered" };
+    if (state === "error" || state === "interrupted" || state === "dropped")
+      return {
+        ...r,
+        stage: "failed",
+        ...(state === "dropped" && eligible ? { retryable: true } : {}),
+      };
+    if (state === "retrying") return { ...r, stage: "queued" };
+    if (state === "pending" && r.stage === "received") return { ...r, stage: "queued" };
+    return eligible ? receipt : r;
+  });
+}

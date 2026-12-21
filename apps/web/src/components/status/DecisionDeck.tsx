@@ -49,7 +49,7 @@ export function DecisionDeck(props: {
   readonly position: number;
   readonly total: number;
   readonly sending: boolean;
-  readonly onAnswer: (status: ProjectStatus) => void;
+  readonly onAnswer: (status: ProjectStatus, second?: boolean) => void;
   readonly onOther: (status: ProjectStatus) => void;
   readonly onClose: () => void;
   /** Wraps the card when it renders in place, in the right panel sheet. */
@@ -78,7 +78,8 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   const decision = status.decision;
   const card = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (props.focusRequest) card.current?.focus({ preventScroll: true });
+    if (props.focusRequest && !("automatic" in props.focusRequest && props.focusRequest.automatic))
+      card.current?.focus({ preventScroll: true });
   }, [props.focusRequest]);
   const [why, setWhy] = useState(false);
   if (decision === undefined) return null;
@@ -88,6 +89,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
     <section
       ref={card}
       tabIndex={-1}
+      data-decision-deck=""
       aria-label="Needs you"
       className="surface-card flex w-full flex-col gap-3.5 rounded-composer pt-[15px] pe-2.5 pb-2.5 ps-[18px]"
     >
@@ -95,6 +97,15 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         <div className="-mb-2 flex min-w-0 items-center gap-1.5 pe-2 text-[13px] leading-[18px] text-(--text-3)">
           <ProjectMark project={props.project} className="size-4 shrink-0" />
           <span className="min-w-0 truncate">{props.project.title}</span>
+          {decision.deadline ? (
+            <time dateTime={decision.deadline} className="ms-auto text-(--bad-text)">
+              Answer by{" "}
+              {new Date(decision.deadline).toLocaleTimeString(undefined, {
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+            </time>
+          ) : null}
         </div>
       ) : null}
       <div className="flex gap-2 pe-2">
@@ -102,7 +113,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
           {decision.question}
         </h2>
         <span className="shrink-0 text-[13px] leading-[21px] whitespace-nowrap text-(--text-3) tabular-nums">
-          {props.position} of {props.total}
+          {props.total > 1 ? `${props.position} of ${props.total}` : null}
         </span>
         <button
           type="button"
@@ -116,7 +127,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
       {why ? (
         <p className="m-0 -mt-1.5 pe-2 text-[13px] leading-5 text-(--text-2)">{reason}</p>
       ) : null}
-      <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1">
         <button
           type="button"
           disabled={props.sending || props.disabled === true}
@@ -126,6 +137,16 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         >
           {props.sending ? "Sending..." : label}
         </button>
+        {decision.secondAnswer ? (
+          <button
+            type="button"
+            disabled={props.sending || props.disabled === true}
+            onClick={() => props.onAnswer(status, true)}
+            className={ghostPill}
+          >
+            {decision.secondAnswer}
+          </button>
+        ) : null}
         <button
           type="button"
           aria-label={`Other answer to ${status.title}`}

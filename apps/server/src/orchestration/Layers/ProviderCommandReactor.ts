@@ -361,6 +361,7 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     readonly resultDelivery?: "registry-deferred" | "uncertain";
     readonly requestId?: string;
+    readonly deliveryHeld?: boolean;
   }) =>
     Effect.all({
       commandId: serverCommandId("provider-failure-activity"),
@@ -378,6 +379,7 @@ const make = Effect.gen(function* () {
             summary: input.summary,
             payload: {
               detail: input.detail,
+              ...(input.deliveryHeld ? { deliveryHeld: true } : {}),
               ...(input.resultDelivery ? { resultDelivery: input.resultDelivery } : {}),
               ...(input.requestId ? { requestId: input.requestId } : {}),
             },
@@ -2147,12 +2149,13 @@ const make = Effect.gen(function* () {
     }
     const { message, hasOtherUserMessages, handoffTranscript } = turnStart.value;
     let resultDelivery: "registry-deferred" | "uncertain" | undefined;
-    const appendTurnStartFailure = (summary: string, detail: string) =>
+    const appendTurnStartFailure = (summary: string, detail: string, deliveryHeld = false) =>
       appendProviderFailureActivity({
         threadId: event.payload.threadId,
         kind: "provider.turn.start.failed",
         summary,
         detail,
+        deliveryHeld,
         turnId: null,
         createdAt: event.payload.createdAt,
         ...(resultDelivery ? { resultDelivery } : {}),
@@ -2681,6 +2684,7 @@ const make = Effect.gen(function* () {
             yield* appendTurnStartFailure(
               "Decision delivery held",
               "A correction arrived before delivery. Confirm the current instruction with the coordinator.",
+              true,
             );
             return yield* Effect.interrupt;
           }

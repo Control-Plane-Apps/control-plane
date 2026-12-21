@@ -348,3 +348,56 @@ it("keeps mixed frozen revisions private across restart until every route is val
   expect(engine.read("assistant", 4)).toBeUndefined();
   expect(engine.read("assistant", 3)).toBeUndefined();
 });
+
+it("publishes routine waiting after five minutes silently and interrupts on explicit risk", () => {
+  const engine = start();
+  engine.sync("c", { items: [item("waiting")] });
+  expect(engine.nextDeadline()).toBe(300000);
+  now = 300000;
+  expect(engine.sync("c")).toMatchObject({ items: [{ kind: "waiting" }], alertIds: [] });
+  expect(
+    engine.sync("c", { items: [item("risk", "Approval withdrawn", now)] }).alertIds,
+  ).toHaveLength(1);
+});
+
+it("publishes signal changes and removal immediately without a clearing alert", () => {
+  const engine = start();
+  const sync = (kind?: string) =>
+    engine.sync("c", { items: kind ? [item(kind, "Review", ++now)] : [] });
+  expect(sync("risk").revision).toBe(1);
+  expect(sync("hold")).toMatchObject({ revision: 2, history: [{ items: [{ kind: "risk" }] }] });
+  expect(sync("waiting")).toMatchObject({
+    revision: 3,
+    items: [{ kind: "waiting" }],
+    alertIds: [],
+  });
+  expect(engine.nextDeadline()).toBeNull();
+  expect(sync("risk").revision).toBe(4);
+  const cleared = sync();
+  expect(cleared).toMatchObject({ revision: 5, items: [], alertIds: [] });
+  expect(cleared.history.at(-1)?.items[0]?.kind).toBe("risk");
+  expect(engine.nextDeadline()).toBeNull();
+});
+
+it("persists receipt transitions without creating unread work or replaying duplicates", () => {
+  const engine = start();
+  const receipt = {
+    projectId: "p",
+    coordinatorThreadId: "t",
+    statusId: "s",
+    messageId: "m",
+    version: iso(0),
+    answeredAt: iso(0),
+    stage: "queued" as const,
+  };
+  const queued = engine.sync("t", { answerReceipts: [receipt] });
+  expect(queued.receiptRevision).toBe(1);
+  const delivered = { ...receipt, stage: "delivered" as const };
+  const resumed = new QuietThreadEngine(db, () => now);
+  for (let i = 0; i < 2; i++) {
+    const state = resumed.sync("t", { answerReceipts: [delivered] });
+    expect(state.receiptRevision).toBe(2);
+    expect(state.revision).toBe(queued.revision);
+    expect(state.answerReceipts).toEqual([delivered]);
+  }
+});

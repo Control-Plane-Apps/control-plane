@@ -304,7 +304,16 @@ describe("thread notifications", () => {
       ...quiet,
       revision: 1,
       alertIds: ["hold"],
-      items: [{ text: "Release on hold" }],
+      items: [
+        {
+          id: "hold",
+          statusId: "hold",
+          projectId: "project-1",
+          kind: "blocking",
+          text: "Release on hold",
+          updatedAt: "2026-12-19T03:20:00Z",
+        },
+      ],
     };
     await render();
     await render();

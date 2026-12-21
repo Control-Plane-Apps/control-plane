@@ -1,7 +1,7 @@
 import { Icon, type IconNode, type LucideIcon } from "lucide-react";
 import { forwardRef } from "react";
 
-import { CHAT_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
+import { CHAT_GLYPH_PATHS, QUIET_GLYPH_PATHS } from "@t3tools/shared/chatGlyphs";
 
 export { createLucideIcon, type LucideIcon, type LucideProps } from "lucide-react";
 
@@ -49,7 +49,8 @@ const glassPath = "M17 14a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM16 16.5 21 21.5";
 const messageCirclePath = "M5 17.5A9 8.6 0 1 1 9 20L3.5 21Z";
 const questionPath = "M9.5 9A2.5 2.5 0 1 1 13.5 11Q12 12 12 13M12 16v.1";
 const pinPath = "M12 3 21 12 18 12 14 16 13 20 4 11 8 10 12 6ZM8.5 15.5 3 21";
-const shieldPath = "M12 2.5Q16 5 20 5.5V11Q20 18 12 21.5 4 18 4 11V5.5Q8 5 12 2.5Z";
+const shieldPath = QUIET_GLYPH_PATHS.shield;
+export const PauseCircleIcon = /* @__PURE__ */ outline("pause-circle", QUIET_GLYPH_PATHS.pause);
 const speakerPath = "M3 9H7L12 5V19L7 15H3Z";
 const personPath = "M12.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0ZM2.5 20Q3 14 9 14T15.5 20";
 const pullPath =

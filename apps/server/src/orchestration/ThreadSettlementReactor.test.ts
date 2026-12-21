@@ -2027,9 +2027,14 @@ describe("storage cleanup", () => {
           assert.strictEqual(yield* fs.exists(activeLog), true);
         }).pipe(
           Effect.provide(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-storage-cleanup-" }).pipe(
-              Layer.provideMerge(NodeServices.layer),
-            ),
+            Layer.unwrap(
+              Effect.gen(function* () {
+                const fs = yield* FileSystem.FileSystem;
+                // Cleanup rejects symlinked roots. macOS can alias the system temp directory.
+                const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-storage-cleanup-" });
+                return ServerConfig.layerTest(process.cwd(), yield* fs.realPath(dir));
+              }),
+            ).pipe(Layer.provideMerge(NodeServices.layer)),
           ),
           Effect.scoped,
         ),

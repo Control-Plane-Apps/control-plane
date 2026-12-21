@@ -9,7 +9,7 @@ export const placedManagerScope = Effect.fnUntraced(function* (
   lineage: AgentLineageShape,
   readModel: OrchestrationReadModel,
   command: OrchestrationCommand,
-  { caller, project }: ValidatedPlacedManager,
+  { caller, project, answerCommand }: ValidatedPlacedManager,
 ) {
   const denied = () =>
     new OrchestrationCommandInvariantError({
@@ -59,7 +59,13 @@ export const placedManagerScope = Effect.fnUntraced(function* (
 
   if (command.type === "thread.turn.start" || command.type === "thread.message.user.append") {
     const source = command.message.source;
-    if (source?.kind !== "agent" || source.threadId !== caller.id || source.replyTo !== caller.id)
+    const answer =
+      command.type === "thread.message.user.append" && command.commandId === answerCommand;
+    if (
+      source?.kind !== "agent" ||
+      source.threadId !== caller.id ||
+      source.replyTo !== (answer ? undefined : caller.id)
+    )
       return yield* denied();
   } else {
     const guard = "agentLifecycle" in command ? command.agentLifecycle : undefined;

@@ -19,6 +19,7 @@ import {
   RemoteAgentsLocalOnly,
 } from "../../../agentMachines/testFixtures.ts";
 import {
+  quietRetryCommand,
   CheckpointRef,
   CommandId,
   PROJECT_STATUS_LIMIT,
@@ -2681,71 +2682,133 @@ it.effect(
     ),
 );
 
-it.effect("binds numbered replies to the original order and leaves a negative pending", () =>
-  withSeededEngine(
-    Effect.gen(function* () {
-      const tools = yield* statusTools;
-      for (const id of ["terms", "pilot", "site"])
-        yield* tools.set(COORDINATOR, { ...PAYOUTS, id, title: id, question: "Use " + id + "?" });
-      const board = yield* readMarker(PROJECT_ID);
-      const decisions = ["pilot", "terms", "site"].map((statusId) => {
-        const d = statusOf(board, statusId).decision!;
-        expect(d.answer).toBe(PAYOUTS.answer);
-        return {
-          question: d.question,
-          recommendation: d.recommendation,
-          openedAt: d.openedAt,
-          ...(d.why !== undefined ? { why: d.why } : {}),
-          ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
-          answer: PAYOUTS.answer,
-          id: encodeJson([PROJECT_ID, statusId]),
-          statusId,
-          projectId: PROJECT_ID,
-          version: d.openedAt,
-        };
-      });
-      const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
-      yield* dispatch({
-        type: "thread.quiet.publish",
-        commandId: nextCommandId(),
-        threadId: COORDINATOR,
-        quietThread: {
-          ...seen,
-          revision: 2,
-          decisions: decisions.toReversed(),
-          readRevision: 1,
-          activeCount: 0,
-          alertIds: [],
-          activity: [],
-          history: [seen],
-        },
-        createdAt: NOW,
-      });
-      const reply = (text: string) =>
-        dispatch({
-          type: "thread.turn.start",
-          threadId: COORDINATOR,
-          quietRevision: 1,
+it.effect(
+  "binds numbered replies to the original order and records a hold without authorizing an alternative",
+  () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const id of ["terms", "pilot", "site"])
+          yield* tools.set(COORDINATOR, { ...PAYOUTS, id, title: id, question: "Use " + id + "?" });
+        const board = yield* readMarker(PROJECT_ID);
+        const decisions = ["pilot", "terms", "site"].map((statusId) => {
+          const d = statusOf(board, statusId).decision!;
+          expect(d.answer).toBe(PAYOUTS.answer);
+          return {
+            question: d.question,
+            recommendation: d.recommendation,
+            openedAt: d.openedAt,
+            ...(d.why !== undefined ? { why: d.why } : {}),
+            ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
+            answer: PAYOUTS.answer,
+            id: encodeJson([PROJECT_ID, statusId]),
+            statusId,
+            projectId: PROJECT_ID,
+            version: d.openedAt,
+          };
+        });
+        const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
+        yield* dispatch({
+          type: "thread.quiet.publish",
           commandId: nextCommandId(),
-          message: {
-            messageId: MessageId.make("numbered-" + commandCounter),
-            role: "user",
-            text,
-            attachments: [],
+          threadId: COORDINATOR,
+          quietThread: {
+            ...seen,
+            revision: 2,
+            decisions: decisions.toReversed(),
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
           },
-          runtimeMode: "full-access",
-          interactionMode: "default",
           createdAt: NOW,
         });
-      yield* reply("yes to 1 and 2, no to 3");
-      const after = yield* readMarker(PROJECT_ID);
-      expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
-      expect(statusOf(after, "terms").decision?.answeredWith).toBe("recommendation");
-      expect(statusOf(after, "site").decision?.answeredAt).toBeUndefined();
-      yield* reply("yes to 1").pipe(Effect.flip);
-      expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredAt).toBeUndefined();
-    }),
-  ),
+        const reply = (text: string) =>
+          dispatch({
+            type: "thread.turn.start",
+            threadId: COORDINATOR,
+            quietRevision: 1,
+            commandId: nextCommandId(),
+            message: {
+              messageId: MessageId.make("numbered-" + commandCounter),
+              role: "user",
+              text,
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          });
+        yield* dispatch({
+          type: "project.status.automate",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          statusId: "terms",
+          openedAt: decisions[1]!.openedAt,
+          enabled: true,
+          createdAt: NOW,
+        });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.autoAccept).toBeDefined();
+        yield* reply("Yes to 1 and 3, hold off on 2");
+        const after = yield* readMarker(PROJECT_ID);
+        expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
+        expect(statusOf(after, "terms").decision?.answeredAt).toBeUndefined();
+        expect(statusOf(after, "terms").decision?.heldAt).toBe(NOW);
+        expect(statusOf(after, "terms").decision?.autoAccept).toBeUndefined();
+        yield* reply("yes to 2");
+        const accepted = statusOf(yield* readMarker(PROJECT_ID), "terms").decision!;
+        expect(accepted.answeredWith).toBe("recommendation");
+        expect(accepted.heldAt).toBeUndefined();
+        const messageId = accepted.answerMessageId!;
+        const retry = quietRetryCommand(COORDINATOR, messageId, NOW);
+        yield* dispatch(quietRetryCommand(COORDINATOR, MessageId.make("missing"), NOW)).pipe(
+          Effect.flip,
+        );
+        const failed = {
+          projectId: PROJECT_ID,
+          coordinatorThreadId: COORDINATOR,
+          messageId,
+          statusId: "terms",
+          version: accepted.openedAt,
+          answeredAt: NOW,
+          stage: "failed" as const,
+          retryable: true,
+        };
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          commandId: nextCommandId(),
+          threadId: COORDINATOR,
+          createdAt: NOW,
+          quietThread: {
+            ...seen,
+            revision: 3,
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
+            answerReceipts: [failed],
+          },
+        });
+        yield* dispatch({ ...retry, commandId: nextCommandId() }).pipe(Effect.flip);
+        const result = yield* dispatch(retry);
+        expect(yield* dispatch(retry)).toEqual(result);
+        yield* tools.set(COORDINATOR, {
+          kind: "decide",
+          id: "terms",
+          confirmAnswer: { messageId, openedAt: accepted.openedAt },
+        });
+        expect(
+          statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.confirmedAt,
+        ).toBeDefined();
+        expect(statusOf(after, "site").decision?.answeredWith).toBe("recommendation");
+        yield* reply("yes to 1").pipe(Effect.flip);
+        expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredWith).toBe(
+          "recommendation",
+        );
+      }),
+    ),
 );
 
 it.effect("refuses numbered answers without a verified owner or snapshot", () =>
@@ -2920,7 +2983,14 @@ it.effect("reports the terminal state of steered answers locally and in linked o
             .find((t) => t.id === id)!
             .quietThread!.items.map((i) => [i.statusId, i.kind]),
         );
-      expect(kinds(COORDINATOR)).toEqual({
+      expect(kinds(COORDINATOR)).toEqual({ interrupted: "failed", error: "failed" });
+      expect(
+        Object.fromEntries(
+          shell.threads
+            .find((t) => t.id === COORDINATOR)!
+            .quietThread!.answerReceipts!.map((r) => [r.statusId, r.stage]),
+        ),
+      ).toEqual({
         interrupted: "failed",
         error: "failed",
         completed: "delivered",

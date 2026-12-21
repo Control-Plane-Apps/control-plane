@@ -3,6 +3,7 @@ import {
   composerReplyLabel,
   statusReplyDisplayTitle,
   type ProjectStatus,
+  type QuietAnswerReceipt,
   type EnvironmentId,
 } from "@t3tools/contracts";
 import { createContext, use, useCallback, useMemo, type ReactNode } from "react";
@@ -13,7 +14,11 @@ import { useThreadShells } from "../../state/entities";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { clearReplyContext, type ReplyContext } from "./replyContextStore";
 
-type StatusSource = { readonly title: string; readonly statusId?: string };
+type StatusSource = {
+  readonly title: string;
+  readonly revision?: number | undefined;
+  readonly statusId?: string;
+};
 
 const ReplyTitleContext = createContext<(status?: StatusSource | null) => string>(
   (status) => status?.title ?? "",
@@ -23,6 +28,7 @@ export function ReplyTitleProvider(props: {
   readonly environmentId: EnvironmentId;
   readonly threadTitle: string;
   readonly statuses?: readonly ProjectStatus[];
+  readonly receipts?: readonly QuietAnswerReceipt[] | undefined;
   readonly children: ReactNode;
 }) {
   const threads = useThreadShells();
@@ -31,15 +37,23 @@ export function ReplyTitleProvider(props: {
       threads.filter((t) => t.environmentId === props.environmentId).map((t) => [t.id, t.title]),
     );
     const statuses = new Map(props.statuses?.map((s) => [s.id, s]));
-    return (source?: StatusSource | null) =>
-      source
+    return (source?: StatusSource | null) => {
+      const question =
+        source?.statusId && source.revision !== undefined
+          ? props.receipts?.find(
+              (r) => r.statusId === source.statusId && Date.parse(r.version) === source.revision,
+            )?.question
+          : undefined;
+      if (question) return question;
+      return source
         ? statusReplyDisplayTitle(
             source.title,
             source.statusId ? statuses.get(source.statusId) : undefined,
             (id) => titles.get(id) ?? null,
           )
         : props.threadTitle;
-  }, [props.environmentId, props.statuses, props.threadTitle, threads]);
+    };
+  }, [props.receipts, props.environmentId, props.statuses, props.threadTitle, threads]);
   return (
     <ReplyTitleContext.Provider value={resolveTitle}>{props.children}</ReplyTitleContext.Provider>
   );

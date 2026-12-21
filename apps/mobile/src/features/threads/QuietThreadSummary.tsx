@@ -1,14 +1,36 @@
-import { useThreadShells } from "../../state/entities";
+import { ShimmeringWorkContent } from "./thread-work-log";
+import { ProjectMark } from "../../components/ProjectMark";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
+import { SymbolView } from "../../components/AppSymbol";
+import { summaryAgeShort } from "@t3tools/client-runtime/state/projectSummary";
+import { useQuietClock } from "./useQuietRead";
+import { useMinuteNow } from "../../lib/useMinuteNow";
+import { useProjects, useThreadShells } from "../../state/entities";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { projectDecisions } from "../projects/projectPhoneChrome.logic";
+import {
+  quietAssistantState,
+  quietActivityLabel,
+  quietRevisionText,
+  quietLine,
+  quietSummary,
+  quietFold,
+  quietVersions,
+  quietOwner,
+  quietItemLabel,
+  quietVisibleItemLabel,
+  quietStopList,
+} from "@t3tools/contracts";
 import type {
   OrchestrationThread,
+  QuietActivity,
   QuietDecision,
   QuietRevision,
+  QuietSummaryItem,
   QuietThreadState,
 } from "@t3tools/contracts";
-import { useMemo, useState, type ReactNode } from "react";
-import { Alert, Linking, Pressable, View } from "react-native";
+import { useRef, useLayoutEffect, type Ref, useMemo, useState, type ReactNode } from "react";
+import { AccessibilityInfo, Alert, Linking, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import {
@@ -21,7 +43,7 @@ import {
   useSentNeedsYouKeys,
   useOpenThread,
 } from "../assistant/useNeedsYouActions";
-import { cardForDecision, visibleSummary, loadedQuietActivity } from "./quietThread";
+import { cardForDecision, visibleSummary, type quietMobileHistory } from "./quietThread";
 
 function timestamp(at: string) {
   return new Date(at).toLocaleString(undefined, {
@@ -32,35 +54,153 @@ function timestamp(at: string) {
   });
 }
 
-function Disclosure({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+function Toggle({
+  title,
+  activityIcon,
+  scrollCaretVisible,
+  line,
+  open,
+  toggle,
+}: {
+  title: string;
+  activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
+  scrollCaretVisible?: boolean | undefined;
+  line?: ReturnType<typeof quietLine>;
+  open: boolean;
+  toggle: () => void;
+}) {
+  const icon = line?.icon;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={line?.unread ? line.text + ", unread" : (line?.text ?? title)}
+      accessibilityState={{ expanded: open }}
+      className="min-h-11 flex-row items-center gap-2"
+      onPress={toggle}
+    >
+      {activityIcon && activityIcon !== "agent-messages" && (
+        <SymbolView name={activityIcon} size={16} tintColorClassName="accent-foreground-muted" />
+      )}
+      {activityIcon === "agent-messages" || line?.icon === "running" ? (
+        <AppGlyph name="agent-messages" size={16} colorClassName="accent-foreground-muted" />
+      ) : icon === "risk" || icon === "hold" ? (
+        <AppGlyph
+          name={icon === "risk" ? "shield" : "pause"}
+          size={16}
+          colorClassName={icon === "risk" ? "accent-danger-foreground" : "accent-foreground-muted"}
+        />
+      ) : (
+        line && (
+          <SymbolView
+            size={16}
+            name={
+              line.item?.kind === "disconnected"
+                ? "wifi.slash"
+                : line.item?.kind === "your-move"
+                  ? "desktopcomputer"
+                  : icon === "question"
+                    ? "text.bubble"
+                    : icon === "waiting" || icon === "delay"
+                      ? "clock"
+                      : icon === "update"
+                        ? "checkmark"
+                        : "exclamationmark.circle"
+            }
+            tintColorClassName={line.alarm ? "accent-danger-foreground" : "accent-foreground-muted"}
+          />
+        )
+      )}
+      {icon === "running" ? (
+        <ShimmeringWorkContent
+          className="shrink"
+          label={title}
+          showIcon={false}
+          iconSubtleColor="transparent"
+        />
+      ) : (
+        <Text
+          numberOfLines={open ? undefined : 1}
+          className={
+            line?.ink
+              ? "shrink text-[15px] text-foreground"
+              : "shrink text-[15px] text-foreground-muted"
+          }
+        >
+          {title}
+        </Text>
+      )}
+      {!scrollCaretVisible && line?.unread && (
+        <View className="size-1.5 rounded-full bg-dot-done" />
+      )}
+      <SymbolView
+        name={open ? "chevron.down" : "chevron.right"}
+        size={13}
+        tintColorClassName="accent-foreground-muted"
+      />
+    </Pressable>
+  );
+}
+function useReading(open: boolean, reading?: ((open: boolean) => void) | undefined) {
+  useLayoutEffect(() => {
+    if (!reading || !open) return;
+    reading(true);
+    return () => {
+      reading(false);
+    };
+  }, [reading, open]);
+}
+
+function Disclosure({
+  reading,
+  answer,
+  title,
+  activityIcon,
+  scrollCaretVisible,
+  children,
+  line,
+}: {
+  title: string;
+  children: ReactNode;
+  activityIcon?: "agent-messages" | "text.bubble" | "terminal" | undefined;
+  scrollCaretVisible?: boolean | undefined;
+  reading?: ((open: boolean) => void) | undefined;
+  answer?: ReactNode;
+  line?: ReturnType<typeof quietLine>;
+}) {
   const [open, setOpen] = useState(false);
+  useReading(open, reading);
   return (
     <>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        className="min-h-11 justify-center"
-        onPress={() => setOpen(!open)}
-      >
-        <Text className="text-[15px] text-foreground-muted">
-          {title} {open ? "⌃" : "⌄"}
-        </Text>
-      </Pressable>
-      {open ? children : null}
+      <View className="flex-row items-center gap-3">
+        <View className="shrink">
+          <Toggle
+            activityIcon={activityIcon}
+            scrollCaretVisible={scrollCaretVisible}
+            title={title}
+            line={line}
+            open={open}
+            toggle={() => setOpen(!open)}
+          />
+        </View>
+        {answer}
+      </View>
+      {open && children}
     </>
   );
 }
-
-function Activity({
-  project,
-  state,
-  messages,
-}: {
-  readonly project: EnvironmentProject;
-  readonly state: QuietThreadState;
-  readonly messages: OrchestrationThread["messages"];
-}) {
-  const [limit, setLimit] = useState(12);
+type ActivityProps = {
+  project: EnvironmentProject;
+  events: readonly QuietActivity[];
+  messages: OrchestrationThread["messages"];
+};
+export function FrozenQuietActivity(props: ActivityProps) {
+  return (
+    <Disclosure activityIcon="agent-messages" title={quietFold(props.events)}>
+      <Activity {...props} />
+    </Disclosure>
+  );
+}
+function Activity({ project, events, messages }: ActivityProps) {
   const openThread = useOpenThread();
   const threads = useThreadShells();
   const sources = useMemo(
@@ -77,70 +217,72 @@ function Activity({
       ),
     [threads, project],
   );
-  const details = useMemo(() => {
-    const byId = new Map<string, string>();
-    const byTurn = new Map<string, string[]>();
-    for (const message of messages) {
-      byId.set(message.id, message.text);
-      if (message.role === "assistant" && message.turnId) {
-        const parts = byTurn.get(message.turnId) ?? [];
-        parts.push(message.text);
-        byTurn.set(message.turnId, parts);
-      }
-    }
-    return { byId, byTurn, activity: loadedQuietActivity(state, messages) };
-  }, [messages, state]);
+  const byId = useMemo(
+    () => new Map<string, string>(messages.map((m) => [m.id, m.text])),
+    [messages],
+  );
   return (
-    <View className="gap-3 pl-3">
-      {details.activity.slice(-limit).map((event) => {
+    <ScrollView nestedScrollEnabled style={{ maxHeight: 340 }}>
+      {events.map((event) => {
         const source = event.threadId ? sources.get(event.threadId) : undefined;
-        const body = event.messageId
-          ? details.byId.get(event.messageId)
-          : event.turnId
-            ? details.byTurn.get(event.turnId)?.join("\n")
-            : undefined;
-        return (
-          <View key={event.id}>
-            <Text className="text-[14px] text-foreground-muted">
-              {timestamp(event.at)} · {event.source}
-            </Text>
-            <Text selectable>
-              {event.action}
-              {event.result ? "\n" + event.result : ""}
-            </Text>
-            {body && body !== event.result && body !== event.action ? (
-              <Disclosure title="Details">
-                <Text selectable>{body}</Text>
-              </Disclosure>
-            ) : null}
-            {source ? (
+        const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);
+        const result = (messageId && byId.get(messageId)) || event.result;
+        const label = quietActivityLabel(event, result);
+        const activityIcon = event.id.startsWith("command:") ? "terminal" : "text.bubble";
+        return result || source ? (
+          <Disclosure activityIcon={activityIcon} key={event.id} title={label}>
+            {result && (
+              <Text selectable className="pl-6 font-mono text-[13px] text-foreground-muted">
+                {result}
+              </Text>
+            )}
+            {source && (
               <Pressable
                 accessibilityRole="link"
                 className="min-h-11 justify-center"
                 onPress={() => openThread(source.environmentId, source.id)}
               >
-                <Text className="underline">Open {source.title}</Text>
+                <Text>Open {source.title}</Text>
               </Pressable>
-            ) : null}
+            )}
+          </Disclosure>
+        ) : (
+          <View key={event.id} className="min-h-11 flex-row items-center gap-2">
+            <SymbolView
+              name={activityIcon}
+              size={16}
+              tintColorClassName="accent-foreground-muted"
+            />
+            <Text className="shrink text-[14px] text-foreground-muted">{label}</Text>
           </View>
         );
       })}
-      {details.activity.length > limit ? (
-        <Pressable
-          accessibilityRole="button"
-          className="min-h-11 justify-center"
-          onPress={() => setLimit(limit + 24)}
-        >
-          <Text>Earlier activity</Text>
-        </Pressable>
+    </ScrollView>
+  );
+}
+function AssistantItem({ item }: { item: QuietSummaryItem }) {
+  return (
+    <View className="flex-row items-center gap-2">
+      {item.kind === "risk" || item.kind === "safety" ? (
+        <AppGlyph name="shield" size={16} colorClassName="accent-danger-foreground" />
+      ) : item.kind === "hold" || item.kind === "release-hold" ? (
+        <AppGlyph name="pause" size={16} colorClassName="accent-foreground-muted" />
       ) : null}
+      <Text selectable accessibilityLabel={quietItemLabel(item)} className="shrink text-[16px]">
+        {quietVisibleItemLabel(item)}
+      </Text>
     </View>
   );
 }
-
-function Revision({ revision }: { readonly revision: QuietRevision }) {
+function Revision({
+  revision,
+  assistant,
+}: {
+  readonly revision: QuietRevision;
+  readonly assistant: boolean;
+}) {
   return (
-    <Disclosure title={`Revision ${revision.revision} · ${timestamp(revision.updatedAt)}`}>
+    <View>
       {revision.decisions.map((decision, index) => (
         <Text selectable key={decision.id}>
           {index + 1}. {decision.projectTitle ? decision.projectTitle + " · " : ""}
@@ -150,12 +292,22 @@ function Revision({ revision }: { readonly revision: QuietRevision }) {
           {decision.answer ? " (" + decision.answer + ")" : ""}
         </Text>
       ))}
-      {revision.items.map((item) => (
-        <Text selectable key={item.id}>
-          {item.text}
-        </Text>
-      ))}
-    </Disclosure>
+      {revision.items.map((item) =>
+        assistant ? (
+          <AssistantItem key={item.id} item={item} />
+        ) : (
+          <Text selectable key={item.id} className="text-foreground-muted">
+            {item.title && item.title !== item.text && (
+              <Text className="font-t3-semibold">
+                {item.title}
+                {"\n"}
+              </Text>
+            )}
+            {quietRevisionText(item)}
+          </Text>
+        ),
+      )}
+    </View>
   );
 }
 
@@ -222,131 +374,524 @@ export function useQuietDeck(
   };
 }
 
-export function QuietThreadSummary({
+function ActionRow({
+  item,
+  age,
+  ownerAction,
+  focusRef,
+}: {
+  item: QuietSummaryItem;
+  age: string;
+  ownerAction: (item: QuietSummaryItem) => (() => void) | undefined;
+  focusRef?: Ref<View> | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const owner = open ? ownerAction(item) : undefined;
+  const waiting = item.kind === "waiting";
+  const title = item.projectTitle ?? "Project";
+  const label = item.title ?? item.text;
+  const meta = waiting ? item.waitingOn : age;
+  const url = item.url;
+  return (
+    <View>
+      <Pressable
+        ref={focusRef}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen(!open)}
+        className="min-h-11 flex-row items-center gap-2.5 pr-2"
+      >
+        {!waiting && (
+          <ProjectMark
+            projectId={item.projectId}
+            projectTitle={title}
+            mark={item.projectMark}
+            size={18}
+          />
+        )}
+        <Text className="flex-1 text-[16px]" numberOfLines={open ? undefined : 1}>
+          {!waiting && item.title ? title + " · " : ""}
+          {label}
+        </Text>
+        {meta ? (
+          <Text
+            numberOfLines={open ? undefined : 1}
+            className="max-w-[45%] text-right text-[14px] text-foreground-muted tabular-nums"
+          >
+            {meta}
+          </Text>
+        ) : null}
+      </Pressable>
+      {open ? (
+        <View className={waiting ? "pb-2 pr-2" : "pl-7 pb-2 pr-2"}>
+          <Text selectable className="text-[15px] text-foreground-muted">
+            {title} · {timestamp(item.updatedAt)}
+          </Text>
+          {url && /^https?:\/\//i.test(url) ? (
+            <Pressable
+              accessibilityRole="link"
+              className="min-h-11 justify-center"
+              onPress={() =>
+                void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
+              }
+            >
+              <Text className="underline">View details</Text>
+            </Pressable>
+          ) : null}
+          {owner ? (
+            <Pressable
+              accessibilityRole="button"
+              className="min-h-11 justify-center"
+              onPress={owner}
+            >
+              <Text>Open {title}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function WaitingProject({
+  items,
+  children,
+}: {
+  items: QuietRevision["items"];
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const project = items[0]!;
+  const title = project.projectTitle ?? "Project";
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${title}, ${items.length} waiting`}
+        accessibilityState={{ expanded: open }}
+        className="min-h-11 flex-row items-center gap-2.5 pr-2"
+        onPress={() => setOpen(!open)}
+      >
+        <ProjectMark
+          projectId={project.projectId}
+          projectTitle={title}
+          mark={project.projectMark}
+          size={18}
+        />
+        <Text numberOfLines={1} className="shrink text-[16px]">
+          {title}
+        </Text>
+        <SymbolView
+          name={open ? "chevron.down" : "chevron.right"}
+          size={13}
+          tintColorClassName="accent-icon-subtle"
+          type="monochrome"
+          weight="semibold"
+        />
+        <Text className="ml-auto text-[13px] text-foreground-muted tabular-nums">
+          {items.length}
+        </Text>
+      </Pressable>
+      {open ? <View className="pl-7">{children}</View> : null}
+    </>
+  );
+}
+
+function AssistantSummary({
+  reading,
   state,
+  deck,
+  children,
+  historical,
+  scrollCaretVisible,
+}: Pick<Parameters<typeof QuietThreadSummary>[0], "state" | "deck" | "reading"> & {
+  children: ReactNode;
+  historical: boolean;
+  scrollCaretVisible: boolean;
+}) {
+  const [all, setAll] = useState(false);
+  const list = quietStopList(state, all);
+  const projects = useProjects();
+  const threads = useThreadShells();
+  const openThread = useOpenThread();
+  const now = useQuietClock(state.decisions, useMinuteNow());
+  const firstNew = useRef<View>(null);
+  useLayoutEffect(() => {
+    const target = firstNew.current;
+    if (all && target) {
+      target.focus();
+      AccessibilityInfo.sendAccessibilityEvent(target, "focus");
+    }
+  }, [all]);
+  const ownerAction = (item: QuietSummaryItem) => {
+    const project = quietOwner(item, projects);
+    const coordinator = project?.assistant?.coordinatorThreadId;
+    return project &&
+      coordinator &&
+      threads.some(
+        (t) =>
+          t.environmentId === project.environmentId &&
+          t.projectId === project.id &&
+          t.id === coordinator,
+      )
+      ? () => openThread(project.environmentId, coordinator)
+      : undefined;
+  };
+  const actionRow = (item: QuietSummaryItem, index?: number) => {
+    return (
+      <ActionRow
+        key={item.id}
+        item={item}
+        age={summaryAgeShort(item.since ?? item.updatedAt, now)}
+        ownerAction={ownerAction}
+        focusRef={index === 5 ? firstNew : undefined}
+      />
+    );
+  };
+  const line = quietLine(state, true, now);
+  if (!line) return null;
+  const lead = line.item;
+  const renderItem = (item: QuietRevision["items"][number]) => {
+    const owner = ownerAction(item);
+    const url = item.url;
+    return (
+      <View key={item.id} className="py-1">
+        {item === lead ? (
+          <Text className="text-[13px] text-foreground-tertiary">{timestamp(item.updatedAt)}</Text>
+        ) : (
+          <AssistantItem item={item} />
+        )}
+        {owner ? (
+          <Pressable accessibilityRole="button" className="min-h-11 justify-center" onPress={owner}>
+            <Text>Open {item.projectTitle ?? "Project"}</Text>
+          </Pressable>
+        ) : null}
+        {url && /^https?:\/\//i.test(url) ? (
+          <Pressable
+            accessibilityRole="link"
+            className="min-h-11 justify-center"
+            onPress={() =>
+              void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
+            }
+          >
+            <Text className="underline">View details</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+  return (
+    <Disclosure
+      reading={reading}
+      scrollCaretVisible={scrollCaretVisible}
+      title={line.visibleText}
+      line={line}
+      answer={
+        !historical && line.decision ? (
+          <Answer decision={line.decision} state={state} deck={deck} />
+        ) : null
+      }
+    >
+      <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}>
+        {!historical && (
+          <>
+            {list.stops.map(renderItem)}
+            {list.need ? (
+              <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+                Need you{" "}
+                <Text className="text-[14px] text-foreground-tertiary tabular-nums">
+                  {list.need}
+                </Text>
+              </Text>
+            ) : null}
+            {list.decisions.map((decision, index) => {
+              const card = cardForDecision(decision, deck.decisions);
+              const pending = Boolean(card && deck.sent.has(sentNeedsYouKey(card)));
+              return (
+                <Pressable
+                  key={decision.id}
+                  ref={index === 5 ? firstNew : undefined}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: pending }}
+                  disabled={pending}
+                  className="min-h-11 flex-row items-center gap-2.5 pr-2 py-1"
+                  onPress={() => deck.open(decision, index + 1, state.decisions.length)}
+                >
+                  <ProjectMark
+                    projectId={decision.projectId}
+                    projectTitle={decision.projectTitle ?? "Project"}
+                    mark={decision.projectMark}
+                    size={18}
+                  />
+                  <Text className="flex-1 text-[16px] leading-[22px]">
+                    {index + 1}. {decision.projectTitle} · {decision.question}
+                    {pending ? " (submitted)" : ""}
+                  </Text>
+                  <Text className="text-[14px] text-foreground-muted tabular-nums">
+                    {summaryAgeShort(decision.openedAt, now)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {list.moves.map((item, i) => actionRow(item, list.decisions.length + i))}
+            {list.remaining ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: all }}
+                className="min-h-11 justify-center"
+                onPress={() => setAll(!all)}
+              >
+                <Text>{all ? "Show less" : `Show ${list.remaining} more`}</Text>
+              </Pressable>
+            ) : null}
+            {list.waiting ? (
+              <Text accessibilityRole="header" className="text-[14px] text-foreground-muted">
+                Waiting{" "}
+                <Text className="text-[14px] text-foreground-tertiary tabular-nums">
+                  {list.waiting}
+                </Text>
+              </Text>
+            ) : null}
+            {Array.from(list.groups, ([key, items]) => (
+              <WaitingProject key={key} items={items}>
+                {items.map((item) => actionRow(item))}
+              </WaitingProject>
+            ))}
+            {list.updates.map(renderItem)}
+          </>
+        )}
+        {children}
+      </ScrollView>
+    </Disclosure>
+  );
+}
+
+export function QuietThreadSummary({
+  reading,
+  state: rawState,
   deck,
   messages,
   owner,
-  draftRevision,
+  scrollCaretVisible = false,
   conversing,
+  history,
 }: {
   readonly state: QuietThreadState;
   readonly deck: ReturnType<typeof useQuietDeck>;
   readonly messages: OrchestrationThread["messages"];
   readonly owner: EnvironmentProject;
+  reading?: ((open: boolean) => void) | undefined;
   readonly conversing: boolean;
-  readonly draftRevision: number | undefined;
+  history?: ReturnType<typeof quietMobileHistory> | undefined;
+  readonly scrollCaretVisible?: boolean;
 }) {
+  const assistant = owner.assistant?.scope === "global";
+  const state = useMemo(
+    () => (assistant ? quietAssistantState(rawState) : rawState),
+    [assistant, rawState],
+  );
   const projectId = owner.id;
   const [all, setAll] = useState(false);
   const count = state.decisions.length;
-  const total = count + state.items.length;
-  const { decisionLimit, items, hidden } = visibleSummary(state, all, conversing);
-  const hasActivity =
-    state.activeCount > 0 ||
-    state.activity.length > 0 ||
-    messages.some(
-      (message) =>
-        message.quiet ||
-        (message.source?.kind === "agent" &&
-          message.source.quietOrigin &&
-          !message.source.scheduleId),
-    );
-  if (!hasActivity && !total && !state.history.length) return null;
+  const now = useQuietClock(state.decisions, useMinuteNow());
+  const [open, setOpen] = useState(false);
+  useReading(open, reading);
+  const [selected, select] = useState<number>();
+  const versions = quietVersions(state);
+  const snapshot = versions.find((v) => v.revision === selected) ?? state;
+  const latest = snapshot === state;
+  const index = versions.indexOf(snapshot);
+  const line = quietLine(state, assistant, now);
+  const singleOnLine = !!line?.decision && count === 1;
+  const { decisionLimit, items, hidden } = visibleSummary(
+    {
+      ...state,
+      items: quietSummary(state, line).items,
+    },
+    all,
+    false,
+  );
+  const events = history?.tail.filter((e) => latest || e.at <= snapshot.updatedAt) ?? [];
+  const start =
+    state.activity.find((e) => e.action !== "Direct steer")?.at ?? versions[0]!.updatedAt;
+  const compact = conversing || !!(history?.lastSend && history.lastSend >= start);
+  const pager = versions.length > 1 && (
+    <View className="flex-row items-center">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Earlier version"
+        disabled={!index}
+        onPress={() => select(versions[index - 1]?.revision)}
+        className="size-11 items-center justify-center"
+      >
+        <SymbolView name="chevron.left" size={14} tintColorClassName="accent-foreground-muted" />
+      </Pressable>
+      <Text accessibilityLiveRegion="polite" className="text-[13px] text-foreground-muted">
+        {timestamp(snapshot.updatedAt)} · {index + 1} of {versions.length}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Later version"
+        disabled={latest}
+        onPress={() =>
+          select(index + 2 === versions.length ? undefined : versions[index + 1]?.revision)
+        }
+        className="size-11 items-center justify-center"
+      >
+        <SymbolView name="chevron.right" size={14} tintColorClassName="accent-foreground-muted" />
+      </Pressable>
+    </View>
+  );
+  const hasUpdate = !!line || (!assistant && !!history?.tail.length);
+  if (!hasUpdate) return null;
   return (
     <View className="px-4 pb-3">
-      {hasActivity ? (
-        <Disclosure
-          title={state.activeCount ? `Coordinating work · ${state.activeCount} active` : "Activity"}
+      {assistant ? (
+        <AssistantSummary
+          reading={reading}
+          scrollCaretVisible={scrollCaretVisible}
+          state={state}
+          deck={deck}
+          historical={!latest}
         >
-          <Activity project={owner} state={state} messages={messages} />
-        </Disclosure>
-      ) : null}
-      {draftRevision !== undefined && draftRevision !== state.revision ? (
-        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
-          Your draft refers to revision {draftRevision}. Check revision history for the original
-          order.
-        </Text>
-      ) : null}
-      {count ? (
-        <Text className="font-t3-semibold text-[17px]">
-          {count} {count === 1 ? "decision" : "decisions"} for you
-        </Text>
-      ) : null}
-      {state.decisions.slice(0, decisionLimit).map((decision, index) => {
-        const card = cardForDecision(decision, deck.decisions);
-        const pending = card && deck.sent.has(sentNeedsYouKey(card));
-        const project =
-          decision.projectId === projectId
-            ? null
-            : (decision.projectTitle ??
-              card?.projectTitle ??
-              deck.boards.find((board) => board.projectId === decision.projectId)?.projectTitle);
-        return (
-          <Pressable
-            key={decision.id}
-            accessibilityRole="button"
-            disabled={Boolean(pending)}
-            onPress={() => deck.open(decision, index + 1, count)}
-            className="min-h-11 justify-center py-1"
-          >
-            <Text className="text-[17px] leading-[23px]">
-              {index + 1}. {project ? project + " · " : ""}
-              {decision.question}
-              {pending ? " (submitted)" : ""}
-            </Text>
-          </Pressable>
-        );
-      })}
-      {items.map((item) => {
-        const project =
-          item.projectId === projectId
-            ? null
-            : (item.projectTitle ??
-              deck.boards.find((board) => board.projectId === item.projectId)?.projectTitle);
-        const url = item.url;
-        return (
-          <View key={item.id} className="py-1">
-            <Text selectable className="text-[17px] leading-[23px]">
-              {project && !item.text.startsWith(project + ": ") ? project + " · " : ""}
-              {item.text}
-            </Text>
-            {url && /^https?:\/\//i.test(url) ? (
-              <Pressable
-                accessibilityRole="link"
-                className="min-h-11 justify-center"
-                onPress={() =>
-                  void Linking.openURL(url).catch(() => Alert.alert("Could not open the link"))
-                }
-              >
-                <Text className="underline">{url}</Text>
-              </Pressable>
+          {!latest && <Revision assistant revision={snapshot} />}
+          {pager}
+        </AssistantSummary>
+      ) : (
+        <>
+          <View className="flex-row items-center gap-3">
+            <View className="shrink">
+              <Toggle
+                scrollCaretVisible={scrollCaretVisible}
+                activityIcon={line ? undefined : "agent-messages"}
+                title={line?.visibleText ?? "Coordinated work"}
+                line={line}
+                open={open}
+                toggle={() => {
+                  setOpen(!open);
+                  select(undefined);
+                }}
+              />
+            </View>
+            {latest && line?.decision ? (
+              <Answer decision={line.decision} state={state} deck={deck} />
             ) : null}
           </View>
-        );
-      })}
-      {hidden || all ? (
-        <Pressable
-          className="min-h-11 justify-center"
-          accessibilityRole="button"
-          accessibilityState={{ expanded: all }}
-          onPress={() => setAll(!all)}
-        >
-          <Text>{all ? "Show less" : conversing ? "Update ready" : `Show ${hidden} more`}</Text>
-        </Pressable>
-      ) : null}
-      {total || state.history.length ? (
-        <Text accessibilityLiveRegion="polite" className="text-[14px] text-foreground-muted">
-          Updated {timestamp(state.updatedAt)} · Revision {state.revision}
-        </Text>
-      ) : null}
-      {state.history.length ? (
-        <Disclosure title="Revision history">
-          {state.history.map((revision) => (
-            <Revision key={revision.revision} revision={revision} />
-          ))}
-        </Disclosure>
-      ) : null}
+          {!latest ? (
+            <Revision assistant={false} revision={quietSummary(snapshot, line)} />
+          ) : (
+            (!compact || open) && (
+              <>
+                {count && !singleOnLine ? (
+                  <Text className="text-[13px] text-foreground-muted">
+                    {count} {count === 1 ? "decision" : "decisions"} for you
+                  </Text>
+                ) : null}
+                {state.decisions
+                  .slice(0, singleOnLine ? 0 : decisionLimit)
+                  .map((decision, index) => {
+                    const card = cardForDecision(decision, deck.decisions);
+                    const pending = card && deck.sent.has(sentNeedsYouKey(card));
+                    const project =
+                      decision.projectId === projectId
+                        ? null
+                        : (decision.projectTitle ??
+                          card?.projectTitle ??
+                          deck.boards.find((board) => board.projectId === decision.projectId)
+                            ?.projectTitle);
+                    return (
+                      <Pressable
+                        key={decision.id}
+                        accessibilityRole="button"
+                        disabled={Boolean(pending)}
+                        onPress={() => deck.open(decision, index + 1, count)}
+                        className="min-h-11 justify-center py-1"
+                      >
+                        <Text className="text-[17px] leading-[23px]">
+                          {index + 1}. {project ? project + " · " : ""}
+                          {decision.question}
+                          {pending ? " (submitted)" : ""}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                {items.map((item) => {
+                  const project =
+                    item.projectId === projectId
+                      ? null
+                      : (item.projectTitle ??
+                        deck.boards.find((board) => board.projectId === item.projectId)
+                          ?.projectTitle);
+                  const url = item.url;
+                  return (
+                    <View key={item.id} className="py-1">
+                      <Text selectable className="text-[17px] leading-[23px]">
+                        {item.title && item.title !== item.text && item !== line?.item && (
+                          <Text className="font-t3-semibold">
+                            {item.title}
+                            {"\n"}
+                          </Text>
+                        )}
+                        {quietRevisionText(item, project ?? undefined)}
+                      </Text>
+                      {url && /^https?:\/\//i.test(url) ? (
+                        <Pressable
+                          accessibilityRole="link"
+                          className="min-h-11 justify-center"
+                          onPress={() =>
+                            void Linking.openURL(url).catch(() =>
+                              Alert.alert("Could not open the link"),
+                            )
+                          }
+                        >
+                          <Text className="underline">{url}</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  );
+                })}
+                {hidden || all ? (
+                  <Pressable
+                    className="min-h-11 justify-center"
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: all }}
+                    onPress={() => setAll(!all)}
+                  >
+                    <Text>{all ? "Show less" : `Show ${hidden} more`}</Text>
+                  </Pressable>
+                ) : null}
+              </>
+            )
+          )}
+          {open && pager}
+          {open && !!events.length && (
+            <Activity events={events} messages={messages} project={owner} />
+          )}
+        </>
+      )}
     </View>
+  );
+}
+
+function Answer({
+  decision,
+  state,
+  deck,
+}: {
+  decision: QuietDecision;
+  state: QuietThreadState;
+  deck: ReturnType<typeof useQuietDeck>;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={"Answer " + decision.question}
+      className="min-h-11 min-w-11 justify-center"
+      onPress={() =>
+        deck.open(decision, state.decisions.indexOf(decision) + 1, state.decisions.length)
+      }
+    >
+      <Text className="font-t3-semibold text-[15px]">Answer</Text>
+    </Pressable>
   );
 }

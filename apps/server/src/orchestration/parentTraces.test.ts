@@ -963,6 +963,7 @@ for (const usePeer of [false, true]) {
             send: (_, input) =>
               Effect.sync(() => {
                 assert.isTrue(input.peer);
+                assert.equal(input.receiptId, agentPushId(manager, requestId));
                 assert.deepStrictEqual(input.replyPath, [
                   COORDINATOR,
                   manager,

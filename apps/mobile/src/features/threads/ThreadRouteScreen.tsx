@@ -1,4 +1,8 @@
-import { QuietThreadSummary, useQuietDeck } from "./QuietThreadSummary";
+import { quietMobileHistory, cardForDecision } from "./quietThread";
+import { QuietThreadSummary, FrozenQuietActivity, useQuietDeck } from "./QuietThreadSummary";
+import { useQuietClock, useQuietRetry } from "./useQuietRead";
+import { quietAutoDecision, quietReceiptLabel } from "@t3tools/contracts";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import {
@@ -44,7 +48,7 @@ import {
   projectScriptRuntimeEnv,
   resolveProjectScripts,
 } from "@t3tools/shared/projectScripts";
-import { Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
+import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
 import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
@@ -406,6 +410,7 @@ function ThreadRouteContent(
   );
   // The cross-Project Assistant's coordinator reads as the Assistant screen.
   const assistantScreen = useAssistantScreen({
+    quiet: !!composer.quietThread,
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
     // Ask cards match agent results against raw history. Only the feed is folded.
@@ -413,11 +418,53 @@ function ThreadRouteContent(
     feed: composer.selectedThreadFeed,
   });
   const quiet = composer.quietThread;
+  const quietHistory = useMemo(
+    () =>
+      quiet && selectedThreadDetail && selectedThreadProject?.assistant?.scope !== "global"
+        ? quietMobileHistory(quiet, selectedThreadDetail.messages, selectedThreadDetail.activities)
+        : undefined,
+    [quiet, selectedThreadDetail, selectedThreadProject?.assistant?.scope],
+  );
+  const renderBeforeMessage = useMemo(
+    () =>
+      quietHistory && selectedThreadProject
+        ? (id: string) => {
+            const events = quietHistory.before.get(id);
+            return events ? (
+              <FrozenQuietActivity
+                key={id}
+                project={selectedThreadProject}
+                events={events}
+                messages={selectedThreadDetail?.messages ?? []}
+              />
+            ) : null;
+          }
+        : undefined,
+    [quietHistory, selectedThreadProject, selectedThreadDetail],
+  );
+  const readingQuiet = useRef(false);
+  const markReadingQuiet = useCallback((open: boolean) => {
+    readingQuiet.current = open;
+  }, []);
   const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
   const conversing =
     composer.draftMessage.trim().length > 0 ||
     (selectedThread?.session?.status === "running" &&
       composer.conversation?.messages.at(-1)?.role === "user");
+  const retryQuietAnswer = useQuietRetry(
+    selectedThread
+      ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
+      : null,
+  );
+  const quietNow = useQuietClock(quiet?.decisions, useMinuteNow());
+  const autoDecision = quietAutoDecision(
+    quiet,
+    selectedThreadProject?.assistant?.scope === "global",
+    quietNow,
+    composer.conversation?.messages.findLast(
+      (message) => message.role === "user" && !message.source,
+    )?.createdAt,
+  );
   const hasSummary =
     quiet &&
     (quiet.items.length ||
@@ -1203,6 +1250,38 @@ function ThreadRouteContent(
     [navigation],
   );
 
+  const renderFeedFooter = useCallback<NonNullable<ThreadDetailScreenProps["feedFooter"]>>(
+    (scrollCaretVisible) => (
+      <>
+        {quiet && selectedThreadProject ? (
+          <QuietThreadSummary
+            key={routeThreadIdentity}
+            owner={selectedThreadProject}
+            state={quiet}
+            history={quietHistory}
+            messages={selectedThreadDetail?.messages ?? []}
+            deck={quietDeck}
+            scrollCaretVisible={scrollCaretVisible}
+            reading={markReadingQuiet}
+            conversing={conversing}
+          />
+        ) : null}
+        {selectedThread ? <ThreadTasksFooter threadId={selectedThread.id} /> : null}
+      </>
+    ),
+    [
+      quiet,
+      selectedThreadProject,
+      routeThreadIdentity,
+      quietHistory,
+      selectedThreadDetail?.messages,
+      quietDeck,
+      markReadingQuiet,
+      conversing,
+      selectedThread,
+    ],
+  );
+
   if (!environmentId || !threadId) {
     return <OpeningThreadLoadingScreen />;
   }
@@ -1247,6 +1326,7 @@ function ThreadRouteContent(
         }
       >
         <ReplyTitleProvider
+          receipts={quiet?.answerReceipts}
           threadTitle={selectedThread.title}
           environmentId={selectedThread.environmentId}
           statuses={selectedThreadProject?.assistant?.statuses}
@@ -1305,13 +1385,69 @@ function ThreadRouteContent(
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
-            renderFeedEntryAccessory={renderFeedEntryAccessory}
+            renderBeforeMessage={renderBeforeMessage}
+            renderFeedEntryAccessory={
+              quiet?.answerReceipts?.length
+                ? (entry, markdown) => {
+                    const receipt = quietReceiptLabel(quiet.answerReceipts, entry.id);
+                    return (
+                      <>
+                        {receipt ? (
+                          <AppText
+                            accessibilityLiveRegion="polite"
+                            className={
+                              receipt.failed
+                                ? "text-right text-[12px] text-destructive"
+                                : "text-right text-[12px] text-foreground-muted"
+                            }
+                          >
+                            {receipt.text}
+                          </AppText>
+                        ) : null}
+                        {receipt?.retryable ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            className="min-h-11 justify-center self-end"
+                            onPress={() => retryQuietAnswer(entry.id)}
+                          >
+                            <AppText>Try again</AppText>
+                          </Pressable>
+                        ) : null}
+                        {renderFeedEntryAccessory?.(entry, markdown)}
+                      </>
+                    );
+                  }
+                : renderFeedEntryAccessory
+            }
             composerPlaceholder={assistantScreen?.composerPlaceholder}
+            replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
             composerAccessory={
               quietDeck.deck ?? assistantScreen?.composerAccessory ?? projectChrome?.deck
             }
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
+            }
+            quietDecisionContext={
+              quiet
+                ? {
+                    state: quiet,
+                    draftRevision: composer.draftQuietRevision,
+                    statuses: selectedThreadProject?.assistant?.statuses ?? [],
+                    auto:
+                      autoDecision && cardForDecision(autoDecision, quietDeck.decisions)
+                        ? {
+                            target: autoDecision,
+                            blocked: () => conversing || !!quietDeck.deck || readingQuiet.current,
+                            open: () =>
+                              quietDeck.open(
+                                autoDecision,
+                                quiet.decisions.indexOf(autoDecision) + 1,
+                                quiet.decisions.length,
+                              ),
+                          }
+                        : undefined,
+                  }
+                : undefined
             }
             quietRevision={quiet?.revision}
             unreadRevision={
@@ -1319,22 +1455,8 @@ function ThreadRouteContent(
                 ? quiet.revision
                 : undefined
             }
-            feedFooter={
-              <>
-                {quiet && selectedThreadProject ? (
-                  <QuietThreadSummary
-                    key={routeThreadIdentity}
-                    owner={selectedThreadProject}
-                    state={quiet}
-                    messages={selectedThreadDetail?.messages ?? []}
-                    deck={quietDeck}
-                    draftRevision={composer.draftQuietRevision}
-                    conversing={conversing}
-                  />
-                ) : null}
-                <ThreadTasksFooter threadId={selectedThread.id} />
-              </>
-            }
+            quietUnread={!!quiet && quiet.readRevision < quiet.revision}
+            feedFooter={renderFeedFooter}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
             threadCwd={selectedThreadCwd}
