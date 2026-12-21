@@ -401,7 +401,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           };
           // Model resolution follows placement. The turn checks capacity again at dispatch.
           if (args.payload.purpose === "model") return result;
-          const capacity = yield* inspect(project.value.id, estimate);
+          const capacity = yield* inspect(project.value.id);
           return "offer" in capacity
             ? {
                 ...result,

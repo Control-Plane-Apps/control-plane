@@ -124,8 +124,11 @@ export const hostMargin = (memory: HostMemory) =>
   (memory.kind === "linux" ? memory.linuxMarginBytes : undefined) ??
   cushionBytes(memory.kind, memory.totalBytes);
 
-/** Pure decision over one reading. `estimateBytes` is an optional extra need for this agent. */
-export function decideLaunch(memory: HostMemory, label: string, estimateBytes = 0): LaunchDecision {
+/**
+ * Pure decision over one live reading. Only what the machine is consuming now
+ * counts: no supplied or historical per-task estimate, and no reservation.
+ */
+export function decideLaunch(memory: HostMemory, label: string): LaunchDecision {
   const { kind } = memory;
   if (memory.pressure !== "normal")
     return {
@@ -147,18 +150,17 @@ export function decideLaunch(memory: HostMemory, label: string, estimateBytes = 
     cgroup && cgroupMargin !== undefined ? cgroup.headroomBytes - cgroupMargin : undefined;
   const serviceBound = cgroupSpare !== undefined && cgroupSpare < hostSpare;
   const spareBytes = serviceBound ? cgroupSpare : hostSpare;
-  if (spareBytes <= estimateBytes) {
-    const estimate = estimateBytes > 0 ? `, ${gb(estimateBytes)} estimate` : "";
+  if (spareBytes <= 0) {
     if (serviceBound && cgroup && cgroupMargin !== undefined)
       return {
         ok: false,
         kind,
-        reason: `Not enough memory on ${label} (service limit): ${gb(cgroup.headroomBytes)} available below ${gb(cgroup.limitBytes)} memory.max, ${gb(cgroupMargin)} margin${estimate}`,
+        reason: `Not enough memory on ${label} (service limit): ${gb(cgroup.headroomBytes)} available below ${gb(cgroup.limitBytes)} memory.max, ${gb(cgroupMargin)} margin`,
       };
     return {
       ok: false,
       kind,
-      reason: `Not enough memory on ${label} (host): ${gb(memory.availableBytes)} available, ${gb(hostCushion)} cushion${estimate}`,
+      reason: `Not enough memory on ${label} (host): ${gb(memory.availableBytes)} available, ${gb(hostCushion)} cushion`,
     };
   }
   return { ok: true, spareBytes, kind };
@@ -445,7 +447,6 @@ export const machineKind = (platform: NodeJS.Platform): Promise<MachineKind> =>
 
 export interface LaunchCheckInput {
   readonly label: string;
-  readonly estimateBytes?: number;
   readonly env: NodeJS.ProcessEnv;
   readonly read: () => Promise<HostMemory>;
 }
@@ -466,7 +467,7 @@ export const launchCheck = (input: LaunchCheckInput): Effect.Effect<LaunchDecisi
           )
         : Effect.void,
     ),
-    Effect.map((memory) => decideLaunch(memory, input.label, input.estimateBytes)),
+    Effect.map((memory) => decideLaunch(memory, input.label)),
     Effect.catch((cause) =>
       Effect.logWarning("agent launch check skipped, launching anyway", { cause }).pipe(
         Effect.as<LaunchDecision>({ ok: true }),

@@ -18,7 +18,6 @@ import {
   ThreadId,
   TurnId,
 } from "@t3tools/contracts";
-import { TurnWorkload, measureTurnGrowth } from "../../agentMachines/linuxGrowth.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { normalizeModelSlug } from "@t3tools/shared/model";
 import * as Crypto from "effect/Crypto";
@@ -2547,20 +2546,6 @@ export const makeCodexSessionRuntime = (
             activeTurnId: session.activeTurnId ?? turnId,
             ...(normalizedModel ? { model: normalizedModel } : {}),
           }));
-          const workload = yield* TurnWorkload;
-          if (workload) {
-            const active = Ref.get(sessionRef).pipe(
-              Effect.map(
-                (session) => session.status === "running" && session.activeTurnId === turnId,
-              ),
-            );
-            yield* workload.pipe(
-              Effect.flatMap((name) =>
-                name ? measureTurnGrowth(child.pid, name, active) : Effect.void,
-              ),
-              Effect.forkIn(runtimeScope),
-            );
-          }
           const resumedProviderThreadId = currentProviderThreadId(yield* Ref.get(sessionRef));
           return {
             threadId: options.threadId,
