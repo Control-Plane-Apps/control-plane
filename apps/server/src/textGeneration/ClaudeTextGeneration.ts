@@ -8,7 +8,6 @@ import { readClaudePlanOwner } from "../claudePlans/owner.ts";
  *
  * @module ClaudeTextGeneration
  */
-import { join } from "node:path";
 import * as Path from "effect/Path";
 import { ServerConfig } from "../config.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
@@ -170,7 +169,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       const selected = yield* Effect.try({
         try: () => {
           const store = new ClaudePlanChoiceStore(
-            join(server.value.stateDir, "claude-plan-choices.sqlite"),
+            path.join(server.value.stateDir, "claude-plan-choices.sqlite"),
           );
           try {
             return store.get(owner, modelSelection.instanceId, claudePlanRole).accountId;
