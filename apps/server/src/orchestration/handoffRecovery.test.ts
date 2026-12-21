@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId, type ProjectStatus } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { agentCreateIds } from "./agentProtocol.ts";
@@ -168,5 +169,5 @@ it.effect(
       expect(yield* wake).toBeUndefined();
       yield* sql`UPDATE manager_phases SET receipt_state='delivered' WHERE request_id='request'`;
       expect(yield* wake).toBeUndefined();
-    }).pipe(Effect.provide(SqlitePersistenceMemory), Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(Layer.mergeAll(SqlitePersistenceMemory, NodeServices.layer))),
 );
