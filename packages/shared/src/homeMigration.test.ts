@@ -3,10 +3,11 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import { assert, describe, it } from "@effect/vitest";
 import { resolveDesktopAppControlAddress } from "./desktopAppControl.ts";
-import { prepareStartupHome, prepareControlPlaneHome } from "./homeMigration.ts";
+import { prepareStartupHome, prepareControlPlaneHome, sameHomeDirectory } from "./homeMigration.ts";
 import { symlinksSupported } from "./testing/symlinks.ts";
 
 function fixture() {
@@ -35,6 +36,92 @@ function fixture() {
   };
 }
 
+describe("legacy startup compatibility", () => {
+  for (const name of [".t3", ".cplane"]) {
+    it(`opens unmarked ${name} in place without claiming a foreign .cp`, () => {
+      using f = fixture();
+      NodeFS.mkdirSync(f.at(name, "userdata"), { recursive: true });
+      const db = f.at(name, "userdata/state.sqlite");
+      using database = new NodeSqlite.DatabaseSync(db);
+      database.exec("CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES ('legacy')");
+      const original = NodeFS.statSync(db);
+      assert.equal(f.prepare(), f.at(name));
+      assert.equal(f.prepare({ mode: "rollback" }), f.at(name));
+      assert.deepEqual(NodeFS.readdirSync(f.at()), [name]);
+      NodeFS.mkdirSync(f.at(".cp"));
+      NodeFS.writeFileSync(f.at(".cp/config"), "foreign");
+      assert.equal(f.prepare(), f.at(name));
+      assert.equal(NodeFS.statSync(db).ino, original.ino);
+      assert.equal(database.prepare("SELECT id FROM threads").get()?.id, "legacy");
+      assert.deepEqual(NodeFS.readdirSync(f.at(".cp")), ["config"]);
+      NodeFS.mkdirSync(f.at(".cp/userdata"));
+      assert.throws(() => f.prepare(), /Conflicting/);
+    });
+  }
+
+  it.skipIf(!process.getuid?.())("does not treat a denied marker read as an absent marker", () => {
+    using f = fixture();
+    f.own(".t3");
+    const marker = f.at(".t3/userdata/cplane-owner");
+    NodeFS.chmodSync(marker, 0);
+    assert.throws(() => f.prepare(), /EACCES/);
+    assert.deepEqual(NodeFS.readdirSync(f.at()), [".t3"]);
+  });
+
+  it("rejects invalid metadata instead of treating it as missing", () => {
+    using f = fixture();
+    f.own(".t3");
+    const marker = f.at(".t3/userdata/cplane-owner");
+    NodeFS.writeFileSync(marker, "invalid");
+    assert.throws(() => f.prepare());
+    NodeFS.unlinkSync(marker);
+    NodeFS.mkdirSync(marker);
+    assert.throws(() => f.prepare(), /Unsafe/);
+    assert.isFalse(NodeFS.existsSync(f.at(".cp")));
+  });
+
+  for (const initial of ["fresh", ".t3", ".cplane", ".cp", "race"]) {
+    it(`preserves the old writer's selection on ${initial} without symlinks`, async () => {
+      using f = fixture();
+      if (initial.startsWith(".")) f.own(initial);
+      const script = `import {prepareControlPlaneHome} from ${JSON.stringify(new URL("./homeMigration.ts", import.meta.url).href)};
+        import fs from "node:fs";
+        import {syncBuiltinESMExports} from "node:module";
+        fs.symlinkSync = (_, name) => {
+          if (${initial === "race"}) {
+            fs.mkdirSync(name + "/userdata", {recursive:true});
+            fs.writeFileSync(name + "/userdata/state.sqlite", "old");
+            throw Object.assign(new Error("exists"), {code:"EEXIST"});
+          }
+          throw Object.assign(new Error("unsupported"), {code:"EPERM"});
+        };
+        syncBuiltinESMExports();
+        process.stdout.write(prepareControlPlaneHome(${JSON.stringify(f.input)}).baseDir);`;
+      const result = NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      if (initial === ".cp") {
+        assert.match(
+          await result.then(
+            () => "unexpected success",
+            (error: unknown) => String(error),
+          ),
+          /Conflicting/,
+        );
+        assert.deepEqual(NodeFS.readdirSync(f.at()), [".cp"]);
+        return;
+      }
+      const expected = initial === ".cplane" ? initial : ".t3";
+      assert.equal((await result).stdout, f.at(expected));
+      assert.deepEqual(NodeFS.readdirSync(f.at()), [expected]);
+      if (initial === "race")
+        assert.equal(NodeFS.readFileSync(f.at(".t3/userdata/state.sqlite"), "utf8"), "old");
+    });
+  }
+});
+
 describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
   for (const initial of ["fresh", ".t3", ".cplane", ".cp"]) {
     it(`shares writes across upgrades and rollback from ${initial}`, () => {
@@ -61,6 +148,8 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
     using f = fixture();
     f.own(".cp-home-ABC123");
     f.link(".cp-home-ABC123", ".t3");
+    assert.equal(f.prepare({ mode: "rollback" }), f.at(".t3"));
+    assert.isFalse(NodeFS.existsSync(f.at(".cp")));
     NodeFS.writeFileSync(f.at(".t3/userdata/lock"), "old", { flag: "wx" });
     f.prepare();
     assert.throws(
@@ -139,6 +228,27 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
     assert.equal(f.prepare({ homeDir: "flag", env: { CPLANE_HOME: "other" } }), "flag");
     assert.isFalse(NodeFS.existsSync(f.at(".cp")));
   });
+  it("keeps the legacy spelling when only userdata is shared", () => {
+    using f = fixture();
+    f.own(".cp");
+    NodeFS.mkdirSync(f.at(".t3"));
+    f.link(".cp/userdata", ".t3/userdata");
+    assert.equal(f.prepare(), f.at(".t3"));
+    assert.equal(f.prepare({ mode: "rollback" }), f.at(".t3"));
+    assert.isFalse(NodeFS.existsSync(f.at(".cplane")));
+    assert.isFalse(sameHomeDirectory(f.at(".t3"), f.at(".cp")));
+    const address = (name: string) =>
+      resolveDesktopAppControlAddress({
+        stateDir: f.at(name, "userdata"),
+        platform: "linux",
+        tempDir: f.at(),
+        userId: 42,
+        joinPath: NodePath.join,
+      }).address;
+    assert.equal(address(".t3"), address(".cp"));
+    NodeFS.renameSync(f.at(".cp/userdata"), f.at("archived"));
+    assert.throws(() => address(".t3"), /ENOENT/);
+  });
   it("keeps a userdata pin and an external rollback destination", () => {
     using f = fixture();
     f.own("custom");
@@ -166,10 +276,8 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
       assert.equal(NodeFS.readlinkSync(f.at(collision)), f.at("absent"));
     });
   }
-  it("rejects ambiguous, unrelated and unmarked homes", () => {
+  it("rejects ambiguous and unrelated homes", () => {
     using f = fixture();
-    NodeFS.mkdirSync(f.at(".t3"));
-    assert.throws(() => f.prepare());
     f.own(".t3");
     f.own(".cplane");
     assert.throws(() => f.prepare());
@@ -184,6 +292,7 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
     f.own(".cplane");
     const record = f.at(".cplane/userdata/home-migration.json");
     NodeFS.writeFileSync(record, "invalid");
+    assert.throws(() => f.prepare({ env: { T3CODE_HOME: f.at(".t3") } }));
     assert.throws(() => f.prepare());
     NodeFS.unlinkSync(record);
     f.link("absent", ".cplane/userdata/home-migration.json");
@@ -203,6 +312,8 @@ describe.skipIf(!symlinksSupported)("Control Plane home bootstrap", () => {
     f.own(".t3");
     assert.throws(() => f.prepare({ env: { CP_HOME: "~/.cp" } }));
     assert.throws(() => f.prepare({ homeDir: f.at(".cp") }));
+    f.link(".", "parent-alias");
+    assert.throws(() => f.prepare({ homeDir: f.at("parent-alias/.cp") }));
     assert.isFalse(NodeFS.existsSync(f.at(".cp")));
     assert.equal(f.prepare({ env: { T3CODE_HOME: f.at(".t3") } }), f.at(".t3"));
     f.prepare();

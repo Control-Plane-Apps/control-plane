@@ -28,9 +28,9 @@ export function resolveDesktopAppControlAddress(input: {
 }): DesktopAppControlAddress {
   // The CLI can arrive before userdata exists. Resolve the home in that case.
   const parent = NodePath.dirname(input.stateDir);
-  const identity = NodeFS.existsSync(input.stateDir)
+  const identity = NodeFS.lstatSync(input.stateDir, { throwIfNoEntry: false })
     ? NodeFS.realpathSync(input.stateDir)
-    : NodeFS.existsSync(parent)
+    : NodeFS.lstatSync(parent, { throwIfNoEntry: false })
       ? NodePath.join(NodeFS.realpathSync(parent), NodePath.basename(input.stateDir))
       : input.stateDir;
   const stateHash = shortHash(identity);
