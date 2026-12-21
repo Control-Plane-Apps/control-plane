@@ -74,15 +74,9 @@ export async function stageDesktopUi(source, root, version, pin, serverVersion =
 async function main() {
   const args = process.argv.slice(2);
   const [source, root, version, key, serverVersion] = args;
-  if (source === "receive" || source === "observe") {
-    // Trusted host transport supplies local paths and live policy, never the sender.
-    const { receiveDesktopUi, observeDesktopUi } = await import("./lib/desktop-ui-job.mjs");
-    const [, bundle, destination, policyDirectory] = args;
-    let input = "";
-    for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
-    const request = JSON.parse(input);
-    const operation = source === "receive" ? receiveDesktopUi : observeDesktopUi;
-    console.log(JSON.stringify(await operation(request, bundle, destination, policyDirectory)));
+  if (source === "serve" && args.length === 2) {
+    const { serveUi } = await import("./lib/desktop-ui-transport.mjs");
+    await serveUi(NodePath.resolve(root));
   } else {
     const pin = await NodeFSP.readFile(key, "utf8");
     console.log(await stageDesktopUi(source, root, version, pin, serverVersion));
