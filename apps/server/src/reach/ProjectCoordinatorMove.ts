@@ -1,4 +1,3 @@
-import * as NodePath from "node:path";
 import { archivePath, createMoveArchive, moveArchiveReader } from "./projectMoveArchive.ts";
 import { incomingMove, readMoveChunk } from "./projectMoveChunks.ts";
 import * as NodeSqlite from "node:sqlite";
@@ -13,10 +12,12 @@ import {
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
@@ -83,6 +84,8 @@ interface Service {
   step(peer: string, input: ProjectMoveStep): Effect.Effect<ProjectMoveReply, AgentMachinesError>;
 }
 const refusal = (detail: string) => new AgentMachinesError({ detail });
+
+class MoveArchiveError extends Data.TaggedError("MoveArchiveError")<{ message: string }> {}
 export class ProjectCoordinatorMove extends Context.Reference<Service>(
   "t3/ProjectCoordinatorMove",
   {
@@ -164,12 +167,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   // Archive hashes bind the wire representation, which includes local Project IDs.
   // Only the portable history digest participates in cross-machine verification.
   const portable = ({ archive: _archive, ...snapshot }: MoveSnapshot) => snapshot;
-  const root = NodePath.join(config.stateDir, "project-move-archives");
+  const root = (yield* Path.Path).join(config.stateDir, "project-move-archives");
   const io = <A>(run: () => Promise<A>) =>
     Effect.tryPromise({
       try: run,
       catch: (cause) =>
-        new Error(cause instanceof Error ? cause.message : "Move archive operation failed."),
+        new MoveArchiveError({
+          message: cause instanceof Error ? cause.message : "Move archive operation failed.",
+        }),
     });
   const captureArchive = (id: string, path: string) =>
     Effect.acquireUseRelease(
@@ -728,7 +733,10 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                     "The active Project changed during rollback preflight. Retry.",
                   );
                 yield* data.bindReturnFiles(projectId, moveId, bundle);
-                const terminal = yield* verifyWorkers(reach, req.workers.filter((worker) => worker.wait));
+                const terminal = yield* verifyWorkers(
+                  reach,
+                  req.workers.filter((worker) => worker.wait),
+                );
                 return { bundle, digest, req, terminal, encoded: yield* encodeBackup(bundle) };
               }),
             );
@@ -739,7 +747,14 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               return { phase: "active", detail: captured.failure.message };
             }
             const snapshot = captured.success;
-            yield* rememberWorkerRoutes(sql, projectId, moveId, self, snapshot.bundle.agents, snapshot.terminal);
+            yield* rememberWorkerRoutes(
+              sql,
+              projectId,
+              moveId,
+              self,
+              snapshot.bundle.agents,
+              snapshot.terminal,
+            );
             yield* sql`UPDATE project_move_receipts SET phase='returning', digest=${snapshot.digest},
               return_bundle=${snapshot.encoded}, requirements=${yield* encodeRequirements(snapshot.req)} WHERE project_id=${projectId} AND move_id=${moveId}`;
             return {
@@ -779,7 +794,8 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
         if (
           !history ||
           (r.phase === "returning" && history.returned_digest === null) ||
-          history.returned_digest !== (input.returnedDigest ?? null)
+          history.returned_digest !==
+            ((input.action === "finishRollback" ? input.returnedDigest : undefined) ?? null)
         )
           return yield* refusal("The source has not verified this rollback checksum.");
         const {
@@ -829,7 +845,10 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
   const run: Service["manage"] = (input) =>
     input.operation === "status"
       ? latest(input.projectId, true).pipe(
-          Effect.map((r) => ({ machines: [], coordinatorMove: { ...status(r), supportsProgress:true } })),
+          Effect.map((r) => ({
+            machines: [],
+            coordinatorMove: { ...status(r), supportsProgress: true },
+          })),
           Effect.mapError(safeError),
         )
       : serialize(
@@ -955,7 +974,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   ? undefined
                   : yield* captureArchive(id, archivePath(root, [id, moveId, "source"]));
               const backup = storedBackup ? portable(storedBackup) : yield* data.capture(id);
-              report({step:"Checking the destination"});
+              report({ step: "Checking the destination" });
               const preflight = yield* call({
                 action: "preflight",
                 transferVersion: 2,
@@ -1272,7 +1291,11 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                 return yield* refusal("Destination transfer cursor is invalid.");
               const path = archivePath(root, [id, binding.moveId, "source"]);
               while (offset < bundle.archive.bytes) {
-                report({step:"Transferring archive bytes",completed:offset,total:bundle.archive.bytes});
+                report({
+                  step: "Transferring archive bytes",
+                  completed: offset,
+                  total: bundle.archive.bytes,
+                });
                 const position: number = offset;
                 const chunk = yield* io(() => readMoveChunk(path, bundle.archive, position));
                 const ack = yield* call({
@@ -1288,7 +1311,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
                   return yield* refusal("Destination did not acknowledge the transfer block.");
                 offset = ack.offset;
               }
-              report({step:"Verifying the destination archive"});
+              report({ step: "Verifying the destination archive" });
               const staged = yield* call({ ...request, action: "stage" });
               if (staged.phase !== "staging" || staged.digest !== r.digest)
                 return yield* refusal("Destination staging is unverified.");
@@ -1307,7 +1330,7 @@ export const makeProjectCoordinatorMove = Effect.gen(function* () {
               target: binding.projectId,
               moveId: binding.moveId,
             });
-            report({step:"Confirming coordinator ownership"});
+            report({ step: "Confirming coordinator ownership" });
             const activated = yield* call({ ...binding, action: "activate", digest: r.digest });
             if (activated.phase !== "active" || activated.digest !== r.digest)
               return yield* refusal("Destination activation is unconfirmed.");

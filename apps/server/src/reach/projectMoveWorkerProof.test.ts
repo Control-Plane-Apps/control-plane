@@ -3,11 +3,14 @@ import { expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { makePeerThread } from "../agentMachines/testFixtures.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { unlinkedReach } from "./Reach.ts";
 import { checkWorkerRoute, verifyWorkers } from "./projectMoveAgentRoutes.ts";
+
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 it.effect(
   "checks an ordinary worker using only its shell, handoff markers and first user prompt",
@@ -47,7 +50,7 @@ it.effect(
           sql,
         );
 
-      const source = JSON.stringify({ kind: "agent", placementHome: origin });
+      const source = yield* encodeJson({ kind: "agent", placementHome: origin });
       expect((yield* Effect.result(check()))._tag).toBe("Failure");
       // Both prompts share a timestamp. A later matching prompt must never
       // authenticate a worker originally started by another Project.
