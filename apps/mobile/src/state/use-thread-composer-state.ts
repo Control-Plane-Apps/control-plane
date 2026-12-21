@@ -1,3 +1,4 @@
+import { sessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
@@ -292,47 +293,21 @@ export function useThreadComposerState() {
     };
   }, [selectedThreadDetail, selectedThreadShell]);
 
-  const isCompacting = useMemo(() => {
-    const queuedMessage = selectedThreadQueuedMessages.findLast(
-      (message) =>
-        message.messageId === dispatchingQueuedMessageId &&
-        message.text.trim().toLowerCase() === "/compact" &&
-        message.attachments.length === 0,
-    );
-    const latestCompactMessage = selectedThreadDetail?.messages.findLast(
-      (message) =>
-        message.role === "user" &&
-        message.text.trim().toLowerCase() === "/compact" &&
-        !message.attachments?.length,
-    );
-    const compactRequestIsActive =
-      latestCompactMessage !== undefined &&
-      (latestCompactMessage.createdAt >
-        (selectedThread?.latestTurn?.requestedAt ?? latestCompactMessage.createdAt) ||
-        (selectedThread?.latestTurn?.state === "running" &&
-          latestCompactMessage.createdAt === selectedThread.latestTurn.requestedAt));
-    const compactionSettled = selectedThreadDetail?.activities.some((activity) => {
-      if (!["context-compaction", "provider.turn.start.failed"].includes(activity.kind))
-        return false;
-      const payload =
-        typeof activity.payload === "object" && activity.payload !== null
-          ? (activity.payload as { readonly requestId?: unknown })
-          : null;
-      return payload?.requestId === latestCompactMessage?.id;
-    });
-    return (
-      queuedMessage !== undefined ||
-      ((selectedThread?.session?.status === "starting" ||
-        selectedThread?.session?.status === "running") &&
-        compactRequestIsActive &&
-        !compactionSettled)
-    );
-  }, [
-    dispatchingQueuedMessageId,
-    selectedThread,
-    selectedThreadDetail,
-    selectedThreadQueuedMessages,
-  ]);
+  const sessionActivity = useMemo(
+    () =>
+      sessionActivityLabel(
+        selectedThreadDetail?.activities ?? [],
+        selectedThread?.session,
+        selectedThread?.latestTurn,
+        selectedThreadShell?.latestUserMessageAt,
+      ),
+    [
+      selectedThreadDetail?.activities,
+      selectedThread?.session,
+      selectedThread?.latestTurn,
+      selectedThreadShell?.latestUserMessageAt,
+    ],
+  );
 
   const activeWorkStartedAt = useMemo(() => {
     const selectedThread = selectedThreadDetail ?? selectedThreadShell;
@@ -808,7 +783,7 @@ export function useThreadComposerState() {
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,
     activeWorkStartedAt,
-    isCompacting,
+    sessionActivity,
     draftMessage,
     draftAttachments,
     modelSelection,

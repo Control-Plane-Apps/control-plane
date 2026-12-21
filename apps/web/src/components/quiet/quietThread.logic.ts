@@ -45,7 +45,7 @@ export function quietTimeline(
   const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
   if (!state) return { messages, work, hidden, automated };
   const normal = work.filter((e) =>
-    !e.turnId || !automated.has(e.turnId)
+    e.sourceActivityKind === "context-compaction" || !e.turnId || !automated.has(e.turnId)
       ? assistant || !routine(e)
       : !assistant && (e.tone === "error" || e.sourceActivityKind?.startsWith("approval.")),
   );

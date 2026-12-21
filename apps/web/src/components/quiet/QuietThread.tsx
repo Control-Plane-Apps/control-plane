@@ -1,3 +1,4 @@
+import { isCoordinatorPulse, pulseDetail } from "@t3tools/client-runtime/state/coordinatorPulse";
 import { decisionValue, type QuietSnapshot } from "./quietUpdates";
 import type { QuietDecision, QuietRevision, QuietThreadState } from "@t3tools/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -56,11 +57,14 @@ function Revision({
   current?: QuietThreadState;
   ownerAction?: QuietProps["ownerAction"];
 }) {
+  const [expandedPulse, setExpandedPulse] = useState<number | null>(null);
   const [showAll, setShowAll] = useState(false);
   const count = snapshot.decisions.length;
   const total = count + snapshot.items.length;
   const limit = showAll ? total : 3;
-  const items = snapshot.items.filter((item, index) => index < limit - count || urgent(item));
+  const items = snapshot.items.filter(
+    (item, index) => index < limit - count || urgent(item) || isCoordinatorPulse(item),
+  );
   const hidden = total - Math.min(3, count) - items.length;
   const label = (projectId: string, projectTitle?: string) =>
     projectName ? (
@@ -113,6 +117,8 @@ function Revision({
       )}
       {items.map((item) => {
         const open = ownerAction?.(item);
+        const detail = current && pulseDetail(current.activity, snapshot.revision, item);
+        const expanded = expandedPulse === snapshot.revision;
         return (
           <p key={item.id} className="mt-3 first:mt-0">
             {(item.kind === "hold" || item.kind === "release-hold") && (
@@ -130,6 +136,25 @@ function Revision({
             {item.text === "On hold" && projectName
               ? (item.projectTitle ?? projectName(item.projectId))
               : item.text}
+            {detail && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  aria-label={`Details for ${item.text}`}
+                  className="cursor-pointer text-sm text-(--text-2) hover:underline"
+                  onClick={() => setExpandedPulse(expanded ? null : snapshot.revision)}
+                >
+                  {expanded ? "Hide details" : "Show details"}
+                </button>
+                {expanded && (
+                  <span className="mt-1 block whitespace-pre-wrap text-sm text-(--text-2)">
+                    {detail}
+                  </span>
+                )}
+              </>
+            )}
             {item.waitingOn && <> · {item.waitingOn}</>}
             {open && (
               <>

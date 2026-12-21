@@ -1,3 +1,4 @@
+import type { SessionActivityLabel } from "@t3tools/client-runtime/state/session-activity";
 import { QuietThread, type QuietProps } from "../quiet/QuietThread";
 import { insertQuietUpdates, type QuietUpdate } from "../quiet/quietUpdates";
 import { AnswerReceipt, AnswerReceipts, RetryAnswer } from "../quiet/AnswerReceipt";
@@ -372,7 +373,7 @@ export interface QuoteReplyRequest {
 interface TimelineRowActivityState {
   isWorking: boolean;
   isPreparingWorktree: boolean;
-  isCompacting: boolean;
+  sessionActivity: SessionActivityLabel;
   isRevertingCheckpoint: boolean;
   latestTurnId: TurnId | null;
   unsettledTurnId: TurnId | null;
@@ -476,7 +477,7 @@ interface MessagesTimelineProps {
   onOpenAgents?: () => void;
   isWorking: boolean;
   isPreparingWorktree?: boolean;
-  isCompacting?: boolean;
+  sessionActivity?: SessionActivityLabel;
   activeTurnStartedAt: string | null;
   /** Live bootstrap progress for this thread, or null when none is tracked. */
   worktreeSetup?: WorktreeSetupSnapshot | null;
@@ -568,7 +569,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onWorktreeSetupWorkLocally,
   onOpenWorktreeSetupTerminal,
   isPreparingWorktree = false,
-  isCompacting = false,
+  sessionActivity = null,
   activeTurnStartedAt,
   agentPanelModel,
   onOpenAgents = NOOP_OPEN_AGENTS,
@@ -872,6 +873,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         expandedTurnIds: paintedExpandedTurnIds,
         expandedWorkGroupIds: paintedExpandedWorkGroupIds,
         isWorking,
+        sessionActivity,
         activeTurnStartedAt,
         turnDiffSummaries,
         supportsConversationRollback,
@@ -896,6 +898,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     paintedExpandedTurnIds,
     paintedExpandedWorkGroupIds,
     isWorking,
+    sessionActivity,
     activeTurnStartedAt,
     turnDiffSummaries,
     supportsConversationRollback,
@@ -1280,7 +1283,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     () => ({
       isWorking,
       isPreparingWorktree,
-      isCompacting,
+      sessionActivity,
       isRevertingCheckpoint,
       latestTurnId: latestTurn?.turnId ?? null,
       // The same value the row-derivation uses, so a block and the placeholder
@@ -1290,7 +1293,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }),
     [
       backgroundWorktreeSetup,
-      isCompacting,
+      sessionActivity,
       isRevertingCheckpoint,
       isWorking,
       isPreparingWorktree,
@@ -2999,7 +3002,7 @@ function ActivityGroupTimelineRow({
 }
 
 function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
-  const { isCompacting, isPreparingWorktree } = use(TimelineRowActivityCtx);
+  const { sessionActivity, isPreparingWorktree } = use(TimelineRowActivityCtx);
   // One row and one label span for every phase, so setup, compaction and
   // thinking swap text in place with no height change.
   return (
@@ -3008,7 +3011,7 @@ function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "think
         label={liveActivityLabel({
           settingUp: row.settingUp === true,
           isPreparingWorktree,
-          isCompacting,
+          sessionActivity,
         })}
         active
       />

@@ -102,6 +102,10 @@
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
     },
+    "./state/coordinatorPulse": {
+      "types": "./src/state/coordinatorPulse.ts",
+      "default": "./src/state/coordinatorPulse.ts"
+    },
     "./state/statusActionSupport": {
       "types": "./src/state/statusActionSupport.ts",
       "default": "./src/state/statusActionSupport.ts"
@@ -237,6 +241,10 @@
     "./state/subagentRuntime": {
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
+    },
+    "./state/session-activity": {
+      "types": "./src/state/sessionActivity.ts",
+      "default": "./src/state/sessionActivity.ts"
     },
     "./state/thread-status": {
       "types": "./src/state/threadStatus.ts",
