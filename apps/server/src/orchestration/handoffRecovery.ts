@@ -29,6 +29,7 @@ export type Handoff = {
   peerProject: string | null;
   created: string | null;
   evidence: string | null;
+  queueBlocker: string | null;
 };
 
 // Legacy command acceptance and ordinary turn completion never prove consent.
@@ -43,6 +44,7 @@ export const readHandoffs = (
     q.assignment_id AS assignment,q.phase_id AS phase,q.scope_version AS version,
     q.receipt_revision AS revision,q.receipt_state AS state,q.receipt_evidence AS evidence,
     r.recorded_at AS since,
+    CASE WHEN q.receipt_state='queued' THEN q.blocker END AS queueBlocker,
     json_extract(q.linked_route,'$.machineId') AS machine,
     json_extract(q.linked_route,'$.peerProjectId') AS peerProject,
     json_extract(q.linked_route,'$.createdAt') AS created,
@@ -69,6 +71,9 @@ export const readHandoffs = (
           AND json_extract(e.payload_json,'$.event.type')='thread.created'))) THEN 'Owner identity changed'
       WHEN q.linked_sent=2 OR EXISTS(SELECT 1 FROM orchestration_command_receipts failed
         WHERE failed.command_id=q.request_id AND failed.status='rejected') THEN 'Delivery rejected'
+      WHEN q.receipt_state='queued' AND (q.blocker LIKE '%reconcil%' OR q.blocker IN
+        ('Linked identity changed or held','Manager or route unavailable','Approved destination unavailable'))
+        THEN 'Delivery requires reconciliation'
       WHEN v.state IN ('error','interrupted','failed') THEN 'Owner turn ended without verification'
     END AS reason
     FROM manager_phases q JOIN projection_projects p ON p.project_id=q.project_id
@@ -170,11 +175,12 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
   const phase = matches.find((row) => row.state !== "verified") ?? matches[0];
   if (!phase) return status;
   const verified = phase.state === "verified";
-  const blocker = verified ? null : phase.held ? "Stopped or held" : phase.reason;
-  const label = verified
-    ? "Verified"
-    : blocker
-      ? "Blocked, " + blocker
+  const blocker = phase.held ? "Stopped or held" : verified ? null : phase.reason;
+  const queueDetail = phase.queueBlocker && !phase.held ? phase.queueBlocker : null;
+  const label = blocker
+    ? "Blocked, " + blocker
+    : verified
+      ? "Verified"
       : phase.completed
         ? "Result awaiting verification"
         : {
@@ -185,7 +191,12 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
             blocked: "Blocked",
             verified: "Verified",
           }[phase.state];
-  const detail = [phase.phase + " (scope v" + phase.version + ")", label, phase.evidence]
+  const detail = [
+    phase.phase + " (scope v" + phase.version + ")",
+    label,
+    queueDetail,
+    phase.evidence,
+  ]
     .filter(Boolean)
     .join(". ")
     .slice(0, 600);

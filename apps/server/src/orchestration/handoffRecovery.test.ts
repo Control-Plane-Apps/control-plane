@@ -35,6 +35,7 @@ const row: Handoff = {
   peerProject: null,
   created: null,
   evidence: null,
+  queueBlocker: null,
 };
 const status: ProjectStatus = {
   id: "build",
@@ -107,6 +108,14 @@ it.effect(
         return current && recoveryWake(current, now, 0);
       });
       expect(yield* wake).toBeUndefined();
+      yield* sql`UPDATE manager_phases SET blocker='Waiting for approved dependencies'`;
+      expect(handoffStatus(status, yield* readHandoffs(sql)).detail).toContain(
+        "Waiting for approved dependencies",
+      );
+      expect(yield* wake).toBeUndefined();
+      yield* sql`UPDATE manager_phases SET blocker='Missing linked receipt. Reconcile before retry'`;
+      expect((yield* wake)?.text).toContain("Delivery requires reconciliation");
+      yield* sql`UPDATE manager_phases SET blocker=NULL`;
       yield* sql`UPDATE projection_threads SET settled_at=${since} WHERE thread_id='manager'`;
       const settled = yield* wake;
       expect(settled?.text).toContain("settled before verification");
