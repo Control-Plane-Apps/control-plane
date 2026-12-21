@@ -1,4 +1,8 @@
-import { statusKindOf, type ProjectStatus, type ProjectStatusDecision } from "@cp/contracts";
+import {
+  showsYourMoveAsStuck,
+  type ProjectStatus,
+  type ProjectStatusDecision,
+} from "@cp/contracts";
 
 const ranks = { deploy: 0, irreversible: 1, normal: 2 };
 function compareQuestions(a: ProjectStatusDecision, b: ProjectStatusDecision) {
@@ -15,7 +19,7 @@ export function openQuestions(row: ProjectStatus) {
 }
 export function cardLine(row: ProjectStatus) {
   const questions = openQuestions(row);
-  const yourMove = !questions.length && statusKindOf(row) === "your-move";
+  const yourMove = !questions.length && showsYourMoveAsStuck(row);
   const progress = row.outcomes?.length
     ? row.outcomes.filter((o) => o.complete).length / row.outcomes.length
     : 0;

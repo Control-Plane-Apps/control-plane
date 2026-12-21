@@ -35,10 +35,10 @@ function Mark({ line }: { line: CardLine }) {
       {ring ? (
         <g
           fill="none"
-          stroke={state === "queued" ? "var(--text-3)" : "var(--sc-progress, #3b82f6)"}
+          stroke={state === "queued" ? "var(--text-faint)" : "var(--sc-progress, #3b82f6)"}
           strokeWidth="2.2"
         >
-          <circle cx="9" cy="9" r="7.4" strokeOpacity=".2" />
+          <circle cx="9" cy="9" r="7.4" strokeOpacity={state === "queued" ? 0.5 : 0.2} />
           {progress > 0 && (
             <circle
               cx="9"
@@ -68,7 +68,7 @@ function Mark({ line }: { line: CardLine }) {
           <path
             stroke="var(--sc-symbol, white)"
             fill="none"
-            strokeWidth="1.7"
+            strokeWidth={state === "stuck" ? 1.8 : 1.7}
             strokeLinecap="round"
             strokeLinejoin="round"
             d={
@@ -76,7 +76,7 @@ function Mark({ line }: { line: CardLine }) {
                 ? "M6.9 7.2Q6.9 5 9 5T11.1 6.9Q11.1 8.2 9 9.1V10.1M9 12.9v.05"
                 : state === "done"
                   ? "M5.4 9.3l2.5 2.4 4.8-5.2"
-                  : "M9 5v5M9 13v.05"
+                  : "M9 4.9V9.8M9 12.9V12.95"
             }
           />
         </>
