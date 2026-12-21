@@ -23,12 +23,16 @@ import type {
   QuietThreadState,
 } from "@t3tools/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
-import { isControlPlaneCoordinationCall } from "@t3tools/client-runtime/work-log/presentation";
+import {
+  isControlPlaneCoordinationCall,
+  isCoordinationReceipt,
+} from "@t3tools/client-runtime/work-log/presentation";
 
 type Activity = OrchestrationThread["activities"][number];
 const toolActivity = (e: Activity) =>
   e.tone !== "approval" &&
   e.tone !== "error" &&
+  (e.payload as { status?: unknown } | null)?.status !== "failed" &&
   /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind);
 
 // Messages, sends, agent starts, status and memory calls are routine coordination
@@ -70,11 +74,11 @@ export function quietConversation(
   });
   return {
     messages: visible,
-    activities: detail.activities.filter((event) =>
-      event.kind === "context-compaction" || !event.turnId || !turns.has(event.turnId)
-        ? assistant || !routine(event)
-        : !assistant && !toolActivity(event),
-    ),
+    activities: detail.activities.filter((event) => {
+      if (event.turnId && turns.has(event.turnId) && event.kind !== "context-compaction")
+        return !assistant && !toolActivity(event) && !isCoordinationReceipt(event.kind, event.tone);
+      return assistant || (!routine(event) && !isCoordinationReceipt(event.kind, event.tone));
+    }),
   };
 }
 
@@ -146,7 +150,19 @@ export function quietMobileHistory(
       state.activity.filter((e) => e.action !== "Direct steer").map((e) => [e.id, e]),
     ).values(),
   ];
-  const known = new Set(events.map((e) => e.messageId ?? e.id));
+  const known = new Set(events.flatMap((e) => [e.id, e.messageId ?? e.id]));
+  for (const event of activities) {
+    if (!isCoordinationReceipt(event.kind, event.tone) || known.has(event.id)) continue;
+    known.add(event.id);
+    const detail = (event.payload as { detail?: unknown } | null)?.detail;
+    events.push({
+      id: "coordination:" + event.id,
+      source: "",
+      action: event.summary,
+      at: event.createdAt,
+      ...(typeof detail === "string" ? { result: detail } : {}),
+    });
+  }
   for (const m of hidden) {
     if (known.has(m.id)) continue;
     const source = m.source?.kind === "agent" ? m.source : undefined;
@@ -175,7 +191,10 @@ export function quietMobileHistory(
     visible,
     events
       .sort((a, b) => a.at.localeCompare(b.at))
-      .slice(-200)
+      // Loaded receipts must still be reachable after paging older history.
+      .filter(
+        (event, index, all) => index >= all.length - 200 || event.id.startsWith("coordination:"),
+      )
       .map((e) => ({ ...e, createdAt: e.at })),
     (e) => running.has(e.id),
   );

@@ -452,3 +452,52 @@ describe("coordinator interactions in a steered turn", () => {
     expect(view.work.map((e) => e.id)).toEqual(work.map((e) => e.id));
   });
 });
+
+it("folds standalone and repeated linked receipts once per interval while preserving action rows", () => {
+  const queued: WorkLogEntry = {
+    id: "queued",
+    createdAt: at,
+    turnId: null,
+    tone: "info",
+    label: "Result queued for linked manager",
+    detail: "Review reported to Coordinator updates.",
+    sourceActivityKind: "agent-results.queued",
+  };
+  const idle = { ...state, activity: [], activeCount: 0 };
+  const alone = quietTimeline(idle, [], [queued, queued]);
+  expect(plain(alone)).toEqual([]);
+  expect(alone.work[0]?.label).toBe("Coordinating agents");
+  expect(tailOf(alone)).toEqual([queued]);
+  const direct = { ...message("user", "user", "human"), createdAt: "2026-12-19T22:01:00.000Z" };
+  const later = {
+    ...queued,
+    id: "later",
+    createdAt: "2026-12-19T22:02:00.000Z",
+    sourceActivityKind: "agent-results.reconciled",
+  };
+  const error = { ...queued, id: "error", tone: "error" as const };
+  const approval = { ...queued, id: "approval", sourceActivityKind: "approval.requested" };
+  const mixed = [queued, queued, error, approval, later];
+  const view = quietTimeline(idle, [direct], mixed);
+  expect(plain(view)).toEqual([error, approval]);
+  expect(view.messages).toEqual([direct]);
+  expect(view.work.find((e) => e.id === "quiet:before:user")?.quietReceipt?.entries).toEqual([
+    queued,
+  ]);
+  expect(tailOf(view)).toEqual([later]);
+  expect(quietTimeline(structuredClone(idle), [direct], structuredClone(mixed))).toEqual(view);
+  const full = {
+    ...idle,
+    activity: Array.from({ length: 200 }, (_, i) => ({
+      id: "event" + i,
+      source: "Agent",
+      action: "Reported",
+      at,
+    })),
+  };
+  const earlier = { ...queued, createdAt: "2026-12-18T10:00:00.000Z" };
+  expect(
+    tailOf(quietTimeline(full, [], [earlier, earlier])).filter((e) => e.id === queued.id),
+  ).toHaveLength(1);
+  expect(quietTimeline(idle, [], [queued], true).work).toEqual([queued]);
+});

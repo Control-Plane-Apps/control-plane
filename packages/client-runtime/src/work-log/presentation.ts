@@ -184,6 +184,17 @@ const CONTROL_PLANE_TOOL_PREFIX = new RegExp(
 );
 const CONTROL_PLANE_SERVER_NAME = new RegExp(`^${CONTROL_PLANE_SERVER}$`, "i");
 
+// Durable coordination receipts can arrive without a provider turn. Keep
+// delivery failures, holds and unknown activity kinds on the main timeline.
+export function isCoordinationReceipt(kind: string | undefined, tone: string) {
+  return (
+    tone === "info" &&
+    (kind === "agent-results.queued" ||
+      kind === "agent-results.reconciled" ||
+      kind === "agent-results.capacity-deferred")
+  );
+}
+
 /**
  * True for Control Plane's own coordination calls: messaging, starting and
  * reading agents, status, tasks, schedules and memory. A coordinator folds

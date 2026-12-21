@@ -12,7 +12,7 @@ import {
   linkedAgentRows,
   type AgentProgressRow,
 } from "./agentProgress.ts";
-import { projectAgents, readPlacements } from "./coordinatorPulse.ts";
+import { coordinatorPulse, projectAgents, readPlacements } from "./coordinatorPulse.ts";
 import { AGENT_FINISH_WINDOW_MS, AGENT_PROGRESS_INTERVAL_MS, QuietThreadEngine } from "./engine.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -229,7 +229,7 @@ it("reports a manager with running workers instead of calling it finished", () =
     { ...row("m", { session: "ready", turnState: "completed", title: "Manager" }), workers },
   ];
   expect(agentProgress(manager(3), new Set(), now)).toMatchObject([
-    { kind: "reported", text: "Manager reported, 3 workers still running" },
+    { kind: "reported", text: "Manager · Awaiting a progress update" },
   ]);
   expect(agentProgress(manager(0), new Set(), now)).toMatchObject([
     { kind: "done", text: "Manager finished" },
@@ -242,7 +242,7 @@ it("reports a manager with running workers instead of calling it finished", () =
       new Set(),
       now,
     ),
-  ).toMatchObject([{ kind: "reported", text: "Linked m reported, 1 worker still running" }]);
+  ).toMatchObject([{ kind: "reported", text: "Linked m · Awaiting a progress update" }]);
 });
 
 it("stays silent for stale, unreachable or unknown linked agents", () => {
@@ -459,4 +459,88 @@ it("does not replay a linked finish after an unrelated publication during an out
   now += 1000;
   expect(sync(true, [failure]).revision).toBe(2);
   expect(engine.nextDeadline()).toBeNull();
+});
+
+it("publishes the latest verified project step once and keeps counts in details", () => {
+  const manager = {
+    ...row("m", {
+      title: "Manager: Coordinator updates",
+      session: "ready",
+      turnState: "completed",
+    }),
+    coordinator: "c",
+  };
+  const child = {
+    ...row("w", {
+      planAt: iso(now),
+      plan: [{ step: "Testing expandable details", status: "inProgress" }],
+    }),
+    coordinator: "m",
+  };
+  const { agents, work } = projectAgents("c", "p", [manager, child], [], new Map([["m", 1]]));
+  const engine = start();
+  const input = { agents: derive(engine, agents), work };
+  const snapshot = engine.sync("c", input);
+  expect(snapshot.items[0]?.text).toBe("Coordinator updates · Testing expandable details.");
+  expect(snapshot.activity[0]?.result).toContain("1 worker");
+  expect(engine.sync("c", { ...input, reconnect: true }).revision).toBe(snapshot.revision);
+});
+
+it("omits stale, pending and internal steps from published manager updates", () => {
+  const m = {
+    ...row("m", { title: "manager: Mobile navigation", session: "ready", turnState: "completed" }),
+    workers: 2,
+  };
+  for (const [step, status, age] of [
+    ["Testing toolbar", "inProgress", 300_000],
+    ["Testing toolbar", "pending", 0],
+    ["cp_thread_send(threadId)", "inProgress", 0],
+    ["git worktree list", "inProgress", 0],
+    ["Reviewing /home/private", "inProgress", 0],
+    ["Testing toolbar", "inProgress", -1],
+  ] as const) {
+    const child = {
+      ...row("w", { planAt: iso(now - age), plan: [{ step, status }] }),
+      coordinator: "m",
+    };
+    const update = coordinatorPulse(
+      "c",
+      2,
+      iso(now),
+      agentProgress([child, m], new Set(), now),
+      [],
+    );
+    expect(update?.item.text).toBe("Mobile navigation · Awaiting a progress update.");
+    expect(update?.activity.result).toContain("2 workers");
+  }
+});
+
+it("uses a verified linked assignment or the manager's completed milestone without quoting logs", () => {
+  const manager = {
+    ...row("m", { session: "ready", turnState: "completed", title: "Manager: Web navigation" }),
+    coordinator: "c",
+  };
+  const records = [linked("w", { creatorThreadId: "m", title: "Testing keyboard navigation" })];
+  const { agents, work } = projectAgents("c", "p", [manager], records, activeWorkers([], records));
+  expect(
+    coordinatorPulse("c", 1, iso(now), agentProgress(agents, new Set(), now), work)?.item.text,
+  ).toBe("Web navigation · Testing keyboard navigation.");
+  now += 300_000;
+  const milestone = {
+    ...manager,
+    workers: 1,
+    planAt: iso(now),
+    plan: [{ step: "Keyboard checks", status: "completed" }],
+  };
+  expect(
+    coordinatorPulse("c", 2, iso(now), agentProgress([milestone], new Set(), now), [])?.item.text,
+  ).toBe("Web navigation · Completed Keyboard checks.");
+  const failed = {
+    ...manager,
+    session: "error",
+    lastError: "cp_thread_send failed at /private/temp/file",
+  };
+  expect(
+    coordinatorPulse("c", 3, iso(now), agentProgress([failed], new Set(), now), [])?.item.text,
+  ).toBe("Web navigation failed.");
 });

@@ -37,6 +37,7 @@ export const QuietSummaryItem = Schema.Struct({
   statusId: Schema.String,
   answerMessageId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
+  workerCount: Schema.optionalKey(NonNegativeInt),
   since: Schema.optionalKey(IsoDateTime),
   waitingOn: Schema.optionalKey(Schema.String),
   text: Schema.String,

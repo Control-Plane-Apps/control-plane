@@ -202,6 +202,7 @@ export function coordinatorPulse(
       ["failed", "hold", "risk", "needs-input", "quiet-delay", "your-move"].includes(i.kind),
     ) ??
     rows.find((i) => i.kind === "done") ??
+    rows.find((i) => i.kind === "reported") ??
     rows[0];
   if (!lead) return;
   const describe = (i: QuietSummaryItem) => {
@@ -227,16 +228,18 @@ export function coordinatorPulse(
           ? remaining.title + (remaining.reason ? " " + remaining.reason : " is still in progress")
           : undefined;
   const text =
-    sentence(
-      lead.kind === "progress"
-        ? lead.text.replace(/: (\d+ of \d+) steps done,/, " completed $1 steps,")
-        : describe(lead),
-    ) +
-    (next
-      ? " " + sentence(lead.kind === "progress" ? "Next up is " + next : next)
-      : more.length
-        ? " " + sentence(describe(more[0]!))
-        : "");
+    lead.kind === "reported"
+      ? sentence(lead.text)
+      : sentence(
+          lead.kind === "progress"
+            ? lead.text.replace(/: (\d+ of \d+) steps done,/, " completed $1 steps,")
+            : describe(lead),
+        ) +
+        (next
+          ? " " + sentence(lead.kind === "progress" ? "Next up is " + next : next)
+          : more.length
+            ? " " + sentence(describe(more[0]!))
+            : "");
   const item: QuietSummaryItem = {
     id: PULSE_ID,
     statusId: PULSE_ID,
@@ -250,7 +253,17 @@ export function coordinatorPulse(
     source: "Coordinator",
     action: "Progress update",
     at,
-    result: [...new Set(rows.map((i) => (i.title ? [i.title, i.text].join(" · ") : describe(i))))]
+    result: [
+      ...new Set(
+        rows.map((i) =>
+          i.kind === "reported" && i.workerCount
+            ? i.text + " · " + i.workerCount + (i.workerCount === 1 ? " worker" : " workers")
+            : i.title
+              ? [i.title, i.text].join(" · ")
+              : describe(i),
+        ),
+      ),
+    ]
       .slice(0, 20)
       .join("\n")
       .slice(0, 2400),

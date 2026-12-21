@@ -584,3 +584,52 @@ it("matches both pulse disclosures by publication revision after replay", () => 
     ["Update 2", "Detail 2"],
   ]);
 });
+
+it("keeps null-turn deliveries in chronological disclosures exactly once across replay", () => {
+  const idle = { ...state, activity: [], activeCount: 0 };
+  const queued = {
+    ...event,
+    id: EventId.make("queued"),
+    turnId: null,
+    kind: "agent-results.queued",
+    summary: "Result queued for linked manager",
+    payload: { detail: "Review reported to Coordinator updates." },
+  };
+  const alone = { messages: [], activities: [queued, queued] };
+  expect(quietConversation(alone, idle).activities).toEqual([]);
+  expect(quietMobileHistory(idle, [], alone.activities).tail).toMatchObject([
+    { action: queued.summary, result: queued.payload.detail },
+  ]);
+  const direct = { ...message("user", "user"), createdAt: "2026-12-19T20:01:00.000Z" };
+  const later = {
+    ...queued,
+    id: EventId.make("later"),
+    createdAt: "2026-12-19T20:02:00.000Z",
+    kind: "agent-results.reconciled",
+  };
+  const error = { ...queued, id: EventId.make("error"), tone: "error" as const };
+  const approval = {
+    ...queued,
+    id: EventId.make("approval"),
+    tone: "approval" as const,
+    kind: "approval.requested",
+  };
+  const mixed = { messages: [direct], activities: [queued, queued, error, approval, later] };
+  expect(quietConversation(mixed, idle)).toEqual({
+    messages: [direct],
+    activities: [error, approval],
+  });
+  const history = quietMobileHistory(idle, mixed.messages, mixed.activities);
+  expect(history.before.get("user")?.map((e) => e.id)).toEqual(["coordination:queued"]);
+  expect(history.tail.map((e) => e.id)).toEqual(["coordination:later"]);
+  expect(
+    quietMobileHistory(structuredClone(idle), mixed.messages, structuredClone(mixed.activities)),
+  ).toEqual(history);
+  const earlier = { ...queued, createdAt: "2026-12-18T10:00:00.000Z" };
+  expect(
+    quietMobileHistory(state, [], [earlier, earlier]).tail.filter(
+      (e) => e.action === queued.summary,
+    ),
+  ).toHaveLength(1);
+  expect(quietConversation(alone, idle, true)).toEqual(alone);
+});

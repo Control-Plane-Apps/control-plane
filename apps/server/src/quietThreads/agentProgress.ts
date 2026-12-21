@@ -20,6 +20,7 @@ export interface AgentProgressRow {
   readonly updatedAt: string;
   /** Its own workers still active, local and linked. A manager's turn ending is not its finish. */
   readonly workers?: number;
+  readonly coordinator?: string;
 }
 
 export const AGENT_ITEM_PREFIX = "agent:";
@@ -62,6 +63,7 @@ export function linkedAgentRows(
     const waiting = r.lastPhase === "waiting_for_approval" || r.lastPhase === "waiting_for_input";
     rows.push({
       threadId: r.threadId,
+      coordinator: r.creatorThreadId,
       projectId: r.homeProjectId,
       title: r.title,
       session:
@@ -100,6 +102,55 @@ export function activeWorkers(
 const clip = (text: string, max: number) =>
   text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
 
+// Only show single, human-readable plan steps. Logs, commands, identifiers
+// and a manager's last prose response are not progress evidence.
+function publicPhrase(value: string) {
+  const line = value.trim().replace(/[.!?]+$/, "");
+  if (
+    !line ||
+    line.length > 72 ||
+    !/^[\p{L}\p{N}][\p{L}\p{N} ’',&()+-]*$/u.test(line.replace(/(\d)\.(?=\d)/g, "$1")) ||
+    /\b(?:cp|mcp|threadId|turnId|requestId|pnpm|npm|git|node|bash|ssh|curl|[a-f0-9]{8,})\b/i.test(
+      line,
+    )
+  )
+    return;
+  return line;
+}
+
+function reportLine(row: AgentProgressRow, children: readonly AgentProgressRow[], now: number) {
+  const project = publicPhrase(row.title.replace(/^manager\s*:\s*/i, "")) ?? "Project";
+  let latest = now - 5 * 60_000;
+  let description: string | undefined;
+  for (const source of [...children, row]) {
+    if (source.pendingInput || source.session === "error" || source.turnState === "error") continue;
+    if (!source.plan?.length || !source.planAt) {
+      // Linked agents do not expose a plan. Only a recent, active assignment
+      // can supply a task name, never a cached title alone.
+      const assigned = Date.parse(source.turnAt ?? "");
+      if (source.session !== "running" || !(assigned > latest && assigned <= now)) continue;
+      const task = publicPhrase(source.title);
+      if (!task || /^(worker|agent|manager|linked)\b/i.test(task)) continue;
+      description = task;
+      latest = assigned;
+      continue;
+    }
+    const at = Date.parse(source.planAt);
+    if (!Number.isFinite(at) || at <= latest || at > now) continue;
+    const active =
+      source.session === "running"
+        ? source.plan.find((step) => step.status === "inProgress")
+        : undefined;
+    const completed = source.plan.findLast((step) => step.status === "completed");
+    const step = active ?? completed;
+    const label = step && publicPhrase(step.step);
+    if (!label) continue;
+    latest = at;
+    description = active ? label : "Completed " + label;
+  }
+  return clip(project, 44) + " · " + (description ?? "Awaiting a progress update");
+}
+
 /**
  * Derive coordinator progress rows from child agent state. A row exists only
  * for something worth saying: input needed, a failure, a finish, or plan
@@ -114,9 +165,19 @@ export function agentProgress(
   now: number,
 ): QuietSummaryItem[] {
   const items: QuietSummaryItem[] = [];
+  const children = new Map<string, AgentProgressRow[]>();
+  for (const row of rows) {
+    if (!row.coordinator) continue;
+    const owned = children.get(row.coordinator) ?? [];
+    owned.push(row);
+    children.set(row.coordinator, owned);
+  }
   for (const row of rows) {
     const id = AGENT_ITEM_PREFIX + row.threadId;
-    const title = clip(row.title.trim() || "Agent", 80);
+    const manager = /^manager\s*:/i.test(row.title.trim());
+    const title = manager
+      ? (publicPhrase(row.title.trim().replace(/^manager\s*:\s*/i, "")) ?? "Project")
+      : clip(row.title.trim() || "Agent", 80);
     const running = row.session === "running" || row.session === "starting";
     let kind: string;
     let text: string;
@@ -127,15 +188,14 @@ export function agentProgress(
       at = row.updatedAt;
     } else if (row.session === "error" || row.turnState === "error") {
       kind = "failed";
-      const reason = row.lastError?.trim().split("\n", 1)[0];
+      const error = row.lastError?.trim().split("\n", 1)[0];
+      const reason = manager && error ? publicPhrase(error) : error;
       text = `${title} failed` + (reason ? `: ${clip(reason, 160)}` : "");
       at = row.turnAt ?? row.updatedAt;
     } else if (row.turnState === "completed" && !running) {
       const workers = row.workers ?? 0;
       kind = workers ? "reported" : "done";
-      text = workers
-        ? `${title} reported, ${workers} ${workers === 1 ? "worker" : "workers"} still running`
-        : `${title} finished`;
+      text = workers ? reportLine(row, children.get(row.threadId) ?? [], now) : `${title} finished`;
       at = row.turnAt ?? row.updatedAt;
     } else if (running && row.plan?.length && row.planAt) {
       const total = row.plan.length;
@@ -150,13 +210,15 @@ export function agentProgress(
       at = row.planAt;
     } else continue;
     const time = Date.parse(at);
-    const fresh = Number.isFinite(time) && now - time < FRESH_MS;
+    if (!Number.isFinite(time) || time > now) continue;
+    const fresh = now - time < FRESH_MS;
     if (!fresh && !(LIVE_KINDS.has(kind) && shown.has(id))) continue;
     items.push({
       id,
       projectId: row.projectId,
       statusId: id,
       kind,
+      ...(kind === "reported" && row.workers ? { workerCount: row.workers } : {}),
       text,
       updatedAt: at,
     });

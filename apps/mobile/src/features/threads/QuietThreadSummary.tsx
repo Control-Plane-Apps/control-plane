@@ -257,7 +257,9 @@ export function QuietInline({
                   state.activeCount +
                   (state.activeCount === 1 ? " agent" : " agents")
                 : events.length
-                  ? quietFold(events)
+                  ? events.some((e) => e.id.startsWith("coordination:"))
+                    ? "Coordinating agents"
+                    : quietFold(events)
                   : "Coordinating work"
             }
           >
