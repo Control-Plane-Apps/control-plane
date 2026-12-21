@@ -28,13 +28,7 @@ export const currentDecision = (
       assignment.transferred ||
       assignment.context?.dependencies.length ||
       assignment.outcome === "stopped" ||
-      (expected &&
-        (expected.assignment !== assignment.requestId ||
-          expected.version !== (assignment.version ?? 1) ||
-          expected.machine !== record.machineId ||
-          expected.project !== record.peerProjectId ||
-          expected.created !== record.createdAt ||
-          expected.peerCreated !== (record.peerCreatedAt ?? record.createdAt)))
+      (expected && !decisionScopeMatches(record, expected))
     )
       return;
     const [row] = yield* sql<{ answer: string; opened: string; status: string; text: string }>`
@@ -99,22 +93,42 @@ export const currentDecision = (
 export function enqueueDecision(record: RemoteAgentRecord, item: RemoteAgentQueuedSend) {
   const queue = record.queuedSends;
   if (!item.decision) return [...queue, item];
+  return queue.every((q) => independentPeer(record, item, q)) ? [item, ...queue] : [...queue, item];
+}
+
+export function independentPeer(
+  record: RemoteAgentRecord,
+  item: RemoteAgentQueuedSend,
+  q: RemoteAgentQueuedSend,
+) {
   const prefix = "cp-remote-send:" + record.threadId + ":peer:";
   // Preserve every causal or uncertain barrier, including another decision.
-  const independent = queue.every(
-    (q) =>
-      q.messageId.startsWith(prefix) &&
-      !q.messageId.startsWith(prefix + "reply:") &&
-      q.sender &&
-      q.sender.id !== item.sender?.id &&
-      q.baselineTurnId === undefined &&
-      !q.capacityDeferred &&
-      !q.decision &&
-      !q.revisionOf &&
-      !q.assignmentContext &&
-      !q.managedOneOff &&
-      !q.replyPath?.some((id) => id === item.sender?.id) &&
-      !item.replyPath?.some((id) => id === q.sender?.id),
+  return !!(
+    q.messageId.startsWith(prefix) &&
+    !q.messageId.startsWith(prefix + "reply:") &&
+    q.sender &&
+    q.sender.id !== item.sender?.id &&
+    q.baselineTurnId === undefined &&
+    !q.capacityDeferred &&
+    !q.decision &&
+    !q.revisionOf &&
+    !q.assignmentContext &&
+    !q.managedOneOff &&
+    !q.replyPath?.some((id) => id === item.sender?.id) &&
+    !item.replyPath?.some((id) => id === q.sender?.id)
   );
-  return independent ? [item, ...queue] : [...queue, item];
+}
+
+export function decisionScopeMatches(record: RemoteAgentRecord, decision: Decision) {
+  return (
+    record.assignment?.requestId === decision.assignment &&
+    (record.assignment.version ?? 1) === decision.version &&
+    !record.assignment.transferred &&
+    record.assignment.outcome !== "stopped" &&
+    !record.assignment.context?.dependencies.length &&
+    decision.machine === record.machineId &&
+    decision.project === record.peerProjectId &&
+    decision.created === record.createdAt &&
+    decision.peerCreated === (record.peerCreatedAt ?? record.createdAt)
+  );
 }

@@ -6,7 +6,12 @@
  *
  * @module RemoteAgents
  */
-import { currentDecision, enqueueDecision } from "./queuedDecision.ts";
+import {
+  currentDecision,
+  decisionScopeMatches,
+  enqueueDecision,
+  independentPeer,
+} from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
@@ -628,10 +633,27 @@ const make = Effect.gen(function* () {
     return view;
   });
 
+  function reconcileDecision(
+    record: RemoteAgentRecord,
+    item: QueuedSend,
+    landed: boolean,
+  ): RemoteAgentRecord {
+    return {
+      ...record,
+      queuedSends: record.queuedSends.slice(1),
+      ...(landed
+        ? { reconciledDecisions: [...(record.reconciledDecisions ?? []), item.messageId] }
+        : {
+            peerReceipts: (record.peerReceipts ?? []).filter((r) => r.messageId !== item.messageId),
+          }),
+    };
+  }
+
   const startRequest = (
     record: RemoteAgentRecord,
     input: {
       readonly origin: "create" | "follow-up" | "peer" | "queue";
+      readonly adoptedDecisionId?: string;
       readonly managed?: ManagedBinding | undefined;
       readonly recheckCaller?: Effect.Effect<void, RemoteAgentError> | undefined;
       readonly beforeFirstTurn?: Effect.Effect<void, RemoteAgentError> | undefined;
@@ -795,8 +817,14 @@ const make = Effect.gen(function* () {
         queued?.baselineTurnId === undefined ? observedTurn : queued.baselineTurnId;
       // startQueued only admits an attempted decision after the peer
       // proves adoption. Apply the normal acknowledgement without resending.
-      const adopted = queued?.decision && queued.baselineTurnId !== undefined;
-      if (queued?.decision && !adopted) {
+      const adopted = input.adoptedDecisionId !== undefined;
+      if (
+        adopted !==
+          !!(queued?.decision && queued.baselineTurnId !== undefined && !queued.decisionPrepared) ||
+        (adopted && input.adoptedDecisionId !== input.messageId)
+      )
+        return yield* placementChanged();
+      if (queued?.decision) {
         const latest = Option.getOrNull(
           yield* store.get(current.threadId).pipe(Effect.mapError(storeFailed)),
         );
@@ -829,7 +857,13 @@ const make = Effect.gen(function* () {
             return {
               ...latest,
               queuedSends: latest.queuedSends.map((item) =>
-                item.messageId === input.messageId ? { ...item, baselineTurnId } : item,
+                item.messageId === input.messageId
+                  ? {
+                      ...item,
+                      baselineTurnId,
+                      ...(item.decision ? { decisionPrepared: true as const } : {}),
+                    }
+                  : item,
               ),
             };
           })
@@ -916,6 +950,29 @@ const make = Effect.gen(function* () {
       // A bundled send creates the thread too, and nothing is committed before it.
       // The record reads above yield, so the caller is checked last.
       if (input.bundledCreate && input.recheckCaller) yield* input.recheckCaller;
+      if (queued?.decision && !adopted) {
+        // The preparation survives a crash before dispatch. Removing it is
+        // the durable point after which only reconciliation is safe.
+        const decision = queued.decision;
+        let claimed = false;
+        yield* store
+          .update(current.threadId, (latest) => {
+            const head = latest.queuedSends[0];
+            if (
+              !sameManagedState(latest, current) ||
+              !head?.decisionPrepared ||
+              head.decision?.answer !== decision.answer ||
+              !decisionScopeMatches(latest, decision) ||
+              !isActiveManager(latest, input.sender.id)
+            )
+              return latest;
+            claimed = true;
+            const { decisionPrepared: _prepared, ...attempt } = head;
+            return { ...latest, queuedSends: [attempt, ...latest.queuedSends.slice(1)] };
+          })
+          .pipe(Effect.mapError(storeFailed));
+        if (!claimed) return;
+      }
       if (!adopted)
         yield* send(
           {
@@ -1089,6 +1146,11 @@ const make = Effect.gen(function* () {
         baselineTurnId,
         suppressed: false,
       };
+      const stillCurrent =
+        !queued?.decision ||
+        !!(yield* currentDecision(sql, current, queued, queued.decision).pipe(
+          Effect.mapError(storeFailed),
+        ));
       yield* store
         .update(record.threadId, (current) => {
           if (
@@ -1102,6 +1164,12 @@ const make = Effect.gen(function* () {
                 !canManage(current, input.sender.id, input.managed)))
           )
             return current;
+          if (queued?.decision) {
+            if (!sameManagedState(current, record) || !isActiveManager(current, input.sender.id))
+              return current;
+            if (!stillCurrent || !decisionScopeMatches(current, queued.decision))
+              return reconcileDecision(current, queued, true);
+          }
           return {
             ...current,
             state: "open",
@@ -2414,8 +2482,23 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.mapError(storeFailed))
           : undefined;
       if (userDecision) {
+        const digest = NodeCrypto.createHash("sha256")
+          .update(
+            yield* encodeJson([userDecision.status, userDecision.opened, userDecision.answer]),
+          )
+          .digest("hex");
+        messageId =
+          REMOTE_SEND_PREFIX +
+          record.threadId +
+          ":" +
+          (input.peer ? REMOTE_PEER_SEGMENT : "") +
+          digest;
         const prior = latest.queuedSends.find((q) => q.decision?.answer === userDecision.answer);
-        if (prior || latest.deliveredDecision === userDecision.answer)
+        if (
+          prior ||
+          latest.deliveredDecision === userDecision.answer ||
+          latest.reconciledDecisions?.includes(messageId)
+        )
           return {
             queued: !!prior,
             duplicate: true,
@@ -2449,7 +2532,9 @@ const make = Effect.gen(function* () {
               // id repeating earlier wording is a new handoff. Generated ids and reply digests
               // carry no caller identity, so those keep matching by text.
               messageId:
-                input.receiptId !== undefined && !answering ? receipt.messageId : undefined,
+                (input.receiptId !== undefined || userDecision) && !answering
+                  ? receipt.messageId
+                  : undefined,
             });
             if (decision.kind !== "send" || answering !== undefined) return current;
             return {
@@ -2643,7 +2728,8 @@ const make = Effect.gen(function* () {
           ("settledAt" in view && view.settledAt != null)
         )
           return;
-        if (next.baselineTurnId !== undefined) {
+        const attempted = next.baselineTurnId !== undefined && !next.decisionPrepared;
+        if (attempted) {
           const detail = Option.getOrUndefined(yield* readView(current, 16));
           if (
             !detail ||
@@ -2653,7 +2739,8 @@ const make = Effect.gen(function* () {
             detail.thread.deletedAt ||
             detail.thread.archivedAt ||
             detail.thread.settledAt ||
-            !detail.page?.agentTurns?.some(
+            detail.page?.agentTurns?.filter((t) => t.requestId === next.messageId).length !== 1 ||
+            !detail.page.agentTurns.some(
               (t) => t.requestId === next.messageId && t.turnId !== next.baselineTurnId,
             ) ||
             !detail.thread.messages.some(
@@ -2662,11 +2749,36 @@ const make = Effect.gen(function* () {
                 m.role === "user" &&
                 m.source?.kind === "agent" &&
                 m.source.threadId === next.replyTo &&
+                (m.source.replyTo === undefined || m.source.replyTo === next.replyTo) &&
                 m.text === next.text,
             )
-          )
+          ) {
+            // Keep the attempt as a barrier for dependent work. Only an
+            // unrelated immediate peer may advance, through normal admission.
+            const peer = current.queuedSends[1];
+            if (peer && independentPeer(current, next, peer)) {
+              yield* store
+                .update(current.threadId, (latest) =>
+                  sameManagedState(latest, current) &&
+                  isActiveManager(latest, next.replyTo) &&
+                  latest.queuedSends[1]?.messageId === peer.messageId &&
+                  independentPeer(latest, next, latest.queuedSends[1])
+                    ? {
+                        ...latest,
+                        queuedSends: [
+                          latest.queuedSends[1],
+                          latest.queuedSends[0]!,
+                          ...latest.queuedSends.slice(2),
+                        ],
+                      }
+                    : latest,
+                )
+                .pipe(Effect.mapError(storeFailed));
+            }
             return;
-        } else if (
+          }
+        }
+        if (
           current.deliveredDecision === next.decision.answer ||
           !(yield* currentDecision(sql, current, next, next.decision).pipe(
             Effect.mapError(storeFailed),
@@ -2674,8 +2786,8 @@ const make = Effect.gen(function* () {
         ) {
           yield* store
             .update(current.threadId, (latest) =>
-              sameManagedState(latest, current)
-                ? { ...latest, queuedSends: latest.queuedSends.slice(1) }
+              sameManagedState(latest, current) && isActiveManager(latest, next.replyTo)
+                ? reconcileDecision(latest, next, attempted)
                 : latest,
             )
             .pipe(Effect.mapError(storeFailed));
@@ -2685,6 +2797,9 @@ const make = Effect.gen(function* () {
       const createdAt = yield* nowIso;
       yield* startRequest(current, {
         origin: "queue",
+        ...(next.decision && next.baselineTurnId !== undefined && !next.decisionPrepared
+          ? { adoptedDecisionId: next.messageId }
+          : {}),
         managed,
         peerMessageLimits: next.peerMessageLimits
           ? linkedPeerLimits(next.peerMessageLimits, shell)
