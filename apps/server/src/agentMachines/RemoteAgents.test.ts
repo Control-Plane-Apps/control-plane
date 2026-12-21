@@ -3041,3 +3041,130 @@ describe("RemoteAgents.launching", () => {
     );
   });
 });
+
+describe("RemoteAgents.start late workspace observation after a bundled launch", () => {
+  const bridgeRoot = "/bridge/acme";
+  const bridgeCheckpoint = { root: bridgeRoot, branch: "main", commit: "b".repeat(40) };
+  const bridgeObservedFor = "2026-12-21T00:00:00.000Z";
+  type Race = "none" | "bridge" | "request" | "Stop" | "hold" | "handoff";
+
+  // Starts an automatic worker, whose create rides with its first turn. `race`
+  // lands another writer between the post-turn workspace reading and its write.
+  const launch = (race: Race, reading: "stale" | "failed") => {
+    const peer = makeFakePeer();
+    let store: typeof RemoteAgentStore.Service | undefined;
+    const raced = (threadId: string) =>
+      race === "none"
+        ? Effect.void
+        : store!
+            .update(threadId, (current) => {
+              switch (race) {
+                case "bridge":
+                  return {
+                    ...current,
+                    workspaceRoot: bridgeRoot,
+                    workspacePosition: bridgeCheckpoint,
+                    workspaceCheckpoint: bridgeCheckpoint,
+                    workspaceObservedFor: bridgeObservedFor,
+                  };
+                case "request":
+                  return {
+                    ...current,
+                    inFlight: { ...current.inFlight!, messageId: "cp-remote:newer" },
+                  };
+                case "Stop":
+                  return { ...current, stoppingAt: TEST_NOW };
+                case "hold":
+                  return { ...current, waitId: `${current.threadId}:hold` };
+                case "handoff":
+                  return {
+                    ...current,
+                    handoff: {
+                      waitId: `${current.threadId}:move`,
+                      destinationId: "office",
+                      projectId: "peer-project",
+                      sourceRoot: "/work/acme",
+                      targetRoot: "/office/acme",
+                      branch: "main",
+                      commit: "c".repeat(40),
+                      digest: "d",
+                      createdAt: TEST_NOW,
+                    },
+                  };
+              }
+            })
+            .pipe(Effect.asVoid, Effect.orDie);
+    const layer = RemoteAgentsLive.pipe(
+      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(
+        Layer.succeed(AgentMachines, {
+          ...peer.service,
+          dispatch: (machine, command, estimate, manager, bundledCreate) =>
+            bundledCreate
+              ? peer.service
+                  .dispatch(machine, bundledCreate)
+                  .pipe(Effect.andThen(peer.service.dispatch(machine, command, estimate, manager)))
+              : peer.service.dispatch(machine, command, estimate, manager),
+          workspace: (_machine, _project, threadId) =>
+            raced(threadId).pipe(
+              Effect.andThen(
+                reading === "failed"
+                  ? Effect.fail(new PeerError({ kind: "timeout", detail: "slow" }))
+                  : Effect.succeed({
+                      workspace: { root: "/stale/acme", branch: "main", commit: "a".repeat(40) },
+                      idle: true,
+                    }),
+              ),
+            ),
+        }),
+      ),
+      Layer.provideMerge(MemoryRemoteAgentStore),
+    );
+    return Effect.gen(function* () {
+      const remote = yield* RemoteAgents;
+      store = yield* RemoteAgentStore;
+      const input = createInput({ automatic: true });
+      const { record } = yield* remote.reserve(input);
+      const exit = yield* remote.start(input, record, Effect.void).pipe(Effect.exit);
+      // The create and first turn went out together, so this was the bundled path.
+      expect(peer.commands.map((c) => c.type)).toEqual(["thread.create", "thread.turn.start"]);
+      const stored = Option.getOrThrow(yield* store.get(record.threadId));
+      return { exit, stored };
+    }).pipe(Effect.provide(layer));
+  };
+
+  it.effect("records the reading when nothing changed meanwhile", () =>
+    Effect.gen(function* () {
+      const { exit, stored } = yield* launch("none", "stale");
+      expect(exit._tag).toBe("Success");
+      expect(stored.workspaceRoot).toBe("/stale/acme");
+      expect(stored.workspaceCheckpoint?.root).toBe("/stale/acme");
+    }),
+  );
+
+  for (const reading of ["stale", "failed"] as const)
+    it.effect(`keeps a newer bridge observation over a late ${reading} reading`, () =>
+      Effect.gen(function* () {
+        const { exit, stored } = yield* launch("bridge", reading);
+        expect(exit._tag).toBe("Success");
+        expect(stored.workspaceRoot).toBe(bridgeRoot);
+        expect(stored.workspacePosition).toEqual(bridgeCheckpoint);
+        expect(stored.workspaceCheckpoint).toEqual(bridgeCheckpoint);
+        expect(stored.workspaceObservedFor).toBe(bridgeObservedFor);
+      }),
+    );
+
+  for (const race of ["request", "Stop", "hold", "handoff"] as const)
+    it.effect(`leaves the workspace untouched when ${race} lands during the reading`, () =>
+      Effect.gen(function* () {
+        const { stored } = yield* launch(race, "stale");
+        expect(stored.workspaceRoot ?? null).toBeNull();
+        expect(stored.workspacePosition ?? null).toBeNull();
+        expect(stored.workspaceCheckpoint ?? null).toBeNull();
+        if (race === "Stop") expect(stored.stoppingAt).toBe(TEST_NOW);
+        if (race === "hold") expect(stored.waitId).toBe(`${stored.threadId}:hold`);
+        if (race === "handoff") expect(stored.handoff?.waitId).toBe(`${stored.threadId}:move`);
+        if (race === "request") expect(stored.inFlight?.messageId).toBe("cp-remote:newer");
+      }),
+    );
+});

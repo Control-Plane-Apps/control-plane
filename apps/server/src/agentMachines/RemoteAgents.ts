@@ -1470,14 +1470,20 @@ const make = Effect.gen(function* () {
           ),
         );
       }
-      const observeWorkspace = (ready: (current: RemoteAgentRecord) => boolean) =>
+      const observeWorkspace = (
+        ready: (current: RemoteAgentRecord) => boolean,
+        options?: { readonly keepObserved: boolean },
+      ) =>
         Effect.gen(function* () {
           const checkpoint = yield* machines
             .workspace(record.machineId, record.peerProjectId, record.threadId)
             .pipe(Effect.orElseSucceed(() => null));
           yield* store
             .update(record.threadId, (current) =>
-              !ready(current)
+              !ready(current) ||
+              (options?.keepObserved &&
+                checkpoint === null &&
+                (current.workspaceRoot ?? current.workspacePosition ?? current.workspaceCheckpoint))
                 ? current
                 : {
                     ...current,
@@ -1545,11 +1551,26 @@ const make = Effect.gen(function* () {
               }),
         ),
       );
-      // The peer workspace exists only once the bundled create landed.
-      if (bundled)
-        yield* observeWorkspace(
-          (current) => samePlacement(current, record) && current.state === "open",
+      // The peer workspace exists only once the bundled create landed. The bridge
+      // refreshes it on its own, so this late reading applies only while nothing
+      // changed since it was taken: no newer bridge observation, request, Stop,
+      // hold or handoff. A failed (null) reading never erases an earlier one.
+      if (bundled) {
+        const before = Option.getOrNull(
+          yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
         );
+        const unchanged = (current: RemoteAgentRecord) =>
+          before !== null &&
+          samePlacement(current, record) &&
+          current.state === "open" &&
+          !current.stoppingAt &&
+          !current.handoff &&
+          !current.waitId &&
+          (current.inFlight?.messageId ?? null) === (before.inFlight?.messageId ?? null) &&
+          current.workspaceObservedFor === before.workspaceObservedFor &&
+          (current.workspaceRoot ?? null) === (before.workspaceRoot ?? null);
+        yield* observeWorkspace(unchanged, { keepObserved: true });
+      }
       const started = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
