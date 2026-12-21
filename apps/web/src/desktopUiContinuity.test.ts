@@ -16,6 +16,7 @@ afterEach(() => {
 it("resumes a single accepted refresh and waits for the live stream in the replacement renderer", async () => {
   vi.useFakeTimers();
   const storage = new Map<string, string>();
+  let atCheckpoint: (() => void) | undefined;
   const location = { href: "t3code://app/#/env/thread" };
   const activate = vi.fn(async () => {
     location.href = "t3code://app/?__uiTicket=new#/env/thread";
@@ -33,7 +34,10 @@ it("resumes a single accepted refresh and waits for the live stream in the repla
     location,
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
+      setItem: (key: string, value: string) => {
+        storage.set(key, value);
+        atCheckpoint?.();
+      },
       removeItem: (key: string) => storage.delete(key),
     },
     setInterval,
@@ -93,6 +97,22 @@ it("resumes a single accepted refresh and waits for the live stream in the repla
   await vi.advanceTimersByTimeAsync(15_000);
   expect(activate).not.toHaveBeenCalled();
   selected = false;
+  const { pendingDraftWork } = await import("./components/chat/pendingDraftWork");
+  pendingDraftWork.begin("inactive");
+  pendingDraftWork.begin("inactive");
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(activate).not.toHaveBeenCalled();
+  pendingDraftWork.end("inactive");
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(activate).not.toHaveBeenCalled();
+  pendingDraftWork.end("inactive");
+  atCheckpoint = () => pendingDraftWork.begin("late-compression");
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(activate).not.toHaveBeenCalled();
+  expect(storage.size).toBe(0);
+  expect(document.body.inert).toBe(false);
+  atCheckpoint = undefined;
+  pendingDraftWork.end("late-compression");
   await vi.advanceTimersByTimeAsync(30_000);
   expect(activate).toHaveBeenCalledOnce();
   expect(send.current).toBe(true);
@@ -127,4 +147,50 @@ it("resumes a single accepted refresh and waits for the live stream in the repla
   expect(fresh.useQueuedMessageStore.getState().take(key, entry.id, null)).toBeNull();
   expect(dispatch).toHaveBeenCalledExactlyOnceWith("submit once");
   expect(replacement.refreshIdle()).toBe(true);
+});
+
+it("checkpoints edits before recovery even when thread restoration is stalled", async () => {
+  vi.useFakeTimers();
+  const storage = new Map<string, string>();
+  const target = { recover: "trial" };
+  const activate = vi.fn(async () => true);
+  vi.stubGlobal("document", {
+    body: { inert: false },
+    querySelector: () => null,
+    getSelection: () => null,
+  });
+  vi.stubGlobal("window", {
+    location: { href: "t3code://app/?__uiTicket=trial#/env/second" },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    },
+    setInterval,
+    clearInterval,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    desktopUiUpdates: { check: async () => target, activate },
+  });
+  const { desktopUiReceipts, refreshIdle, takeCheckpoint } = await import("./desktopUiRefresh");
+  const { watchDesktopUi } = await import("./desktopUiOffer");
+  const { pendingDraftWork } = await import("./components/chat/pendingDraftWork");
+  const { useComposerDraftStore } = await import("./composerDraftStore");
+  const ref = scopeThreadRef(EnvironmentId.make("env"), ThreadId.make("second"));
+  desktopUiReceipts.observeThread(scopedThreadKey(ref), null);
+  expect(refreshIdle()).toBe(false);
+  pendingDraftWork.begin("another");
+  const dispose = watchDesktopUi(false);
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(activate).not.toHaveBeenCalled();
+  useComposerDraftStore.getState().setPrompt(ref, "offline edit");
+  pendingDraftWork.end("another");
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(activate).toHaveBeenCalledExactlyOnceWith(target);
+  const fallback = takeCheckpoint(
+    window.sessionStorage,
+    new URL("t3code://app/?__uiTicket=fallback#/env/second"),
+  );
+  expect(fallback?.drafts).toContain("offline edit");
+  dispose();
 });
