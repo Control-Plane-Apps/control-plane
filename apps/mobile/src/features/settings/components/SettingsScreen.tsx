@@ -46,8 +46,8 @@ export function SettingsScreen(
 }
 
 /**
- * The shared PhoneTopBand for a Settings sheet page: the page color stays solid to the middle of
- * the header buttons and fades out 16pt below them, so rows scroll away behind the buttons with no
+ * The shared PhoneTopBand for a Settings sheet page: the page color stays opaque behind the
+ * header buttons and eases out just below them, so rows scroll away behind the buttons with no
  * divider. The sheet starts below the status bar, so its top inset is zeroed here. Place it after
  * the page's scroll view.
  */

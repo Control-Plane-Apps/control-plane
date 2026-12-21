@@ -1,6 +1,6 @@
-import { StackActions, useFocusEffect } from "@react-navigation/native";
-import { useCallback } from "react";
-import { Pressable, View } from "react-native";
+import { NavigationContext, StackActions, useFocusEffect } from "@react-navigation/native";
+import { use, useCallback, useLayoutEffect } from "react";
+import { Platform, Pressable, View } from "react-native";
 import Animated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -12,10 +12,16 @@ import Animated, {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { cn } from "../../lib/cn";
+import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
+import {
+  nativeHeaderScrollEdgeEffects,
+  PHONE_TOP_BAND_SCROLL_EDGE_EFFECTS,
+} from "../../native/scrollEdgeEffects";
 import { AssistantMark } from "../assistant/AssistantMark";
 import { useOpenAssistant } from "../assistant/useAssistantEntry";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
+import { phoneTopBandLayout } from "./phoneTopBand.logic";
 import {
   PHONE_TAB_GAP,
   PHONE_TAB_PILL_SPRING,
@@ -46,6 +52,10 @@ export const PHONE_TAB_BAR_PILL_GAP = 14;
 
 /** Height of the fade above the solid page color behind the tabs and under the header. */
 const BAND_FADE = 40;
+const DEFAULT_HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(
+  Platform.OS,
+  Platform.Version,
+);
 
 /** Space the tab bar takes from the bottom of the screen, including the safe area. */
 export function usePhoneTabBarInset(): number {
@@ -238,9 +248,10 @@ export function PhoneBottomBand(props: {
 
 /**
  * The one top band on every tab screen (Assistant, Main screen, Tasks, Settings): page color
- * solid to the middle of the header's round buttons, gone 16pt below them, no line.
- * `headerHeight` includes the status bar, as the navigator reports it; pages with their own
- * header pass its bottom edge.
+ * opaque over the status bar and behind the header, easing out with no seam and gone 24pt below
+ * the round buttons, no line. `headerHeight` includes the status bar, as the navigator reports
+ * it; pages with their own header pass its bottom edge. While it is mounted it also turns off
+ * the screen's native top scroll-edge effect, so content is never blurred twice under it.
  */
 export function PhoneTopBand(props: {
   readonly headerHeight: number;
@@ -249,22 +260,27 @@ export function PhoneTopBand(props: {
 }) {
   const sheet = props.surface === "settings-page";
   const insets = useSafeAreaInsets();
+  const themeVariables = useUniwindTheme();
+  const navigation = use(NavigationContext);
+  useLayoutEffect(() => {
+    if (!NATIVE_LIQUID_GLASS_SUPPORTED || navigation === undefined) return;
+    navigation.setOptions({ scrollEdgeEffects: PHONE_TOP_BAND_SCROLL_EDGE_EFFECTS });
+    return () => navigation.setOptions({ scrollEdgeEffects: DEFAULT_HEADER_SCROLL_EDGE_EFFECTS });
+  }, [navigation]);
   // Only a transparent glass header lets content run under it. An opaque native header already
   // covers the top, and the band would cover the first rows below it.
   if (!NATIVE_LIQUID_GLASS_SUPPORTED) return null;
-  const bar = Math.max(props.headerHeight - insets.top, PHONE_TAB_BAR_HEIGHT);
-  const buttonMiddle = insets.top + bar / 2;
-  const fadeEnd = buttonMiddle + PHONE_TAB_BAR_HEIGHT / 2 + 16;
+  const band = phoneTopBandLayout({
+    safeTop: insets.top,
+    headerHeight: props.headerHeight,
+    buttonHeight: PHONE_TAB_BAR_HEIGHT,
+    color: themeVariables[sheet ? "--color-settings-page" : "--color-screen"],
+  });
   return (
-    <View pointerEvents="none" className="absolute inset-x-0 top-0" style={{ height: fadeEnd }}>
-      <View className={sheet ? "bg-settings-page" : "bg-screen"} style={{ height: buttonMiddle }} />
-      <View
-        className={
-          sheet
-            ? "flex-1 bg-linear-to-b from-settings-page to-settings-page/0"
-            : "flex-1 bg-linear-to-b from-screen to-screen/0"
-        }
-      />
-    </View>
+    <View
+      pointerEvents="none"
+      className="absolute inset-x-0 top-0"
+      style={{ height: band.height, experimental_backgroundImage: band.backgroundImage }}
+    />
   );
 }
