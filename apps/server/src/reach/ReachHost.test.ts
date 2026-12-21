@@ -440,6 +440,7 @@ describe("ReachHost", () => {
           commandId: cid(),
           projectId: ACME,
           actor: "status-model",
+          expectedRevision: AT,
           createdAt: AT,
           change: {
             kind: "upsert",
@@ -529,7 +530,16 @@ describe("ReachHost", () => {
         for (const op of ["status.set", "status.setNonDecision"] as const) {
           const create = yield* call(
             op,
-            { projectId: ACME, note: false, input: { ...question, kind: "decide" } },
+            {
+              projectId: ACME,
+              note: false,
+              input: {
+                ...question,
+                kind: "decide",
+                actor: "status-model",
+                actorThreadId: ACME_COORD,
+              },
+            },
             Schema.Unknown,
           );
           expect(create).toMatchObject({
@@ -570,6 +580,73 @@ describe("ReachHost", () => {
         expect(String(collision)).toContain("owning Project");
       }),
     ),
+  );
+
+  it.effect(
+    "submits a subset once over a verified link and refuses stale or conflicting answers",
+    () =>
+      run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(AT));
+          yield* dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            createdAt: AT,
+            change: {
+              kind: "upsert",
+              id: "ship",
+              title: "Ship",
+              summary: "Waiting",
+              questions: ["First?", "Second?", "Third?"].map((question) => ({
+                question,
+                recommendation: "Yes",
+                answer: "Yes",
+              })),
+            },
+          });
+          const read = Effect.gen(function* () {
+            const project = Option.getOrThrow(
+              yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+            );
+            return project.assistant!.statuses![0]!;
+          });
+          const row = yield* read;
+          const answers = row
+            .questions!.slice(0, 2)
+            .map(({ openedAt }) => ({ openedAt, response: "Yes" }));
+          const target = { environmentId: SELF, projectId: ACME, statusId: "ship" };
+          const submit = (items: typeof answers) =>
+            call(
+              "status.submit",
+              { ...target, coordinatorThreadId: ACME_COORD, answers: items },
+              AssistantNeedsYouReplyResult,
+            );
+          expect((yield* submit(answers)).ok).toBe(true);
+          expect((yield* submit([...answers].reverse())).ok).toBe(true);
+          expect((yield* submit([{ ...answers[0]!, response: "No" }])).ok).toBe(false);
+          expect(
+            (yield* submit([{ openedAt: "2000-01-01T00:00:00.000Z", response: "No" }])).ok,
+          ).toBe(false);
+          const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+            threadId: ACME_COORD,
+          });
+          expect(messages).toHaveLength(1);
+          expect(messages[0]?.text).toContain("First?\nYes\n\nSecond?\nYes");
+          const partial = yield* read;
+          expect(partial.decision?.question).toBe("Third?");
+          const move = (updatedAt: string) =>
+            call("status.move", { ...target, updatedAt, nextDeploy: true }, Schema.Unknown);
+          expect((yield* move(row.updatedAt)).ok).toBe(false);
+          expect((yield* move(partial.updatedAt)).ok).toBe(true);
+          expect((yield* read).nextDeploy).toBe(true);
+          expect(yield* call("status.history", target, Schema.Unknown)).toMatchObject({
+            ok: true,
+            value: { updates: [{ text: "Waiting" }] },
+          });
+        }),
+      ),
   );
 
   it.effect("refuses a remote Status write whose actor does not match", () =>

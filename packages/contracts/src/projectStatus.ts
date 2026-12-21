@@ -107,6 +107,11 @@ export type ProjectStatusUpdate = typeof ProjectStatusUpdate.Type;
  * deadline restamps it, which drops the user's opt-in and owes a fresh
  * deadline handling.
  */
+export const StatusResponse = Schema.Struct({
+  openedAt: IsoDateTime,
+  response: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+});
+
 export const ProjectStatusDecision = Schema.Struct({
   rank: Schema.optionalKey(ProjectStatusRank),
   response: Schema.optionalKey(TrimmedNonEmptyString),

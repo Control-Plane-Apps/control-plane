@@ -2424,6 +2424,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       const statusReplies = yield* statusReplyEvents(readModel, {
+        ...(command.statusAnswers ? { answers: command.statusAnswers } : {}),
         messageId: command.message.messageId,
         threadId: command.threadId,
         text: command.message.text,

@@ -8,6 +8,13 @@ import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
   AssistantNeedsYouReplyInput,
+  StatusHistoryInput,
+  StatusHistoryResult,
+  StatusSubmitInput,
+  StatusMoveInput,
+  StatusMoveResult,
+  StatusUpdatingInput,
+  StatusUpdatingResult,
   AssistantStatusActionInput,
   AssistantStatusActionResult,
   AssistantNeedsYouReplyResult,
@@ -448,6 +455,10 @@ export const WS_METHODS = {
   serverAssistantEnsure: "server.assistantEnsure",
   serverAssistantHome: "server.assistantHome",
   serverAssistantNeedsYou: "server.assistantNeedsYou",
+  serverStatusHistory: "server.statusHistory",
+  serverStatusMove: "server.statusMove",
+  serverStatusSubmit: "server.statusSubmit",
+  subscribeStatusUpdating: "subscribeStatusUpdating",
   serverAssistantStatusAction: "server.assistantStatusAction",
   serverAssistantNeedsYouReply: "server.assistantNeedsYouReply",
   serverReportClientActivity: "server.reportClientActivity",
@@ -785,6 +796,27 @@ const WsServerAssistantNeedsYouRpc = Rpc.make(WS_METHODS.serverAssistantNeedsYou
   payload: Schema.Struct({}),
   success: AssistantNeedsYouResult,
   error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusHistoryRpc = Rpc.make(WS_METHODS.serverStatusHistory, {
+  payload: StatusHistoryInput,
+  success: StatusHistoryResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusMoveRpc = Rpc.make(WS_METHODS.serverStatusMove, {
+  payload: StatusMoveInput,
+  success: StatusMoveResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusSubmitRpc = Rpc.make(WS_METHODS.serverStatusSubmit, {
+  payload: StatusSubmitInput,
+  success: AssistantNeedsYouReplyResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusUpdatingRpc = Rpc.make(WS_METHODS.subscribeStatusUpdating, {
+  payload: StatusUpdatingInput,
+  success: StatusUpdatingResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+  stream: true,
 });
 const WsServerAssistantStatusActionRpc = Rpc.make(WS_METHODS.serverAssistantStatusAction, {
   payload: AssistantStatusActionInput,
@@ -1620,6 +1652,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerAssistantHomeRpc,
   WsServerAssistantNeedsYouRpc,
   WsServerAssistantNeedsYouReplyRpc,
+  WsStatusHistoryRpc,
+  WsStatusMoveRpc,
+  WsStatusSubmitRpc,
+  WsStatusUpdatingRpc,
   WsServerAssistantStatusActionRpc,
   WsServerReportClientActivityRpc,
   WsServerReportHostPowerStateRpc,

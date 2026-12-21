@@ -114,6 +114,7 @@ it.effect("rejects indirect decision changes and untrusted model writes", () =>
       commandId,
       projectId,
       actor: "status-model",
+      expectedRevision: null,
       createdAt: now,
     } as const;
     const blocked: ProjectStatusChange[] = [
@@ -172,3 +173,51 @@ it("forgets live indicators on restart and ignores stale completions", () => {
   current();
   expect(live.has(projectId, row.id)).toBe(false);
 });
+
+it("keeps question versions on reorder and changes only the edited version", () => {
+  const original = create();
+  const result = applyStatusUpsert({
+    readModel: model([original]),
+    projectId,
+    statuses: [original],
+    now,
+    change: { ...row, questions: [questions[2], { ...questions[1], answer: "Go" }, questions[0]] },
+  });
+  if (typeof result === "string") throw new Error(result);
+  expect(result.questions?.[0]?.openedAt).toBe(original.questions?.[2]?.openedAt);
+  expect(result.questions?.[2]?.openedAt).toBe(original.questions?.[0]?.openedAt);
+  expect(original.questions?.map((q) => q.openedAt)).not.toContain(result.questions?.[1]?.openedAt);
+});
+
+it.effect(
+  "refuses anonymous and stale writes and preserves answered versions after work resumes",
+  () =>
+    Effect.gen(function* () {
+      const original = create();
+      const answered = original.questions!.map((question) => ({
+        ...question,
+        answeredAt: now,
+        response: "Yes",
+      }));
+      const status = { ...original, decision: answered[0]!, questions: answered };
+      const command = {
+        type: "project.status.set",
+        commandId,
+        projectId,
+        createdAt: now,
+        change: { ...row, statusKind: "in-progress" },
+      } as const;
+      yield* Effect.flip(decideStatusSet(model([]), command));
+      const write = {
+        ...command,
+        actor: "status-model",
+        expectedRevision: status.updatedAt,
+      } as const;
+      yield* Effect.flip(
+        decideStatusSet(model([{ ...status, updatedAt: "2026-12-22T00:00:00.000Z" }]), write),
+      );
+      expect(yield* decideStatusSet(model([status]), write)).toMatchObject({
+        payload: { status: { kind: "in-progress", questions: answered } },
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

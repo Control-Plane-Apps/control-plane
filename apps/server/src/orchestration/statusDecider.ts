@@ -291,6 +291,9 @@ export function applyStatusUpsert(input: {
   }
   if (
     nextDeploy &&
+    (change.nextDeploy !== undefined ||
+      change.outcomes?.some((item, i) => item.label !== stored?.outcomes?.[i]?.label) ||
+      (change.outcomes && change.outcomes.length !== stored?.outcomes?.length)) &&
     outcomes &&
     (outcomes.at(-2)?.label !== "Tested" || outcomes.at(-1)?.label !== "In the build")
   )
@@ -318,12 +321,17 @@ export function applyStatusUpsert(input: {
   let questions = stored?.questions;
   if (change.questions) {
     const { questions: incoming, ...single } = change;
-    if (!incoming.length || hasDecisionFields(single) || change.clearDecision)
+    if (
+      !incoming.length ||
+      incoming.length > 50 ||
+      hasDecisionFields(single) ||
+      change.clearDecision
+    )
       return "Send a nonempty question list without single decision fields.";
     const prior = questions ?? (stored?.decision ? [stored.decision] : []);
     let version = prior.reduce<string | undefined>(
       (v, q) => (!v || q.openedAt > v ? q.openedAt : v),
-      undefined,
+      stored?.updatedAt,
     );
     const batch: ProjectStatusDecision[] = [];
     for (const item of incoming) {
@@ -351,6 +359,11 @@ export function applyStatusUpsert(input: {
     }
     questions = batch;
   } else if (change.clearDecision || (explicit && explicit !== "decide")) {
+    questions = change.clearDecision
+      ? undefined
+      : (questions ?? (stored?.decision ? [stored.decision] : [])).filter((q) => q.answeredAt);
+    if (!questions?.length) questions = undefined;
+  } else if (questions && !stored?.decision && hasDecisionFields(change)) {
     questions = undefined;
   } else if (questions && hasDecisionFields(change) && !change.confirmAnswer) {
     return "Edit the question list together.";
@@ -453,7 +466,7 @@ export function applyStatusUpsert(input: {
     ...(detail !== undefined ? { detail } : {}),
     ...(agents !== undefined ? { agents } : {}),
     ...(decision !== undefined ? { decision } : {}),
-    updatedAt: now,
+    updatedAt: nextStatusVersion(stored?.updatedAt, now),
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
   if (
@@ -582,9 +595,9 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   if (!owner) {
     // Check the current row before removal or a change of kind can discard it.
     if (
-      stored?.questions?.length ||
-      stored?.decision !== undefined ||
-      stored?.kind === "decide" ||
+      stored?.questions?.some((question) => !question.answeredAt) ||
+      (stored?.decision !== undefined && (!model || !stored.decision.answeredAt)) ||
+      (stored?.kind === "decide" && (!model || !stored.decision?.answeredAt)) ||
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
@@ -600,6 +613,8 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       actor === undefined &&
       project.assistant.scope !== "global";
     if (model) {
+      if (command.expectedRevision !== (stored?.updatedAt ?? null))
+        return yield* invariant(command.type, "The workstream changed during this update.");
       const allowed = new Set([
         "kind",
         "id",
@@ -875,7 +890,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
     if (input.hold) return { ...unheld, heldAt: input.createdAt, answerMessageId: input.messageId };
     return {
       ...unheld,
-      ...(status.questions && body.trim() ? { response: body.trim() } : {}),
+      ...((status.questions || input.answers) && body.trim() ? { response: body.trim() } : {}),
       answeredAt: input.createdAt,
       answerMessageId: input.messageId,
       ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
@@ -887,17 +902,17 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   };
   let updated: ProjectStatus;
   if (input.answers) {
+    const versions = status.questions ?? [decision];
     const answers = new Map(input.answers.map((a) => [a.openedAt, a.response.trim()]));
     if (
-      !status.questions ||
+      project.assistant?.retiredAt != null ||
       !reply.statusId ||
       input.hold ||
       !answers.size ||
       answers.size !== input.answers.length ||
       input.answers.some(
         (a) =>
-          !a.response.trim() ||
-          !status.questions?.some((q) => q.openedAt === a.openedAt && !q.answeredAt),
+          !a.response.trim() || !versions.some((q) => q.openedAt === a.openedAt && !q.answeredAt),
       )
     ) {
       return yield* invariant(
@@ -905,7 +920,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
         "Review the current questions before answering.",
       );
     }
-    const questions = status.questions.map((q) => {
+    const questions = versions.map((q) => {
       const body = answers.get(q.openedAt);
       return body ? answer(q, body) : q;
     });
@@ -926,7 +941,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       payload: {
         projectId: project.id,
         statusId: status.id,
-        status: updated,
+        status: { ...updated, updatedAt: nextStatusVersion(status.updatedAt, input.createdAt) },
       },
     },
   ];
@@ -989,6 +1004,15 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     status.scheduleId !== undefined
   ) {
     return yield* invariant(command.type, "This workstream is no longer available.");
+  }
+  if (command.action === "next-deploy" || command.action === "everything-else") {
+    if (status.updatedAt !== command.version || marker.retiredAt != null)
+      return yield* invariant(command.type, "Refresh the workstream before moving it.");
+    return yield* statusEvent(command, status.id, {
+      ...status,
+      nextDeploy: command.action === "next-deploy",
+      updatedAt: nextStatusVersion(status.updatedAt, command.createdAt),
+    });
   }
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
