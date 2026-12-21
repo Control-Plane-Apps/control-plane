@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { AgentAdmission } from "../agentMachines/admission.ts";
@@ -42,6 +43,8 @@ import { Reach, unlinkedReach } from "../reach/Reach.ts";
 import { orchestrationHttpApiLayer } from "./http.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 class PeerApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.orchestration) {}
 
@@ -152,7 +155,7 @@ it.effect(
                 new Request("http://localhost/api/orchestration/" + route, {
                   method: "POST",
                   headers: { "content-type": "application/json" },
-                  body: JSON.stringify(payload),
+                  body: encodeJson(payload),
                 }),
               )
             ).status,

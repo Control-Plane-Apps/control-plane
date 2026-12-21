@@ -32,6 +32,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import { encodeScanCache, type ScanCache } from "./usageScanCache.ts";
 import * as UsageService from "./UsageService.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 function claudeLine(id: number, outputTokens: number, model = "claude-fable-5"): string {
@@ -829,7 +831,7 @@ describe("UsageService", () => {
             ],
           ]);
           yield* Effect.promise(() =>
-            NodeFSP.writeFile(legacyPath, JSON.stringify(encodeScanCache(legacyCache)), "utf8"),
+            NodeFSP.writeFile(legacyPath, encodeJson(encodeScanCache(legacyCache)), "utf8"),
           );
 
           const service = yield* UsageService.make;

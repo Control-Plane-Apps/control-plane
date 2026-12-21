@@ -1,5 +1,5 @@
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
-import * as NodePath from "node:path";
+import * as Path from "effect/Path";
 import * as NodeCrypto from "node:crypto";
 import {
   HostProcessEnvironment,
@@ -1921,7 +1921,9 @@ describe("AgentMachines.placementInputs", () => {
 
   const seedAndSyncPlan = Effect.gen(function* () {
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    const db = new ClaudePlanChoiceStore(NodePath.join(stateDir, "claude-plan-choices.sqlite"));
+    const db = new ClaudePlanChoiceStore(
+      (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite"),
+    );
     try {
       db.set("env-home", "claudeAgent", "projects", 0, "work", "1".repeat(64));
       yield* syncPlan;

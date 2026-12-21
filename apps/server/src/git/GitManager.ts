@@ -141,6 +141,9 @@ const MAX_PROGRESS_TEXT_LENGTH = 500;
 const SHORT_SHA_LENGTH = 7;
 const TOAST_DESCRIPTION_MAX = 72;
 const STATUS_RESULT_CACHE_TTL = Duration.seconds(1);
+const encodeBranchPullRequestKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String, Schema.Number])),
+);
 const STATUS_RESULT_CACHE_CAPACITY = 2_048;
 // Matches the automatic settlement sweep cadence so every background sweep
 // reads fresh branch state: an external merge settles within about a minute
@@ -2318,7 +2321,7 @@ export const make = Effect.gen(function* () {
     "branchPullRequest.shared",
   )(function* ({ cwd, branch }, options) {
     const cacheCwd = yield* normalizeStatusCacheKey(cwd);
-    const key = JSON.stringify([cacheCwd, branch, prLookupEpoch(cacheCwd)]);
+    const key = encodeBranchPullRequestKey([cacheCwd, branch, prLookupEpoch(cacheCwd)]);
     if (!options?.refresh) return yield* Cache.get(branchPullRequestMemo, key);
     yield* Cache.invalidate(branchPullRequestMemo, key);
     return yield* branchPullRequestUncached({ cwd, branch }, options);
