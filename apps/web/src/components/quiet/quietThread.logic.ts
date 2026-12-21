@@ -144,7 +144,7 @@ export function quietTimeline(
       createdAt: state.updatedAt,
       turnId: null,
       tone: "tool",
-      label: quietLine({ ...state, items: [], decisions: [] })?.text ?? "Coordinating work",
+      label: "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents"),
       quietReceipt: { entries: [], active: true },
     });
   inline.push(...quietUpdates(state));
