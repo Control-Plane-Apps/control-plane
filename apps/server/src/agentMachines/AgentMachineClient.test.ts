@@ -654,7 +654,7 @@ describe("dispatchPeerCommand", () => {
     }).pipe(Effect.provide(peer.layer));
   });
 
-  it.effect("admits an automatic create, or falls back to a plain create on an older peer", () => {
+  it.effect("launches a create with its first turn, or sends both plainly to an older peer", () => {
     const create = {
       type: "thread.create",
       commandId: CommandId.make("cp-agent-create:coordinator:2"),
@@ -668,61 +668,56 @@ describe("dispatchPeerCommand", () => {
       worktreePath: null,
       createdAt: "2026-09-29T12:00:00.000Z",
     } satisfies PeerCommand;
-    const ADMITTED = BASE_URL + "/api/orchestration/admitted-agent-create";
+    const turn = {
+      type: "thread.turn.start",
+      threadId: create.threadId,
+      commandId: CommandId.make("cp-agent-message:coordinator:2"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:coordinator:2"),
+        role: "user",
+        text: "start",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    const LAUNCH = BASE_URL + "/api/orchestration/admitted-agent-launch";
+    const launch = (layer: Layer.Layer<HttpClient.HttpClient>) =>
+      dispatchPeerCommand(BASE_URL, "token", turn, undefined, undefined, create).pipe(
+        Effect.provide(layer),
+      );
+    const refusal = (commandId: string) => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId: create.threadId,
+        detail: "Not enough memory",
+      },
+    });
     return Effect.gen(function* () {
-      // A matched refusal proves nothing was created.
-      const refusing = fakePeer(() => ({
-        status: 409,
-        body: {
-          _tag: "EnvironmentCapacityDeferredError",
-          commandId: create.commandId,
-          threadId: create.threadId,
-          detail: "Not enough memory",
-        },
-      }));
-      const refused = yield* Effect.flip(
-        dispatchPeerCommand(BASE_URL, "token", create, undefined, undefined, true).pipe(
-          Effect.provide(refusing.layer),
-        ),
-      );
-      expect([refused.kind, refused.code, refused.detail]).toEqual([
-        "deferred",
-        CREATE_REFUSED,
-        "Not enough memory",
-      ]);
-      expect(refusing.requests.map((r) => r.url)).toEqual([ADMITTED]);
-
-      // A refusal naming another command is not proof.
-      const mismatched = fakePeer(() => ({
-        status: 409,
-        body: {
-          _tag: "EnvironmentCapacityDeferredError",
-          commandId: "other",
-          threadId: create.threadId,
-          detail: "x",
-        },
-      }));
-      const unclear = yield* Effect.flip(
-        dispatchPeerCommand(BASE_URL, "token", create, undefined, undefined, true).pipe(
-          Effect.provide(mismatched.layer),
-        ),
-      );
-      expect([unclear.kind, unclear.code]).toEqual(["unreachable", undefined]);
-
-      // An older peer answers 404 on the new route: send the ordinary create once.
+      // One request carries both commands.
+      const ok = fakePeer(() => ({ status: 200, body: { sequence: 2 } }));
+      yield* launch(ok.layer);
+      expect(ok.requests.map((r) => r.url)).toEqual([LAUNCH]);
+      expect(decodeJson(ok.requests[0]!.body ?? "null")).toEqual({ create, turn });
+      // A refusal naming the create proves nothing was created.
+      const refused = yield* Effect.flip(launch(fakePeer(() => refusal(create.commandId)).layer));
+      expect([refused.kind, refused.code]).toEqual(["deferred", CREATE_REFUSED]);
+      // A refusal naming anything else is not that proof.
+      const other = yield* Effect.flip(launch(fakePeer(() => refusal("other")).layer));
+      expect([other.kind, other.code]).toEqual(["unreachable", undefined]);
+      // An older peer answers 404: the plain create, then the first turn, once each.
       const older = fakePeer((request) =>
-        request.url === ADMITTED
-          ? { status: 404, body: {} }
-          : { status: 200, body: { sequence: 3 } },
+        request.url === LAUNCH ? { status: 404, body: {} } : { status: 200, body: { sequence: 3 } },
       );
-      yield* dispatchPeerCommand(BASE_URL, "token", create, undefined, undefined, true).pipe(
-        Effect.provide(older.layer),
-      );
+      yield* launch(older.layer);
       expect(older.requests.map((r) => r.url)).toEqual([
-        ADMITTED,
+        LAUNCH,
         BASE_URL + "/api/orchestration/dispatch",
+        BASE_URL + "/api/orchestration/agent-start",
       ]);
-      expect(decodeJson(older.requests[1]!.body ?? "null")).toEqual(create);
     });
   });
 

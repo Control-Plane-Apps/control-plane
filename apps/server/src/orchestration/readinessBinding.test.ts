@@ -11,7 +11,9 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessHomeDirectory } from "@t3tools/shared/hostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -52,6 +54,7 @@ const makePeer = (
   options: {
     readonly admit?: () => { reason: string } | { offer: never } | null;
     readonly existing?: ReadonlySet<string>;
+    readonly beforeCommit?: (command: { readonly type: string }) => Effect.Effect<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -66,6 +69,8 @@ const makePeer = (
     const homes = new Set(["home-a"]);
     const commands: unknown[] = [];
     const inspections: unknown[] = [];
+    const options_beforeCommit = (command: { readonly type: string }) =>
+      options.beforeCommit?.(command) ?? Effect.void;
     const provider: ServerProvider = {
       instanceId: ProviderInstanceId.make("codex"),
       driver: ProviderDriverKind.make("codex"),
@@ -99,10 +104,14 @@ const makePeer = (
       Layer.provide(
         Layer.mock(OrchestrationEngineService)({
           dispatch: (command, options) =>
-            Effect.sync(() => {
-              commands.push({ command, options });
-              return { sequence: commands.length };
-            }),
+            options_beforeCommit(command).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  commands.push({ command, options });
+                  return { sequence: commands.length };
+                }),
+              ),
+            ),
         }),
       ),
       Layer.provide(Layer.mock(ProjectCloneTracker)({ get: () => Effect.succeed(null) })),
@@ -375,18 +384,23 @@ it.effect("checks live capacity on every readiness probe without passing the est
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("refuses an admitted create before dispatch and replays a create that exists", () =>
+it.effect("launches a create and its first turn on one check, serialized per machine", () =>
   Effect.gen(function* () {
     let refusal: string | null = "Not enough memory on Office-1";
     const existing = new Set<string>();
+    let blockFirst: Deferred.Deferred<void> | null = null;
     const { web, linked, commands, inspections, setPrincipal } = yield* makePeer({
       admit: () => (refusal === null ? ({ offer: {} } as never) : { reason: refusal }),
       existing,
+      beforeCommit: (command) =>
+        command.type === "thread.turn.start" && blockFirst
+          ? Deferred.await(blockFirst)
+          : Effect.void,
     });
     const post = (payload: unknown) =>
       Effect.promise(async () => {
         const response = await web.handler(
-          new Request("http://localhost/api/orchestration/admitted-agent-create", {
+          new Request("http://localhost/api/orchestration/admitted-agent-launch", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: encodeJson(payload),
@@ -394,47 +408,100 @@ it.effect("refuses an admitted create before dispatch and replays a create that 
         );
         return { status: response.status, body: (await response.json()) as unknown };
       });
-    const create = {
-      type: "thread.create",
-      commandId: "cp-agent-create:caller:admitted",
-      threadId: "admitted",
-      projectId: peerProject.id,
-      title: "test",
-      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-      runtimeMode: "approval-required",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdAt: "2026-12-18T03:40:46.423Z",
+    const launchFor = (id: string) => {
+      const create = {
+        type: "thread.create",
+        commandId: `cp-agent-create:caller:${id}`,
+        threadId: id,
+        projectId: peerProject.id,
+        title: "test",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: "2026-12-18T03:40:46.423Z",
+      };
+      const turn = {
+        type: "thread.turn.start",
+        commandId: `cp-agent-start:caller:${id}`,
+        threadId: id,
+        message: {
+          messageId: `cp-agent-message:caller:${id}`,
+          role: "user",
+          text: "test",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: create.createdAt,
+      };
+      return { create, turn };
     };
-    // A refusal answers with the command's ids and commits nothing.
-    const refused = yield* post(create);
-    expect(refused).toMatchObject({
+    const first = launchFor("one");
+    // A refusal answers with the create's ids and commits nothing.
+    expect(yield* post(first)).toMatchObject({
       status: 409,
       body: {
         _tag: "EnvironmentCapacityDeferredError",
-        commandId: create.commandId,
-        threadId: create.threadId,
+        commandId: first.create.commandId,
+        threadId: first.create.threadId,
         detail: refusal,
       },
     });
     expect(commands).toHaveLength(0);
     expect(inspections).toHaveLength(1);
-    // Room again: the same create is admitted with the linked creation time.
+
+    // Room again: one check, then the create and the first turn, which the
+    // engine starts on that same reading.
     refusal = null;
-    expect((yield* post(create)).status).toBe(200);
-    expect(commands[0]).toMatchObject({ command: { createdAt: create.createdAt } });
-    // A retry after the thread exists replays without a new capacity check.
-    existing.add(create.threadId);
-    refusal = "Not enough memory on Office-1";
-    expect((yield* post(create)).status).toBe(200);
+    expect((yield* post(first)).status).toBe(200);
     expect(inspections).toHaveLength(2);
-    expect(commands).toHaveLength(2);
-    // Only a linked home's agent create may use the route.
+    expect(commands).toEqual([
+      expect.objectContaining({ command: expect.objectContaining({ type: "thread.create" }) }),
+      expect.objectContaining({
+        command: expect.objectContaining({ type: "thread.turn.start" }),
+        options: expect.objectContaining({ launchMeasured: true, linkedStartHomeId: "home-a" }),
+      }),
+    ]);
+
+    // A retry after the create landed replays it and leaves the first turn to
+    // the ordinary independent check.
+    existing.add(first.create.threadId);
+    expect((yield* post(first)).status).toBe(200);
+    expect(inspections).toHaveLength(2);
+    expect(commands.at(-1)).not.toHaveProperty("options.launchMeasured");
+
+    // Two homes at once: the second check reads only after the first launch committed.
+    blockFirst = yield* Deferred.make<void>();
+    const gate = blockFirst;
+    const a = yield* post(launchFor("two")).pipe(Effect.forkChild);
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    const b = yield* post(launchFor("three")).pipe(Effect.forkChild);
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(inspections).toHaveLength(3);
+    blockFirst = null;
+    yield* Deferred.succeed(gate, undefined);
+    expect((yield* Fiber.join(a)).status).toBe(200);
+    expect((yield* Fiber.join(b)).status).toBe(200);
+    expect(inspections).toHaveLength(4);
+    const order = commands
+      .slice(-4)
+      .map((entry) => (entry as { command: { threadId: string; type: string } }).command);
+    expect(order.map((c) => `${c.threadId}:${c.type}`)).toEqual([
+      "two:thread.create",
+      "two:thread.turn.start",
+      "three:thread.create",
+      "three:thread.turn.start",
+    ]);
+
+    // Only a linked home's agent create with its own first turn.
     setPrincipal({ ...linked, subject: "ordinary" });
-    expect((yield* post({ ...create, threadId: "other" })).status).toBe(400);
+    expect((yield* post(launchFor("four"))).status).toBe(400);
     setPrincipal(linked);
-    expect((yield* post({ ...create, commandId: "ordinary" })).status).toBe(400);
-    expect(commands).toHaveLength(2);
+    const mismatched = launchFor("five");
+    expect(
+      (yield* post({ ...mismatched, turn: { ...mismatched.turn, threadId: "other" } })).status,
+    ).toBe(400);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

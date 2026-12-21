@@ -15,7 +15,7 @@ export function linkedCreationTime(
   if (
     (endpoint !== "dispatch" &&
       endpoint !== "remoteManagerCreate" &&
-      endpoint !== "admittedAgentCreate") ||
+      endpoint !== "admittedAgentLaunch") ||
     command.type !== "thread.create" ||
     command.historyImport ||
     command.handoffHold ||

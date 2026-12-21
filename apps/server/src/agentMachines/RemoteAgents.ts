@@ -467,9 +467,9 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     estimate?: AgentWorkloadEstimate,
     manager?: RemoteManagerIdentity,
-    admitCreate?: boolean,
+    bundledCreate?: PeerCommand,
   ) =>
-    machines.dispatch(record.machineId, command, estimate, manager, admitCreate).pipe(
+    machines.dispatch(record.machineId, command, estimate, manager, bundledCreate).pipe(
       Effect.tapError((error) =>
         error.kind === "unauthorized" ? machines.markNeedsRelink(record.machineId) : Effect.void,
       ),
@@ -645,6 +645,8 @@ const make = Effect.gen(function* () {
       readonly noResult?: true;
       readonly baselineTurnId: string | null;
       readonly createdAt: string;
+      /** The thread's create, sent with this first turn under one peer launch check. */
+      readonly bundledCreate?: PeerCommand;
     },
   ) =>
     Effect.gen(function* () {
@@ -715,7 +717,7 @@ const make = Effect.gen(function* () {
           return yield* new RemoteAgentError({ detail: reason });
         }
       }
-      if (input.origin === "create") {
+      if (input.origin === "create" && !input.bundledCreate) {
         // An idempotent create receipt can outlive the original peer thread.
         const shell = yield* machines
           .shell(record.machineId, { fresh: true })
@@ -919,6 +921,8 @@ const make = Effect.gen(function* () {
         },
         record,
         input.origin === "create" ? record.estimate : undefined,
+        undefined,
+        input.origin === "create" ? input.bundledCreate : undefined,
       ).pipe(
         Effect.tapError((error) => {
           if (
@@ -1428,25 +1432,28 @@ const make = Effect.gen(function* () {
       // A reconciled backlog retry can only continue the observed shell.
       if (beforeFirstTurn && possiblyDispatched && !livePlacement(peerShell, record))
         return yield* placementChanged();
+      const createCommand = {
+        type: "thread.create",
+        commandId: CommandId.make(input.ids.createCommandId),
+        threadId: ThreadId.make(record.threadId),
+        projectId: ProjectId.make(record.peerProjectId),
+        title: record.title,
+        modelSelection,
+        runtimeMode: record.runtimeMode,
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: record.createdAt,
+      } satisfies PeerCommand;
+      // A first launch of an automatic worker sends its create with the first
+      // turn, so the peer takes one launch check for both and can refuse before
+      // creating anything. A retry may follow a create that landed, and a named
+      // or manager create keeps its own route.
+      const bundled = input.automatic === true && !possiblyDispatched && !record.manager;
       // A deferred first turn can already have a verified peer shell.
-      if (!possiblyDispatched || !livePlacement(peerShell, record)) {
-        // Only a first create of an automatic worker asks the peer to admit it:
-        // a retry may follow a create that landed.
-        const admitCreate = input.automatic === true && !possiblyDispatched && !record.manager;
+      if (!bundled && (!possiblyDispatched || !livePlacement(peerShell, record))) {
         yield* send(
-          {
-            type: "thread.create",
-            commandId: CommandId.make(input.ids.createCommandId),
-            threadId: ThreadId.make(record.threadId),
-            projectId: ProjectId.make(record.peerProjectId),
-            title: record.title,
-            modelSelection,
-            runtimeMode: record.runtimeMode,
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            createdAt: record.createdAt,
-          },
+          createCommand,
           record,
           undefined,
           record.manager && input.home.machineId
@@ -1456,48 +1463,35 @@ const make = Effect.gen(function* () {
                 creatorThreadId: ThreadId.make(record.creatorThreadId),
               }
             : undefined,
-          admitCreate,
         ).pipe(
-          Effect.catch((error) =>
-            admitCreate && error.createRefused
-              ? // Proven unsent on the peer: drop the reservation so the caller can
-                // place it elsewhere. A Stop or hold that arrived meanwhile wins.
-                Effect.gen(function* () {
-                  const current = yield* store
-                    .get(record.threadId)
-                    .pipe(Effect.mapError(storeFailed));
-                  if (Option.isNone(current) || !pending(current.value))
-                    return yield* placementChanged();
-                  yield* store.remove(record.threadId).pipe(Effect.mapError(storeFailed));
-                  return yield* new RemoteAgentError({
-                    detail: error.detail,
-                    stage: "create",
-                    createRefused: true,
-                  });
-                })
-              : // A lost response can follow a successful create. Keep the original placement.
-                Effect.fail(new RemoteAgentError({ detail: error.detail, stage: "start" })),
+          // A lost response can follow a successful create. Keep the original placement.
+          Effect.mapError(
+            (error) => new RemoteAgentError({ detail: error.detail, stage: "start" }),
           ),
         );
       }
-
-      const checkpoint = yield* machines
-        .workspace(record.machineId, record.peerProjectId, record.threadId)
-        .pipe(Effect.orElseSucceed(() => null));
-      yield* store
-        .update(record.threadId, (current) =>
-          !pending(current)
-            ? current
-            : {
-                ...current,
-                workspaceRoot: observedWorkspaceRoot(checkpoint),
-                workspacePosition: checkpoint?.position ?? checkpoint?.workspace ?? null,
-                workspaceCheckpoint: checkpoint?.workspace ?? null,
-              },
-        )
-        .pipe(Effect.mapError(storeFailed));
+      const observeWorkspace = (ready: (current: RemoteAgentRecord) => boolean) =>
+        Effect.gen(function* () {
+          const checkpoint = yield* machines
+            .workspace(record.machineId, record.peerProjectId, record.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          yield* store
+            .update(record.threadId, (current) =>
+              !ready(current)
+                ? current
+                : {
+                    ...current,
+                    workspaceRoot: observedWorkspaceRoot(checkpoint),
+                    workspacePosition: checkpoint?.position ?? checkpoint?.workspace ?? null,
+                    workspaceCheckpoint: checkpoint?.workspace ?? null,
+                  },
+            )
+            .pipe(Effect.mapError(storeFailed));
+        });
+      if (!bundled) yield* observeWorkspace(pending);
       const preamble = `You are running on ${record.machineLabel} for the Project "${input.home.project.title}", started by ${input.creator.title} on ${input.home.label}. This machine has its own copy of the Project folder: read its AGENTS.md here, and your changes stay on this machine.\n\n`;
       yield* startRequest(marked.value, {
+        ...(bundled ? { bundledCreate: createCommand } : {}),
         beforeFirstTurn,
         requireEmpty: !!beforeFirstTurn && possiblyDispatched,
         origin: "create",
@@ -1518,19 +1512,44 @@ const make = Effect.gen(function* () {
         baselineTurnId: null,
         createdAt: input.createdAt,
       }).pipe(
-        Effect.mapError(
-          (error) =>
-            new RemoteAgentError({
-              detail:
-                error.detail === "capacity controller unavailable"
-                  ? `${error.detail}. Thread ${record.threadId} was created but its first turn was deferred. Check that thread before retrying. Reuse the original clientRequestId if supplied.`
-                  : error.detail,
-              stage: "start",
-              ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
-              ...(error.firstTurnUnsent ? { firstTurnUnsent: true } : {}),
-            }),
+        Effect.catch((error) =>
+          bundled && error.createRefused
+            ? // Proven uncreated on the peer: drop the reservation so the caller can
+              // place it elsewhere. A Stop or hold that arrived meanwhile wins.
+              Effect.gen(function* () {
+                const current = yield* store
+                  .get(record.threadId)
+                  .pipe(Effect.mapError(storeFailed));
+                if (Option.isNone(current) || !pending(current.value))
+                  return yield* placementChanged();
+                yield* store.remove(record.threadId).pipe(Effect.mapError(storeFailed));
+                return yield* new RemoteAgentError({
+                  detail: error.detail,
+                  stage: "create",
+                  createRefused: true,
+                });
+              })
+            : Effect.fail(error),
+        ),
+        Effect.mapError((error) =>
+          error.createRefused
+            ? error
+            : new RemoteAgentError({
+                detail:
+                  error.detail === "capacity controller unavailable"
+                    ? `${error.detail}. Thread ${record.threadId} was created but its first turn was deferred. Check that thread before retrying. Reuse the original clientRequestId if supplied.`
+                    : error.detail,
+                stage: "start",
+                ...(error.capacityDeferred ? { capacityDeferred: error.capacityDeferred } : {}),
+                ...(error.firstTurnUnsent ? { firstTurnUnsent: true } : {}),
+              }),
         ),
       );
+      // The peer workspace exists only once the bundled create landed.
+      if (bundled)
+        yield* observeWorkspace(
+          (current) => samePlacement(current, record) && current.state === "open",
+        );
       const started = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );

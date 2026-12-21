@@ -120,6 +120,7 @@ interface CommandEnvelope {
   agentExecutionRole: "standing" | "manager" | "worker" | undefined;
   agentEstimate: AgentWorkloadEstimate | undefined;
   linkedStartHomeId: string | undefined;
+  launchMeasured: boolean;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
   canceledPushSequence: number | undefined;
@@ -535,18 +536,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               )
             : undefined;
         let heldAnswers: readonly string[] = [];
-        if (probe.type === "thread.turn.start" && !probe.message.source && !envelope.localAgentSender) {
+        if (
+          probe.type === "thread.turn.start" &&
+          !probe.message.source &&
+          !envelope.localAgentSender
+        ) {
           const target = commandReadModelStore.getThread(probe.threadId);
           const board = target && commandReadModelStore.getProject(target.projectId)?.assistant;
-          if (board && !board.scope && board.coordinatorThreadId === probe.threadId && !board.archivedAt && !board.retiredAt) {
+          if (
+            board &&
+            !board.scope &&
+            board.coordinatorThreadId === probe.threadId &&
+            !board.archivedAt &&
+            !board.retiredAt
+          ) {
             const candidates = correctedAnswers(probe.message.text, board.statuses ?? []);
             if (candidates.length) {
               const pending = yield* pendingStatusAnswers(sql, probe.threadId, candidates).pipe(
-                Effect.mapError((cause) => new OrchestrationCommandInvariantError({
-                  commandType: probe.type,
-                  detail: "Could not verify pending decision deliveries.",
-                  cause,
-                })),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationCommandInvariantError({
+                      commandType: probe.type,
+                      detail: "Could not verify pending decision deliveries.",
+                      cause,
+                    }),
+                ),
               );
               heldAnswers = pending.map((row) => row.id);
             }
@@ -648,7 +662,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               );
               if (destination && (!destination.agent || destination.active)) continue;
             }
-            launchDecisions.set(thread.id, yield* admission.launch(thread.id));
+            launchDecisions.set(
+              thread.id,
+              yield* admission.launch(thread.id, envelope.launchMeasured && firstAgentTurn),
+            );
             break;
           }
         }
@@ -1418,6 +1435,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         agentExecutionRole: options?.agentExecutionRole,
         agentEstimate: options?.agentEstimate,
         linkedStartHomeId: options?.linkedStartHomeId,
+        launchMeasured: options?.launchMeasured === true,
         origin: options?.origin,
         additionalAgentResults: options?.additionalAgentResults ?? [],
         canceledPushSequence: options?.canceledPushSequence,

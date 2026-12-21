@@ -38,7 +38,10 @@ import {
   RemoteAgents,
   RemoteAgentsLive,
 } from "../../../agentMachines/RemoteAgents.ts";
-import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
+import {
+  RemoteAgentStore,
+  type RemoteAgentStoreShape,
+} from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
   TEST_NOW,
@@ -159,7 +162,9 @@ interface HarnessInput {
    * The destination's answer to an admitted create: a refusal reason, "lost" for
    * an unknown outcome, or undefined to create. Older peers never see the flag.
    */
-  readonly admitCreate?: (machineId: string) => string | "lost" | undefined;
+  readonly admitCreate?: (
+    machineId: string,
+  ) => string | "lost" | undefined | Effect.Effect<string | undefined>;
 }
 
 const LIFECYCLE_REFUSAL =
@@ -201,17 +206,48 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           yield* Deferred.succeed(blocked, undefined);
         return snapshot;
       }),
-    dispatch: (machine, command, estimate, _manager, admit) => {
-      if (command.type === "thread.create") {
-        creates.push({ machineId: machine, admit: admit === true });
-        const answer = admit ? input.admitCreate?.(machine) : undefined;
+    dispatch: (machine, command, estimate, manager, bundledCreate) => {
+      if (command.type === "thread.create") creates.push({ machineId: machine, admit: false });
+      if (bundledCreate) {
+        // The peer's one launch check for the create and its first turn.
+        creates.push({ machineId: machine, admit: true });
+        const answered = input.admitCreate?.(machine);
+        if (Effect.isEffect(answered))
+          return answered.pipe(
+            Effect.flatMap((answer) =>
+              answer === undefined
+                ? peer.service
+                    .dispatch(machine, bundledCreate)
+                    .pipe(
+                      Effect.andThen(
+                        Effect.suspend(() => dispatchTurn(machine, command, estimate)),
+                      ),
+                    )
+                : Effect.fail(
+                    new PeerError({ kind: "deferred", code: CREATE_REFUSED, detail: answer }),
+                  ),
+            ),
+          );
+        const answer = answered;
         if (answer === "lost")
           return Effect.fail(new PeerError({ kind: "timeout", detail: "reply lost" }));
         if (answer !== undefined)
           return Effect.fail(
             new PeerError({ kind: "deferred", code: CREATE_REFUSED, detail: answer }),
           );
+        return peer.service
+          .dispatch(machine, bundledCreate)
+          .pipe(Effect.andThen(Effect.suspend(() => dispatchTurn(machine, command, estimate))));
       }
+      return dispatchTurn(machine, command, estimate);
+    },
+  } satisfies AgentMachinesShape);
+  function dispatchTurn(
+    machine: string,
+    command: Parameters<AgentMachinesShape["dispatch"]>[1],
+    estimate: Parameters<AgentMachinesShape["dispatch"]>[2],
+  ) {
+    {
       if (command.type === "thread.turn.start") {
         started.push(estimate);
         attempts.push(command.commandId);
@@ -254,8 +290,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           return Effect.fail(new PeerError({ kind: "turn-refused", detail: LIFECYCLE_REFUSAL }));
       }
       return peer.service.dispatch(machine, command);
-    },
-  } satisfies AgentMachinesShape);
+    }
+  }
   // Built once and shared: layers rebuild on every `provide`, and the store
   // must be the same instance for the handlers and the test.
   const built = yield* Layer.build(
@@ -410,6 +446,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     peer,
     threads,
     seedRecord,
+    store,
     records: store.list,
     create: (params: Parameters<typeof toolkit.handle<"cp_agent_create">>[1]) =>
       run(toolkit.handle("cp_agent_create", params), AgentCreateResult),
@@ -2012,6 +2049,76 @@ describe("cp_agent_create admitted create fallback", () => {
       expect(result.machineLabel).toBe("Mac Mini");
       expect(h.creates).toEqual([{ machineId: "mini", admit: false }]);
       expect(h.plans()).toBe(1);
+    }),
+  );
+});
+
+describe("cp_agent_create admitted launch: Stop, hold and cancellation at a refusal", () => {
+  const busyHome = () => ({
+    ...localCandidate(),
+    ineligibleReason: MEMORY_SHORTAGE,
+    capacity: null,
+  });
+  const candidates = () => [busyHome(), miniCandidate(0), officeCandidate(2)];
+
+  for (const change of ["Stop", "hold"] as const)
+    it.effect(`keeps the record and never reroutes when ${change} lands during a refusal`, () =>
+      Effect.gen(function* () {
+        let store: RemoteAgentStoreShape | undefined;
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          admitCreate: (id) =>
+            id !== "mini"
+              ? undefined
+              : Effect.gen(function* () {
+                  const [record] = yield* store!.list;
+                  yield* store!.update(record!.threadId, (current) =>
+                    change === "Stop"
+                      ? { ...current, stoppingAt: TEST_NOW }
+                      : { ...current, waitId: `${current.threadId}:hold` },
+                  );
+                  return MEMORY_SHORTAGE;
+                }).pipe(Effect.orDie),
+          placement: placement({ mode: "balanced", machines: { mini, office } }, candidates()),
+        });
+        store = h.store;
+        yield* Effect.flip(h.create({ title: "Pricing", message: "go" }));
+        expect(h.creates).toEqual([{ machineId: "mini", admit: true }]);
+        expect(h.plans()).toBe(1);
+        const records = yield* h.records;
+        expect(records).toHaveLength(1);
+        expect(records[0]!.machineId).toBe("mini");
+        expect(h.peer.commands).toEqual([]);
+      }),
+    );
+
+  it.effect("a cancelled create stops after the refusal without trying another peer", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        admitCreate: (id) =>
+          id !== "mini"
+            ? undefined
+            : Deferred.succeed(reached, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(MEMORY_SHORTAGE),
+              ),
+        placement: placement({ mode: "balanced", machines: { mini, office } }, candidates()),
+      });
+      const fiber = yield* h.create({ title: "Pricing", message: "go" }).pipe(Effect.forkChild);
+      yield* Deferred.await(reached);
+      // The interrupt is pending while the peer call runs uninterruptibly.
+      const interrupting = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(interrupting);
+      const exit = yield* Fiber.await(fiber);
+      expect(exit._tag).toBe("Failure");
+      expect(h.creates).toEqual([{ machineId: "mini", admit: true }]);
+      expect(yield* h.records).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
     }),
   );
 });

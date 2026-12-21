@@ -396,6 +396,73 @@ describe("OrchestrationEngine", () => {
     }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 
+  effectIt.effect("starts an admitted first turn on the launch route's one reading", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const admission = yield* AgentAdmission;
+      const projectId = asProjectId("measured-project");
+      yield* engine.dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("measured-project"),
+        title: "Workspace",
+        workspaceRoot: process.cwd(),
+        createdAt: now(),
+      });
+      const launch = (id: string, launchMeasured?: true) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "thread.create",
+            threadId: ThreadId.make(id),
+            projectId,
+            commandId: CommandId.make(`cp-agent-create:coordinator:${id}`),
+            title: id,
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          return yield* engine.dispatch(
+            {
+              type: "thread.turn.start",
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make(`cp-agent-start:coordinator:${id}`),
+              message: {
+                messageId: asMessageId(`cp-agent-message:coordinator:${id}`),
+                role: "user",
+                text: "go",
+                attachments: [],
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              createdAt: now(),
+            },
+            launchMeasured ? { launchMeasured } : undefined,
+          );
+        });
+      yield* host.set(pressuredHost);
+      // The ordinary first turn takes its own reading and is refused.
+      const plain = yield* Effect.flip(launch("plain"));
+      expect(plain._tag).toBe("AgentCapacityDeferred");
+      // The admitted one already took this launch's reading: no second one.
+      yield* launch("measured", true);
+      // The role is still verified on the measured path.
+      const sql = yield* SqlClient.SqlClient;
+      const metadata = {
+        remoteManager: { machineId: "home", projectId: "project", creatorThreadId: "coordinator" },
+        agentExecutionRole: "worker",
+      };
+      yield* sql`INSERT INTO orchestration_events
+        (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+        VALUES ('role-conflict','thread','role-conflict',1,'thread.created',${now()},'user',
+          ${encodeJson({ threadId: "role-conflict" })},${encodeJson(metadata)})`;
+      expect(yield* admission.launch("role-conflict", true)).toContain("Could not verify");
+      yield* host.set(roomyHost);
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
   it("keeps a Project fenced across restart and retries the same command after rollback", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coordinator-fence-"));
     const db = NodePath.join(dir, "state.sqlite");

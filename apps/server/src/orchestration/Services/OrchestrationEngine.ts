@@ -102,6 +102,11 @@ export interface OrchestrationEngineShape {
       readonly agentEstimate?: AgentWorkloadEstimate;
       /** Authenticated link holder for a first turn, never supplied by command payloads. */
       readonly linkedStartHomeId?: string;
+      /**
+       * Server-only. The admitted launch route already took this first turn's
+       * one capacity reading, under its lock, just before committing the create.
+       */
+      readonly launchMeasured?: true;
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];
