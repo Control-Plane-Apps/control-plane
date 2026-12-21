@@ -26,6 +26,7 @@ import {
 import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
 
 const decodeContext = Schema.decodeUnknownSync(Schema.fromJsonString(AssignmentContext));
+const encodeId = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 interface Assignment {
   version: number;
   originalAction: string;
@@ -105,7 +106,7 @@ export const assignmentEvidence = (
       OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND w.settled_at IS NULL AND w.settled_override IS NOT 'settled'
       AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
       AND NOT EXISTS(SELECT 1 FROM manager_phases q WHERE q.project_id=w.project_id AND q.request_id=m.message_id)
-      AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${JSON.stringify(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
+      AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${encodeId(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
       AND ${viewer} IN (w.thread_id,w.created_by_thread_id,json_extract(p.assistant_json,'$.coordinatorThreadId'))
       AND m.rowid=(SELECT max(next.rowid) FROM projection_thread_messages next WHERE next.thread_id=w.thread_id AND next.role='user'
         AND json_extract(next.source_json,'$.threadId')=w.created_by_thread_id AND json_extract(next.source_json,'$.replyTo')=w.created_by_thread_id
@@ -176,7 +177,7 @@ export const assignmentEvidence = (
       requests.push({
         version: (r.assignment?.version ?? 1) + (queued ? 1 : 0),
         originalAction: r.assignment?.originalAction ?? r.assignment?.action ?? r.title,
-        context: context ? JSON.stringify(context) : null,
+        context: context ? encodeId(context) : null,
         requestId,
         assignmentId: first,
         managerId: ThreadId.make(r.creatorThreadId),
@@ -272,7 +273,6 @@ export const assignmentEvidence = (
     });
   });
 
-const encodeId = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 export const reportAssignment = (
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,

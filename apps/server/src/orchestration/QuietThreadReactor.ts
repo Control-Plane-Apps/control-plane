@@ -545,7 +545,7 @@ export const layer = Layer.effect(
               if (assigned.length) {
                 // A confirmed objective update also advances its workers' check.
                 for (const w of assigned) {
-                  w.evidence += JSON.stringify([item.statusId, item.text]);
+                  w.evidence += encodeJson([item.statusId, item.text]);
                   if (Date.parse(item.updatedAt) > Date.parse(w.at)) w.at = item.updatedAt;
                 }
                 continue;
