@@ -1,5 +1,6 @@
 import {
   ProjectStatusId,
+  statusKindOf,
   ProjectStatusOutcome,
   type ProjectStatus,
   type StatusRemoteAgent,
@@ -14,7 +15,7 @@ export const statusInstructions = [
   "Return only JSON {changes:[{id,title,summary,update,statusKind,waitingOn?,signal?,outcomes?}]}. Return {changes:[]} for no meaningful change or uncertainty.",
   "Use current IDs or a new lowercase hyphenated id (40 chars max). Title and summary each 60 chars max. Update in one or two plain sentences about the user impact and next step. Avoid internal names, versions, counts, jargon, percentages and time estimates.",
   "statusKind is queued, in-progress, waiting or done. When blocked replace the previous stage immediately even if progress is unchanged. Include waitingOn and signal hold or risk for blockers. A finished turn alone does not prove completion.",
-  "Do not modify questions, user actions or corrected lines without new evidence specific to them. Respect clarifications. Do not repeat existing updates.",
+  "Never modify questions or user actions. For these rows only the update goes into history. Leave corrections alone until new evidence arrives for that line. Respect clarifications. Do not repeat existing updates.",
   "Only change complete on existing outcomes [{label,complete}] with explicit evidence. Preserve labels and order. Explain any drop in progress when scope grows.",
 ].join(" ");
 const short = Schema.NonEmptyString.check(Schema.isMaxLength(60));
@@ -32,6 +33,26 @@ export const statusOutput = Schema.Struct({
     }),
   ).check(Schema.isMaxLength(30)),
 });
+export function statusWrite(
+  stored: ProjectStatus | undefined,
+  change: (typeof statusOutput.Type)["changes"][number],
+  latest?: string,
+) {
+  const expectedRevision = stored?.updatedAt ?? null;
+  if (
+    stored &&
+    (statusKindOf(stored) === "your-move" ||
+      stored.questions?.some((q) => !q.answeredAt) ||
+      (stored.decision && !stored.decision.answeredAt))
+  ) {
+    if (latest === change.update) return;
+    return {
+      expectedRevision,
+      change: { kind: "upsert" as const, id: stored.id, update: change.update },
+    };
+  }
+  return { expectedRevision, change: { kind: "upsert" as const, ...change } };
+}
 export const parseChanges = Schema.decodeUnknownEffect(Schema.fromJsonString(statusOutput), {
   onExcessProperty: "error",
 });

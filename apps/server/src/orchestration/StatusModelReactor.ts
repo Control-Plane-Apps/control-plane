@@ -15,6 +15,7 @@ import {
   parseChanges,
   statusInstructions,
   statusQueue,
+  statusWrite,
   statusTrigger,
   type Evidence,
 } from "./statusModel.ts";
@@ -129,12 +130,8 @@ export const layer = Layer.effect(
               ? DateTime.formatIso(DateTime.makeUnsafe(previous.at_ms))
               : undefined);
           if (!acceptsEvidence(change.id, corrected, events)) continue;
-          if (
-            (before?.decision && !before.decision.answeredAt) ||
-            before?.questions?.some((q) => !q.answeredAt) ||
-            before?.kind === "your-move"
-          )
-            continue;
+          const write = statusWrite(before, change, previous?.text);
+          if (!write) continue;
           if (
             before &&
             before.title === change.title &&
@@ -153,7 +150,7 @@ export const layer = Layer.effect(
             fresh.rows.find((r) => r.id === change.id)?.updatedAt !== before?.updatedAt
           )
             continue;
-          const revision = { expectedRevision: before?.updatedAt ?? null };
+
           yield* withProjectWriter(
             sql,
             id,
@@ -161,10 +158,9 @@ export const layer = Layer.effect(
               type: "project.status.set",
               projectId: id,
               actor: "status-model",
-              ...revision,
+              ...write,
               commandId: CommandId.make("status-model:" + NodeCrypto.randomUUID()),
               createdAt: DateTime.formatIso(yield* DateTime.now),
-              change: { kind: "upsert", ...change },
             }),
             "status",
           );

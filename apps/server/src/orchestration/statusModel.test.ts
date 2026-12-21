@@ -13,6 +13,7 @@ import {
   remoteStatusChanges,
   parseChanges,
   statusQueue,
+  statusWrite,
   statusTrigger,
   type Evidence,
 } from "./statusModel.ts";
@@ -104,6 +105,42 @@ describe("status model", () => {
     expect(changed(id, [agent])).toHaveLength(0);
     expect(changed(id, [{ ...agent, phase: "failed" }])).toHaveLength(1);
     expect(changed(id, [{ ...agent, state: "settled" }])).toHaveLength(1);
+  });
+  it("restricts pending decisions and legacy actions to revision-checked history", () => {
+    const change = {
+      id: "line",
+      title: "New",
+      summary: "New",
+      update: "Testing started.",
+      statusKind: "waiting" as const,
+      waitingOn: "Tests",
+      signal: "risk" as const,
+      outcomes: [{ label: "Tested", complete: true }],
+    };
+    const base = {
+      id: "line",
+      title: "Original",
+      summary: "Old",
+      updatedAt: "2026-12-21T01:00:00Z",
+      state: "needs-you" as const,
+    };
+    const decision = { question: "Proceed?", recommendation: "Proceed", openedAt: base.updatedAt };
+    const answered = { ...decision, answeredAt: base.updatedAt };
+    for (const row of [
+      base,
+      { ...base, decision },
+      { ...base, kind: "decide" as const, questions: [answered, decision] },
+    ]) {
+      expect(statusWrite(row, change)).toStrictEqual({
+        expectedRevision: base.updatedAt,
+        change: { kind: "upsert", id: "line", update: change.update },
+      });
+      expect(statusWrite(row, change, change.update)).toBeUndefined();
+    }
+    expect(
+      statusWrite({ ...base, kind: "decide", decision: answered }, change)?.change,
+    ).toStrictEqual({ kind: "upsert", ...change });
+    expect(statusWrite(undefined, change)?.expectedRevision).toBeNull();
   });
   it("protects corrections against stale evidence and unrelated work", () => {
     expect(acceptsEvidence("w", "2026-01-02", [note("w")])).toBe(false);
