@@ -1,7 +1,9 @@
+import { isProgressExchange } from "../orchestration/progressClarification.ts";
 import { quoteReplyForProvider, type ChatAttachment } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 
 export type ThreadTitleMessage = {
+  readonly id?: string;
   readonly role: "user" | "assistant" | "system" | "reasoning";
   readonly text: string;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
@@ -28,6 +30,7 @@ export function formatThreadTitleContext(messages: ReadonlyArray<ThreadTitleMess
     // Thinking traces are working notes, not what the thread is about, and they
     // dwarf the answer they precede. Titling on them would be worse and costlier.
     if (
+      isProgressExchange(message) ||
       message.role === "system" ||
       message.role === "reasoning" ||
       (!message.text.trim() && !message.attachments?.length)

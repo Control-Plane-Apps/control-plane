@@ -1,3 +1,4 @@
+import { isProgressExchange } from "../progressClarification.ts";
 import { checkpoints } from "../../serviceDrain.ts";
 import {
   CommandId,
@@ -1100,6 +1101,12 @@ const make = Effect.gen(function* () {
           event.type !== "thread.checkpoint-revert-requested"
         ) {
           return Effect.void;
+        }
+        if (
+          event.type === "thread.message-sent" &&
+          isProgressExchange({ ...event.payload, id: event.payload.messageId })
+        ) {
+          return Effect.sync(() => checkpoints.received(event));
         }
         return worker
           .enqueue({ source: "domain", event })

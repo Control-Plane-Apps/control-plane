@@ -1,5 +1,9 @@
 import { generateCoordinatorAnswer } from "../../textGeneration/CoordinatorAnswer.ts";
-import { isProgressQuestion, publishedAnswer } from "../progressClarification.ts";
+import {
+  isProgressExchange,
+  isProgressQuestion,
+  publishedAnswer,
+} from "../progressClarification.ts";
 import { managerPhases } from "../managerPhases.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { commands, forkTracked } from "../../serviceDrain.ts";
@@ -1927,7 +1931,11 @@ const make = Effect.gen(function* () {
     )
       return;
     const detail = yield* resolveThreadDetail(threadId);
-    if (!detail || detail.messages.filter((message) => message.role === "user").length !== 1)
+    if (
+      !detail ||
+      detail.messages.filter((message) => message.role === "user" && !isProgressExchange(message))
+        .length !== 1
+    )
       return;
     yield* orchestrationEngine.dispatch({
       type: "thread.title.refine",
