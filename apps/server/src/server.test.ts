@@ -6015,10 +6015,18 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             };
             const selected = yield* client[WS_METHODS.serverSetClaudePlan](choice);
             assert.equal(selected.undo.expectedRevision, choice.expectedRevision + 1);
-            assert.deepEqual(selected.state.assistant, state.assistant);
+            // One global choice: older clients read it under both roles.
+            assert.deepEqual(selected.state.assistant, selected.state.projects);
+            const legacy = yield* client[WS_METHODS.serverSetClaudePlan]({
+              ...selected.undo,
+              role: "assistant",
+              accountId: null,
+            });
+            assert.deepEqual(legacy.state.projects, legacy.state.assistant);
+            assert.equal(legacy.state.projects.revision, choice.expectedRevision + 2);
             const stale = yield* Effect.flip(client[WS_METHODS.serverSetClaudePlan](choice));
             assert.equal(stale._tag, "ClaudePlanError");
-            const undone = yield* client[WS_METHODS.serverSetClaudePlan](selected.undo);
+            const undone = yield* client[WS_METHODS.serverSetClaudePlan](legacy.undo);
             assert.equal(undone.state.projects.accountId, state.projects.accountId);
           }),
         ),

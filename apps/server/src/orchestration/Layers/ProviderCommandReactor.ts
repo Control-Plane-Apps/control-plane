@@ -1,10 +1,8 @@
 import { managerPhases } from "../managerPhases.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
-import { claudePlanThreadRole } from "../../claudePlans/threadRole.ts";
 import { claudeCursorAccount } from "../../claudePlans/cursor.ts";
 import {
   EnvironmentId,
-  isAssistantChannel,
   agentManagerRole,
   isStatusMessageId,
   isAgentPushMessageId,
@@ -901,22 +899,16 @@ const make = Effect.gen(function* () {
         raw.accounts.length
       ) {
         const { config, environment } = claudeInstanceSettings(settings, desiredInstanceId);
-        if (!project)
-          return yield* new ProviderAdapterRequestError({
-            provider: preferredProvider,
-            method: "thread.turn.start",
-            detail: "Could not resolve the thread's Project to select a Claude account.",
-          });
         const self = EnvironmentId.make(
           (yield* fileSystem.readFileString(server.environmentIdPath)).trim(),
         );
         const owner = settings.claudePlanOwnerEnvironmentId ?? self;
-        const role = isAssistantChannel(project, thread) ? "assistant" : "projects";
         const store = new ClaudePlanChoiceStore(
           path.join(server.stateDir, "claude-plan-choices.sqlite"),
         );
         try {
-          accountId = store.get(owner, desiredInstanceId, role).accountId ?? undefined;
+          // One account for Assistant and Project threads alike.
+          accountId = store.get(owner, desiredInstanceId).accountId ?? undefined;
         } finally {
           store.close();
         }
@@ -1764,7 +1756,6 @@ const make = Effect.gen(function* () {
             );
 
       const generated = yield* textGeneration.generateBranchName({
-        claudePlanRole: yield* claudePlanThreadRole(projectionSnapshotQuery, input.threadId),
         cwd,
         message: input.messageText,
         ...(attachments.length > 0 ? { attachments } : {}),
@@ -1814,7 +1805,6 @@ const make = Effect.gen(function* () {
 
         const generated = yield* textGeneration
           .generateThreadTitle({
-            claudePlanRole: yield* claudePlanThreadRole(projectionSnapshotQuery, input.threadId),
             cwd: input.cwd,
             message: input.messageText,
             ...(attachments.length > 0 ? { attachments } : {}),
@@ -1912,11 +1902,6 @@ const make = Effect.gen(function* () {
       thread.projectId,
     ).settings;
     const generated = yield* textGeneration.generateThreadTitle({
-      claudePlanRole: project
-        ? isAssistantChannel(project, thread)
-          ? "assistant"
-          : "projects"
-        : undefined,
       cwd,
       message,
       previousTitle,

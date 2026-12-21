@@ -217,6 +217,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       desktop servers whose app predates the remote trigger, where clients
       must keep telling the user to update the app on that machine. */
   claudePlanSelection: Schema.optionalKey(Schema.Boolean),
+  /** This server, as Claude plan owner, keeps one account for every thread.
+      It reports that choice under both legacy roles and applies a change
+      sent for either role to all threads. Absent on older owners, which keep
+      separate Assistant and Projects choices: clients that want one switch
+      there must also send the Assistant role (see client-runtime
+      `claudePlanFollowUpInput`). */
+  claudePlanGlobalChoice: Schema.optionalKey(Schema.Boolean),
   desktopAppUpdate: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;

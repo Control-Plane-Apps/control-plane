@@ -1,12 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type {
-  ClaudePlanRole,
-  ChatAttachment,
-  ModelSelection,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
+import type { ChatAttachment, ModelSelection, ProviderInstanceId } from "@t3tools/contracts";
 import { TextGenerationError } from "@t3tools/contracts";
 
 import * as ProviderInstanceRegistry from "../provider/Services/ProviderInstanceRegistry.ts";
@@ -18,7 +13,6 @@ import type { TextGenerationPolicy } from "./TextGenerationPolicy.ts";
 export type TextGenerationProvider = "codex" | "claudeAgent" | "cursor" | "grok" | "opencode";
 
 export interface CommitMessageGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   branch: string | null;
   stagedSummary: string;
@@ -38,7 +32,6 @@ export interface CommitMessageGenerationResult {
 }
 
 export interface PrContentGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   baseBranch: string;
   headBranch: string;
@@ -57,7 +50,6 @@ export interface PrContentGenerationResult {
 }
 
 export interface BranchNameGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   message: string;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
@@ -71,7 +63,6 @@ export interface BranchNameGenerationResult {
 
 export interface ThreadTitleGenerationInput {
   linkedContext?: string | undefined;
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   message: string;
   /** Present when replacing an existing title from the current thread history. */

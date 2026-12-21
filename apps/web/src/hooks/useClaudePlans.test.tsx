@@ -103,7 +103,8 @@ it("shares one pending switch across controls and sends the owner's exact Undo i
   fixture.read.mockResolvedValue(AsyncResult.success(split));
   await mount();
   expect(fixture.write).not.toHaveBeenCalled();
-  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "Second", projects: "First" });
+  // A split from an older owner reads as its Projects choice.
+  expect(views[0]!.selectedAccountId).toBe("First");
   let complete!: (result: unknown) => void;
   fixture.write.mockImplementationOnce(
     () =>
@@ -189,7 +190,7 @@ it.each([
     AsyncResult.success({ ...state, projects: { accountId: null, revision: 0 } }),
   );
   await mount();
-  expect(views[0]!.selectedAccountIds.projects).toBe(expected);
+  expect(views[0]!.selectedAccountId).toBe(expected);
 });
 it("routes the request to a newly saved owner before reconnecting", async () => {
   fixture.settings.claudePlanOwnerEnvironmentId = "new-owner";
@@ -199,43 +200,38 @@ it("routes the request to a newly saved owner before reconnecting", async () => 
   );
 });
 
-it("restores the first role and rereads the owner if the second write fails", async () => {
+it("switches an older owner's Assistant too, restoring Projects and rereading if that write fails", async () => {
   await mount();
-  const reverse = { ...undo, role: "assistant", expectedRevision: 2 };
   fixture.write
-    .mockResolvedValueOnce(
-      AsyncResult.success({
-        state: { ...state, assistant: { accountId: "Second", revision: 2 } },
-        undo: reverse,
-      }),
-    )
+    // An older owner switches only the role it was sent.
+    .mockResolvedValueOnce(AsyncResult.success({ state: changed, undo }))
     .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Conflict"))))
     .mockResolvedValueOnce(AsyncResult.success({ state, undo }));
   await act(async () => {
     await views[0]!.select("Second");
   });
   expect(fixture.write.mock.calls.map((call) => call[0].change)).toEqual([
-    { instanceId, role: "assistant", accountId: "Second", expectedRevision: 1 },
     { instanceId, role: "projects", accountId: "Second", expectedRevision: 8 },
-    reverse,
+    { instanceId, role: "assistant", accountId: "Second", expectedRevision: 1 },
+    undo,
   ]);
   expect(fixture.notice).not.toHaveBeenCalled();
   expect(views[1]!.state).toEqual(state);
   expect(views[1]!.error).toContain("Conflict");
 });
 
-it("persists an inherited default for both roles only after an explicit choice", async () => {
+it("persists a choice for both roles only after an explicit choice on an older owner", async () => {
   fixture.settings.providerInstances = { claudeAgent: { config: { homePath: "First" } } };
   const split = { ...changed, assistant: { accountId: null, revision: 0 } };
   fixture.read.mockResolvedValue(AsyncResult.success(split));
   await mount();
-  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "Second" });
+  expect(views[0]!.selectedAccountId).toBe("Second");
   expect(fixture.write).not.toHaveBeenCalled();
   fixture.write
     .mockResolvedValueOnce(
       AsyncResult.success({
-        state: changed,
-        undo: { instanceId, role: "assistant", accountId: null, expectedRevision: 1 },
+        state: { ...split, projects: { accountId: "First", revision: 10 } },
+        undo: { ...undo, expectedRevision: 10, accountId: "Second" },
       }),
     )
     .mockResolvedValueOnce(AsyncResult.success({ state, undo }));
@@ -243,10 +239,37 @@ it("persists an inherited default for both roles only after an explicit choice",
     await views[0]!.select("First");
   });
   expect(fixture.write.mock.calls.map((call) => call[0].change)).toEqual([
-    { instanceId, role: "assistant", accountId: "First", expectedRevision: 0 },
     { instanceId, role: "projects", accountId: "First", expectedRevision: 9 },
+    { instanceId, role: "assistant", accountId: "First", expectedRevision: 0 },
   ]);
   expect(views[1]!.state).toEqual(state);
+});
+
+it("switches both roles with one request on a current owner, and back the other way", async () => {
+  await mount();
+  const both = (accountId: string, revision: number) => ({
+    ...state,
+    assistant: { accountId, revision },
+    projects: { accountId, revision },
+  });
+  fixture.write.mockResolvedValueOnce(AsyncResult.success({ state: both("Second", 9), undo }));
+  await act(async () => {
+    await views[0]!.select("Second");
+  });
+  expect(fixture.write).toHaveBeenCalledTimes(1);
+  expect(views[1]!.selectedAccountId).toBe("Second");
+  fixture.write.mockResolvedValueOnce(AsyncResult.success({ state: both("First", 10), undo }));
+  await act(async () => {
+    await views[1]!.select("First");
+  });
+  expect(fixture.write).toHaveBeenCalledTimes(2);
+  expect(fixture.write.mock.calls[1]?.[0].change).toMatchObject({
+    role: "projects",
+    accountId: "First",
+    expectedRevision: 9,
+  });
+  expect(views[0]!.selectedAccountId).toBe("First");
+  expect(fixture.notice.mock.calls.at(-1)?.[0]).toMatchObject({ title: "Now using First" });
 });
 
 it("clears unverified choices after failed compensation and recovers on refresh", async () => {
@@ -314,7 +337,7 @@ it("keeps disabled Claude configurable in Settings and absent from usage", async
     );
   });
   expect(views[0]!.supported).toBe(true);
-  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "Second" });
+  expect(views[0]!.selectedAccountId).toBe("Second");
   expect(views[1]!.supported).toBe(false);
   expect(views[1]!.state).toBeUndefined();
   expect(fixture.write).not.toHaveBeenCalled();
@@ -329,7 +352,7 @@ it("keeps disabled Claude configurable in Settings and absent from usage", async
     accountId: "First",
     expectedRevision: 9,
   });
-  expect(views[0]!.selectedAccountIds).toEqual({ assistant: "First", projects: "First" });
+  expect(views[0]!.selectedAccountId).toBe("First");
   expect(views[1]!.state).toBeUndefined();
   expect(fixture.settings.providerInstances.claudeAgent?.enabled).toBe(false);
 });

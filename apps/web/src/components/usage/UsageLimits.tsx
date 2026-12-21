@@ -37,6 +37,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { selectedClaudeLimitAccounts } from "./providerQuota";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
 
@@ -324,7 +325,8 @@ export function ResetCredits({
 
 /**
  * Subscription quota across every connected environment's providers and hubs,
- * pooled per provider, with one Claude card per plan when the user has two or more. The page advances `now` on explicit refresh rather than
+ * pooled per provider. With two or more Claude plans, Claude is one card for the
+ * selected plan only. The page advances `now` on explicit refresh rather than
  * ticking: a live clock would repaint the page for no decision-changing gain.
  */
 export function UsageLimitsSection({
@@ -345,7 +347,17 @@ export function UsageLimitsSection({
     plans.state !== undefined &&
     (selectedEnvironmentIds === null || selectedEnvironmentIds.has(plans.state.ownerEnvironmentId));
   const planAccounts = ownerSelected
-    ? claudePlanLimitAccounts(plans.state, plans.selectedAccountIds)
+    ? claudePlanLimitAccounts(plans.state, {
+        assistant: plans.selectedAccountId,
+        projects: plans.selectedAccountId,
+      })
     : [];
-  return <UsageLimitsPooled presentations={selected} planAccounts={planAccounts} now={now} />;
+  return (
+    <UsageLimitsPooled
+      presentations={selected}
+      planAccounts={planAccounts}
+      selectAccounts={(accounts) => selectedClaudeLimitAccounts(accounts, plans)}
+      now={now}
+    />
+  );
 }

@@ -4,6 +4,10 @@ import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSche
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ServerProviderUsageLimits } from "./providerUsageLimits.ts";
 
+/**
+ * Kept for older clients and peers. Every thread now uses one Claude account:
+ * owners report it under both roles and accept a change sent for either.
+ */
 export const ClaudePlanRole = Schema.Literals(["assistant", "projects"]);
 export type ClaudePlanRole = typeof ClaudePlanRole.Type;
 
@@ -44,6 +48,7 @@ export const ClaudePlanState = Schema.Struct({
   instanceId: ProviderInstanceId,
   ownerEnvironmentId: EnvironmentId,
   accounts: Schema.Array(ClaudeAccount),
+  /** The global choice, mirrored under both legacy roles. */
   assistant: ClaudePlanChoice,
   projects: ClaudePlanChoice,
   machines: Schema.Array(ClaudePlanMachineStatus),

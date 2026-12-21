@@ -25,7 +25,9 @@ export const reconcileClaudePlans = Effect.fn("reconcileClaudePlans")(function* 
   const path = yield* Path.Path;
   const db = new ClaudePlanChoiceStore(path.join(stateDir, "claude-plan-choices.sqlite"));
   yield* Effect.gen(function* () {
+    db.converge(owner);
     yield* Effect.forEach(
+      // Both legacy role rows carry the global choice; older peers need each one.
       db.assignments(owner),
       (row) =>
         Effect.gen(function* () {

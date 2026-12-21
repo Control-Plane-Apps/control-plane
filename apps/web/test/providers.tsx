@@ -19,6 +19,9 @@ import {
   providerReadings,
 } from "../src/components/sidebar/ProviderUsageShortcut";
 import { SidebarMenu, SidebarProvider } from "../src/components/ui/sidebar";
+import { UsageLimitsPooled } from "../src/components/usage/UsageLimitsPooled";
+import { selectedClaudeLimitAccounts } from "../src/components/usage/providerQuota";
+import { claudePlanLimitAccounts } from "@t3tools/shared/usageLimits";
 import "../src/index.css";
 
 const query = new URLSearchParams(location.search);
@@ -57,6 +60,13 @@ const providers: ServerProvider[] = ["codex", "claudeAgent", "grok"].map((driver
   slashCommands: [],
   skills: [],
   ...(driver === "codex" ? { usageLimits: limits(100) } : {}),
+  // The leak case: the host's own Claude CLI login is Personal, whatever plan is selected.
+  ...(driver === "claudeAgent"
+    ? {
+        auth: { status: "authenticated" as const, label: "Pro", email: "me@personal.example" },
+        usageLimits: limits(15),
+      }
+    : {}),
 }));
 const accounts: ClaudePlanState["accounts"] = ["Personal", "Studio"]
   .slice(0, query.has("single") ? 1 : 2)
@@ -65,32 +75,30 @@ const accounts: ClaudePlanState["accounts"] = ["Personal", "Studio"]
     label,
     configDir: "",
     signInState: "signedIn",
+    email: `me@${label.toLowerCase()}.example`,
     usageLimits: limits(index ? 80 : 15),
   }));
 
 function Fixture() {
-  const [selected, setSelected] = useState({
-    assistant: "Personal",
-    projects: query.has("split") ? "Studio" : "Personal",
-  });
+  const [selected, setSelected] = useState(query.get("selected") ?? "Studio");
   const [disabled, setDisabled] = useState<string[]>(query.has("disabled") ? ["claudeAgent"] : []);
   const [expanded, setExpanded] = useState("");
   const state: ClaudePlanState = {
     accounts,
     ownerEnvironmentId: EnvironmentId.make("fixture"),
     instanceId: ProviderInstanceId.make("claudeAgent"),
-    assistant: { accountId: selected.assistant, revision: 1 },
-    projects: { accountId: selected.projects, revision: 1 },
+    assistant: { accountId: selected, revision: 1 },
+    projects: { accountId: selected, revision: 1 },
     machines: [],
   };
   const plans = {
     state,
-    selectedAccountIds: selected,
+    selectedAccountId: selected,
     supported: true,
     error: null,
     pending: false,
     refresh: async () => {},
-    select: async (id: string) => setSelected({ assistant: id, projects: id }),
+    select: async (id: string) => setSelected(id),
   };
   const readings = providers
     .filter((provider) => !disabled.includes(provider.instanceId))
@@ -140,6 +148,27 @@ function Fixture() {
           );
         })}
       </main>
+      {query.has("usage") && (
+        <section className="mx-auto w-full max-w-3xl pt-6">
+          <h2 className="pb-3 text-sm font-medium">Usage page</h2>
+          <UsageLimitsPooled
+            presentations={
+              new Map([
+                [
+                  EnvironmentId.make("fixture"),
+                  { entry: { target: { label: "Fixture" } }, serverConfig: { providers } },
+                ],
+              ])
+            }
+            planAccounts={claudePlanLimitAccounts(state, {
+              assistant: selected,
+              projects: selected,
+            })}
+            selectAccounts={(pooled) => selectedClaudeLimitAccounts(pooled, plans)}
+            now={Date.parse(checkedAt)}
+          />
+        </section>
+      )}
       <SidebarMenu className="fixed bottom-1 left-[46px] w-auto">
         <ProviderUsageButton
           empty={!readings.length}

@@ -1,10 +1,10 @@
 import { EnvironmentId, ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
-import { act, type PropsWithChildren } from "react";
+import { act, type PropsWithChildren, type ReactElement } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { Select } from "../ui/select";
-import { ClaudePlansSettings } from "./ClaudePlansSettings";
+import { ClaudeAccountChoice, ClaudePlansSettings } from "./ClaudePlansSettings";
 
 const fixture = vi.hoisted(() => ({
   persist: vi.fn(),
@@ -41,6 +41,11 @@ vi.mock("../ui/select", () => ({
   SelectTrigger: () => null,
 }));
 vi.mock("../ui/input", () => ({ Input: "input" }));
+vi.mock("../ui/tooltip", () => ({
+  Tooltip: ({ children }: PropsWithChildren) => children,
+  TooltipTrigger: ({ render }: { render: ReactElement }) => render,
+  TooltipPopup: () => null,
+}));
 vi.mock("../ui/button", () => ({ Button: "button" }));
 
 let renderer: ReactTestRenderer;
@@ -80,7 +85,7 @@ beforeEach(async () => {
           pending: false,
           error: null,
           select: vi.fn(),
-          selectedAccountIds: { assistant: null, projects: null },
+          selectedAccountId: null,
         }}
         readOnly={false}
       />,
@@ -137,4 +142,59 @@ it("edits accounts on the selected machine while preserving stable IDs and unrel
     },
   });
   expect(fixture.refresh).toHaveBeenCalledOnce();
+});
+
+it("keeps the deselected account in the picker and switches to it", async () => {
+  const select = vi.fn();
+  const weekly = { checkedAt: "2026-12-21T16:00:00Z", windows: [] };
+  await act(async () => {
+    renderer = create(
+      <ClaudeAccountChoice
+        readOnly={false}
+        plans={{
+          supported: true,
+          pending: false,
+          error: null,
+          refresh: fixture.refresh,
+          select,
+          selectedAccountId: "hometrace",
+          state: {
+            instanceId,
+            ownerEnvironmentId: environmentId,
+            machines: [],
+            accounts: [
+              {
+                id: "personal",
+                label: "Personal",
+                configDir: "",
+                signInState: "signedIn",
+                usageLimits: weekly,
+              },
+              {
+                id: "hometrace",
+                label: "Hometrace",
+                configDir: "w",
+                signInState: "signedIn",
+                usageLimits: weekly,
+              },
+            ],
+            assistant: { accountId: "hometrace", revision: 4 },
+            projects: { accountId: "hometrace", revision: 4 },
+          },
+        }}
+      />,
+    );
+  });
+  const picker = renderer.root.findByType("select");
+  expect(picker.props.value).toBe("hometrace");
+  const options = picker.findAllByType("option").map((option) => ({
+    value: option.props.value,
+    disabled: option.props.disabled,
+  }));
+  expect(options).toEqual([
+    { value: "personal", disabled: false },
+    { value: "hometrace", disabled: false },
+  ]);
+  await act(async () => picker.props.onChange({ currentTarget: { value: "personal" } }));
+  expect(select).toHaveBeenCalledWith("personal");
 });

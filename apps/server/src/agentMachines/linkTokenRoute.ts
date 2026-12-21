@@ -136,6 +136,17 @@ const receivePlan = Effect.gen(function* () {
   const { instanceId, role, revision, identity } = body.value;
   const stateDir = (yield* ServerConfig).stateDir;
   const choicesPath = (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite");
+  // Threads run on the global choice whichever legacy role this delivery names,
+  // so count the ones still on any other account.
+  const globalAccount = () =>
+    Effect.sync(() => {
+      const store = new ClaudePlanChoiceStore(choicesPath);
+      try {
+        return store.get(owner, instanceId).accountId;
+      } finally {
+        store.close();
+      }
+    });
   const appliedAccount = yield* Effect.sync(() => {
     const store = new ClaudePlanChoiceStore(choicesPath);
     try {
@@ -148,7 +159,7 @@ const receivePlan = Effect.gen(function* () {
     return HttpServerResponse.jsonUnsafe({
       status: "switched",
       revision,
-      running: yield* runningOnPreviousAccount(instanceId, role, appliedAccount),
+      running: yield* runningOnPreviousAccount(instanceId, yield* globalAccount()),
     });
   const accounts =
     identity === null ? [] : yield* probeClaudeAccounts(settings, instanceId, stateDir);
@@ -178,7 +189,7 @@ const receivePlan = Effect.gen(function* () {
         revision,
         running:
           result.value === "switched"
-            ? yield* runningOnPreviousAccount(instanceId, role, matches[0]?.id ?? null)
+            ? yield* runningOnPreviousAccount(instanceId, yield* globalAccount())
             : null,
       });
 }).pipe(

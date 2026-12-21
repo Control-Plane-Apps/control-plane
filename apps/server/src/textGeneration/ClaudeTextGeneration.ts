@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
-import { type ClaudePlanRole, type ClaudeSettings, type ModelSelection } from "@t3tools/contracts";
+import { type ClaudeSettings, type ModelSelection } from "@t3tools/contracts";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
@@ -129,7 +129,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
    */
   const runClaudeJson = Effect.fn("runClaudeJson")(function* <S extends Schema.Top>({
     operation,
-    claudePlanRole,
     cwd,
     prompt,
     outputSchemaJson,
@@ -140,7 +139,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       | "generatePrContent"
       | "generateBranchName"
       | "generateThreadTitle";
-    claudePlanRole?: ClaudePlanRole | undefined;
     cwd: string;
     prompt: string;
     outputSchemaJson: S;
@@ -148,7 +146,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   }): Effect.fn.Return<S["Type"], TextGenerationError, S["DecodingServices"]> {
     let claudeEnvironment = defaultEnvironment;
     if (claudeSettings.accounts?.length) {
-      if (!claudePlanRole || Option.isNone(server))
+      if (Option.isNone(server))
         return yield* new TextGenerationError({
           operation,
           detail: "Cannot resolve Claude account for this thread.",
@@ -172,7 +170,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
             path.join(server.value.stateDir, "claude-plan-choices.sqlite"),
           );
           try {
-            return store.get(owner, modelSelection.instanceId, claudePlanRole).accountId;
+            return store.get(owner, modelSelection.instanceId).accountId;
           } finally {
             store.close();
           }
@@ -384,7 +382,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
-        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -414,7 +411,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
-        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -436,7 +432,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
-        claudePlanRole: input.claudePlanRole,
       });
 
       return {
@@ -459,7 +454,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         prompt,
         outputSchemaJson: outputSchema,
         modelSelection: input.modelSelection,
-        claudePlanRole: input.claudePlanRole,
       });
 
       return {

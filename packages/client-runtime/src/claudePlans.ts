@@ -11,10 +11,61 @@ import { EnvironmentRegistry } from "./connection/registry.ts";
 import { EnvironmentSupervisor } from "./connection/supervisor.ts";
 import type { ClaudePlanState, SetClaudePlanInput } from "@t3tools/contracts";
 
-/** Display the selection while its compare-and-set is pending. Peer receipts stay authoritative. */
+/** The one Claude account every thread uses. Owners mirror it under both legacy roles. */
+export function claudePlanSelectedAccountId(state: ClaudePlanState): string | null {
+  return state.projects.accountId;
+}
+
+/** Whether the plan owner keeps one account for all threads (see `claudePlanGlobalChoice`). */
+export function claudePlanIsGlobal(owner: Pick<ExecutionEnvironmentDescriptor, "capabilities">) {
+  return owner.capabilities.claudePlanGlobalChoice === true;
+}
+
+/**
+ * The first write of a global switch, or null when every thread already uses
+ * the account. It names the Projects role so an older owner applies it to
+ * Projects; a current owner applies it to every thread.
+ */
+export function claudePlanSwitchInput(
+  state: ClaudePlanState,
+  accountId: string,
+): SetClaudePlanInput | null {
+  if (state.projects.accountId === accountId && state.assistant.accountId === accountId)
+    return null;
+  return {
+    instanceId: state.instanceId,
+    role: "projects",
+    accountId,
+    expectedRevision: state.projects.revision,
+  };
+}
+
+/**
+ * After `claudePlanSwitchInput` succeeds, the Assistant write an older owner
+ * still needs, read from the state it returned. Null on a current owner,
+ * whose returned state already carries the account under both roles.
+ */
+export function claudePlanFollowUpInput(
+  state: ClaudePlanState,
+  accountId: string,
+): SetClaudePlanInput | null {
+  if (state.assistant.accountId === accountId) return null;
+  return {
+    instanceId: state.instanceId,
+    role: "assistant",
+    accountId,
+    expectedRevision: state.assistant.revision,
+  };
+}
+
+/**
+ * Display the selection while its compare-and-set is pending. Peer receipts
+ * stay authoritative. A global owner moves both roles at once.
+ */
 export function optimisticClaudePlan(
   state: ClaudePlanState,
   input: SetClaudePlanInput,
+  global = false,
 ): ClaudePlanState {
   if (
     input.instanceId !== state.instanceId ||
@@ -22,10 +73,8 @@ export function optimisticClaudePlan(
   ) {
     return state;
   }
-  return {
-    ...state,
-    [input.role]: { accountId: input.accountId, revision: input.expectedRevision + 1 },
-  };
+  const next = { accountId: input.accountId, revision: input.expectedRevision + 1 };
+  return global ? { ...state, assistant: next, projects: next } : { ...state, [input.role]: next };
 }
 
 const ownerClient = Effect.fn("claudePlans.ownerClient")(function* (

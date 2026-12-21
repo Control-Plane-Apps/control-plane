@@ -5,7 +5,6 @@ import {
   formatDuration,
   formatResetsIn,
   type LimitAccount,
-  type LimitPlanGroup,
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
@@ -497,11 +496,6 @@ function PoolWindowCard({
   );
 }
 
-/** `Used by Projects and Assistant`: who runs on this plan now. */
-function planInUseText(group: LimitPlanGroup): string {
-  return `Used by ${group.inUse.map((role) => (role === "projects" ? "Projects" : "Assistant")).join(" and ")}`;
-}
-
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
   const label = getDriverOption(pool.driver)?.label ?? String(pool.driver);
@@ -516,11 +510,6 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           iconClassName="size-4 text-foreground/80"
         />
         {pool.planGroup ? `${label} · ${pool.planGroup.label}` : label}
-        {pool.planGroup && pool.planGroup.inUse.length > 0 ? (
-          <span className="ms-auto text-xs font-normal text-muted-foreground">
-            {planInUseText(pool.planGroup)}
-          </span>
-        ) : null}
       </h2>
       {pool.driver === "antigravity" && pool.windows.length === 0 ? (
         <p className="text-xs text-muted-foreground">No Gemini limits reported.</p>
@@ -540,13 +529,19 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
 export function UsageLimitsPooled({
   presentations,
   planAccounts,
+  selectAccounts = (accounts) => accounts,
   now,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
   readonly planAccounts?: readonly LimitAccount[];
+  /** Narrows the pooled accounts, e.g. to the selected Claude plan. */
+  readonly selectAccounts?: (accounts: readonly LimitAccount[]) => readonly LimitAccount[];
   readonly now: number;
 }) {
-  const pools = collectLimitPools(collectLimitAccounts(presentations, planAccounts), now);
+  const pools = collectLimitPools(
+    selectAccounts(collectLimitAccounts(presentations, planAccounts)),
+    now,
+  );
   const notices = collectLimitNotices(presentations);
   return (
     <div className="grid gap-4 lg:grid-cols-2">
