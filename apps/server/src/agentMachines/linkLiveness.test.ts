@@ -1,6 +1,8 @@
 import * as NodeCrypto from "node:crypto";
 
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import {
   ANSWERS_TO_UP,
@@ -9,8 +11,8 @@ import {
   MISSES_TO_DOWN,
   MISS_SPACING_MS,
   classifyMiss,
-  localStallMs,
   observeLink,
+  startLocalStallMeter,
   type LinkObservation,
 } from "./linkLiveness.ts";
 
@@ -65,48 +67,62 @@ describe("classifyMiss", () => {
   });
 });
 
-describe("localStallMs", () => {
-  it("measures a synchronous block of this event loop", async () => {
-    const before = localStallMs();
-    const until = performance.now() + 300;
-    while (performance.now() < until) {
-      // Block the loop, as a long synchronous SQLite call would.
-    }
-    expect(localStallMs() - before).toBeGreaterThanOrEqual(150);
-    // Once the sampler catches up, the stall it recorded stays counted.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(localStallMs() - before).toBeGreaterThanOrEqual(150);
-  });
+describe("startLocalStallMeter", () => {
+  it.live("measures a synchronous block of this event loop", () =>
+    Effect.gen(function* () {
+      const localStallMs = yield* startLocalStallMeter;
+      const before = localStallMs();
+      yield* Effect.sync(() => {
+        const until = performance.now() + 300;
+        while (performance.now() < until) {
+          // Block the loop, as a long synchronous SQLite call would.
+        }
+      });
+      expect(localStallMs() - before).toBeGreaterThanOrEqual(150);
+      // Once the sampler catches up, the stall it recorded stays counted.
+      yield* Effect.sleep(150);
+      expect(localStallMs() - before).toBeGreaterThanOrEqual(150);
+    }),
+  );
 
-  it("counts a saturated thread pool while the event loop stays free", async () => {
-    localStallMs();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    // Occupy every libuv pool thread for over a second, as slow DNS or a stalled disk would.
-    const probe = performance.now();
-    NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
-    const iterations = Math.ceil((20_000 * 2_500) / Math.max(1, performance.now() - probe));
-    const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
-    const before = localStallMs();
-    const startedAt = performance.now();
-    const loopLate: number[] = [];
-    let last = performance.now();
-    const ticker = setInterval(() => {
-      const at = performance.now();
-      loopLate.push(at - last - 50);
-      last = at;
-    }, 50);
-    await Promise.all(
-      Array.from(
-        { length: threads },
-        () =>
-          new Promise((resolve) => NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve)),
-      ),
-    );
-    clearInterval(ticker);
-    const saturatedMs = performance.now() - startedAt;
-    expect(saturatedMs).toBeGreaterThanOrEqual(LOCAL_STALL_INCONCLUSIVE_MS);
-    expect(Math.max(...loopLate)).toBeLessThan(200);
-    // The probe waits behind the busy threads for nearly the whole time.
-    expect(localStallMs() - before).toBeGreaterThanOrEqual(saturatedMs - 300);
-  });
+  it.live("counts a saturated thread pool while the event loop stays free", () =>
+    Effect.gen(function* () {
+      const localStallMs = yield* startLocalStallMeter;
+      yield* Effect.sleep(250);
+      // Occupy every libuv pool thread for over a second, as slow DNS or a stalled disk would.
+      const probe = performance.now();
+      NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
+      const iterations = Math.ceil((20_000 * 2_500) / Math.max(1, performance.now() - probe));
+      const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+      const before = localStallMs();
+      const startedAt = performance.now();
+      const loopLate: number[] = [];
+      let last = performance.now();
+      const ticker = yield* Effect.sleep(50).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            const at = performance.now();
+            loopLate.push(at - last - 50);
+            last = at;
+          }),
+        ),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      yield* Effect.all(
+        Array.from({ length: threads }, () =>
+          Effect.callback<void>((resume) => {
+            NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", () => resume(Effect.void));
+          }),
+        ),
+        { concurrency: "unbounded" },
+      );
+      yield* Fiber.interrupt(ticker);
+      const saturatedMs = performance.now() - startedAt;
+      expect(saturatedMs).toBeGreaterThanOrEqual(LOCAL_STALL_INCONCLUSIVE_MS);
+      expect(Math.max(...loopLate)).toBeLessThan(200);
+      // The probe waits behind the busy threads for nearly the whole time.
+      expect(localStallMs() - before).toBeGreaterThanOrEqual(saturatedMs - 300);
+    }),
+  );
 });

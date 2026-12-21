@@ -11,7 +11,10 @@
  * @module linkLiveness
  */
 // @effect-diagnostics nodeBuiltinImport:off - probes libuv's thread pool directly.
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import type * as Scope from "effect/Scope";
 import * as NodeFS from "node:fs";
 
 /** Consecutive real misses before a machine counts as down. */
@@ -79,51 +82,69 @@ export function classifyMiss(kind: string, localStallMs: number): LinkObservatio
 const SAMPLE_PERIOD_MS = 100;
 /** A thread pool probe slower than this is lag; a free pool answers in well under 1 ms. */
 const POOL_PROBE_BASELINE_MS = 50;
-let lastTickAt = 0;
-let stalledMs = 0;
-let sampler: ReturnType<typeof setInterval> | undefined;
-let poolLagMs = 0;
-let poolProbeStartedAt: number | undefined;
-
-/** One fs.stat at a time through the thread pool; its wait beyond the baseline is lag. */
-function probePool() {
-  const startedAt = performance.now();
-  poolProbeStartedAt = startedAt;
-  NodeFS.stat("/", () => {
-    poolLagMs += Math.max(0, performance.now() - startedAt - POOL_PROBE_BASELINE_MS);
-    poolProbeStartedAt = undefined;
-    setTimeout(probePool, SAMPLE_PERIOD_MS).unref?.();
-  });
-}
 
 /**
- * Total time, in ms since the first call, that this process ran late: event
- * loop ticks that fired late plus thread pool probes that waited. Subtract two
- * readings to get the stall during an operation. A tick due now and a probe
- * still waiting count too, so a reading taken right after a stall includes it.
+ * Starts measuring how late this process runs, for as long as the current scope
+ * is open, and returns the reader: total time, in ms since the start, that event
+ * loop ticks fired late plus thread pool probes waited. Subtract two readings to
+ * get the stall during an operation. A tick due now and a probe still waiting
+ * count too, so a reading taken right after a stall includes it.
+ *
+ * Both samplers sleep on the real clock even under a test clock: they measure
+ * this host, not virtual time. Closing the scope interrupts them.
  */
-export function localStallMs(): number {
-  const now = performance.now();
-  if (sampler === undefined) {
-    lastTickAt = now;
-    sampler = setInterval(() => {
-      const at = performance.now();
-      stalledMs += Math.max(0, at - lastTickAt - SAMPLE_PERIOD_MS);
-      lastTickAt = at;
-    }, SAMPLE_PERIOD_MS);
-    sampler.unref?.();
-    probePool();
-  }
-  const pending = poolProbeStartedAt === undefined ? 0 : now - poolProbeStartedAt;
-  return (
-    stalledMs +
-    Math.max(0, now - lastTickAt - SAMPLE_PERIOD_MS) +
-    poolLagMs +
-    Math.max(0, pending - POOL_PROBE_BASELINE_MS)
-  );
-}
+export const startLocalStallMeter: Effect.Effect<() => number, never, Scope.Scope> = Effect.gen(
+  function* () {
+    let lastTickAt = performance.now();
+    let stalledMs = 0;
+    let poolLagMs = 0;
+    let poolProbeStartedAt: number | undefined;
 
-/** The stall meter peer calls read; tests replace it to simulate a slow home. */
-export const LocalStallMeter = Context.Reference<() => number>("t3/agentMachines/LocalStallMeter", {
-  defaultValue: () => localStallMs,
-});
+    const sampleLoop = Effect.sleep(SAMPLE_PERIOD_MS).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          const at = performance.now();
+          stalledMs += Math.max(0, at - lastTickAt - SAMPLE_PERIOD_MS);
+          lastTickAt = at;
+        }),
+      ),
+      Effect.forever,
+    );
+
+    // One fs.stat at a time through the thread pool; its wait beyond the baseline is lag.
+    const probeLoop = Effect.gen(function* () {
+      const startedAt = performance.now();
+      poolProbeStartedAt = startedAt;
+      yield* Effect.callback<void>((resume) => {
+        NodeFS.stat("/", () => resume(Effect.void));
+      });
+      poolLagMs += Math.max(0, performance.now() - startedAt - POOL_PROBE_BASELINE_MS);
+      poolProbeStartedAt = undefined;
+      yield* Effect.sleep(SAMPLE_PERIOD_MS);
+    }).pipe(Effect.forever);
+
+    const onRealClock = Effect.provideService(Clock.Clock, Clock.Clock.defaultValue());
+    yield* Effect.forkScoped(onRealClock(sampleLoop));
+    yield* Effect.forkScoped(onRealClock(probeLoop));
+
+    return () => {
+      const now = performance.now();
+      const pending = poolProbeStartedAt === undefined ? 0 : now - poolProbeStartedAt;
+      return (
+        stalledMs +
+        Math.max(0, now - lastTickAt - SAMPLE_PERIOD_MS) +
+        poolLagMs +
+        Math.max(0, pending - POOL_PROBE_BASELINE_MS)
+      );
+    };
+  },
+);
+
+/**
+ * The stall meter peer calls read. Unset, the reader starts its own meter for
+ * its lifetime; tests set it to simulate a slow home.
+ */
+export const LocalStallMeter = Context.Reference<(() => number) | undefined>(
+  "t3/agentMachines/LocalStallMeter",
+  { defaultValue: () => undefined },
+);

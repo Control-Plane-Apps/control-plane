@@ -680,7 +680,9 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         (yield* ServerConfig.ServerConfig).settingsPath,
       );
       const persisted = decodeJson(file) as {
-        readonly providerInstances: { readonly claudeAgent: { readonly config: { readonly accounts: unknown } } };
+        readonly providerInstances: {
+          readonly claudeAgent: { readonly config: { readonly accounts: unknown } };
+        };
       };
       assert.deepEqual(persisted.providerInstances.claudeAgent.config.accounts, [account]);
     }).pipe(Effect.provide(makeServerSettingsLayer())),
