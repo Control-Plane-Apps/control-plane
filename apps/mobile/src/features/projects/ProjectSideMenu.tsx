@@ -9,16 +9,23 @@ import { View } from "react-native";
 
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useEnvironmentServerConfig, useProjects, useThreadShells } from "../../state/entities";
+import { useHomeCapabilities } from "../home/useHomeSections";
 import { PhoneSideMenu, PhoneSideMenuRow, type PhoneSideMenuAction } from "../layout/PhoneSideMenu";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { ProjectManagersSection } from "./ProjectManagersSection";
+import { settledProjectMenuAgents } from "./projectManagers.logic";
 import { projectSideMenuCapabilities } from "./projectPhoneChrome.logic";
 import { useProjectActions } from "./useProjectActions";
 
 // Fork-owned. The coordinator's left menu on the iPhone (boards
 // Phone-Coordinator-Menu, Clean-Phone-1 to 4): Summary, Memory, Schedules,
 // Project settings, then the Project's managers with their workers, and New thread.
+
+const NO_AGENTS: {
+  readonly agents: ReadonlyArray<EnvironmentThreadShell>;
+  readonly settled: ReadonlySet<EnvironmentThreadShell>;
+} = { agents: [], settled: new Set() };
 
 export function ProjectSideMenu(props: {
   readonly project: EnvironmentProject;
@@ -36,16 +43,35 @@ export function ProjectSideMenu(props: {
   );
   const projects = useProjects();
   const threads = useThreadShells();
+  const capabilities = useHomeCapabilities();
   // Only computed while open: the partition walks every shell.
-  const agents = useMemo(() => {
-    if (!props.open) return [];
+  const { agents, settled } = useMemo(() => {
+    if (!props.open) return NO_AGENTS;
     const scoped = projects.filter((p) => p.environmentId === project.environmentId);
     const scopedThreads = threads.filter((t) => t.environmentId === project.environmentId);
     const entry = partitionAssistants(scoped, scopedThreads, null).assistants.find(
       (candidate) => candidate.project.id === project.id,
     );
-    return entry?.agents ?? [];
-  }, [project.environmentId, project.id, projects, threads, props.open]);
+    const all = entry?.agents ?? [];
+    // Settled agents live on the Settled screen, as on Home; the menu lists the rest.
+    return {
+      agents: all,
+      settled: settledProjectMenuAgents(all, {
+        now: new Date().toISOString(),
+        supportsSnooze: capabilities.snooze.has(project.environmentId),
+        supportsSettlement: capabilities.settlement.has(project.environmentId),
+      }),
+    };
+  }, [
+    capabilities.settlement,
+    capabilities.snooze,
+    project.environmentId,
+    project.id,
+    projects,
+    threads,
+    props.open,
+  ]);
+  const listedCount = agents.length - settled.size;
 
   const actions = useMemo<PhoneSideMenuAction[]>(
     () => [
@@ -123,10 +149,11 @@ export function ProjectSideMenu(props: {
       <ProjectManagersSection
         projectKey={scopedProjectKey(project.environmentId, project.id)}
         agents={agents}
+        settled={settled}
         onOpenThread={openAgent}
       />
       {/* With no managers, keep the gap the section title would have left. */}
-      <View className={agents.length === 0 ? "pt-6" : undefined}>
+      <View className={listedCount === 0 ? "pt-6" : undefined}>
         <PhoneSideMenuRow
           label="New thread"
           icon="add"

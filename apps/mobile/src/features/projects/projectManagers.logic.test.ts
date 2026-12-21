@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   groupProjectManagers,
   managerRunState,
+  settledProjectMenuAgents,
   summaryButtonLabel,
   visibleWorkers,
   type AgentRunState,
@@ -96,5 +97,127 @@ describe("Summary badge", () => {
     expect(summaryButtonLabel(0)).toBe("Summary");
     expect(summaryButtonLabel(1)).toBe("Summary, 1 decision waiting");
     expect(summaryButtonLabel(3)).toBe("Summary, 3 decisions waiting");
+  });
+});
+
+describe("Project menu without settled agents", () => {
+  const NOW = "2026-12-21T12:00:00.000Z";
+  interface Shell {
+    readonly id: string;
+    readonly environmentId: string;
+    readonly createdAt: string;
+    readonly createdByThreadId?: string;
+    readonly settledOverride: "settled" | "active" | null;
+    readonly settledAt: string | null;
+    readonly snoozedUntil: string | null;
+    readonly snoozedAt: string | null;
+    readonly hasPendingApprovals: boolean;
+    readonly hasPendingUserInput: boolean;
+    readonly session: null;
+    readonly latestTurn: null;
+    readonly latestUserMessageAt: null;
+    readonly updatedAt: string;
+    readonly remoteAgent?: never;
+    readonly state: AgentRunState;
+  }
+  const shell = (
+    id: string,
+    options: {
+      readonly createdBy?: string;
+      readonly settled?: boolean;
+      readonly reopened?: boolean;
+      readonly linked?: boolean;
+      readonly state?: AgentRunState;
+    } = {},
+  ): Shell => ({
+    id,
+    environmentId: "local",
+    createdAt: "2026-12-20T00:00:00.000Z",
+    ...(options.createdBy === undefined ? {} : { createdByThreadId: options.createdBy }),
+    settledOverride: options.settled ? "settled" : options.reopened ? "active" : null,
+    settledAt: options.settled ? "2026-12-20T10:00:00.000Z" : null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    session: null,
+    latestTurn: null,
+    latestUserMessageAt: null,
+    updatedAt: "2026-12-20T10:00:00.000Z",
+    // A linked machine's worker row carries its placement; only its presence matters here.
+    ...(options.linked ? { remoteAgent: { machineId: "office-2", threadId: id } as never } : {}),
+    state: options.state ?? null,
+  });
+  const menu = (agents: ReadonlyArray<Shell>, supportsSettlement = true) => {
+    const settled = settledProjectMenuAgents(agents, {
+      now: NOW,
+      supportsSnooze: true,
+      supportsSettlement,
+    });
+    return groupProjectManagers(
+      agents,
+      (entry) => entry.state,
+      (entry) => settled.has(entry),
+    ).map((group) => [group.manager.id, ids(group.workers)]);
+  };
+
+  it("hides settled local and linked agents and keeps idle and finished ones", () => {
+    expect(
+      menu([
+        shell("release", { state: "finished" }),
+        shell("old-release", { settled: true }),
+        shell("office-worker", { createdBy: "release", linked: true, state: "working" }),
+        shell("office-done", { createdBy: "release", linked: true, settled: true }),
+        shell("idle"),
+      ]),
+    ).toEqual([
+      ["release", ["office-worker"]],
+      ["idle", []],
+    ]);
+  });
+
+  it("still hides a settled linked agent when its environment cannot settle threads", () => {
+    expect(
+      menu(
+        [
+          shell("local-settled", { settled: true }),
+          shell("linked", { linked: true, settled: true }),
+        ],
+        false,
+      ),
+    ).toEqual([["local-settled", []]]);
+  });
+
+  it("lists nothing when every agent is settled, and nothing for an empty Project", () => {
+    expect(
+      menu([shell("a", { settled: true }), shell("b", { settled: true, createdBy: "a" })]),
+    ).toEqual([]);
+    expect(menu([])).toEqual([]);
+  });
+
+  it("lists a reopened agent again", () => {
+    const settled = [
+      shell("manager", { settled: true }),
+      shell("worker", { createdBy: "manager" }),
+    ];
+    expect(menu(settled)).toEqual([["worker", []]]);
+    expect(
+      menu([shell("manager", { reopened: true }), shell("worker", { createdBy: "manager" })]),
+    ).toEqual([["manager", ["worker"]]]);
+  });
+
+  it("keeps a settled manager's active worker, under the nearest listed manager above it", () => {
+    expect(
+      menu([
+        shell("lead"),
+        shell("settled-manager", { createdBy: "lead", settled: true }),
+        shell("worker", { createdBy: "settled-manager", state: "working" }),
+        shell("orphan-parent", { settled: true }),
+        shell("orphan", { createdBy: "orphan-parent", state: "working" }),
+      ]),
+    ).toEqual([
+      ["lead", ["worker"]],
+      ["orphan", []],
+    ]);
   });
 });
