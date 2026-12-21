@@ -42,6 +42,7 @@ import { AntigravityDriver } from "./AntigravityDriver.ts";
 
 const hostPlatform = HostProcessPlatform.defaultValue();
 const windowsHost = hostPlatform === "win32";
+const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeRequest = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -596,7 +597,7 @@ it.layer(testLayer)("AntigravityDriver", (it) => {
       yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
       yield* fs.writeFileString(
         tokenPath,
-        JSON.stringify({
+        yield* encodeJsonString({
           token_uri: "https://oauth2.googleapis.com/token",
           client_id: "driver-test-client",
           client_secret: "driver-test-secret",

@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { readMatchedGeminiQuota } from "../antigravityQuotaCli.ts";
@@ -13,6 +14,7 @@ import {
 } from "./antigravityUsageLimits.ts";
 
 const CHECKED_AT = "2026-12-10T15:00:00.000Z";
+const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 function jsonResponse(
   request: Parameters<typeof HttpClientResponse.fromWeb>[0],
@@ -380,7 +382,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(
           tokenPath,
-          JSON.stringify({
+          yield* encodeJsonString({
             token_uri: "https://oauth2.googleapis.com/token",
             client_id: "test-client",
             client_secret: "test-secret",
@@ -520,7 +522,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(
           tokenPath,
-          JSON.stringify({
+          yield* encodeJsonString({
             token_uri: "https://oauth2.googleapis.com/token",
             client_id: "secret-client-id",
             client_secret: "super-secret-value",
