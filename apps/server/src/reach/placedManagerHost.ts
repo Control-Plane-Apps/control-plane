@@ -210,6 +210,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           `This report is not the latest finished work of "${title}", or it is busy again. Read it with cp_agent_read before sending more. Nothing was sent.`,
           true,
         );
+      const nothingToResume = (title: string) =>
+        opFailed(
+          `"${title}" already finished that work, so there is nothing to continue. Send it a message with your answer or the new work. Nothing was sent.`,
+          true,
+        );
       const awaiting = (title: string) =>
         opFailed(
           `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
@@ -332,9 +337,10 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           return yield* settledAlready(record.title);
         const inform = observation && record.recoveredRequestId !== assignment;
         if (result && assignment) {
+          if (!answer && !inform && !managerRecovered && record.recoveredRequestId !== assignment)
+            return yield* nothingToResume(record.title);
           const prior = manager?.resultPlacements?.[result];
           if (
-            (!answer && !inform && !managerRecovered && record.recoveredRequestId !== assignment) ||
             !prior ||
             prior.threadId !== record.threadId ||
             prior.machineId !== record.machineId ||
@@ -409,6 +415,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         managerRecovered ||
         (assignment && !answer && (yield* recoveredDelivery(sql, thread.id, assignment)));
       const inform = observation && !recovered;
+      if (assignment && !answer && !inform && !recovered)
+        return yield* nothingToResume(thread.title);
       if (
         assignment &&
         ((result && manager?.resultPlacements?.[result]) ||
@@ -417,7 +425,6 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             ? !(yield* reportedTurn(sql, caller.id, thread.id, assignment))
             : pending ||
               !idle ||
-              (!inform && !recovered) ||
               !(yield* completedAssignment(sql, caller.id, thread, assignment))))
       )
         return yield* notLatest(thread.title);

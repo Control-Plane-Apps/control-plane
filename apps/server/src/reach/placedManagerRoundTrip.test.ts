@@ -39,6 +39,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
 import {
+  AgentMessageResult,
   AgentPeersResult,
   ThreadSendResult,
   ThreadsToolkit,
@@ -157,6 +158,8 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
       run(toolkit.handle("cp_agent_create", input), AgentCreateResult),
     send: (input: Parameters<typeof threads.handle<"cp_thread_send">>[1]) =>
       run(threads.handle("cp_thread_send", input), ThreadSendResult),
+    message: (input: Parameters<typeof threads.handle<"cp_agent_message">>[1]) =>
+      run(threads.handle("cp_agent_message", input), AgentMessageResult),
     peers: () => run(threads.handle("cp_agent_peers", {}), AgentPeersResult),
     list: () => run(toolkit.handle("cp_agent_list", {}), AgentListResult),
     stop: (agent: ThreadId) => run(toolkit.handle("cp_agent_stop", { agent }), AgentStopResult),
@@ -685,6 +688,199 @@ it.effect("a duplicate waiter sees a committed local Stop before the session pro
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+/** A placed manager is on its turn for one worker's collected result, with the worker in `state`. */
+const reportedWorker = Effect.fn("reportedWorker")(function* (
+  link: Effect.Success<ReturnType<typeof connect>>,
+  createProject: Effect.Success<ReturnType<typeof initializeHome>>,
+  { relay, linked, state }: { relay: boolean; linked: boolean; state: string },
+) {
+  yield* link.peerEngine.dispatch(createProject(peerId));
+  const owner = yield* link.home(toolsFor("home", coordinator));
+  const { threadId: manager } = yield* link.home(
+    owner.create({
+      title: "manager: Review",
+      message: "Delegate review",
+      machine: "peer",
+      manager: true,
+    }),
+  );
+  const client = yield* link.destination(toolsFor("peer", manager));
+  const { threadId: child } = yield* link.destination(
+    client.create({
+      title: "Writer",
+      message: "Correct the draft",
+      machine: linked ? "peer" : "local",
+    }),
+  );
+  const query = linked ? link.peerQuery : yield* ProjectionSnapshotQuery;
+  const assignment = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread
+    .messages[0]!.id;
+  const engine = yield* OrchestrationEngineService;
+  let changes = 0;
+  const session = (threadId: ThreadId, turn: string | null, idle: "ready" | "stopped" = "ready") =>
+    (threadId === manager || linked ? link.peerEngine : engine).dispatch({
+      type: "thread.session.set",
+      threadId,
+      commandId: CommandId.make(`${threadId}:session:${++changes}`),
+      createdAt: TEST_NOW,
+      session: {
+        threadId,
+        status: turn ? "running" : idle,
+        providerName: "codex",
+        providerInstanceId: codex,
+        runtimeMode: "approval-required",
+        activeTurnId: turn ? TurnId.make(turn) : null,
+        lastError: null,
+        updatedAt: TEST_NOW,
+      },
+    });
+  yield* session(child, "draft");
+  yield* session(child, null);
+  if (state === "settled")
+    yield* (linked ? link.peerEngine : engine).dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make("settle-child"),
+      threadId: child,
+    });
+  if (state === "asleep" || state === "settled") yield* session(child, null, "stopped");
+  yield* session(manager, "delegate");
+  yield* session(manager, null);
+  const push = agentPushId(child, assignment);
+  const report = `cp-remote-send:${manager}:result:${encodeURIComponent(push)}`;
+  const messageId = MessageId.make(
+    relay ? `cp-remote-send:${manager}:peer:${agentPushId(manager, report)}` : report,
+  );
+  const replyPath = relay ? [manager, child, manager, coordinator] : [manager, child];
+  const records = yield* RemoteAgentStore;
+  const worker = Option.getOrUndefined(yield* records.get(child));
+  const text = relay ? assignmentAnswer("Use the corrected total") : "Review complete";
+  yield* records.update(manager, (record) => ({
+    ...record,
+    resultReceipts: [push],
+    resultAssignments: { [push]: { assignment: record.firstMessageId!, child } },
+    ...(worker
+      ? {
+          resultPlacements: {
+            [push]: {
+              threadId: child,
+              machineId: worker.machineId,
+              peerProjectId: worker.peerProjectId,
+              createdAt: worker.createdAt,
+              peerCreatedAt: worker.peerCreatedAt ?? worker.createdAt,
+            },
+          },
+        }
+      : {}),
+    peerReceipts: relay ? [{ messageId, senderThreadId: coordinator, text }] : [],
+    inFlight: {
+      messageId,
+      replyPath,
+      replyTo: coordinator,
+      sentAt: TEST_NOW,
+      baselineTurnId: "delegate",
+      suppressed: false,
+    },
+  }));
+  // The home already collected the worker's result.
+  if (worker)
+    yield* records.update(child, (record) => ({
+      ...record,
+      inFlight: null,
+      ...(state === "settled" ? { state: "settled", endedAt: TEST_NOW } : {}),
+    }));
+  yield* link.peerEngine.dispatch({
+    type: "thread.turn.start",
+    threadId: manager,
+    commandId: CommandId.make(messageId),
+    message: {
+      messageId,
+      role: "user",
+      text,
+      attachments: [],
+      source: {
+        kind: "agent",
+        threadId: relay ? coordinator : child,
+        replyPath,
+        ...(relay ? { revisionOf: TurnId.make("delegate") } : {}),
+      },
+    },
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    createdAt: TEST_NOW,
+  });
+  yield* session(manager, "answer");
+  // The manager's next request already started when it answers the report.
+  if (state === "busy") yield* session(child, "newer");
+  return { manager, child, client, query, records, replyPath, session };
+});
+
+const outcome = <A, E extends { readonly message: string }, R>(sent: Effect.Effect<A, E, R>) =>
+  Effect.match(sent, { onFailure: (error) => error.message, onSuccess: () => "sent" });
+
+// Each case compares the tool's own words, so a regression shows what the manager was told.
+for (const linked of [true, false])
+  for (const state of ["awake", "asleep", "busy"] as const)
+    for (const attempt of ["first", "retry", "continue", "follow up", "peer"] as const) {
+      // Only an idle linked worker's machine can refuse a turn after the home accepts the call.
+      if ((!linked || state === "busy") && attempt !== "first") continue;
+      it.effect(
+        `a placed manager reaches its ${state} ${linked ? "linked" : "home"} worker (${attempt})`,
+        () =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-reach-" });
+            yield* Effect.gen(function* () {
+              const createProject = yield* initializeHome(dir);
+              const link = yield* connect(dir);
+              const { child, client, query, records } = yield* reportedWorker(link, createProject, {
+                relay: false,
+                linked,
+                state,
+              });
+              const message = "Correct the total";
+              const send = outcome(
+                link.destination(
+                  client.send(
+                    attempt === "continue"
+                      ? { threadId: child, message: resumeAssignment }
+                      : attempt === "follow up"
+                        ? { threadId: child, message: resumeAssignment, followUp: "review-ready" }
+                        : { threadId: child, message },
+                  ),
+                ),
+              );
+              if (attempt === "continue") {
+                // A bare continuation could rerun finished work, so it needs a recovered delivery.
+                expect(yield* send).not.toBe("sent");
+                const { firstMessageId } = Option.getOrThrow(yield* records.get(child));
+                yield* records.update(child, (record) => ({
+                  ...record,
+                  ...(firstMessageId ? { recoveredRequestId: firstMessageId } : {}),
+                }));
+              } else if (attempt !== "first") {
+                link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted" }));
+                expect(yield* send).not.toBe("sent");
+              }
+              expect(
+                yield* attempt === "peer"
+                  ? outcome(link.destination(client.message({ to: child, message })))
+                  : send,
+              ).toBe("sent");
+              if (linked && (state === "busy" || attempt === "continue")) {
+                // The home keeps it until the worker can start it.
+                const { queuedSends } = Option.getOrThrow(yield* records.get(child));
+                expect(queuedSends).toHaveLength(1);
+                return;
+              }
+              const { messages } = Option.getOrThrow(
+                yield* query.getThreadDetailSnapshot(child),
+              ).thread;
+              expect(messages).toHaveLength(2);
+            }).pipe(Effect.provide(server(dir, "home")));
+          }).pipe(Effect.provide(NodeServices.layer)),
+      );
+    }
+
 for (const { relay, linked, state } of [
   { relay: false, linked: false, state: "awake" },
   { relay: true, linked: false, state: "awake" },
@@ -710,127 +906,8 @@ for (const { relay, linked, state } of [
           const { managerId, workerId } = yield* Effect.scoped(
             Effect.gen(function* () {
               const link = yield* connect(dir);
-              yield* link.peerEngine.dispatch(createProject(peerId));
-              const owner = yield* link.home(toolsFor("home", coordinator));
-              const { threadId: manager } = yield* link.home(
-                owner.create({
-                  title: "manager: Review",
-                  message: "Delegate review",
-                  machine: "peer",
-                  manager: true,
-                }),
-              );
-              const client = yield* link.destination(toolsFor("peer", manager));
-              const { threadId: child } = yield* link.destination(
-                client.create({
-                  title: "Writer",
-                  message: "Correct the draft",
-                  machine: linked ? "peer" : "local",
-                }),
-              );
-              const query = linked ? link.peerQuery : yield* ProjectionSnapshotQuery;
-              const assignment = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child))
-                .thread.messages[0]!.id;
-              const engine = yield* OrchestrationEngineService;
-              let changes = 0;
-              const session = (
-                threadId: ThreadId,
-                turn: string | null,
-                idle: "ready" | "stopped" = "ready",
-              ) =>
-                (threadId === manager || linked ? link.peerEngine : engine).dispatch({
-                  type: "thread.session.set",
-                  threadId,
-                  commandId: CommandId.make(`${threadId}:session:${++changes}`),
-                  createdAt: TEST_NOW,
-                  session: {
-                    threadId,
-                    status: turn ? "running" : idle,
-                    providerName: "codex",
-                    providerInstanceId: codex,
-                    runtimeMode: "approval-required",
-                    activeTurnId: turn ? TurnId.make(turn) : null,
-                    lastError: null,
-                    updatedAt: TEST_NOW,
-                  },
-                });
-              yield* session(child, "draft");
-              yield* session(child, null);
-              if (state === "settled")
-                yield* (linked ? link.peerEngine : engine).dispatch({
-                  type: "thread.settle",
-                  commandId: CommandId.make("settle-child"),
-                  threadId: child,
-                });
-              if (state === "asleep" || state === "settled") yield* session(child, null, "stopped");
-              yield* session(manager, "delegate");
-              yield* session(manager, null);
-              const push = agentPushId(child, assignment);
-              const report = `cp-remote-send:${manager}:result:${encodeURIComponent(push)}`;
-              const messageId = MessageId.make(
-                relay ? `cp-remote-send:${manager}:peer:${agentPushId(manager, report)}` : report,
-              );
-              const replyPath = relay ? [manager, child, manager, coordinator] : [manager, child];
-              const records = yield* RemoteAgentStore;
-              const worker = Option.getOrUndefined(yield* records.get(child));
-              const text = relay ? assignmentAnswer("Use the corrected total") : "Review complete";
-              yield* records.update(manager, (record) => ({
-                ...record,
-                resultReceipts: [push],
-                resultAssignments: { [push]: { assignment: record.firstMessageId!, child } },
-                ...(worker
-                  ? {
-                      resultPlacements: {
-                        [push]: {
-                          threadId: child,
-                          machineId: worker.machineId,
-                          peerProjectId: worker.peerProjectId,
-                          createdAt: worker.createdAt,
-                          peerCreatedAt: worker.peerCreatedAt ?? worker.createdAt,
-                        },
-                      },
-                    }
-                  : {}),
-                peerReceipts: relay ? [{ messageId, senderThreadId: coordinator, text }] : [],
-                inFlight: {
-                  messageId,
-                  replyPath,
-                  replyTo: coordinator,
-                  sentAt: TEST_NOW,
-                  baselineTurnId: "delegate",
-                  suppressed: false,
-                },
-              }));
-              // The home already collected the worker's result.
-              if (worker)
-                yield* records.update(child, (record) => ({
-                  ...record,
-                  inFlight: null,
-                  ...(state === "settled" ? { state: "settled", endedAt: TEST_NOW } : {}),
-                }));
-              yield* link.peerEngine.dispatch({
-                type: "thread.turn.start",
-                threadId: manager,
-                commandId: CommandId.make(messageId),
-                message: {
-                  messageId,
-                  role: "user",
-                  text,
-                  attachments: [],
-                  source: {
-                    kind: "agent",
-                    threadId: relay ? coordinator : child,
-                    replyPath,
-                    ...(relay ? { revisionOf: TurnId.make("delegate") } : {}),
-                  },
-                },
-                runtimeMode: "approval-required",
-                interactionMode: "default",
-                createdAt: TEST_NOW,
-              });
-              yield* session(manager, "answer");
-              // The manager's next request already started when it answers the report.
-              if (state === "busy") yield* session(child, "newer");
+              const { manager, child, client, query, records, replyPath, session } =
+                yield* reportedWorker(link, createProject, { relay, linked, state });
               const send = link.destination(
                 client.send(
                   relay || state === "settled" || state === "busy"
