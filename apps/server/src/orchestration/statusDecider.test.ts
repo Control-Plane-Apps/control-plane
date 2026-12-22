@@ -1,7 +1,16 @@
-import type { OrchestrationReadModel, ProjectStatus } from "@cp/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  type OrchestrationReadModel,
+  ProjectId,
+  type ProjectStatus,
+  TaskId,
+  ThreadId,
+} from "@cp/contracts";
+import * as Effect from "effect/Effect";
 
-import { applyStatusUpsert } from "./statusDecider.ts";
+import { applyStatusUpsert, decideStatusAction } from "./statusDecider.ts";
 
 const NOW = "2026-11-10T12:00:00.000Z";
 const LATER = "2026-11-10T13:00:00.000Z";
@@ -193,4 +202,82 @@ it("preserves explicit waiting signals until cleared or the work changes kind", 
   expect(upsert({ statusKind: "waiting", signal: "clear" }, [row])).not.toHaveProperty("signal");
   expect(upsert({ statusKind: "done" }, [row])).not.toHaveProperty("signal");
   expect(typeof upsert({ statusKind: "done", signal: "risk" }, [row])).toBe("string");
+});
+
+describe("a line the app moved out of Next deploy", () => {
+  const removedDeploy = { version: "1.2.3", explicit: true };
+  const line = (removed: ProjectStatus["removedDeploy"] = removedDeploy): ProjectStatus => ({
+    id: "release",
+    title: "Export",
+    state: "working",
+    kind: "in-progress",
+    summary: "Being built",
+    nextDeploy: false,
+    ...(removed ? { removedDeploy: removed } : {}),
+    updatedAt: NOW,
+  });
+  const restored = { nextDeploy: true, deployVersion: "1.2.3", deployVersionExplicit: true };
+
+  it("keeps its release through ordinary edits", () => {
+    for (const change of [
+      { summary: "Nearly done" },
+      { nextDeploy: false },
+      { statusKind: "done" },
+      { agents: [] },
+    ]) {
+      const next = upsert(change, [line()]);
+      expect(next).toMatchObject({ nextDeploy: false, removedDeploy });
+      expect(next).not.toHaveProperty("deployVersion");
+    }
+  });
+
+  it("gets its release back when the coordinator moves it back or names a new one", () => {
+    const back = upsert({ nextDeploy: true }, [line()]);
+    expect(back).toMatchObject(restored);
+    expect(back).not.toHaveProperty("removedDeploy");
+    const renamed = upsert({ deployVersion: "2.0.0" }, [line()]);
+    expect(renamed).toMatchObject({ ...restored, deployVersion: "2.0.0" });
+    expect(renamed).not.toHaveProperty("removedDeploy");
+    // A version an older server filled in was never the coordinator's choice.
+    const filled = upsert({ nextDeploy: true }, [line({ version: "1.2.3" })]);
+    expect(filled).not.toHaveProperty("deployVersion");
+    expect(filled).not.toHaveProperty("removedDeploy");
+  });
+
+  it.effect("gets its release back when the user moves it back, and keeps it otherwise", () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("p");
+      const coordinator = ThreadId.make("coordinator");
+      const board = {
+        projects: [
+          {
+            id: project,
+            deletedAt: null,
+            assistant: { coordinatorThreadId: coordinator, statuses: [line()] },
+          },
+        ],
+        threads: [],
+      } as unknown as OrchestrationReadModel;
+      const move = (action: "next-deploy" | "everything-else") =>
+        Effect.map(
+          decideStatusAction(board, {
+            type: "project.status.action",
+            commandId: CommandId.make(action),
+            projectId: project,
+            coordinatorThreadId: coordinator,
+            statusId: "release",
+            version: NOW,
+            action,
+            taskId: TaskId.make("task"),
+            createdAt: LATER,
+          }),
+          (event) => (event as { payload: { status: ProjectStatus } }).payload.status,
+        );
+      const back = yield* move("next-deploy");
+      expect(back).toMatchObject(restored);
+      expect(back).not.toHaveProperty("removedDeploy");
+      const kept = yield* move("everything-else");
+      expect(kept).toMatchObject({ nextDeploy: false, removedDeploy });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

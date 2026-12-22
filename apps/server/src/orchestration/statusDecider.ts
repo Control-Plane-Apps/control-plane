@@ -227,6 +227,10 @@ export function rowVersion(status: ProjectStatus | undefined) {
   );
 }
 
+/** The coordinator's release from before the app moved this line, for a move back. */
+const restoredDeploy = (status: ProjectStatus | undefined) =>
+  status?.removedDeploy?.explicit ? status.removedDeploy.version : undefined;
+
 /** Closed, rather than checked off by the user. */
 const isHiddenByClose = (status: ProjectStatus) =>
   status.closed !== undefined && status.dismissedAt === status.closed.at;
@@ -512,7 +516,8 @@ export function applyStatusUpsert(input: {
   // Only the coordinator names a release. Older servers filled in this app's own
   // next version on every board, so a target they stored is dropped.
   const deployVersion = nextDeploy
-    ? (change.deployVersion ?? (stored?.deployVersionExplicit ? stored.deployVersion : undefined))
+    ? (change.deployVersion ??
+      (stored?.deployVersionExplicit ? stored.deployVersion : restoredDeploy(stored)))
     : undefined;
   // Closing an action the user finished keeps what their Undo restores, or its task.
   const userDone =
@@ -532,6 +537,7 @@ export function applyStatusUpsert(input: {
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
+    ...(!nextDeploy && stored?.removedDeploy ? { removedDeploy: stored.removedDeploy } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
     kind,
@@ -1218,11 +1224,17 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
-    const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const { deployVersion, deployVersionExplicit, removedDeploy, ...rest } = status;
+    const release =
+      status.nextDeploy && deployVersionExplicit ? deployVersion : restoredDeploy(status);
     const target =
-      command.action === "next-deploy" && status.nextDeploy && deployVersionExplicit
-        ? { ...(deployVersion ? { deployVersion } : {}), deployVersionExplicit }
-        : {};
+      command.action === "everything-else"
+        ? removedDeploy
+          ? { removedDeploy }
+          : {}
+        : release
+          ? { deployVersion: release, deployVersionExplicit: true }
+          : {};
     return yield* statusEvent(command, status.id, {
       ...rest,
       ...target,
