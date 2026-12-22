@@ -132,9 +132,11 @@ export const make = Effect.gen(function* () {
         }
         if (Option.isSome(sql)) {
           const active =
-            yield* sql.value`SELECT 1 FROM manager_phases WHERE project_id=${thread.projectId}
+            yield* sql.value`SELECT 1 FROM manager_phases q WHERE project_id=${thread.projectId}
             AND (manager_id=${thread.id} OR next_worker_id=${thread.id})
-            AND stopped IS NULL AND receipt_state IS NOT NULL AND receipt_state!='verified' LIMIT 1`;
+            AND stopped IS NULL AND receipt_state IS NOT NULL AND receipt_state!='verified'
+              AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=q.request_id
+                AND r.scope_version=q.scope_version AND r.revision=q.receipt_revision AND r.state='not-needed') LIMIT 1`;
           if (active.length) return null;
         }
         const uuid = yield* crypto.randomUUIDv4;

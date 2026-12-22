@@ -1,6 +1,10 @@
 import { hasProgressOrigin } from "../../progressAuthority.ts";
 import { isProgressQuestion } from "../../../orchestration/progressClarification.ts";
-import { assignmentEvidence, reportAssignment } from "../../../orchestration/assignmentReceipts.ts";
+import {
+  assignmentEvidence,
+  assignmentDecision,
+  receiptResult,
+} from "../../../orchestration/assignmentReceipts.ts";
 import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
@@ -2543,7 +2547,7 @@ const make = Effect.gen(function* () {
             home.machine,
             scope.sender,
             { action: "receipt", receipt: input },
-            Schema.Struct({ recorded: Schema.Boolean }),
+            Schema.Struct({ recorded: Schema.Boolean, reason: Schema.optionalKey(Schema.String) }),
             home.direct,
           ).pipe(
             Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
@@ -2552,17 +2556,24 @@ const make = Effect.gen(function* () {
         if (!phaseDb) return yield* new PeerMessagingUnavailableError({});
         if (!input.requestId.startsWith(MANAGER_PHASE_PREFIX)) {
           const records = (yield* remote.list(scope.project.id)).map(({ record }) => record);
-          return {
-            recorded: yield* toSendFailure(
-              reportAssignment(phaseDb, engine, scope.project.id, scope.sender.id, records, input),
+          return receiptResult(
+            yield* toSendFailure(
+              assignmentDecision(
+                phaseDb,
+                engine,
+                scope.project.id,
+                scope.sender.id,
+                records,
+                input,
+              ),
             ),
-          };
+          );
         }
-        return {
-          recorded: yield* toSendFailure(
-            managerPhases(phaseDb).receipt(scope.project.id, scope.sender.id, input),
+        return receiptResult(
+          yield* toSendFailure(
+            managerPhases(phaseDb).receiptDecision(scope.project.id, scope.sender.id, input),
           ),
-        };
+        );
       }),
 
     cp_agent_message: (input) =>

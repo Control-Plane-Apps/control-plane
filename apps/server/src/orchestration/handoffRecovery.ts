@@ -30,6 +30,7 @@ export type Handoff = {
   state: "queued" | "delivered" | "accepted" | "working" | "blocked" | "verified";
   since: string;
   reason: string | null;
+  running?: boolean | number;
   held: number;
   completed: number;
   machine: string | null;
@@ -50,7 +51,7 @@ export const readHandoffs = (
     COALESCE(q.next_worker_id,q.manager_id) AS target,q.request_id AS request,
     q.assignment_id AS assignment,q.phase_id AS phase,q.scope_version AS version,
     q.receipt_revision AS revision,q.receipt_state AS state,q.receipt_evidence AS evidence,
-    r.recorded_at AS since,
+    r.recorded_at AS since, (v.state='running') IS TRUE AS running,
     CASE WHEN q.receipt_state='queued' THEN q.blocker END AS queueBlocker,
     json_extract(q.linked_route,'$.machineId') AS machine,
     json_extract(q.linked_route,'$.peerProjectId') AS peerProject,
@@ -129,7 +130,9 @@ export function withLinkedOwner(row: Handoff, records: readonly RemoteAgentRecor
     owner.failedStartRequestId === agentCreateIds(row.manager, row.request).messageId
   )
     return { ...row, reason: "Provider failed to start" };
-  return row;
+  return owner.lastPhase === "running" || owner.lastPhase === "starting"
+    ? { ...row, running: true }
+    : row;
 }
 
 // All three consumers use the same evidence, including when rechecking a
@@ -164,7 +167,8 @@ export const currentHandoffs = (
         true,
       );
       for (const q of ordinary) {
-        if (q.receiptState === "verified" && !includeVerified) continue;
+        if (q.receiptState === "not-needed" || (q.receiptState === "verified" && !includeVerified))
+          continue;
         // An approved phase bound to the same worker owns its recovery clock.
         if (
           phases.some(
@@ -193,6 +197,7 @@ export const currentHandoffs = (
           reason: q.reason ?? (q.receiptState === "blocked" ? "Owner reported a blocker" : null),
           held: home.held || q.hold || q.stopped ? 1 : 0,
           completed: q.completed,
+          running: !!q.running,
           machine: owner?.machineId ?? null,
           peerProject: owner?.peerProjectId ?? null,
           created: owner?.createdAt ?? null,
@@ -207,23 +212,66 @@ export const currentHandoffs = (
 
 export const recoveryPrefix = STATUS_MESSAGE_PREFIX + "handoff:";
 
+// The notice id names its request and scope. Resolve them against the receipts
+// that produced it, so the notice's text is never read as evidence. A replaced
+// scope or a request with no single owner resolves to nothing.
+export const noticeHandoff = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[],
+  id: string,
+  project: ProjectId,
+  coordinator: ThreadId,
+) {
+  const phases = yield* readHandoffs(sql, project, true);
+  const ordinary = yield* assignmentEvidence(sql, project, coordinator, records, true);
+  const [match, extra] = [
+    ...phases,
+    ...ordinary.map((q) => ({
+      request: q.requestId,
+      version: q.scopeVersion,
+      target: q.targetId,
+      assignment: q.assignmentId,
+    })),
+  ].filter((row) =>
+    id.startsWith(
+      recoveryPrefix +
+        encodeURIComponent(
+          JSON.stringify([project, coordinator, row.request, row.version]).slice(0, -1) + ",",
+        ),
+    ),
+  );
+  return extra ? undefined : match;
+});
+
+// Older IDs appended the state and reason. A changed explanation does not
+// create another outstanding request, even after the server restarts.
+export const alreadyNotified = (sql: SqlClient.SqlClient, id: string) => {
+  const legacy = id.slice(0, -encodeURIComponent("]").length) + encodeURIComponent(",");
+  return sql`SELECT 1 FROM orchestration_command_receipts WHERE status='accepted'
+    AND (command_id=${id} OR command_id GLOB ${legacy + "*"}) LIMIT 1`.pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
+};
+
 export function recoveryWake(row: Handoff, now: number, minutes: number) {
-  if (row.held || row.state === "verified") return;
+  if (
+    row.held ||
+    row.state === "verified" ||
+    row.running ||
+    row.reason?.includes("settled before verification") ||
+    row.reason === "Linked owner lost before verification" ||
+    row.reason === "Owner unavailable" ||
+    row.reason === "Manager unavailable" ||
+    row.reason === "Ownership transferred, awaiting a new request"
+  )
+    return;
   const stalled = minutes > 0 && now >= Date.parse(row.since) + minutes * 60_000;
   const reason = row.reason ?? (stalled ? "No new progress receipt" : null);
   if (!reason) return;
   const id =
     recoveryPrefix +
     encodeURIComponent(
-      JSON.stringify([
-        row.project,
-        row.coordinator,
-        row.request,
-        row.version,
-        row.revision,
-        row.state,
-        reason,
-      ]),
+      JSON.stringify([row.project, row.coordinator, row.request, row.version, row.revision]),
     );
   const text = [
     "Handoff review requested. " + reason + ".",
@@ -286,50 +334,42 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
       status.agents?.includes(row.target) ||
       (row.manager !== row.coordinator && status.agents?.includes(row.manager)),
   );
+  if (statusKindOf(status) === "waiting") return status;
   const exact = linked.filter((row) => row.assignment === status.id);
   const direct = linked.filter((row) => status.agents?.includes(row.target));
-  const current = direct.length ? direct : linked;
+  const candidates = exact.length ? exact : linked;
+  const current = exact.length ? exact : direct.length ? direct : linked;
   const active = current.filter((row) => row.state !== "verified");
-  const matches = exact.length ? exact : active.length ? active : direct;
-  if (new Set(matches.map((row) => row.assignment)).size !== 1) return status;
-  const phase = matches.find((row) => row.state !== "verified") ?? matches[0];
-  if (!phase) return status;
-  const verified = phase.state === "verified";
-  const blocker = verified ? null : phase.held ? "Stopped or held" : phase.reason;
-  const queueDetail = phase.queueBlocker && !phase.held ? phase.queueBlocker : null;
-  const label = blocker
-    ? "Blocked, " + blocker
-    : verified
-      ? "Verified"
-      : phase.completed
-        ? "Result awaiting verification"
-        : {
-            queued: "Queued",
-            delivered: "Delivered, awaiting explicit acceptance",
-            accepted: "Explicitly accepted",
-            working: "Working",
-            blocked: "Blocked",
-            verified: "Verified",
-          }[phase.state];
-  const detail = [
-    phase.phase + " (scope v" + phase.version + ")",
-    label,
-    queueDetail,
-    phase.evidence,
-  ]
-    .filter(Boolean)
-    .join(". ")
-    .slice(0, 600);
-  // A verified phase does not close the coordinator's workstream.
-  if (statusKindOf(status) === "waiting") return { ...status, detail };
-  const kind = blocker
-    ? "waiting"
-    : phase.state === "working" && !phase.completed
-      ? "in-progress"
-      : "queued";
+  const singleAssignment = new Set(active.map((row) => row.assignment)).size === 1;
+  const blocked = singleAssignment
+    ? active.find((row) => row.held || row.state === "blocked" || row.reason)
+    : undefined;
+  // A blocked manager can have an independently running child. Only an
+  // aggregate may reflect that activity, and a hold still takes precedence.
+  const aggregateManager =
+    !exact.length && blocked && !active.some((row) => row.held) ? blocked.target : undefined;
+  if (
+    candidates.some(
+      (row) =>
+        (!blocked ||
+          (row.manager === aggregateManager &&
+            row.target !== aggregateManager &&
+            row.assignment !== blocked.assignment)) &&
+        !row.held &&
+        !row.reason &&
+        row.state !== "verified" &&
+        row.state !== "blocked" &&
+        (row.running || (row.state === "working" && !row.completed)),
+    )
+  )
+    return { ...status, kind: "in-progress", state: statusStateForKind("in-progress") };
+  if (!singleAssignment) return status;
+  const blocker = blocked?.held
+    ? "Work is on hold"
+    : (blocked?.reason ?? (blocked ? "Work is blocked" : null));
+  const kind = blocker ? "waiting" : "queued";
   return {
     ...status,
-    detail,
     kind,
     state: statusStateForKind(kind),
     ...(blocker ? { waitingOn: blocker } : {}),

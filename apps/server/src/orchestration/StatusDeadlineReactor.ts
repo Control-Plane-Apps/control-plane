@@ -2,7 +2,12 @@ import { FetchHttpClient } from "effect/unstable/http";
 import packageJson from "../../package.json" with { type: "json" };
 import { requirePeerIdentity } from "../agentMachines/AgentMachineClient.ts";
 import { includesRelease, statusExpiry } from "./statusDecider.ts";
-import { currentHandoffs, pendingInterruption, recoveryWake } from "./handoffRecovery.ts";
+import {
+  alreadyNotified,
+  currentHandoffs,
+  pendingInterruption,
+  recoveryWake,
+} from "./handoffRecovery.ts";
 
 /**
  * Handles a Status decision's deadline once it passes without a reply.
@@ -494,6 +499,10 @@ export const make = Effect.gen(function* () {
     for (const row of handoffs) {
       const wake = recoveryWake(row, nowMs, stallMinutes);
       if (!wake || nudged.has(wake.id) || (yield* pendingInterruption(sql, row))) continue;
+      if (yield* alreadyNotified(sql, wake.id)) {
+        nudged.add(wake.id);
+        continue;
+      }
       const entry = {
         projectId: row.project,
         coordinatorThreadId: row.coordinator,

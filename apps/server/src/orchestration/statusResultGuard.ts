@@ -5,6 +5,8 @@ import {
   ProjectId,
   type ProjectStatus,
   type RemoteAgentRecord,
+  SCHEDULE_MESSAGE_PREFIX,
+  STATUS_MESSAGE_PREFIX,
   isAgentPushMessageId,
   statusKindOf,
   type OrchestrationCommand,
@@ -20,8 +22,14 @@ import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.t
 import { isActiveManager, remotePhase, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
+import { noticeHandoff, recoveryPrefix } from "./handoffRecovery.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
-import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "./agentProtocol.ts";
+import {
+  AGENT_DELIVERY_START_PREFIX,
+  agentPushId,
+  agentDeliveryStartId,
+  agentDeliveryRetryId,
+} from "./agentProtocol.ts";
 
 // Settlement can follow delivery before the manager reports back. Only Status
 // may use that history. Stop with archive also settles and clears stoppingAt,
@@ -148,6 +156,130 @@ export const carriedStatusAssignment = (
     ? assignment
     : undefined;
 
+// Check the original message as well as the projection. A lost source on a
+// projected agent message must never turn its quoted text into a user request.
+const directMessage = (sql: SqlClient.SqlClient) => sql`
+  m.role='user' AND m.message_id NOT GLOB 'agent-*' AND m.message_id NOT GLOB 'server:*'
+  AND (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
+    OR m.message_id GLOB 'cp-status:*:question:*')
+  AND EXISTS (SELECT 1 FROM orchestration_events original
+    WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
+      AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
+      AND json_extract(original.payload_json,'$.messageId')=m.message_id
+      AND json_extract(original.payload_json,'$.role')='user'
+      AND ((m.source_json IS NULL AND json_type(original.payload_json,'$.source') IS NULL)
+        OR (json_extract(m.source_json,'$.kind')='remote-user'
+          AND json_extract(original.payload_json,'$.source.kind')='remote-user')))`;
+
+// A schedule, deadline reminder, handoff notice, stall nudge or task the user
+// handed over, written by this server for the coordinator. It may update Status
+// but is never the user speaking, so keep it out of directMessage and
+// acceptedDirectSteer. The id proves nothing: clients choose their own message
+// and command ids. Only the internal append stamps deferredTurn under the
+// message's own command id, and every agent or peer append names its sender.
+const serverNotice = (sql: SqlClient.SqlClient) => sql`
+  m.role='user'
+  AND EXISTS (SELECT 1 FROM orchestration_events original
+    WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
+      AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
+      AND original.command_id=m.message_id
+      AND json_extract(original.metadata_json,'$.deferredTurn')=1
+      AND json_extract(original.payload_json,'$.messageId')=m.message_id
+      AND json_extract(original.payload_json,'$.role')='user'
+      AND (((m.message_id GLOB ${SCHEDULE_MESSAGE_PREFIX + "*"}
+          OR m.message_id GLOB ${STATUS_MESSAGE_PREFIX + "*"})
+        AND json_extract(m.source_json,'$.kind')='agent'
+        AND json_type(m.source_json,'$.threadId') IS NULL
+        AND json_extract(original.payload_json,'$.source.kind')='agent'
+        AND json_type(original.payload_json,'$.source.threadId') IS NULL)
+      -- An agent's handover names its sender. The user's has no source.
+      OR (m.message_id GLOB 'cp-send:*:task-handoff:*' AND m.source_json IS NULL
+        AND json_type(original.payload_json,'$.source') IS NULL)))
+  AND (request.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id
+    -- Compaction reissues a start it held. A notice that already ran cannot return.
+    OR (request.command_id GLOB 'server:after-compaction:*'
+      AND EXISTS (SELECT 1 FROM orchestration_events held
+        WHERE held.aggregate_kind='thread' AND held.stream_id=m.thread_id
+          AND held.event_type='thread.turn-start-requested' AND held.sequence<request.sequence
+          AND held.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id)
+      AND NOT EXISTS (SELECT 1 FROM projection_turns ran WHERE ran.thread_id=m.thread_id
+        AND ran.pending_message_id=m.message_id AND ran.turn_id IS NOT NULL
+        AND ran.state IS NOT 'running')))`;
+
+// Consult the durable acknowledgment rather than the bounded activity list.
+// Providers can repeat the running session while acknowledging a steer. Require
+// the same turn at the request and uninterrupted ownership through the write.
+const acceptedDirectSteer = (
+  sql: SqlClient.SqlClient,
+  actor: ThreadId,
+  turn: string,
+  root: number,
+) =>
+  sql`SELECT 1 FROM orchestration_events ack
+    JOIN orchestration_command_receipts receipt ON receipt.command_id=ack.command_id
+      AND receipt.aggregate_id=ack.stream_id AND receipt.result_sequence=ack.sequence AND receipt.status='accepted'
+    JOIN orchestration_events request ON request.sequence=(
+      SELECT max(r.sequence) FROM orchestration_events r WHERE r.aggregate_kind='thread'
+        AND r.stream_id=ack.stream_id AND r.event_type='thread.turn-start-requested' AND r.sequence<ack.sequence)
+    JOIN projection_thread_messages m ON m.thread_id=ack.stream_id AND m.role='user'
+      AND m.message_id=json_extract(request.payload_json,'$.messageId') AND m.source_json IS NULL
+      AND m.message_id NOT GLOB 'cp-*' AND ${directMessage(sql)}
+    WHERE ack.aggregate_kind='thread' AND ack.stream_id=${actor} AND ack.sequence>${root}
+      AND ack.event_type='thread.activity-appended' AND ack.command_id GLOB 'server:user-steer:*'
+      AND json_extract(ack.payload_json,'$.activity.kind')='provider.user-steer.accepted'
+      AND json_extract(ack.payload_json,'$.activity.turnId')=${turn}
+      AND json_extract(ack.payload_json,'$.activity.payload.requestId')=m.message_id
+      AND request.sequence>${root}
+      AND EXISTS (SELECT 1 FROM orchestration_events active WHERE active.aggregate_kind='thread'
+        AND active.stream_id=ack.stream_id AND active.event_type='thread.session-set'
+        AND active.sequence>${root} AND active.sequence<request.sequence
+        AND active.sequence=(SELECT max(s.sequence) FROM orchestration_events s
+          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id AND s.sequence<request.sequence
+            AND s.event_type IN ('thread.session-set','thread.history-restored','thread.created'))
+        AND json_extract(active.payload_json,'$.session.activeTurnId')=${turn}
+        AND json_extract(active.payload_json,'$.session.status')='running')
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events stop WHERE stop.aggregate_kind='thread'
+        AND stop.stream_id=ack.stream_id AND stop.sequence>${root}
+        AND stop.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested'))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events transition
+        WHERE transition.aggregate_kind='thread' AND transition.stream_id=ack.stream_id
+          AND transition.sequence>request.sequence
+          AND (transition.event_type IN ('thread.created','thread.history-restored')
+            OR (transition.event_type='thread.session-set' AND (
+              json_extract(transition.payload_json,'$.session.status') IS NOT 'running'
+              OR json_extract(transition.payload_json,'$.session.activeTurnId') IS NOT ${turn}))))
+    LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
+
+// A handoff notice grants no authority. It may update only the row for its own
+// request, and only at the revision that stood when the notice was written.
+const permitsHandoffWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { projectId, change }: Extract<OrchestrationCommand, { type: "project.status.set" }>,
+  coordinator: ThreadId,
+  notice: string,
+  placements: Effect.Effect<readonly RemoteAgentRecord[], RemoteAgentStoreError>,
+) {
+  const refused =
+    "A handoff notice can only update the row for its own request, unchanged since the notice. Record receipts with cp_agent_receipt." as const;
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  if (board?.coordinatorThreadId !== coordinator) return refused;
+  const handoff = yield* noticeHandoff(sql, yield* placements, notice, projectId, coordinator);
+  if (!handoff) return refused;
+  const exact = board.statuses?.filter((s) => s.id === handoff.assignment) ?? [];
+  // A thread link alone cannot distinguish concurrent assignments.
+  const [row, extra] = exact.length ? exact : openStatusesForAgent(board.statuses, handoff.target);
+  if (!row || extra || row.id !== change.id || row.decision) return refused;
+  const [current] = yield* sql`SELECT 1 FROM orchestration_events notice
+    WHERE notice.aggregate_kind='thread' AND notice.stream_id=${coordinator}
+      AND notice.event_type='thread.message-sent' AND notice.command_id=${notice}
+      AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
+        WHERE aggregate_kind='project' AND stream_id=${projectId}
+          AND event_type='project.status-updated'
+          AND json_extract(payload_json,'$.statusId')=${row.id})`;
+  return current ? true : refused;
+});
+
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
 export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
@@ -161,15 +293,68 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   if (command.remoteActor || command.actor === "status-model") return true;
   if (!command.actorThreadId) return false;
   const { actorThreadId, projectId, change } = command;
-  const latestStart = (threadId: string) => sql<{ messageId: string; sequence: number }>`
+  const latestStart = (threadId: string, messageId?: string) => sql<{
+    messageId: string;
+    sequence: number;
+  }>`
     SELECT json_extract(payload_json, '$.messageId') AS messageId, sequence
     FROM orchestration_events
     WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
       AND event_type = 'thread.turn-start-requested'
+      AND (${messageId ?? null} IS NULL OR json_extract(payload_json,'$.messageId')=${messageId ?? null})
     ORDER BY sequence DESC LIMIT 1
   `;
-  const [start] = yield* latestStart(actorThreadId);
-  if (!start || !isAgentPushMessageId(start.messageId)) return true;
+  const [latestRequest] = yield* latestStart(actorThreadId);
+  let adopted = latestRequest;
+  const session = model.threads.find((thread) => thread.id === actorThreadId)?.session;
+  if (session?.status === "running") {
+    if (!session.activeTurnId) return "The running session has no active turn ID.";
+    // A queued start cannot change the authority of a running turn in either direction.
+    const [root, extra] = yield* sql<{ messageId: string }>`
+      SELECT t.pending_message_id AS messageId
+      FROM projection_thread_sessions s JOIN projection_turns t
+        ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id AND t.state='running'
+      JOIN projection_thread_messages m ON m.thread_id=t.thread_id
+        AND m.message_id=t.pending_message_id AND m.role='user'
+      WHERE s.thread_id=${actorThreadId} AND s.status='running' AND s.active_turn_id=${session.activeTurnId}`;
+    if (!root || extra) return "The running turn has no unambiguous request.";
+    if (latestRequest?.messageId !== root.messageId)
+      [adopted] = yield* latestStart(actorThreadId, root.messageId);
+    if (!adopted) return "The running turn has no matching start.";
+    if (
+      latestRequest?.messageId !== root.messageId &&
+      (yield* acceptedDirectSteer(sql, actorThreadId, session.activeTurnId, adopted.sequence))
+    )
+      return true;
+  }
+  const start = adopted;
+  // A freshly created coordinator may seed the board before its first session.
+  if (!start) {
+    if (session || !model.threads.some((t) => t.id === actorThreadId)) return false;
+    const [prior] = yield* sql`SELECT 1 FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND event_type IN ('thread.session-set','thread.message-sent')
+      UNION ALL SELECT 1 FROM projection_thread_messages WHERE thread_id=${actorThreadId}
+      LIMIT 1`;
+    return !prior;
+  }
+  if (!isAgentPushMessageId(start.messageId)) {
+    const [permitted] = yield* sql`SELECT 1 FROM orchestration_events request
+      JOIN projection_thread_messages m ON m.thread_id=request.stream_id
+        AND m.message_id=json_extract(request.payload_json,'$.messageId')
+      WHERE request.sequence=${start.sequence}
+        AND ((${directMessage(sql)}) OR (${serverNotice(sql)}))`;
+    if (permitted && start.messageId.startsWith(recoveryPrefix))
+      return yield* permitsHandoffWrite(
+        sql,
+        model,
+        command,
+        actorThreadId,
+        start.messageId,
+        placements,
+      );
+    return !!permitted;
+  }
   const [delivery] = yield* sql<{ sender: string | null }>`
     SELECT json_extract(source_json, '$.threadId') AS sender
     FROM projection_thread_messages

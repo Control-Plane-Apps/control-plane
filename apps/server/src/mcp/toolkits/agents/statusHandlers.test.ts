@@ -13,6 +13,7 @@ import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
+import { agentDeliveryStartId } from "../../../orchestration/agentProtocol.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -1178,10 +1179,56 @@ describe("the coordinator note", () => {
   );
 });
 
+const userMessage = (text: string) =>
+  dispatch({
+    type: "thread.turn.start",
+    commandId: nextCommandId(),
+    threadId: COORDINATOR,
+    message: {
+      messageId: MessageId.make(`user-${commandCounter}`),
+      role: "user",
+      text,
+      attachments: [],
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdAt: NOW,
+  });
+
 describe("StatusDeadlineReactor", () => {
   const reminders = Effect.map(messagesOf(COORDINATOR), (messages) =>
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
+
+  /** Starts a sent notice as the completion reactor does, in its own coordinator turn. */
+  const startNotice = (messageId: MessageId) =>
+    Effect.gen(function* () {
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(agentDeliveryStartId(messageId)),
+        threadId: COORDINATOR,
+        message: { messageId, role: "user", text: "Notice", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+      yield* dispatch({
+        type: "thread.session.set",
+        commandId: nextCommandId(),
+        threadId: COORDINATOR,
+        session: {
+          threadId: COORDINATOR,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: CODEX,
+          runtimeMode: "full-access",
+          activeTurnId: TurnId.make("notice-turn"),
+          lastError: null,
+          updatedAt: NOW,
+        },
+        createdAt: NOW,
+      });
+    });
 
   it.effect("wakes home once for a linked start failure without replaying the assignment", () =>
     withSeededEngine(
@@ -1199,6 +1246,15 @@ describe("StatusDeadlineReactor", () => {
           assignment: { requestId, action: "Review", since: NOW, outcome: "failed" },
         });
         yield* store.put(record);
+        const tools = yield* statusTools;
+        const lost = {
+          kind: "in-progress",
+          id: "lost",
+          title: "Lost",
+          summary: "Starting.",
+          agents: [ThreadId.make(record.threadId)],
+        } as const;
+        yield* tools.set(COORDINATOR, lost);
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* reactor.sweep;
         yield* reactor.sweep;
@@ -1211,6 +1267,12 @@ describe("StatusDeadlineReactor", () => {
         expect(notices[0]?.text).toContain("Provider failed to start");
         expect(notices[0]?.text).toContain(requestId);
         expect(yield* store.list).toEqual([record]);
+        yield* startNotice(notices[0]!.messageId);
+        const elsewhere = { kind: "in-progress", id: "new", title: "New", summary: "New" } as const;
+        expect((yield* tools.set(COORDINATOR, elsewhere).pipe(Effect.flip)).message).toContain(
+          "can only update the row for its own request",
+        );
+        yield* tools.set(COORDINATOR, { ...lost, summary: "It never started." });
       }),
     ),
   );
@@ -1290,6 +1352,22 @@ describe("StatusDeadlineReactor", () => {
         expect(decision?.deadlineHandled?.outcome).toBe("reminded");
         // Still waiting on the user: a reminder never answers the question.
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").state).toBe("needs-you");
+        // The turn may update the row but cannot record an answer for the user.
+        yield* startNotice(sent[0]!.messageId);
+        const confirm = {
+          kind: "decide",
+          id: "payouts",
+          confirmAnswer: { messageId: sent[0]!.messageId, openedAt: decision!.openedAt },
+        } as const;
+        expect((yield* tools.set(COORDINATOR, confirm).pipe(Effect.flip)).message).toContain(
+          "Review the current answer before confirming receipt.",
+        );
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", summary: "Still waiting." });
+        const open = statusOf(yield* readMarker(PROJECT_ID), "payouts");
+        expect(open).toMatchObject({ state: "needs-you", summary: "Still waiting." });
+        expect(open.decision?.answeredAt).toBeUndefined();
+        expect(open.decision?.answeredWith).toBeUndefined();
+        expect(open.decision?.answerMessageId).toBeUndefined();
       }),
     ),
   );
@@ -1297,6 +1375,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("reminds again only for a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout deadline");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -1401,6 +1480,13 @@ describe("StatusDeadlineReactor", () => {
         expect(
           statusOf(yield* readMarker(PROJECT_ID), "payouts").decision?.deadlineHandled,
         ).toMatchObject({ outcome: "accepted" });
+        yield* startNotice(sent!.messageId);
+        const acted = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "payouts",
+          summary: "Piloting with 5 inspectors.",
+        });
+        expect(acted.status?.state).toBe("working");
       }),
     ),
   );
@@ -1452,22 +1538,6 @@ describe("StatusDeadlineReactor", () => {
       }),
     ),
   );
-
-  const userMessage = (text: string) =>
-    dispatch({
-      type: "thread.turn.start",
-      commandId: nextCommandId(),
-      threadId: COORDINATOR,
-      message: {
-        messageId: MessageId.make(`user-${commandCounter}`),
-        role: "user",
-        text,
-        attachments: [],
-      },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      createdAt: NOW,
-    });
 
   it.effect("withdraws a queued answer without replacing it or consuming another question", () =>
     withSeededEngine(
@@ -1745,6 +1815,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("never carries a passed deadline into a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout question");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -2758,6 +2829,7 @@ describe("Stalled rows", () => {
   it.effect("records whether the user answered with the recommendation or a reply", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Ask about the payout pilot");
         const tools = yield* statusTools;
         const saved = yield* tools.set(COORDINATOR, PAYOUTS);
         const decision = saved.status!.decision!;
@@ -3448,6 +3520,7 @@ const quietEnvironment = {
 it.effect("reports the terminal state of steered answers locally and in linked overviews", () =>
   assistantTest(
     Effect.gen(function* () {
+      yield* userMessage("Track the payout decisions");
       const tools = yield* statusTools;
       const sql = yield* SqlClient.SqlClient;
       const failed: string[] = [];

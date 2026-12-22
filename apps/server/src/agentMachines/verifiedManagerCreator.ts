@@ -121,12 +121,27 @@ const matches = (record: RemoteAgentRecord, expected: RemoteAgentRecord) =>
   record.peerProjectId === expected.peerProjectId &&
   (record.peerCreatedAt ?? record.createdAt) === (expected.peerCreatedAt ?? expected.createdAt);
 
-export function boundManagerPlacement(child: RemoteAgentRecord, manager: RemoteAgentRecord) {
+export function boundManagerPlacement(
+  child: RemoteAgentRecord,
+  manager: RemoteAgentRecord,
+  closing = false,
+) {
   const placement = child.creatorPlacement;
   return (
     !child.manager &&
     manager.manager === true &&
-    isActivePlacement(child) &&
+    (isActivePlacement(child) ||
+      (closing &&
+        child.state === "settled" &&
+        !!child.endedAt &&
+        !child.archiveConfirmed &&
+        !child.inFlight &&
+        !child.queuedSends.length &&
+        !child.stoppingAt &&
+        !child.waitId &&
+        !child.preservedMoveWaitId &&
+        !child.unreachableSince &&
+        !child.handoff)) &&
     isActivePlacement(manager) &&
     !!child.threadId &&
     !!child.machineId &&
@@ -156,6 +171,7 @@ export const currentManagerCreator = Effect.fnUntraced(function* (
   records: readonly RemoteAgentRecord[],
   child: RemoteAgentRecord,
   manager: RemoteAgentRecord,
+  closing = false,
 ) {
   const { homeProjectId, creatorThreadId, threadId } = manager;
   const [worker, extraWorker] = records.filter((r) => r.threadId === child.threadId);
@@ -168,7 +184,7 @@ export const currentManagerCreator = Effect.fnUntraced(function* (
     records.some((r) => r.threadId === creatorThreadId) ||
     !matches(worker, child) ||
     !matches(creator, manager) ||
-    !boundManagerPlacement(worker, creator)
+    !boundManagerPlacement(worker, creator, closing)
   )
     return false;
   const rows = yield* sql`SELECT 1 FROM projection_projects p

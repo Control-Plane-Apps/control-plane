@@ -897,6 +897,8 @@ export const makeQuietChecks = Effect.gen(function* () {
             LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
             WHERE q.project_id=${p.id} AND q.coordinator_id=${threadId}
               AND q.receipt_state IS NOT NULL AND q.receipt_state!='verified'
+              AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=q.request_id
+                AND r.scope_version=q.scope_version AND r.revision=q.receipt_revision AND r.state='not-needed')
               AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
                 AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
             ORDER BY q.rowid DESC`;
