@@ -33,8 +33,8 @@ export type PhoneLine = ReturnType<typeof phoneLine>;
 
 const stageLabels = {
   question: "Needs you",
-  stuck: "Stuck",
-  waiting: "Waiting",
+  stuck: "Action needed",
+
   queued: "Queued",
   working: "On track",
   done: "Done",

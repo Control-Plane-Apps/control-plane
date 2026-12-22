@@ -1,9 +1,12 @@
 import {
   recommendedAnswerLabel,
+  statusDisplayUpdates,
   type ProjectStatus,
   type ProjectStatusUpdate,
 } from "@cp/contracts";
-import { useEffect, useRef, useState } from "react";
+import { statusReplies } from "@cp/client-runtime/state/projectSummary";
+import * as Crypto from "expo-crypto";
+import { useSyncExternalStore, useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Linking, Pressable, ScrollView, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
@@ -11,8 +14,11 @@ import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
 import { phoneLineLabel, selectedAnswers, type PhoneLine, type Picks } from "./phoneStatus.logic";
 
+const replies = statusReplies(() => Crypto.randomUUID());
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
+  scope: string;
+  reply?: (row: ProjectStatus, text: string, questionId: string) => Promise<{ queued: boolean }>;
   updating: ReadonlySet<string>;
   history: (status: ProjectStatus, before?: number) => Promise<Page>;
   move: (status: ProjectStatus, next: boolean) => Promise<void>;
@@ -63,9 +69,7 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
       setBusy(false);
     }
   };
-  const updates = page?.updates.length
-    ? page.updates
-    : [{ at: status.updatedAt, text: status.detail || status.summary }];
+  const updates = statusDisplayUpdates(status, page?.updates);
   return (
     <View style={{ marginLeft: 32, marginTop: 8, gap: 14, paddingBottom: 14 }}>
       {status.kind === "your-move" && status.action ? (
@@ -251,6 +255,8 @@ export function PhoneStatusCard({
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
+  const key = JSON.stringify([actions.scope, line?.status.id]);
+  const reply = useSyncExternalStore(replies.subscribe, () => replies.read(key));
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -437,6 +443,41 @@ export function PhoneStatusCard({
           </View>
         ) : null}
       </View>
+      {line && actions.reply && (
+        <View
+          style={{ ...row, borderTopWidth: 1, borderColor: c.rule, gap: 8, paddingVertical: 6 }}
+        >
+          <AppTextInput
+            multiline
+            maxLength={20000}
+            style={{ ...body, color: c.ink, flex: 1, maxHeight: 100 }}
+            placeholderTextColor={c.muted}
+            placeholder="Reply to coordinator"
+            accessibilityLabel="Reply to coordinator"
+            editable={reply.state !== "Sending"}
+            value={reply.text}
+            onChangeText={(text) => replies.edit(key, text)}
+          />
+          <Text accessibilityLiveRegion="polite" style={{ color: c.muted }}>
+            {reply.state === "Retry" ? "Unconfirmed" : reply.state}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!reply.text.trim() || reply.state === "Sending"}
+            style={{
+              ...pill,
+              paddingHorizontal: 12,
+              backgroundColor: c.ink,
+              opacity: reply.text.trim() ? 1 : 0.5,
+            }}
+            onPress={() =>
+              void replies.send(key, (text, id) => actions.reply!(line.status, text, id))
+            }
+          >
+            <Text style={{ color: c.paper }}>{reply.state === "Retry" ? "Retry" : "Send"}</Text>
+          </Pressable>
+        </View>
+      )}
       {multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object") ? (
         <View
           style={{

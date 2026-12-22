@@ -22,6 +22,7 @@ import {
   isStatusAgentLive,
   remoteStatusAgentShell,
   isStatusBoardVisible,
+  isStatusProgress,
   withStatusKind,
   statusStateForKind,
   type OrchestrationAgentMessageSource,
@@ -156,11 +157,12 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (deadline != null && Number.isNaN(Date.parse(deadline))) {
     return `Deadline '${deadline}' is not an ISO date-time.`;
   }
+  const { update, detail, summary } = input;
   return {
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.update !== undefined ? { update: input.update } : {}),
+    ...(update && isStatusProgress(update) ? { update } : {}),
     ...(input.deployVersion !== undefined ? { deployVersion: input.deployVersion } : {}),
     ...(input.nextDeploy !== undefined ? { nextDeploy: input.nextDeploy } : {}),
     ...(input.outcomes !== undefined ? { outcomes: input.outcomes } : {}),
@@ -173,8 +175,10 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     ...(input.url !== undefined ? { url: input.url } : {}),
     ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
-    ...(input.detail !== undefined ? { detail: input.detail } : {}),
+    ...(summary !== undefined
+      ? { summary: isStatusProgress(summary) ? summary : (input.title ?? input.kind) }
+      : {}),
+    ...(detail !== undefined && (!detail || isStatusProgress(detail)) ? { detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
     ...(input.question !== undefined ? { question: input.question } : {}),
     ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
@@ -371,7 +375,11 @@ export const makeStatusCore = Effect.gen(function* () {
   const set = (writer: StatusWriter, input: StatusSetInput, commandKey?: string) =>
     Effect.gen(function* () {
       const { actorThreadId, projectId } = writer;
-      const change = statusChangeOf(input);
+      const previous =
+        input.summary && !isStatusProgress(input.summary)
+          ? (yield* readStatuses(projectId)).find((s) => s.id === input.id)
+          : undefined;
+      const change = statusChangeOf(previous ? { ...input, summary: previous.summary } : input);
       if (typeof change === "string") return yield* new AgentToolFailedError({ detail: change });
       const key = commandKey ?? (yield* crypto.randomUUIDv4.pipe(Effect.orDie));
       const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -410,6 +418,12 @@ export const makeStatusCore = Effect.gen(function* () {
       return {
         id: input.id,
         status: rawSaved ? withStatusKind(rawSaved) : null,
+        ...([input.summary, input.update, input.detail].some((t) => t && !isStatusProgress(t))
+          ? {
+              boardWarning:
+                "State saved. Rewrite the update in one or two plain sentences about what changed and what comes next. Omit internal identifiers, counts and receipts.",
+            }
+          : {}),
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
         ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),

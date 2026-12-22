@@ -4,6 +4,7 @@ import {
   MessageId,
   TaskId,
   statusReplyText,
+  statusLineMessageId,
   type StatusHistoryInput,
   type StatusMoveInput,
   type StatusSubmitInput,
@@ -76,6 +77,26 @@ export const makeStatusCard = Effect.gen(function* () {
       );
       if (!thread || thread.archivedAt || thread.projectId !== input.projectId)
         return yield* changed();
+      if ("reply" in input) {
+        const id = statusLineMessageId(input.projectId, row.id, input.reply.id);
+        const pending = yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id });
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(
+            id + ":" + NodeCrypto.createHash("sha256").update(input.reply.text).digest("hex"),
+          ),
+          threadId: thread.id,
+          createdAt,
+          message: {
+            messageId: MessageId.make(id),
+            text: statusReplyText(row.title, input.reply.text, { statusId: row.id }),
+            attachments: [],
+            ...(source ? { source } : {}),
+          },
+        });
+        return { queued: !isDeliveryIdle(thread.session, Option.getOrNull(pending), createdAt) };
+      }
       const answers = [...input.answers].sort((a, b) => a.openedAt.localeCompare(b.openedAt));
       const digest = NodeCrypto.createHash("sha256")
         .update(

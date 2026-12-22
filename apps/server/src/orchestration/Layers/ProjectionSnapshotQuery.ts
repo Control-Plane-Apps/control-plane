@@ -480,7 +480,10 @@ function mapProjectShellRow(
               ? {
                   statuses: row.assistant.statuses.map((status) =>
                     withStatusPlacements(
-                      handoffStatus(status, handoffs.get(row.projectId) ?? []),
+                      {
+                        ...handoffStatus(status, handoffs.get(row.projectId) ?? []),
+                        detail: status.detail,
+                      },
                       statusAgents ?? [],
                     ),
                   ),

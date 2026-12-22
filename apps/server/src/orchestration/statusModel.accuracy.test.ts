@@ -75,8 +75,8 @@ describe("plain progress from untrusted reports", () => {
           id: row.id,
           title: row.title,
           statusKind: row.kind,
-          summary: "The team reported test results.",
-          update: "The team reported test results.",
+          summary: "Checks passed.",
+          update: "Checks passed.",
         },
       ]);
     }
@@ -101,7 +101,11 @@ describe("plain progress from untrusted reports", () => {
           );
           expect(change, text).toMatchObject({ title: row.title, statusKind: row.kind });
           const write = statusWrite(row, change!);
-          expect(write?.change).not.toHaveProperty("outcomes");
+          if (!write) {
+            expect(change?.update).toContain("The team reported progress.");
+            continue;
+          }
+          expect(write.change).not.toHaveProperty("outcomes");
           expect(write?.change).not.toHaveProperty("waitingOn");
           expect(
             JSON.stringify([
@@ -156,11 +160,11 @@ describe("plain progress from untrusted reports", () => {
       expect(statusWrite(stored, proposal)?.change).not.toHaveProperty("outcomes");
       for (const proposals of [[], [proposal]]) {
         const [news] = validatedChanges([stored], [passed], proposals);
-        expect(news?.update).toBe("The team reported test results.");
+        expect(news?.update).toBe("Checks passed.");
         expect(news).not.toHaveProperty("outcomes");
       }
       const [problem] = validatedChanges([stored], [passed, failed], [proposal]);
-      expect(problem?.update).toBe("The team reported a problem with checks.");
+      expect(problem?.update).toBe("Checks failed.");
       expect(problem).not.toHaveProperty("outcomes");
       for (const events of [
         [held, passed],
@@ -298,9 +302,7 @@ describe("plain progress from untrusted reports", () => {
       );
       expect(changes).toHaveLength(2);
       expect(changes[0]).not.toHaveProperty("summary");
-      expect(validatedChanges([row], [build], changes)[0]?.update).toBe(
-        "The team reported test results.",
-      );
+      expect(validatedChanges([row], [build], changes)[0]?.update).toBe("Checks passed.");
     }),
   );
   it("lets named corrections supersede assigned work without an agent or status tag", () => {
@@ -340,8 +342,25 @@ describe("plain progress from untrusted reports", () => {
     ).toEqual([]);
   });
 
+  it("omits external waits and retains real activity when proposed prose is cryptic", () => {
+    for (const target of ["App Review", "the next release"])
+      expect(
+        validatedChanges(
+          [row],
+          [report("Calendar links is waiting for " + target + ".")],
+          [{ ...active, statusKind: "waiting" }],
+        ),
+      ).toEqual([]);
+    const [change] = validatedChanges(
+      [row],
+      [report("Checks failed.")],
+      [{ ...active, statusKind: "waiting", progress: "Receipt abcdef012 (scope v2)." }],
+    );
+    expect(change).toMatchObject({ statusKind: "waiting", signal: "hold" });
+    expect(change?.update).not.toContain("Receipt");
+  });
   it("keeps routine waits calm even when a proposal claims risk", () => {
-    for (const target of ["App Review", "the next release", "approval"]) {
+    for (const target of ["approval", "the test build"]) {
       const [change] = validatedChanges(
         [row],
         [report(`Calendar links is waiting for ${target}.`)],
@@ -502,8 +521,8 @@ it.effect(
         kind: "upsert",
         id: row.id,
         statusKind: "in-progress",
-        summary: "The team reported test results.",
-        update: "The team reported test results.",
+        summary: "Checks passed.",
+        update: "Checks passed.",
       });
       const removal = yield* decideStatusSet(model(reopened), {
         ...command,

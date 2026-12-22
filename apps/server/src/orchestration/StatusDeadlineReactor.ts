@@ -25,6 +25,7 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   CommandId,
   isAutoAcceptArmed,
+  statusKindSince,
   MessageId,
   type OrchestrationEvent,
   type ProjectAssistant,
@@ -286,11 +287,11 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
 }
 
 type Machines = Readonly<Record<string, { readonly baseUrl: string }>>;
-export const fleetOnRelease = (
+export const fleetOnRelease = <E>(
   version: string,
   local: string,
   machines: Machines,
-  read: (url: string, id: string) => Effect.Effect<string, unknown>,
+  read: (url: string, id: string) => Effect.Effect<string, E>,
 ) =>
   version === local && /^\d+\.\d+\.\d+$/.test(version)
     ? Effect.forEach(
@@ -579,8 +580,7 @@ export const make = Effect.gen(function* () {
         if (target === null) yield* expire(projectId, status, null);
         else if (target === packageJson.version)
           deploy.push({ projectId, status, version: target });
-        else if (!status.nextDeploy)
-          schedule(Date.parse(status.doneAt ?? status.updatedAt) + 86_400_000);
+        else if (!status.nextDeploy) schedule(Date.parse(statusKindSince(status)) + 86_400_000);
       }
     }
     // Other release targets are reconsidered at startup after a local update.

@@ -6,6 +6,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
+import { statusReplyTagFor } from "./projectStatus.logic";
 import type { PhoneStatusActions } from "./PhoneStatusCard";
 
 const quiet = { reportFailure: false, reportDefect: false };
@@ -64,6 +65,27 @@ export function usePhoneStatusActions(
     [history, supported, target],
   );
   return {
+    scope: JSON.stringify([environmentId, projectId, coordinatorThreadId]),
+    ...(host?.capabilities.statusLineReply
+      ? {
+          reply: async (status, text, id) => {
+            const input = target(status);
+            if (!coordinatorThreadId) throw new Error("The coordinator is unavailable.");
+            const tag = statusReplyTagFor(status, "ask");
+            return value(
+              await answer({
+                environmentId: input.environmentId,
+                input: {
+                  ...input,
+                  statusId: tag.statusId!,
+                  coordinatorThreadId,
+                  reply: { id, text },
+                },
+              }),
+            );
+          },
+        }
+      : {}),
     legacyHost: host?.capabilities.statusCard === true ? null : { label, online },
     updating,
     history: read,

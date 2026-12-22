@@ -1336,7 +1336,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   draftMessage={props.draftMessage}
                   draftAttachments={props.draftAttachments}
                   placeholder={
-                    statusCard.placeholder ??
                     props.composerPlaceholder ??
                     (Platform.OS === "ios" && !Platform.isPad
                       ? chatComposerPlaceholder(props.selectedThreadFeed)

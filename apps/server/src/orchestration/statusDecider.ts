@@ -9,6 +9,7 @@
  * which drops the user's opt-in, and its deadline is handled at most once per
  * version. Only the user's own client command arms auto-accept.
  */
+import packageJson from "../../package.json" with { type: "json" };
 import {
   PROJECT_STATUS_AGENTS_MAX,
   PROJECT_STATUS_ANSWER_MAX,
@@ -37,6 +38,7 @@ import {
   statusKindSince,
   isStatusMessageId,
   statusQuestionMessageId,
+  statusLineMessageId,
   statusStateForKind,
   parseStatusReply,
   isStatusRecommendationBody,
@@ -225,6 +227,14 @@ function rowVersion(status: ProjectStatus | undefined) {
   );
 }
 
+// The fork releases successive patches. Bind that plan on entry only. Never
+// infer a target for an existing, unversioned deployment during a sweep.
+export function plannedRelease(version: string) {
+  const parts = /^(\d+\.\d+\.)(\d+)$/.exec(version);
+  if (!parts || !Number.isSafeInteger(Number(parts[2]) + 1)) return;
+  return parts[1] + String(Number(parts[2]) + 1);
+}
+
 function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
   return (
     !outcomes || (outcomes.at(-2)?.label === "Tested" && outcomes.at(-1)?.label === "In the build")
@@ -310,7 +320,12 @@ export function applyStatusUpsert(input: {
   }
 
   const outcomes = change.outcomes ?? stored?.outcomes;
-  const nextDeploy = change.nextDeploy ?? stored?.nextDeploy;
+  const nextDeploy =
+    change.nextDeploy ??
+    (change.deployVersion ||
+    (change.outcomes && hasDeployOutcomes(change.outcomes) && stored?.nextDeploy === undefined)
+      ? true
+      : stored?.nextDeploy);
   if (
     outcomes &&
     (outcomes.length < 3 ||
@@ -470,15 +485,13 @@ export function applyStatusUpsert(input: {
   // active work shows it again, so new work or a new question is never hidden.
   const dismissedAt = state === "done" ? stored?.dismissedAt : undefined;
   const doneAt =
-    state === "done"
-      ? stored?.state === "done"
-        ? (stored.doneAt ?? stored.updatedAt)
-        : now
-      : undefined;
+    state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
+  const entering =
+    nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
   const deployVersion = nextDeploy
     ? (change.deployVersion ??
-      (stored?.state === "done" && state !== "done" ? undefined : stored?.deployVersion))
+      (entering ? plannedRelease(packageJson.version) : stored?.deployVersion))
     : undefined;
   const next: ProjectStatus = {
     ...(deployVersion ? { deployVersion } : {}),
@@ -765,7 +778,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
 export function statusExpiry(status: ProjectStatus, now: number) {
   if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
   if (status.nextDeploy) return status.deployVersion;
-  return now - Date.parse(status.doneAt ?? status.updatedAt) >= 86_400_000 ? null : undefined;
+  return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
 }
 
 /**
@@ -904,7 +917,8 @@ export function requireOpenStatusQuestion(
   const id = command.message.messageId;
   if (!isStatusMessageId(id)) return Effect.void;
   const questionId = id.match(/:question:([\da-f-]{36})$/i)?.[1];
-  if (questionId === undefined) return Effect.void;
+  const lineId = id.match(/:line:([\da-f-]{36})$/i)?.[1];
+  if (questionId === undefined && lineId === undefined) return Effect.void;
   const project = readModel.projects.find((p) => p.id === thread.projectId && p.deletedAt === null);
   const board = project?.assistant;
   const ref = parseStatusReply(command.message.text);
@@ -918,10 +932,16 @@ export function requireOpenStatusQuestion(
     thread.deletedAt === null &&
     thread.archivedAt === null &&
     row &&
-    isStatusNeedingUser(row) &&
-    ["decide", "your-move"].includes(statusKindOf(row)) &&
     ref?.revision === undefined &&
-    id === statusQuestionMessageId(project.id, row.id, questionId)
+    (lineId
+      ? !board.retiredAt &&
+        !row.dismissedAt &&
+        !row.scheduleId &&
+        id === statusLineMessageId(project.id, row.id, lineId)
+      : questionId &&
+        isStatusNeedingUser(row) &&
+        ["decide", "your-move"].includes(statusKindOf(row)) &&
+        id === statusQuestionMessageId(project.id, row.id, questionId))
   )
     return Effect.void;
   return Effect.fail(
@@ -1134,11 +1154,15 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
     const { deployVersion: _version, ...rest } = status;
+    const target =
+      command.action === "next-deploy"
+        ? status.nextDeploy
+          ? status.deployVersion
+          : plannedRelease(packageJson.version)
+        : undefined;
     return yield* statusEvent(command, status.id, {
       ...rest,
-      ...(command.action === "next-deploy" && status.deployVersion
-        ? { deployVersion: status.deployVersion }
-        : {}),
+      ...(target ? { deployVersion: target } : {}),
       nextDeploy: command.action === "next-deploy",
       updatedAt: nextStatusVersion(status.updatedAt, command.createdAt),
     });

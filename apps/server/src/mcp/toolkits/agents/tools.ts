@@ -1273,7 +1273,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. For Next deploy, set deployVersion to the exact confirmed Control Plane server release (x.y.z) containing the work when known, including on existing done rows. Never guess from a merge or publication. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. Start approved release work with nextDeploy true and three to six verifiable outcomes ending in Tested and In the build. deployVersion (x.y.z) selects a specific release. Track other work equally. Omit external waits like App Review. Write one or two plain sentences about what changed and what comes next, without IDs, versions, counts, receipts or jargon. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

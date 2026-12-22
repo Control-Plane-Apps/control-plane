@@ -490,5 +490,45 @@ export function statusCardDestination(rows: readonly ProjectStatus[], target: St
       ))
   )
     return { id: row.id, next: !!row.nextDeploy };
-  return { next: rows.some((item) => item.nextDeploy) };
+  return { next: true };
+}
+
+// The line page can unmount while its message is in flight. Keep the retry ID
+// with that draft until the coordinator acknowledges it or its text changes.
+export function statusReplies(uuid: () => string) {
+  type Draft = { text: string; id?: string; state?: "Sending" | "Sent" | "Queued" | "Retry" };
+  const empty: Draft = { text: "" };
+  const drafts = new Map<string, Draft>();
+  const listeners = new Set<() => void>();
+  const read = (key: string) => drafts.get(key) ?? empty;
+  function write(key: string, draft: Draft) {
+    if (!draft.text && !draft.state) drafts.delete(key);
+    else drafts.set(key, draft);
+    for (const notify of listeners) notify();
+  }
+  return {
+    read,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+      };
+    },
+    edit(key: string, text: string) {
+      if (read(key).state !== "Sending") write(key, { text });
+    },
+    async send(key: string, deliver: (text: string, id: string) => Promise<{ queued: boolean }>) {
+      const draft = read(key);
+      if (!draft.text.trim() || draft.state === "Sending") return;
+      const id = draft.id ?? uuid();
+      write(key, { ...draft, id, state: "Sending" });
+      try {
+        const result = await deliver(draft.text.trim(), id);
+        if (typeof result?.queued !== "boolean") throw new Error("Missing confirmation");
+        write(key, { text: "", state: result.queued ? "Queued" : "Sent" });
+      } catch {
+        write(key, { ...draft, id, state: "Retry" });
+      }
+    },
+  };
 }

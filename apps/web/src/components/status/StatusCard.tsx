@@ -1,11 +1,14 @@
 import {
+  statusReplies,
   statusCardDestination,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
-import { useEffect, useState, useMemo, useRef } from "react";
+import { randomUUID } from "../../lib/utils";
+import { useSyncExternalStore, useEffect, useState, useMemo, useRef } from "react";
 import { create } from "zustand";
 import {
   recommendedAnswerLabel,
+  statusDisplayUpdates,
   type AssistantNeedsYouReplyResult,
   type ProjectStatus,
   type ProjectStatusUpdate,
@@ -14,7 +17,13 @@ import { cardLines, selectedAnswers, type CardLine, type Choices } from "./statu
 import { DecisionCard } from "./DecisionDeck";
 import "./statusCard.css";
 
+const replies = statusReplies(randomUUID);
 export interface CardActions {
+  reply?: (
+    row: ProjectStatus,
+    text: string,
+    questionId: string,
+  ) => Promise<AssistantNeedsYouReplyResult>;
   legacy?: {
     pending: (status: ProjectStatus) => boolean;
     answer: (status: ProjectStatus, second?: boolean) => void;
@@ -45,21 +54,14 @@ function Mark({ line }: { line: CardLine }) {
         {
           working: "On track",
           queued: "Queued",
-          waiting: "Waiting",
+
           question: "Needs you",
-          stuck: "Hit a problem",
+          stuck: "Action needed",
           done: "Done",
         }[state]
       }
     >
-      {state === "waiting" ? (
-        <path
-          d="M6.5 4v10M11.5 4v10"
-          stroke="var(--text-muted, #888)"
-          strokeWidth="3"
-          strokeLinecap="round"
-        />
-      ) : ring ? (
+      {ring ? (
         <g
           fill="none"
           stroke={state === "queued" ? "var(--text-faint)" : "var(--sc-progress, #3b82f6)"}
@@ -170,9 +172,7 @@ function History({
       current = false;
     };
   }, [history, row.id]);
-  const updates = page?.updates.length
-    ? page.updates
-    : [{ text: row.detail || row.summary, at: row.updatedAt }];
+  const updates = statusDisplayUpdates(row, page?.updates);
   return (
     <>
       {updating && (
@@ -286,6 +286,9 @@ function Detail({
   draftKey: string;
 }) {
   const { row, questions } = line;
+  const reply = useSyncExternalStore(replies.subscribe, () => replies.read(draftKey));
+  const sendReply = () =>
+    actions.reply && replies.send(draftKey, (text, id) => actions.reply!(row, text, id));
   const actionUrl = line.yourMove && row.url && /^https?:\/\//i.test(row.url) ? row.url : undefined;
   const { choices, sending, confirmed } = useDrafts((drafts) => drafts[draftKey] ?? emptyDraft);
   const current = () => useDrafts.getState()[draftKey] ?? emptyDraft;
@@ -409,6 +412,34 @@ function Detail({
           </ol>
         )}
       </div>
+      {actions.reply && (
+        <div className="sc-reply">
+          <textarea
+            rows={1}
+            aria-label="Reply to coordinator"
+            placeholder="Reply to coordinator"
+            value={reply.text}
+            maxLength={20000}
+            disabled={reply.state === "Sending"}
+            onChange={(e) => replies.edit(draftKey, e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void sendReply();
+              }
+            }}
+          />
+          <span role="status">{reply.state === "Retry" ? "Unconfirmed" : reply.state}</span>
+          <button
+            type="button"
+            disabled={!reply.text.trim() || reply.state === "Sending"}
+            onClick={() => void sendReply()}
+          >
+            {reply.state === "Retry" ? "Retry" : "Send"}
+          </button>
+        </div>
+      )}
       {(multiple || (questions.length === 1 && choices[questions[0]!.openedAt]?.custom)) && (
         <footer>
           {multiple && (
@@ -455,7 +486,7 @@ export function useStatusCard(
   const next = line ? !!line.row.nextDeploy : !!page?.next;
   const hide = () => setPage(undefined);
   const available = !!lines.length;
-  const hasNext = lines.some((l) => l.row.nextDeploy);
+
   const pending = lines.some((l) => l.questions.length);
   if (page && page.scope !== scope) setPage(undefined);
   useEffect(() => {
@@ -463,13 +494,12 @@ export function useStatusCard(
     const key = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        if (!e.repeat)
-          setPage((old) => (old?.scope === scope ? undefined : { scope, next: hasNext }));
+        if (!e.repeat) setPage((old) => (old?.scope === scope ? undefined : { scope, next: true }));
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [scope, available, hasNext]);
+  }, [scope, available]);
   const request = useCardRequest((state) => (state?.threadKey === threadKey ? state : null));
   const [handled, setHandled] = useState<typeof request>(null);
   if (request && request !== handled) {
@@ -491,7 +521,7 @@ export function useStatusCard(
       className="sc-toggle"
       aria-label="Status"
       aria-expanded={visible}
-      onClick={() => (visible ? hide() : setPage({ scope, next: hasNext }))}
+      onClick={() => (visible ? hide() : setPage({ scope, next: true }))}
     >
       <svg
         width="18"
@@ -578,7 +608,9 @@ export function useStatusCard(
         />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>
-          {!lines.length && <li>No Status updates yet.</li>}
+          {!lines.some((l) => !!l.row.nextDeploy === next) && (
+            <li>{next ? "No work slated for the next deploy." : "No other work yet."}</li>
+          )}
           {lines
             .filter((l) => !!l.row.nextDeploy === next)
             .map((l) => (

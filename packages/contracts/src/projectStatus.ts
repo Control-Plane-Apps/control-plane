@@ -247,20 +247,46 @@ export function showsYourMoveAsStuck(row: KindRow): boolean {
   return statusKindOf(row) === "your-move";
 }
 
+/** Keep internal delivery details out of prose, including older history and fallbacks. */
+export function isStatusProgress(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/(?:#\d+|\b(?:PR|pull request)\s*#?\d+|\b(?:assignment|assignmentId|thread ID|commit ID|phase ID|request ID|status-model|cp_status_set|OrchestrationEngine)\b)/i.test(
+      text,
+    ) &&
+    !/\b(?:cp-agent-message|cp-remote-send|scope(?:Version)?|phaseId|requestId|threadId|assignmentId|receipts?|handoffs?|worktrees?|refspec|memcap|sha(?:256)?|cgroup|mcp|rpc|payload|revisions?|verified phase|explicit acceptance|result awaiting verification)\b|\b[\da-f]{7,}\b|\bv?\d+\.\d+\.\d+\b|\b\d+\s*(?:\/|of)\s*\d+\b|\b\d+\s+(?:tests?|checks?|files?|passed|failed|workers?)\b|\b(?:phase|request|thread|assignment|agent)\s*(?:id|#|:|=)\s*\S+/i.test(
+      text,
+    ) &&
+    !/^(?:the team reported progress|work is (?:underway|in progress|blocked)|making progress|still working|no (?:new |confirmed )?progress|update pending|working on it|the team reported test results|a problem is holding up work)\b/i.test(
+      text.trim(),
+    )
+  );
+}
+export function statusDisplayUpdates(
+  row: ProjectStatus,
+  history: readonly ProjectStatusUpdate[] = [],
+) {
+  const visible = history.filter((u) => isStatusProgress(u.text));
+  if (visible.length) return visible;
+  const text = [
+    row.detail,
+    row.summary,
+    row.waitingOn && "Waiting for " + row.waitingOn + ".",
+  ].find((value) => value && isStatusProgress(value));
+  return text ? [{ text, at: row.updatedAt }] : [];
+}
+
 export const statusMarkOrder = {
   question: 0,
   stuck: 1,
   working: 2,
-  waiting: 3,
-  queued: 4,
-  done: 5,
+  queued: 3,
+  done: 4,
 };
 export function statusMark(row: ProjectStatus, hasQuestions: boolean) {
   if (hasQuestions) return "question";
   const kind = statusKindOf(row);
   if (kind === "done" || kind === "queued") return kind;
-  if (kind === "waiting")
-    return row.signal === "hold" || row.signal === "risk" ? "stuck" : "waiting";
   return showsYourMoveAsStuck(row) ? "stuck" : "working";
 }
 
@@ -353,6 +379,10 @@ export function statusQuestionMessageId(
   questionId: string,
 ): string {
   return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:question:${questionId}`;
+}
+
+export function statusLineMessageId(projectId: string, statusId: string, id: string) {
+  return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:line:${id}`;
 }
 
 export function statusReminderMessageId(

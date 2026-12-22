@@ -279,7 +279,6 @@ import {
   prepareRelayReply,
   statusReplyTagDrift,
   statusReplyTagFor,
-  statusQuestionTagFor,
   useStatusReplyStore,
   useStatusReplyTag,
 } from "./status/statusReplyStore";
@@ -4998,6 +4997,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef?.threadId,
     isElectron && activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget",
     serverConfig?.environment.capabilities.statusCard === true,
+    serverConfig?.environment.capabilities.statusLineReply === true,
     {
       pending: (status) =>
         isRecommendationPending({
@@ -5030,7 +5030,9 @@ export default function ChatView(props: ChatViewProps) {
   const statusCard = useStatusCard(
     projectStatuses,
     statusActions,
-    statusBoardEnabled && activeProjectRef ? scopedProjectKey(activeProjectRef) : "",
+    statusBoardEnabled && activeProjectRef
+      ? JSON.stringify([scopedProjectKey(activeProjectRef), activeThreadKey])
+      : "",
     statusBoardEnabled &&
       activeEnvironmentBootstrapComplete &&
       !activePendingApproval &&
@@ -11298,22 +11300,6 @@ export default function ChatView(props: ChatViewProps) {
                           <ChatComposer
                             statusOpen={statusCard.card !== null}
                             statusButton={statusCard.button}
-                            statusLineTitle={statusCard.line?.title}
-                            onStatusTyping={() => {
-                              if (
-                                statusCard.line &&
-                                !composerHasUnsentContent &&
-                                activeThreadKey &&
-                                !statusReplyTag &&
-                                !quoteReplyDraft
-                              ) {
-                                setComposerReply(activeThreadKey, {
-                                  kind: "status",
-                                  tag: statusQuestionTagFor(statusCard.line),
-                                });
-                              }
-                              statusCard.hide();
-                            }}
                             checkoutSettings={
                               activeProject
                                 ? {

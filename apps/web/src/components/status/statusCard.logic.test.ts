@@ -68,7 +68,7 @@ it("keeps finished work through deployment and excludes scheduled and dismissed 
     row("daily", { scheduleId: "daily" }),
     row("shipped", { dismissedAt: first.openedAt, state: "done" }),
   ]);
-  expect(lines.map((l) => l.row.id)).toEqual(["stuck", "ready", "part", "empty", "done"]);
+  expect(lines.map((l) => l.row.id)).toEqual(["ready", "part", "empty", "stuck", "done"]);
   expect(lines.find((l) => l.row.id === "empty")?.progress).toBe(0);
 });
 it("submits only selected current versions together and leaves blank replies open", () => {
@@ -111,7 +111,7 @@ it("places user actions after questions and before other blocked lines", () => {
   expect(lines.map((l) => [l.row.id, l.state])).toEqual([
     ["decide", "question"],
     ["review", "stuck"],
-    ["waiting", "stuck"],
+    ["waiting", "working"],
   ]);
   expect(lines[1]?.questions).toEqual([]);
 });
@@ -230,5 +230,5 @@ it("distinguishes routine waits and ignores stray signals on other kinds", () =>
       row("active", { signal: "risk" }),
       row("risk", { kind: "waiting", signal: "risk" }),
     ]).map((l) => l.state),
-  ).toEqual(["stuck", "working", "waiting", "queued"]);
+  ).toEqual(["working", "working", "working", "queued"]);
 });

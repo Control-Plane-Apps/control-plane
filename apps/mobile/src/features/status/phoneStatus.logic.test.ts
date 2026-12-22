@@ -1,4 +1,4 @@
-import { statusCardDestination } from "@cp/client-runtime/state/projectSummary";
+import { statusCardDestination, statusReplies } from "@cp/client-runtime/state/projectSummary";
 import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -52,15 +52,15 @@ describe("phone Status", () => {
     expect(board.map((l) => l.status.id)).toEqual([
       "urgent",
       "legacy",
-      "stuck",
       "progress",
       "new",
+      "stuck",
       "wait",
       "queued",
       "finished",
     ]);
     expect(board[0]?.questions).toEqual([second, first]);
-    expect(board[3]?.progress).toBe(0.5);
+    expect(board[2]?.progress).toBe(0.5);
     expect(board.filter((l) => l.next).map((l) => l.status.id)).toEqual(["finished"]);
   });
   it("keeps the oldest tie first and omits stale, unpicked and blank answers", () => {
@@ -133,7 +133,7 @@ describe("Status composer ownership", () => {
   it("announces the stage when the same line changes state", () => {
     const line = status("build");
     expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
-    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Waiting");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, On track");
     expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
       "build, Needs you",
     );
@@ -172,5 +172,26 @@ it("opens exact 139 and batch versions but falls back to the list for missing, h
       statusId: "one",
       openedAt: first.openedAt,
     }),
-  ).toEqual({ next: false });
+  ).toEqual({ next: true });
+});
+
+it("keeps independent drafts and reuses only the unchanged retry id", async () => {
+  let n = 0;
+  const replies = statusReplies(() => String(++n));
+  replies.edit("thread:a", "Draft A");
+  replies.edit("thread:b", "Draft B");
+  const attempts: string[] = [];
+  await replies.send("thread:a", async (_, id) => {
+    attempts.push(id);
+    throw new Error("lost");
+  });
+  expect(replies.read("thread:a").text).toBe("Draft A");
+  const send = async (_: string, id: string) => {
+    attempts.push(id);
+    return { queued: true };
+  };
+  await Promise.all([replies.send("thread:a", send), replies.send("thread:a", send)]);
+  expect(attempts).toEqual(["1", "1"]);
+  expect(replies.read("thread:a")).toEqual({ text: "", state: "Queued" });
+  expect(replies.read("thread:b").text).toBe("Draft B");
 });

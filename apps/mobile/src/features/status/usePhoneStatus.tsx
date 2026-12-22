@@ -2,11 +2,9 @@ import {
   statusCardDestination,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
-import { useEffect, useCallback, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Keyboard } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
-import { setStatusAskIfEmpty } from "../threads/replyContextStore";
-import { statusReplyTagFor } from "./projectStatus.logic";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
 import { legacyQuestion, phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
@@ -55,20 +53,10 @@ export function usePhoneStatus(
   const coordinatorThreadId = project?.assistant?.coordinatorThreadId;
   const next = line?.next ?? selected?.next ?? false;
   const hide = () => setSelected(null);
-  const onChange = useCallback(
-    (value: string) => {
-      if (open && value.length) {
-        if (line) setStatusAskIfEmpty(key, statusReplyTagFor(line.status, "ask"));
-        setSelected(null);
-      }
-      change(value);
-    },
-    [change, key, line, open],
-  );
   return {
     open,
-    onChange: open ? onChange : change,
-    placeholder: open ? (line ? "Ask about this" : "Send a message") : undefined,
+    onChange: change,
+
     button: available ? (
       <StatusToggle
         open={open}
@@ -77,7 +65,7 @@ export function usePhoneStatus(
           if (open) hide();
           else {
             Keyboard.dismiss();
-            setSelected({ key, next: lines.some((l) => l.next) });
+            setSelected({ key, next: true });
           }
         }}
       />

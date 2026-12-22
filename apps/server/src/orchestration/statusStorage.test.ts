@@ -1,7 +1,10 @@
 import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
-import { statusExpiry } from "./statusDecider.ts";
+import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
   CommandId,
+  EnvironmentId,
+  isStatusProgress,
+  statusDisplayUpdates,
   MessageId,
   ProjectId,
   ThreadId,
@@ -15,6 +18,8 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import {
   applyStatusUpsert,
+  plannedRelease,
+  statusExpiry,
   decideStatusSet,
   statusReplyEvents,
   STATUS_DECISION_OWNER_ONLY,
@@ -325,6 +330,7 @@ it.effect("allows only attributed history on open questions and legacy user acti
 it("keeps scheduled, already hidden and unversioned deploy rows, using doneAt across edits", () => {
   const done = {
     ...create(),
+    kindSince: undefined,
     state: "done" as const,
     kind: "done" as const,
     doneAt: now,
@@ -360,3 +366,80 @@ it.effect("requires the exact running release on local and every configured peer
     expect(yield* check("1.2.3", "1.2.3")).toBe(true);
   }),
 );
+
+it("uses a planned release only on entry, retains its target and never binds legacy updates", () => {
+  const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({
+    label,
+    complete: false,
+  }));
+  const write = (
+    statuses: ProjectStatus[],
+    change: Extract<ProjectStatusChange, { kind: "upsert" }>,
+  ) => {
+    const result = applyStatusUpsert({
+      readModel: model(statuses),
+      statuses,
+      projectId,
+      now,
+      change,
+    });
+    if (typeof result === "string") throw new Error(result);
+    return result;
+  };
+  const planned = write([], { ...row, statusKind: "in-progress", outcomes });
+  expect(planned.nextDeploy).toBe(true);
+  expect(planned.deployVersion).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(plannedRelease("2.3.9")).toBe("2.3.10");
+  expect(plannedRelease("unknown")).toBeUndefined();
+  const assigned = write([planned], { ...row, deployVersion: "4.2.1", statusKind: "done" });
+  expect(write([assigned], { ...row, statusKind: "done" }).deployVersion).toBe("4.2.1");
+  expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).not.toBe("4.2.1");
+  const { deployVersion: _, ...legacy } = assigned;
+  expect(write([legacy], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
+  expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
+});
+
+it("keeps a queued manager in progress while a linked child runs", () => {
+  const queued: ProjectStatus = {
+    ...create(),
+    agents: [threadId],
+    kind: "queued",
+    state: "queued",
+  };
+  const agent = {
+    machineId: EnvironmentId.make("host"),
+    threadId: ThreadId.make("worker"),
+    createdByThreadId: threadId,
+    createdAt: now,
+    endedAt: null,
+    lastActivityAt: now,
+    machineLabel: "Host",
+    title: "Test",
+    phase: "running",
+    state: "open",
+  } as const;
+  expect(withStatusPlacements(queued, [agent]).kind).toBe("in-progress");
+  expect(withStatusPlacements(queued, [{ ...agent, threadId }]).kind).toBe("in-progress");
+  expect(withStatusPlacements(queued, [{ ...agent, state: "settled" }]).kind).toBe("queued");
+});
+
+it("filters old diagnostics on both card surfaces without losing authored progress", () => {
+  for (const text of [
+    "PR #123",
+    "scope v2",
+    "5 of 6 passed",
+    "phaseId 1",
+    "Receipt abcdef0123",
+    "Build 1.2.3",
+    "The team reported progress.",
+  ])
+    expect(isStatusProgress(text)).toBe(false);
+  const status = {
+    ...create(),
+    detail: "abc (scope v2). Delivered.",
+    summary: "Phone checks passed. Desktop checks are next.",
+  };
+  expect(
+    statusDisplayUpdates(status, [{ text: "Receipt received.", at: now, actor: "coordinator" }]),
+  ).toEqual([{ text: status.summary, at: status.updatedAt }]);
+});
