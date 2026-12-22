@@ -2069,7 +2069,7 @@ for (const from of ["coordinator", "manager"] as const)
             );
           return;
         }
-        assert.equal(sent._tag, "Success");
+        assert.equal(sent._tag === "Failure" ? String(sent.failure.message) : "sent", "sent");
         assert.equal(added, 1);
         const waits = state === "busy" || state === "approval";
         assert.lengthOf(yield* f.pending(target), waits ? 0 : 1);
@@ -2360,7 +2360,7 @@ for (const manager of [true, false])
             assert.lengthOf(peer.commands, 1);
             return;
           }
-          assert.equal(sent._tag, "Success");
+          assert.equal(sent._tag === "Failure" ? String(sent.failure.message) : "sent", "sent");
           yield* send.pipe(Effect.flip);
           assert.lengthOf(peer.commands, state === "busy" ? 0 : 1);
           const record = yield* saved();
