@@ -3723,9 +3723,18 @@ describe("user decision delivery", () => {
           yield* send;
           const get = store.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
           const queued = yield* get;
-          const blocked = ["uncertain", "forged", "dependency", "same sender"].includes(scenario);
-          expect(queued.queuedSends.findIndex((q) => q.text === "Approved")).toBe(blocked ? 33 : 0);
-          if (blocked) return;
+          // A decision nobody verified goes last. A verified one stops behind the
+          // last item it may not pass: an attempt, or the same sender's message.
+          const position: Partial<Record<typeof scenario, number>> = {
+            forged: 33,
+            dependency: 33,
+            uncertain: 1,
+            "same sender": 2,
+          };
+          expect(queued.queuedSends.findIndex((q) => q.text === "Approved")).toBe(
+            position[scenario] ?? 0,
+          );
+          if (position[scenario]) return;
           expect(yield* send).toMatchObject({ duplicate: true });
           if (scenario.startsWith("settled")) {
             const settled = { ...view, settledAt: TEST_NOW };
@@ -3881,4 +3890,169 @@ describe("user decision delivery", () => {
       );
     });
   }
+});
+
+describe("instructions ahead of waiting reports", () => {
+  const sender = { id: "coordinator", title: "Coordinator" };
+  const result = (n: number) => ({
+    messageId: "cp-remote-send:remote-1:result:" + n,
+    replyTo: sender.id,
+    text: "Report " + n,
+    queuedAt: TEST_NOW,
+    sender: { id: "worker" + n, title: "Worker" },
+  });
+  const peerMessage = {
+    ...result(9),
+    messageId: "cp-remote-send:remote-1:peer:9",
+    text: "Peer update",
+  };
+  const setup = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const store = yield* RemoteAgentStore;
+    const remote = yield* RemoteAgents;
+    yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+      VALUES ('project-1','Acme','/tmp','[]','{"coordinatorThreadId":"coordinator"}',${TEST_NOW},${TEST_NOW})`;
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
+      VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
+    yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,active_turn_id,updated_at)
+      VALUES ('coordinator','running','turn',${TEST_NOW})`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES ('coordinator','turn','human','running',${TEST_NOW},'[]')`;
+    const record = makeRecord({
+      firstMessageAccepted: true,
+      firstMessageId: "assignment",
+      queuedSends: [result(1), peerMessage, result(2)],
+    });
+    yield* store.put(record);
+    const instruct = (claim: string, text: string) =>
+      Effect.gen(function* () {
+        yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+          VALUES (${claim},'coordinator','turn','info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
+        return yield* remote.send(record, {
+          text,
+          sender,
+          replyTo: sender.id,
+          runtimeMode: "approval-required",
+          coordinatorInstruction: TurnId.make("turn"),
+          receiptId: "instruction-" + claim,
+        });
+      });
+    const get = store.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
+    return { remote, store, instruct, get };
+  });
+  const view = makePeerThread("remote-1");
+
+  it.effect("delivers two instructions in order after a restart, then the reports", () => {
+    const { peer, run } = harness();
+    peer.threads.set(view.id, view);
+    return run(
+      Effect.gen(function* () {
+        const { remote, store, instruct, get } = yield* setup;
+        expect(yield* instruct("a", "First")).toMatchObject({ queued: true });
+        expect(yield* instruct("b", "Second")).toMatchObject({ queued: true });
+        // A restart reads the registry back from its stored JSON.
+        yield* store.put(decodeRemoteAgent(JSON.parse(JSON.stringify(yield* get))));
+        for (let i = 0; i < 5; i++) {
+          yield* remote.startQueued(yield* get, view);
+          yield* store.update("remote-1", (r) => ({ ...r, inFlight: null }));
+        }
+        const note =
+          "\n\n[Control Plane: 2 agent results are still waiting for you and will arrive after this message.]";
+        expect(
+          peer.commands.map((c) => (c.type === "thread.turn.start" ? c.message.text : c.type)),
+        ).toEqual(["First" + note, "Second" + note, "Report 1", "Peer update", "Report 2"]);
+      }),
+    );
+  });
+
+  for (const block of ["stop", "hold", "approval", "placement", "forged claim"] as const)
+    it.effect(`does not deliver an instruction first past ${block}`, () => {
+      const { peer, run } = harness();
+      peer.threads.set(view.id, view);
+      return run(
+        Effect.gen(function* () {
+          const { remote, store, instruct, get } = yield* setup;
+          yield* instruct("a", "First");
+          const queued = yield* get;
+          expect(queued.queuedSends[0]?.text).toBe("First");
+          const blocked = {
+            ...queued,
+            ...(block === "stop" ? { stoppingAt: TEST_NOW } : {}),
+            ...(block === "hold" ? { waitId: "manual" } : {}),
+            ...(block === "forged claim"
+              ? {
+                  queuedSends: [
+                    {
+                      ...queued.queuedSends[0]!,
+                      messageId: "cp-remote-send:remote-1:instruction-unclaimed",
+                    },
+                    ...queued.queuedSends.slice(1),
+                  ],
+                }
+              : {}),
+          };
+          yield* store.put(blocked);
+          if (block === "approval")
+            peer.threads.set(view.id, { ...view, hasPendingApprovals: true });
+          if (block === "placement") peer.threads.set(view.id, { ...view, pinnedAt: TEST_NOW });
+          yield* Effect.result(remote.startQueued(blocked, view));
+          expect(peer.commands).toEqual([]);
+          expect((yield* get).queuedSends).toEqual(blocked.queuedSends);
+        }),
+      );
+    });
+
+  it.effect(
+    "recognizes a delivered instruction by its text with the note, without resending",
+    () => {
+      const evidence: Array<NonNullable<OrchestrationThreadDetailPage["agentTurns"]>[number]> = [];
+      const { peer, run } = harness(undefined, evidence);
+      peer.threads.set(view.id, view);
+      return run(
+        Effect.gen(function* () {
+          const { remote, store, instruct, get } = yield* setup;
+          yield* instruct("a", "First");
+          const waiting = yield* get;
+          yield* remote.startQueued(waiting, view);
+          const [command] = peer.commands;
+          if (command?.type !== "thread.turn.start") throw new Error("Expected a start");
+          // The acknowledgement was lost: the attempt is still queued.
+          const pending = {
+            ...waiting,
+            queuedSends: [
+              { ...waiting.queuedSends[0]!, baselineTurnId: null },
+              ...waiting.queuedSends.slice(1),
+            ],
+          };
+          yield* store.put(pending);
+          const { messageId, text } = command.message;
+          evidence.push({
+            requestId: messageId,
+            turnId: TurnId.make("adopted"),
+            state: "completed",
+          });
+          peer.details.set(view.id, {
+            messages: [
+              {
+                id: messageId,
+                role: "user",
+                text,
+                source: { kind: "agent", threadId: ThreadId.make(sender.id) },
+                streaming: false,
+                turnId: null,
+                createdAt: TEST_NOW,
+                updatedAt: TEST_NOW,
+              },
+            ],
+          });
+          yield* remote.startQueued(pending, view);
+          expect(peer.commands).toHaveLength(1);
+          expect(yield* get).toMatchObject({
+            inFlight: { messageId },
+            queuedSends: pending.queuedSends.slice(1),
+          });
+        }),
+      );
+    },
+  );
 });

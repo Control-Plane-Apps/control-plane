@@ -68,6 +68,7 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
+import { makeAgentPushQueries } from "./agentPushes.ts";
 import {
   agentContinuationId,
   agentPushId,
@@ -3628,6 +3629,51 @@ describe("Causal agent replies", () => {
         yield* f.send(COORDINATOR, worker, "Again").pipe(Effect.flip);
         assert.lengthOf(yield* f.userMessages(worker), 2);
       }
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
+  );
+
+  it.effect("starts instructions in order before waiting reports, across restarts", () =>
+    Effect.gen(function* () {
+      const f = yield* helpers;
+      const sql = yield* SqlClient.SqlClient;
+      const manager = A("busy-manager");
+      yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
+      yield* f.startTurn(manager, M("busy"));
+      yield* f.beginTurn(manager, T("busy"));
+      for (const name of ["one", "two"]) {
+        const child = A("child-" + name);
+        yield* f.createThread(child, name, { createdBy: manager });
+        yield* f.request(child, M("ask-" + name), manager);
+        yield* f.finishTurn(child, T("done-" + name), "Report");
+      }
+      yield* f.withReactor(() => Effect.void);
+      yield* f.startTurn(f.other, M("ask-other"));
+      yield* f.beginTurn(f.other, T("other"));
+      yield* f.peer(f.other, manager, "Peer update");
+      yield* f.startTurn(COORDINATOR, M("human-2"));
+      yield* f.beginTurn(COORDINATOR, T("human-2"));
+      yield* f.send(COORDINATOR, manager, "First");
+      yield* f.send(COORDINATOR, manager, "Second");
+      yield* f.endTurn(COORDINATOR, T("human-2"), "Sent");
+      yield* f.endTurn(manager, T("busy"), "Ready");
+
+      // Each pass is a fresh reactor, as after a restart.
+      const queries = makeAgentPushQueries(sql);
+      const waiting: number[] = [];
+      for (let turn = 0; turn < 4; turn++) {
+        yield* f.withReactor(() => Effect.void);
+        waiting.push(yield* queries.countWaitingResults(manager));
+        yield* f.finishTurn(manager, T("next-" + turn), "Done");
+      }
+      const started = yield* sql<{ text: string }>`
+        SELECT m.text FROM projection_turns t
+        JOIN projection_thread_messages m ON m.message_id = t.pending_message_id
+        WHERE t.thread_id = ${manager} AND t.turn_id GLOB 'next-*' ORDER BY t.row_id`;
+      const texts = started.map((row) => row.text);
+      assert.deepStrictEqual(texts.slice(0, 2), ["First", "Second"]);
+      assert.include(texts[2]!, "Result from agent");
+      assert.include(texts[3]!, "Peer update");
+      assert.deepStrictEqual(waiting, [2, 2, 0, 0]);
     }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 

@@ -11,6 +11,7 @@
  */
 import {
   assistantAskIdOf,
+  isStatusAnswerMessageId,
   MessageId,
   OrchestrationMessageSource,
   ProjectId,
@@ -46,7 +47,10 @@ import {
   AGENT_RESULT_CAP_BYTES,
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
+  agentPeerMessageId,
+  CAPACITY_WAIT_PREFIX,
   capUtf8,
+  isInstructionSendId,
 } from "./agentProtocol.ts";
 import { resultMayWake } from "./agentResultReconciliation.ts";
 
@@ -92,6 +96,8 @@ export interface AgentDelivery {
   readonly source: OrchestrationMessageSource | null;
   readonly started: boolean;
   readonly deferredSequence: number | null;
+  /** A start of this delivery was put off for capacity. */
+  readonly capacityDeferred: boolean;
   /** The exact delivery already has a completed recipient turn. */
   readonly handled: boolean;
   /** The receiving thread's modes, which its turn start carries. */
@@ -132,6 +138,7 @@ const AgentDeliveryRow = Schema.Struct({
   source: Schema.NullOr(Schema.fromJsonString(OrchestrationMessageSource)),
   started: Schema.BooleanFromBit,
   deferredSequence: Schema.NullOr(Schema.Number),
+  capacityDeferred: Schema.BooleanFromBit,
   handled: Schema.BooleanFromBit,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -558,6 +565,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     ORDER BY f.sequence DESC LIMIT 1
   )`;
 
+  const capacityDeferred = sql`EXISTS (
+    SELECT 1 FROM orchestration_command_receipts c
+    WHERE c.command_id = ${CAPACITY_WAIT_PREFIX} || m.message_id
+  )`;
+
   // Materialize failed ids once per scope before looking up turns. Most
   // historical pushes started successfully and need no further checks.
   const pendingDelivery = (scope: { threadId: string } | { projectId?: string }) => sql`(
@@ -641,6 +653,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
              ${deferredSequence} AS "deferredSequence",
+             ${capacityDeferred} AS "capacityDeferred",
              -- A completed recipient turn for this exact message is proof,
              -- even when an old start used a different command id. A newer
              -- human reply, elapsed time or settlement proves nothing.
@@ -671,6 +684,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
              ${deferredSequence} AS "deferredSequence",
+             ${capacityDeferred} AS "capacityDeferred",
              0 AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
       FROM projection_thread_messages m
@@ -848,7 +862,24 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       Effect.mapError(toRepositoryError("listProjectsWithHeldDeliveries")),
     );
 
+  /** Results that wait behind the message `threadId` is starting now. */
+  const countWaitingResults = (threadId: ThreadId) =>
+    sql<{ count: number }>`
+      SELECT count(*) AS count FROM projection_thread_messages m
+      WHERE m.thread_id = ${threadId} AND m.message_id GLOB ${pushPattern}
+        AND ${isDelivery} AND ${pendingDelivery({ threadId })}
+        AND NOT EXISTS (
+          SELECT 1 FROM projection_turns t
+          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+            AND t.turn_id IS NOT NULL AND t.state = 'completed'
+        )
+    `.pipe(
+      Effect.map(([row]) => row?.count ?? 0),
+      Effect.mapError(toRepositoryError("countWaitingResults")),
+    );
+
   return {
+    countWaitingResults,
     listOwedResults,
     listOwedContinuations,
     readAgentResult,
@@ -866,6 +897,57 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 }
 
 export type AgentPushQueries = ReturnType<typeof makeAgentPushQueries>;
+
+/** A coordinator's instruction or the user's own Status answer, by server-built ID only. */
+export const isPriorityDelivery = (threadId: ThreadId, messageId: string) =>
+  isInstructionSendId(threadId, messageId) || isStatusAnswerMessageId(messageId);
+
+/**
+ * Orders one thread's waiting deliveries. The user's Status answers and
+ * instructions from `creator`, the thread that created this one, go right after
+ * the last delivery that is not routine. Only results nothing has tried to
+ * deliver and unrelated peer messages are routine. The order comes from append
+ * order and receipts, so a restart finds the same one.
+ */
+export function instructionsFirst(
+  deliveries: ReadonlyArray<AgentDelivery>,
+  creator: ThreadId | null,
+): ReadonlyArray<AgentDelivery> {
+  const ordered: AgentDelivery[] = [];
+  for (const item of deliveries) {
+    const sender = item.source?.kind === "agent" ? item.source.threadId : undefined;
+    const first =
+      !item.started &&
+      (isStatusAnswerMessageId(item.messageId)
+        ? item.source?.kind !== "agent"
+        : isInstructionSendId(item.threadId, item.messageId) &&
+          creator !== null &&
+          sender === creator);
+    const barrier = first ? ordered.findLastIndex((q) => !isRoutine(item, q)) : ordered.length;
+    ordered.splice(barrier + 1, 0, item);
+  }
+  return ordered;
+}
+
+/** The home queue's counterpart of `independentPeer` and `untouchedResult` for linked agents. */
+function isRoutine(item: AgentDelivery, q: AgentDelivery): boolean {
+  if (q.started || q.capacityDeferred) return false;
+  if (q.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)) return true;
+  const { source } = q;
+  if (source?.kind !== "agent" || !source.threadId) return false;
+  const to = item.source?.kind === "agent" ? item.source : undefined;
+  return (
+    q.messageId.startsWith(agentPeerMessageId(q.threadId, source.threadId, "")) &&
+    source.threadId !== to?.threadId &&
+    !source.revisionOf &&
+    !source.answerTurnId &&
+    !source.assignmentContext &&
+    !source.assignmentFollowUp &&
+    !source.handoffWorkerId &&
+    !source.replyPath?.some((id) => id === to?.threadId) &&
+    !to?.replyPath?.some((id) => id === source.threadId)
+  );
+}
 
 /**
  * Include the request's restart continuations when choosing its outcome.

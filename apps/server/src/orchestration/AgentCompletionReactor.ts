@@ -95,6 +95,8 @@ import {
 import {
   followsDeliveryStart,
   formatAgentResult,
+  instructionsFirst,
+  isPriorityDelivery,
   isDeliveryIdle,
   makeAgentPushQueries,
   openMessageQuestions,
@@ -1071,10 +1073,17 @@ export const make = Effect.gen(function* () {
     }
     // Resuming an agent runs a turn, which starts a pass. Answering may not.
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
-    // The query orders both first attempts and retries by append order.
-    const pending = deliveries.filter(
+    // The query orders both first attempts and retries by append order. A new
+    // instruction from this thread's own creator, or the user's answer, then
+    // goes ahead of routine reports. Every check below still applies to it.
+    const waitingItems = deliveries.filter(
       (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
     );
+    const pending = waitingItems.some(
+      (item, index) => index > 0 && isPriorityDelivery(recipientId, item.messageId),
+    )
+      ? instructionsFirst(waitingItems, yield* lineage.creatorOf(recipientId))
+      : waitingItems;
     let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
     for (const [index, head] of pending.entries()) {
       const result = head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX);

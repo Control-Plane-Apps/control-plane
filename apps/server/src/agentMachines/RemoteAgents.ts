@@ -11,8 +11,9 @@ import { instructionBlock } from "../orchestration/coordinatorInstruction.ts";
 import {
   currentDecision,
   decisionScopeMatches,
-  enqueueDecision,
+  enqueueSend,
   independentPeer,
+  textWithWaitingResults,
 } from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
@@ -73,6 +74,7 @@ import {
   type agentCreateIds,
   answerPrefix,
   isContinuation,
+  isSentText,
 } from "../orchestration/agentProtocol.ts";
 
 /** Matches JSON.stringify output, so retry digests stay stable. */
@@ -1112,6 +1114,7 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(storeFailed));
         if (!reserved) return yield* placementChanged();
       }
+      const text = queued ? textWithWaitingResults(current, queued, input.text) : input.text;
       if (!adopted) input.onDispatch?.();
       if (!adopted)
         yield* send(
@@ -1123,9 +1126,7 @@ const make = Effect.gen(function* () {
             message: {
               messageId: MessageId.make(input.messageId),
               role: "user",
-              text: current.handoffContext
-                ? current.handoffContext + "\n\n" + input.text
-                : input.text,
+              text: current.handoffContext ? current.handoffContext + "\n\n" + text : text,
               attachments: [],
               source: {
                 kind: "agent",
@@ -2747,7 +2748,7 @@ const make = Effect.gen(function* () {
             return {
               ...current,
               peerReceipts: [...previous, receipt],
-              queuedSends: enqueueDecision(current, {
+              queuedSends: enqueueSend(current, {
                 ...(userDecision ? { decision: userDecision } : {}),
                 messageId,
                 ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
@@ -2855,7 +2856,7 @@ const make = Effect.gen(function* () {
               return current;
             // A failed registry write may have committed the queue entry.
             onDispatch();
-            const enqueue = wakes ? enqueueWaking : enqueueDecision;
+            const enqueue = wakes ? enqueueWaking : enqueueSend;
             return {
               ...current,
               queuedSends: enqueue(wakes ? supersede(current, latest, wakes) : current, {
@@ -3106,7 +3107,7 @@ const make = Effect.gen(function* () {
                 m.source?.kind === "agent" &&
                 m.source.threadId === next.replyTo &&
                 (m.source.replyTo === undefined || m.source.replyTo === next.replyTo) &&
-                m.text === next.text,
+                isSentText(m.text, next.text),
             )
           ) {
             // Keep the attempt as a barrier for dependent work. Only an

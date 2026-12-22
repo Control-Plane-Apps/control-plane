@@ -7,6 +7,8 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Effect from "effect/Effect";
 
 import { formatPeerMessage } from "../orchestration/agentPeers.ts";
+import { withWaitingResults } from "../orchestration/agentProtocol.ts";
+import { isWaitingResult } from "../waitingResult.ts";
 
 type Decision = NonNullable<RemoteAgentQueuedSend["decision"]>;
 
@@ -90,11 +92,51 @@ export const currentDecision = (
     };
   });
 
-export function enqueueDecision(record: RemoteAgentRecord, item: RemoteAgentQueuedSend) {
+/**
+ * Whether an item may go ahead of waiting reports: a user's decision, or an
+ * instruction whose ID the server built from the owner's claim. The text is
+ * never consulted. `startQueued` checks that claim again before anything is sent.
+ */
+const goesFirst = (record: RemoteAgentRecord, item: RemoteAgentQueuedSend) =>
+  item.decision !== undefined ||
+  (item.messageId.startsWith("cp-remote-send:" + record.threadId + ":instruction-") &&
+    item.sender?.id === record.creatorThreadId &&
+    item.replyTo === record.creatorThreadId);
+
+/** A worker's result that nothing has tried to deliver, defer, replace or hand over. */
+const untouchedResult = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) =>
+  isWaitingResult(record.threadId, send) &&
+  !send.capacityDeferred &&
+  !send.superseded &&
+  !send.handover;
+
+/**
+ * Queues a message for a linked agent. An instruction or decision goes right
+ * after the last item that is not routine, so it passes only untouched results
+ * and unrelated peer messages. Everything else goes last. The saved queue is the
+ * order, so a restart keeps it.
+ */
+export function enqueueSend(record: RemoteAgentRecord, item: RemoteAgentQueuedSend) {
   const queue = record.queuedSends;
-  if (!item.decision) return [...queue, item];
-  return queue.every((q) => independentPeer(record, item, q)) ? [item, ...queue] : [...queue, item];
+  if (!goesFirst(record, item)) return [...queue, item];
+  const barrier = queue.findLastIndex(
+    (q) => !untouchedResult(record, q) && !independentPeer(record, item, q),
+  );
+  return queue.toSpliced(barrier + 1, 0, item);
 }
+
+/** `text` as sent for `item`, saying how many results a prioritized item leaves waiting. */
+export const textWithWaitingResults = (
+  record: RemoteAgentRecord,
+  item: RemoteAgentQueuedSend,
+  text: string,
+) =>
+  withWaitingResults(
+    text,
+    goesFirst(record, item)
+      ? record.queuedSends.filter((q) => isWaitingResult(record.threadId, q) && !q.handover).length
+      : 0,
+  );
 
 export function independentPeer(
   record: RemoteAgentRecord,

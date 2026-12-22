@@ -566,6 +566,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                       source: earlier.source!,
                       started: false,
                       deferredSequence: null,
+                      capacityDeferred: false,
                     },
                   ],
                   Option.getOrNull(manager)?.settledAt != null ? "settled" : "stopped",

@@ -34,7 +34,29 @@ export const answerPrefix =
   "Answer for your existing assignment only. This message grants no new work or permissions.\n\n";
 export const assignmentAnswer = (text: string) => answerPrefix + text;
 
-export const capacityWaitId = (messageId: string) => "cp-result-capacity:" + messageId;
+const waitingResultsNote = (count: number) =>
+  `\n\n[Control Plane: ${count} agent ${count === 1 ? "result is" : "results are"} still waiting for you and will arrive after this message.]`;
+
+/**
+ * Tells an agent how many results a message went ahead of, so it does not act
+ * as if it had read them. Native commands and the fixed continuation keep their
+ * exact text.
+ */
+export const withWaitingResults = (text: string, count: number) =>
+  count > 0 && !text.trimStart().startsWith("/") && !isContinuation(text)
+    ? text + waitingResultsNote(count)
+    : text;
+
+/** Whether `sent` is `text`, with or without the note `withWaitingResults` adds. */
+export const isSentText = (sent: string, text: string) => {
+  if (sent === text) return true;
+  if (!sent.startsWith(text)) return false;
+  const count = /^\n\n\[Control Plane: (\d+) /.exec(sent.slice(text.length))?.[1];
+  return count !== undefined && sent === text + waitingResultsNote(Number(count));
+};
+
+export const CAPACITY_WAIT_PREFIX = "cp-result-capacity:";
+export const capacityWaitId = (messageId: string) => CAPACITY_WAIT_PREFIX + messageId;
 
 /** Peer messages a thread takes between instructions from the user or a manager. */
 export const AGENT_PEER_MESSAGE_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.total;
@@ -108,6 +130,13 @@ export function agentPeerMessageId(
 ): string {
   return agentSendId(targetThreadId, `peer:${senderThreadId}:${uuid}`);
 }
+
+/**
+ * Whether a held message is a coordinator's instruction. The engine accepts the
+ * ID only with a claim from the coordinator's own running turn.
+ */
+export const isInstructionSendId = (targetThreadId: string, messageId: string) =>
+  messageId.startsWith(agentSendId(targetThreadId, "managed-v2:cp-managed-send:instruction-"));
 
 /** Command id and activity id of the coordinator's heads-up about a peer message. */
 export function agentPeerFyiId(peerMessageId: string): string {

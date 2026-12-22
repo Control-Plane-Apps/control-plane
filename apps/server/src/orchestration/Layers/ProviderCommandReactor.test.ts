@@ -1666,6 +1666,105 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  effectIt.effect("tells an agent how many results a queued instruction went ahead of", () =>
+    Effect.gen(function* () {
+      const harness = yield* Effect.promise(() => createHarness());
+      const at = "2026-01-01T00:00:01.000Z";
+      const coordinator = ThreadId.make("thread-1");
+      const worker = ThreadId.make("instructed");
+      const turnId = TurnId.make("coordinator-turn");
+      const { dispatch } = harness.engine;
+      yield* dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("instructed-marker"),
+        projectId: asProjectId("project-1"),
+        assistant: { coordinatorThreadId: coordinator },
+      });
+      yield* dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("instructed-create"),
+        threadId: worker,
+        projectId: asProjectId("project-1"),
+        createdByThreadId: coordinator,
+        title: "Instructed",
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        branch: null,
+        worktreePath: null,
+        createdAt: at,
+      });
+      yield* dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("instructed-session"),
+        threadId: coordinator,
+        session: {
+          threadId: coordinator,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: at,
+        },
+        createdAt: at,
+      });
+      yield* dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("instructed-claim"),
+        threadId: coordinator,
+        activity: {
+          id: EventId.make("claim-1"),
+          tone: "info",
+          kind: "agent-instruction.claim",
+          summary: "Reserved",
+          payload: { target: worker },
+          turnId,
+          createdAt: at,
+        },
+        createdAt: at,
+      });
+      const append = (commandId: string, messageId: string, text: string, from: ThreadId) =>
+        dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(commandId),
+          threadId: worker,
+          message: {
+            messageId: asMessageId(messageId),
+            text,
+            attachments: [],
+            source: { kind: "agent", threadId: from, threadTitle: "Sender" },
+          },
+          createdAt: at,
+        });
+      for (const id of ["cp-push:child:one", "cp-push:child:two"])
+        yield* append(id, id, "Report", ThreadId.make("child"));
+      const command = "cp-managed-send:instruction-claim-1";
+      const messageId = `cp-send:${worker}:managed-v2:${command}`;
+      yield* append(command, messageId, "Do this now", coordinator);
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cp-start:${messageId}`),
+        threadId: worker,
+        message: {
+          messageId: asMessageId(messageId),
+          role: "user",
+          text: "Do this now",
+          attachments: [],
+          source: { kind: "agent", threadId: coordinator, threadTitle: "Sender" },
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: at,
+      });
+      yield* Effect.promise(() => waitFor(() => harness.sendTurn.mock.calls.length === 1));
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input:
+          "Do this now\n\n[Control Plane: 2 agent results are still waiting for you and will arrive after this message.]",
+      });
+    }),
+  );
+
   for (const bridged of [false, true]) {
     effectIt.effect(
       `bootstraps the first ${bridged ? "bridged" : "direct"} destination prompt from its held transcript`,

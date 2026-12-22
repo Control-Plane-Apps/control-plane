@@ -130,7 +130,9 @@ import {
   MANAGER_PHASE_PREFIX,
   agentPushId,
   agentStopId,
+  withWaitingResults,
 } from "../agentProtocol.ts";
+import { isPriorityDelivery, makeAgentPushQueries } from "../agentPushes.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
 import {
@@ -2582,12 +2584,28 @@ const make = Effect.gen(function* () {
             `[${index + 1}/${members.length}] ${resultWithoutQuestions(item.text, item.source)}`,
         )
         .join("\n\n");
+    // An instruction can go ahead of results that arrived before it.
+    const waitingResults = isPriorityDelivery(thread.id, event.payload.messageId)
+      ? yield* makeAgentPushQueries(sql)
+          .countWaitingResults(thread.id)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("waiting results not counted", {
+                threadId: thread.id,
+                error: error.message,
+              }).pipe(Effect.as(0)),
+            ),
+          )
+      : 0;
     const providerText = batched
       ? renderBatch(results)
-      : projectComposerContextForProvider({
-          text: resultWithoutQuestions(message.text, message.source),
-          records: message.context?.records ?? [],
-        });
+      : withWaitingResults(
+          projectComposerContextForProvider({
+            text: resultWithoutQuestions(message.text, message.source),
+            records: message.context?.records ?? [],
+          }),
+          waitingResults,
+        );
     const peerDigest = providerText.startsWith("/")
       ? undefined
       : yield* coordinatorPeerDigest({
