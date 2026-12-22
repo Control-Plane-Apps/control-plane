@@ -1273,7 +1273,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
       createdAt,
     }));
   const settle = Effect.fnUntraced(function* (thread: ThreadId) {
-    yield* dispatch(thread, (createdAt) => ({
+    yield* dispatch(thread, () => ({
       type: "thread.settle",
       threadId: thread,
       commandId: id("settle"),

@@ -30,6 +30,7 @@ import {
   agentCreateIds,
   agentPeerMessageId,
   assignmentAnswer,
+  resumeAssignment,
 } from "../orchestration/agentProtocol.ts";
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
@@ -360,6 +361,70 @@ describe("remote revision delivery", () => {
           latestTurn: { ...latestTurn, turnId: TurnId.make("newer") },
         });
         expect(yield* remote.verifyRevision(child, binding, true)).toBe(false);
+      }),
+    );
+  });
+
+  const turn = (turnId: string) => ({
+    turnId: TurnId.make(turnId),
+    state: "completed" as const,
+    requestedAt: TEST_NOW,
+    startedAt: TEST_NOW,
+    completedAt: TEST_NOW,
+    assistantMessageId: null,
+  });
+
+  for (const kind of ["answer", "continuation"] as const)
+    it.effect(`a queued ${kind} never traps the queue after another turn ran`, () => {
+      const { peer, run } = harness();
+      const moved = { ...live, latestTurn: turn("newer") };
+      peer.threads.set(child.threadId, moved);
+      const stale = {
+        messageId: `cp-remote-send:${child.threadId}:stale`,
+        text: kind === "answer" ? assignmentAnswer("Use the corrected total") : resumeAssignment,
+        replyTo: child.creatorThreadId,
+        queuedAt: TEST_NOW,
+        revisionOf: input.revisionOf,
+      };
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const saved = store.get(child.threadId).pipe(Effect.map(Option.getOrThrow));
+          yield* store.put({ ...child, queuedSends: [stale] });
+          yield* remote.startQueued(yield* saved, moved);
+          expect(peer.commands).toEqual([]);
+          yield* remote.startQueued(yield* saved, moved);
+          const record = yield* saved;
+          if (kind === "continuation") {
+            // Repeating finished work is not safe, so its sender is told instead.
+            expect(peer.commands).toEqual([]);
+            expect(record.queuedSends).toMatchObject([{ superseded: true }]);
+            return;
+          }
+          expect(peer.commands).toMatchObject([{ message: { text: stale.text } }]);
+          expect(record.queuedSends).toEqual([]);
+        }),
+      );
+    });
+
+  it.effect("refuses an answer from a manager the worker no longer has", () => {
+    const { peer, run } = harness();
+    peer.threads.set(child.threadId, { ...live, latestTurn: turn("done") });
+    return run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const remote = yield* RemoteAgents;
+        yield* store.put({ ...child, creatorThreadId: "replacement" });
+        const { revisionOf: _turn, ...rest } = input;
+        const error = yield* Effect.flip(
+          remote.send(child, { ...rest, text: assignmentAnswer("Use the corrected total") }),
+        );
+        expect(error).toMatchObject({
+          turnRefused: true,
+          detail: expect.stringContaining("another manager now"),
+        });
+        expect(peer.commands).toEqual([]);
       }),
     );
   });
