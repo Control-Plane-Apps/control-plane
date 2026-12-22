@@ -826,7 +826,7 @@ export class LedgerWriter {
       pid: process.pid,
       host: NodeOS.hostname(),
       machine: await machineIdentity(),
-      started: processGeneration(process.platform, process.pid),
+      started: processGeneration(NodeOS.platform(), process.pid),
       ...this.lockOwner,
     };
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -858,14 +858,14 @@ interface LockOwner {
 const machineIdentity = async (): Promise<string | null> => {
   let id: string | undefined;
   try {
-    if (process.platform === "darwin") {
+    if (NodeOS.platform() === "darwin") {
       const { stdout } = await execFile(
         "/usr/sbin/ioreg",
         ["-rd1", "-c", "IOPlatformExpertDevice"],
         { timeout: 2000 },
       );
       id = /"IOPlatformUUID" = "([^"]+)"/.exec(stdout)?.[1];
-    } else if (process.platform === "linux") {
+    } else if (NodeOS.platform() === "linux") {
       const machine = (await NodeFSP.readFile("/etc/machine-id", "utf8")).trim();
       // Containers can share a machine id but can't see each other's processes.
       if (machine) id = `${machine}/${await NodeFSP.readlink("/proc/self/ns/pid")}`;
@@ -950,7 +950,7 @@ function isStaleLock({ text, ageMs }: HeldLock, me: LockOwner): boolean {
     if ((cause as NodeJS.ErrnoException).code === "ESRCH") return true;
   }
   // The pid is in use, but maybe by a process that started later.
-  const started = processGeneration(process.platform, pid);
+  const started = processGeneration(NodeOS.platform(), pid);
   return !!holder.started && !!started && holder.started !== started;
 }
 
