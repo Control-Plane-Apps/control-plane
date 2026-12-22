@@ -167,7 +167,8 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
       run(threads.handle("cp_agent_message", input), AgentMessageResult),
     peers: () => run(threads.handle("cp_agent_peers", {}), AgentPeersResult),
     list: () => run(toolkit.handle("cp_agent_list", {}), AgentListResult),
-    stop: (agent: ThreadId) => run(toolkit.handle("cp_agent_stop", { agent }), AgentStopResult),
+    stop: (agent: ThreadId, archive = false) =>
+      run(toolkit.handle("cp_agent_stop", { agent, archive }), AgentStopResult),
   };
 });
 
@@ -254,7 +255,14 @@ const connect = Effect.fn("connect")(function* (
         const late = race.next;
         if (late && command.type === "thread.turn.start") {
           delete race.next;
-          yield* late;
+          // The user stops it, so the caller's own authority does not apply.
+          yield* late.pipe(
+            Effect.updateContext((context: Context.Context<never>) =>
+              Context.omit(PlacedManagerAuthority)(
+                context as Context.Context<PlacedManagerAuthority>,
+              ),
+            ),
+          );
         }
         yield* peerEngine.dispatch(decoded, manager ? { remoteManager: manager } : {}).pipe(
           // The home's authority never crosses the link. Both servers share this process.
@@ -1448,7 +1456,29 @@ const makeTeam = Effect.fn("makeTeam")(function* (
         ),
       ),
     );
+  /**
+   * The coordinator has the stopped manager's result once, in full, and the
+   * manager never gets a turn for it, not even after it is resumed.
+   */
+  const expectHandover = Effect.gen(function* () {
+    yield* poll;
+    const detail = Option.getOrThrow(yield* homeQuery.getThreadDetailSnapshot(coordinator));
+    const reports = detail.thread.messages.filter((m) => m.text.includes("Draft corrected"));
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.text).toContain(`(threadId ${worker}): finished`);
+    expect(reports[0]!.text).toMatch(/Handoff blocked\./);
+    expect(reports[0]!.source).toMatchObject({ threadId: worker });
+    yield* human(manager, "Carry on");
+    yield* begin(manager, "resumed");
+    yield* finish(manager, "resumed", "Back");
+    const resumed = yield* starts(manager);
+    yield* poll;
+    yield* poll;
+    expect(yield* starts(manager)).toBe(resumed);
+    expect(yield* received(coordinator, "Draft corrected")).toBe(1);
+  });
   return {
+    expectHandover,
     manager,
     worker,
     owner,
@@ -1460,6 +1490,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     human,
     stop,
     sleep: (thread: ThreadId) => session(thread, "stopped"),
+    place: (thread: ThreadId, side: Side) => sides.set(thread, side),
     settle,
     approval,
     enter,
@@ -1512,16 +1543,11 @@ for (const on of [
               expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
               return;
             }
-            // It arrives once after the user answers or resumes the manager.
-            if (state === "approval") {
-              yield* team.approval(team.manager, "approval.resolved");
-              // No turn follows an answer here, so the home looks again by itself.
-              yield* TestClock.adjust("5 seconds");
-            } else {
-              yield* team.human(team.manager, "Carry on");
-              yield* team.begin(team.manager, "resumed");
-              yield* team.finish(team.manager, "resumed", "Back");
-            }
+            if (state !== "approval") return yield* team.expectHandover;
+            // It arrives once after the user answers.
+            yield* team.approval(team.manager, "approval.resolved");
+            // No turn follows an answer here, so the home looks again by itself.
+            yield* TestClock.adjust("5 seconds");
             const resumed = yield* team.starts(team.manager);
             yield* team.poll;
             yield* team.poll;
@@ -1594,22 +1620,20 @@ for (const kind of ["message", "result"] as const)
         }
         expect(link.race.next).toBeUndefined();
         expect(yield* team.starts(team.manager)).toBe(before);
+        if (kind === "result") return yield* team.expectHandover;
         yield* team.human(team.manager, "Carry on");
         yield* team.begin(team.manager, "resumed");
         yield* team.finish(team.manager, "resumed", "Back");
         const resumed = yield* team.starts(team.manager);
         // The refusal proved nothing arrived, so the message may be sent again.
-        if (kind === "message")
-          expect(
-            yield* outcome(
-              link.home(team.owner.send({ threadId: team.manager, message: "Next task" })),
-            ),
-          ).toBe("sent");
+        expect(
+          yield* outcome(
+            link.home(team.owner.send({ threadId: team.manager, message: "Next task" })),
+          ),
+        ).toBe("sent");
         yield* team.poll;
         expect((yield* team.starts(team.manager)) - resumed).toBe(1);
-        expect(
-          yield* team.received(team.manager, kind === "result" ? "Draft corrected" : "Next task"),
-        ).toBe(1);
+        expect(yield* team.received(team.manager, "Next task")).toBe(1);
       }),
     ),
   );
@@ -1689,24 +1713,150 @@ for (const state of ["crashed", "stopped", "settled"] as const)
 
 for (const on of [
   { manager: "peer", worker: "home" },
+  { manager: "peer", worker: "peer" },
   { manager: "home", worker: "peer" },
-] as const)
-  it.effect(`stopping a sleeping ${on.manager} manager keeps its worker's result`, () =>
-    withTeam(on, (team, link) =>
-      Effect.gen(function* () {
-        yield* team.poll;
-        yield* team.enter(team.manager, "asleep");
-        yield* link.home(team.owner.stop(team.manager));
-        const before = yield* team.starts(team.manager);
-        yield* team.finish(team.worker, "draft", "Draft corrected");
-        yield* team.poll;
-        expect(yield* team.starts(team.manager)).toBe(before);
-        yield* team.human(team.manager, "Carry on");
-        yield* team.begin(team.manager, "resumed");
-        yield* team.finish(team.manager, "resumed", "Back");
-        yield* team.poll;
-        yield* team.poll;
-        expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
-      }),
-    ),
+  { manager: "home", worker: "home" },
+] as const) {
+  it.effect(
+    `a result that ends after cp_agent_stop goes to the coordinator (${on.manager} manager, ${on.worker} worker)`,
+    () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* team.poll;
+          yield* team.enter(team.manager, "asleep");
+          yield* link.home(team.owner.stop(team.manager));
+          const before = yield* team.starts(team.manager);
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* team.poll;
+          expect(yield* team.starts(team.manager)).toBe(before);
+          yield* team.expectHandover;
+        }),
+      ),
   );
+  for (const archive of [false, true])
+    it.effect(
+      `cp_agent_stop hands a waiting result to the coordinator once (${on.manager} manager, ${on.worker} worker, archive: ${archive})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            yield* team.poll;
+            yield* team.human(team.manager, "Own work");
+            yield* team.begin(team.manager, "own");
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            yield* team.poll;
+            expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+            const before = yield* team.starts(team.manager);
+            yield* link.home(team.owner.stop(team.manager, archive));
+            yield* team.sleep(team.manager);
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.starts(team.manager)).toBe(before);
+            if (!archive) return yield* team.expectHandover;
+            expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
+          }),
+        ),
+    );
+}
+
+for (const on of [
+  { manager: "home", worker: "peer" },
+  { manager: "peer", worker: "peer" },
+] as const) {
+  const send = (team: Effect.Success<ReturnType<typeof makeTeam>>, message: string) =>
+    outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message })));
+  /** The manager reads the worker's report in a turn of its own. */
+  const review = (team: Effect.Success<ReturnType<typeof makeTeam>>) =>
+    Effect.gen(function* () {
+      yield* team.finish(team.worker, "draft", "Draft corrected");
+      yield* team.poll;
+      yield* team.begin(team.manager, "review");
+    });
+  /** Another instruction from the user, so the manager may send again. */
+  const again = (team: Effect.Success<ReturnType<typeof makeTeam>>) =>
+    Effect.gen(function* () {
+      yield* team.finish(team.manager, "review", "Reviewed");
+      yield* team.poll;
+      yield* team.human(team.manager, "Go on");
+      yield* team.begin(team.manager, "again");
+    });
+
+  it.effect(
+    `an answer queued behind later work never blocks a worker that then settles (${on.manager} manager)`,
+    () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* review(team);
+          yield* team.human(team.worker, "Own work");
+          yield* team.begin(team.worker, "own");
+          expect(yield* send(team, "Use the first option")).toBe("sent");
+          yield* team.finish(team.worker, "own", "Done");
+          yield* team.settle(team.worker);
+          yield* again(team);
+          expect(yield* send(team, "Next task")).toBe("sent");
+          yield* team.poll;
+          yield* team.begin(team.worker, "next");
+          yield* team.finish(team.worker, "next", "Next done");
+          yield* team.poll;
+          expect(yield* team.received(team.worker, "Next task")).toBe(1);
+        }),
+      ),
+  );
+
+  it.effect(
+    `an answer refused by a Stop never blocks a resumed worker (${on.manager} manager)`,
+    () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* review(team);
+          link.race.next = team.stop(team.worker).pipe(Effect.orDie, Effect.asVoid);
+          yield* send(team, "Use the first option");
+          expect(link.race.next).toBeUndefined();
+          yield* team.sleep(team.worker);
+          yield* team.poll;
+          yield* team.human(team.worker, "Carry on");
+          yield* team.begin(team.worker, "resumed");
+          yield* team.finish(team.worker, "resumed", "Back");
+          yield* again(team);
+          expect(yield* send(team, "Next task")).toBe("sent");
+          for (const turn of ["one", "two"]) {
+            yield* team.poll;
+            yield* team.begin(team.worker, turn);
+            yield* team.finish(team.worker, turn, "Done");
+          }
+          yield* team.poll;
+          expect(yield* team.received(team.worker, "Next task")).toBe(1);
+          expect(yield* team.received(team.worker, "Use the first option")).toBeLessThan(2);
+        }),
+      ),
+  );
+}
+
+it.effect("a coordinator answers its linked worker's question while the worker still runs", () =>
+  withTeam({ manager: "home", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const { threadId: worker } = yield* link.home(
+        team.owner.create({ title: "Checker", message: "Check the totals", machine: "peer" }),
+      );
+      team.place(worker, "peer");
+      yield* team.begin(worker, "check");
+      yield* team.poll;
+      // The coordinator reads its manager's first report before the question comes.
+      yield* team.finish(coordinator, "plan", "Planned");
+      yield* team.poll;
+      yield* team.begin(coordinator, "report");
+      yield* team.finish(coordinator, "report", "Read");
+      const asker = yield* link.destination(toolsFor("peer", worker));
+      yield* link.destination(asker.message({ to: coordinator, message: "Which total is right?" }));
+      yield* team.poll;
+      yield* team.begin(coordinator, "question");
+      const answer = outcome(
+        link.home(team.owner.send({ threadId: worker, message: "The second total" })),
+      );
+      expect(yield* answer).toBe("sent");
+      expect(yield* team.received(worker, "The second total")).toBe(1);
+      // The question is answered, so repeating it sends nothing.
+      expect(yield* answer).not.toBe("sent");
+      expect(yield* team.received(worker, "The second total")).toBe(1);
+    }),
+  ),
+);

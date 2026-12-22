@@ -49,6 +49,7 @@ import {
   remoteSettlementBlockedByWork,
 } from "../../../agentMachines/RemoteAgents.ts";
 import { makeAgentPushQueries } from "../../../orchestration/agentPushes.ts";
+import { handOverResults } from "../../../orchestration/resultHandover.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
   agentCreateIds,
@@ -1301,6 +1302,20 @@ export const makeAgentHandlers = Effect.gen(function* () {
             .pipe(Effect.mapError(readFailed)),
           turns,
         });
+        const assistant = manager.project.assistant;
+        const beforeStop = yield* engine.latestSequence;
+        // A Stop closes the queue, so results the agent never read go to the
+        // coordinator: first those waiting now, then any that land meanwhile.
+        const handOver =
+          deliveries && assistant && assistant.coordinatorThreadId !== agent.id
+            ? deliveries.listWaitingResults(agent.id, beforeStop).pipe(
+                Effect.flatMap((results) => handOverResults(engine, assistant, results)),
+                Effect.catchCause(
+                  dispatchFailed("Could not pass this agent's waiting results to the coordinator."),
+                ),
+              )
+            : Effect.void;
+        yield* handOver;
         // Before the interrupt, while the agent is still busy: the delivery
         // reactor starts a held message under this same id once the agent is
         // idle, so taking the id first means the message never starts.
@@ -1386,6 +1401,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             "Stopped the agent, but could not archive it.",
           );
         }
+        yield* handOver;
         return {
           threadId: agent.id,
           stopped: working || held.length > 0,

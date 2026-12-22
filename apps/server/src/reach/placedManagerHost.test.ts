@@ -138,6 +138,7 @@ const fixture = Effect.gen(function* () {
         }),
     }),
     Layer.mock(OrchestrationEngineService)({
+      latestSequence: Effect.sync(() => commands.length),
       dispatch: (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
     }),
     Layer.succeed(AgentLineage, {

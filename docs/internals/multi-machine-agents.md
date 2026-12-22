@@ -303,10 +303,12 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   including those a Project move restored, and reports it on the thread shell. A session that is
   down without it is unknown (servers before 0.0.142). Never treat it as asleep. A new message
   wakes an agent that is asleep, crashed or settled, but one queued before a crash or a settle
-  never does. That message goes ahead of any result waiting there. For a stopped agent sends
-  refuse, and results keep their text and wait
-  for the manager to be resumed. A settled manager's results go to the coordinator instead,
-  because only a new message from its owner may reopen it. The sender's view can be stale, so the
+  never does. That message goes ahead of any result waiting there. Sends to a stopped agent
+  are refused. Results for a stopped or settled manager go to the coordinator once and never return
+  to it, even after it is resumed. A result waits only while its manager is busy, awaits the user,
+  or is down for an unknown reason. The handover is recorded before or with the coordinator's copy
+  (`handover` on a queued send, or the result's own start receipt at home), so a restart or a resume
+  in between cannot deliver it twice. The sender's view can be stale, so the
   server that runs the thread checks again in the start's own transaction (`agentStartBlock`) and
   answers with a deferral, which leaves no receipt. The same delivery can then start later.
 - **Refused or uncertain.** A failure marked `turnRefused` (`unsent` over Reach) proves nothing

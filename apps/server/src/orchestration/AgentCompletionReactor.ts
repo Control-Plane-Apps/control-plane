@@ -102,6 +102,7 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
+import { handOverResults } from "./resultHandover.ts";
 import { agentStartBlock, messagesSinceCrash } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
@@ -667,14 +668,19 @@ export const make = Effect.gen(function* () {
       Option.isSome(remoteStore)
         ? yield* linkedManager(remoteStore.value, project, owner)
         : null;
+    // A stopped or settled manager cannot act on a result, so the coordinator takes it.
+    const halt =
+      recipient !== null && requested !== coordinatorId
+        ? (yield* agentStartBlock(sql, requested, true))?.reason
+        : undefined;
     const usable =
       recipient !== null &&
       recipient.deletedAt === null &&
       recipient.archivedAt === null &&
       recipient.projectId === project.id &&
       (requested === coordinatorId ||
-        // A result never reopens a settled manager, so the coordinator takes it.
-        (recipient.settledAt === null &&
+        (halt !== "stopped" &&
+          recipient.settledAt === null &&
           canManageAgent(project, managedThread(recipient), {
             ...managedThread(agent),
             createdByThreadId: creator,
@@ -1051,6 +1057,19 @@ export const make = Effect.gen(function* () {
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
     const sinceCrash = agentSent ? yield* messagesSinceCrash(sql, recipientId) : null;
+    // A stopped manager's results go to the coordinator and never come back to it.
+    if (held?.reason === "stopped" && project) {
+      const coordinator = yield* getThread(project.assistant.coordinatorThreadId);
+      if (coordinator && coordinator.deletedAt === null && coordinator.archivedAt === null)
+        yield* handOverResults(
+          engine,
+          project.assistant,
+          deliveries.filter(
+            (delivery) =>
+              !delivery.handled && delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX),
+          ),
+        );
+    }
     // Resuming an agent runs a turn, which starts a pass. Answering may not.
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.

@@ -646,6 +646,30 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // Results waiting in one thread. A Stop by an agent closes the queue, so one
+  // that landed while that Stop was under way is found by its append order.
+  const findWaitingResults = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: Schema.String, since: Schema.Number }),
+    Result: AgentDeliveryRow,
+    execute: ({ threadId, since }) => sql`
+      SELECT m.thread_id AS "threadId", m.message_id AS "messageId", m.text,
+             m.source_json AS "source",
+             NOT ${notStarted} AS "started",
+             ${deferredSequence} AS "deferredSequence",
+             0 AS "handled",
+             r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
+      FROM projection_thread_messages m
+      JOIN projection_threads r ON r.thread_id = m.thread_id
+      WHERE m.thread_id = ${threadId} AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
+        AND NOT EXISTS (SELECT 1 FROM projection_turns t
+          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
+        AND (${pendingDelivery({ threadId })} OR (${notStarted} AND (
+          SELECT result_sequence FROM orchestration_command_receipts
+          WHERE command_id = m.message_id) > ${since}))
+      ORDER BY m.rowid
+    `,
+  });
+
   // Held deliveries outlive a Project's marker (Move to Tasks), so these find
   // them without one: per thread on a turn end, and across Projects at startup.
   const findThreadHasHeldDelivery = SqlSchema.findOne({
@@ -714,6 +738,15 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       ),
     );
 
+  /** Results `threadId` has not started, counting any appended after `since` despite a Stop. */
+  const listWaitingResults = (
+    threadId: ThreadId,
+    since: number,
+  ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
+    findWaitingResults({ threadId, since }).pipe(
+      Effect.mapError(toRepositoryError("listWaitingResults")),
+    );
+
   const listDeliveries = (
     projectId: ProjectId,
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
@@ -766,6 +799,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     listOwedContinuations,
     readAgentResult,
     listDeliveries,
+    listWaitingResults,
     canStartResultBatch,
     canStartManagedSend: (threadId: ThreadId, messageId: MessageId) =>
       sql`SELECT 1 FROM projection_thread_messages m

@@ -13,6 +13,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
+  type ProjectAssistant,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
@@ -26,6 +27,7 @@ import { TestClock } from "effect/testing";
 
 import { vi } from "vite-plus/test";
 import { managerPhases } from "./managerPhases.ts";
+import { handOverResults } from "./resultHandover.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
 import { AgentAdmission, admissionLayer } from "../agentMachines/admission.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -2196,6 +2198,33 @@ it.effect("tells a sleeping session from a Stop by its recorded events", () =>
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+/**
+ * The coordinator has a stopped manager's result once, in full, and the manager
+ * never starts it, not even after it is resumed. `left` counts copies still
+ * readable in the manager's own thread.
+ */
+const expectHandover = (f: Fixture, left: number) =>
+  Effect.gen(function* () {
+    const reports = f
+      .userMessages(COORDINATOR)
+      .pipe(Effect.map((all) => all.filter((m) => m.text.includes("Finished"))));
+    const [report] = yield* reports;
+    assert.include(report?.text, `(threadId ${f.worker}): finished`);
+    assert.match(report!.text, /Handoff blocked\./);
+    assert.include(report!.text, f.manager);
+    assert.isEmpty(yield* f.pending(f.manager));
+    yield* f.startTurn(f.manager, MessageId.make("resume"));
+    yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+    yield* f.drain;
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+    assert.lengthOf(yield* reports, 1);
+    assert.lengthOf(
+      (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished")),
+      left,
+    );
+  });
+
 it.effect("a result never wakes a manager that was interrupted and then fell asleep", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
@@ -2220,15 +2249,56 @@ it.effect("a result never wakes a manager that was interrupted and then fell asl
     yield* sleepThread(f, f.manager);
     yield* f.finishTurn(f.worker, partial, "Finished");
     yield* f.drain;
-    yield* f.drain;
-    assert.isEmpty(yield* f.pending(f.manager));
-    const results = (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished"));
-    assert.lengthOf(results, 1);
-    yield* f.startTurn(f.manager, MessageId.make("resume"));
-    yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
-    yield* f.drain;
-    yield* f.drain;
-    assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
+    yield* expectHandover(f, 0);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("finds a result that lands while an agent is being stopped, and no older one", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const engine = yield* OrchestrationEngineService;
+    const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+    const land = (request: string) => {
+      const id = agentPushId(f.worker, request);
+      return f.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(id),
+        threadId: f.manager,
+        message: {
+          messageId: MessageId.make(id),
+          text: request,
+          attachments: [],
+          source: { kind: "agent", threadId: f.worker },
+        },
+        createdAt: NOW,
+      });
+    };
+    const stop = (id: string) =>
+      f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("mcp-agent-session-stop:" + id),
+        threadId: f.manager,
+        createdAt: NOW,
+      });
+    yield* land("closed by an earlier Stop");
+    yield* stop("earlier");
+    const since = yield* engine.latestSequence;
+    yield* land("landed meanwhile");
+    yield* stop("this one");
+    const waiting = yield* queries.listWaitingResults(f.manager, since);
+    assert.deepEqual(
+      waiting.map((result) => result.text),
+      ["landed meanwhile"],
+    );
+    const assistant = { coordinatorThreadId: COORDINATOR } as ProjectAssistant;
+    yield* handOverResults(engine, assistant, waiting);
+    // The claim commits with the append, so a second attempt changes nothing.
+    yield* handOverResults(engine, assistant, waiting);
+    assert.isEmpty(yield* queries.listWaitingResults(f.manager, since));
+    const reports = (yield* f.userMessages(COORDINATOR)).filter((m) =>
+      m.text.includes("landed meanwhile"),
+    );
+    assert.lengthOf(reports, 1);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -2358,13 +2428,7 @@ for (const state of LOCAL_STATES)
         return;
       }
       if (!wasStopped(state)) return;
-      // The text waits in the manager's own thread until its owner resumes it.
-      assert.lengthOf(results, 1);
-      yield* f.startTurn(f.manager, MessageId.make("resume"));
-      yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
-      yield* f.drain;
-      yield* f.drain;
-      assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
+      yield* expectHandover(f, 0);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
@@ -2540,42 +2604,35 @@ it.effect("a new message wakes a settled agent whose turn history is gone", () =
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-it.effect("a result queued for a busy manager waits when the user then stops it", () =>
-  Effect.gen(function* () {
-    const f = yield* makeFixture;
-    yield* f.parent("parent");
-    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
-    yield* f.startTurn(f.worker, original, {
-      kind: "agent",
-      threadId: f.manager,
-      replyTo: f.manager,
-      replyPath: [COORDINATOR, f.manager],
-    });
-    yield* f.startTurn(f.manager, MessageId.make("own-work"));
-    yield* f.beginTurn(f.manager, TurnId.make("busy"));
-    yield* f.finishTurn(f.worker, partial, "Finished");
-    yield* f.drain;
-    const results = (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished"));
-    assert.lengthOf(results, 1);
-    yield* f.dispatch({
-      type: "thread.session.stop",
-      commandId: CommandId.make("user-stop"),
-      threadId: f.manager,
-      createdAt: NOW,
-    });
-    yield* crash(f, f.manager);
-    yield* f.drain;
-    yield* f.drain;
-    assert.isEmpty(yield* f.pending(f.manager));
-    yield* f.startTurn(f.manager, MessageId.make("resume"));
-    yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
-    yield* f.drain;
-    yield* f.drain;
-    assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
-    yield* f.finishTurn(f.manager, TurnId.make("read"), "Read it");
-    yield* f.drain;
-    assert.isEmpty(yield* f.pending(f.manager));
-  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+it.effect(
+  "a result queued for a busy manager goes to the coordinator when the user then stops it",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.parent("parent");
+      yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+      yield* f.startTurn(f.worker, original, {
+        kind: "agent",
+        threadId: f.manager,
+        replyTo: f.manager,
+        replyPath: [COORDINATOR, f.manager],
+      });
+      yield* f.startTurn(f.manager, MessageId.make("own-work"));
+      yield* f.beginTurn(f.manager, TurnId.make("busy"));
+      yield* f.finishTurn(f.worker, partial, "Finished");
+      yield* f.drain;
+      const results = (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished"));
+      assert.lengthOf(results, 1);
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("user-stop"),
+        threadId: f.manager,
+        createdAt: NOW,
+      });
+      yield* crash(f, f.manager);
+      yield* f.drain;
+      yield* expectHandover(f, 1);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
 for (const from of ["coordinator", "manager"] as const)

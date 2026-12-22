@@ -123,6 +123,16 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
   send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
 
 /**
+ * What stays queued once a manager is closed. Its requests are cancelled. A
+ * finished worker's result is receipted here only, so the bridge sends it to
+ * the coordinator.
+ */
+const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
+  record.queuedSends
+    .filter((send) => isQueuedResult(record, send))
+    .map((send) => ({ ...send, handover: send.handover ?? reason }));
+
+/**
  * Marks requests that waited through a settle as out of date. Results still
  * count, and an attempt that may have arrived needs reconciling instead.
  */
@@ -377,6 +387,8 @@ export function remoteSettlementBlockedByWork(record: RemoteAgentRecord): boolea
   return remoteSettlementBlocked({
     ...record,
     ...(holdKind(record) ? { waitId: null } : {}),
+    // Settling passes waiting results to the coordinator.
+    queuedSends: record.queuedSends.filter((send) => !isQueuedResult(record, send)),
     lastPhase:
       record.lastPhase === "stale" || record.lastPhase === "starting" ? "idle" : record.lastPhase,
   });
@@ -2081,8 +2093,7 @@ const make = Effect.gen(function* () {
         return { stopped: true, archived: false };
       }
       const working = record.inFlight !== null && !record.inFlight.suppressed;
-      const isResult = (send: QueuedSend) => isQueuedResult(record, send);
-      const dropped = record.queuedSends.filter((send) => !isResult(send)).length;
+      const dropped = record.queuedSends.filter((send) => !isQueuedResult(record, send)).length;
       // Before the interrupt: the bridge must not push the cut-off request's result.
       yield* store
         .update(record.threadId, (current) => ({
@@ -2136,7 +2147,7 @@ const make = Effect.gen(function* () {
           .update(record.threadId, (current) => ({
             ...current,
             stoppingAt: null,
-            queuedSends: [],
+            queuedSends: handOver(current, "stopped"),
             state: "settled",
             archiveConfirmed: true,
             endedAt: createdAt,
@@ -2152,9 +2163,7 @@ const make = Effect.gen(function* () {
               : {}),
             stoppingAt: null,
             inFlight: null,
-            // Stop cancels requests. A finished worker's result is receipted
-            // here only, so it waits for the manager to be resumed.
-            queuedSends: current.queuedSends.filter(isResult),
+            queuedSends: handOver(current, "stopped"),
           }))
           .pipe(Effect.mapError(storeFailed));
       }
@@ -2194,6 +2203,7 @@ const make = Effect.gen(function* () {
         .update(record.threadId, (current) => ({
           ...current,
           state: "settled",
+          queuedSends: handOver(current, "settled"),
           ...(options.archive ? { archiveConfirmed: true as const } : {}),
           endedAt: createdAt,
           ...(current.waitId ? { waitId: null } : {}),
@@ -2866,12 +2876,13 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const expected = record.queuedSends[0];
       if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
-      if (expected.superseded) return;
+      if (expected.superseded || expected.handover) return;
       const current = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
       const next = current?.queuedSends[0];
       if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
+      if (next.handover) return;
       if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
         return yield* placementChanged();
       const answer = next.text.startsWith(answerPrefix);

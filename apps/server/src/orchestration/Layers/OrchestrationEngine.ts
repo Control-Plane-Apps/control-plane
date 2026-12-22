@@ -149,6 +149,7 @@ interface CommandEnvelope {
   release?: (() => void) | undefined;
   command: OrchestrationCommand;
   additionalAgentResults: readonly MessageId[];
+  handedOver: { readonly from: ThreadId; readonly claim: string } | undefined;
   canceledPushSequence: number | undefined;
   restartPreparation: NonNullable<
     Parameters<OrchestrationEngineShape["dispatch"]>[1]
@@ -1722,6 +1723,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 `;
               }
 
+              if (envelope.handedOver) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+                  VALUES (${envelope.handedOver.claim},'thread',${envelope.handedOver.from},
+                    ${lastSavedEvent.occurredAt},${lastSavedEvent.sequence},'accepted')`;
+              }
+
               // Share the peer answer's durable key. A refused start or a
               // competing claim rolls back the answer and its receipt together.
               if (answer) {
@@ -1946,6 +1954,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           launchMeasured: options?.launchMeasured === true,
           origin: options?.origin,
           additionalAgentResults: options?.additionalAgentResults ?? [],
+          handedOver: options?.handedOver,
           canceledPushSequence: options?.canceledPushSequence,
           restartPreparation: options?.restartPreparation,
           movePermit,

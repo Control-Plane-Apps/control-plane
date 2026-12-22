@@ -116,6 +116,8 @@ export interface OrchestrationEngineShape {
       readonly origin?: OrchestrationClientOrigin;
       /** Server-only. Commit these result deliveries in the head command's transaction. */
       readonly additionalAgentResults?: readonly MessageId[];
+      /** Server-only. Take the start receipt of the waiting result this append replaces. */
+      readonly handedOver?: { readonly from: ThreadId; readonly claim: string };
       /** Server-only. Release a canceled startup only while it still owns the session. */
       readonly canceledPushSequence?: number;
       /** Local startup only. Persist the directory marker inside the session write transaction. */
