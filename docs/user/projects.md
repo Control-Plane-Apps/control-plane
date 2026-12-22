@@ -127,46 +127,16 @@ in the coordinator's header, the Project's menu, **Project settings** or the com
 
 ## Status
 
-Open **Status** from the coordinator’s header, the Project menu or the command palette. The board
-has one row per workstream. Expand a row to see its details and linked agents.
-Only the Project’s coordinator can post or change a decision. Agents bring questions to their
-manager, who passes them to the coordinator. Agents without a manager go straight to the coordinator.
+In a Project coordinator thread, select **Status** in the composer. On desktop, press
+**Command-G** to show or hide the card. **Command-S** still stashes your draft.
 
-- **Decide** asks a question only you can answer. Choose the recommended answer or use **Reply**
-  to answer in your own words. The coordinator receives your answer with the workstream reference.
-- **Your move** names the action you need to take. Open its link if one is provided. Choose
-  **Done** when you finish, or **Add to Tasks** to track the action in your task list.
-- **In progress** shows work underway. **Waiting** identifies the person or dependency holding
-  it up and how long it has been waiting. **Queued** holds work that has yet to start.
-- Decide and Your move show the age of the current question or
-  action. After three days, the owning coordinator receives one reminder for that version.
-  Updating the summary keeps its original age.
-- A question can have a deadline. When it passes, the coordinator is reminded and keeps waiting:
-  no reply never counts as yes. To let it go ahead anyway, expand the row and turn on **Go with
-  the recommendation if I don't reply** for that question. Any change to the question,
-  recommendation, its button label or the deadline turns it back off.
-- Every row shows how long ago it was updated. One the coordinator has not touched for three days
-  shows that age in amber (stale).
-- A row that says it is working while none of its agents is running is marked **Stalled**, with
-  the reason ("No agent running for 2h"), at the top of **In progress**. A working row with no
-  agents linked is marked Stalled once it goes without an update. The default is 15 minutes
-  (`statusStallMinutes` in the server settings; 0 turns it off). The coordinator gets one message
-  asking it to update or close the row, and is also reminded whenever an agent on a row finishes,
-  fails, or is stopped or settled.
-- An agent running on a linked machine shows its title, state and machine in the expanded row.
-  Open it from a client connected to that machine. When the home server loses contact, Status
-  shows the machine as unreachable. It allows one minute for a reconnect before warning that
-  activity is unconfirmed. The usual stall timer counts from the outage or the latest row update,
-  whichever is later.
-- On a stale or stalled row, expand it and choose **Ask for update** to start a reply asking for
-  one.
-- Marking a workstream done removes it from the board immediately. Rows explicitly linked to a
-  Project schedule also leave the board and its counts. The coordinator can retrieve both with
-  `cp_status_list` and `includeHidden: true`.
-- Every `cp_status_set` write requires a kind and returns up to eight stale rows to review.
-  The coordinator can use `cp_status_list` with `stale: true` to see all flagged rows.
+Switch between **Next deploy** and **Everything else**, then select a workstream to read its updates,
+answer questions, or ask about that work. You can answer just some of the questions and
+return for the rest. Only the Project coordinator can post or change decisions.
 
-Status also shows on phone and iPad, from the coordinator thread.
+Opening a question from a notification or task takes you to that workstream. If the question
+has changed, choose the current one from the list. On older servers, use the single-question
+decision card. The Assistant’s **Summary** still brings together decisions across Projects.
 
 ## Memory
 

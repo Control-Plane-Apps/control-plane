@@ -6,6 +6,7 @@ export function summaryCoordinatorAction(
   environmentId: string,
   threadId: string,
   decisionsOpen: boolean,
+  statusCard?: import("@cp/client-runtime/state/projectSummary").StatusCardTarget,
 ) {
   const below = state?.routes[state.index - 1];
   const params = below?.params as { threadId?: string; environmentId?: string } | undefined;
@@ -14,6 +15,7 @@ export function summaryCoordinatorAction(
     params?.threadId === threadId &&
     params.environmentId === environmentId
   ) {
+    if (statusCard) return StackActions.popTo("Thread", { statusCard }, { merge: true });
     return decisionsOpen
       ? StackActions.popTo("Thread", { decisionsOpen }, { merge: true })
       : StackActions.pop();
@@ -21,6 +23,7 @@ export function summaryCoordinatorAction(
   return StackActions.replace("Thread", {
     environmentId,
     threadId,
+    ...(statusCard ? { statusCard } : {}),
     ...(decisionsOpen ? { decisionsOpen, projectCoordinator: true } : {}),
   });
 }

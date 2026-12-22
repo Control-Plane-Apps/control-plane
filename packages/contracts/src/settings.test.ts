@@ -9,6 +9,7 @@ import {
   ClaudeSettings,
   DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
+  statusModelDisabledReason,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
@@ -1078,4 +1079,11 @@ describe("ServerSettings.agentPlacement", () => {
       decodeServerSettingsPatch({ agentPlacement: { machines: { "env-mini": null } } }),
     ).toEqual({ agentPlacement: { machines: { "env-mini": null } } });
   });
+});
+
+it("limits the status tool restriction to Grok and Cursor drivers", () => {
+  for (const driver of ["grok", "cursor"])
+    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toContain("tools");
+  for (const driver of ["codex", "claudeAgent", "opencode", "antigravity"])
+    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toBeNull();
 });

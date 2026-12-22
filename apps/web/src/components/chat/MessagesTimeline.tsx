@@ -2129,6 +2129,7 @@ function UserTimelineRow({
     quoteReplyDisplayLabelFromStored(quoteReply.label, inCoordinator ? "Coordinator" : "Assistant");
   const board = ctx.assistantTimeline;
   const answers = use(AnswerReceipts);
+  const foldReceipts = use(QuietCtx)?.foldReceipts;
   const frozenQuestion =
     statusReply?.statusId && statusReply.revision !== undefined
       ? answers?.find(
@@ -2487,7 +2488,10 @@ function UserTimelineRow({
           </div>
         </div>
       ) : null}
-      <AnswerReceipt messageId={row.message.id} />
+      {(!foldReceipts ||
+        answers?.some(
+          (r) => r.messageId === row.message.id && ["failed", "held", "replaced"].includes(r.stage),
+        )) && <AnswerReceipt messageId={row.message.id} />}
       {queuedFooter ?? (
         <div className="absolute end-0 top-full flex max-w-full items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
           <div className="flex shrink-0 items-center gap-2">

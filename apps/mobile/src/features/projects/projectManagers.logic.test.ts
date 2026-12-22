@@ -4,7 +4,6 @@ import {
   groupProjectManagers,
   managerRunState,
   settledProjectMenuAgents,
-  summaryButtonLabel,
   visibleWorkers,
   type AgentRunState,
 } from "./projectManagers.logic";
@@ -89,14 +88,6 @@ describe("visibleWorkers", () => {
     expect(visibleWorkers(workers, false)).toEqual({ shown: ["1", "2", "3", "4"], more: 2 });
     expect(visibleWorkers(workers, true)).toEqual({ shown: workers, more: 0 });
     expect(visibleWorkers(["1"], false)).toEqual({ shown: ["1"], more: 0 });
-  });
-});
-
-describe("Summary badge", () => {
-  it("speaks the decision count, and none means no badge", () => {
-    expect(summaryButtonLabel(0)).toBe("Summary");
-    expect(summaryButtonLabel(1)).toBe("Summary, 1 decision waiting");
-    expect(summaryButtonLabel(3)).toBe("Summary, 3 decisions waiting");
   });
 });
 

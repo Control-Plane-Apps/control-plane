@@ -64,6 +64,7 @@ export interface ReachShape {
   /** Every linked machine. */
   readonly machines: Effect.Effect<ReadonlyArray<ReachMachine>>;
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
+  readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
@@ -394,6 +395,7 @@ export const make = Effect.gen(function* () {
     locateThread,
     machines: agentMachines.linked,
     cachedShell: (id) => agentMachines.cachedShell?.(id),
+    statusCardFor: (id) => agentMachines.statusCardFor?.(id),
     statusActionsFor: (id) => agentMachines.statusActionsFor?.(id),
     statusQuestionsFor: (id) => agentMachines.statusQuestionsFor?.(id),
     healthOf: agentMachines.healthOf,

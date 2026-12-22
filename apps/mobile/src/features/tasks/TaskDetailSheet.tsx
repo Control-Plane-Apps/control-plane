@@ -13,7 +13,6 @@ import {
 import {
   findGlobalAssistantProject,
   projectSourceLabel,
-  recommendationReplyText,
   TASK_NOTES_MAX,
   TASK_TITLE_MAX,
   type ProjectStatus,
@@ -35,7 +34,7 @@ import { SettingsSection } from "../settings/components/SettingsSection";
 import { PillButton } from "../status/ProjectStatusPanel";
 import { recommendationButtonLabel, statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
-import { sendThreadMessage } from "../status/statusReplyStore";
+
 import { HeaderCircleButton } from "../status/statusUi";
 import { AssistantMark } from "../assistant/AssistantMark";
 import { AskAssistantComposer } from "./AskAssistantComposer";
@@ -76,9 +75,11 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
       if (usesSplitView) navigation.navigate("Thread", params);
       else navigation.dispatch(StackActions.push("Thread", params));
     };
-    const openStatus = (project: EnvironmentProject) => {
+    const openStatus = (project: EnvironmentProject, status: ProjectStatus) => {
       close();
       navigation.navigate("ProjectStatus", {
+        statusId: status.id,
+        openedAt: status.decision?.openedAt,
         environmentId: String(project.environmentId),
         projectId: String(project.id),
       });
@@ -106,15 +107,7 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
       onEnterSelect: () => undefined,
       onHandToAssistant: (handing: Task) => void handToAssistant([handing]),
       onOpenStatus: openStatus,
-      onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => {
-        const coordinatorId = project.assistant?.coordinatorThreadId;
-        if (coordinatorId === undefined || status.decision === undefined) return;
-        void sendThreadMessage({
-          environmentId: project.environmentId,
-          threadId: coordinatorId,
-          text: recommendationReplyText(status, status.decision),
-        });
-      },
+      onAnswerStatus: openStatus,
       onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => {
         const threadId = prepareStatusReply(project, statusReplyTagFor(status, "answer"));
         if (threadId !== null) openThread(project, threadId);
@@ -339,7 +332,7 @@ function TaskDetailBody(props: {
           status={state.status}
           onAnswer={() => context.onAnswerStatus(project, state.status)}
           onReply={() => context.onReplyStatus(project, state.status)}
-          onOpen={() => context.onOpenStatus(project)}
+          onOpen={() => context.onOpenStatus(project, state.status)}
         />
       ) : null}
 
@@ -522,7 +515,7 @@ function StatusInlineCard(props: {
     <View className="gap-2 rounded-[24px] border border-settings-card-border bg-card p-4">
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Open Summary for ${status.title}`}
+        accessibilityLabel={`Open Status for ${status.title}`}
         onPress={props.onOpen}
         className="flex-row items-center gap-2"
       >

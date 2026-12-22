@@ -25,7 +25,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { MemoryIcon } from "~/icons";
 import { cn } from "../../lib/utils";
-import { useRightPanelStore } from "../../rightPanelStore";
+import { requestStatusCard } from "../status/StatusCard";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ProjectMark } from "../ProjectMark";
 import { setComposerReply } from "../chat/composerReplyContext";
@@ -59,7 +59,7 @@ import type { AssistantNeedsYouState } from "./useAssistantNeedsYou";
 // Fork-owned. Summary on the Assistant, its one panel: Make decisions across
 // every Project, today's tasks, your moves (memories to review last), then
 // each Project with how much is working; a Project opens its coordinator with
-// its own Summary. Sections with nothing in them are left out, heading and
+// its Status card. Sections with nothing in them are left out, heading and
 // all. A your move row opens its own page; the panel title leads back.
 
 const boardKey = (board: Pick<StatusBoard, "environmentId" | "projectId">) =>
@@ -144,9 +144,9 @@ export function AssistantStatusBoard(props: {
   }, [request]);
 
   const navigate = useNavigate();
-  const openProjectSummary = (board: StatusBoard) => {
+  const openProjectStatus = (board: StatusBoard) => {
     const ref = scopeThreadRef(board.environmentId, board.coordinatorThreadId);
-    useRightPanelStore.getState().open(ref, "status");
+    requestStatusCard(scopedThreadKey(ref));
     void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
   };
   const supportsActions = (board: StatusBoard) =>
@@ -316,7 +316,7 @@ export function AssistantStatusBoard(props: {
                   const local = localProjects.has(key);
                   return (
                     <div key={key} data-summary-project={key}>
-                      <SummaryRow onClick={local ? () => openProjectSummary(board) : undefined}>
+                      <SummaryRow onClick={local ? () => openProjectStatus(board) : undefined}>
                         <ProjectMark
                           project={{
                             id: board.projectId,

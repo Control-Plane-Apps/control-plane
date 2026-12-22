@@ -163,6 +163,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       Absent on older and upstream servers, so clients hide the Status panel. */
   projectStatus: Schema.optionalKey(Schema.Boolean),
   /** Supports versioned user actions on local and linked Project status boards. */
+  statusCard: Schema.optionalKey(Schema.Boolean),
   assistantStatusActions: Schema.optionalKey(Schema.Boolean),
   managerPhaseApprovals: Schema.optionalKey(Schema.Boolean),
   /** The relay accepts unversioned clarifying questions with a separate retry id. */

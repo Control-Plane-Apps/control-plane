@@ -5,14 +5,14 @@ import {
   type ThreadId,
   resolveEnvironmentMachineKind,
 } from "@cp/contracts";
-import { useAllProjectDecisionCount } from "../status/useAllProjectDecisions";
+
 import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
 import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@cp/client-runtime/state/runtime";
-import { ChevronDownIcon, ListChecksIcon } from "~/icons";
+import { ChevronDownIcon } from "~/icons";
 import {
   memo,
   useCallback,
@@ -37,7 +37,6 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectMark } from "../ProjectMark";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import {
   WorkspaceBreadcrumb,
@@ -56,16 +55,6 @@ interface ChatHeaderProps {
   rightPanelOpen: boolean;
   /** The thread's role when `activeProject` is a Project. */
   assistantRole?: AssistantThreadRole | null | undefined;
-  /** Toggles the Project's Status panel; absent when its server has no Status board. */
-  onToggleStatus?: (() => void) | undefined;
-  /**
-   * Ignored: the Summary badge counts every Project's decisions itself
-   * (summaryDecisionCountAcrossProjects), so it matches "Make decisions".
-   */
-  statusNeedsCount?: number | undefined;
-  statusNeedsCountStale?: boolean | undefined;
-  /** Whether the Status panel is the open surface. */
-  statusOpen?: boolean | undefined;
   /** An agent's Project crumb opens its coordinator instead of a new thread. */
   onOpenCoordinator?: (() => void) | undefined;
   /** Opens an agent's manager; given, a worker's breadcrumb names its manager. */
@@ -123,9 +112,6 @@ export const ChatHeader = memo(function ChatHeader({
   activeProject,
   rightPanelOpen,
   assistantRole = null,
-  onToggleStatus,
-  statusNeedsCountStale = false,
-  statusOpen = false,
   onOpenCoordinator,
   onOpenManager,
   onNewThreadInProject,
@@ -133,7 +119,7 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
-  const allProjectDecisionCount = useAllProjectDecisionCount();
+
   const projectCrumbLabel = onOpenCoordinator
     ? `Open ${activeProjectName}`
     : `New thread in ${activeProjectName}`;
@@ -430,16 +416,9 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
-        {onToggleStatus ? (
-          <ProjectStatusButton
-            needsCount={allProjectDecisionCount}
-            stale={statusNeedsCountStale}
-            open={statusOpen}
-            onToggle={onToggleStatus}
-          />
-        ) : null}
-      </div>
+      {coordinatorProject === null ? (
+        <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1" />
+      ) : null}
     </div>
   );
 });
@@ -469,45 +448,6 @@ export function ThreadMachineBadge({ environmentId }: { environmentId: Environme
         <span className="min-w-0 truncate">{environment.label}</span>
       </TooltipTrigger>
       <TooltipPopup side="top">Running on {environment.label}</TooltipPopup>
-    </Tooltip>
-  );
-}
-
-export function ProjectStatusButton(props: {
-  needsCount: number;
-  stale: boolean;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const { needsCount, stale, open, onToggle } = props;
-  const waiting = `${needsCount} ${needsCount === 1 ? "decision" : "decisions"} waiting`;
-  const detail = stale ? `last known ${waiting}` : waiting;
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            type="button"
-            aria-label={needsCount > 0 ? `Summary, ${detail}` : "Summary"}
-            aria-pressed={open}
-            className="workbench-header-icon relative size-8 rounded-full text-(--text) [&_svg]:size-[18px]"
-            onClick={onToggle}
-          />
-        }
-      >
-        <ListChecksIcon />
-        {needsCount > 0 && (
-          <span
-            aria-hidden
-            className="pointer-events-none absolute -top-px -right-[5px] inline-flex h-4 min-w-4 items-center justify-center rounded-full border-[1.5px] border-(--surface) bg-(--text) px-[3px] text-[10px] leading-[10px] font-semibold text-(--surface) tabular-nums"
-          >
-            {needsCount}
-          </span>
-        )}
-      </TooltipTrigger>
-      <TooltipPopup>{needsCount > 0 ? `Summary, ${detail}` : "Summary"}</TooltipPopup>
     </Tooltip>
   );
 }

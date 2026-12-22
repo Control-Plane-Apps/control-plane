@@ -245,6 +245,22 @@ for (const endpoint of ["dispatch", "agent-start", "estimated-agent-start"]) {
             }),
           ),
         );
+      for (const identity of [
+        {},
+        { actor: "status-model", expectedRevision: null },
+        { actorThreadId: COORDINATOR },
+      ]) {
+        const rejected = yield* post({
+          type: "project.status.set",
+          commandId: "client-status",
+          projectId: PROJECT,
+          createdAt: NOW,
+          change: { kind: "upsert", id: "work", title: "Work", summary: "Ready" },
+          ...identity,
+        });
+        assert.strictEqual(rejected.status, 400);
+        assert.strictEqual(calls, 0);
+      }
       const response = yield* post({ ...peerCommand, managerPhaseApproval: approval });
       assert.deepStrictEqual(
         { status: response.status, calls, phases: yield* sql`SELECT * FROM manager_phases` },

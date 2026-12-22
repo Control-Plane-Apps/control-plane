@@ -1,4 +1,3 @@
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { AssistantNeedsYouShape } from "../reach/AssistantNeedsYou.ts";
 import {
@@ -16,11 +15,22 @@ import {
   isStatusNeedingUser,
   statusKindOf,
   statusKindSince,
-  statusRemoteAgentOfflineAt,
   type OrchestrationProjectShell,
   type QuietDecision,
   type QuietSummaryItem,
 } from "@cp/contracts";
+
+// One active assignment is evidence only when the sender has no other open line.
+export function automaticStatusId(statuses: readonly ProjectStatus[], owner: string) {
+  const assigned = statuses.filter(
+    (row) =>
+      !row.dismissedAt && statusKindOf(row) !== "done" && row.agents?.some((id) => id === owner),
+  );
+  const row = assigned.length === 1 ? assigned[0] : undefined;
+  return row?.kind === "in-progress" && !row.decision && !row.signal && !row.scheduleId
+    ? row.id
+    : undefined;
+}
 
 /** Status owns question versions. Only its owner can produce a decision or a hold. */
 export function quietStatus(
@@ -29,11 +39,9 @@ export function quietStatus(
   previouslyVisible: ReadonlySet<string>,
   changed: ReadonlySet<string>,
   delivery: ReadonlyMap<string, string> = new Map(),
-  now = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ) {
   const decisions: QuietDecision[] = [];
   const blockingIds: string[] = [];
-  const checkpoints = [];
   const items: QuietSummaryItem[] = [];
   for (const project of boards) {
     const scoped = "environmentId" in project;
@@ -55,22 +63,6 @@ export function quietStatus(
           : [projectId, statusId],
       );
       const kind = statusKindOf(row);
-      if (!global && kind === "in-progress") {
-        for (const agent of row.remoteAgents ?? []) {
-          const due = statusRemoteAgentOfflineAt(agent);
-          if (due === null || !agent.lastActivityAt) continue;
-          checkpoints.push({
-            projectId,
-            statusId,
-            owner: agent.title || row.title,
-            due,
-            nextCheck: "when the linked machine reconnects",
-            lastConfirmed: agent.lastActivityAt,
-            disconnected: due <= now,
-          });
-          break;
-        }
-      }
       const d = row.decision;
       if (d && isStatusBoardVisible(row) && isStatusNeedingUser(row)) {
         if (d.blocking) blockingIds.push(id);
@@ -136,7 +128,7 @@ export function quietStatus(
       });
     }
   }
-  return { checkpoints, decisions, items, blockingIds };
+  return { decisions, items, blockingIds };
 }
 
 export function parseNumberedAnswers(text: string) {
@@ -263,16 +255,22 @@ export function isDecisionCorrection(text: string) {
   );
 }
 
-function correctionRows(text: string, statuses: readonly ProjectStatus[]) {
+function correctionRows<T extends { row: ProjectStatus }>(text: string, statuses: readonly T[]) {
   if (!isDecisionCorrection(text)) return [];
   const reply = parseStatusReply(text);
   const body = (reply?.body ?? text).trim().toLowerCase();
-  const candidates = statuses.filter((s) => isStatusBoardVisible(s) && s.decision?.answerMessageId);
+  const candidates = statuses.flatMap((target) =>
+    isStatusBoardVisible(target.row)
+      ? statusQuestions(target.row).flatMap(({ openedAt, answerMessageId }) =>
+          answerMessageId ? [{ ...target, openedAt, answerMessageId }] : [],
+        )
+      : [],
+  );
   if (!reply?.statusId && /^(?:stop|cancel)(?: all)?[.!]?$/.test(body)) return candidates;
-  const named = candidates.filter((s) =>
+  const named = candidates.filter(({ row: s, openedAt }) =>
     reply?.statusId
       ? s.id === reply.statusId &&
-        (reply.revision === undefined || reply.revision === Date.parse(s.decision!.openedAt))
+        (reply.revision === undefined || reply.revision === Date.parse(openedAt))
       : [s.title, s.id, s.id.replaceAll("-", " ")].some(
           (name) => name.length >= 4 && body.includes(name.toLowerCase()),
         ),
@@ -285,31 +283,38 @@ function correctionRows(text: string, statuses: readonly ProjectStatus[]) {
 }
 
 export function correctedAnswers(text: string, statuses: readonly ProjectStatus[]) {
-  return [...new Set(correctionRows(text, statuses).map((s) => s.decision!.answerMessageId!))];
+  const affected = correctionRows(
+    text,
+    statuses.map((row) => ({ row })),
+  );
+  return [...new Set(affected.map((s) => s.answerMessageId))];
 }
 
 export function assistantCorrections(text: string, boards: readonly AssistantStatusBoard[]) {
   const candidates = boards
     .filter((b) => !b.stale)
-    .flatMap((board) =>
-      board.statuses
-        .filter((row) => isStatusBoardVisible(row) && row.decision?.answerMessageId)
-        .map((row) => ({ board, row })),
-    );
-  // Message IDs are local to a machine. Never match a similarly named answer
-  // on a different route just because the two message IDs happen to agree.
-  const affected = correctionRows(
-    text,
-    candidates.map(({ row }) => row),
-  );
-  return candidates
-    .filter(({ row }) => affected.includes(row))
-    .map(({ board, row }) => ({
+    .flatMap((board) => board.statuses.map((row) => ({ board, row })));
+  // Match the exact question first. Several versions can share one delivery on a route.
+  const seen = new Set<string>();
+  return correctionRows(text, candidates)
+    .filter(({ board, row, answerMessageId }) => {
+      const key = JSON.stringify([
+        board.environmentId,
+        board.projectId,
+        board.coordinatorThreadId,
+        row.id,
+        answerMessageId,
+      ]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map(({ board, row, openedAt }) => ({
       environmentId: board.environmentId,
       projectId: board.projectId,
       coordinatorThreadId: board.coordinatorThreadId,
       statusId: row.id,
-      openedAt: row.decision!.openedAt,
+      openedAt,
     }));
 }
 
@@ -346,6 +351,23 @@ export const holdAssistantAnswers = Effect.fn("holdAssistantAnswers")(function* 
   return guidance.join(" ");
 });
 
+export function statusQuestions(row: ProjectStatus) {
+  return row.questions ?? (row.decision ? [row.decision] : []);
+}
+
+export function matchesAnswerVersion(row: ProjectStatus, receipt: QuietAnswerReceipt) {
+  return (
+    row.id === receipt.statusId &&
+    !row.dismissedAt &&
+    statusQuestions(row).some(
+      (question) =>
+        question.openedAt === receipt.version &&
+        question.answerMessageId === receipt.messageId &&
+        !question.confirmedAt,
+    )
+  );
+}
+
 /** Preserve completed receipts when Status moves on. A completed provider turn proves
  * adoption only. A correction or an uncertain interruption must never offer replay. */
 export function answerReceipts(
@@ -363,20 +385,21 @@ export function answerReceipts(
       byAnswer.set(key(r), r);
   }
   for (const row of statuses) {
-    const d = row.decision;
-    const answeredAt = d?.answeredAt ?? d?.heldAt;
-    if (!d?.answerMessageId || !answeredAt) continue;
-    const receipt: QuietAnswerReceipt = {
-      projectId,
-      coordinatorThreadId,
-      statusId: row.id,
-      version: d.openedAt,
-      messageId: d.answerMessageId,
-      answeredAt,
-      question: d.question,
-      stage: d.confirmedAt ? "confirmed" : "received",
-    };
-    if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    for (const d of statusQuestions(row)) {
+      const answeredAt = d?.answeredAt ?? d?.heldAt;
+      if (!d?.answerMessageId || !answeredAt) continue;
+      const receipt: QuietAnswerReceipt = {
+        projectId,
+        coordinatorThreadId,
+        statusId: row.id,
+        version: d.openedAt,
+        messageId: d.answerMessageId,
+        answeredAt,
+        question: d.question,
+        stage: d.confirmedAt ? "confirmed" : "received",
+      };
+      if (d.confirmedAt || !byAnswer.has(key(receipt))) byAnswer.set(key(receipt), receipt);
+    }
   }
   const ordered = [...byAnswer.values()].sort(
     (a, b) => Date.parse(a.answeredAt) - Date.parse(b.answeredAt),
@@ -384,19 +407,12 @@ export function answerReceipts(
   const latest = new Map(
     ordered.map((r) => [JSON.stringify([r.statusId, r.version]), r.messageId]),
   );
-  return ordered.slice(-200).map((receipt): QuietAnswerReceipt => {
+  return ordered.map((receipt): QuietAnswerReceipt => {
     const { retryable: _retryable, ...r } = receipt;
     if (latest.get(JSON.stringify([r.statusId, r.version])) !== r.messageId)
       return { ...r, stage: "replaced" };
     const state = delivery.get(r.messageId);
-    const eligible = current.some(
-      (row) =>
-        row.id === r.statusId &&
-        !row.dismissedAt &&
-        row.decision?.openedAt === r.version &&
-        row.decision.answerMessageId === r.messageId &&
-        !row.decision.confirmedAt,
-    );
+    const eligible = current.some((row) => matchesAnswerVersion(row, r));
     if (r.stage === "confirmed" || r.stage === "replaced" || state === "correction-requested")
       return r;
     if (state === "corrected" || r.stage === "held") return { ...r, stage: "held" };

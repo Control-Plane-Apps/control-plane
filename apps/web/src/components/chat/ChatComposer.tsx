@@ -1090,6 +1090,10 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
+  statusOpen?: boolean;
+  statusButton?: React.ReactNode;
+  statusLineTitle?: string | undefined;
+  onStatusTyping?: () => void;
   replyBar?: React.ReactNode;
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
   onUsageLimitsCommand?: (() => void) | undefined;
@@ -3082,6 +3086,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     previewAnnotations: new Map(),
   });
 
+  const { onStatusTyping } = props;
   const onPromptChange = useCallback(
     (
       nextPrompt: string,
@@ -3106,6 +3111,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         return;
       }
+      if (nextPrompt !== promptRef.current) onStatusTyping?.();
       promptRef.current = nextPrompt;
       setPrompt(nextPrompt);
       // Any edit ends browsing, even one later undone by hand: typing a
@@ -3192,6 +3198,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     [
       activePendingProgress?.activeQuestion,
+      onStatusTyping,
       expandComposerForEditorChange,
       pendingUserInputs.length,
       onChangeActivePendingUserInputCustomAnswer,
@@ -4442,10 +4449,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // its collapsed thumbnail is enough to signal that the draft has images.
     return nonPersistedComposerImageIdSet.has(image.id) && !failedInCurrentEnvironment;
   });
-  // Banners and the tasks badge dock above the surface rather than inside
-  // it, so they do not hold the composer open; only surface-internal chrome
-  // does.
+  // Status keeps its composer controls available while the timeline scrolls.
+  // Banners and the tasks badge can stay docked over a resting composer.
   const composerHasExpandedChrome =
+    props.statusOpen === true ||
     showComposerTopDrawer ||
     isTasksDrawerOpen ||
     composerMenuOpen ||
@@ -6418,7 +6425,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? "Choose a workspace above to start a thread"
                               : showProviderUnavailable
                                 ? "Enable a provider in Settings to send a message"
-                                : COMPOSER_PLACEHOLDER
+                                : props.statusLineTitle
+                                  ? `Ask about ${props.statusLineTitle}`
+                                  : COMPOSER_PLACEHOLDER
                     }
                     // Typing is never blocked by a missing workspace: while
                     // the shell rehydrates after a reconnect the draft has no
@@ -6512,6 +6521,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </Tooltip>
                 </>
               ) : null}
+              {!isComposerApprovalState && props.statusButton}
               <div
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"

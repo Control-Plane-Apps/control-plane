@@ -472,3 +472,23 @@ export function agentSummarySubagents(
     ...rows.filter((row) => row.state !== "working"),
   ];
 }
+
+export interface StatusCardTarget {
+  readonly statusId?: string | undefined;
+  readonly openedAt?: string | undefined;
+}
+
+// A link to a replaced question must never select its successor.
+export function statusCardDestination(rows: readonly ProjectStatus[], target: StatusCardTarget) {
+  const row = rows.find((item) => item.id === target.statusId);
+  if (
+    row &&
+    (!target.openedAt ||
+      (row.questions ?? (row.decision ? [row.decision] : [])).some(
+        (q) =>
+          q.openedAt === target.openedAt && !q.answeredAt && !q.heldAt && q.response === undefined,
+      ))
+  )
+    return { id: row.id, next: !!row.nextDeploy };
+  return { next: rows.some((item) => item.nextDeploy) };
+}

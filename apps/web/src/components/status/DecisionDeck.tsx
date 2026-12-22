@@ -73,7 +73,7 @@ export function DecisionDeck(props: {
   return slot === null ? null : createPortal(card, slot);
 }
 
-function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
+export function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
   const { status } = props;
   const decision = status.decision;
   const card = useRef<HTMLElement>(null);
@@ -150,7 +150,7 @@ function DecisionCard(props: Parameters<typeof DecisionDeck>[0]) {
         <button
           type="button"
           aria-label={`Other answer to ${status.title}`}
-          disabled={props.disabled === true}
+          disabled={props.sending || props.disabled === true}
           onClick={() => props.onOther(status)}
           className={ghostPill}
         >

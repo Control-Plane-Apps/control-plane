@@ -102,7 +102,6 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
-import { agentStatusReminder } from "./statusFreshness.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -823,19 +822,7 @@ export const make = Effect.gen(function* () {
               questions,
               blockedManagerId,
               // The board may already describe a different request.
-              statusNote:
-                target === assistant.coordinatorThreadId
-                  ? agentStatusReminder(
-                      assistant.statuses,
-                      agentThreadId,
-                      result.outcome.kind === "finished"
-                        ? "finished"
-                        : result.outcome.kind === "stopped"
-                          ? "stopped"
-                          : "failed",
-                      true,
-                    )
-                  : undefined,
+              statusNote: undefined,
             }),
             attachments: [],
             // No replyTo: a pushed turn never owes a result of its own.

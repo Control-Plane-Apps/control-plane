@@ -22,6 +22,9 @@ import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import * as NodeSqlite from "node:sqlite";
+import { ServerConfig, layerTest } from "../../config.ts";
+import { QuietThreadEngine } from "../../quietThreads/engine.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
@@ -104,6 +107,9 @@ it.effect("reads project shells without loading threads or resolving excluded pr
 
 it.effect("bounds coordinator notice payloads across 50 Projects without N+1 shell reads", () => {
   const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provideMerge(
+      layerTest("/tmp", { prefix: "quiet-projection-" }).pipe(Layer.provide(NodeServices.layer)),
+    ),
     Layer.provide(ThreadBackgroundLiveness.layer),
     Layer.provide(ThreadPlanProgress.layer),
     Layer.provide(
@@ -178,7 +184,31 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     assert.deepStrictEqual(coordinator?.quietThread, quietThread);
     assert.isUndefined(coordinator?.noticePreview);
     assert.isTrue(coordinator?.latestTurn?.quiet);
+    const db = new NodeSqlite.DatabaseSync((yield* ServerConfig).dbPath + ".quiet");
+    try {
+      new QuietThreadEngine(db, () => Date.parse(now)).sync("manager-1", {
+        activity: [
+          {
+            id: "turn:manager-turn-1",
+            turnId: "manager-turn-1",
+            action: "Agent turn",
+            at: now,
+            source: "Worker",
+            threadId: "agent-1",
+            boardStatusId: "board",
+          },
+          ...quietThread.activity,
+        ],
+      });
+    } finally {
+      db.close();
+    }
     const detail = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.strictEqual(
+      Option.getOrThrow(detail).thread.messages.find((m) => m.role === "assistant")?.quietEvidence
+        ?.activity?.boardStatusId,
+      "board",
+    );
     assert.deepStrictEqual(Option.getOrUndefined(detail)?.thread.quietThread, quietThread);
     assert.isTrue(
       Option.getOrUndefined(detail)?.thread.messages.find((m) => m.role === "assistant")?.quiet,

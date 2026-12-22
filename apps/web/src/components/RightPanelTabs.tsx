@@ -137,6 +137,7 @@ interface RightPanelTabsProps {
   agentsAvailable: boolean;
   deviceAvailable: boolean;
   statusAvailable: boolean;
+  projectCoordinator?: boolean;
   pullRequestStatusSeeds?: Readonly<Record<string, PullRequestTabStatusSeed>>;
   /** Running + waiting subagents; badges the Agents card in the empty state. */
   liveAgentCount: number;
@@ -1414,6 +1415,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
                   {addSurfaceActions.map((action) => {
+                    if (action.label === "Summary" && props.projectCoordinator) return null;
                     const Icon = action.icon;
                     // Browser collapses into one row: clicking the trigger opens
                     // the default profile (the common case stays one click),

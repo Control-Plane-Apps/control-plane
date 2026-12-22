@@ -136,6 +136,8 @@ export const ProjectAssistant = Schema.Struct({
   schedulePrompts: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Last run per schedule id. */
   scheduleRuns: Schema.optional(Schema.Record(Schema.String, ProjectScheduleRun)),
+  /** Prevent a recreated row from reusing a removed question's version. */
+  removedStatusVersion: Schema.optionalKey(IsoDateTime),
   /** The Status board, written by the coordinator. */
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
 });

@@ -28,6 +28,7 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import {
   createAtomCommandScheduler,
   createEnvironmentRpcCommand,
+  createEnvironmentSubscriptionAtomFamily,
   createEnvironmentQueryAtomFamily,
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
@@ -1214,6 +1215,46 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     // Shared by every Needs you consumer, including the sidebar badge.
     assistantNeedsYou,
+    statusHistory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-history",
+      tag: WS_METHODS.serverStatusHistory,
+    }),
+    statusMove: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-move",
+      tag: WS_METHODS.serverStatusMove,
+    }),
+    statusSubmit: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-submit",
+      tag: WS_METHODS.serverStatusSubmit,
+    }),
+    statusUpdating: createEnvironmentSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:status-updating",
+      idleTtlMs: 0,
+      subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.subscribeStatusUpdating>) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const supervisor = yield* EnvironmentSupervisor;
+            const clear = Stream.make({ ids: [] as readonly string[] });
+            return SubscriptionRef.changes(supervisor.session).pipe(
+              Stream.switchMap(
+                Option.match({
+                  onNone: () => clear,
+                  onSome: (session: RpcSession) =>
+                    Stream.unwrap(
+                      session.initialConfig.pipe(
+                        Effect.map((config) =>
+                          config.environment.capabilities.statusCard === true
+                            ? session.client[WS_METHODS.subscribeStatusUpdating](input)
+                            : clear,
+                        ),
+                      ),
+                    ).pipe(Stream.catchCause(() => clear)),
+                }),
+              ),
+            );
+          }),
+        ),
+    }),
     assistantStatusAction: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:assistant-status-action",
       tag: WS_METHODS.serverAssistantStatusAction,

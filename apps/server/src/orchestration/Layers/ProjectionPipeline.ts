@@ -1,3 +1,4 @@
+import { projectStatusUpdate, pruneStatusUpdates } from "../statusUpdates.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { isStaleUserInputFailure } from "../userInputFailure.ts";
 import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
@@ -618,6 +619,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isNone(existingRow) || assistant == null) {
             return;
           }
+          yield* projectStatusUpdate(sql, event.sequence, event.payload);
           // Keeps updated_at, so a status write never reorders the sidebar.
           yield* projectionProjectRepository.upsert({
             ...existingRow.value,
@@ -2358,6 +2360,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     });
 
     const bootstrap: OrchestrationProjectionPipelineShape["bootstrap"] = Effect.gen(function* () {
+      yield* pruneStatusUpdates(sql);
       const cleanupProjector = "projection.attachment-cleanup";
       const states = yield* projectionStateRepository.listAll();
       const byProjector = new Map(states.map((state) => [state.projector, state]));

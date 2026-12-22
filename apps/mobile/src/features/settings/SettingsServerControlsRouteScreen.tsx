@@ -3,6 +3,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollVie
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import {
+  statusModelDisabledReason,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -44,7 +45,12 @@ const PAGE_TITLES: Record<SettingsPage, string> = {
 };
 
 const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettingKey[]> = {
-  "new-threads": ["defaultThreadEnvMode", "defaultRuntimeMode"],
+  "new-threads": [
+    "defaultThreadEnvMode",
+    "defaultRuntimeMode",
+    "textGenerationModelSelection",
+    "statusModelSelection",
+  ],
   "source-control": ["defaultAutoPull", "newWorktreesStartFromOrigin"],
   "agent-behavior": ["responseStreamingMode", "enableAgentBrowserAccess"],
   maintenance: ["continueThreadsAfterServerUpdate"],
@@ -114,6 +120,9 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     selectedTargets,
     projectSelected ? (selectedProject?.members.map((member) => member.project) ?? []) : null,
   );
+  const [modelPicker, setModelPicker] = useState<
+    "textGenerationModelSelection" | "statusModelSelection" | null
+  >(null);
   const [pendingWrites, setPendingWrites] = useState(0);
   const writeInFlight = useRef(false);
   const [pendingTargets, setPendingTargets] = useState<
@@ -261,6 +270,99 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                         onPress={() => write({ defaultRuntimeMode: choice.mode })}
                       />
                     ))}
+                  </SettingsSection>
+                  <SettingsSection title="Background models">
+                    {(["textGenerationModelSelection", "statusModelSelection"] as const).map(
+                      (key) => {
+                        const selected = reference.settings[key];
+                        const mixed = displayTargets.some(
+                          ({ settings }) =>
+                            settings[key]?.model !== selected?.model ||
+                            settings[key]?.instanceId !== selected?.instanceId,
+                        );
+                        const status = key === "statusModelSelection";
+                        return (
+                          <View key={key}>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityState={{ expanded: modelPicker === key }}
+                              className="p-4"
+                              disabled={disabledFor(key)}
+                              onPress={() => setModelPicker(modelPicker === key ? null : key)}
+                            >
+                              <Text className="text-base text-foreground">
+                                {status ? "Model for status updates" : "Model for thread titles"}
+                              </Text>
+                              <Text className="text-sm text-foreground-muted">
+                                {mixed ? "Mixed" : (selected?.model ?? "Automatic (latest Luna)")}
+                              </Text>
+                            </Pressable>
+                            {modelPicker === key ? (
+                              <>
+                                {status ? (
+                                  <ChoiceRow
+                                    label="Automatic"
+                                    description="Use the latest available Luna"
+                                    selected={!mixed && !selected}
+                                    separated
+                                    disabled={disabled}
+                                    onPress={() => {
+                                      write({ statusModelSelection: null });
+                                      setModelPicker(null);
+                                    }}
+                                  />
+                                ) : null}
+                                {reference.environment.serverConfig.providers.flatMap(
+                                  (provider) => {
+                                    const reason = status
+                                      ? statusModelDisabledReason(provider.driver)
+                                      : null;
+                                    return provider.models
+                                      .filter((model) =>
+                                        targets.every((t) =>
+                                          t.environment.serverConfig.providers.some(
+                                            (p) =>
+                                              p.enabled &&
+                                              p.supportsTextGeneration !== false &&
+                                              p.instanceId === provider.instanceId &&
+                                              p.driver === provider.driver &&
+                                              p.models.some((m) => m.slug === model.slug),
+                                          ),
+                                        ),
+                                      )
+                                      .map((model) => (
+                                        <ChoiceRow
+                                          key={provider.instanceId + ":" + model.slug}
+                                          label={model.name}
+                                          description={
+                                            reason ?? provider.displayName ?? provider.instanceId
+                                          }
+                                          selected={
+                                            !mixed &&
+                                            selected?.instanceId === provider.instanceId &&
+                                            selected.model === model.slug
+                                          }
+                                          separated
+                                          disabled={disabled || reason !== null}
+                                          onPress={() => {
+                                            write({
+                                              [key]: {
+                                                instanceId: provider.instanceId,
+                                                model: model.slug,
+                                              },
+                                            });
+                                            setModelPicker(null);
+                                          }}
+                                        />
+                                      ));
+                                  },
+                                )}
+                              </>
+                            ) : null}
+                          </View>
+                        );
+                      },
+                    )}
                   </SettingsSection>
                 </>
               ) : null}

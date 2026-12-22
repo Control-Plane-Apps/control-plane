@@ -1,4 +1,5 @@
-import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { requestStatusCard } from "../status/StatusCard";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import { selectTaskProjectOptions } from "@cp/client-runtime/state/assistants";
 import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
@@ -177,7 +178,14 @@ function LifecycleLine(props: {
           <button
             type="button"
             className="shrink-0 cursor-pointer font-medium text-warning-foreground hover:underline"
-            onClick={() => props.onOpenThread(coordinator)}
+            onClick={() => {
+              if (!project) return;
+              requestStatusCard(
+                scopedThreadKey(scopeThreadRef(project.environmentId, coordinator)),
+                { statusId: state.status.id, openedAt: state.status.decision?.openedAt },
+              );
+              props.onOpenThread(coordinator, project.environmentId);
+            }}
           >
             Answer
           </button>

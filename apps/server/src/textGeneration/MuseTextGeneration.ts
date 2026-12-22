@@ -1,3 +1,4 @@
+import { statusOutput } from "../orchestration/statusModel.ts";
 import {
   DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
   MUSE_DEFAULT_MODEL,
@@ -345,6 +346,19 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
+    openStatusProvider: Effect.succeed({
+      open: (input: TextGeneration.StatusInput) =>
+        Effect.succeed({
+          close: Effect.void,
+          generate: (prompt: string) =>
+            runMuseJson({
+              operation: "generateThreadTitle",
+              outputSchema: statusOutput,
+              modelSelection: input.modelSelection,
+              prompt: input.instructions + "\n" + prompt,
+            }).pipe(Effect.map(Schema.encodeSync(Schema.fromJsonString(statusOutput)))),
+        }),
+    }),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

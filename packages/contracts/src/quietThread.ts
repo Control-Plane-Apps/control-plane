@@ -8,6 +8,7 @@ export const QuietActivity = Schema.Struct({
   at: IsoDateTime,
   source: Schema.String,
   action: Schema.String,
+  boardStatusId: Schema.optionalKey(Schema.String),
   result: Schema.optionalKey(Schema.String),
   messageId: Schema.optionalKey(Schema.String),
   turnId: Schema.optionalKey(Schema.String),
@@ -185,7 +186,44 @@ export function latestQuietState(shell?: QuietThreadState, detail?: QuietThreadS
   };
 }
 
+// Routine work lives on the project board. Preserve actionable and safety rows.
+export function isThreadAlert(item: QuietSummaryItem) {
+  return (
+    !item.id.startsWith("agent:") &&
+    ![
+      "quiet-delay",
+      "delayed",
+      "progress",
+      "reported",
+      "in-progress",
+      "queued",
+      "done",
+      "completed",
+      "resolved",
+      "verified",
+    ].includes(item.kind)
+  );
+}
+
+export function coordinatorAlerts(state: QuietThreadState): QuietThreadState {
+  const { progress: _progress, ...rest } = state;
+  return {
+    ...rest,
+    items: state.items.filter(isThreadAlert),
+    history: state.history.map((r) => ({ ...r, items: r.items.filter(isThreadAlert) })),
+  };
+}
+
+// Only evidence belonging to a loaded message travels with its detail page.
+export const QuietEvidence = Schema.Struct({
+  activity: Schema.optionalKey(QuietActivity),
+  answers: Schema.optionalKey(Schema.Array(QuietAnswerReceipt)),
+});
+export type QuietEvidence = typeof QuietEvidence.Type;
+
 interface QuietMessage {
+  readonly quietEvidence?: QuietEvidence;
+  readonly attachments?: readonly unknown[] | undefined;
   readonly quiet?: boolean | undefined;
   readonly id: string;
   readonly role: string;
@@ -199,11 +237,52 @@ interface QuietMessage {
   readonly turnId?: string | null | undefined;
 }
 
+export function quietPageState(
+  state: QuietThreadState,
+  messages: readonly QuietMessage[],
+): QuietThreadState {
+  const latest = messages.findLast((m) => m.role === "user" && m.source?.kind !== "agent");
+  const retryId = latest?.turnId == null ? latest?.id : undefined;
+  if (
+    !messages.some((m) => m.quietEvidence) &&
+    !state.answerReceipts?.some((r) => r.retryable && r.messageId !== retryId)
+  )
+    return state;
+  const events = new Map(state.activity.map((event) => [event.id, event]));
+  const key = (r: QuietAnswerReceipt) => JSON.stringify([r.messageId, r.statusId, r.version]);
+  const answers = new Map<string, QuietAnswerReceipt>();
+  for (const r of state.answerReceipts ?? []) {
+    answers.set(key(r), r.retryable && r.messageId !== retryId ? { ...r, retryable: false } : r);
+  }
+  for (const message of messages) {
+    const evidence = message.quietEvidence;
+    const event = evidence?.activity;
+    if (
+      event &&
+      !events.has(event.id) &&
+      (event.messageId === message.id || (event.turnId && event.turnId === message.turnId))
+    ) {
+      events.set(event.id, event);
+    }
+    for (const answer of evidence?.answers ?? []) {
+      if (answer.messageId === message.id && !answers.has(key(answer)))
+        // Archived evidence can explain a failure, but cannot authorize a replay.
+        answers.set(key(answer), answer.retryable ? { ...answer, retryable: false } : answer);
+    }
+  }
+  return {
+    ...state,
+    activity: [...events.values()].sort((a, b) => a.at.localeCompare(b.at)),
+    answerReceipts: [...answers.values()].sort((a, b) => a.answeredAt.localeCompare(b.answeredAt)),
+  };
+}
+
 /** The recorded request can be automated even when a person steers the
  * same turn later. In that case preserve the answer and its tools. */
 export function quietMessageGroups<M extends QuietMessage>(thread: {
   readonly quietThread?: QuietThreadState | undefined;
   readonly messages: readonly M[];
+  coordinator?: boolean;
 }) {
   const automated = new Set<string>();
   const hidden: M[] = [];
@@ -218,11 +297,36 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
   for (const message of thread.messages) {
     if (!message.turnId) continue;
     if (message.quiet) automated.add(message.turnId);
-    if (message.quiet === false) direct.add(message.turnId);
+    if (message.quiet === false || (thread.coordinator && message.attachments?.length))
+      direct.add(message.turnId);
     if (message.role === "user" && !receipt(message)) direct.add(message.turnId);
   }
   for (const id of direct) automated.delete(id);
+  const boardTurns = new Set(
+    thread.quietThread.activity.flatMap((event) =>
+      event.action === "Agent turn" && event.boardStatusId && event.threadId && event.turnId
+        ? [event.turnId]
+        : [],
+    ),
+  );
   const visible = thread.messages.filter((message) => {
+    if (thread.coordinator) {
+      if (
+        message.role === "reasoning" ||
+        (message.role === "user" &&
+          message.source?.kind === "agent" &&
+          !message.source.scheduleId) ||
+        (message.role === "assistant" &&
+          message.turnId &&
+          automated.has(message.turnId) &&
+          boardTurns.has(message.turnId) &&
+          !message.attachments?.length)
+      ) {
+        hidden.push(message);
+        return false;
+      }
+      return true;
+    }
     if (
       receipt(message) ||
       ((message.role === "assistant" || message.role === "reasoning") &&
@@ -559,8 +663,11 @@ export function quietIntervals<T extends { createdAt: string }>(
   messages: readonly (QuietMessage & { createdAt: string })[],
   rows: readonly T[],
   running?: (row: T) => boolean,
+  allVisible = false,
 ) {
-  const sends = messages.filter((m) => m.role === "user" && m.source?.kind !== "agent");
+  const sends = allVisible
+    ? messages
+    : messages.filter((m) => m.role === "user" && m.source?.kind !== "agent");
   const before = new Map<string, T[]>();
   const tail: T[] = [];
   let index = 0;
@@ -630,6 +737,27 @@ export function quietAutoDecision(
     pending.find((d) => d.blocking || (d.deadline && Date.parse(d.deadline) <= now + 30000)) ??
     (assistant ? undefined : pending[0])
   );
+}
+
+export function foldedAnswers(state: QuietThreadState): QuietActivity[] {
+  const seen = new Set<string>();
+  return (state.answerReceipts ?? []).flatMap((r) => {
+    if (
+      seen.has(r.messageId) ||
+      !["received", "queued", "delivered", "confirmed"].includes(r.stage)
+    )
+      return [];
+    seen.add(r.messageId);
+    return [
+      {
+        id: "answer:" + r.messageId,
+        at: r.answeredAt,
+        source: "Coordinator",
+        action: "Answer received",
+        result: quietReceiptLabel(state.answerReceipts, r.messageId)?.text ?? "",
+      },
+    ];
+  });
 }
 
 export function quietReceiptLabel(

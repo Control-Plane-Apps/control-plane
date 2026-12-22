@@ -250,3 +250,23 @@ describe("returning from Project Summary", () => {
     });
   });
 });
+
+it("redirects old Status links to the mounted coordinator and scopes an exact target to its machine", () => {
+  const chat = selectThread(initialState(), { ...thread("coord"), projectCoordinator: true });
+  const sheet = apply(chat, StackActions.push("ProjectStatus"));
+  const statusCard = { statusId: "ship", openedAt: "2026-12-21T00:00:00Z" };
+  const reused = apply(
+    sheet,
+    summaryCoordinatorAction(sheet, "environment-1", "coord", false, statusCard),
+  );
+  expect(reused.routes[reused.index]).toMatchObject({
+    key: chat.routes[chat.index]?.key,
+    params: { statusCard, projectCoordinator: true },
+  });
+  const other = apply(sheet, summaryCoordinatorAction(sheet, "environment-2", "coord", false, {}));
+  expect(other.routes.slice(0, -1)).toEqual(chat.routes);
+  expect(other.routes[other.index]).toMatchObject({
+    name: "Thread",
+    params: { environmentId: "environment-2", threadId: "coord", statusCard: {} },
+  });
+});

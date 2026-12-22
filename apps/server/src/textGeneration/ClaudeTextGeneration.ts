@@ -43,10 +43,7 @@ import {
   sanitizeThreadTitle,
   toJsonSchemaObject,
 } from "./TextGenerationUtils.ts";
-import {
-  getModelSelectionStringOptionValue,
-  getProviderOptionDescriptors,
-} from "@cp/shared/model";
+import { getModelSelectionStringOptionValue, getProviderOptionDescriptors } from "@cp/shared/model";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   type ClaudeModelCatalog,
@@ -194,8 +191,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   });
 
   const generateCoordinatorAnswer = Effect.fn("ClaudeTextGeneration.generateCoordinatorAnswer")(
-    function* (input: CoordinatorAnswerInput) {
-      const prompt = yield* answerPrompt(input);
+    function* (input: CoordinatorAnswerInput | TextGeneration.StatusInput) {
+      const prompt = "prompt" in input ? input.prompt : yield* answerPrompt(input);
       const source = yield* resolveEnvironment("generateCoordinatorAnswer", input.modelSelection);
       if (
         source.ANTHROPIC_API_KEY ||
@@ -245,7 +242,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--settings",
           '{"disableAllHooks":true}',
           "--system-prompt",
-          answerInstructions,
+          "instructions" in input ? input.instructions : answerInstructions,
           "--tools",
           "",
           "--disable-slash-commands",
@@ -590,6 +587,13 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     });
 
   return {
+    openStatusProvider: Effect.succeed({
+      open: (input: TextGeneration.StatusInput) =>
+        Effect.succeed({
+          generate: (prompt: string) => generateCoordinatorAnswer({ ...input, prompt }),
+          close: Effect.void,
+        }),
+    }),
     generateCoordinatorAnswer,
     generateCommitMessage,
     generatePrContent,

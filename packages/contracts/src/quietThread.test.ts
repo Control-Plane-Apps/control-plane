@@ -3,6 +3,8 @@ import { expect, it } from "vite-plus/test";
 import {
   QuietSummaryItem,
   quietRevisionText,
+  quietPageState,
+  quietReceiptLabel,
   quietLine,
   quietFold,
   quietItemLabel,
@@ -10,6 +12,7 @@ import {
   quietOwner,
   quietStopList,
   quietVisibleMessages,
+  quietMessageGroups,
   type QuietThreadState,
 } from "./quietThread.ts";
 
@@ -26,6 +29,20 @@ it("leaves worker history untouched and folds only linked agent requests and the
     updatedAt: at,
     activity: [{ id: "1", source: "Worker", action: "Agent turn", at, turnId: "automatic" }],
   };
+  const report = [
+    { id: "reply", role: "assistant", turnId: "automatic" },
+    { id: "file", role: "assistant", turnId: "automatic", attachments: [{}] },
+  ];
+  expect(
+    quietMessageGroups({
+      coordinator: true,
+      messages: report,
+      quietThread: {
+        ...quietThread,
+        activity: [{ ...quietThread.activity[0]!, boardStatusId: "site", threadId: "worker" }],
+      },
+    }).visible,
+  ).toEqual(report);
   const messages = [
     { id: "human", role: "user" },
     {
@@ -331,4 +348,48 @@ it("groups six reporting threads without counting command rows as extra agents",
   expect(
     quietFold([...reports, { id: "cmd", action: "Build", source: "", at: "2026-12-20T00:46:00Z" }]),
   ).toBe("Coordinated 6 agents for 46m");
+});
+
+it("offers retry only for the live, latest unanswered user message", () => {
+  const at = "2026-12-20T00:00:00Z";
+  const failed = {
+    projectId: "p",
+    coordinatorThreadId: "c",
+    statusId: "s",
+    messageId: "answer",
+    version: at,
+    answeredAt: at,
+    stage: "failed" as const,
+    retryable: true,
+  };
+  const state = {
+    revision: 1,
+    readRevision: 1,
+    updatedAt: at,
+    activeCount: 0,
+    items: [],
+    decisions: [],
+    history: [],
+    activity: [],
+    alertIds: [],
+  };
+  const live = { ...state, answerReceipts: [failed] };
+  const answer = { id: "answer", role: "user", turnId: null, quietEvidence: { answers: [failed] } };
+  const retry = (s: QuietThreadState, messages: Parameters<typeof quietPageState>[1]) =>
+    quietReceiptLabel(quietPageState(s, messages).answerReceipts, "answer");
+  expect(retry(state, [answer])).toMatchObject({ text: "Not delivered", retryable: false });
+  expect(
+    retry(live, [answer, { id: "report", role: "user", source: { kind: "agent" } }])?.retryable,
+  ).toBe(true);
+  expect(retry(live, [{ ...answer, turnId: "adopted" }])?.retryable).toBe(false);
+  expect(
+    retry(live, [
+      { id: "answer", role: "user" },
+      { id: "later", role: "user" },
+    ])?.retryable,
+  ).toBe(false);
+  expect(
+    retry(live, [{ ...answer, quietEvidence: { answers: [{ ...failed, statusId: "other" }] } }])
+      ?.retryable,
+  ).toBe(false);
 });

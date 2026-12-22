@@ -27,7 +27,7 @@ export interface PlanTaskRowContext {
   readonly onMove: (task: Task, mode?: "schedule") => void;
   readonly onEnterSelect: (task: Task) => void;
   readonly onHandToAssistant: (task: Task) => void;
-  readonly onOpenStatus: (project: EnvironmentProject) => void;
+  readonly onOpenStatus: (project: EnvironmentProject, status: ProjectStatus) => void;
   readonly onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => void;
   readonly onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => void;
   readonly onOpenThread: (project: EnvironmentProject, threadId: ThreadId) => void;
@@ -298,7 +298,7 @@ export function LifecycleLine(props: {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Answer ${state.status.title}`}
-            onPress={() => context.onOpenStatus(project)}
+            onPress={() => context.onOpenStatus(project, state.status)}
             className="min-h-9 justify-center px-1"
           >
             <Text className="text-[14px] font-t3-bold" style={{ color: palette.warningText }}>

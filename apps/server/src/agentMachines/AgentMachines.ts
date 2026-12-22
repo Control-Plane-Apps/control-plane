@@ -194,6 +194,7 @@ export interface AgentMachinesShape {
   /** How this machine is named to a linked one. */
   readonly homeLabel: Effect.Effect<string>;
   /** Every linked machine, enabled for placement or not: all are in the Assistant's reach. */
+  readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
@@ -320,6 +321,7 @@ const make = Effect.gen(function* () {
     string,
     {
       verifiedAt: number;
+      statusCard: boolean;
       statusActions: boolean;
       statusQuestions: boolean;
       remoteManagerV1: boolean;
@@ -412,6 +414,7 @@ const make = Effect.gen(function* () {
           if (operation !== "telemetry")
             identities.set(machineId, {
               verifiedAt: now,
+              statusCard: descriptor.capabilities.statusCard === true,
               statusActions: supportsAssistantStatusActions(descriptor),
               statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
               remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
@@ -2102,6 +2105,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.asVoid),
     homeLabel: environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
     cachedShell: (id) => shells.get(id)?.snapshot,
+    statusCardFor: (id) => identities.get(id)?.statusCard,
     statusActionsFor: (id) => identities.get(id)?.statusActions,
     statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
     linked: settingsService.getSettings.pipe(

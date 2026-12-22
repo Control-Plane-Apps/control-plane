@@ -11,8 +11,11 @@ import {
 } from "../../lib/threadActivity";
 import {
   latestQuietState,
+  quietPageState,
   quietAssignmentState,
   quietIntervals,
+  foldedAnswers,
+  coordinatorAlerts,
   quietLine,
   quietMessageGroups,
   quietRevisionText,
@@ -25,42 +28,28 @@ import type {
   QuietThreadState,
 } from "@cp/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
-import {
-  isControlPlaneCoordinationCall,
-  isCoordinationReceipt,
-} from "@cp/client-runtime/work-log/presentation";
+import { isCoordinatorWork, isCoordinationReceipt } from "@cp/client-runtime/work-log/presentation";
 
 type Activity = OrchestrationThread["activities"][number];
-const toolActivity = (e: Activity) =>
-  e.tone !== "approval" &&
-  e.tone !== "error" &&
-  (e.payload as { status?: unknown } | null)?.status !== "failed" &&
-  /^(tool|task)\.(started|updated|completed|progress)$/.test(e.kind);
-
-// Messages, sends, agent starts, status and memory calls are routine coordination
-// in any turn, including one a person steered.
-function routine(e: Activity) {
-  if (!toolActivity(e)) return false;
-  const payload = e.payload as Record<string, unknown> | null;
-  const data = payload?.data as Record<string, unknown> | undefined;
-  const title = payload?.title;
-  return isControlPlaneCoordinationCall({
-    label: e.summary,
-    ...(typeof title === "string" ? { toolTitle: title } : {}),
-    toolData: typeof data?.toolName === "string" ? data : data?.item,
-    itemType: typeof payload?.itemType === "string" ? payload.itemType : undefined,
-  });
-}
+const routine = (e: Activity) => isCoordinatorWork(e.kind, e.tone);
 
 export function quietStateFor(
   coordinatorId: string | undefined,
-  detail: Pick<OrchestrationThread, "id" | "quietThread"> | null,
+  detail:
+    | (Pick<OrchestrationThread, "id" | "quietThread"> &
+        Partial<Pick<OrchestrationThread, "messages">>)
+    | null,
   shell: Pick<OrchestrationThread, "id" | "quietThread"> | null,
 ) {
   if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
   const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
   const latest = latestQuietState(shell.quietThread, state);
-  return latest && quietAssignmentState(latest);
+  return (
+    latest &&
+    quietAssignmentState(
+      state && detail?.messages ? quietPageState(latest, detail.messages) : latest,
+    )
+  );
 }
 
 // Only server-attributed work goes in the disclosure. A turn can include
@@ -74,13 +63,14 @@ export function quietConversation(
   const { visible, automated: turns } = quietMessageGroups({
     quietThread: state,
     messages: detail.messages,
+    coordinator: !assistant,
   });
   return {
     messages: visible,
     activities: detail.activities.filter((event) => {
-      if (event.turnId && turns.has(event.turnId) && event.kind !== "context-compaction")
-        return !assistant && !toolActivity(event) && !isCoordinationReceipt(event.kind, event.tone);
-      return assistant || (!routine(event) && !isCoordinationReceipt(event.kind, event.tone));
+      if (assistant)
+        return !event.turnId || !turns.has(event.turnId) || event.kind === "context-compaction";
+      return !routine(event);
     }),
   };
 }
@@ -142,22 +132,35 @@ export function quietMobileHistory(
   messages: OrchestrationThread["messages"],
   activities: OrchestrationThread["activities"],
 ) {
-  const { visible, automated, hidden } = quietMessageGroups({ quietThread: state, messages });
-  const commands = deriveWorkLogEntries(
-    activities.filter(
-      (e) => routine(e) || (e.turnId && automated.has(e.turnId) && toolActivity(e)),
+  const { visible, hidden } = quietMessageGroups({
+    quietThread: state,
+    messages,
+    coordinator: true,
+  });
+  const commands = Array.from(
+    deriveWorkLogEntries(
+      activities.filter(
+        (e) => routine(e) && !isCoordinationReceipt(e.kind, e.tone) && !e.kind.startsWith("agent"),
+      ),
     ),
   );
   const events: QuietActivity[] = [
     ...new Map(
-      state.activity
+      [...state.activity, ...foldedAnswers(state)]
         .filter((e) => e.action !== "Direct steer" && !e.id.startsWith("pulse:"))
         .map((e) => [e.id, e]),
     ).values(),
   ];
   const known = new Set(events.flatMap((e) => [e.id, e.messageId ?? e.id]));
   for (const event of activities) {
-    if (!isCoordinationReceipt(event.kind, event.tone) || known.has(event.id)) continue;
+    if (
+      !(
+        isCoordinationReceipt(event.kind, event.tone) ||
+        (routine(event) && event.kind.startsWith("agent"))
+      ) ||
+      known.has(event.id)
+    )
+      continue;
     known.add(event.id);
     const detail = (event.payload as { detail?: unknown } | null)?.detail;
     events.push({
@@ -180,8 +183,10 @@ export function quietMobileHistory(
       ...(source?.threadId ? { threadId: source.threadId } : {}),
     });
   }
+  const order = new Map(activities.map((event, i) => [String(event.id), i]));
+  commands.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
   const running = new Set<string>();
-  for (const entry of commands.slice(-200)) {
+  for (const entry of commands) {
     if (entry.toolLifecycleStatus === "inProgress") running.add("command:" + entry.id);
     const result = buildWorkEntryExpandedBody(entry);
     events.push({
@@ -194,16 +199,11 @@ export function quietMobileHistory(
   }
   const work = quietIntervals(
     visible,
-    events
-      .sort((a, b) => a.at.localeCompare(b.at))
-      // Loaded receipts must still be reachable after paging older history.
-      .filter(
-        (event, index, all) => index >= all.length - 200 || event.id.startsWith("coordination:"),
-      )
-      .map((e) => ({ ...e, createdAt: e.at })),
-    (e) => running.has(e.id),
+    events.sort((a, b) => a.at.localeCompare(b.at)).map((e) => ({ ...e, createdAt: e.at })),
+    undefined,
+    true,
   );
-  const updates = beforeNextMessage(visible, quietMobileUpdates(state));
+  const updates = beforeNextMessage(visible, quietMobileUpdates(coordinatorAlerts(state)));
   return {
     ...work,
     // Work after the last direct message is live while anything still runs.

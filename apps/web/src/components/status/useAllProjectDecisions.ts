@@ -1,12 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import { assistantNeedsYouKey } from "@cp/client-runtime/state/assistant-home";
-import {
-  summaryDecisionCountAcrossProjects,
-  summaryDecisionQueueAcrossProjects,
-} from "@cp/client-runtime/state/projectSummary";
 import type { AssistantNeedsYouEntry } from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 
 import { useProjects } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
@@ -21,26 +17,7 @@ import {
   useGlobalAssistantProject,
   useSendStatusDecision,
 } from "../assistant/useAssistant";
-import { useAssistantNeedsYouState } from "../assistant/useAssistantNeedsYou";
 import { remoteStatusReplyTagFor, statusReplyTagFor } from "./statusReplyStore";
-
-// Fork-owned. "Make decisions" and the Summary badge cover every Project, so a
-// decision can belong to a Project other than the thread on screen. Answers
-// always go to the decision's own coordinator: directly when its machine is
-// connected here, otherwise relayed by the Assistant's server.
-
-/** Every Project's open decisions, as on the Assistant, keyed for a deck round. */
-export function useAllProjectDecisions() {
-  const state = useAssistantNeedsYouState();
-  const queue = useMemo(() => summaryDecisionQueueAcrossProjects(state.boards), [state.boards]);
-  const count = useMemo(() => summaryDecisionCountAcrossProjects(state.boards), [state.boards]);
-  return { queue, count, liveEnvironmentIds: state.liveEnvironmentIds };
-}
-
-/** The Summary badge: the same total "Make decisions" steps through. */
-export function useAllProjectDecisionCount(): number {
-  return useAllProjectDecisions().count;
-}
 
 export const decisionEntryKey = (entry: AssistantNeedsYouEntry) => assistantNeedsYouKey(entry);
 
