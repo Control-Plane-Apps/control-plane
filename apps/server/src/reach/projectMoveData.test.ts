@@ -21,6 +21,7 @@ import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ServerConfig } from "../config.ts";
+import { expandQuietPayload } from "../quietThreads/codec.ts";
 import {
   makeScheduleEngineLayer,
   makeScheduleFixture,
@@ -36,6 +37,7 @@ import { makeProjectMoveData } from "./projectMoveData.ts";
 
 class HistoryReadError extends Data.TaggedError("HistoryReadError")<{ message: string }> {}
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const setup = (name: string) =>
   Layer.build(
@@ -728,6 +730,80 @@ it.effect(
       }),
     ),
   900_000,
+);
+
+it.effect("moves packed coordinator states exactly like the full copies older versions keep", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const source = yield* setup("packed-source");
+      const target = yield* setup("packed-target");
+      const original = ProjectId.make("packed-source");
+      const destination = ProjectId.make("packed-target");
+      const threadId = ThreadId.make("packed-coordinator");
+      const src = yield* Effect.provide(create(original), source);
+      const dst = yield* Effect.provide(create(destination), target);
+      yield* src.fixture.createThread(original, threadId, "Coordinator", { pinned: true });
+      yield* src.fixture.dispatch({
+        type: "project.meta.update",
+        projectId: original,
+        commandId: CommandId.make("packed-marker"),
+        assistant: { coordinatorThreadId: threadId },
+      });
+      const at = "2026-12-22T00:00:00.000Z";
+      for (let i = 0; i < 6; i++)
+        yield* src.fixture.dispatch({
+          type: "thread.quiet.publish",
+          threadId,
+          commandId: CommandId.make("packed-" + i),
+          createdAt: at,
+          quietThread: {
+            revision: 1,
+            updatedAt: at,
+            items: [],
+            decisions: [],
+            activity: Array.from({ length: 40 }, (_, n) => ({
+              id: "event-" + (i + n),
+              at,
+              source: "Worker",
+              action: "Reported",
+              result: "Checked item " + (i + n),
+            })),
+            activeCount: i,
+            readRevision: 0,
+            alertIds: [],
+            history: [],
+          },
+        });
+      const sql = yield* Effect.provide(SqlClient.SqlClient, source);
+      const packed = yield* sql<{ sequence: number; payload: string }>`SELECT sequence,
+        payload_json AS payload FROM orchestration_events
+        WHERE json_type(payload_json,'$.quietThreadZstd')='object'`;
+      expect(packed).toHaveLength(6);
+      yield* Effect.provide(acquireProjectMoveFence(original, "packed-move"), source);
+      yield* Effect.provide(acquireProjectMoveFence(destination, "packed-move"), target);
+      const pages: string[] = [];
+      const manifest = yield* src.data.capture(original, (index, text) =>
+        Effect.sync(() => void (pages[index] = text)),
+      );
+      expect(pages.join("")).not.toContain("quietThreadZstd");
+      yield* dst.data.install(
+        destination,
+        "packed-move",
+        manifest,
+        undefined,
+        true,
+        false,
+        undefined,
+        (index) => Effect.succeed(pages[index]!),
+      );
+      expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(src.data.digest(manifest));
+      for (const { sequence, payload } of packed)
+        yield* sql`UPDATE orchestration_events SET payload_json=${yield* encodeJson(
+          expandQuietPayload(yield* decodeJson(payload)),
+        )} WHERE sequence=${sequence}`;
+      expect(src.data.digest(yield* src.data.capture(original))).toBe(src.data.digest(manifest));
+    }),
+  ),
 );
 
 it.effect(
