@@ -282,8 +282,9 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
       AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
-          -- The status model only rewords progress, often while the notice waits.
-          AND command_id NOT GLOB 'status-model:*'
+          -- App updates often land while the notice waits. Only one that closed the row counts.
+          AND (command_id NOT GLOB 'status-model:*'
+            OR json_extract(payload_json,'$.status.closed') IS NOT NULL)
           AND json_extract(payload_json,'$.statusId')=${row.id})`;
   return current ? AGENT_RESULT : refused;
 });
