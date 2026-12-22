@@ -595,6 +595,29 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
       : toPersistenceSqlError(sqlOperation)(cause);
 }
 
+/**
+ * Which of `turnIds` an agent's quiet message started, and whether the user steered them.
+ * CROSS JOIN fixes the order: the page first, then one exact lookup per turn and message.
+ * With plain joins SQLite pairs every user message in the thread with every turn, which
+ * blocked the server for seconds on long coordinator threads.
+ */
+export const quietTurnRows = (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  turnIds: ReadonlyArray<string>,
+) => sql<{ turnId: string; direct: number }>`
+  SELECT t.turn_id AS turnId, t.turn_id IN (
+    SELECT steer.turn_id FROM projection_thread_activities steer
+    WHERE steer.thread_id=${threadId} AND steer.turn_id IS NOT NULL
+      AND steer.kind='provider.user-steer.accepted'
+  ) AS direct FROM json_each(${encodeJson(turnIds)}) page
+  CROSS JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
+  CROSS JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
+  WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
+    AND json_extract(m.source_json,'$.quietOrigin')=1
+    AND json_extract(m.source_json,'$.scheduleId') IS NULL
+`;
+
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const dbPath = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig))?.dbPath;
   // Read-path status snapshots cache peer identity + manager proof with short
@@ -4029,18 +4052,9 @@ pending_approval_requests AS (
       const agentTurnIds = new Map<string, boolean>();
       if (threadRow.value.quietThread && messageRows.length) {
         const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
-        const rows = yield* sql<{ turnId: string; direct: number }>`
-          SELECT t.turn_id AS turnId, t.turn_id IN (
-            SELECT steer.turn_id FROM projection_thread_activities steer
-            WHERE steer.thread_id=${threadId} AND steer.turn_id IS NOT NULL
-              AND steer.kind='provider.user-steer.accepted'
-          ) AS direct FROM json_each(${encodeJson(ids)}) page
-          JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
-          JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
-          WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
-            AND json_extract(m.source_json,'$.quietOrigin')=1
-            AND json_extract(m.source_json,'$.scheduleId') IS NULL
-        `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
+        const rows = yield* quietTurnRows(sql, threadId, ids).pipe(
+          Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")),
+        );
         for (const row of rows) agentTurnIds.set(row.turnId, !row.direct);
       }
       return Option.some({

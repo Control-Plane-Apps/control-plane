@@ -17,7 +17,8 @@ import type { OverviewResult } from "./reachProtocol.ts";
 
 let next: () => Effect.Effect<unknown, PeerError> = () => Effect.succeed({ ok: true, result: 1 });
 const deadlines: Array<number | undefined> = [];
-const bodies: Array<{ requestId: string }> = [];
+const bodies: Array<{ requestId: string; caller?: unknown }> = [];
+let descriptorReads = 0;
 
 const TestLayer = Layer.mergeAll(
   Layer.mock(AgentMachines)({
@@ -32,10 +33,13 @@ const TestLayer = Layer.mergeAll(
   }),
   Layer.succeed(ServerEnvironment.ServerEnvironment, {
     getEnvironmentId: Effect.succeed(EnvironmentId.make("env-macbook")),
-    getDescriptor: Effect.succeed({
-      environmentId: EnvironmentId.make("env-macbook"),
-      label: "MacBook",
-    } as ExecutionEnvironmentDescriptor),
+    getDescriptor: Effect.sync(() => {
+      descriptorReads += 1;
+      return {
+        environmentId: EnvironmentId.make("env-macbook"),
+        label: "MacBook",
+      } as ExecutionEnvironmentDescriptor;
+    }),
   }),
 ).pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-client-" })),
@@ -53,6 +57,21 @@ const failure = (error: PeerError) =>
   }).pipe(Effect.provide(TestLayer));
 
 describe("Reach.call", () => {
+  it.effect("names this machine without rebuilding its descriptor for every call", () =>
+    Effect.gen(function* () {
+      next = () => Effect.succeed({ ok: true, result: 1 });
+      const reach = yield* makeReach;
+      descriptorReads = 0;
+      bodies.length = 0;
+      yield* reach.call(machine, "describe", {}, caller, Schema.Number);
+      yield* reach.call(machine, "describe", {}, caller, Schema.Number);
+      expect(yield* reach.self).toEqual({ environmentId: "env-macbook", label: "MacBook" });
+      const sender = { environmentId: "env-macbook", label: "MacBook", ...caller };
+      expect(bodies.map((body) => body.caller)).toEqual([sender, sender]);
+      expect(descriptorReads).toBe(0);
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
   it.effect("allows nested work delivery without extending reads or explicit deadlines", () =>
     Effect.gen(function* () {
       next = () => Effect.succeed({ ok: true, result: 1 });
