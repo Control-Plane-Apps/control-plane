@@ -829,4 +829,40 @@ describe("ScheduleRunner outcomes", () => {
       });
     }),
   );
+
+  test(
+    "lets the coordinator update Status in the turn a schedule started",
+    Effect.gen(function* () {
+      const f = yield* makeRunnerFixture();
+      yield* f.setSchedules(PROJECT, [{ id: "daily", cron: DAILY }]);
+      yield* f.withRunner((runner) => f.fireAt(runner, "2026-09-28T13:00:30.000Z"));
+      const messageId = MessageId.make(cronMessage(PROJECT, "daily"));
+      const createdAt = yield* f.now;
+      yield* f.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cp-start:${messageId}`),
+        threadId: COORDINATOR,
+        message: { messageId, role: "user", text: "Run daily.", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt,
+      });
+      yield* f.setSession(COORDINATOR, "running", TurnId.make("turn-daily"));
+      yield* f.dispatch({
+        type: "project.status.set",
+        commandId: CommandId.make("test:scheduled-status"),
+        projectId: PROJECT,
+        actorThreadId: COORDINATOR,
+        change: {
+          kind: "upsert",
+          id: "daily",
+          title: "Daily check",
+          summary: "Checked this morning.",
+          statusKind: "in-progress",
+          state: "working",
+        },
+        createdAt,
+      });
+    }),
+  );
 });

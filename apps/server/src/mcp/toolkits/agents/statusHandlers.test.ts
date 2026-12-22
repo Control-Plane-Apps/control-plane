@@ -10,6 +10,7 @@ import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
+import { agentDeliveryStartId } from "../../../orchestration/agentProtocol.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -1088,6 +1089,43 @@ describe("StatusDeadlineReactor", () => {
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
 
+  /** Starts a sent notice as the completion reactor does, then has the coordinator update the board. */
+  const updateOnNotice = (messageId: MessageId) =>
+    Effect.gen(function* () {
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(agentDeliveryStartId(messageId)),
+        threadId: COORDINATOR,
+        message: { messageId, role: "user", text: "Notice", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+      yield* dispatch({
+        type: "thread.session.set",
+        commandId: nextCommandId(),
+        threadId: COORDINATOR,
+        session: {
+          threadId: COORDINATOR,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: CODEX,
+          runtimeMode: "full-access",
+          activeTurnId: TurnId.make("notice-turn"),
+          lastError: null,
+          updatedAt: NOW,
+        },
+        createdAt: NOW,
+      });
+      yield* (yield* statusTools).set(COORDINATOR, {
+        kind: "in-progress",
+        id: "followed-up",
+        title: "Followed up",
+        summary: "The coordinator acted on the notice.",
+      });
+      expect(statusOf(yield* readMarker(PROJECT_ID), "followed-up").state).toBe("working");
+    });
+
   it.effect("wakes home once for a linked start failure without replaying the assignment", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -1116,6 +1154,7 @@ describe("StatusDeadlineReactor", () => {
         expect(notices[0]?.text).toContain("Provider failed to start");
         expect(notices[0]?.text).toContain(requestId);
         expect(yield* store.list).toEqual([record]);
+        yield* updateOnNotice(notices[0]!.messageId);
       }),
     ),
   );
@@ -1195,6 +1234,11 @@ describe("StatusDeadlineReactor", () => {
         expect(decision?.deadlineHandled?.outcome).toBe("reminded");
         // Still waiting on the user: a reminder never answers the question.
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").state).toBe("needs-you");
+        // The turn may update the board, and the question is still the user's.
+        yield* updateOnNotice(sent[0]!.messageId);
+        const open = statusOf(yield* readMarker(PROJECT_ID), "payouts");
+        expect(open.state).toBe("needs-you");
+        expect(open.decision?.answeredAt).toBeUndefined();
       }),
     ),
   );
@@ -1307,6 +1351,7 @@ describe("StatusDeadlineReactor", () => {
         expect(
           statusOf(yield* readMarker(PROJECT_ID), "payouts").decision?.deadlineHandled,
         ).toMatchObject({ outcome: "accepted" });
+        yield* updateOnNotice(sent!.messageId);
       }),
     ),
   );

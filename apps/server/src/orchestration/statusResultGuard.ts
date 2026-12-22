@@ -5,6 +5,8 @@ import {
   ProjectId,
   type ProjectStatus,
   type RemoteAgentRecord,
+  SCHEDULE_MESSAGE_PREFIX,
+  STATUS_MESSAGE_PREFIX,
   isAgentPushMessageId,
   statusKindOf,
   type OrchestrationCommand,
@@ -21,7 +23,12 @@ import { isActiveManager, remotePhase, managerReport } from "../agentMachines/re
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
-import { agentPushId, agentDeliveryStartId, agentDeliveryRetryId } from "./agentProtocol.ts";
+import {
+  AGENT_DELIVERY_START_PREFIX,
+  agentPushId,
+  agentDeliveryStartId,
+  agentDeliveryRetryId,
+} from "./agentProtocol.ts";
 
 // Settlement can follow delivery before the manager reports back. Only Status
 // may use that history. Stop with archive also settles and clears stoppingAt,
@@ -163,6 +170,35 @@ const directMessage = (sql: SqlClient.SqlClient) => sql`
         OR (json_extract(m.source_json,'$.kind')='remote-user'
           AND json_extract(original.payload_json,'$.source.kind')='remote-user')))`;
 
+// A schedule, deadline reminder, handoff notice or stall nudge this server wrote
+// for the coordinator. It may update Status but is never the user speaking, so
+// keep it out of directMessage and acceptedDirectSteer. The id proves nothing:
+// clients choose their own message and command ids. Only the internal append
+// command stamps deferredTurn, and every agent or peer append names its sender.
+const serverNotice = (sql: SqlClient.SqlClient) => sql`
+  m.role='user' AND (m.message_id GLOB ${SCHEDULE_MESSAGE_PREFIX + "*"}
+    OR m.message_id GLOB ${STATUS_MESSAGE_PREFIX + "*"})
+  AND json_extract(m.source_json,'$.kind')='agent' AND json_type(m.source_json,'$.threadId') IS NULL
+  AND EXISTS (SELECT 1 FROM orchestration_events original
+    WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
+      AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
+      AND original.command_id=m.message_id
+      AND json_extract(original.metadata_json,'$.deferredTurn')=1
+      AND json_extract(original.payload_json,'$.messageId')=m.message_id
+      AND json_extract(original.payload_json,'$.role')='user'
+      AND json_extract(original.payload_json,'$.source.kind')='agent'
+      AND json_type(original.payload_json,'$.source.threadId') IS NULL)
+  AND (request.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id
+    -- Compaction reissues a start it held. A notice that already ran cannot return.
+    OR (request.command_id GLOB 'server:after-compaction:*'
+      AND EXISTS (SELECT 1 FROM orchestration_events held
+        WHERE held.aggregate_kind='thread' AND held.stream_id=m.thread_id
+          AND held.event_type='thread.turn-start-requested' AND held.sequence<request.sequence
+          AND held.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id)
+      AND NOT EXISTS (SELECT 1 FROM projection_turns ran WHERE ran.thread_id=m.thread_id
+        AND ran.pending_message_id=m.message_id AND ran.turn_id IS NOT NULL
+        AND ran.state IS NOT 'running')))`;
+
 // Consult the durable acknowledgment rather than the bounded activity list.
 // Providers can repeat the running session while acknowledging a steer. Require
 // the same turn at the request and uninterrupted ownership through the write.
@@ -266,11 +302,12 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     return !prior;
   }
   if (!isAgentPushMessageId(start.messageId)) {
-    const [direct] = yield* sql`SELECT 1 FROM orchestration_events request
+    const [permitted] = yield* sql`SELECT 1 FROM orchestration_events request
       JOIN projection_thread_messages m ON m.thread_id=request.stream_id
         AND m.message_id=json_extract(request.payload_json,'$.messageId')
-      WHERE request.sequence=${start.sequence} AND ${directMessage(sql)}`;
-    return !!direct;
+      WHERE request.sequence=${start.sequence}
+        AND ((${directMessage(sql)}) OR (${serverNotice(sql)}))`;
+    return !!permitted;
   }
   const [delivery] = yield* sql<{ sender: string | null }>`
     SELECT json_extract(source_json, '$.threadId') AS sender

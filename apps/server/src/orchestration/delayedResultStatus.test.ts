@@ -30,6 +30,8 @@ import {
 } from "../agentMachines/testFixtures.ts";
 import { allowAllAdmission } from "../agentMachines/admission.testHelper.ts";
 import {
+  statusReminderMessageId,
+  statusStallMessageId,
   CommandId,
   EventId,
   ProviderDriverKind,
@@ -51,6 +53,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import { TestClock } from "effect/testing";
 
 import { ServerConfig } from "../config.ts";
@@ -60,7 +63,8 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
-import { agentPushId } from "./agentProtocol.ts";
+import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
+import { recoveryPrefix } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -1541,5 +1545,227 @@ describe("Status writes during mixed coordinator turns", () => {
         assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
       }),
     );
+  }
+});
+
+describe("Status writes in turns the server starts", () => {
+  const TURN = T("server-turn");
+  const REPORTER = A("reporter");
+  const SCHEDULE = M(`cp-schedule:${PROJECT}:daily:${NOW}`);
+  const REMINDER = M(statusReminderMessageId(PROJECT, "plan", NOW));
+  const NOTICE: OrchestrationAgentMessageSource = { kind: "agent", threadTitle: "Status" };
+  const PEER: OrchestrationAgentMessageSource = { ...NOTICE, threadId: REPORTER };
+
+  const makeServerTurns = Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const sql = yield* SqlClient.SqlClient;
+    yield* f.createProject;
+    /** The internal append the schedule runner and Status reactor use. */
+    const append = (id: MessageId, source?: OrchestrationAgentMessageSource, commandId = `${id}`) =>
+      f.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(commandId),
+        threadId: COORDINATOR,
+        message: {
+          messageId: id,
+          text: "Update the board",
+          attachments: [],
+          ...(source ? { source } : {}),
+        },
+        createdAt: NOW,
+      });
+    /** What a client sends: it picks every id and may only claim an agent source. */
+    const start = (
+      id: MessageId,
+      commandId: string = agentDeliveryStartId(id),
+      source?: OrchestrationAgentMessageSource,
+    ) =>
+      f.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(commandId),
+        threadId: COORDINATOR,
+        message: {
+          messageId: id,
+          role: "user",
+          text: "Update the board",
+          attachments: [],
+          ...(source ? { source } : {}),
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+    const write = f.dispatch({
+      type: "project.status.set",
+      actorThreadId: COORDINATOR,
+      projectId: PROJECT,
+      commandId: CommandId.make("test:server-turn-write"),
+      createdAt: NOW,
+      change: {
+        kind: "upsert",
+        id: "plan",
+        title: "Plan",
+        summary: "Ready for review",
+        statusKind: "in-progress",
+        state: "working",
+      },
+    });
+    const refused = Effect.gen(function* () {
+      assert.include(String(yield* Effect.flip(write)), "Cannot verify this result");
+    });
+    return { ...f, sql, append, start, write, refused };
+  });
+
+  for (const [name, id, source] of [
+    ["schedule", SCHEDULE, { kind: "agent", threadTitle: "Daily", scheduleId: "daily" }],
+    ["deadline reminder", REMINDER, NOTICE],
+    ["stalled row nudge", M(statusStallMessageId(PROJECT, "plan", 1)), NOTICE],
+  ] as const) {
+    test(
+      `allows a ${name} the completion reactor started`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* f.append(id, source);
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* f.turnStartsOf(id), 1);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        // A result waiting behind the notice does not change the running turn.
+        yield* f.startTurn(COORDINATOR, pushIdOf(REPORTER, M("queued")), PEER);
+        yield* f.write;
+      }),
+    );
+  }
+
+  test(
+    "allows a handoff notice",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      const id = M(`${recoveryPrefix}request`);
+      yield* f.append(id, NOTICE);
+      yield* f.start(id);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.write;
+    }),
+  );
+
+  test(
+    "allows a notice compaction held and reissued, but not a replay after it ran",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.append(REMINDER, NOTICE);
+      yield* f.start(REMINDER);
+      yield* f.start(REMINDER, "server:after-compaction:1");
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.write;
+      yield* f.endTurn(COORDINATOR, TURN, "Updated");
+      yield* f.start(REMINDER, "server:after-compaction:2");
+      yield* f.beginTurn(COORDINATOR, T("replayed"));
+      const again = yield* Effect.flip(
+        f.dispatch({
+          type: "project.status.set",
+          actorThreadId: COORDINATOR,
+          projectId: PROJECT,
+          commandId: CommandId.make("test:replayed-write"),
+          createdAt: NOW,
+          change: { kind: "remove", id: "plan" },
+        }),
+      );
+      assert.include(String(again), "Cannot verify this result");
+    }),
+  );
+
+  type Turns = Effect.Success<typeof makeServerTurns>;
+  const refusals: Record<
+    string,
+    (f: Turns) => Effect.Effect<unknown, Effect.Error<Turns["write"]> | SqlError>
+  > = {
+    // Every id below is one a client can type. None carries the append's stamp.
+    "a client start with a forged schedule id": (f) => f.start(SCHEDULE),
+    "a client start with forged ids and an anonymous agent source": (f) =>
+      f.start(REMINDER, agentDeliveryStartId(REMINDER), NOTICE),
+    "a client start whose command id copies the message id": (f) =>
+      f.start(SCHEDULE, SCHEDULE, NOTICE),
+    "an agent or peer append in the reserved namespace": (f) =>
+      f.append(SCHEDULE, PEER).pipe(Effect.andThen(f.start(SCHEDULE))),
+    "an append under another command id": (f) =>
+      f.append(SCHEDULE, NOTICE, "server:other").pipe(Effect.andThen(f.start(SCHEDULE))),
+    "an append without a source": (f) => f.append(REMINDER).pipe(Effect.andThen(f.start(REMINDER))),
+    "a notice restarted by a client": (f) =>
+      f.append(REMINDER, NOTICE).pipe(Effect.andThen(f.start(REMINDER, "client:restart"))),
+    "a client start posing as a compaction reissue": (f) =>
+      f
+        .append(REMINDER, NOTICE)
+        .pipe(Effect.andThen(f.start(REMINDER, "server:after-compaction:fake"))),
+    "a lost projected source": (f) =>
+      f.append(REMINDER, NOTICE).pipe(
+        Effect.andThen(f.start(REMINDER)),
+        Effect.andThen(f.sql`UPDATE projection_thread_messages SET source_json=NULL
+          WHERE message_id=${REMINDER}`),
+      ),
+    "a lost original source": (f) =>
+      f.append(REMINDER, NOTICE).pipe(
+        Effect.andThen(f.start(REMINDER)),
+        Effect.andThen(f.sql`UPDATE orchestration_events
+          SET payload_json=json_remove(payload_json,'$.source') WHERE command_id=${REMINDER}`),
+      ),
+    "a peer source lost only from the projection": (f) =>
+      f.append(REMINDER, PEER).pipe(
+        Effect.andThen(f.start(REMINDER)),
+        Effect.andThen(f.sql`UPDATE projection_thread_messages
+          SET source_json=json_remove(source_json,'$.threadId') WHERE message_id=${REMINDER}`),
+      ),
+    "a missing original event": (f) =>
+      f
+        .append(REMINDER, NOTICE)
+        .pipe(
+          Effect.andThen(f.start(REMINDER)),
+          Effect.andThen(f.sql`DELETE FROM orchestration_events WHERE command_id=${REMINDER}`),
+        ),
+  };
+  for (const [name, arrange] of Object.entries(refusals)) {
+    test(
+      `refuses ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* arrange(f);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        yield* f.refused;
+      }),
+    );
+  }
+
+  for (const [name, root] of [
+    ["result", pushIdOf(REPORTER, M("report"))],
+    ["peer", M("cp-send:coordinator:peer:reporter:1")],
+  ] as const) {
+    for (const steered of [false, true]) {
+      test(
+        `keeps a ${name} turn limited with a notice ${steered ? "steered into" : "queued behind"} it`,
+        Effect.gen(function* () {
+          const f = yield* makeServerTurns;
+          yield* f.startTurn(COORDINATOR, root, PEER);
+          yield* f.beginTurn(COORDINATOR, TURN);
+          yield* f.append(SCHEDULE, NOTICE);
+          yield* f.start(SCHEDULE);
+          if (steered)
+            yield* f.dispatch({
+              type: "thread.activity.append",
+              threadId: COORDINATOR,
+              commandId: CommandId.make("server:user-steer:notice"),
+              createdAt: NOW,
+              activity: {
+                id: EventId.make("notice-ack"),
+                kind: "provider.user-steer.accepted",
+                summary: "Accepted",
+                tone: "info",
+                createdAt: NOW,
+                turnId: TURN,
+                payload: { requestId: SCHEDULE },
+              },
+            });
+          yield* f.refused;
+        }),
+      );
+    }
   }
 });
