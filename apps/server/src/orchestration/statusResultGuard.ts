@@ -265,6 +265,8 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
     "A handoff notice can only update the row for its own request, unchanged since the notice. Record receipts with cp_agent_receipt." as const;
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   if (board?.coordinatorThreadId !== coordinator) return refused;
+  // Closing is a routine line, with every check those have.
+  if (change.kind === "upsert" && change.close !== undefined) return refused;
   const handoff = yield* noticeHandoff(sql, yield* placements, notice, projectId, coordinator);
   if (!handoff) return refused;
   const exact = board.statuses?.filter((s) => s.id === handoff.assignment) ?? [];
@@ -334,7 +336,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === change.id);
   const close = change.kind === "upsert" ? change.close : undefined;
-  if (row?.userDoneFrom && (close === undefined || close === "reopen"))
+  if (row?.userDoneFrom)
     return "The user marked this row done. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
   const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
@@ -358,13 +360,15 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
     return "This turn was stopped, so it can no longer change the board." as const;
   // Without a known message or start, every earlier change counts as newer.
   const changes = yield* sql<{ dismissed: number }>`
-    SELECT json_extract(payload_json,'$.status.dismissedAt') IS NOT NULL AS dismissed
+    SELECT json_extract(payload_json,'$.status.dismissedAt') IS NOT NULL
+      AND json_extract(payload_json,'$.status.closed') IS NULL AS dismissed
     FROM orchestration_events
     WHERE aggregate_kind='project' AND stream_id=${projectId}
       AND event_type='project.status-updated'
       AND json_extract(payload_json,'$.statusId')=${change.id}
       AND sequence > ${start?.message ?? 0}
-      AND command_id NOT GLOB 'status-model:*'
+      AND (command_id NOT GLOB 'status-model:*'
+        OR json_extract(payload_json,'$.status.closed') IS NOT NULL)
       AND NOT (sequence > ${start?.sequence ?? Number.MAX_SAFE_INTEGER}
         AND json_extract(metadata_json,'$.statusAuthor') IS ${actorThreadId})`;
   if (changes.length && !row)
@@ -382,7 +386,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (
     row?.agents?.length &&
     finishes(change) &&
-    (change.kind === "remove" || row.state !== "done")
+    (change.kind === "remove" || close !== undefined || row.state !== "done")
   ) {
     const open = yield* Effect.forEach(
       row.agents,
