@@ -532,7 +532,9 @@ it.effect(
         state: string;
       }>`SELECT quiet_thread_json state FROM projection_threads WHERE thread_id=${COORDINATOR}`;
       expect(
-        yield* Schema.decodeUnknownEffect(Schema.UnknownFromJsonString)(projection[0]!.state),
+        yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+          projection[0]!.state,
+        ),
       ).toEqual(snapshots[0]);
     }).pipe(Effect.provide(BaseEngineLayer)),
   30000,
