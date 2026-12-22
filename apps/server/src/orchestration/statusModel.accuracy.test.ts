@@ -286,7 +286,7 @@ describe("plain progress from untrusted reports", () => {
         changes,
       );
       expect(change).toMatchObject({ update: progress, statusKind: "waiting", signal: "hold" });
-      expect(changes[1]).not.toHaveProperty("progress");
+      expect(changes[1]).toHaveProperty("progress", "One. Two.");
       expect(changes[2]).toEqual({
         id: row.id,
         title: unsafe.title,

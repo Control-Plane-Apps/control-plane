@@ -29,6 +29,7 @@ export const statusInstructions = [
   "Write progress as one or two short plain sentences for the user, never three, and never as I or we. Keep the first sentence under 60 characters, because it is also shown alone. Never say how many tests, checks or files there were: write 'The tests passed.', not a number. Keep specific changes, what passed or failed, what is blocked and why, and the next action when known. No headings or filler.",
   "Separate claims of completion, merge, build inclusion, deployment or release into protectedClaims, a separate string that is discarded. Never put those claims in progress. Split mixed reports: if tests passed and the change shipped, progress is 'Tests passed.' and protectedClaims is 'The change shipped.' Omit a change with no ordinary progress.",
   "Never mark work done or edit outcomes. Keep the current stage for milestone reports.",
+  "Answer at once: do not draft alternatives, count characters or recheck your wording.",
   "Never modify questions or user actions. For these rows only the update goes into history. Leave corrections alone until new evidence arrives for that line. Respect clarifications. Do not repeat existing updates.",
 ].join(" ");
 const fields = {
@@ -60,10 +61,9 @@ const enumWord = (value: unknown) =>
 // from the evidence, and protectedClaims is discarded either way.
 function tidyChange(value: unknown): unknown {
   if (!isRecord(value)) return value;
-  const { protectedClaims, ...rest } = value;
-  const statusKind = enumWord(rest.statusKind);
-  const signal = enumWord(rest.signal);
-  delete rest.signal;
+  const { statusKind: rawKind, signal: rawSignal, protectedClaims, ...rest } = value;
+  const statusKind = enumWord(rawKind);
+  const signal = enumWord(rawSignal);
   const misplaced = statusKind === "hold" || statusKind === "risk" ? statusKind : undefined;
   const known = isSignal(signal) ? signal : misplaced;
   return {
@@ -114,6 +114,12 @@ type Proposal = Pick<StatusChange, "id" | "title" | "statusKind" | "signal"> & {
 };
 
 const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+// A line holds two sentences. An extra one is cut instead of losing the update.
+const firstTwoSentences = (text: string) =>
+  Array.from(sentences.segment(text), ({ segment }) => segment)
+    .slice(0, 2)
+    .join("")
+    .trim();
 function proposalFrom(response: typeof progressResponse.Type | StatusChange): Proposal {
   const { id, title, statusKind, signal } = response;
   const progress = "progress" in response ? response.progress.trim() : "";
@@ -122,9 +128,7 @@ function proposalFrom(response: typeof progressResponse.Type | StatusChange): Pr
     title,
     statusKind,
     ...(signal ? { signal } : {}),
-    ...(progress && !/[\r\n]/.test(progress) && [...sentences.segment(progress)].length <= 2
-      ? { progress }
-      : {}),
+    ...(progress && !/[\r\n]/.test(progress) ? { progress: firstTwoSentences(progress) } : {}),
   };
 }
 
