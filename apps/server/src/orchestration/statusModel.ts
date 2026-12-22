@@ -1,6 +1,7 @@
 import {
   PROJECT_STATUS_SUMMARY_MAX,
   isStatusProgress,
+  isExternalStatusWait,
   PROJECT_STATUS_DETAIL_MAX,
   ProjectStatusId,
   statusKindOf,
@@ -695,12 +696,7 @@ export function validatedChanges(
     )
       continue;
     const body = normalizedReport(reportBody(evidence));
-    if (
-      /^(?:is |are )?(?:awaiting|waiting (?:for|on)) (?:the )?(?:(?:apple|app|app store|external) review|apple|app store approval|the next release|next release)[.!]?$/i.test(
-        scopedReport(row, body),
-      )
-    )
-      continue;
+    if (isExternalStatusWait(scopedReport(row, body))) continue;
     const proposal = proposed.find((p) => p.id === row.id);
     const activity = activityIn(row, body);
     if (body === row.summary) continue;

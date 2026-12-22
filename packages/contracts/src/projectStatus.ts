@@ -265,6 +265,16 @@ export function isStatusProgress(text: string): boolean {
     )
   );
 }
+export function statusDecisionContext(detail: string | undefined, why: string | undefined) {
+  return [detail, why].filter((text): text is string => !!text && isStatusProgress(text)).join(" ");
+}
+
+export function isExternalStatusWait(text: string) {
+  return /^(?:(?:is |are )?(?:awaiting|waiting (?:for|on)|pending) )?(?:the )?(?:(?:apple(?:’s|'s)?|app|app store|external|google play|play store) (?:review|approval)|apple|next release|next deploy)[.!]?$/i.test(
+    text.trim().replace(/\s+/g, " "),
+  );
+}
+
 export function statusDisplayUpdates(
   row: ProjectStatus,
   history: readonly ProjectStatusUpdate[] = [],

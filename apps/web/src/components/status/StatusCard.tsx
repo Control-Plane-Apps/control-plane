@@ -11,6 +11,7 @@ import { create } from "zustand";
 import {
   recommendedAnswerLabel,
   statusDisplayUpdates,
+  statusDecisionContext,
   type AssistantNeedsYouReplyResult,
   type ProjectStatus,
   type ProjectStatusUpdate,
@@ -41,6 +42,11 @@ export interface CardActions {
     row: ProjectStatus,
     answers: ReturnType<typeof selectedAnswers>,
   ) => Promise<AssistantNeedsYouReplyResult>;
+}
+function isStatusShortcut(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key">,
+) {
+  return (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g";
 }
 const bucket = (next: boolean) => (next ? "Next deploy" : "Everything else");
 function Mark({ line }: { line: CardLine }) {
@@ -360,17 +366,15 @@ function Detail({
         ) : (
           <ol className="sc-decisions" aria-label="Decisions">
             {questions.map((q) => {
+              const context = statusDecisionContext(multiple ? undefined : row.detail, q.why);
               const choice = choices[q.openedAt];
               const disabled =
                 !actions.answer || sending.includes(q.openedAt) || confirmed.includes(q.openedAt);
               return (
                 <li key={q.openedAt}>
                   <p>{q.question}</p>
-                  {!multiple && row.detail && <p className="sc-context">{row.detail}</p>}
-                  <p>
-                    {q.recommendation}
-                    {q.why && " " + q.why}
-                  </p>
+                  {context && <p className="sc-context">{context}</p>}
+                  <p>{q.recommendation}</p>
                   <div className="sc-options">
                     {[false, true].map((custom) => {
                       const selected = choice?.custom === custom;
@@ -425,6 +429,7 @@ function Detail({
             disabled={reply.state === "Sending"}
             onChange={(e) => replies.edit(draftKey, e.target.value)}
             onKeyDown={(e) => {
+              if (isStatusShortcut(e)) return;
               e.stopPropagation();
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -516,7 +521,7 @@ export function useStatusCard(
   useEffect(() => {
     if (!available) return;
     const key = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
+      if (isStatusShortcut(e)) {
         e.preventDefault();
         if (!e.repeat)
           setPage((old) => (old?.scope === scope ? undefined : { scope, next: defaultNext }));

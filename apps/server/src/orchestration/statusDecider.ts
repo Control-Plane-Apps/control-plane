@@ -817,7 +817,7 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
         actor: "status-model",
         at: command.createdAt,
         text: command.deployVersion
-          ? `Cleared after ${command.deployVersion} was running on every machine.`
+          ? "Cleared after the release was running on every machine."
           : "Cleared 24 hours after completion.",
       },
     );
@@ -1170,13 +1170,8 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    const {
-      deployVersion: _version,
-      doneAt: _done,
-      userDoneFrom: _from,
-      taskId: _task,
-      ...rest
-    } = status;
+    // Undo restores the action in the same release, including its original target.
+    const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
       state: "needs-you",

@@ -549,6 +549,17 @@ it.each([true, false])(
       expect(reply).toHaveBeenCalledWith(done, "What changed?", expect.any(String));
       expect(input().props.value).toBe("");
       expect(view.root.findByProps({ role: "status" }).children).toEqual(["Sent"]);
+      const key = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "g",
+        metaKey: nextDeploy,
+        ctrlKey: !nextDeploy,
+      });
+      await act(async () => {
+        input().props.onKeyDown(key);
+        if (!key.cancelBubble) window.dispatchEvent(key);
+      });
+      expect(key.defaultPrevented).toBe(true);
+      expect(view.root.findAllByType("section")).toHaveLength(0);
     } finally {
       await act(async () => view?.unmount());
       vi.unstubAllGlobals();
@@ -636,6 +647,33 @@ it("marks only the other list, prioritizes actions and clears live without movin
       ),
     );
     check();
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("hides legacy receipt detail while keeping the decision and its readable context", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  const fixture = (detail: string) => (
+    <Fixture
+      status={{ ...row, questions: [{ ...first, why: "Receipt abcdef123" }], detail }}
+      scope="legacy-decision"
+    />
+  );
+  try {
+    await act(async () => {
+      view = create(fixture("Assignment ID: internal-only"));
+    });
+    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+    const text = () => JSON.stringify(view.toJSON());
+    expect(text()).toContain(first.question);
+    expect(text()).not.toContain("internal-only");
+    expect(text()).not.toContain("abcdef123");
+    await act(async () => view.update(fixture("The notes are ready to publish.")));
+    expect(text()).toContain("The notes are ready to publish.");
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();

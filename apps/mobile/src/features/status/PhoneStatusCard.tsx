@@ -1,6 +1,7 @@
 import {
   recommendedAnswerLabel,
   statusDisplayUpdates,
+  statusDecisionContext,
   type ProjectStatus,
   type ProjectStatusUpdate,
 } from "@cp/contracts";
@@ -149,6 +150,7 @@ function Questions({
         const custom = typeof choice === "object";
         const selected = choice === "recommended";
         const recommended = { ...picks, [id]: "recommended" as const };
+        const context = statusDecisionContext(multi ? undefined : line.status.detail, q.why);
         const font = { fontSize: multi ? 14 : 15, fontWeight: "500" } as const;
         return (
           <View
@@ -161,8 +163,8 @@ function Questions({
             }}
           >
             <Text style={{ ...body, color: c.ink, fontWeight: "600" }}>{q.question}</Text>
-            {!multi && q.why ? (
-              <Text style={{ ...body, color: c.muted, marginTop: 2 }}>{q.why}</Text>
+            {context ? (
+              <Text style={{ ...body, color: c.muted, marginTop: 2 }}>{context}</Text>
             ) : null}
             <Text style={{ ...body, color: c.ink, marginTop: multi ? 0 : 6 }}>
               {q.recommendation}

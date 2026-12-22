@@ -1,3 +1,4 @@
+import { statusDecisionContext } from "@cp/contracts";
 import {
   statusCardHeight,
   statusCardDestination,
@@ -291,3 +292,13 @@ it.each([true, false])(
     expect(dot()).toBeUndefined();
   },
 );
+
+it("keeps readable phone decision context without legacy assignment and receipt details", () => {
+  expect(statusDecisionContext("Assignment ID: old-code", "Receipt abcdef123")).toBe("");
+  expect(statusDecisionContext("The report is ready.", "Receipt abcdef123")).toBe(
+    "The report is ready.",
+  );
+  expect(statusDecisionContext(undefined, "This lets the team publish.")).toBe(
+    "This lets the team publish.",
+  );
+});
