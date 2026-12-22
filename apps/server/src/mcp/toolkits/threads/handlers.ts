@@ -1421,7 +1421,7 @@ const make = Effect.gen(function* () {
       const sent = yield* sendPeer(scope, target, input.message, false, reply);
       return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
     }
-    const { queued } = yield* remote
+    const { queued, dropped } = yield* remote
       .send(record, {
         ...reply.route,
         ...(reply.instruction
@@ -1448,7 +1448,12 @@ const make = Effect.gen(function* () {
         Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
       );
-    return { threadId: ThreadId.make(record.threadId), threadTitle: record.title, queued };
+    return {
+      threadId: ThreadId.make(record.threadId),
+      threadTitle: record.title,
+      queued,
+      ...(dropped ? { dropped } : {}),
+    };
   });
 
   /** Null unless `sender` is the coordinator or an agent of a Project with a live coordinator. */

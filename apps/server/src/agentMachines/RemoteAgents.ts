@@ -147,6 +147,15 @@ const supersede = (current: RemoteAgentRecord, seen: RemoteAgentRecord): RemoteA
   ),
 });
 
+const replaced = (record: RemoteAgentRecord) => {
+  const dropped = record.queuedSends
+    .filter((send) => send.superseded)
+    .map(({ text }) =>
+      (text.startsWith(answerPrefix) ? text.slice(answerPrefix.length) : text).trim(),
+    );
+  return dropped.length ? { dropped } : {};
+};
+
 /**
  * Queues the message that wakes a settled agent ahead of whatever waited through
  * the settle, such as a result that may not reopen it. Only an attempt that may
@@ -508,7 +517,13 @@ export interface RemoteAgentsShape {
       readonly receiptId?: string;
     },
   ) => Effect.Effect<
-    { readonly queued: boolean; readonly duplicate?: boolean; readonly messageId?: string },
+    {
+      readonly queued: boolean;
+      readonly duplicate?: boolean;
+      readonly messageId?: string;
+      /** Text of older waiting messages this one replaced. They never run. */
+      readonly dropped?: ReadonlyArray<string>;
+    },
     RemoteAgentError
   >;
   /** Starts the oldest queued send if the peer thread is idle. Used by the bridge. */
@@ -2844,7 +2859,7 @@ const make = Effect.gen(function* () {
           !saved.value.queuedSends.some((entry) => entry.messageId === messageId)
         )
           return yield* placementChanged();
-        return { queued: true };
+        return { queued: true, ...(wakes ? replaced(saved.value) : {}) };
       }
       yield* startRequest(latest, {
         onDispatch,
@@ -2865,10 +2880,12 @@ const make = Effect.gen(function* () {
         baselineTurnId: view.latestTurn?.turnId ?? null,
         createdAt,
       });
-      if (wakes && latest.queuedSends.length)
-        yield* store
+      if (wakes && latest.queuedSends.length) {
+        const saved = yield* store
           .update(record.threadId, (current) => supersede(current, latest))
           .pipe(Effect.mapError(storeFailed));
+        return { queued: false, ...(Option.isSome(saved) ? replaced(saved.value) : {}) };
+      }
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
 

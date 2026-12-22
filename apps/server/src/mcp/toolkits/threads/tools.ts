@@ -114,6 +114,12 @@ export const ThreadSendResult = Schema.Struct({
   threadTitle: TrimmedNonEmptyString,
   /** The target was busy, so the message waits for its turn to end. */
   queued: Schema.Boolean,
+  dropped: Schema.optionalKey(
+    Schema.Array(Schema.String).annotate({
+      description:
+        "Older messages that were waiting for this agent when it was settled. This message replaced them, so they will not run. Send one again if it still applies.",
+    }),
+  ),
 });
 export type ThreadSendResult = typeof ThreadSendResult.Type;
 

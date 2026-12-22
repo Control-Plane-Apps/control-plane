@@ -1655,7 +1655,10 @@ it.effect("a new message wakes a settled linked manager past an older queued one
       yield* team.finish(coordinator, "plan", "Planned");
       yield* team.human(coordinator, "Go on");
       yield* team.begin(coordinator, "again");
-      expect(yield* send("New task")).toBe("sent");
+      const reply = yield* link.home(
+        team.owner.send({ threadId: team.manager, message: "New task" }),
+      );
+      expect(reply.dropped).toEqual(["Old task"]);
       yield* team.begin(team.manager, "new");
       yield* team.finish(team.manager, "new", "New done");
       yield* team.poll;
@@ -1697,7 +1700,10 @@ for (const state of ["crashed", "stopped", "settled"] as const)
           expect(yield* send("New task")).toContain("was stopped");
           return;
         }
-        expect(yield* send("New task")).toBe("sent");
+        const reply = yield* team.asManager(
+          team.managerTools.send({ threadId: team.worker, message: "New task" }),
+        );
+        expect(reply.dropped).toEqual(state === "settled" ? ["Old task"] : undefined);
         yield* team.poll;
         expect((yield* team.starts(team.worker)) - before).toBe(1);
         yield* team.begin(team.worker, "next");
