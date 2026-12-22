@@ -297,10 +297,13 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   The outstanding request keeps its original result destination. Other follow-ups queue until
   the peer goes idle. For a provider approval or structured input request, the send tool names
   the peer thread where the operator can respond.
-- **Asleep or stopped.** Both leave the session `stopped`. Only a Stop or an interrupt records
-  a request after the latest turn start, so each server derives `sessionStop` from its own events
-  and reports it on the thread shell. A stopped session without it is unknown (servers before
-  0.0.142). Never treat it as asleep. Sends refuse, and results keep their text and wait
+- **Asleep or stopped.** Both leave the session `stopped`, and a provider crash also leaves its
+  turn `interrupted`, so neither state proves a Stop. Only a Stop or an interrupt records
+  a request after the latest turn start, so each server derives `sessionStop` from its own events,
+  including those a Project move restored, and reports it on the thread shell. A session that is
+  down without it is unknown (servers before 0.0.142). Never treat it as asleep. A new message
+  wakes an agent that is asleep, crashed or settled, but one queued before a crash or a settle
+  never does. For a stopped agent sends refuse, and results keep their text and wait
   for the manager to be resumed. A settled manager's results go to the coordinator instead,
   because only a new message from its owner may reopen it. The sender's view can be stale, so the
   server that runs the thread checks again in the start's own transaction (`agentStartBlock`) and

@@ -63,7 +63,8 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
       AND os.status='running' AND os.active_turn_id=${answeringTurn}
       AND answer.pending_message_id=${question} AND answer.state='running'
       AND ((${askingTurn} IS NULL AND ask.state='completed'
-            AND (ws.status IN ('ready','idle') OR ${sessionStopReason(sql, "ws")}='idle')
+            AND (ws.status IN ('ready','idle')
+              OR (ws.status='stopped' AND ${sessionStopReason(sql, "ws")}='idle'))
             AND ws.active_turn_id IS NULL AND ws.last_error IS NULL)
         OR (ask.state='running' AND ws.status='running' AND ws.active_turn_id=${askingTurn}
             AND ask.turn_id=ws.active_turn_id))

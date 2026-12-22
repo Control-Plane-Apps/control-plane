@@ -1,4 +1,10 @@
-import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
+import {
+  crashedTurn,
+  haltDetail,
+  isAsleep,
+  isResting,
+  sessionHalt,
+} from "../orchestration/sessionStop.ts";
 import { instructionBlock } from "../orchestration/coordinatorInstruction.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
@@ -115,6 +121,21 @@ export function isRemotePeerRequestId(messageId: string): boolean {
 /** A finished worker's result waiting for its linked manager. */
 const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
   send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
+
+/**
+ * Marks requests that waited through a settle as out of date. Results still
+ * count, and an attempt that may have arrived needs reconciling instead.
+ */
+const supersede = (current: RemoteAgentRecord, seen: RemoteAgentRecord): RemoteAgentRecord => ({
+  ...current,
+  queuedSends: current.queuedSends.map((send) =>
+    send.baselineTurnId === undefined &&
+    !isQueuedResult(current, send) &&
+    seen.queuedSends.some((old) => old.messageId === send.messageId)
+      ? { ...send, superseded: true as const }
+      : send,
+  ),
+});
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
@@ -2627,6 +2648,8 @@ const make = Effect.gen(function* () {
       const revision = input.revisionOf
         ? { revisionOf: input.revisionOf, revisionPlacement: placementIdentity(latest) }
         : {};
+      const down = view.settledAt ?? crashedTurn(view);
+      const waking = down === null ? {} : { wakes: down };
       const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
       const limits = linkedPeerLimits(requested, shell);
       if (input.peer) {
@@ -2673,6 +2696,7 @@ const make = Effect.gen(function* () {
                 replyTo: input.replyTo ?? input.sender.id,
                 ...(input.replyPath ? { replyPath: input.replyPath } : {}),
                 ...revision,
+                ...waking,
                 sender: input.sender,
                 queuedAt: createdAt,
                 ...(input.replyTo === null ? { noResult: true as const } : {}),
@@ -2743,9 +2767,7 @@ const make = Effect.gen(function* () {
       // During that gap a new manager request still joins behind the head.
       // Nothing queued may wake a settled agent, so its owner's new message goes
       // first and whatever waits follows it.
-      const wakes =
-        view.settledAt !== null &&
-        (input.coordinatorInstruction !== undefined || managed !== undefined || ownerAnswer);
+      const wakes = view.settledAt !== null && !input.peer;
       if (
         (busy ||
           userDecision ||
@@ -2774,9 +2796,10 @@ const make = Effect.gen(function* () {
             onDispatch();
             return {
               ...current,
-              queuedSends: enqueueDecision(current, {
+              queuedSends: enqueueDecision(wakes ? supersede(current, latest) : current, {
                 ...(userDecision ? { decision: userDecision } : {}),
                 ...managed,
+                ...waking,
                 ...(input.assignmentContext ? { assignmentContext: input.assignmentContext } : {}),
                 messageId,
                 text: input.text,
@@ -2816,20 +2839,9 @@ const make = Effect.gen(function* () {
         baselineTurnId: view.latestTurn?.turnId ?? null,
         createdAt,
       });
-      // Requests that waited through the settle are out of date. Results still
-      // count, and an attempt that may have arrived needs reconciling instead.
       if (wakes && latest.queuedSends.length)
         yield* store
-          .update(record.threadId, (current) => ({
-            ...current,
-            queuedSends: current.queuedSends.map((send) =>
-              send.baselineTurnId === undefined &&
-              !isQueuedResult(record, send) &&
-              latest.queuedSends.some((old) => old.messageId === send.messageId)
-                ? { ...send, superseded: true as const }
-                : send,
-            ),
-          }))
+          .update(record.threadId, (current) => supersede(current, latest))
           .pipe(Effect.mapError(storeFailed));
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
@@ -2949,10 +2961,15 @@ const make = Effect.gen(function* () {
         if (reason) return yield* new RemoteAgentError({ detail: reason + " Nothing was sent." });
       });
       if (instruction) yield* recheck;
-      // A queued request waits behind a Stop, and a manager's request or an answer
-      // behind a settle too. Only a new message wakes the agent.
-      if (!isQueuedResult(current, next) && sessionHalt(view)) return;
-      if ((managed || answer) && "settledAt" in view && view.settledAt != null) return;
+      // A queued request waits behind a Stop, a settle or a provider crash. Only a
+      // message sent after that wakes the agent.
+      if (!isQueuedResult(current, next)) {
+        if (sessionHalt(view)) return;
+        const settledAt = "settledAt" in view ? view.settledAt : null;
+        if (settledAt != null && next.wakes !== settledAt) return;
+        const crashed = settledAt == null ? crashedTurn(view) : null;
+        if (crashed && !current.queuedSends.some((send) => send.wakes === crashed)) return;
+      }
       if (next.decision || instruction) {
         if (
           (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||

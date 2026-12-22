@@ -45,7 +45,7 @@ import {
   queueManagerResult,
   sameManager,
 } from "../orchestration/AgentCompletionReactor.ts";
-import { haltDetail, sessionDown } from "../orchestration/sessionStop.ts";
+import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
@@ -1336,7 +1336,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const route = yield* resolveRecipient(record, next.replyTo);
           if (!route) continue;
           const result = next.messageId.startsWith(resultPrefix(record));
-          const halt = result ? sessionDown(thread) : null;
+          const halt = result ? sessionHalt(thread) : null;
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
           // temporary holds, but never let the coordinator skip that creator.

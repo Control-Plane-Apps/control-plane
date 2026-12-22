@@ -1181,6 +1181,7 @@ type Link = Effect.Success<ReturnType<typeof connect>>;
 type Side = "home" | "peer";
 const HELD_STATES = [
   "asleep",
+  "crashed",
   "stopped",
   "slept, then stopped",
   "stopped, then slept",
@@ -1308,6 +1309,10 @@ const makeTeam = Effect.fn("makeTeam")(function* (
   ) {
     if (state === "settled") return yield* settle(thread);
     if (state === "approval") return yield* approval(thread, "approval.requested");
+    if (state === "crashed") {
+      yield* human(thread, "Own work");
+      yield* begin(thread, "own");
+    }
     if (state.endsWith("interrupted, then slept")) {
       yield* human(thread, "Own work");
       yield* begin(thread, "own");
@@ -1417,6 +1422,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     finish,
     human,
     stop,
+    sleep: (thread: ThreadId) => session(thread, "stopped"),
     settle,
     approval,
     enter,
@@ -1459,7 +1465,7 @@ for (const on of [
             yield* team.finish(team.worker, "draft", "Draft corrected");
             yield* team.poll;
             const woke = (yield* team.starts(team.manager)) - before;
-            if (state === "asleep") {
+            if (state === "asleep" || state === "crashed") {
               expect(woke).toBe(1);
               expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
               return;
@@ -1520,7 +1526,7 @@ for (const { from, on } of [
             );
             yield* team.poll;
             const woke = (yield* team.starts(target)) - before;
-            if (state === "asleep" || state === "settled") {
+            if (state === "asleep" || state === "crashed" || state === "settled") {
               expect(told).toBe("sent");
               expect(woke).toBe(1);
             } else {
@@ -1601,6 +1607,48 @@ it.effect("a new message wakes a settled linked manager past an older queued one
     }),
   ),
 );
+
+for (const state of ["crashed", "stopped", "settled"] as const)
+  it.effect(`an old queued message never restarts a ${state} linked worker`, () =>
+    withTeam({ manager: "home", worker: "peer" }, (team, link) =>
+      Effect.gen(function* () {
+        const send = (message: string) =>
+          outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message })));
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        yield* team.begin(team.manager, "review");
+        yield* team.human(team.worker, "Own work");
+        yield* team.begin(team.worker, "own");
+        expect(yield* send("Old task")).toBe("sent");
+        if (state === "stopped") yield* team.stop(team.worker);
+        if (state === "settled") {
+          yield* team.finish(team.worker, "own", "Done");
+          yield* team.settle(team.worker);
+        } else yield* team.sleep(team.worker);
+        const before = yield* team.starts(team.worker);
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.starts(team.worker)).toBe(before);
+        yield* team.finish(team.manager, "review", "Reviewed");
+        yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+        yield* team.begin(team.manager, "again");
+        if (state === "stopped") {
+          expect(yield* send("New task")).toContain("was stopped");
+          return;
+        }
+        expect(yield* send("New task")).toBe("sent");
+        yield* team.poll;
+        expect((yield* team.starts(team.worker)) - before).toBe(1);
+        yield* team.begin(team.worker, "next");
+        yield* team.finish(team.worker, "next", "Next done");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(team.worker, "New task")).toBe(1);
+        // Settling closed the old request. A crash did not.
+        expect(yield* team.received(team.worker, "Old task")).toBe(state === "settled" ? 0 : 1);
+      }),
+    ),
+  );
 
 for (const on of [
   { manager: "peer", worker: "home" },

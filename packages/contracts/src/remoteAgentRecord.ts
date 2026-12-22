@@ -58,6 +58,8 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
   /** The owner's later message replaced this one. It never starts, and its sender is told. */
   superseded: Schema.optionalKey(Schema.Literal(true)),
+  /** The settle time or crashed turn this was sent after. Only such a message may wake the agent. */
+  wakes: Schema.optionalKey(Schema.String),
   /** Recheck the original one-off placement before delivering a held manager request. */
   managedOneOff: Schema.optionalKey(Schema.Boolean),
   managedPeerCreatedAt: Schema.optionalKey(Schema.String),

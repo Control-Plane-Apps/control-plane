@@ -1707,6 +1707,12 @@ it.effect("requires adopted requests and coordinator ownership, and preserves wo
     assert.isEmpty(yield* f.userMessages(f.worker));
     assert.include((yield* f.userMessages(f.manager))[0]!.text, "Manage this follow-up");
     yield* f.beginTurn(f.manager, TurnId.make("working"));
+    yield* f.dispatch({
+      type: "thread.session.stop",
+      commandId: CommandId.make("user-stop"),
+      threadId: f.manager,
+      createdAt: NOW,
+    });
     yield* f.endTurn(f.manager, TurnId.make("working"), "Stopped", "stopped");
     yield* f.send(COORDINATOR, f.manager, "Do not restart").pipe(Effect.flip);
     assert.lengthOf(yield* f.userMessages(f.manager), 1);
@@ -2044,11 +2050,42 @@ const LOCAL_STATES = [
   "turn interrupted, then slept",
   // No turn is running, but the approval is still open.
   "idle with an approval",
+  // Its provider went down during a turn. No one asked it to stop.
+  "crashed",
+  "turn aborted",
+  // Its Project moved to this machine.
+  "moved asleep",
+  "moved stopped",
 ] as const;
+type LocalState = (typeof LOCAL_STATES)[number];
+const wasStopped = (state: LocalState) => state.endsWith("stopped") || state.includes(", then ");
+const isWakeable = (state: LocalState) =>
+  ["awake", "asleep", "crashed", "turn aborted", "moved asleep"].includes(state);
+
+/** Rewrites a thread's history the way a Project move stores it. */
+const moveProject = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE orchestration_events SET
+        payload_json=json_object('event', json_object('type', event_type,
+          'commandId', command_id, 'payload', json(payload_json))),
+        event_type='thread.history-restored', command_id='restore:' || event_id
+      WHERE aggregate_kind='thread' AND stream_id=${threadId}
+        AND event_type<>'thread.history-restored'`;
+  });
+
+/** Ends a running turn the way each provider failure does. */
+const crash = (f: Fixture, threadId: ThreadId, how: "stopped" | "interrupted" = "stopped") =>
+  f.endTurn(threadId, TurnId.make("busy"), "", how);
 
 /** Puts a thread that already finished one request into a delivery state. */
-const enterState = (f: Fixture, threadId: ThreadId, state: (typeof LOCAL_STATES)[number]) =>
+const enterState = (f: Fixture, threadId: ThreadId, state: LocalState) =>
   Effect.gen(function* () {
+    if (state === "crashed" || state === "turn aborted") {
+      yield* f.startTurn(threadId, MessageId.make("own-work"));
+      yield* f.beginTurn(threadId, TurnId.make("busy"));
+      yield* crash(f, threadId, state === "crashed" ? "stopped" : "interrupted");
+    }
     const interrupted = state.endsWith("interrupted, then slept");
     if (interrupted) {
       yield* f.startTurn(threadId, MessageId.make("own-work"));
@@ -2087,7 +2124,7 @@ const enterState = (f: Fixture, threadId: ThreadId, state: (typeof LOCAL_STATES)
         commandId: CommandId.make("settle:" + threadId),
         threadId,
       });
-    if (state === "stopped" || state === "settled")
+    if (state === "stopped" || state === "settled" || state === "moved stopped")
       yield* f.dispatch({
         type: "thread.session.stop",
         commandId: CommandId.make(
@@ -2096,8 +2133,9 @@ const enterState = (f: Fixture, threadId: ThreadId, state: (typeof LOCAL_STATES)
         threadId,
         createdAt: NOW,
       });
-    if (state === "asleep" || state === "stopped" || state === "settled")
+    if (state.endsWith("asleep") || state.endsWith("stopped") || state === "settled")
       yield* sleepThread(f, threadId);
+    if (state.startsWith("moved")) yield* moveProject(threadId);
   });
 
 it.effect("tells a sleeping session from a Stop by its recorded events", () =>
@@ -2121,13 +2159,20 @@ it.effect("tells a sleeping session from a Stop by its recorded events", () =>
     yield* sleepThread(f, f.worker);
     assert.isUndefined(yield* reason(f.worker));
     yield* f.startTurn(f.worker, MessageId.make("first"));
-    yield* f.finishTurn(f.worker, TurnId.make("first"), "Done");
+    yield* f.beginTurn(f.worker, TurnId.make("first"));
     assert.isUndefined(yield* reason(f.worker));
+    yield* f.endTurn(f.worker, TurnId.make("first"), "Done");
+    assert.equal(yield* reason(f.worker), "idle");
     yield* sleepThread(f, f.worker);
     assert.equal(yield* reason(f.worker), "idle");
     yield* stop("session-stop-for-settle:one");
     assert.equal(yield* reason(f.worker), "idle");
+    // A Project move keeps every answer, and later events here still count.
+    yield* moveProject(f.worker);
+    assert.equal(yield* reason(f.worker), "idle");
     yield* stop("user-stop");
+    assert.equal(yield* reason(f.worker), "requested");
+    yield* moveProject(f.worker);
     assert.equal(yield* reason(f.worker), "requested");
     // Only a newer turn clears a Stop.
     yield* f.startTurn(f.worker, MessageId.make("second"));
@@ -2243,7 +2288,7 @@ for (const from of ["coordinator", "manager"] as const)
         const before = (yield* f.userMessages(target)).length;
         const sent = yield* Effect.result(f.send(sender, target, "Next task"));
         const added = (yield* f.userMessages(target)).length - before;
-        const stopped = state === "stopped" || state.includes(", then ");
+        const stopped = wasStopped(state);
         const approval = state === "approval" || state === "idle with an approval";
         const refused = stopped || (approval && from === "coordinator");
         if (refused) {
@@ -2294,8 +2339,8 @@ for (const state of LOCAL_STATES)
       );
       const wakes = (yield* f.pending(f.manager)).length;
       // An automatic result never reopens a stopped or settled manager.
-      assert.equal(wakes, state === "awake" || state === "asleep" ? 1 : 0);
-      if (state === "awake" || state === "asleep") assert.lengthOf(results, 1);
+      assert.equal(wakes, isWakeable(state) ? 1 : 0);
+      if (isWakeable(state)) assert.lengthOf(results, 1);
       if (state === "settled") {
         assert.isNotNull(shell.settledAt);
         const reports = yield* f.userMessages(COORDINATOR);
@@ -2312,7 +2357,7 @@ for (const state of LOCAL_STATES)
         assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
         return;
       }
-      if (state !== "stopped" && !state.includes(", then ")) return;
+      if (!wasStopped(state)) return;
       // The text waits in the manager's own thread until its owner resumes it.
       assert.lengthOf(results, 1);
       yield* f.startTurn(f.manager, MessageId.make("resume"));
@@ -2478,6 +2523,74 @@ it.effect("a result does not start between a manager's Stop and its session goin
     assert.isEmpty(yield* f.pending(f.manager));
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
+
+it.effect("a result queued for a busy manager waits when the user then stops it", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.startTurn(f.manager, MessageId.make("own-work"));
+    yield* f.beginTurn(f.manager, TurnId.make("busy"));
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    yield* f.drain;
+    const results = (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished"));
+    assert.lengthOf(results, 1);
+    yield* f.dispatch({
+      type: "thread.session.stop",
+      commandId: CommandId.make("user-stop"),
+      threadId: f.manager,
+      createdAt: NOW,
+    });
+    yield* crash(f, f.manager);
+    yield* f.drain;
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+    yield* f.startTurn(f.manager, MessageId.make("resume"));
+    yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+    yield* f.drain;
+    yield* f.drain;
+    assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
+    yield* f.finishTurn(f.manager, TurnId.make("read"), "Read it");
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const from of ["coordinator", "manager"] as const)
+  it.effect(`an old queued message never restarts a crashed agent by itself (${from})`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const target = from === "coordinator" ? f.manager : f.worker;
+      const sender = from === "coordinator" ? COORDINATOR : f.manager;
+      if (from === "coordinator") yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+      else yield* f.parent("parent");
+      yield* f.beginTurn(sender, TurnId.make("assign"));
+      yield* f.startTurn(target, MessageId.make("own-work"));
+      yield* f.beginTurn(target, TurnId.make("busy"));
+      yield* f.send(sender, target, "Old task");
+      yield* crash(f, target);
+      yield* f.drain;
+      yield* f.drain;
+      assert.isEmpty(yield* f.pending(target));
+      // The owner's new message wakes it, and the old one follows.
+      yield* f.send(sender, target, "New task");
+      const text = Effect.gen(function* () {
+        const [id] = yield* f.pending(target);
+        return (yield* f.userMessages(target)).find((message) => message.id === id)?.text ?? "";
+      });
+      assert.include(yield* text, "New task");
+      yield* f.finishTurn(target, TurnId.make("new"), "New done");
+      yield* f.drain;
+      yield* f.drain;
+      assert.include(yield* text, "Old task");
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
 
 it.effect("a queued instruction never reopens an agent settled after it was sent", () =>
   Effect.gen(function* () {

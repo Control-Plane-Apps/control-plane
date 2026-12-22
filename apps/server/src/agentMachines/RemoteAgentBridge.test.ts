@@ -2523,18 +2523,8 @@ describe("RemoteAgentBridge routing", () => {
             expect(saved.queuedSends).toEqual(scenario === "ordinary follow-up" ? [followUp] : []);
             yield* bridge.pollOnce;
             expect(h.pushes()).toHaveLength(1);
-            if (scenario === "ordinary follow-up") {
-              expect(h.peer.commands).toMatchObject([
-                {
-                  type: "thread.turn.start",
-                  commandId: followUp.messageId,
-                  message: { text: followUp.text },
-                },
-              ]);
-              expect(
-                Option.getOrThrow(yield* store.get(manager.threadId)).inFlight?.messageId,
-              ).toBe(followUp.messageId);
-            } else expect(h.peer.commands).toEqual([]);
+            // The old follow-up stays queued. Only a new message reopens the manager.
+            expect(h.peer.commands).toEqual([]);
           }),
         );
       }),
@@ -3558,7 +3548,7 @@ describe("RemoteAgentBridge machine health", () => {
     }),
   );
 
-  it.effect("clears a hold on a settled idle thread and wakes it with its queue once", () =>
+  it.effect("clears a hold on a settled idle thread without reopening it for its old queue", () =>
     Effect.gen(function* () {
       const h = harness();
       yield* h.run(
@@ -3584,11 +3574,11 @@ describe("RemoteAgentBridge machine health", () => {
           expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
             waitId: null,
             lastResumedWaitId: waitId,
-            queuedSends: [],
+            queuedSends: [{ messageId: "queued" }],
           });
         }),
       );
-      expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.turn.start"]);
+      expect(h.peer.commands).toEqual([]);
     }),
   );
 

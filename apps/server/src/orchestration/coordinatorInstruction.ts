@@ -33,7 +33,8 @@ export const instructionBlock = Effect.fnUntraced(function* (
      THEN 'Agent ownership changed.'
    -- Only a new message may reopen a settled agent, never one that waited.
    WHEN w.settled_at IS NOT NULL AND ${queued ? 1 : 0}=1 THEN 'The agent was settled after this message was queued. Send it again to wake the agent.'
-   WHEN ws.status='interrupted' OR (ws.status='stopped' AND ${sessionStopReason(sql, "ws")} IS NOT 'idle')
+   WHEN ${sessionStopReason(sql, "ws")}='requested'
+     OR (ws.status IN ('stopped','interrupted') AND ${sessionStopReason(sql, "ws")} IS NOT 'idle')
      THEN 'The agent was stopped. Ask the user to open it and send it a message to restart it.'
    WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 THEN 'Agent awaits approval or user input.'
  END AS reason
