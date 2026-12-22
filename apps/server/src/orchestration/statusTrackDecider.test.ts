@@ -133,6 +133,27 @@ it.effect("adds a fact without changing any kind of line, whatever its revision"
   }),
 );
 
+it.effect("refuses a shipped or closed line, and takes one back on the board", () =>
+  Effect.gen(function* () {
+    const done = { ...line, kind: "done", state: "done" } as const;
+    for (const as of ["shipped", "closed"] as const) {
+      const closed: ProjectStatus = {
+        ...done,
+        dismissedAt: before,
+        closed: { at: before, as, by: "coordinator" },
+      };
+      for (const track of [fact, link])
+        expect(yield* refusal(model([closed]), command(track, before))).toContain("closed");
+    }
+    const reopened: ProjectStatus = { ...line, summary: "Back on the board" };
+    expect((yield* run(model([reopened]), command(fact))).status).toEqual(reopened);
+    expect((yield* run(model([reopened]), command(link))).status.agents).toEqual([agent(1)]);
+    // Reopened as finished work: still history only.
+    expect((yield* run(model([done]), command(fact))).status).toEqual(done);
+    expect(yield* refusal(model([done]), command(link))).toContain("done");
+  }),
+);
+
 it.effect("refuses text the board would hide", () =>
   Effect.gen(function* () {
     for (const text of ["PR #12 is merged.", "Version 2.0.1 is out.", "One. Two. Three."])

@@ -2140,9 +2140,11 @@ describe("Status writes in turns the server starts", () => {
       yield* f.refusedWith(f.set("plan", {}, false, before.updatedAt), "user marked this row done");
       yield* f.refusedWith(f.finish("plan", "remove"), "The user marked this row done");
       assert.deepStrictEqual(yield* f.row, before);
-      // It can still leave the board once it ships.
-      yield* f.finish("plan", "done", { close: "shipped" });
-      assert.strictEqual((yield* f.row).closed?.as, "shipped");
+      // Closing it would take away the user's Undo.
+      yield* f.refusedWith(
+        f.finish("plan", "done", { close: "shipped" }),
+        "The user marked this row done",
+      );
     }),
   );
 
@@ -2191,6 +2193,78 @@ describe("Status writes in turns the server starts", () => {
         WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
       yield* other(removal!.id, "{}");
       yield* f.refusedWith(f.set("gone"), "was removed after the message");
+    }),
+  );
+
+  test(
+    "holds closing and reopening to the same checks as other lines",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan", { agents: [REPORTER] }));
+      const close = (as: "shipped" | "reopen", revision?: string) =>
+        f.finish("plan", "done", { close: as, ...(revision ? { revision } : {}) });
+      yield* f.finish("plan", "done");
+      yield* f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+        assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+        accepted,receipt_state,receipt_revision,scope_version)
+        VALUES ('open',${PROJECT},${REPORTER},${COORDINATOR},'open','open','open','open','x','[]',1,
+        1,'accepted',1,1)`;
+      yield* f.refusedWith(close("shipped"), "assignment that is not verified");
+      yield* f.sql`UPDATE manager_phases SET receipt_state='verified'`;
+      yield* close("shipped");
+      yield* close("reopen");
+      // A release that closed the row meanwhile is a newer change, whoever sent it.
+      const stale = (yield* f.row).updatedAt;
+      yield* f.dispatch({
+        type: "project.status.close",
+        commandId: CommandId.make("status-model:release"),
+        projectId: PROJECT,
+        statusId: "plan",
+        updatedAt: stale,
+        as: "shipped",
+        text: "Shipped.",
+        createdAt: NOW,
+      });
+      yield* f.refusedWith(close("reopen"), "changed after the message");
+      yield* f.refusedWith(f.set("plan"), "changed after the message");
+      yield* f.refusedWith(close("reopen", stale), "since you read");
+      // Having read it, the coordinator can undo a wrong release close.
+      yield* close("reopen", (yield* f.row).updatedAt);
+      assert.isUndefined((yield* f.row).closed);
+      yield* close("shipped", (yield* f.row).updatedAt);
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("interrupt-close"),
+        threadId: COORDINATOR,
+        turnId: TURN,
+        createdAt: NOW,
+      });
+      yield* f.refusedWith(close("reopen", (yield* f.row).updatedAt), "This turn was stopped");
+    }),
+  );
+
+  test(
+    "checks a close in a handoff turn like any other line",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      const row = (change: { readonly close?: "shipped" }) =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("handoff-close")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change: { kind: "upsert", id: "plan", statusKind: "done", state: "done", ...change },
+          createdAt: NOW,
+        });
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.beginTurn(COORDINATOR, T("user-turn"));
+      yield* row({});
+      yield* f.endTurn(COORDINATOR, T("user-turn"), "Finished");
+      yield* f.begin;
+      // The row was finished after the notice was written.
+      assert.include(
+        String(yield* Effect.flip(row({ close: "shipped" }))),
+        "changed after the message",
+      );
     }),
   );
 

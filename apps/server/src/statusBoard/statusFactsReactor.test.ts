@@ -157,9 +157,6 @@ test(
     );
     said.unshift("The pull request's checks are passing again.", "The pull request is approved.");
     expect((yield* history).toSorted()).toEqual(said.toSorted());
-    // This server's own agents are compared with what it stored.
-    yield* next.change(null, synced(later, { state: "merged" }), { baseline: true });
-    expect(yield* history).toHaveLength(said.length);
 
     // A merge is final, whatever the other machine's clock says.
     yield* next.change(null, synced(T0, { state: "merged" }), linked);
@@ -168,6 +165,31 @@ test(
     // Another agent read it before the merge. That is not a reopening.
     yield* next.change(null, synced(T0), linked);
     expect(yield* history).toHaveLength(said.length + 1);
+  }),
+);
+
+test(
+  "records a local merge that was stored just before a restart, once",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const old = "2026-12-01T00:00:00.000Z";
+    const run = yield* server();
+    yield* run.change(null, link());
+    expect(yield* history).toEqual(["A pull request is open."]);
+    yield* run.stop;
+    // Stored, but the server stopped before the line said so.
+    const stored = link({ state: "merged" }, "acme/app", old);
+    yield* linkLocally(stored);
+    yield* linkLocally(link({ state: "merged" }, "acme/other", old));
+    const at = "2026-12-22T00:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(at));
+    const next = yield* server();
+    yield* next.change(null, stored, { baseline: true, at });
+    yield* next.change(null, stored, { baseline: true, at });
+    // The line never mentioned this one, so it is old and stays silent.
+    yield* next.change(null, link({ state: "merged" }, "acme/other", old), { baseline: true, at });
+    // History only reaches back a few days, so the opening is no longer in it.
+    expect(yield* history).toEqual(["The pull request is merged."]);
   }),
 );
 
