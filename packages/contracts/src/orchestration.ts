@@ -37,6 +37,7 @@ import {
   ProjectStatus,
   StatusResponse,
   ProjectStatusChange,
+  ProjectStatusTrack,
   ProjectStatusUpdate,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
@@ -2327,6 +2328,22 @@ const ProjectStatusSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * The app's own write to a Status line: a fact it observed, or routine upkeep.
+ * Server only, so no client, tool or linked machine can send it. `fact` adds
+ * history and never changes the line, so it is not refused for a changed
+ * `expectedRevision`. `link` and `move` are. `add` expects null.
+ */
+const ProjectStatusTrackCommand = Schema.Struct({
+  type: Schema.Literal("project.status.track"),
+  commandId: CommandId,
+  projectId: ProjectId,
+  statusId: ProjectStatusId,
+  createdAt: IsoDateTime,
+  expectedRevision: Schema.NullOr(IsoDateTime),
+  track: ProjectStatusTrack,
+});
+
 /** A version-checked user action on a Status row. Server only. */
 const ProjectStatusActionCommand = Schema.Struct({
   type: Schema.Literal("project.status.action"),
@@ -2546,6 +2563,7 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskAgentHandoffCommand,
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
+  ProjectStatusTrackCommand,
   ProjectStatusExpireCommand,
   ProjectStatusDeadlineCommand,
   ProjectStatusActionCommand,

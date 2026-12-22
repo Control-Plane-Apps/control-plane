@@ -205,6 +205,13 @@ export const ProjectStatus = Schema.Struct({
   deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   /** The coordinator chose `deployVersion`, so late work never moves it. */
   deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
+  /** The target the app removed when it moved this line out of Next deploy. Moving it back restores it. */
+  removedDeploy: Schema.optionalKey(
+    Schema.Struct({
+      version: TrimmedNonEmptyString,
+      explicit: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -417,6 +424,26 @@ export const ProjectStatusChange = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("remove"), id: ProjectStatusId }),
 ]);
 export type ProjectStatusChange = typeof ProjectStatusChange.Type;
+
+/** One write by the app itself, for `project.status.track`. */
+export const ProjectStatusTrack = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("fact"), text: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("link"), agents: Schema.Array(ThreadId) }),
+  Schema.Struct({
+    kind: Schema.Literal("add"),
+    title: TrimmedNonEmptyString,
+    summary: TrimmedNonEmptyString,
+    nextDeploy: Schema.Boolean,
+    agents: Schema.Array(ThreadId),
+    reason: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("move"),
+    nextDeploy: Schema.Boolean,
+    reason: TrimmedNonEmptyString,
+  }),
+]);
+export type ProjectStatusTrack = typeof ProjectStatusTrack.Type;
 
 export function isStatusMessageId(id: string): boolean {
   return id.startsWith(STATUS_MESSAGE_PREFIX);

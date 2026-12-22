@@ -107,6 +107,7 @@ import { currentHandoffs } from "../handoffRecovery.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
+import { statusTrackAgents } from "../statusTrackDecider.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
@@ -195,6 +196,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
     case "project.schedule.record":
     case "project.schedule.agent-change":
     case "project.status.set":
+    case "project.status.track":
     case "project.status.deadline":
     case "project.status.automate":
     case "project.status.action":
@@ -668,6 +670,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             : Option.none();
         const statusCommand =
           envelope.command.type === "project.status.set" ? envelope.command : null;
+        const trackCommand =
+          envelope.command.type === "project.status.track" ? envelope.command : null;
+        const linkedAgents = trackCommand
+          ? statusTrackAgents(trackCommand)
+          : statusCommand?.change.kind === "upsert"
+            ? (statusCommand.change.agents ?? [])
+            : [];
+        const agentBoard = trackCommand ?? statusCommand;
         const statusGuard = statusCommand
           ? yield* permitsResultStatusWrite(
               sql,
@@ -727,20 +737,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           commandReadModelStore.getThread(probe.threadId)?.pinnedAt != null &&
           (yield* remoteManagerCreation(sql, probe.threadId)) !== null;
         const verifiedPlacements =
-          statusCommand?.change.kind === "upsert" && statusCommand.change.agents?.length
+          agentBoard && linkedAgents.length
             ? yield* statusOwnership(
                 [
                   {
-                    projectId: statusCommand.projectId,
-                    assistant: commandReadModelStore.getProject(statusCommand.projectId)?.assistant,
+                    projectId: agentBoard.projectId,
+                    assistant: commandReadModelStore.getProject(agentBoard.projectId)?.assistant,
                   },
                 ],
-                statusCommand.change.agents,
+                linkedAgents,
               ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationCommandInvariantError({
-                      commandType: "project.status.set",
+                      commandType: agentBoard.type,
                       detail: "Could not verify the linked agent placement.",
                       cause,
                     }),
@@ -1568,38 +1578,41 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   ? undefined
                   : yield* statusGuard.pipe(Effect.orElseSucceed(() => false as const));
               if (verifiedAssignment === false) return yield* staleStatus(true);
-              if (verifiedPlacements && statusCommand) {
+              if (verifiedPlacements && agentBoard) {
                 const linked = verifiedPlacements.filter(
                   (row) => row.statusOwnerId && row.creatorPlacement,
                 );
                 if (linked.length) {
                   const changed = new OrchestrationCommandInvariantError({
-                    commandType: statusCommand.type,
+                    commandType: agentBoard.type,
                     detail: "The Status caller or linked placement changed before dispatch.",
                   });
-                  if (!statusCommand.actorThreadId) return yield* changed;
-                  const actor = commandReadModelStore.getThread(statusCommand.actorThreadId);
-                  if (statusCommand.remoteActor) {
-                    const collision = yield* sql`SELECT 1 FROM projection_threads
-                      WHERE thread_id = ${statusCommand.actorThreadId}`;
-                    if (collision.length) return yield* changed;
-                  } else {
-                    const assistant =
-                      actor !== undefined
-                        ? commandReadModelStore.getProject(actor.projectId)?.assistant
-                        : undefined;
-                    if (!actor || !assistant) return yield* changed;
-                    const current = yield* sql`
-                      SELECT 1 FROM projection_threads t
-                      JOIN projection_projects p ON p.project_id = t.project_id
-                      WHERE t.thread_id = ${actor.id} AND t.created_at = ${actor.createdAt}
-                        AND t.project_id = ${actor.projectId} AND t.pinned_at IS ${actor.pinnedAt ?? null}
-                        AND t.deleted_at IS NULL AND t.settled_at IS NULL AND t.archived_at IS NULL
-                        AND p.deleted_at IS NULL AND json_extract(p.assistant_json, '$.archivedAt') IS NULL
-                        AND json_extract(p.assistant_json, '$.retiredAt') IS NULL
-                        AND json_extract(p.assistant_json, '$.scope') IS ${assistant.scope ?? null}
-                        AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${assistant.coordinatorThreadId}`;
-                    if (current.length !== 1) return yield* changed;
+                  // The app writes without a caller, so only the placements can change.
+                  if (statusCommand) {
+                    if (!statusCommand.actorThreadId) return yield* changed;
+                    const actor = commandReadModelStore.getThread(statusCommand.actorThreadId);
+                    if (statusCommand.remoteActor) {
+                      const collision = yield* sql`SELECT 1 FROM projection_threads
+                        WHERE thread_id = ${statusCommand.actorThreadId}`;
+                      if (collision.length) return yield* changed;
+                    } else {
+                      const assistant =
+                        actor !== undefined
+                          ? commandReadModelStore.getProject(actor.projectId)?.assistant
+                          : undefined;
+                      if (!actor || !assistant) return yield* changed;
+                      const current = yield* sql`
+                        SELECT 1 FROM projection_threads t
+                        JOIN projection_projects p ON p.project_id = t.project_id
+                        WHERE t.thread_id = ${actor.id} AND t.created_at = ${actor.createdAt}
+                          AND t.project_id = ${actor.projectId} AND t.pinned_at IS ${actor.pinnedAt ?? null}
+                          AND t.deleted_at IS NULL AND t.settled_at IS NULL AND t.archived_at IS NULL
+                          AND p.deleted_at IS NULL AND json_extract(p.assistant_json, '$.archivedAt') IS NULL
+                          AND json_extract(p.assistant_json, '$.retiredAt') IS NULL
+                          AND json_extract(p.assistant_json, '$.scope') IS ${assistant.scope ?? null}
+                          AND json_extract(p.assistant_json, '$.coordinatorThreadId') = ${assistant.coordinatorThreadId}`;
+                      if (current.length !== 1) return yield* changed;
+                    }
                   }
                   const records = yield* statusPlacements.pipe(Effect.mapError(() => changed));
                   for (const child of linked) {
