@@ -188,7 +188,8 @@ const connect = Effect.fn("connect")(function* (
   const dispatched: string[] = [];
   const refusals: PeerError[] = [];
   // Runs once on the peer, after the home's checks and before the peer admits the next turn.
-  const race: { next?: Effect.Effect<void> } = {};
+  // With `loseReply`, the peer admits that turn and its answer never comes back.
+  const race: { next?: Effect.Effect<void, PeerError>; loseReply?: boolean } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
   const silent: { read?: "manager" | "worker" | "history" | "home" | "answer"; shells: number } = {
     shells: 0,
@@ -205,7 +206,7 @@ const connect = Effect.fn("connect")(function* (
           ? Effect.fail(timeout)
           : peerQuery.getShellSnapshot().pipe(Effect.orDie),
       ),
-    thread: (_machine, threadId, turnLimit) =>
+    thread: (_machine, threadId, turnLimit, beforeCursor) =>
       Effect.suspend(() =>
         silent.read === "history"
           ? Effect.fail(timeout)
@@ -213,6 +214,7 @@ const connect = Effect.fn("connect")(function* (
               .getThreadDetailSnapshot(ThreadId.make(threadId), {
                 turnLimit: turnLimit ?? 16,
                 agentTurns: true,
+                ...(beforeCursor ? { beforeCursor } : {}),
               })
               .pipe(Effect.orDie),
       ),
@@ -277,6 +279,12 @@ const connect = Effect.fn("connect")(function* (
           ),
           Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
         );
+        if (race.loseReply && command.type === "thread.turn.start") {
+          race.loseReply = false;
+          // Nothing else gets through until the test brings the link back.
+          silent.read = "manager";
+          return yield* timeout;
+        }
       }),
   };
   const remote = yield* Layer.build(
@@ -1447,14 +1455,12 @@ const makeTeam = Effect.fn("makeTeam")(function* (
         );
       return rows.length;
     });
-  const noticesIn = (thread: ThreadId) =>
+  const noticesIn = (thread: ThreadId, kind = "agent-send.dropped") =>
     homeQuery
       .getThreadDetailSnapshot(thread)
       .pipe(
         Effect.map((detail) =>
-          Option.getOrThrow(detail).thread.activities.filter(
-            (activity) => activity.kind === "agent-send.dropped",
-          ),
+          Option.getOrThrow(detail).thread.activities.filter((activity) => activity.kind === kind),
         ),
       );
   const notices = noticesIn(coordinator);
@@ -1905,6 +1911,82 @@ for (const on of [
         ),
     );
 }
+
+for (const worker of ["home", "peer"] as const)
+  for (const by of ["user", "cp_agent_stop", "cp_agent_stop with archive"] as const)
+    for (const arrived of [true, false])
+      it.effect(
+        `a result with a lost reply reaches one reader when its manager is stopped (${worker} worker, ${by}, arrived: ${arrived})`,
+        () =>
+          withTeam({ manager: "peer", worker }, (team, link) =>
+            Effect.gen(function* () {
+              yield* team.poll;
+              yield* team.human(team.manager, "Own work");
+              yield* team.begin(team.manager, "own");
+              yield* team.finish(team.worker, "draft", "Draft corrected");
+              yield* team.poll;
+              yield* team.finish(team.manager, "own", "Done");
+              if (arrived) link.race.loseReply = true;
+              else
+                link.race.next = Effect.sync(() => {
+                  link.silent.read = "manager";
+                }).pipe(
+                  Effect.andThen(
+                    new PeerError({ kind: "timeout", detail: "The connection dropped." }),
+                  ),
+                );
+              yield* team.poll;
+              expect(link.silent.read).toBe("manager");
+              expect(yield* team.received(team.manager, "Draft corrected")).toBe(arrived ? 1 : 0);
+              if (arrived && worker === "peer") yield* team.begin(team.manager, "review");
+              // An archived history cannot be read, so that stop checks first.
+              const archive = by.endsWith("archive");
+              if (archive) delete link.silent.read;
+              else link.silent.read = "history";
+              if (by === "user") yield* team.stop(team.manager);
+              else yield* link.home(team.owner.stop(team.manager, archive));
+              yield* team.sleep(team.manager);
+              yield* team.poll;
+              yield* team.poll;
+              if (!archive) {
+                // Nobody guesses while the manager's history cannot be read.
+                expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+                expect(yield* team.noticesIn(coordinator, "agent-send.waiting")).toHaveLength(1);
+              }
+              delete link.silent.read;
+              yield* TestClock.adjust("2 minutes");
+              yield* team.poll;
+              yield* team.poll;
+              expect(yield* team.received(coordinator, "Draft corrected")).toBe(arrived ? 0 : 1);
+              const store = yield* RemoteAgentStore;
+              expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toEqual([]);
+            }),
+          ),
+      );
+
+it.effect("a result nobody can confirm reaches the coordinator once and says so", () =>
+  withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      yield* team.poll;
+      yield* team.human(team.manager, "Own work");
+      yield* team.begin(team.manager, "own");
+      yield* team.finish(team.worker, "draft", "Draft corrected");
+      yield* team.poll;
+      yield* team.finish(team.manager, "own", "Done");
+      link.race.loseReply = true;
+      yield* team.poll;
+      // Unreadable until it is archived, and an archived thread stays that way.
+      link.silent.read = "history";
+      yield* link.home(team.owner.stop(team.manager, true));
+      delete link.silent.read;
+      yield* TestClock.adjust("2 minutes");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(coordinator, "it may already have acted on it")).toBe(1);
+      expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
+    }),
+  ),
+);
 
 for (const on of [
   { manager: "home", worker: "peer" },

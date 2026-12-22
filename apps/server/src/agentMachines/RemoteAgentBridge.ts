@@ -63,6 +63,7 @@ import { forkParked } from "../serverActivation.ts";
 import { linkedQuestions as readLinkedQuestions } from "./linkedQuestions.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { PeerError } from "./AgentMachineClient.ts";
+import { findAttempt } from "./attemptedResult.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "./RemoteAgents.ts";
@@ -1127,11 +1128,47 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       : null;
   });
 
+  const attemptChecks = new Map<string, number>();
+
+  const reportUnconfirmed = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    send: RemoteAgentQueuedSend,
+    sender: NonNullable<RemoteAgentQueuedSend["sender"]>,
+    coordinator: ThreadId,
+  ) {
+    const id = `cp-result-waiting:${send.messageId}`;
+    const createdAt = yield* nowIso;
+    const worker = sender.title.trim() || "An agent";
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      commandId: CommandId.make(id),
+      threadId: coordinator,
+      activity: {
+        id: EventId.make(id),
+        tone: "error",
+        kind: "agent-send.waiting",
+        summary: `Result waiting: ${worker} finished while ${record.title} was being closed`,
+        payload: {
+          detail: `${record.machineLabel} cannot be reached to confirm whether "${record.title}" already has this result. It will come here if it does not. To read it now, use cp_agent_read with ${sender.id}.`,
+          agentThreadId: sender.id,
+          messageId: send.messageId,
+        },
+        turnId: null,
+        createdAt,
+      },
+      createdAt,
+    });
+  });
+
   /**
    * Sends each result marked for handover to the coordinator, then drops it
    * from the queue. The push id is fixed, so repeating this after a restart
    * delivers nothing twice. Works from the home record alone, so a manager that
    * is closed or on an unreachable machine still hands over. Returns the record.
+   *
+   * A result whose reply was lost may already be with the manager, so its
+   * machine is asked first. Until it answers, the result waits and the
+   * coordinator is told once. A dismissed manager is not waited for.
    */
   const handOverQueued = Effect.fn("RemoteAgentBridge.handOverQueued")(function* (
     threadId: string,
@@ -1143,6 +1180,29 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     for (const send of record.queuedSends) {
       const sender = send.sender;
       if (!send.handover || !sender) continue;
+      let unsure = false;
+      if (send.baselineTurnId !== undefined) {
+        const now = yield* nowMs;
+        if (now < (attemptChecks.get(send.messageId) ?? 0)) continue;
+        const found = yield* findAttempt(machines, record, send).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (found === null && record.state !== "lost") {
+          // An unreachable machine must not slow down every poll.
+          attemptChecks.set(send.messageId, now + 30_000);
+          yield* reportUnconfirmed(record, send, sender, target.id);
+          continue;
+        }
+        attemptChecks.delete(send.messageId);
+        if (found === "arrived") {
+          yield* store.update(threadId, (latest) => ({
+            ...latest,
+            queuedSends: latest.queuedSends.filter((item) => item.messageId !== send.messageId),
+          }));
+          continue;
+        }
+        unsure = found !== "absent";
+      }
       const id = agentPushId(sender.id, send.messageId);
       // A worker that became the coordinator has no one to report to.
       if (sender.id !== target.id)
@@ -1152,7 +1212,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           threadId: target.id,
           message: {
             messageId: MessageId.make(id),
-            text: `${send.text}\n\n${blockedHandoff(record.threadId, send.handover)}`,
+            text: `${send.text}\n\n${blockedHandoff(record.threadId, send.handover, unsure)}`,
             attachments: [],
             source: {
               kind: "agent",
