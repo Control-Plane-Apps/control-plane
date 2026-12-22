@@ -136,10 +136,12 @@ test(
     yield* shipLine();
     const sinks = new Set<StatusProgressSink>();
     const run = yield* server(sinks);
-    const progress = yield* makeLinkedProgress.pipe(
+    const progress = yield* makeLinkedProgress(() => Effect.succeed([])).pipe(
       Effect.provideService(StatusProgressSinks, sinks),
       Effect.provideService(RemoteAgentStore, yield* makeMemoryRemoteAgentStore),
     );
+    // The first look after a start is a baseline.
+    yield* progress.drain;
     const key = { host: "github.com", repository: "acme/app", number: 7 };
     yield* engine.dispatch({
       type: "thread.pull-request.link",
