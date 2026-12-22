@@ -231,6 +231,10 @@ export function rowVersion(status: ProjectStatus | undefined) {
 const restoredDeploy = (status: ProjectStatus | undefined) =>
   status?.removedDeploy?.explicit ? status.removedDeploy.version : undefined;
 
+/** Closed, rather than checked off by the user. */
+const isHiddenByClose = (status: ProjectStatus) =>
+  status.closed !== undefined && status.dismissedAt === status.closed.at;
+
 const waitsOnAnswer = (status: ProjectStatus) =>
   (status.decision !== undefined && !status.decision.answeredAt) ||
   status.questions?.some((question) => !question.answeredAt) === true;
@@ -489,7 +493,7 @@ export function applyStatusUpsert(input: {
   )
     return "Only work already saved as done can be shipped, closed or reopened. Save it as done first.";
   // The user's own check-off is theirs to undo.
-  const hiddenByClose = stored?.closed !== undefined && stored.dismissedAt === stored.closed.at;
+  const hiddenByClose = stored !== undefined && isHiddenByClose(stored);
   if (change.close === "reopen" && !hiddenByClose)
     return "Only a row you or a release closed can be reopened.";
   const closed =
@@ -515,7 +519,19 @@ export function applyStatusUpsert(input: {
     ? (change.deployVersion ??
       (stored?.deployVersionExplicit ? stored.deployVersion : restoredDeploy(stored)))
     : undefined;
+  // Closing an action the user marked done keeps what their Undo restores.
+  const userDone =
+    stored?.userDoneFrom !== undefined &&
+    state === "done" &&
+    (change.close !== undefined || stored.closed !== undefined)
+      ? {
+          userDoneFrom: stored.userDoneFrom,
+          ...(stored.action !== undefined ? { action: stored.action } : {}),
+          ...(stored.url !== undefined ? { url: stored.url } : {}),
+        }
+      : {};
   const next: ProjectStatus = {
+    ...userDone,
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
@@ -1192,7 +1208,7 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     marker.archivedAt != null ||
     marker.coordinatorThreadId !== command.coordinatorThreadId ||
     !status ||
-    status.dismissedAt ||
+    (status.dismissedAt && !(command.action === "undo-done" && isHiddenByClose(status))) ||
     status.scheduleId !== undefined
   ) {
     return yield* invariant(command.type, "This workstream is no longer available.");
@@ -1226,7 +1242,14 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
+    const {
+      doneAt: _done,
+      userDoneFrom: _from,
+      taskId: _task,
+      dismissedAt: _hidden,
+      closed: _closed,
+      ...rest
+    } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
       state: "needs-you",

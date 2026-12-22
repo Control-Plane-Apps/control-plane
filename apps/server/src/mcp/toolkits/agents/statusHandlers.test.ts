@@ -40,6 +40,7 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationReadModel,
+  TaskId,
   type ProjectAssistant,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -2118,6 +2119,44 @@ describe("checking off finished workstreams", () => {
         yield* close("closed");
         yield* close("reopen");
         expect((yield* payouts).dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("keeps the user's Undo of a finished action after the coordinator closes it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const act = (action: "done" | "undo-done", version: string) =>
+          Effect.flatMap(DateTime.now, (now) =>
+            dispatch({
+              type: "project.status.action",
+              commandId: nextCommandId(),
+              projectId: PROJECT_ID,
+              coordinatorThreadId: COORDINATOR,
+              statusId: "payouts",
+              version,
+              action,
+              taskId: TaskId.make("undo-task"),
+              createdAt: DateTime.formatIso(now),
+            }),
+          );
+        const move = { action: "Sign in", url: "https://example.com/sign-in" };
+        yield* tools.set(COORDINATOR, { ...DONE, kind: "your-move", state: "needs-you", ...move });
+        const version = (yield* payouts).kindSince!;
+        yield* TestClock.adjust("1 minute");
+        yield* act("done", version);
+        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        // An edit after closing keeps it too.
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
+        expect((yield* payouts).closed?.as).toBe("shipped");
+        yield* TestClock.adjust("1 minute");
+        yield* act("undo-done", version);
+        const restored = yield* payouts;
+        expect(restored).toMatchObject({ kind: "your-move", state: "needs-you", ...move });
+        for (const key of ["closed", "dismissedAt", "userDoneFrom", "doneAt"])
+          expect(restored).not.toHaveProperty(key);
       }),
     ),
   );
