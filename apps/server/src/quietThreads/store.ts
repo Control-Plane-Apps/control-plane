@@ -65,7 +65,8 @@ export class QuietStore {
   save(thread: string, data: unknown, due: number | null) {
     this.db
       .prepare(`INSERT INTO quiet_threads VALUES (?,?,?)
-      ON CONFLICT(thread) DO UPDATE SET data=excluded.data, due=excluded.due`)
+      ON CONFLICT(thread) DO UPDATE SET data=excluded.data, due=excluded.due
+      WHERE data<>excluded.data OR due IS NOT excluded.due`)
       .run(thread, JSON.stringify(data), due);
   }
 

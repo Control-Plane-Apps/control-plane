@@ -25,6 +25,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { compactQuietSnapshots } from "../quietThreads/compact.ts";
 import { QuietStore } from "../quietThreads/store.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import {
@@ -520,10 +521,21 @@ export const layer = Layer.effect(
               return;
             }
             const previous = current.quietThread;
-            if (!global && !recovered.has(threadId)) {
-              engine.seedEvidence(threadId, previous);
-              yield* recoverQuietEvidence(sql, store, threadId, p.id);
+            if (!recovered.has(threadId)) {
+              if (!global) {
+                engine.seedEvidence(threadId, previous);
+                yield* recoverQuietEvidence(sql, store, threadId, p.id);
+              }
               recovered.add(threadId);
+              if (previous) {
+                yield* Effect.forkScoped(
+                  compactQuietSnapshots(sql, threadId).pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("Quiet snapshot cleanup failed", threadId, cause),
+                    ),
+                  ),
+                );
+              }
             }
             const pending = engine.reconcile(threadId, previous, global);
             const visible = new Set(previous?.items.map((item) => item.id));

@@ -2,6 +2,8 @@ import { instructionBlock } from "../coordinatorInstruction.ts";
 import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
+import * as NodeUtil from "node:util";
+import { supersedeQuietSnapshot } from "../../quietThreads/compact.ts";
 import { isNudgeMessageId } from "../../quietThreads/coordinatorNudge.ts";
 import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
@@ -905,6 +907,40 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              // A second client can acknowledge an already read revision with a
+              // fresh command ID. Preserve idempotency without waking subscribers.
+              if (command.type === "thread.quiet.read" || command.type === "thread.quiet.publish") {
+                const current = commandReadModelStore.getThread(command.threadId)?.quietThread;
+                const next = eventBases[0];
+                if (
+                  current &&
+                  next?.type === "thread.meta-updated" &&
+                  NodeUtil.isDeepStrictEqual(current, next.payload.quietThread)
+                ) {
+                  const [existing] = yield* sql<{ sequence: number }>`
+                    SELECT sequence FROM orchestration_events
+                    WHERE aggregate_kind='thread' AND stream_id=${command.threadId}
+                      AND event_type='thread.meta-updated' AND json_type(payload_json,'$.quietThread')='object'
+                    ORDER BY sequence DESC LIMIT 1`;
+                  if (existing) {
+                    yield* commandReceiptRepository.upsert({
+                      commandId: command.commandId,
+                      aggregateKind: "thread",
+                      aggregateId: command.threadId,
+                      acceptedAt: command.createdAt,
+                      resultSequence: existing.sequence,
+                      status: "accepted",
+                      error: null,
+                    });
+                    return {
+                      committedEvents: [],
+                      attachmentCleanups: [],
+                      lastSequence: existing.sequence,
+                      stagedReadModel: null,
+                    };
+                  }
+                }
+              }
               const restart = envelope.restartPreparation;
               if (restart && command.type === "thread.session.set") {
                 yield* sql`UPDATE orchestration_command_receipts SET status=status WHERE 0`;
@@ -1583,6 +1619,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       }
                     : nextEvent,
                 );
+                if (savedEvent.type === "thread.meta-updated" && savedEvent.payload.quietThread) {
+                  yield* supersedeQuietSnapshot(sql, savedEvent.aggregateId, savedEvent.sequence);
+                }
                 appendedEventIds.add(savedEvent.eventId);
                 yield* commandReadModelStore.stageEvent(stagedReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
