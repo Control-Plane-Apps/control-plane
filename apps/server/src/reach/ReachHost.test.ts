@@ -534,9 +534,9 @@ describe("ReachHost", () => {
     run(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(AT));
-        const outcomes = ["Ready", "Tested", "In the build"].map((label) => ({
+        const outcomes = ["Ready", "Tested", "In the build"].map((label, index) => ({
           label,
-          complete: false,
+          complete: index === 0,
         }));
         yield* dispatch({
           type: "project.status.set",
@@ -565,7 +565,6 @@ describe("ReachHost", () => {
             kind: "upsert",
             id: "work",
             update,
-            outcomes: outcomes.map((o, i) => ({ ...o, complete: i === 0 })),
           },
         });
         const listed = yield* call("status.list", { projectId: ACME }, Legacy.StatusListResult);
