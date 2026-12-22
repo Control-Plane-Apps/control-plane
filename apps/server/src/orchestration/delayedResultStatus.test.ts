@@ -1786,6 +1786,31 @@ describe("Status writes in turns the server starts", () => {
     }),
   );
 
+  for (const edited of [false, true])
+    test(
+      `${edited ? "still refuses" : "allows"} a handoff notice question after the status model reworded ${edited ? "an edited" : "the"} row`,
+      Effect.gen(function* () {
+        const f = yield* makeHandoffTurn;
+        if (edited) {
+          yield* f.startTurn(COORDINATOR, M("user"));
+          yield* f.beginTurn(COORDINATOR, T("user-turn"));
+          yield* f.set("plan");
+          yield* f.endTurn(COORDINATOR, T("user-turn"), "Edited");
+        }
+        yield* f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make("status-model:progress"),
+          projectId: PROJECT,
+          actor: "status-model",
+          change: { kind: "upsert", id: "plan", summary: "Review is under way" },
+          createdAt: NOW,
+        });
+        yield* f.begin;
+        if (edited) return yield* f.refusedRow("plan");
+        yield* f.set("plan", { agents: [REPORTER] }, true);
+      }),
+    );
+
   test(
     "refuses a handoff notice question when its owner is on two rows",
     Effect.gen(function* () {
