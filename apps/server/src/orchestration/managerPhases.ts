@@ -523,6 +523,17 @@ export function managerPhases(sql: SqlClient.SqlClient) {
      AND json_extract(a.source_json,'$.replyTo')=q.manager_id AND json_extract(a.source_json,'$.threadId')=q.manager_id
     JOIN projection_threads w ON w.thread_id=v.thread_id AND w.project_id=q.project_id
     WHERE (q.next_worker_id IS NOT NULL OR reviewed.turn_id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM manager_phases d JOIN manager_phase_receipts receipt
+        ON receipt.request_id=d.request_id AND receipt.scope_version=d.scope_version
+          AND receipt.revision=d.receipt_revision AND receipt.state='not-needed'
+        WHERE d.request_id=v.pending_message_id AND d.project_id=q.project_id
+          AND d.manager_id=q.manager_id AND d.next_worker_id=v.thread_id)
+      AND NOT EXISTS (SELECT 1 FROM projection_thread_activities receipt
+        WHERE receipt.thread_id=q.manager_id AND receipt.kind='agent.assignment.receipt'
+          AND json_extract(receipt.payload_json,'$.state')='not-needed'
+          AND json_extract(receipt.payload_json,'$.reporter')=q.manager_id
+          AND json_extract(receipt.payload_json,'$.target')=v.thread_id
+          AND json_extract(receipt.payload_json,'$.requestId')=v.pending_message_id)
       AND m.message_id=json_extract(r.value,'$.push') AND m.thread_id=q.manager_id AND json_extract(m.source_json,'$.threadId')=json_extract(r.value,'$.workerId')
    )) THEN 'Waiting for verified worker results'
    ELSE NULL END AS reason FROM manager_phases q

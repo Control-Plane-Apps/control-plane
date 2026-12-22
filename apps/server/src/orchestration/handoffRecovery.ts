@@ -303,25 +303,34 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
       status.agents?.includes(row.target) ||
       (row.manager !== row.coordinator && status.agents?.includes(row.manager)),
   );
-  const running = linked.some(
-    (row) =>
-      !row.held &&
-      !row.reason &&
-      row.state !== "verified" &&
-      (row.running || (row.state === "working" && !row.completed)),
-  );
-  if (running && statusKindOf(status) !== "waiting")
-    return { ...status, kind: "in-progress", state: statusStateForKind("in-progress") };
+  if (statusKindOf(status) === "waiting") return status;
   const exact = linked.filter((row) => row.assignment === status.id);
   const direct = linked.filter((row) => status.agents?.includes(row.target));
-  const current = direct.length ? direct : linked;
+  const candidates = exact.length ? exact : linked;
+  const current = exact.length ? exact : direct.length ? direct : linked;
   const active = current.filter((row) => row.state !== "verified");
-  const matches = exact.length ? exact : active.length ? active : direct;
-  if (new Set(matches.map((row) => row.assignment)).size !== 1) return status;
-  const phase = matches.find((row) => row.state !== "verified") ?? matches[0];
-  if (!phase) return status;
-  if (phase.state === "verified" || statusKindOf(status) === "waiting") return status;
-  const blocker = phase.held ? "Work is on hold" : phase.reason;
+  const singleAssignment = new Set(active.map((row) => row.assignment)).size === 1;
+  const blocked = singleAssignment
+    ? active.find((row) => row.held || row.state === "blocked" || row.reason)
+    : undefined;
+  // A manager's aggregate can still be running after its own turn ends.
+  // An exact assignment never inherits activity from a different workstream.
+  if (
+    !blocked &&
+    candidates.some(
+      (row) =>
+        !row.held &&
+        !row.reason &&
+        row.state !== "verified" &&
+        row.state !== "blocked" &&
+        (row.running || (row.state === "working" && !row.completed)),
+    )
+  )
+    return { ...status, kind: "in-progress", state: statusStateForKind("in-progress") };
+  if (!singleAssignment) return status;
+  const blocker = blocked?.held
+    ? "Work is on hold"
+    : (blocked?.reason ?? (blocked ? "Work is blocked" : null));
   const kind = blocker ? "waiting" : "queued";
   return {
     ...status,

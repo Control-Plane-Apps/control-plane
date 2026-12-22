@@ -1758,3 +1758,109 @@ it.effect("a running approved local phase stays in progress until accepted work 
     assert.deepStrictEqual(yield* currentHandoffs(sql, [], PROJECT), []);
   }).pipe(Effect.provide(EngineLayer)),
 );
+
+for (const approved of [true, false]) {
+  it.effect(
+    `cancelled ${approved ? "approved" : "ordinary"} local results cannot satisfy a later phase`,
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const worker = ThreadId.make("local-worker");
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-worker"),
+          projectId: PROJECT,
+          threadId: worker,
+          title: "Worker",
+          modelSelection: { instanceId: CODEX, model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: NOW,
+          createdByThreadId: managerId,
+        });
+        const grant = {
+          ...approval,
+          coordinatorId: COORDINATOR,
+          decisionId: "decision",
+          nextWorkerId: worker,
+          results: [],
+        };
+        const requestId = approved
+          ? yield* phases.approve(grant)
+          : MessageId.make(agentCreateIds(managerId, "original").messageId);
+        if (!requestId) return assert.fail("missing request");
+        const source = {
+          kind: "agent",
+          threadId: managerId,
+          replyPath: [managerId],
+          replyTo: managerId,
+          assignmentVersion: 1,
+        } as const;
+        if (approved) {
+          assert.isTrue(yield* phases.bind(requestId, PROJECT, worker, approval.action, source));
+          yield* sql`UPDATE manager_phases SET accepted=1,adopted_turn_id='actual',receipt_state='delivered' WHERE request_id=${requestId}`;
+        }
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make("request"),
+          threadId: worker,
+          createdAt: NOW,
+          message: { messageId: requestId, text: "Review", attachments: [], source },
+        });
+        yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,completed_at,checkpoint_files_json)
+   VALUES(${worker},'actual',${requestId},'completed',${NOW},${NOW},'[]')`;
+        const push = agentPushId(worker, requestId);
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          threadId: managerId,
+          createdAt: NOW,
+          commandId: CommandId.make(push),
+          message: {
+            messageId: MessageId.make(push),
+            text: "Returned",
+            attachments: [],
+            source: { kind: "agent", threadId: worker, replyPath: [managerId, worker] },
+          },
+        });
+        const dependent = yield* phases.approve({
+          ...grant,
+          assignmentId: "result-dependent",
+          results: [{ workerId: worker, requestId }],
+        });
+        if (!dependent) return assert.fail("missing dependent");
+        assert.isTrue(yield* phases.bind(dependent, PROJECT, worker, approval.action, source));
+        assert.isNull(yield* phases.reason(dependent));
+        let backlog;
+        if (approved) {
+          backlog = yield* phases.approve({ ...grant, assignmentId: "backlog-dependent" });
+          if (!backlog) return assert.fail("missing backlog");
+          assert.isTrue(
+            yield* phases.bind(backlog, PROJECT, worker, approval.action, {
+              ...source,
+              backlog: { ...requirements, capabilities: [], dependsOn: [requestId] },
+            }),
+          );
+          assert.isNull(yield* phases.reason(backlog));
+        }
+        const close = {
+          requestId,
+          scopeVersion: 1,
+          revision: approved ? 2 : 0,
+          state: "not-needed",
+          evidence: "Review was superseded",
+        } as const;
+        assert.isTrue(
+          approved
+            ? yield* phases.receipt(PROJECT, managerId, close)
+            : yield* reportAssignment(sql, engine, PROJECT, managerId, [], close),
+        );
+        if (backlog)
+          assert.strictEqual(yield* phases.reason(backlog), "Waiting for approved dependencies");
+        assert.strictEqual(yield* phases.reason(dependent), "Waiting for verified worker results");
+      }).pipe(Effect.provide(EngineLayer)),
+  );
+}

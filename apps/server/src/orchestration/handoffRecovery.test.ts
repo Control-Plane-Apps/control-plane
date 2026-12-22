@@ -69,7 +69,10 @@ it("keeps delivery separate from consent, activity and verification on the board
   }
   const child = { ...row, target: ThreadId.make("child"), assignment: "other", running: true };
   expect(
-    handoffStatus({ ...readable, kind: "queued" }, [{ ...row, completed: 1 }, child]).kind,
+    handoffStatus({ ...readable, id: "aggregate", kind: "queued" }, [
+      { ...row, completed: 1 },
+      child,
+    ]).kind,
   ).toBe("in-progress");
   const decision = { ...status, kind: "decide" as const, state: "needs-you" as const };
   expect(handoffStatus(decision, [row])).toBe(decision);
@@ -179,3 +182,30 @@ it.effect(
       expect(yield* wake).toBeUndefined();
     }).pipe(Effect.provide(Layer.mergeAll(SqlitePersistenceMemory, NodeServices.layer))),
 );
+
+it("keeps exact workstream holds and blockers ahead of sibling activity", () => {
+  const sibling = { ...row, target: ThreadId.make("sibling"), assignment: "other", running: true };
+  const exact = { ...row, target: ThreadId.make("child") };
+  for (const blocker of [
+    { ...exact, held: 1 },
+    { ...exact, state: "blocked" as const, reason: "Needs input" },
+  ]) {
+    expect(handoffStatus(status, [sibling, blocker]).kind).toBe("waiting");
+    expect(
+      handoffStatus({ ...status, id: "aggregate", kind: "queued" }, [blocker, sibling]).kind,
+    ).toBe("in-progress");
+    expect(
+      handoffStatus({ ...status, id: "aggregate", kind: "waiting", waitingOn: "Approval" }, [
+        blocker,
+        sibling,
+      ]).kind,
+    ).toBe("waiting");
+    expect(handoffStatus(status, [{ ...sibling, assignment: status.id }, blocker]).kind).toBe(
+      "waiting",
+    );
+  }
+  expect(handoffStatus(status, [sibling, exact]).kind).toBe("queued");
+  expect(handoffStatus({ ...status, id: "aggregate", kind: "queued" }, [exact, sibling]).kind).toBe(
+    "in-progress",
+  );
+});
