@@ -55,7 +55,10 @@ type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.se
 type StatusDeadlineCommand = Extract<OrchestrationCommand, { type: "project.status.deadline" }>;
 type StatusAutomateCommand = Extract<OrchestrationCommand, { type: "project.status.automate" }>;
 type StatusActionCommand = Extract<OrchestrationCommand, { type: "project.status.action" }>;
-type StatusDismissCommand = Extract<OrchestrationCommand, { type: "project.status.dismiss" }>;
+type StatusDismissCommand = Extract<
+  OrchestrationCommand,
+  { type: "project.status.dismiss" | "project.status.expire" }
+>;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
 function invariant(commandType: string, detail: string) {
@@ -317,6 +320,11 @@ export function applyStatusUpsert(input: {
   ) {
     return "Use three to six distinct outcomes with short labels.";
   }
+  if (
+    change.deployVersion !== undefined &&
+    (!nextDeploy || !/^\d+\.\d+\.\d+$/.test(change.deployVersion))
+  )
+    return "Use an exact x.y.z server version on Next deploy only.";
   if (nextDeploy && !hasDeployOutcomes(outcomes))
     return "Next deploy outcomes must end with Tested and In the build.";
   if (change.update !== undefined && !validStatusUpdate(change.update))
@@ -468,7 +476,12 @@ export function applyStatusUpsert(input: {
         : now
       : undefined;
   const pinned = change.pinned ?? stored?.pinned;
+  const deployVersion = nextDeploy
+    ? (change.deployVersion ??
+      (stored?.state === "done" && state !== "done" ? undefined : stored?.deployVersion))
+    : undefined;
   const next: ProjectStatus = {
+    ...(deployVersion ? { deployVersion } : {}),
     ...(questions ? { questions } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
@@ -617,6 +630,11 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
+  if (!owner && change.kind === "upsert" && change.deployVersion !== undefined)
+    return yield* invariant(
+      command.type,
+      "Only the owning coordinator can set a deployment version.",
+    );
   if (!owner) {
     // A history entry must not advance the revision or change an outstanding request.
     const action = stored && statusKindOf(stored) === "your-move";
@@ -743,6 +761,13 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   );
 });
 
+/** Undefined keeps the row, null expires by age, a version requires fresh fleet evidence. */
+export function statusExpiry(status: ProjectStatus, now: number) {
+  if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
+  if (status.nextDeploy) return status.deployVersion;
+  return now - Date.parse(status.doneAt ?? status.updatedAt) >= 86_400_000 ? null : undefined;
+}
+
 /**
  * `project.status.dismiss`: the user checks a finished row off, or undoes it.
  * Dismissing needs the record to still be done at the version the user saw.
@@ -763,6 +788,26 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       : undefined;
   if (status === undefined) {
     return yield* invariant(command.type, "That workstream is no longer on the board.");
+  }
+  if (command.type === "project.status.expire") {
+    if (
+      status.updatedAt !== command.updatedAt ||
+      statusExpiry(status, Date.parse(command.createdAt)) !== command.deployVersion
+    ) {
+      return yield* invariant(command.type, "This workstream is no longer due for dismissal.");
+    }
+    return yield* statusEvent(
+      command,
+      status.id,
+      { ...status, dismissedAt: command.createdAt },
+      {
+        actor: "status-model",
+        at: command.createdAt,
+        text: command.deployVersion
+          ? `Cleared after ${command.deployVersion} was running on every machine.`
+          : "Cleared 24 hours after completion.",
+      },
+    );
   }
   if (command.dismissed) {
     if (status.dismissedAt !== undefined) {
@@ -1088,8 +1133,12 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
+    const { deployVersion: _version, ...rest } = status;
     return yield* statusEvent(command, status.id, {
-      ...status,
+      ...rest,
+      ...(command.action === "next-deploy" && status.deployVersion
+        ? { deployVersion: status.deployVersion }
+        : {}),
       nextDeploy: command.action === "next-deploy",
       updatedAt: nextStatusVersion(status.updatedAt, command.createdAt),
     });
@@ -1097,7 +1146,13 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
+    const {
+      deployVersion: _version,
+      doneAt: _done,
+      userDoneFrom: _from,
+      taskId: _task,
+      ...rest
+    } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
       state: "needs-you",

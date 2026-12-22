@@ -161,6 +161,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
     ...(input.update !== undefined ? { update: input.update } : {}),
+    ...(input.deployVersion !== undefined ? { deployVersion: input.deployVersion } : {}),
     ...(input.nextDeploy !== undefined ? { nextDeploy: input.nextDeploy } : {}),
     ...(input.outcomes !== undefined ? { outcomes: input.outcomes } : {}),
     ...(input.rank !== undefined ? { rank: input.rank } : {}),
@@ -512,7 +513,11 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (input.kind === "decide" || requestsStatusDecision(change)) {
             return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
           }
-          if (input.nextDeploy !== undefined || input.outcomes !== undefined)
+          if (
+            input.deployVersion !== undefined ||
+            input.nextDeploy !== undefined ||
+            input.outcomes !== undefined
+          )
             return yield* new AgentToolFailedError({
               detail:
                 "Only the owning Project coordinator can set deployment membership or outcomes.",

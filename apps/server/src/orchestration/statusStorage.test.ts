@@ -1,3 +1,5 @@
+import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
+import { statusExpiry } from "./statusDecider.ts";
 import {
   CommandId,
   MessageId,
@@ -318,4 +320,43 @@ it.effect("allows only attributed history on open questions and legacy user acti
       yield* Effect.flip(decideStatusSet(model([stored]), { ...write, actorThreadId: threadId }));
     }
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("keeps scheduled, already hidden and unversioned deploy rows, using doneAt across edits", () => {
+  const done = {
+    ...create(),
+    state: "done" as const,
+    kind: "done" as const,
+    doneAt: now,
+    updatedAt: "2026-12-21T03:00:00Z",
+  };
+  const time = Date.parse(now) + 86_400_000;
+  expect(statusExpiry(done, time)).toBeNull();
+  expect(statusExpiry({ ...done, doneAt: undefined }, time)).toBeUndefined();
+  expect(statusExpiry({ ...done, doneAt: undefined }, time + 10_800_000)).toBeNull();
+  for (const patch of [
+    { scheduleId: "daily" },
+    { dismissedAt: now },
+    { nextDeploy: true },
+    { state: "working" as const },
+  ])
+    expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
+});
+
+it.effect("requires the exact running release on local and every configured peer", () =>
+  Effect.gen(function* () {
+    const machines = { a: { baseUrl: "one" }, b: { baseUrl: "two" }, c: { baseUrl: "three" } };
+    const check = (local: string, last: string | null) =>
+      fleetOnRelease("1.2.3", local, machines, (_url, id) =>
+        id !== "c"
+          ? Effect.succeed("1.2.3")
+          : last === null
+            ? Effect.fail("offline")
+            : Effect.succeed(last),
+      );
+    for (const version of [null, "", "unknown", "1.2.2", "1.2.4"])
+      expect(yield* check("1.2.3", version)).toBe(false);
+    expect(yield* check("1.2.2", "1.2.3")).toBe(false);
+    expect(yield* check("1.2.3", "1.2.3")).toBe(true);
+  }),
 );

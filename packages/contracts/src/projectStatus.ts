@@ -202,6 +202,7 @@ export function statusRemoteAgentLabel(
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
   nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -226,8 +227,7 @@ export const ProjectStatus = Schema.Struct({
   doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
-   * The user checked this finished workstream off; the panel hides it. Only
-   * the user's `project.status.dismiss` sets it, only on a `done` record, and
+   * A manual or automatic dismissal hides this finished workstream, and
    * any coordinator write that moves the record off `done` clears it.
    */
   dismissedAt: Schema.optional(IsoDateTime),
@@ -245,6 +245,23 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
 /** Presentation only. A user action does not change the underlying stall state. */
 export function showsYourMoveAsStuck(row: KindRow): boolean {
   return statusKindOf(row) === "your-move";
+}
+
+export const statusMarkOrder = {
+  question: 0,
+  stuck: 1,
+  working: 2,
+  waiting: 3,
+  queued: 4,
+  done: 5,
+};
+export function statusMark(row: ProjectStatus, hasQuestions: boolean) {
+  if (hasQuestions) return "question";
+  const kind = statusKindOf(row);
+  if (kind === "done" || kind === "queued") return kind;
+  if (kind === "waiting")
+    return row.signal === "hold" || row.signal === "risk" ? "stuck" : "waiting";
+  return showsYourMoveAsStuck(row) ? "stuck" : "working";
 }
 
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
@@ -282,6 +299,7 @@ export const ProjectStatusChange = Schema.Union([
     statusKind: Schema.optional(ProjectStatusKind),
     update: Schema.optionalKey(TrimmedNonEmptyString),
     nextDeploy: Schema.optionalKey(Schema.Boolean),
+    deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
     outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
     questions: Schema.optionalKey(
       Schema.Array(

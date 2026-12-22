@@ -340,6 +340,17 @@ describe("plain progress from untrusted reports", () => {
     ).toEqual([]);
   });
 
+  it("keeps routine waits calm even when a proposal claims risk", () => {
+    for (const target of ["App Review", "the next release", "approval"]) {
+      const [change] = validatedChanges(
+        [row],
+        [report(`Calendar links is waiting for ${target}.`)],
+        [{ ...active, statusKind: "waiting", signal: "risk" }],
+      );
+      expect(change).toMatchObject({ statusKind: "waiting", signal: "clear" });
+    }
+  });
+
   it("uses the latest verification activity and keeps independent blockers", () => {
     const waiting = { ...active, statusKind: "waiting" as const };
     for (const text of [

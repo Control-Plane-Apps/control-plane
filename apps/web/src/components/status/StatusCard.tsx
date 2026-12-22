@@ -45,13 +45,21 @@ function Mark({ line }: { line: CardLine }) {
         {
           working: "On track",
           queued: "Queued",
+          waiting: "Waiting",
           question: "Needs you",
           stuck: "Hit a problem",
           done: "Done",
         }[state]
       }
     >
-      {ring ? (
+      {state === "waiting" ? (
+        <path
+          d="M6.5 4v10M11.5 4v10"
+          stroke="var(--text-muted, #888)"
+          strokeWidth="3"
+          strokeLinecap="round"
+        />
+      ) : ring ? (
         <g
           fill="none"
           stroke={state === "queued" ? "var(--text-faint)" : "var(--sc-progress, #3b82f6)"}

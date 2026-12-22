@@ -37,7 +37,9 @@ describe("phone Status", () => {
       status("scheduled", { scheduleId: "s" }),
       status("gone", { dismissedAt: at }),
       status("new"),
-      status("stuck", { kind: "waiting" }),
+      status("stuck", { kind: "waiting", signal: "risk" }),
+      status("queued", { state: "queued" }),
+      status("wait", { state: "queued", kind: "waiting" }),
       status("legacy", { state: "needs-you", decision: first }),
       status("progress", {
         outcomes: [
@@ -53,6 +55,8 @@ describe("phone Status", () => {
       "stuck",
       "progress",
       "new",
+      "wait",
+      "queued",
       "finished",
     ]);
     expect(board[0]?.questions).toEqual([second, first]);
@@ -129,7 +133,7 @@ describe("Status composer ownership", () => {
   it("announces the stage when the same line changes state", () => {
     const line = status("build");
     expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
-    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Stuck");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Waiting");
     expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
       "build, Needs you",
     );

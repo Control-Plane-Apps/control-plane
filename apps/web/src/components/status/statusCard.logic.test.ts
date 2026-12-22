@@ -64,7 +64,7 @@ it("keeps finished work through deployment and excludes scheduled and dismissed 
     row("empty"),
     row("part", { outcomes: [completed, waiting] }),
     row("ready", { outcomes: [completed] }),
-    row("stuck", { signal: "hold" }),
+    row("stuck", { kind: "waiting", signal: "hold" }),
     row("daily", { scheduleId: "daily" }),
     row("shipped", { dismissedAt: first.openedAt, state: "done" }),
   ]);
@@ -221,3 +221,14 @@ it.each([true, false])(
     expect(splitStatusDrafts([prose, prose], null, true).messages).toEqual([prose, prose]);
   },
 );
+
+it("distinguishes routine waits and ignores stray signals on other kinds", () => {
+  expect(
+    cardLines([
+      row("queue", { state: "queued" }),
+      row("wait", { state: "queued", kind: "waiting" }),
+      row("active", { signal: "risk" }),
+      row("risk", { kind: "waiting", signal: "risk" }),
+    ]).map((l) => l.state),
+  ).toEqual(["stuck", "working", "waiting", "queued"]);
+});

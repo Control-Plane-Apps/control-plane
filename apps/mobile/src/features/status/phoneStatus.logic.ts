@@ -2,8 +2,8 @@ import {
   type ProjectStatus,
   type ProjectStatusDecision,
   recommendedAnswerLabel,
-  showsYourMoveAsStuck,
-  statusKindOf,
+  statusMark,
+  statusMarkOrder as order,
 } from "@cp/contracts";
 
 const rank = { deploy: 0, irreversible: 1, normal: 2 };
@@ -17,28 +17,28 @@ function compareQuestions(a: ProjectStatusDecision, b: ProjectStatusDecision) {
 
 export function phoneLine(status: ProjectStatus) {
   const questions =
-    status.state === "needs-you"
+    status.kind !== "your-move"
       ? (status.questions ?? (status.decision ? [status.decision] : []))
-          .filter((q) => !q.answeredAt && !q.heldAt)
+          .filter((q) => !q.answeredAt && !q.heldAt && q.response === undefined)
           .sort(compareQuestions)
       : [];
   const outcomes = status.outcomes ?? [];
   const progress = outcomes.length
     ? outcomes.filter((o) => o.complete).length / outcomes.length
     : 0;
-  const kind = statusKindOf(status);
-  const stage = questions.length
-    ? "question"
-    : kind === "done"
-      ? "done"
-      : kind === "waiting" || showsYourMoveAsStuck(status) || status.signal
-        ? "stuck"
-        : "working";
+  const stage = statusMark(status, questions.length > 0);
   return { status, questions, progress, stage, next: status.nextDeploy === true } as const;
 }
 export type PhoneLine = ReturnType<typeof phoneLine>;
 
-const stageLabels = { question: "Needs you", stuck: "Stuck", working: "On track", done: "Done" };
+const stageLabels = {
+  question: "Needs you",
+  stuck: "Stuck",
+  waiting: "Waiting",
+  queued: "Queued",
+  working: "On track",
+  done: "Done",
+};
 
 export function phoneLineLabel(line: PhoneLine) {
   return `${line.status.title}, ${stageLabels[line.stage]}`;
@@ -56,7 +56,6 @@ export function decisionDeckAttempt(previous: string | null, key: string, status
   return { attempted: key, open: previous !== key && !statusOpen };
 }
 
-const order = { question: 0, stuck: 1, working: 2, done: 3 };
 export function phoneBoard(statuses: readonly ProjectStatus[]) {
   return statuses
     .filter((s) => !s.dismissedAt && !s.scheduleId)

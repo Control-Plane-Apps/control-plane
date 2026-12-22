@@ -194,6 +194,7 @@ function commandToAggregateRef(command: OrchestrationCommand): {
     case "project.status.deadline":
     case "project.status.automate":
     case "project.status.action":
+    case "project.status.expire":
     case "project.status.dismiss":
       return {
         aggregateKind: "project",

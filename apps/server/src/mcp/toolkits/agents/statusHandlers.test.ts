@@ -1,3 +1,4 @@
+import packageJson from "../../../../package.json" with { type: "json" };
 import * as Deferred from "effect/Deferred";
 import { quietStatus } from "../../../orchestration/quietStatus.ts";
 import { overviewProjectsOf } from "../assistant/handlers.ts";
@@ -1678,6 +1679,57 @@ describe("StatusDeadlineReactor", () => {
 });
 
 describe("checking off finished workstreams", () => {
+  it.effect("expires once at 24 hours across restarts, preserves history and reopens", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, DONE);
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* TestClock.adjust("86399999 millis");
+        yield* reactor.sweep;
+        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+        yield* TestClock.adjust("1 millis");
+        const restarted = yield* StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* restarted.sweep;
+        yield* reactor.sweep;
+        const hidden = yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true });
+        expect(hidden.statuses[0]?.dismissedAt).toBe("2026-10-29T12:00:00.000Z");
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* sql`SELECT text FROM projection_status_updates WHERE status_id='payouts' AND text LIKE 'Cleared%'`,
+        ).toHaveLength(1);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "in-progress", summary: "Resumed" });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect(
+    "retains legacy Next deploy rows until explicitly associated with the running release",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          yield* tools.set(COORDINATOR, {
+            ...DONE,
+            nextDeploy: true,
+            outcomes: ["Started", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: true,
+            })),
+          });
+          yield* TestClock.adjust("2 days");
+          yield* reactor.sweep;
+          expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+          yield* tools.set(COORDINATOR, { ...DONE, deployVersion: packageJson.version });
+          yield* reactor.sweep;
+          expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeDefined();
+        }),
+      ),
+  );
   const DONE = {
     kind: "done",
     id: "payouts",

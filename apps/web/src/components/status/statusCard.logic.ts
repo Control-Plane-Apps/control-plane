@@ -3,6 +3,8 @@ import {
   AuthOrchestrationOperateScope,
   recommendedAnswerLabel,
   showsYourMoveAsStuck,
+  statusMark,
+  statusMarkOrder as order,
   type AuthSessionState,
   type ProjectStatus,
   type ProjectStatusDecision,
@@ -27,19 +29,11 @@ export function cardLine(row: ProjectStatus) {
   const progress = row.outcomes?.length
     ? row.outcomes.filter((o) => o.complete).length / row.outcomes.length
     : 0;
-  const state = questions.length
-    ? "question"
-    : row.state === "done"
-      ? "done"
-      : row.signal || row.kind === "waiting" || yourMove
-        ? "stuck"
-        : row.state === "queued"
-          ? "queued"
-          : "working";
+  const state = statusMark(row, questions.length > 0);
   return { row, questions, progress, state, yourMove } as const;
 }
 export type CardLine = ReturnType<typeof cardLine>;
-const order = { question: 0, stuck: 1, working: 2, queued: 3, done: 4 };
+
 export function cardLines(rows: readonly ProjectStatus[]) {
   return rows
     .filter((row) => !row.scheduleId && !row.dismissedAt)

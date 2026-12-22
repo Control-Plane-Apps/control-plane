@@ -545,6 +545,7 @@ export type StatusListInput = typeof StatusListInput.Type;
 export const StatusSetInput = Schema.Struct({
   update: Schema.optionalKey(TrimmedNonEmptyString),
   nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   rank: Schema.optionalKey(ProjectStatusRank),
   questions: Schema.optionalKey(
@@ -1272,7 +1273,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. For Next deploy, set deployVersion to the exact confirmed Control Plane server release (x.y.z) containing the work when known, including on existing done rows. Never guess from a merge or publication. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,
