@@ -181,16 +181,33 @@ const connect = Effect.fn("connect")(function* (
   const capabilities = { remoteManagerV1: true, returnLink: true };
   const dispatched: string[] = [];
   const refusals: PeerError[] = [];
+  // Reads that get no answer. "worker" fails only after the manager itself was checked.
+  const silent: { read?: "manager" | "worker" | "history" | "home"; shells: number } = {
+    shells: 0,
+  };
+  const timeout = new PeerError({
+    kind: "timeout",
+    detail: "The linked machine did not answer in time.",
+  });
   const machines: AgentMachinesShape = {
     ...makeFakePeer({ machineId: "peer" }).service,
-    shell: () => peerQuery.getShellSnapshot().pipe(Effect.orDie),
+    shell: () =>
+      Effect.suspend(() =>
+        silent.read === "manager" || (silent.read === "worker" && ++silent.shells > 1)
+          ? Effect.fail(timeout)
+          : peerQuery.getShellSnapshot().pipe(Effect.orDie),
+      ),
     thread: (_machine, threadId, turnLimit) =>
-      peerQuery
-        .getThreadDetailSnapshot(ThreadId.make(threadId), {
-          turnLimit: turnLimit ?? 16,
-          agentTurns: true,
-        })
-        .pipe(Effect.orDie),
+      Effect.suspend(() =>
+        silent.read === "history"
+          ? Effect.fail(timeout)
+          : peerQuery
+              .getThreadDetailSnapshot(ThreadId.make(threadId), {
+                turnLimit: turnLimit ?? 16,
+                agentTurns: true,
+              })
+              .pipe(Effect.orDie),
+      ),
     placementInputs: () =>
       Effect.succeed({
         settings: {
@@ -257,6 +274,13 @@ const connect = Effect.fn("connect")(function* (
       Effect.gen(function* () {
         expect(machine.id).toBe("home");
         expect(op).toBe("agent.peers");
+        if (silent.read === "home")
+          return yield* new ReachError({
+            kind: "timeout",
+            machineId: machine.id,
+            machineLabel: machine.label,
+            detail: `${machine.label} did not answer in time.`,
+          });
         const receive = supportsManage ? host : legacyHost;
         if (options?.beforeReceive) yield* options.beforeReceive;
         const response = yield* receive({
@@ -288,6 +312,7 @@ const connect = Effect.fn("connect")(function* (
     capabilities,
     dispatched,
     refusals,
+    silent,
     calls: () => calls,
     disableManagerRpc: () => {
       supportsManage = false;
@@ -810,7 +835,9 @@ const reportedWorker = Effect.fn("reportedWorker")(function* (
   });
   yield* session(manager, "answer");
   // The manager's next request already started when it answers the report.
-  if (state === "busy") yield* session(child, "newer");
+  if (state === "busy" || state === "moved on") yield* session(child, "newer");
+  // Its own background work ran another turn, which no message started.
+  if (state === "moved on") yield* session(child, null);
   return { manager, child, client, query, records, replyPath, session };
 });
 
@@ -819,10 +846,10 @@ const outcome = <A, E extends { readonly message: string }, R>(sent: Effect.Effe
 
 // Each case compares the tool's own words, so a regression shows what the manager was told.
 for (const linked of [true, false])
-  for (const state of ["awake", "asleep", "busy"] as const)
+  for (const state of ["awake", "asleep", "busy", "moved on"] as const)
     for (const attempt of ["first", "retry", "continue", "follow up", "peer"] as const) {
       // Only an idle linked worker's machine can refuse a turn after the home accepts the call.
-      if ((!linked || state === "busy") && attempt !== "first") continue;
+      if ((!linked || state === "busy" || state === "moved on") && attempt !== "first") continue;
       it.effect(
         `a placed manager reaches its ${state} ${linked ? "linked" : "home"} worker (${attempt})`,
         () =>
@@ -880,6 +907,49 @@ for (const linked of [true, false])
           }).pipe(Effect.provide(NodeServices.layer)),
       );
     }
+
+for (const { read, first, retry } of [
+  { read: "history", first: "send", retry: "send" },
+  { read: "history", first: "send", retry: "message" },
+  { read: "history", first: "message", retry: "message" },
+  { read: "worker", first: "send", retry: "message" },
+  { read: "manager", first: "send", retry: "message" },
+  { read: "home", first: "message", retry: "message" },
+  { read: "home", first: "message", retry: "send" },
+] as const)
+  it.effect(`an unanswered ${read} read is not a refusal (${first}, then ${retry})`, () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-silent-" });
+      yield* Effect.gen(function* () {
+        const createProject = yield* initializeHome(dir);
+        const link = yield* connect(dir);
+        const { child, client, query } = yield* reportedWorker(link, createProject, {
+          relay: false,
+          linked: true,
+          state: "awake",
+        });
+        const message = "Correct the total";
+        const attempt = (tool: "send" | "message") =>
+          tool === "send"
+            ? outcome(link.destination(client.send({ threadId: child, message })))
+            : outcome(link.destination(client.message({ to: child, message })));
+        link.silent.read = read;
+        const told = yield* attempt(first);
+        // It names the machine to wait for and never says the worker is someone else's.
+        expect(told).toMatch(/did not answer in time/);
+        expect(told).toMatch(/again once that machine answers/);
+        expect(told).toContain(read === "home" ? "Home" : "Peer");
+        expect(told).toMatch(/Nothing was sent|nothing was done|Could not verify/);
+        delete link.silent.read;
+        // The same turn can send it again, once.
+        expect(yield* attempt(retry)).toBe("sent");
+        expect(yield* attempt(retry)).not.toBe("sent");
+        const { messages } = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread;
+        expect(messages).toHaveLength(2);
+      }).pipe(Effect.provide(server(dir, "home")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
 for (const { relay, linked, state } of [
   { relay: false, linked: false, state: "awake" },

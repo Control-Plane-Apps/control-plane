@@ -1909,6 +1909,67 @@ for (const uncertain of [false, true])
       }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
+it.effect("a coordinator can answer again after a linked machine did not answer", () =>
+  Effect.gen(function* () {
+    const worker = ThreadId.make("linked-worker");
+    const requestId = MessageId.make("cp-remote-send:linked-worker:assignment");
+    const record = makeRecord({
+      threadId: worker,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+    });
+    const peer = makeFakePeer({ agentTurns: true });
+    let silent = true;
+    let sent = 0;
+    const machines: AgentMachines["Service"] = {
+      ...peer.service,
+      thread: (...args) =>
+        silent
+          ? Effect.fail(new PeerError({ kind: "timeout", detail: "No answer in time." }))
+          : peer.service.thread(...args),
+    };
+    const real = yield* RemoteAgents.pipe(
+      Effect.provide(RemoteAgentsLive.pipe(Layer.provide(Layer.succeed(AgentMachines, machines)))),
+    );
+    const f = yield* makeFixture.pipe(
+      Effect.provideService(RemoteAgents, {
+        ...real,
+        send: () =>
+          Effect.sync(() => {
+            sent++;
+            return { queued: false };
+          }),
+      }),
+    );
+    yield* (yield* RemoteAgentStore).put(record);
+    peer.threads.set(worker, makePeerThread(worker));
+    yield* f.startTurn(COORDINATOR, MessageId.make(agentPushId(worker, requestId)), {
+      kind: "agent",
+      threadId: worker,
+      replyPath: [COORDINATOR, worker],
+      linkedResult: {
+        requestId,
+        turnId: TurnId.make("reported"),
+        machineId: record.machineId,
+        projectId: ProjectId.make(record.peerProjectId),
+        recipient: COORDINATOR,
+        peerCreatedAt: record.createdAt,
+      },
+    });
+    yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
+    const answer = f.send(COORDINATOR, worker, "First option");
+    const told = String((yield* Effect.flip(answer)).message);
+    assert.match(told, new RegExp(`Could not reach ${record.machineLabel}: No answer in time`));
+    assert.equal(sent, 0);
+    silent = false;
+    yield* answer;
+    yield* Effect.flip(answer);
+    assert.equal(sent, 1);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(RemoteAgentsLocalOnly, MemoryRemoteAgentStore, EngineLayer)),
+  ),
+);
+
 it.effect("a manager answers a linked worker's report after later work started", () =>
   Effect.gen(function* () {
     const worker = ThreadId.make("linked-worker");
