@@ -1447,15 +1447,17 @@ const makeTeam = Effect.fn("makeTeam")(function* (
         );
       return rows.length;
     });
-  const notices = homeQuery
-    .getThreadDetailSnapshot(coordinator)
-    .pipe(
-      Effect.map((detail) =>
-        Option.getOrThrow(detail).thread.activities.filter(
-          (activity) => activity.kind === "agent-send.dropped",
+  const noticesIn = (thread: ThreadId) =>
+    homeQuery
+      .getThreadDetailSnapshot(thread)
+      .pipe(
+        Effect.map((detail) =>
+          Option.getOrThrow(detail).thread.activities.filter(
+            (activity) => activity.kind === "agent-send.dropped",
+          ),
         ),
-      ),
-    );
+      );
+  const notices = noticesIn(coordinator);
   /**
    * The coordinator has the stopped manager's result once, in full, and the
    * manager never gets a turn for it, not even after it is resumed.
@@ -1497,6 +1499,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     received,
     starts,
     notices,
+    noticesIn,
   };
 });
 
@@ -1658,7 +1661,8 @@ it.effect("a new message wakes a settled linked manager past an older queued one
       const reply = yield* link.home(
         team.owner.send({ threadId: team.manager, message: "New task" }),
       );
-      expect(reply.dropped).toEqual(["Old task"]);
+      // The settle already dropped it, and the sender was told then.
+      expect(reply.dropped).toBeUndefined();
       yield* team.begin(team.manager, "new");
       yield* team.finish(team.manager, "new", "New done");
       yield* team.poll;
@@ -1704,6 +1708,39 @@ it.effect("an old answer never blocks a settled linked worker of a home manager"
       expect(yield* team.received(team.worker, "First new task")).toBe(1);
       expect(yield* team.received(team.worker, "Second new task")).toBe(1);
       expect(yield* team.received(team.worker, "Old answer")).toBe(0);
+    }),
+  ),
+);
+
+it.effect("a result starts past a held message at the head of a linked manager's queue", () =>
+  withTeam({ manager: "peer", worker: "home" }, (team) =>
+    Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      yield* team.poll;
+      yield* team.human(team.manager, "Own work");
+      yield* team.begin(team.manager, "own");
+      yield* team.finish(team.worker, "draft", "Draft corrected");
+      yield* team.poll;
+      const held = {
+        messageId: `cp-remote-send:${team.manager}:held`,
+        // It corrects a turn that is no longer the latest, so it can never start.
+        replyTo: coordinator,
+        sender: { id: coordinator, title: "Coordinator" },
+        revisionOf: TurnId.make("delegate"),
+        text: "Held message",
+        queuedAt: TEST_NOW,
+      };
+      yield* store.update(team.manager, (record) => ({
+        ...record,
+        queuedSends: [held, ...record.queuedSends],
+      }));
+      const before = yield* team.starts(team.manager);
+      yield* team.finish(team.manager, "own", "Done");
+      yield* team.poll;
+      yield* team.poll;
+      expect((yield* team.starts(team.manager)) - before).toBe(1);
+      expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
+      expect(yield* team.received(team.manager, "Held message")).toBe(0);
     }),
   ),
 );
@@ -1803,7 +1840,13 @@ for (const state of ["stopped", "settled"] as const)
         const reply = yield* team.asManager(
           team.managerTools.send({ threadId: team.worker, message: "New task" }),
         );
-        expect(reply.dropped).toEqual(["Old task"]);
+        // The settle already dropped it, and the sender was told then.
+        expect(reply.dropped).toBeUndefined();
+        const told = yield* team.noticesIn(team.manager);
+        expect(told).toHaveLength(1);
+        expect(told[0]).toMatchObject({
+          payload: { detail: expect.stringMatching(/"Writer".*Send it again.*Old task/s) },
+        });
         yield* team.poll;
         expect((yield* team.starts(team.worker)) - before).toBe(1);
         yield* team.begin(team.worker, "next");

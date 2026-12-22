@@ -27,6 +27,7 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
+  type RemoteAgentQueuedSend,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -46,7 +47,12 @@ import {
   queueManagerResult,
   sameManager,
 } from "../orchestration/AgentCompletionReactor.ts";
-import { blockedHandoff, handOverResults } from "../orchestration/resultHandover.ts";
+import {
+  blockedHandoff,
+  droppedNotice,
+  handOverResults,
+  supersededId,
+} from "../orchestration/resultHandover.ts";
 import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentDeliveryStartId, agentPushId, answerPrefix } from "../orchestration/agentProtocol.ts";
@@ -893,7 +899,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }));
   });
 
-  // The owner's later message went first and replaced these. Tell each sender once.
+  // A settle or the owner's later message ended these. Tell each sender once.
   const dropSuperseded = (record: RemoteAgentRecord) =>
     withRemoteAgentLock(
       record.threadId,
@@ -906,8 +912,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const route = sender ? null : yield* resolveRecipient(record, send.replyTo);
           const threadId = sender?.id ?? route?.project.assistant?.coordinatorThreadId;
           if (!threadId) continue;
-          const id = `cp-queued-superseded:${send.messageId}`;
+          const id = supersededId(send.messageId);
           const createdAt = yield* nowIso;
+          const { summary, detail } = droppedNotice(record.title, send.text);
           yield* engine.dispatch({
             type: "thread.activity.append",
             commandId: CommandId.make(id),
@@ -916,9 +923,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               id: EventId.make(id),
               tone: "error",
               kind: "agent-send.dropped",
-              summary: `Queued message dropped: ${record.title} moved on to a newer message`,
+              summary,
               payload: {
-                detail: `"${record.title}" was settled or stopped while this message waited, and a newer message restarted it. Send this again if it still applies: ${send.text}`,
+                detail,
                 agentThreadId: record.threadId,
                 messageId: send.messageId,
               },
@@ -934,6 +941,73 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         }
       }),
     );
+
+  /**
+   * Nothing that waited through a settle may wake the agent, so it is dropped
+   * and its sender told. A user's decision and an attempt that may have arrived
+   * stay queued, and their sender hears once that they wait.
+   */
+  const closeSettledQueue = Effect.fn("RemoteAgentBridge.closeSettledQueue")(function* (
+    record: RemoteAgentRecord,
+    settledAt: string,
+  ) {
+    const ended = record.queuedSends.filter(
+      (send) => send.wakes !== settledAt && !send.messageId.startsWith(resultPrefix(record)),
+    );
+    if (!ended.length) return record;
+    const keeps = (send: (typeof ended)[number]) =>
+      send.decision !== undefined || send.baselineTurnId !== undefined;
+    // The owner's newer message already decides what follows it.
+    if (!record.queuedSends.some((send) => send.wakes === settledAt))
+      for (const send of ended.filter(keeps)) {
+        const sender = Option.getOrNull(
+          yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
+        );
+        const route = sender ? null : yield* resolveRecipient(record, send.replyTo);
+        const threadId = sender?.id ?? route?.project.assistant?.coordinatorThreadId;
+        if (!threadId) continue;
+        const id = `cp-queued-waiting:${send.messageId}`;
+        const createdAt = yield* nowIso;
+        yield* engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(id),
+          threadId,
+          activity: {
+            id: EventId.make(id),
+            tone: "error",
+            kind: "agent-send.waiting",
+            summary: `Message waiting: ${record.title} was settled`,
+            payload: {
+              detail: send.decision
+                ? `"${record.title}" was settled before it took the user's decision, so the decision waits. Send it again to wake the agent: ${send.text}`
+                : `"${record.title}" was settled while Control Plane was confirming this message, so it may or may not have arrived. Check with cp_agent_read, then send it again if it did not: ${send.text}`,
+              agentThreadId: record.threadId,
+              messageId: send.messageId,
+            },
+            turnId: null,
+            createdAt,
+          },
+          createdAt,
+        });
+      }
+    if (ended.every(keeps)) return record;
+    yield* update(record, (current) =>
+      samePlacement(current, record)
+        ? {
+            ...current,
+            queuedSends: current.queuedSends.map((send) =>
+              !send.superseded &&
+              !keeps(send) &&
+              ended.some((old) => old.messageId === send.messageId)
+                ? { ...send, superseded: true as const }
+                : send,
+            ),
+          }
+        : current,
+    );
+    yield* dropSuperseded(record);
+    return Option.getOrNull(yield* store.get(record.threadId));
+  });
 
   // Dismiss marks an agent lost but leaves its queue so each sender hears
   // that its message was dropped. One notice per message, then dequeue.
@@ -1002,6 +1076,30 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   const nextResult = (record: RemoteAgentRecord) =>
     record.queuedSends.find((send) => send.messageId.startsWith(resultPrefix(record)));
+
+  // The head each idle agent was last offered. One that is still there a poll
+  // later is held, whatever holds it.
+  const heldHeads = new Map<string, string>();
+
+  /**
+   * Whether a result may pass a held head. A plain attempt that may have
+   * arrived is recognised by the turn that follows it, so nothing passes that.
+   */
+  const resultMayPass = (record: RemoteAgentRecord, head: RemoteAgentQueuedSend) =>
+    nextResult(record) !== undefined &&
+    !head.messageId.startsWith(resultPrefix(record)) &&
+    !head.capacityDeferred &&
+    (head.baselineTurnId === undefined ||
+      head.decision !== undefined ||
+      head.revisionOf !== undefined ||
+      head.messageId.startsWith(`cp-remote-send:${record.threadId}:instruction-`));
+
+  const resultFirst = (record: RemoteAgentRecord) => {
+    const result = nextResult(record);
+    return result
+      ? [result, ...record.queuedSends.filter((send) => send !== result)]
+      : record.queuedSends;
+  };
 
   /** The coordinator, when it can take over this manager's results now. */
   const handoverTarget = Effect.fnUntraced(function* (record: RemoteAgentRecord) {
@@ -1248,6 +1346,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       if (record.unreachableSince) {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
       }
+      if (thread?.settledAt != null) {
+        const current = yield* closeSettledQueue(record, thread.settledAt);
+        if (!current || !samePlacement(current, record)) continue;
+        record = current;
+      }
       if (record.manager && nextResult(record)) {
         // Its owner's newer message reopens it, and the result then follows.
         const reopens =
@@ -1442,6 +1545,20 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         record = released;
       }
       if (!record.waitId && record.inFlight === null && record.queuedSends.length > 0) {
+        if (thread.settledAt === null && !isThreadBusy(thread)) {
+          const head = record.queuedSends[0]!;
+          if (heldHeads.get(record.threadId) === head.messageId && resultMayPass(record, head)) {
+            yield* update(record, (current) =>
+              current.queuedSends[0]?.messageId === head.messageId && !current.inFlight
+                ? { ...current, queuedSends: resultFirst(current) }
+                : current,
+            );
+            const current = Option.getOrNull(yield* store.get(record.threadId));
+            if (!current || !samePlacement(current, record) || current.inFlight) continue;
+            record = current;
+          }
+          heldHeads.set(record.threadId, record.queuedSends[0]!.messageId);
+        }
         const next = record.queuedSends[0]!;
         // An answer to a finished report belongs to the manager who got the report.
         const answer = next.text.startsWith(answerPrefix);

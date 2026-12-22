@@ -2765,34 +2765,135 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-for (const from of ["coordinator", "manager"] as const)
+for (const [from, to] of [
+  ["coordinator", "manager"],
+  ["coordinator", "its own worker"],
+  ["manager", "worker"],
+] as const)
   for (const how of ["stopped", "interrupted"] as const)
-    it.effect(`a message queued before a crash starts once by itself (${from}, ${how})`, () =>
-      Effect.gen(function* () {
-        const f = yield* makeFixture;
-        const target = from === "coordinator" ? f.manager : f.worker;
-        const sender = from === "coordinator" ? COORDINATOR : f.manager;
-        if (from === "coordinator") yield* f.startTurn(COORDINATOR, MessageId.make("human"));
-        else yield* f.parent("parent");
-        yield* f.beginTurn(sender, TurnId.make("assign"));
-        yield* f.startTurn(target, MessageId.make("own-work"));
-        yield* f.beginTurn(target, TurnId.make("busy"));
-        yield* f.send(sender, target, "Old task");
-        yield* crash(f, target, how);
-        yield* f.drain;
-        yield* f.drain;
-        const [started, ...others] = yield* f.pending(target);
-        assert.isEmpty(others);
-        const messages = yield* f.userMessages(target);
-        assert.include(messages.find((message) => message.id === started)?.text, "Old task");
-        yield* f.finishTurn(target, TurnId.make("old"), "Old done");
-        yield* f.drain;
-        yield* f.drain;
-        // Neither it nor the message the crashed turn had taken runs again.
-        assert.isEmpty(yield* f.pending(target));
-        assert.lengthOf(yield* f.userMessages(target), messages.length);
-      }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+    for (const usePeer of [false, true])
+      it.effect(
+        `a message queued before a crash starts once by itself (${from} to ${to}, ${how}, peer: ${usePeer})`,
+        () =>
+          Effect.gen(function* () {
+            const f = yield* makeFixture;
+            const own = ThreadId.make("own-worker");
+            yield* f.createThread(own, "Own worker", { createdBy: COORDINATOR });
+            const target = to === "manager" ? f.manager : to === "worker" ? f.worker : own;
+            const sender = from === "coordinator" ? COORDINATOR : f.manager;
+            if (from === "coordinator") yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+            else yield* f.parent("parent");
+            yield* f.beginTurn(sender, TurnId.make("assign"));
+            yield* f.startTurn(target, MessageId.make("own-work"));
+            yield* f.beginTurn(target, TurnId.make("busy"));
+            if (usePeer) yield* f.peer(sender, target, "Old task");
+            else yield* f.send(sender, target, "Old task");
+            yield* crash(f, target, how);
+            yield* f.drain;
+            yield* f.drain;
+            const [started, ...others] = yield* f.pending(target);
+            assert.isEmpty(others);
+            const messages = yield* f.userMessages(target);
+            assert.include(messages.find((message) => message.id === started)?.text, "Old task");
+            yield* f.finishTurn(target, TurnId.make("old"), "Old done");
+            yield* f.drain;
+            yield* f.drain;
+            // Neither it nor the message the crashed turn had taken runs again.
+            assert.isEmpty(yield* f.pending(target));
+            assert.lengthOf(yield* f.userMessages(target), messages.length);
+          }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+      );
+
+/** What the sender was told about messages that never started. */
+const droppedNotices = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ detail: string }>`
+      SELECT json_extract(payload_json,'$.detail') AS detail FROM projection_thread_activities
+      WHERE thread_id=${threadId} AND kind='agent-send.dropped'`;
+    return rows.map((row) => row.detail);
+  });
+
+for (const from of ["coordinator", "manager"] as const)
+  for (const usePeer of [false, true])
+    it.effect(
+      `the sender hears once that a settle dropped its queued message (${from}, peer: ${usePeer})`,
+      () =>
+        Effect.gen(function* () {
+          const f = yield* makeFixture;
+          const target = from === "coordinator" ? f.manager : f.worker;
+          const sender = from === "coordinator" ? COORDINATOR : f.manager;
+          const send = (message: string) =>
+            usePeer
+              ? f.peer(sender, target, message).pipe(Effect.asVoid)
+              : f.send(sender, target, message).pipe(Effect.asVoid);
+          if (from === "coordinator") yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+          else yield* f.parent("parent");
+          yield* f.beginTurn(sender, TurnId.make("assign"));
+          yield* f.startTurn(target, MessageId.make("own-work"));
+          yield* f.beginTurn(target, TurnId.make("busy"));
+          yield* send("Later");
+          yield* f.endTurn(target, TurnId.make("busy"), "Done");
+          yield* enterState(f, target, "settled");
+          // The first pass is a server that starts after the settle, as an update does.
+          yield* f.drain;
+          yield* f.drain;
+          assert.isEmpty(yield* f.pending(target));
+          const [notice, ...others] = yield* droppedNotices(sender);
+          assert.isEmpty(others);
+          assert.include(notice, from === "coordinator" ? '"Manager"' : '"Worker"');
+          assert.include(notice, "Send it again");
+          assert.include(notice, "Later");
+          // The user reopens the agent. Only a new message starts, never the dropped one.
+          yield* f.startTurn(target, MessageId.make("reopen"));
+          yield* f.finishTurn(target, TurnId.make("reopened"), "Back");
+          yield* f.drain;
+          assert.isEmpty(yield* f.pending(target));
+          assert.lengthOf(yield* droppedNotices(sender), 1);
+          // Sent again as the notice asks, even word for word, it runs once.
+          yield* f.finishTurn(sender, TurnId.make("assign"), "Assigned");
+          if (from === "coordinator") yield* f.startTurn(COORDINATOR, MessageId.make("next"));
+          else yield* f.parent("next");
+          yield* f.beginTurn(sender, TurnId.make("next"));
+          yield* send("Later");
+          yield* f.drain;
+          assert.lengthOf(yield* f.pending(target), 1);
+          assert.lengthOf(yield* droppedNotices(sender), 1);
+        }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
     );
+
+it.effect("a result starts past an instruction that is held in front of it", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("assign"));
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.startTurn(f.manager, MessageId.make("own-work"));
+    yield* f.beginTurn(f.manager, TurnId.make("busy"));
+    yield* f.send(COORDINATOR, f.manager, "Later");
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    yield* f.drain;
+    // The coordinator's open question holds its instruction.
+    yield* f.appendActivity(COORDINATOR, "approval.requested", {
+      requestId: "approval-1",
+      requestKind: "command",
+    });
+    yield* f.endTurn(f.manager, TurnId.make("busy"), "Done");
+    yield* f.drain;
+    assert.deepEqual(yield* f.pending(f.manager), [agentPushId(f.worker, original)]);
+    yield* f.finishTurn(f.manager, TurnId.make("result"), "Read it");
+    yield* f.appendActivity(COORDINATOR, "approval.resolved", { requestId: "approval-1" });
+    yield* f.drain;
+    const [next] = yield* f.pending(f.manager);
+    const messages = yield* f.userMessages(f.manager);
+    assert.include(messages.find((message) => message.id === next)?.text, "Later");
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
 
 it.effect("a queued instruction never reopens an agent settled after it was sent", () =>
   Effect.gen(function* () {

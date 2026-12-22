@@ -117,6 +117,14 @@ const AgentResultRow = Schema.Struct({
   text: Schema.NullOr(Schema.String),
 });
 
+const SettledRequestRow = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  messageId: MessageId,
+  text: Schema.String,
+  senderId: Schema.NullOr(ThreadId),
+});
+
 const AgentDeliveryRow = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
@@ -142,6 +150,12 @@ function toRepositoryError(operation: string) {
       ? toPersistenceDecodeError(`agentPushes.${operation}:decode`)(cause)
       : toPersistenceSqlError(`agentPushes.${operation}:query`)(cause);
 }
+
+/**
+ * How far back the sender of a request that a settle ended is told so. Older
+ * ones come from before this server reported them, and are no longer news.
+ */
+export const DROPPED_REQUEST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** How far back a folded request (answered inside another turn) is still owed its result. */
 export const FOLDED_RESULT_WINDOW_MS = 6 * 60 * 60 * 1000;
@@ -675,6 +689,33 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // Messages from agents that never started before their thread was settled. The
+  // settle ended them, so reopening the thread does not run them.
+  const findSettledRequests = SqlSchema.findAll({
+    Request: Schema.Struct({ projectId: Schema.String, since: Schema.String }),
+    Result: SettledRequestRow,
+    execute: ({ projectId, since }) => sql`
+      SELECT m.thread_id AS "threadId", r.title, m.message_id AS "messageId", m.text,
+             json_extract(m.source_json, '$.threadId') AS "senderId"
+      FROM projection_threads r
+      JOIN projection_thread_messages m ON m.thread_id = r.thread_id
+      WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
+        AND m.created_at > ${since} AND m.role = 'user' AND m.message_id GLOB ${sendPattern}
+        AND json_extract(m.source_json, '$.kind') = 'agent'
+        AND json_extract(m.source_json, '$.scheduleId') IS NULL
+        AND ${notStarted}
+        AND NOT EXISTS (SELECT 1 FROM projection_turns t
+          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
+        AND EXISTS (SELECT 1 FROM orchestration_events settled
+          WHERE settled.aggregate_kind = 'thread' AND settled.stream_id = m.thread_id
+            AND settled.event_type = 'thread.settled'
+            AND settled.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
+              WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
+                substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1))))
+      ORDER BY m.rowid
+    `,
+  });
+
   // Held deliveries outlive a Project's marker (Move to Tasks), so these find
   // them without one: per thread on a turn end, and across Projects at startup.
   const findThreadHasHeldDelivery = SqlSchema.findOne({
@@ -752,6 +793,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       Effect.mapError(toRepositoryError("listWaitingResults")),
     );
 
+  const listSettledRequests = (projectId: ProjectId) =>
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      findSettledRequests({
+        projectId,
+        since: DateTime.formatIso(DateTime.makeUnsafe(now - DROPPED_REQUEST_WINDOW_MS)),
+      }),
+    ).pipe(Effect.mapError(toRepositoryError("listSettledRequests")));
+
   const listDeliveries = (
     projectId: ProjectId,
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
@@ -804,6 +853,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     listOwedContinuations,
     readAgentResult,
     listDeliveries,
+    listSettledRequests,
     listWaitingResults,
     canStartResultBatch,
     canStartManagedSend: (threadId: ThreadId, messageId: MessageId) =>

@@ -102,7 +102,7 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
-import { handOverResults } from "./resultHandover.ts";
+import { droppedNotice, handOverResults, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
@@ -1075,7 +1075,11 @@ export const make = Effect.gen(function* () {
     const pending = deliveries.filter(
       (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
     );
+    let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
     for (const [index, head] of pending.entries()) {
+      const result = head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX);
+      // Only a result may pass a request that is held for its own reasons.
+      if (waiting && !result) continue;
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {
         const followers: MessageId[] = [];
@@ -1094,7 +1098,8 @@ export const make = Effect.gen(function* () {
         const deferred = head.deferredSequence;
         if (deferred !== null && cooling.has(head.messageId)) return;
         const id = deferred !== null ? REGISTRY_RETRY_PREFIX + deferred : commandId(head.messageId);
-        yield* startDelivery(head, id, createdAt, followers).pipe(
+        const refused = yield* startDelivery(head, id, createdAt, followers).pipe(
+          Effect.as(undefined),
           Effect.tapError((error) =>
             error._tag === "AgentCapacityDeferred" &&
             isCapacityShortage(error.detail) &&
@@ -1115,7 +1120,16 @@ export const make = Effect.gen(function* () {
                 })
               : Effect.void,
           ),
+          Effect.catch((error) =>
+            result || (error._tag === "AgentCapacityDeferred" && isCapacityShortage(error.detail))
+              ? Effect.fail(error)
+              : Effect.succeed(error),
+          ),
         );
+        if (refused) {
+          waiting = refused;
+          continue;
+        }
         if (head.started) {
           cooling.add(head.messageId);
           yield* Effect.sleep("5 seconds").pipe(
@@ -1139,7 +1153,47 @@ export const make = Effect.gen(function* () {
         createdAt,
       });
     }
+    if (waiting) return yield* Effect.fail(waiting);
   });
+
+  /**
+   * Tells each sender whose message a settle ended, then takes the message's
+   * start id so it never runs. Both ids are fixed, so a restart in between
+   * repeats neither. A sender on another machine is reported to the coordinator.
+   */
+  const reportSettledRequests = Effect.fn("AgentCompletionReactor.reportSettledRequests")(
+    function* (projectId: ProjectId, coordinatorId: ThreadId | undefined) {
+      for (const request of yield* queries.listSettledRequests(projectId)) {
+        const { threadId, messageId, senderId } = request;
+        const sender = senderId === null ? null : yield* getThread(senderId);
+        const target =
+          sender && sender.deletedAt === null && sender.archivedAt === null
+            ? sender.threadId
+            : coordinatorId;
+        const createdAt = yield* nowIso;
+        if (target !== undefined)
+          yield* appendActivity({
+            id: supersededId(messageId),
+            threadId: target,
+            tone: "error",
+            kind: "agent-send.dropped",
+            ...droppedNotice(request.title, request.text),
+            messageId,
+            createdAt,
+          });
+        yield* appendActivity({
+          id: agentDeliveryStartId(messageId),
+          threadId,
+          tone: "info",
+          kind: "agent-send.dropped",
+          summary: "Queued message dropped: the agent was settled",
+          detail: "Its sender was told to send it again if it still applies.",
+          messageId,
+          createdAt,
+        });
+      }
+    },
+  );
 
   const processProject = Effect.fn("AgentCompletionReactor.processProject")(function* (
     projectId: ProjectId,
@@ -1174,6 +1228,9 @@ export const make = Effect.gen(function* () {
         );
       }
     }
+    yield* reportSettledRequests(projectId, assistant?.coordinatorThreadId).pipe(
+      warnOnFailure("dropped messages not reported", { projectId }),
+    );
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
@@ -1327,6 +1384,9 @@ export const make = Effect.gen(function* () {
           ? enqueueThreadProject(event.payload.threadId, true)
           : Effect.void;
       case "thread.settled":
+        return handOverClosed(event.payload.threadId, event.sequence, "settled").pipe(
+          Effect.andThen(enqueueThreadProject(event.payload.threadId, true)),
+        );
       case "thread.archived":
         return handOverClosed(event.payload.threadId, event.sequence, "settled");
       case "thread.session-stop-requested":

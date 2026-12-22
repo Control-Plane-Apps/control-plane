@@ -2752,11 +2752,11 @@ describe("RemoteAgentBridge routing", () => {
                 message: { text: expect.stringContaining("Ready for review.") },
               },
             ]);
-            expect(saved.state).toBe(scenario === "ordinary follow-up" ? "open" : "settled");
-            expect(saved.queuedSends).toEqual(scenario === "ordinary follow-up" ? [followUp] : []);
+            expect(saved.state).toBe("settled");
+            expect(saved.queuedSends).toEqual([]);
             yield* bridge.pollOnce;
             expect(h.pushes()).toHaveLength(1);
-            // The old follow-up stays queued. Only a new message reopens the manager.
+            // The old follow-up was dropped. Only a new message reopens the manager.
             expect(h.peer.commands).toEqual([]);
           }),
         );
@@ -3813,7 +3813,7 @@ describe("RemoteAgentBridge machine health", () => {
     }),
   );
 
-  it.effect("clears a hold on a settled idle thread without reopening it for its old queue", () =>
+  it.effect("clears a hold on a settled idle thread and reports its old queue once", () =>
     Effect.gen(function* () {
       const h = harness();
       yield* h.run(
@@ -3839,12 +3839,77 @@ describe("RemoteAgentBridge machine health", () => {
           expect(Option.getOrThrow(yield* store.get("remote-1"))).toMatchObject({
             waitId: null,
             lastResumedWaitId: waitId,
-            queuedSends: [{ messageId: "queued" }],
+            queuedSends: [],
           });
+          const notices = h.appended.filter(
+            (command) =>
+              command.type === "thread.activity.append" &&
+              command.activity.kind === "agent-send.dropped",
+          );
+          expect(notices).toMatchObject([
+            {
+              threadId: COORDINATOR,
+              activity: { payload: { detail: expect.stringContaining("Send it again") } },
+            },
+          ]);
         }),
       );
       expect(h.peer.commands).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "keeps a decision and an uncertain attempt through a settle and says once they wait",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            const store = yield* RemoteAgentStore;
+            const common = { replyTo: "coordinator", queuedAt: TEST_NOW };
+            const queuedSends = [
+              { ...common, messageId: "attempted", text: "Next.", baselineTurnId: null },
+              {
+                ...common,
+                messageId: "decided",
+                text: "Approved",
+                decision: {
+                  answer: "answer",
+                  status: "ship",
+                  opened: TEST_NOW,
+                  assignment: "assignment",
+                  version: 1,
+                  machine: "machine",
+                  project: "project",
+                  created: TEST_NOW,
+                  peerCreated: TEST_NOW,
+                },
+              },
+            ];
+            yield* seed(
+              h,
+              { inFlight: null, queuedSends },
+              { settledAt: TEST_NOW, settledOverride: "settled" },
+            );
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual(
+              queuedSends,
+            );
+          }),
+        );
+        expect(h.peer.commands).toEqual([]);
+        const ids = h.appended.flatMap((command) =>
+          command.type === "thread.activity.append" &&
+          command.activity.kind === "agent-send.waiting"
+            ? [command.commandId]
+            : [],
+        );
+        expect(new Set(ids)).toEqual(
+          new Set(["cp-queued-waiting:attempted", "cp-queued-waiting:decided"]),
+        );
+      }),
   );
 
   it.effect("clears a verified checkpoint hold and delivers its queue once", () =>

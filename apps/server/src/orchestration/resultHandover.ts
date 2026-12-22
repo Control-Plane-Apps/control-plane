@@ -15,6 +15,15 @@ import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts
 export const blockedHandoff = (manager: string, reason: "stopped" | "settled") =>
   `Handoff blocked. Manager ${manager} ${reason === "stopped" ? "was stopped" : "was settled or archived"} before receiving this result. Do not direct the worker yourself.`;
 
+/** Names the one notice about a queued message that was dropped. */
+export const supersededId = (messageId: string) => `cp-queued-superseded:${messageId}`;
+
+/** What the sender of a queued message hears once its agent was settled or moved on. */
+export const droppedNotice = (title: string, text: string) => ({
+  summary: `Queued message dropped: ${title} was settled or moved on`,
+  detail: `"${title}" was settled or took on newer work while this message waited, so it was dropped. Send it again if it still applies: ${text}`,
+});
+
 /**
  * Sends results waiting in a closed manager's thread to the coordinator. Each
  * append takes the result's own start receipt in the same commit, so the
