@@ -1,3 +1,4 @@
+import { expandedPayloadBytes, hasQuietState } from "../../quietThreads/codec.ts";
 import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
 import { readQuietPage } from "../../quietThreads/store.ts";
 import { ServerConfig } from "../../config.ts";
@@ -1217,7 +1218,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       sql`
         SELECT
           COUNT(*) AS "eventCount",
-          COALESCE(SUM(octet_length(payload_json)), 0) AS "payloadBytes"
+          COALESCE(SUM(${sql.literal(expandedPayloadBytes)}), 0) AS "payloadBytes"
         FROM orchestration_events
         WHERE sequence > ${fromSequenceExclusive}
           AND sequence <= ${toSequenceInclusive}
@@ -2120,7 +2121,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${threadId}
           AND sequence <= ${maxSequence}
-          AND ((event_type='thread.meta-updated' AND json_type(payload_json, '$.quietThread')='object') OR event_type IN (
+          AND ((event_type='thread.meta-updated' AND ${sql.literal(hasQuietState)}) OR event_type IN (
             'thread.message-sent',
             'thread.proposed-plan-upserted',
             'thread.activity-appended',

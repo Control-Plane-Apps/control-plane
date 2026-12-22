@@ -14,6 +14,7 @@ import {
   type ThreadId,
   type TurnId,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
@@ -25,6 +26,13 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { expandQuietPayload } from "../quietThreads/codec.ts";
+import {
+  cleanupUndone,
+  packPageSize,
+  packQuietPage,
+  reclaimQuietPages,
+} from "../quietThreads/compact.ts";
 import { QuietStore } from "../quietThreads/store.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import {
@@ -67,10 +75,13 @@ import {
 // Each source advances independently. In particular, activity publications
 // advance the event sequence without changing the work or receipt revision.
 const pageSize = 32;
+// These pages hold complete coordinator states, a few hundred kilobytes each.
+const statePageSize = 4;
 function recoverPages<Row extends { sequence: number }, E>(
   store: QuietStore,
   thread: string,
-  source: "thread" | "revisions" | "project",
+  source: "thread" | "restored" | "revisions" | "project" | "packed",
+  size: number,
   read: (through: number, before: number) => Effect.Effect<readonly Row[], E>,
   write: (rows: readonly Row[]) => void,
 ) {
@@ -82,7 +93,7 @@ function recoverPages<Row extends { sequence: number }, E>(
       const newest = Math.max(head, rows[0]?.sequence ?? -1);
       store.transaction(() => {
         write(rows);
-        if (rows.length < pageSize)
+        if (rows.length < size)
           store.checkpoint(thread, source, newest, newest, Number.MAX_SAFE_INTEGER);
         else store.checkpoint(thread, source, through, newest, rows[rows.length - 1]!.sequence);
       });
@@ -93,6 +104,82 @@ function recoverPages<Row extends { sequence: number }, E>(
   });
 }
 
+// Null means the row is damaged.
+function storedQuietState(payload: string) {
+  try {
+    const event = expandQuietPayload(JSON.parse(payload)) as {
+      quietThread?: { activity?: unknown; answerReceipts?: unknown };
+    } | null;
+    return event && (event.quietThread ?? {});
+  } catch {
+    return null;
+  }
+}
+
+// Pack full copies left by older versions, then shrink the file. The cursor
+// skips finished history on the next start. A thread that is moving or fails
+// waits for a later round without holding up the others.
+export const cleanQuietStorage = Effect.fn("cleanQuietStorage")(function* (
+  sql: SqlClient.SqlClient,
+  store: QuietStore,
+) {
+  const failed = new Set<string>();
+  // Report a repeating failure once. False asks for another round.
+  const attempt = <E>(step: string, work: Effect.Effect<boolean, E>) =>
+    work.pipe(
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+        if (failed.has(step)) return Effect.succeed(false);
+        failed.add(step);
+        return Effect.logWarning("Quiet cleanup failed, retrying", step, cause).pipe(
+          Effect.as(false),
+        );
+      }),
+    );
+  let threads: string[] = [];
+  let listed = false;
+  const checked = new Set<string>();
+  for (;;) {
+    listed ||= yield* attempt(
+      "list",
+      sql<{ thread_id: string }>`SELECT thread_id FROM projection_threads
+        WHERE quiet_thread_json IS NOT NULL`.pipe(
+        Effect.map((rows) => {
+          threads = rows.map((row) => row.thread_id);
+          return true;
+        }),
+      ),
+    );
+    const waiting: string[] = [];
+    for (const thread of threads) {
+      const done = yield* attempt(
+        thread,
+        Effect.gen(function* () {
+          if (!checked.has(thread)) {
+            if (yield* cleanupUndone(sql, thread, store.cursor(thread, "packed")))
+              store.checkpoint(thread, "packed", -1, -1, Number.MAX_SAFE_INTEGER);
+            checked.add(thread);
+          }
+          yield* recoverPages(
+            store,
+            thread,
+            "packed",
+            packPageSize,
+            (through, before) => packQuietPage(sql, thread, through, before),
+            () => {},
+          );
+          return true;
+        }).pipe(Effect.catchTag("QuietCleanupDeferred", () => Effect.succeed(false))),
+      );
+      if (!done) waiting.push(thread);
+    }
+    const shrunk = yield* attempt("shrink", reclaimQuietPages(sql).pipe(Effect.as(true)));
+    if (listed && shrunk && !waiting.length) return;
+    threads = waiting;
+    yield* Effect.sleep("1 minute");
+  }
+});
+
 export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* (
   sql: SqlClient.SqlClient,
   store: QuietStore,
@@ -101,35 +188,57 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
 ) {
   let lastActivity: string | null = null;
   let lastAnswers: string | null = null;
-  yield* recoverPages(
-    store,
-    thread,
-    "thread",
-    (through, before) =>
-      sql<{ sequence: number; activity: string | null; answers: string | null }>`
-      SELECT sequence, json_extract(payload_json,'$.quietThread.activity') AS activity,
-        json_extract(payload_json,'$.quietThread.answerReceipts') AS answers
+  // One bad event must not stop a coordinator from recovering.
+  const damaged: number[] = [];
+  // Read each type through its own index range. Imported history wraps the
+  // original event, and an earlier ownership of this thread stays excluded.
+  for (const [source, type] of [
+    ["thread", "thread.meta-updated"],
+    ["restored", "thread.history-restored"],
+  ] as const)
+    yield* recoverPages(
+      store,
+      thread,
+      source,
+      statePageSize,
+      (through, before) =>
+        sql<{ sequence: number; payload: string | null }>`
+      SELECT sequence, CASE WHEN event_type='thread.meta-updated' OR NOT json_valid(payload_json) THEN payload_json
+        WHEN json_extract(payload_json,'$.event.type')='thread.meta-updated'
+        THEN json_extract(payload_json,'$.event.payload') END AS payload
       FROM orchestration_events
-      WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
-        AND sequence > ${through} AND sequence < ${before}
-      ORDER BY sequence DESC LIMIT ${pageSize}`,
-    (rows) => {
-      for (const row of rows) {
-        if (row.answers && row.answers !== lastAnswers) {
-          store.recoverAnswers(thread, row.answers);
-          lastAnswers = row.answers;
+      WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type=${type}
+        AND sequence > max(${through},(SELECT coalesce(max(sequence),0) FROM orchestration_events
+          WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.deleted'
+            AND substr(command_id,1,19)='cp-project-cleanup:')) AND sequence < ${before}
+      ORDER BY sequence DESC LIMIT ${statePageSize}`,
+      (rows) => {
+        for (const { sequence, payload } of rows) {
+          if (payload === null) continue;
+          const state = storedQuietState(payload);
+          if (!state) {
+            damaged.push(sequence);
+            continue;
+          }
+          const answers = state.answerReceipts ? encodeJson(state.answerReceipts) : null;
+          const activity = state.activity ? encodeJson(state.activity) : null;
+          if (answers && answers !== lastAnswers) {
+            store.recoverAnswers(thread, answers);
+            lastAnswers = answers;
+          }
+          if (activity && activity !== lastActivity) {
+            store.recoverActivity(thread, activity);
+            lastActivity = activity;
+          }
         }
-        if (row.activity && row.activity !== lastActivity) {
-          store.recoverActivity(thread, row.activity);
-          lastActivity = row.activity;
-        }
-      }
-    },
-  );
+      },
+    );
+  if (damaged.length) yield* Effect.logWarning("Quiet recovery skipped damaged events", damaged);
   yield* recoverPages(
     store,
     thread,
     "revisions",
+    pageSize,
     (through, before) => Effect.sync(() => store.revisionPage(thread, through, before, pageSize)),
     (rows) => {
       for (const row of rows) if (row.answers) store.recoverAnswers(thread, row.answers);
@@ -141,6 +250,7 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
     store,
     thread,
     "project",
+    pageSize,
     (through, before) =>
       sql<{ sequence: number; status: string | null; deliveries: string }>`
     WITH page AS MATERIALIZED (
@@ -260,6 +370,11 @@ export const layer = Layer.effect(
       const now = () => clock.currentTimeMillisUnsafe();
       const store = new QuietStore(db);
       const engine = new QuietThreadEngine(store, now);
+      yield* Effect.forkScoped(
+        cleanQuietStorage(sql, store).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("Quiet cleanup failed", cause)),
+        ),
+      );
       const recovered = new Set<string>();
       const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
