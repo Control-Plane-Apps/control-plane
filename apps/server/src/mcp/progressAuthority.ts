@@ -26,7 +26,7 @@ export function hasProgressOrigin(sql: SqlClient, threadId: ThreadId) {
       SELECT pending_message_id FROM origin
       UNION ALL
       SELECT json_extract(a.payload_json,'$.requestId')
-      FROM projection_thread_activities a JOIN projection_turns t
+      FROM projection_thread_activities a CROSS JOIN projection_turns t
         ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
       WHERE a.thread_id=${threadId} AND a.kind='provider.user-steer.accepted'
         AND t.row_id BETWEEN (SELECT row_id FROM origin) AND (SELECT row_id FROM current_turn)

@@ -144,6 +144,63 @@ const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Un
 const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
 
+// Build eligibility once per claim. CROSS JOIN keeps accepted steers on the
+// outside so SQLite looks up each associated turn by (thread_id, turn_id).
+export function instructionWindow(
+  sql: SqlClient.SqlClient,
+  sender: ThreadId,
+  target: ThreadId,
+  active: TurnId,
+  parent: MessageId,
+  key: string,
+) {
+  return sql<{
+    reset: string | null;
+    serial: number;
+    used: number;
+    duplicate: number;
+    refusedAnswer: string | null;
+  }>`
+      WITH current_turn AS (
+        SELECT t.row_id FROM projection_thread_sessions s
+        JOIN projection_turns t ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id
+        WHERE s.thread_id=${sender} AND s.active_turn_id=${active} AND t.state='running'
+      ), boundary AS (
+        SELECT m.message_id FROM projection_thread_messages m
+        WHERE m.thread_id=${sender} AND m.role='user'
+          AND (json_extract(m.source_json,'$.kind')='remote-user' OR
+            (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
+              (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
+                OR m.message_id GLOB 'cp-status:*:question:*')))
+          AND m.message_id IN (
+            SELECT t.pending_message_id FROM projection_turns t
+            WHERE t.thread_id=${sender} AND t.turn_id IS NOT NULL
+              AND t.row_id <= (SELECT row_id FROM current_turn)
+            UNION
+            SELECT json_extract(a.payload_json,'$.requestId')
+            FROM projection_thread_activities a CROSS JOIN projection_turns t
+              ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
+            WHERE a.thread_id=${sender} AND a.kind='provider.user-steer.accepted'
+              AND t.row_id <= (SELECT row_id FROM current_turn)
+          )
+        ORDER BY m.rowid DESC LIMIT 1
+      )
+      SELECT (SELECT message_id FROM boundary) AS reset,
+        count(*) AS serial,
+        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.reset') IS (SELECT message_id FROM boundary)) AS used,
+        max(CASE WHEN refused.command_id IS NOT NULL AND json_extract(payload_json,'$.key')=${key}
+          AND json_extract(payload_json,'$.parent')=${parent} THEN (
+            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
+            WHERE a.activity_id=refused.command_id AND a.kind='agent-instruction.refused'
+          ) END) AS refusedAnswer,
+        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.key')=${key}) AS duplicate
+      FROM projection_thread_activities LEFT JOIN orchestration_command_receipts refused
+        ON refused.command_id='cp-instruction-refused:' || activity_id AND refused.status='accepted'
+      WHERE thread_id=${sender} AND kind='agent-instruction.claim'
+        AND json_extract(payload_json,'$.target')=${target}
+      HAVING EXISTS (SELECT 1 FROM current_turn)`;
+}
+
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
@@ -254,46 +311,9 @@ const make = Effect.gen(function* () {
         `The coordinator reached ${instructionLimit} instructions to this agent. A new user message to the coordinator resets this limit.`,
       );
     for (let attempt = 0; attempt < instructionLimit; attempt++) {
-      const [window] = yield* toSendFailure(sql<{
-        reset: string | null;
-        serial: number;
-        used: number;
-        duplicate: number;
-        refusedAnswer: string | null;
-      }>`
-      WITH current_turn AS (
-        SELECT t.row_id FROM projection_thread_sessions s
-        JOIN projection_turns t ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id
-        WHERE s.thread_id=${sender} AND s.active_turn_id=${active} AND t.state='running'
-      ), boundary AS (
-        SELECT m.message_id FROM projection_thread_messages m
-        WHERE m.thread_id=${sender} AND m.role='user'
-          AND (json_extract(m.source_json,'$.kind')='remote-user' OR
-            (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
-              (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
-                OR m.message_id GLOB 'cp-status:*:question:*')))
-          AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=m.thread_id
-            AND t.turn_id IS NOT NULL AND t.row_id <= (SELECT row_id FROM current_turn)
-            AND (t.pending_message_id=m.message_id OR EXISTS (
-              SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=t.thread_id
-                AND a.turn_id=t.turn_id AND a.kind='provider.user-steer.accepted'
-                AND json_extract(a.payload_json,'$.requestId')=m.message_id)))
-        ORDER BY m.rowid DESC LIMIT 1
-      )
-      SELECT (SELECT message_id FROM boundary) AS reset,
-        count(*) AS serial,
-        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.reset') IS (SELECT message_id FROM boundary)) AS used,
-        max(CASE WHEN refused.command_id IS NOT NULL AND json_extract(payload_json,'$.key')=${key}
-          AND json_extract(payload_json,'$.parent')=${parent} THEN (
-            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
-            WHERE a.activity_id=refused.command_id AND a.kind='agent-instruction.refused'
-          ) END) AS refusedAnswer,
-        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.key')=${key}) AS duplicate
-      FROM projection_thread_activities LEFT JOIN orchestration_command_receipts refused
-        ON refused.command_id='cp-instruction-refused:' || activity_id AND refused.status='accepted'
-      WHERE thread_id=${sender} AND kind='agent-instruction.claim'
-        AND json_extract(payload_json,'$.target')=${target}
-      HAVING EXISTS (SELECT 1 FROM current_turn)`);
+      const [window] = yield* toSendFailure(
+        instructionWindow(sql, sender, target, active, parent, key),
+      );
       if (!window) return yield* instructionDenied("The coordinator turn is no longer active.");
       if (window.duplicate)
         return yield* instructionDenied("This instruction was already claimed for this request.");

@@ -4015,9 +4015,9 @@ pending_approval_requests AS (
       if (threadRow.value.quietThread && messageRows.length) {
         const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
         const rows = yield* sql<{ turnId: string; direct: number }>`
-          SELECT t.turn_id AS turnId, EXISTS (
-            SELECT 1 FROM projection_thread_activities steer
-            WHERE steer.thread_id=t.thread_id AND steer.turn_id=t.turn_id
+          SELECT t.turn_id AS turnId, t.turn_id IN (
+            SELECT steer.turn_id FROM projection_thread_activities steer
+            WHERE steer.thread_id=${threadId} AND steer.turn_id IS NOT NULL
               AND steer.kind='provider.user-steer.accepted'
           ) AS direct FROM json_each(${encodeJson(ids)}) page
           JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
