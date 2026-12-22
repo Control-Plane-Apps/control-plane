@@ -116,7 +116,7 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   const renderState = resolveThreadRouteRenderState({
     environmentRemoved:
       target.kind === "server" && isEnvironmentRemoved(catalog, target.threadRef.environmentId),
-    bootstrapComplete: shell.data?.snapshot._tag === "Some",
+    snapshotStatus: shell.data?.snapshot._tag === "Some" ? shell.data.status : null,
     serverThreadShellExists: serverThreadShell !== null,
     serverThreadDetailExists: serverThreadDetail !== null,
     serverThreadDetailDeleted: serverThreadStatus === "deleted",

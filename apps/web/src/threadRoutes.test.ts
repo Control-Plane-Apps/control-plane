@@ -15,7 +15,7 @@ import {
 describe("threadRoutes", () => {
   it("returns home without waiting for a removed environment's snapshot", () => {
     const pending = {
-      bootstrapComplete: false,
+      snapshotStatus: null,
       serverThreadShellExists: false,
       serverThreadDetailExists: false,
       serverThreadDetailDeleted: false,
@@ -111,7 +111,7 @@ describe("threadRoutes", () => {
   it("keeps shell-only server threads in the loading state", () => {
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: true,
+        snapshotStatus: "live",
         serverThreadShellExists: true,
         serverThreadDetailExists: false,
         serverThreadDetailDeleted: false,
@@ -123,7 +123,7 @@ describe("threadRoutes", () => {
   it("renders server details and local drafts when they are ready", () => {
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: true,
+        snapshotStatus: "live",
         serverThreadShellExists: true,
         serverThreadDetailExists: true,
         serverThreadDetailDeleted: false,
@@ -132,7 +132,7 @@ describe("threadRoutes", () => {
     ).toBe("ready");
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: true,
+        snapshotStatus: "live",
         serverThreadShellExists: false,
         serverThreadDetailExists: false,
         serverThreadDetailDeleted: false,
@@ -144,7 +144,7 @@ describe("threadRoutes", () => {
   it("distinguishes bootstrap loading from a missing thread", () => {
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: false,
+        snapshotStatus: null,
         serverThreadShellExists: false,
         serverThreadDetailExists: false,
         serverThreadDetailDeleted: false,
@@ -153,7 +153,7 @@ describe("threadRoutes", () => {
     ).toBe("loading");
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: true,
+        snapshotStatus: "live",
         serverThreadShellExists: false,
         serverThreadDetailExists: false,
         serverThreadDetailDeleted: false,
@@ -162,10 +162,51 @@ describe("threadRoutes", () => {
     ).toBe("missing");
   });
 
+  it.each([true, false])(
+    "waits for reconnect before deciding if the thread exists (%s)",
+    (present) => {
+      const absent = {
+        environmentRemoved: false,
+        serverThreadShellExists: false,
+        serverThreadDetailExists: false,
+        serverThreadDetailDeleted: false,
+        draftThreadExists: false,
+      };
+      for (const snapshotStatus of ["cached", "synchronizing"] as const) {
+        expect(resolveThreadRouteRenderState({ ...absent, snapshotStatus })).toBe("loading");
+      }
+      const live = { ...absent, snapshotStatus: "live" as const, serverThreadShellExists: present };
+      expect(resolveThreadRouteRenderState(live)).toBe(present ? "loading" : "missing");
+      if (present) {
+        expect(resolveThreadRouteRenderState({ ...live, serverThreadDetailExists: true })).toBe(
+          "ready",
+        );
+      }
+    },
+  );
+
+  it("renders cached content and honors explicit deletion before reconnect", () => {
+    const cached = {
+      snapshotStatus: "cached" as const,
+      serverThreadShellExists: true,
+      serverThreadDetailExists: true,
+      serverThreadDetailDeleted: false,
+      draftThreadExists: false,
+    };
+    expect(resolveThreadRouteRenderState(cached)).toBe("ready");
+    expect(
+      resolveThreadRouteRenderState({
+        ...cached,
+        serverThreadDetailExists: false,
+        serverThreadDetailDeleted: true,
+      }),
+    ).toBe("missing");
+  });
+
   it("redirects deleted shell-only threads", () => {
     expect(
       resolveThreadRouteRenderState({
-        bootstrapComplete: true,
+        snapshotStatus: "live",
         serverThreadShellExists: true,
         serverThreadDetailExists: false,
         serverThreadDetailDeleted: true,

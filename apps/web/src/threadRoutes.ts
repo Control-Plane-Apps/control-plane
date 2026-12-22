@@ -1,4 +1,5 @@
 import { scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentShellStatus } from "@cp/client-runtime/state/shell";
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@cp/contracts";
 import type { DraftId } from "./composerDraftStore";
 
@@ -22,14 +23,14 @@ export type ThreadRouteRenderState = "loading" | "ready" | "missing";
 
 export function resolveThreadRouteRenderState(input: {
   environmentRemoved?: boolean;
-  bootstrapComplete: boolean;
+  snapshotStatus: EnvironmentShellStatus | null;
   serverThreadShellExists: boolean;
   serverThreadDetailExists: boolean;
   serverThreadDetailDeleted: boolean;
   draftThreadExists: boolean;
 }): ThreadRouteRenderState {
   if (input.environmentRemoved) return "missing";
-  if (!input.bootstrapComplete) {
+  if (input.snapshotStatus === null) {
     return "loading";
   }
   if (input.serverThreadDetailExists || input.draftThreadExists) {
@@ -38,7 +39,8 @@ export function resolveThreadRouteRenderState(input: {
   if (input.serverThreadDetailDeleted) {
     return "missing";
   }
-  return input.serverThreadShellExists ? "loading" : "missing";
+  // A cached snapshot can predate the linked thread. Only a live snapshot proves absence.
+  return input.serverThreadShellExists || input.snapshotStatus !== "live" ? "loading" : "missing";
 }
 
 export function buildThreadRouteParams(ref: ScopedThreadRef): {
