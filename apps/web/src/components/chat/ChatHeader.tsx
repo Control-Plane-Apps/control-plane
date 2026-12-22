@@ -52,6 +52,7 @@ interface ChatHeaderProps {
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
+  statusButton?: React.ReactNode;
   rightPanelOpen: boolean;
   /** The thread's role when `activeProject` is a Project. */
   assistantRole?: AssistantThreadRole | null | undefined;
@@ -110,6 +111,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadTitle,
   isServerThread,
   activeProject,
+  statusButton,
   rightPanelOpen,
   assistantRole = null,
   onOpenCoordinator,
@@ -416,6 +418,7 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {statusButton}
       {coordinatorProject === null ? (
         <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1" />
       ) : null}

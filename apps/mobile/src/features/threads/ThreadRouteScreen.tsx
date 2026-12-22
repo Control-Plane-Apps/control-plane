@@ -422,7 +422,24 @@ function ThreadRouteContent(
   const markReadingQuiet = useCallback((open: boolean) => {
     readingQuiet.current = open;
   }, []);
-  const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
+  const openStatus = useCallback(
+    (target: import("@cp/client-runtime/state/projectSummary").StatusCardTarget = {}) => {
+      navigation.dispatch(CommonActions.setParams({ statusCard: target }));
+    },
+    [navigation],
+  );
+  const statusTarget = useMemo(
+    () => params.statusCard ?? (params.decisionsOpen ? {} : undefined),
+    [params.statusCard, params.decisionsOpen],
+  );
+  const coordinatorBoard =
+    assistantTimeline?.role === "coordinator" && !assistantTimeline.globalAssistant;
+  const quietDeck = useQuietDeck(
+    selectedThreadProject,
+    routeThreadIdentity ?? "",
+    quiet,
+    coordinatorBoard ? openStatus : undefined,
+  );
   const renderBeforeMessage = useMemo(
     () =>
       quiet && quietHistory?.updates.before.size && selectedThreadProject
@@ -473,8 +490,7 @@ function ThreadRouteContent(
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
-    decisionsOpen: params.decisionsOpen === true,
-    closeDecisions: () => navigation.dispatch(CommonActions.setParams({ decisionsOpen: false })),
+    openStatus,
   });
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
@@ -491,7 +507,7 @@ function ThreadRouteContent(
     ? coordinatorTitleMaxWidth({
         windowWidth,
         safeAreaHorizontal: Math.max(safeAreaInsets.left, safeAreaInsets.right),
-        hasStatusCount: false,
+        hasStatusCount: projectChrome !== null,
       })
     : undefined;
   const projectHeader = useCallback(
@@ -1006,6 +1022,12 @@ function ThreadRouteContent(
     if (Platform.OS !== "android") return [];
 
     const actions: AndroidHeaderAction[] = [];
+    if (coordinatorBoard)
+      actions.push({
+        accessibilityLabel: "Status",
+        icon: "checkmark.circle",
+        onPress: () => openStatus(),
+      });
     if (props.onReturnToThread) {
       actions.push({
         accessibilityLabel: "Return to chat",
@@ -1039,6 +1061,8 @@ function ThreadRouteContent(
     }
     return actions;
   }, [
+    coordinatorBoard,
+    openStatus,
     assistantHeader.androidActions,
     showGitControls,
     inspectorMode,
@@ -1299,9 +1323,11 @@ function ThreadRouteContent(
           statuses={selectedThreadProject?.assistant?.statuses}
         >
           <ThreadDetailScreen
-            statusTarget={params.statusCard}
+            statusTarget={statusTarget}
             consumeStatusTarget={() =>
-              navigation.dispatch(CommonActions.setParams({ statusCard: undefined }))
+              navigation.dispatch(
+                CommonActions.setParams({ statusCard: undefined, decisionsOpen: false }),
+              )
             }
             selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
             repository={selectedThreadProject?.repositoryIdentity ?? null}
@@ -1396,9 +1422,7 @@ function ThreadRouteContent(
             }
             composerPlaceholder={assistantScreen?.composerPlaceholder}
             replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
-            composerAccessory={
-              quietDeck.deck ?? assistantScreen?.composerAccessory ?? projectChrome?.deck
-            }
+            composerAccessory={quietDeck.deck ?? assistantScreen?.composerAccessory}
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
             }
@@ -1409,7 +1433,9 @@ function ThreadRouteContent(
                     draftRevision: composer.draftQuietRevision,
                     statuses: selectedThreadProject?.assistant?.statuses ?? [],
                     auto:
-                      autoDecision && cardForDecision(autoDecision, quietDeck.decisions)
+                      !coordinatorBoard &&
+                      autoDecision &&
+                      cardForDecision(autoDecision, quietDeck.decisions)
                         ? {
                             target: autoDecision,
                             blocked: () => conversing || !!quietDeck.deck || readingQuiet.current,

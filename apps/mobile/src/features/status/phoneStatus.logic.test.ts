@@ -1,6 +1,7 @@
 import { statusDecisionContext } from "@cp/contracts";
 import {
-  statusCardHeight,
+  statusAttention,
+  targetedQuestions,
   statusCardDestination,
   statusReplies,
 } from "@cp/client-runtime/state/projectSummary";
@@ -242,19 +243,6 @@ it("shows the same outcome progress for release and unslated work", () => {
   }
 });
 
-it("measures each opening once and only shrinks when space is lost", () => {
-  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
-  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
-  const first = statusCardHeight(undefined, 800, 563, 700);
-  expect(first).toBe(563);
-  for (const content of [120, 720, 300, 950, 750])
-    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
-  const small = statusCardHeight(first, 600, 750, 280);
-  expect(small).toBe(280);
-  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
-  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
-});
-
 it("lights the composer stack for a decision in the other tab until answered", () => {
   const slated = status("export", { nextDeploy: true });
   const other = status("choice", { kind: "decide", questions: [first] });
@@ -301,4 +289,14 @@ it("keeps readable phone decision context without legacy assignment and receipt 
   expect(statusDecisionContext(undefined, "This lets the team publish.")).toBe(
     "This lets the team publish.",
   );
+});
+
+it("prioritizes action over question across tabs and highlights the requested version", () => {
+  const attention = (...statuses: ProjectStatus[]) =>
+    statusAttention(phoneBoard(statuses).map((line) => line.stage))?.symbol;
+  const choice = status("choice", { questions: [first, second], kind: "decide" });
+  expect(attention(choice)).toBe("?");
+  expect(attention(choice, status("login", { nextDeploy: true, kind: "your-move" }))).toBe("!");
+  expect(attention({ ...choice, questions: [] })).toBeUndefined();
+  expect(targetedQuestions([first, second], second.openedAt)).toEqual([second, first]);
 });

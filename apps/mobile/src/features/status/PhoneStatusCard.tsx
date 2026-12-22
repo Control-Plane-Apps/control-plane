@@ -6,6 +6,7 @@ import {
   type ProjectStatusUpdate,
 } from "@cp/contracts";
 import { statusReplies } from "@cp/client-runtime/state/projectSummary";
+
 import * as Crypto from "expo-crypto";
 import { useSyncExternalStore, useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Linking, Pressable, ScrollView, View } from "react-native";
@@ -21,6 +22,7 @@ import {
   type Picks,
 } from "./phoneStatus.logic";
 
+const answerDrafts = new Map<string, Picks>();
 const replies = statusReplies(() => Crypto.randomUUID());
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
@@ -251,9 +253,6 @@ export function PhoneStatusCard({
   next,
   select,
   hide,
-  maxHeight,
-  openHeight,
-  onMeasure,
   actions,
 }: {
   lines: readonly PhoneLine[];
@@ -261,9 +260,6 @@ export function PhoneStatusCard({
   next: boolean;
   select: (next: boolean, id?: string) => void;
   hide: () => void;
-  maxHeight: number;
-  openHeight: number | undefined;
-  onMeasure: (height: number) => void;
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
@@ -273,7 +269,11 @@ export function PhoneStatusCard({
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
-  const [picks, setPicks] = useState<Picks>({});
+  const [picks, updatePicks] = useState<Picks>(() => answerDrafts.get(key) ?? {});
+  const setPicks = (next: Picks) => {
+    answerDrafts.set(key, next);
+    updatePicks(next);
+  };
   const [fade, setFade] = useState(false);
   const height = useRef(0);
   const content = useRef(0);
@@ -281,11 +281,7 @@ export function PhoneStatusCard({
   const updateFade = () => setFade(content.current > height.current + scroll.current + 1);
   const multi = !!line && line.questions.length > 1;
   const showSubmit = multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object");
-  // Leave the header and at least one scrollable line above the reply controls.
-  const replyHeight = Math.max(
-    30,
-    Math.min(100, (openHeight ?? maxHeight) - (showSubmit ? 168 : 108)),
-  );
+  const replyHeight = 100;
   const answers = selectedAnswers(line?.questions ?? [], picks);
   const run = async (action: () => Promise<void>) => {
     if (lock.current) return;
@@ -309,25 +305,7 @@ export function PhoneStatusCard({
   };
   const header = { color: c.muted, fontSize: 15, fontWeight: "500" } as const;
   return (
-    <View
-      onLayout={
-        openHeight === undefined ? (event) => onMeasure(event.nativeEvent.layout.height) : undefined
-      }
-      style={{
-        marginHorizontal: 12,
-        marginBottom: 10,
-        paddingTop: 10,
-        paddingHorizontal: 18,
-        paddingBottom: 6,
-        borderRadius: 24,
-        borderWidth: 1,
-        borderColor: c.border,
-        backgroundColor: c.paper,
-        boxShadow: "0 6px 24px rgba(0,0,0,.06)",
-        height: openHeight,
-        maxHeight,
-      }}
-    >
+    <View style={{ flex: 1, paddingHorizontal: 18, paddingVertical: 6, backgroundColor: c.paper }}>
       <View style={{ ...row, height: 36, marginBottom: 6, gap: 14 }}>
         {line ? (
           <>
@@ -396,7 +374,7 @@ export function PhoneStatusCard({
           <Text style={header}>Hide</Text>
         </Pressable>
       </View>
-      <View style={openHeight === undefined ? { flexShrink: 1 } : { flex: 1 }}>
+      <View style={{ flex: 1 }}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
           nestedScrollEnabled

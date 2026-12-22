@@ -134,7 +134,6 @@ export { COMPOSER_COLLAPSED_CHROME, COMPOSER_EXPANDED_CHROME } from "./composerC
 export interface ThreadComposerProps {
   readonly approvalPanel?: ReactNode;
   readonly replyBar?: ReactNode;
-  readonly statusButton?: ReactNode;
   /** Takes the resting iPhone pill's placeholder slot, e.g. the Reconnecting line. */
   readonly placeholderAccessory?: ReactNode;
   readonly draftMessage: string;
@@ -782,7 +781,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onPickFiles={props.onPickDraftFiles}
               />
             ) : null}
-            {!showsToolbarLayout ? props.statusButton : null}
             {showsToolbarLayout && stripAttachments.length > 0 ? (
               <Animated.View
                 className="px-[14px] pb-2.5"
@@ -1072,7 +1070,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                       onPickMedia={props.onPickDraftMedia}
                       onPickFiles={props.onPickDraftFiles}
                     />
-                    {props.statusButton}
                     <ComposerInlineControl
                       accessibilityLabel="Model and reasoning settings"
                       emphasized

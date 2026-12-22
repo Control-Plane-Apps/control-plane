@@ -474,15 +474,26 @@ export function agentSummarySubagents(
   ];
 }
 
-// The first layout measures the content. While open only a tighter space
-// constraint (such as the phone keyboard) can reduce the chosen height.
-export function statusCardHeight(
-  previous: number | undefined,
-  screen: number,
-  content: number,
-  available: number,
+export function statusAttention(stages: readonly string[]) {
+  if (stages.includes("stuck")) return { symbol: "!", label: "Action needed", color: "#dc2626" };
+  if (stages.includes("question"))
+    return { symbol: "?", label: "Question waiting", color: "#ea7500" };
+  return null;
+}
+
+// Bring a linked question to the top without changing the order of its siblings.
+export function targetedQuestions<T extends { openedAt: string }>(
+  questions: T[],
+  openedAt?: string,
 ) {
-  return Math.min(available, previous ?? Math.max(screen / 2, content));
+  const index = openedAt ? questions.findIndex((q) => q.openedAt === openedAt) : -1;
+  return index > 0
+    ? [
+        ...questions.slice(index, index + 1),
+        ...questions.slice(0, index),
+        ...questions.slice(index + 1),
+      ]
+    : questions;
 }
 
 export interface StatusCardTarget {

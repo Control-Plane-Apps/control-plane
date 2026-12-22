@@ -1,8 +1,10 @@
+import { ProjectStatusPanel } from "./ProjectStatusPanel";
 import {
   inactiveStatusDot,
   statusReplies,
   statusCardDestination,
-  statusCardHeight,
+  targetedQuestions,
+  statusAttention,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { randomUUID } from "../../lib/utils";
@@ -480,41 +482,56 @@ export function requestStatusCard(
   useCardRequest.setState({ threadKey, target }, true);
 }
 
-function sizeOnOpen(card: HTMLElement | null) {
-  if (!card) return;
-  // Only measure on mount. Changing tabs or opening a line should never move the header.
-  let pinned = statusCardHeight(
-    undefined,
-    window.innerHeight,
-    card.getBoundingClientRect().height,
-    window.innerHeight,
-  );
-  card.style.height = pinned + "px";
-  const observer = new ResizeObserver(() => {
-    const available = card.getBoundingClientRect().height;
-    if (available > 0 && available < pinned) {
-      pinned = available;
-      card.style.height = pinned + "px";
-    }
-  });
-  observer.observe(card);
-  return () => observer.disconnect();
-}
-
 export function useStatusCard(
   rows: readonly ProjectStatus[],
   actions: CardActions,
   scope: string,
   threadKey?: string | null,
+  panel?: { open: boolean; show: () => void; close: () => void },
 ) {
   const lines = useMemo(() => cardLines(rows), [rows]);
-  const [page, setPage] = useState<{ scope: string; next: boolean; id?: string }>();
-  const visible = page?.scope === scope;
-  const line = visible ? lines.find((l) => l.row.id === page?.id) : undefined;
-  const next = line ? !!line.row.nextDeploy : !!page?.next;
-  const hide = () => setPage(undefined);
-  const available = !!lines.length;
+  const [page, setPage] = useState<{
+    scope: string;
+    next: boolean;
+    id?: string;
+    openedAt?: string | undefined;
+  }>();
+  const visible = panel ? panel.open : page?.scope === scope;
+  const selectedLine = visible ? lines.find((l) => l.row.id === page?.id) : undefined;
+  const line = selectedLine && {
+    ...selectedLine,
+    questions: targetedQuestions(selectedLine.questions, page?.openedAt),
+  };
   const defaultNext = lines.some((l) => l.row.nextDeploy);
+  const next = line ? !!line.row.nextDeploy : (page?.next ?? defaultNext);
+  const hide = () => {
+    setPage(undefined);
+    panel?.close();
+  };
+  const available = !!lines.length || !!panel;
+  const attention = statusAttention(lines.map((l) => l.state));
+  const waiting = lines.find((l) => l.questions.length);
+  const question = waiting?.questions[0];
+  const shortcut =
+    waiting && question ? (
+      <button
+        type="button"
+        className="sc-shortcut"
+        onClick={() => {
+          setPage({ scope, next: !!waiting.row.nextDeploy, id: waiting.row.id });
+          panel?.show();
+        }}
+      >
+        <strong>?</strong> {question.question}
+      </button>
+    ) : null;
+  const toggle = () => {
+    if (visible) hide();
+    else {
+      setPage({ scope, next: defaultNext });
+      panel?.show();
+    }
+  };
 
   const pending = lines.some((l) => l.questions.length);
   if (page && page.scope !== scope) setPage(undefined);
@@ -523,19 +540,19 @@ export function useStatusCard(
     const key = (e: KeyboardEvent) => {
       if (isStatusShortcut(e)) {
         e.preventDefault();
-        if (!e.repeat)
-          setPage((old) => (old?.scope === scope ? undefined : { scope, next: defaultNext }));
+        if (!e.repeat) toggle();
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [scope, available, defaultNext]);
+  });
   const request = useCardRequest((state) => (state?.threadKey === threadKey ? state : null));
   const [handled, setHandled] = useState<typeof request>(null);
   if (request && request !== handled) {
     setHandled(request);
     setPage({
       scope,
+      openedAt: request.target.openedAt,
       ...statusCardDestination(
         lines.map((l) => l.row),
         request.target,
@@ -543,19 +560,23 @@ export function useStatusCard(
     });
   }
   useEffect(() => {
-    if (request && useCardRequest.getState() === request) useCardRequest.setState(null, true);
-  }, [request]);
+    if (request && useCardRequest.getState() === request) {
+      useCardRequest.setState(null, true);
+      panel?.show();
+    }
+  }, [request, panel]);
   const button = available ? (
     <button
       type="button"
       className="sc-toggle"
       aria-label="Status"
       aria-expanded={visible}
-      onClick={() => (visible ? hide() : setPage({ scope, next: defaultNext }))}
+      aria-description={attention?.label}
+      onClick={toggle}
     >
       <svg
-        width="18"
-        height="18"
+        width="21"
+        height="21"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
@@ -569,11 +590,16 @@ export function useStatusCard(
           width="17"
           height="8.5"
           rx="3.5"
-          {...(pending
+          {...(pending && attention?.symbol === "?"
             ? { stroke: "var(--sc-question, #f97316)", fill: "var(--sc-question, #f97316)" }
             : {})}
         />
       </svg>
+      {attention && (
+        <span aria-hidden style={{ background: attention.color }}>
+          {attention.symbol}
+        </span>
+      )}
     </button>
   ) : null;
   if (
@@ -601,11 +627,11 @@ export function useStatusCard(
         />
       </div>
     );
-    return { card, button, hide, line: line.row };
+    return { card, button, shortcut, hide, line: line.row };
   }
   const dot = inactiveStatusDot(lines, (l) => (!!l.row.nextDeploy !== next ? l.state : undefined));
   const card = visible ? (
-    <section ref={sizeOnOpen} className="sc-card" aria-label="Status">
+    <ProjectStatusPanel>
       <header>
         {line ? (
           <button type="button" className="sc-back" onClick={() => setPage({ scope, next })}>
@@ -659,7 +685,7 @@ export function useStatusCard(
             ))}
         </ul>
       )}
-    </section>
+    </ProjectStatusPanel>
   ) : null;
-  return { card, button, hide, line: line?.row };
+  return { card, button, shortcut, hide, line: line?.row };
 }

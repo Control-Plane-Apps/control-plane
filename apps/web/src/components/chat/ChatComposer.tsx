@@ -1090,8 +1090,6 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
-  statusOpen?: boolean;
-  statusButton?: React.ReactNode;
 
   replyBar?: React.ReactNode;
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
@@ -4447,10 +4445,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // its collapsed thumbnail is enough to signal that the draft has images.
     return nonPersistedComposerImageIdSet.has(image.id) && !failedInCurrentEnvironment;
   });
-  // Status keeps its composer controls available while the timeline scrolls.
   // Banners and the tasks badge can stay docked over a resting composer.
   const composerHasExpandedChrome =
-    props.statusOpen === true ||
     showComposerTopDrawer ||
     isTasksDrawerOpen ||
     composerMenuOpen ||
@@ -6517,7 +6513,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </Tooltip>
                 </>
               ) : null}
-              {!isComposerApprovalState && props.statusButton}
               <div
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"

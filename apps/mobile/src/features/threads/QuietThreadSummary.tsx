@@ -462,6 +462,7 @@ export function useQuietDeck(
   project: EnvironmentProject | null,
   threadKey: string,
   state: QuietThreadState | undefined,
+  openStatus?: (target: { statusId: string; openedAt: string }) => void,
 ) {
   const { decisions: allDecisions, boards } = useMobileStatusOverview(
     state && project ? project.environmentId : null,
@@ -500,6 +501,8 @@ export function useQuietDeck(
         }
       },
       open: (decision: QuietDecision, position: number, total: number) => {
+        if (openStatus)
+          return openStatus({ statusId: decision.statusId, openedAt: decision.openedAt });
         const item = cardForDecision(decision, decisions);
         if (!item) {
           Alert.alert(
@@ -524,7 +527,7 @@ export function useQuietDeck(
         />
       ) : null,
     }),
-    [decisions, sent, boards, actions, threadKey, focused, current, changed, project],
+    [decisions, sent, boards, actions, threadKey, focused, current, changed, project, openStatus],
   );
 }
 

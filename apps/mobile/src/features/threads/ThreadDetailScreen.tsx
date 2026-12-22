@@ -79,7 +79,6 @@ import Animated, {
   Easing,
   FadeInDown,
   FadeOut,
-  ZoomOut,
   ReduceMotion,
   useAnimatedReaction,
   useAnimatedStyle,
@@ -404,14 +403,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const statusCard = usePhoneStatus(
     focusedThread ? props.assistantTimeline : null,
     selectedThreadKey,
-    Math.max(
-      170,
-      windowHeight -
-        navigationHeaderHeight -
-        (isKeyboardVisible ? liveKeyboardHeight : composerBottomInset) -
-        (composerExpanded ? 142 : 92),
-    ),
-    props.onChangeDraftMessage,
     props.activePendingApproval ||
       props.activePendingUserInput ||
       props.replaceComposer ||
@@ -1245,11 +1236,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     ) : null}
                   </View>
                 ) : null}
-                {activeUserInputRequestId === null && !props.replaceComposer && statusCard.card ? (
-                  <Animated.View exiting={ZoomOut.duration(140).reduceMotion(ReduceMotion.System)}>
-                    {statusCard.card}
-                  </Animated.View>
-                ) : props.composerAccessory && activeUserInputRequestId === null ? (
+                {statusCard.screen}
+                {activeUserInputRequestId === null && !props.replaceComposer && statusCard.shortcut}
+                {props.composerAccessory && activeUserInputRequestId === null ? (
                   <View
                     className="shrink-0 px-5 pb-1"
                     style={
@@ -1320,7 +1309,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   />
                 ) : null}
                 <ThreadComposer
-                  statusButton={statusCard.button}
                   replyContext={reply}
                   replyBar={
                     reply ? (
@@ -1360,7 +1348,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     props.creationState?.kind === "preparing" ? "Starting the task…" : null
                   }
                   bottomInset={composerBottomInset}
-                  onChangeDraftMessage={statusCard.onChange}
+                  onChangeDraftMessage={props.onChangeDraftMessage}
                   onPickDraftMedia={props.onPickDraftMedia}
                   onPickDraftFiles={props.onPickDraftFiles}
                   onNativePasteText={props.onNativePasteText}

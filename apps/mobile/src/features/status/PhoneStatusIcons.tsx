@@ -1,3 +1,5 @@
+import { statusAttention } from "@cp/client-runtime/state/projectSummary";
+import { AppText as Text } from "../../components/AppText";
 import { Pressable, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -25,28 +27,22 @@ export function useStatusColors() {
   };
 }
 export function StatusToggle({
-  open,
-  waiting,
+  lines,
   toggle,
 }: {
-  open: boolean;
-  waiting: boolean;
+  lines: readonly PhoneLine[];
   toggle: () => void;
 }) {
   const c = useStatusColors();
-  const front = waiting ? c.question : c.ink;
+  const attention = statusAttention(lines.map((l) => l.stage));
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="Status"
-      accessibilityState={{ expanded: open }}
+      accessibilityLabel={attention ? "Status, " + attention.label : "Status"}
       onPress={toggle}
       className="size-11 items-center justify-center"
     >
-      <View
-        className="size-9 items-center justify-center rounded-full"
-        style={{ backgroundColor: open ? c.selected : "transparent" }}
-      >
+      <View className="size-9 items-center justify-center rounded-full">
         <Svg
           width={22}
           height={22}
@@ -59,10 +55,29 @@ export function StatusToggle({
           <Path d="M4.8 9.8Q5.3 7.8 7.5 7.8H16.5Q18.7 7.8 19.2 9.8M6.3 5.6Q6.8 3.6 9 3.6H15Q17.2 3.6 17.7 5.6" />
           <Path
             d="M7 12H17Q20.5 12 20.5 15.5V17Q20.5 20.5 17 20.5H7Q3.5 20.5 3.5 17V15.5Q3.5 12 7 12Z"
-            stroke={front}
-            fill={waiting ? front : "none"}
+            stroke={c.ink}
+            fill="none"
           />
         </Svg>
+        {attention && (
+          <View
+            style={{
+              position: "absolute",
+              right: 0,
+              top: 0,
+              width: 17,
+              height: 17,
+              borderRadius: 9,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: attention.color,
+            }}
+          >
+            <Text style={{ color: "white", fontSize: 13, fontWeight: "700" }}>
+              {attention.symbol}
+            </Text>
+          </View>
+        )}
       </View>
     </Pressable>
   );

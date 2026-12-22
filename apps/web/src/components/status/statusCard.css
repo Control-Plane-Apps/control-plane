@@ -1,12 +1,3 @@
-/* A tall existing draft takes priority over the scrollable card. */
-[data-chat-composer-stack][data-status-open] {
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100dvh - 64px);
-}
-[data-chat-composer-stack][data-status-open] > :not(.sc-card) {
-  flex-shrink: 0;
-}
 .sc-card,
 .sc-toggle {
   color: var(--text);
@@ -23,14 +14,11 @@
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  margin-bottom: 10px;
+  height: 100%;
+  flex: 1;
   min-height: 0;
-  max-height: calc(100dvh - 64px);
+
   padding: 9px 18px 6px;
-  border-radius: var(--r-composer);
-  border: var(--card-border);
-  background: var(--composer);
-  box-shadow: var(--card-shadow);
   font-size: 14px;
   line-height: 21px;
   overflow-wrap: anywhere;
@@ -403,4 +391,43 @@
 }
 .sc-reply button:disabled {
   opacity: 0.5;
+}
+
+.sc-toggle {
+  position: relative;
+  color: var(--text);
+  width: 34px;
+  height: 34px;
+}
+.sc-toggle span,
+.sc-shortcut strong {
+  display: inline-grid;
+  place-items: center;
+  color: white;
+  background: #ea7500;
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  font: bold 12px/1 system-ui;
+}
+.sc-toggle span {
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+.sc-shortcut {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 8px;
+  margin-bottom: 4px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.sc-shortcut:hover {
+  text-decoration: underline;
 }

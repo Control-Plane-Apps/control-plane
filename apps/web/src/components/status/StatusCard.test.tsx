@@ -567,7 +567,7 @@ it.each([true, false])(
   },
 );
 
-it("keeps the amber composer stack when only the other tab has a question", async () => {
+it("keeps the amber header mark when only the other tab has a question", async () => {
   vi.stubGlobal("window", new EventTarget());
   let view!: ReactTestRenderer;
   function Tabs({ resolved }: { resolved: boolean }) {
@@ -674,6 +674,58 @@ it("hides legacy receipt detail while keeping the decision and its readable cont
     expect(text()).not.toContain("abcdef123");
     await act(async () => view.update(fixture("The notes are ready to publish.")));
     expect(text()).toContain("The notes are ready to publish.");
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("opens a specific question in the controlled panel, keeps action priority and clears the shortcut", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  const show = vi.fn(),
+    close = vi.fn();
+  function Board({ open, answered = false }: { open: boolean; answered?: boolean }) {
+    const { shortcut, card, button } = useStatusCard(
+      [
+        { ...row, questions: answered ? [] : row.questions! },
+        { ...row, id: "login", kind: "your-move", questions: [], nextDeploy: false },
+      ],
+      { updating: [], answer },
+      "controlled",
+      "controlled",
+      { open, show, close },
+    );
+    return (
+      <>
+        {button}
+        {shortcut}
+        {card}
+      </>
+    );
+  }
+  try {
+    await act(async () => {
+      view = create(<Board open={false} />);
+    });
+    const shortcut = () => view.root.findAllByProps({ className: "sc-shortcut" });
+    expect(shortcut()).toHaveLength(1);
+    expect(view.root.findByProps({ "aria-label": "Status" }).props["aria-description"]).toBe(
+      "Action needed",
+    );
+    await act(async () => shortcut()[0]!.props.onClick());
+    expect(show).toHaveBeenCalledOnce();
+    await act(async () => view.update(<Board open />));
+    expect(view.root.findByType("h2").findByType("span").children).toContain(row.title);
+    await act(async () =>
+      requestStatusCard("controlled", { statusId: row.id, openedAt: second.openedAt }),
+    );
+    const content = JSON.stringify(view.toJSON());
+    expect(content.indexOf(second.question)).toBeLessThan(content.lastIndexOf(first.question));
+    await act(async () => view.update(<Board open answered />));
+    expect(shortcut()).toHaveLength(0);
+    await act(async () => view.root.findByProps({ "aria-label": "Hide Status" }).props.onClick());
+    expect(close).toHaveBeenCalledOnce();
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();
