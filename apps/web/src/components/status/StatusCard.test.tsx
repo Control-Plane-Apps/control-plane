@@ -555,3 +555,38 @@ it.each([true, false])(
     }
   },
 );
+
+it("keeps the amber composer stack when only the other tab has a question", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  function Tabs({ resolved }: { resolved: boolean }) {
+    const { card, button } = useStatusCard(
+      [
+        { ...row, kind: "in-progress", state: "working", questions: [] },
+        { ...row, id: "other", nextDeploy: false, questions: resolved ? [] : [first] },
+      ],
+      { updating: [] },
+      "tabs",
+    );
+    return (
+      <>
+        {button}
+        {card}
+      </>
+    );
+  }
+  try {
+    await act(async () => {
+      view = create(<Tabs resolved={false} />);
+    });
+    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    expect(view.root.findByProps({ "aria-pressed": true }).children).toEqual(["Next deploy"]);
+    const stack = () => view.root.findByProps({ className: "sc-toggle" }).findByType("rect");
+    expect(stack().props.fill).toContain("--sc-question");
+    await act(async () => view.update(<Tabs resolved />));
+    expect(stack().props.fill).toBeUndefined();
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});

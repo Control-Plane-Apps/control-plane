@@ -86,3 +86,7 @@ export function legacyQuestion(line: PhoneLine | undefined) {
     ? line.status.decision
     : undefined;
 }
+
+export function phoneHasQuestions(lines: readonly PhoneLine[]) {
+  return lines.some((line) => line.questions.length > 0);
+}

@@ -11,6 +11,7 @@ import {
   phoneLineLabel,
   phoneStatusPageKey,
   phoneBoard,
+  phoneHasQuestions,
   phoneLine,
   selectedAnswers,
 } from "./phoneStatus.logic";
@@ -245,4 +246,18 @@ it("measures each opening once and only shrinks when space is lost", () => {
   expect(small).toBe(280);
   expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
   expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
+});
+
+it("lights the composer stack for a decision in the other tab until answered", () => {
+  const slated = status("export", { nextDeploy: true });
+  const other = status("choice", { kind: "decide", questions: [first] });
+  expect(phoneHasQuestions(phoneBoard([slated, other]))).toBe(true);
+  expect(
+    phoneHasQuestions(
+      phoneBoard([slated, { ...other, questions: [{ ...first, answeredAt: later }] }]),
+    ),
+  ).toBe(false);
+  expect(phoneHasQuestions(phoneBoard([slated, status("login", { kind: "your-move" })]))).toBe(
+    false,
+  );
 });

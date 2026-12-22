@@ -8,7 +8,12 @@ import { Keyboard, useWindowDimensions } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
-import { legacyQuestion, phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
+import {
+  legacyQuestion,
+  phoneHasQuestions,
+  phoneBoard,
+  phoneStatusPageKey,
+} from "./phoneStatus.logic";
 import { PhoneStatusCard } from "./PhoneStatusCard";
 import { StatusToggle } from "./PhoneStatusIcons";
 import { usePhoneStatusActions } from "./usePhoneStatusActions";
@@ -65,7 +70,7 @@ export function usePhoneStatus(
     button: available ? (
       <StatusToggle
         open={open}
-        waiting={lines.some((l) => l.questions.length > 0)}
+        waiting={phoneHasQuestions(lines)}
         toggle={() => {
           if (open) hide();
           else {

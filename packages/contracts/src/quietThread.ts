@@ -339,7 +339,7 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
         (message.role === "assistant" &&
           message.turnId &&
           automated.has(message.turnId) &&
-          boardTurns.has(message.turnId) &&
+          (message.quiet === true || boardTurns.has(message.turnId)) &&
           !message.attachments?.length)
       ) {
         hidden.push(message);

@@ -3,7 +3,10 @@ import {
   isPulseReply,
   pulseReply,
 } from "@cp/client-runtime/state/coordinatorPulse";
-import { sessionActivityLabel } from "@cp/client-runtime/state/session-activity";
+import {
+  coordinatorThinkingSince,
+  sessionActivityLabel,
+} from "@cp/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@cp/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
@@ -4864,6 +4867,7 @@ export default function ChatView(props: ChatViewProps) {
   const agentSummaryAvailable =
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
+  const coordinatorSince = coordinatorThinkingSince(activeLatestTurn);
   const statusSurfaceAvailable = agentSummaryAvailable || assistantSummaryAvailable;
   // Older workspaces persist a shared Summary tab. Retire only the coordinator's tab.
   useEffect(() => {
@@ -11043,11 +11047,21 @@ export default function ChatView(props: ChatViewProps) {
                     : {})}
                   isWorking={
                     !paintOnlyDisplayedTimeline &&
-                    (sessionActivity !== null || (!quietWorking && isWorking))
+                    (projectCoordinator
+                      ? coordinatorSince !== null
+                      : sessionActivity !== null || (!quietWorking && isWorking))
                   }
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
-                  sessionActivity={paintOnlyDisplayedTimeline ? null : sessionActivity}
-                  activeTurnStartedAt={paintOnlyDisplayedTimeline ? null : activeWorkStartedAt}
+                  sessionActivity={
+                    paintOnlyDisplayedTimeline || projectCoordinator ? null : sessionActivity
+                  }
+                  activeTurnStartedAt={
+                    paintOnlyDisplayedTimeline
+                      ? null
+                      : projectCoordinator
+                        ? coordinatorSince
+                        : activeWorkStartedAt
+                  }
                   worktreeSetup={paintOnlyDisplayedTimeline ? null : worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetup}
                   {...(draftId ? { onWorktreeSetupWorkLocally } : {})}
@@ -11061,7 +11075,6 @@ export default function ChatView(props: ChatViewProps) {
                     !paintOnlyDisplayedTimeline && updateState && activeThreadRef && activeThreadKey
                       ? {
                           state: updateState,
-                          foldReceipts: !quietAssistant,
                           reply: quietAssistant
                             ? undefined
                             : (selection) => {

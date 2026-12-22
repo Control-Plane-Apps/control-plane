@@ -4,6 +4,19 @@ import type {
   OrchestrationThreadActivity,
 } from "@cp/contracts";
 
+// Agent activity, pending sends and session rotation do not imply a live
+// coordinator turn. Use the actual turn on both chat surfaces.
+export function coordinatorThinkingSince(
+  turn:
+    | Pick<OrchestrationLatestTurn, "state" | "requestedAt" | "startedAt" | "completedAt">
+    | null
+    | undefined,
+) {
+  return turn?.state === "running" && !turn.completedAt
+    ? (turn.startedAt ?? turn.requestedAt)
+    : null;
+}
+
 export type SessionActivityLabel = "Compacting context…" | "Rotating coordinator session…" | null;
 
 /** Rebuild the live indicator from this thread's events, including after replay. */

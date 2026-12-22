@@ -1,3 +1,4 @@
+import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietClock, useQuietRetry } from "./useQuietRead";
@@ -413,7 +414,7 @@ function ThreadRouteContent(
   const quietHistory = useMemo(
     () =>
       quiet && selectedThreadDetail && selectedThreadProject?.assistant?.scope !== "global"
-        ? quietMobileHistory(quiet, selectedThreadDetail.messages, selectedThreadDetail.activities)
+        ? quietMobileHistory(quiet, selectedThreadDetail.messages)
         : undefined,
     [quiet, selectedThreadDetail, selectedThreadProject?.assistant?.scope],
   );
@@ -424,19 +425,20 @@ function ThreadRouteContent(
   const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
   const renderBeforeMessage = useMemo(
     () =>
-      quiet && quietHistory && selectedThreadProject
-        ? (id: string) => (
-            <QuietInline
-              key={id}
-              at={id}
-              project={selectedThreadProject}
-              history={quietHistory}
-              state={quiet}
-              deck={quietDeck}
-              reading={markReadingQuiet}
-              messages={selectedThreadDetail?.messages ?? []}
-            />
-          )
+      quiet && quietHistory?.updates.before.size && selectedThreadProject
+        ? (id: string) =>
+            quietHistory.updates.before.has(id) ? (
+              <QuietInline
+                key={id}
+                at={id}
+                project={selectedThreadProject}
+                history={quietHistory}
+                state={quiet}
+                deck={quietDeck}
+                reading={markReadingQuiet}
+                messages={selectedThreadDetail?.messages ?? []}
+              />
+            ) : null
         : undefined,
     [quiet, quietHistory, selectedThreadProject, selectedThreadDetail, quietDeck, markReadingQuiet],
   );
@@ -460,6 +462,7 @@ function ThreadRouteContent(
   );
   const hasSummary =
     quiet &&
+    selectedThreadProject?.assistant?.scope === "global" &&
     (quiet.items.length ||
       quiet.activity.length ||
       quiet.decisions.length ||
@@ -1207,7 +1210,7 @@ function ThreadRouteContent(
   const renderFeedFooter = useCallback<NonNullable<ThreadDetailScreenProps["feedFooter"]>>(
     (scrollCaretVisible) => (
       <>
-        {quiet && selectedThreadProject && quietHistory ? (
+        {quiet && selectedThreadProject && quietHistory?.updates.tail.length ? (
           // Project coordinators keep their history inline, never as a footer.
           <QuietInline
             key={routeThreadIdentity}
@@ -1223,7 +1226,6 @@ function ThreadRouteContent(
             key={routeThreadIdentity}
             owner={selectedThreadProject}
             state={quiet}
-            history={quietHistory}
             messages={selectedThreadDetail?.messages ?? []}
             deck={quietDeck}
             scrollCaretVisible={scrollCaretVisible}
@@ -1312,8 +1314,12 @@ function ThreadRouteContent(
             selectedThreadFeed={shownFeed}
             checkpoints={selectedThreadDetail?.checkpoints ?? []}
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
-            activeWorkStartedAt={composer.activeWorkStartedAt}
-            sessionActivity={composer.sessionActivity}
+            activeWorkStartedAt={
+              quietHistory
+                ? coordinatorThinkingSince(selectedThreadDetail?.latestTurn)
+                : composer.activeWorkStartedAt
+            }
+            sessionActivity={quietHistory ? null : composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={
               composer.activeWorkStartedAt !== null &&
@@ -1358,15 +1364,7 @@ function ThreadRouteContent(
             renderFeedEntryAccessory={
               quiet?.answerReceipts?.length
                 ? (entry, markdown) => {
-                    const receipt =
-                      !quietHistory ||
-                      quiet.answerReceipts?.some(
-                        (r) =>
-                          r.messageId === entry.id &&
-                          ["failed", "held", "replaced"].includes(r.stage),
-                      )
-                        ? quietReceiptLabel(quiet.answerReceipts, entry.id)
-                        : undefined;
+                    const receipt = quietReceiptLabel(quiet.answerReceipts, entry.id);
                     return (
                       <>
                         {receipt ? (

@@ -1,3 +1,4 @@
+import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { assistantUpdateState, quietUpdates, insertQuietUpdates } from "./quietUpdates";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -14,9 +15,6 @@ import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
 import { quietTimeline, quietState, matchDecision } from "./quietThread.logic";
 
-// Work since the last direct send folds into one inline row, never a footer.
-const tailOf = (view: { work: readonly WorkLogEntry[] }) =>
-  view.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.entries ?? [];
 const plain = (view: { work: readonly WorkLogEntry[] }) =>
   view.work.filter((e) => !e.id.startsWith("quiet:"));
 
@@ -118,55 +116,30 @@ describe("quiet coordinator timeline", () => {
     expect(view.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
     expect(view.hidden.map((m) => m.id)).toEqual(["request", "routine"]);
     expect(plain(view)).toEqual(work.slice(1));
-    expect(
-      tailOf(view)
-        .slice(1)
-        .map((e) => e.id),
-    ).toEqual(["quiet:event:auto", "quiet:message:request", "quiet:message:routine"]);
+    expect(view.work).toEqual(work.slice(1));
     expect(messages).toHaveLength(5);
   });
-  it("keeps overlapping same-label commands separate and joins only exact reports after reload", () => {
-    const commands = ["first", "second", "later"].map((id, index) => ({
-      id,
-      label: "Running ssh",
-      command: "ssh " + id,
-      detail: id + " result",
-      tone: "tool" as const,
-      createdAt: new Date(Date.parse(at) + index * 1000).toISOString(),
-      turnId: TurnId.make(index === 2 ? "later" : "auto"),
+  it("leaves no work or gaps across live, finished and repeated no-reply turns", () => {
+    const internal = [
+      "agent-instruction.claim",
+      "agent-results.queued",
+      "turn.started",
+      "tool.completed",
+      "turn.completed",
+    ].map((kind, i) => ({
+      ...work[0]!,
+      id: kind,
+      turnId: TurnId.make(String(i)),
+      tone: "info" as const,
+      sourceActivityKind: kind,
     }));
-    const report = {
-      id: "report",
-      source: "Agent",
-      action: "Reported",
-      at,
-      messageId: "request",
-      result: "Nothing",
-    };
-    const snapshot = {
-      ...state,
-      activity: [
-        ...state.activity,
-        report,
-        report,
-        { id: "unrelated", source: "Other", action: "Reported", at, result: "Independent" },
-      ],
-    };
-    const view = quietTimeline(snapshot, messages, commands);
-    const tail = tailOf(view);
-    expect(tail.filter((e) => e.id === "quiet:event:report")).toHaveLength(1);
-    expect([...tail, ...view.work].filter((e) => !e.quietReceipt)).toEqual(commands);
-    expect(tail.filter((e) => e.detail?.includes("Nothing new"))).toHaveLength(2);
-    expect(tail.find((e) => e.id === "quiet:event:report")?.quietReceipt?.threadId).toBe("worker");
-    expect(tail.find((e) => e.id === "quiet:event:unrelated")?.label).toContain(
-      "Other · Independent · ",
-    );
-    expect(tailOf(quietTimeline(snapshot, messages, commands, true))).toEqual([]);
-    expect(tail.find((e) => e.id === "quiet:event:unrelated")?.turnId).toBeNull();
-    expect(
-      quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(commands))
-        .work,
-    ).toEqual(view.work);
+    for (const activeCount of [0, 2]) {
+      const result = quietTimeline({ ...state, activeCount }, messages, internal);
+      expect(result.work).toEqual([]);
+      expect(result.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
+    }
+    expect(quietTimeline(undefined, messages, internal).work).toBe(internal);
+    expect(quietTimeline(state, messages, internal, true).work).toEqual(internal);
   });
   it("never rebuilds Assistant reports or automated commands", () => {
     const result = quietTimeline(state, messages, work, true);
@@ -174,31 +147,11 @@ describe("quiet coordinator timeline", () => {
     expect(result.work).toEqual([]);
     expect(result.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
   });
-  it("freezes completed work once before a direct send", () => {
-    const result = quietTimeline(
-      state,
-      [...messages.slice(0, 2), { ...messages[2]!, createdAt: "2026-12-19T22:46:00.000Z" }],
-      work,
-    );
-    expect(result.work.filter((e) => e.id.startsWith("quiet:before:"))).toHaveLength(1);
-    expect(tailOf(result)).toEqual([]);
-    // Agents still running after the send keep an inline progress row.
-    expect(result.work.find((e) => e.id === "quiet:tail")?.quietReceipt?.active).toBe(true);
-  });
-  it("shows running agents as one inline progress row with no work yet", () => {
-    const view = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 2 }, [], []);
-    const progress = view.work.filter((e) => e.quietReceipt?.active);
-    expect(progress.map((e) => [e.id, e.label, e.createdAt])).toEqual([
-      ["quiet:tail", "Coordinating agents", at],
-    ]);
-    const idle = quietTimeline({ ...state, activity: [], decisions: [], activeCount: 0 }, [], []);
-    expect(idle.work.some((e) => e.quietReceipt?.active)).toBe(false);
-  });
   it("keeps a reply to a person who steers an automated turn", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
   });
-  it("keeps uncertain replies without board evidence and retains schedules", () => {
+  it("hides explicitly automated replies but retains schedules", () => {
     const past = { ...message("old", "assistant", "past"), quiet: true };
     const scheduled = {
       ...message("schedule", "user", "brief", true),
@@ -208,10 +161,7 @@ describe("quiet coordinator timeline", () => {
       ...message("unknown", "user", "other"),
       source: { kind: "agent" as const, threadId: ThreadId.make("worker") },
     };
-    expect(quietTimeline(state, [past, scheduled, unknown], []).messages).toEqual([
-      past,
-      scheduled,
-    ]);
+    expect(quietTimeline(state, [past, scheduled, unknown], []).messages).toEqual([scheduled]);
   });
   it("ignores older detail snapshots while preserving cross-device reads", () => {
     const newer = { ...state, revision: 2 };
@@ -393,76 +343,19 @@ describe("coordinator interactions in a steered turn", () => {
   ];
   const messages = [ask, answer, next, reply];
   const work = [...before, ...kept, ...after];
-  const folds = (view: { work: readonly WorkLogEntry[] }) =>
-    view.work.filter((e) => e.quietReceipt?.entries);
-  const ids = (entries: readonly WorkLogEntry[] | undefined) =>
-    (entries ?? []).map((e) => e.id.replace(/^quiet:event:/, ""));
-
-  it("folds all calls including failed tools in order around visible replies", () => {
-    const view = quietTimeline(snapshot, messages, work);
-    expect(view.messages).toBe(messages);
-    expect(plain(view)).toEqual([]);
-    const [first, last] = folds(view);
-    expect(ids(first!.quietReceipt!.entries)).toEqual([
-      "s1",
-      "m1",
-      "c1",
-      "t1",
-      "r1",
-      "mem",
-      "l1",
-      "s2",
-      "bash",
-      "broken",
-      "propose",
-      "browse",
-      "r2",
-    ]);
-    expect(first!.id).toBe("quiet:before:answer");
-    expect(first!.label).toBe("Coordinated 2 agents for 5m");
-    expect(ids(last!.quietReceipt!.entries)).toEqual(["s3", "m2", "t2", "mem2", "r3"]);
-    expect(last!.label).toBe("Coordinated 1 agent");
-    // Every routine call appears exactly once, and only inside a fold.
-    const folded = folds(view).flatMap((e) => e.quietReceipt!.entries!);
-    expect(new Set(folded.map((e) => e.id)).size).toBe(folded.length);
+  it("hides tools and reports across replay, including a live tool after the last reply", () => {
+    for (const activeCount of [0, 1]) {
+      const view = quietTimeline({ ...snapshot, activeCount }, messages, [
+        ...work,
+        call("running", 55, "cp_agent_read", { toolLifecycleStatus: "inProgress" }),
+      ]);
+      expect(view.messages).toEqual(messages);
+      expect(view.work).toEqual([]);
+      expect(
+        quietTimeline({ ...snapshot, activeCount }, messages.slice(1), structuredClone(work)).work,
+      ).toEqual([]);
+    }
   });
-
-  it("keeps a live call ordered across a visible reply", () => {
-    const running = call("wait", 3, "cp_thread_send", { toolLifecycleStatus: "inProgress" });
-    const view = quietTimeline({ ...snapshot, activeCount: 1 }, messages, [...work, running]);
-    const tail = view.work.find((e) => e.id === "quiet:tail")!;
-    expect(tail.quietReceipt?.active).toBe(true);
-    expect(ids(tail.quietReceipt!.entries)).not.toContain("wait");
-    expect(ids(folds(view)[0]!.quietReceipt!.entries)).toContain("wait");
-    // The running call started at minute 3; r1 and r2 still belong to the earlier fold only.
-    expect(folds(view)[0]!.label).toBe("Coordinated 2 agents for 5m");
-    const finished = quietTimeline(snapshot, messages, [
-      ...work,
-      { ...running, toolLifecycleStatus: "completed" },
-    ]);
-    expect(ids(folds(finished)[0]!.quietReceipt!.entries)).toContain("wait");
-    expect(finished.work.find((e) => e.id === "quiet:tail")).toBeUndefined();
-  });
-
-  it("rebuilds the same folds after reload and keeps their ids when earlier turns load", () => {
-    const view = quietTimeline(snapshot, messages, work);
-    expect(
-      quietTimeline(structuredClone(snapshot), structuredClone(messages), structuredClone(work))
-        .work,
-    ).toEqual(view.work);
-    // Only the later half of the first group is loaded before Load earlier turns.
-    const page = quietTimeline(
-      snapshot,
-      [answer, next, reply],
-      work.filter((e) => e.createdAt >= time(6)),
-    );
-    expect(folds(page).map((e) => e.id)).toEqual(folds(view).map((e) => e.id));
-    expect(plain(page).some((e) => e.id.startsWith("s") || e.id.startsWith("m"))).toBe(false);
-    expect(ids(folds(page)[0]!.quietReceipt!.entries)).toEqual(
-      expect.arrayContaining(["mem", "l1", "s2"]),
-    );
-  });
-
   it("leaves the global Assistant's own calls untouched", () => {
     const view = quietTimeline(snapshot, messages, work, true);
     expect(view.work.map((e) => e.id)).toEqual(work.map((e) => e.id));
@@ -482,8 +375,7 @@ it("folds standalone and repeated linked receipts once per interval while preser
   const idle = { ...state, activity: [], activeCount: 0 };
   const alone = quietTimeline(idle, [], [queued, queued]);
   expect(plain(alone)).toEqual([]);
-  expect(alone.work[0]?.label).toBe("Coordinated work");
-  expect(tailOf(alone)).toEqual([queued]);
+  expect(alone.work).toEqual([]);
   const direct = { ...message("user", "user", "human"), createdAt: "2026-12-19T22:01:00.000Z" };
   const later = {
     ...queued,
@@ -497,25 +389,8 @@ it("folds standalone and repeated linked receipts once per interval while preser
   const view = quietTimeline(idle, [direct], mixed);
   expect(plain(view)).toEqual([approval]);
   expect(view.messages).toEqual([direct]);
-  expect(view.work.find((e) => e.id === "quiet:before:user")?.quietReceipt?.entries).toEqual([
-    queued,
-    error,
-  ]);
-  expect(tailOf(view)).toEqual([later]);
+  expect(view.work).toEqual([approval]);
   expect(quietTimeline(structuredClone(idle), [direct], structuredClone(mixed))).toEqual(view);
-  const full = {
-    ...idle,
-    activity: Array.from({ length: 200 }, (_, i) => ({
-      id: "event" + i,
-      source: "Agent",
-      action: "Reported",
-      at,
-    })),
-  };
-  const earlier = { ...queued, createdAt: "2026-12-18T10:00:00.000Z" };
-  expect(
-    tailOf(quietTimeline(full, [], [earlier, earlier])).filter((e) => e.id === queued.id),
-  ).toHaveLength(1);
   expect(quietTimeline(idle, [], [queued], true).work).toEqual([queued]);
 });
 
@@ -552,7 +427,7 @@ it("folds turn markers and excludes old generated finishes without hiding verifi
   for (const replay of [snapshot, structuredClone(snapshot)]) {
     const view = quietTimeline(replay, [], [...markers, markers[0]!]);
     expect(plain(view)).toEqual([]);
-    expect(tailOf(view)).toEqual(markers);
+    expect(view.work).toEqual([]);
     const updates = quietUpdates(replay);
     expect(updates.flatMap((u) => u.snapshot.items.map((i) => i.text))).toEqual(["Pilot approved"]);
     expect(updates.flatMap((u) => u.snapshot.decisions)).toEqual([question]);
@@ -704,9 +579,8 @@ it("preserves every page of unknown calls, inter-agent errors and answer receipt
   for (const page of [entries.slice(40), entries, structuredClone(entries)]) {
     const view = quietTimeline(input, [direct], page);
     expect(view.messages).toEqual([direct]);
-    expect(view.work).toHaveLength(1);
-    expect(tailOf(view).filter((e) => e.id.startsWith("quiet:event:answer:"))).toHaveLength(1);
-    expect(tailOf(view).filter((e) => !e.quietReceipt)).toEqual(page);
+    expect(view.work).toEqual([]);
+    expect(input.answerReceipts).toEqual([receipt]);
   }
 });
 
@@ -738,8 +612,8 @@ it("merges earlier answer and turn evidence once and respects a durable direct s
   const current = quietState("coordinator", state, state, page)!;
   const view = quietTimeline(current, page, []);
   expect(view.messages).toEqual([answer]);
-  expect(tailOf(view).map((e) => e.id)).toContain("quiet:event:answer:answer");
-  expect(tailOf(view).map((e) => e.id)).toContain("quiet:message:old");
+  expect(view.work).toEqual([]);
+  expect(current.answerReceipts).toEqual(answer.quietEvidence.answers);
   expect(quietTimeline(current, [answer, { ...old, quiet: false }], []).messages).toHaveLength(2);
 });
 
@@ -785,4 +659,12 @@ it("removes current and historical board posts while preserving reply failures a
   expect(shown.items).toEqual([failed]);
   expect(shown.decisions).toEqual([question]);
   expect(raw.history[0]?.items).toHaveLength(7);
+});
+
+it("shows Thinking only for a live coordinator turn, never for an idle session or a finished turn", () => {
+  const turn = { state: "running" as const, startedAt: at, requestedAt: at, completedAt: null };
+  expect(coordinatorThinkingSince(turn)).toBe(at);
+  expect(coordinatorThinkingSince({ ...turn, completedAt: at })).toBeNull();
+  expect(coordinatorThinkingSince({ ...turn, state: "completed" })).toBeNull();
+  expect(coordinatorThinkingSince(undefined)).toBeNull();
 });
