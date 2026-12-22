@@ -285,6 +285,8 @@ const urgentRequest = MessageId.make("urgent-request");
 const first = pushIdOf(peer, routineRequest);
 const second = pushIdOf(worker, urgentRequest);
 const turn = TurnId.make("recipient");
+const asked = MessageId.make("user-request");
+const asking = TurnId.make("asking");
 const directoryLayer = ProviderSessionDirectoryLive.pipe(
   Layer.provide(ProviderSessionRuntime.layer),
 );
@@ -332,7 +334,9 @@ for (const rotate of [true, false]) {
           yield* f.createProject;
           yield* f.createThread(peer, "Routine", { createdBy: COORDINATOR });
           yield* f.createThread(worker, "Urgent", { createdBy: COORDINATOR });
-          yield* f.setSession(COORDINATOR, "ready", null);
+          // Only a turn gives the coordinator a session, so the question comes from one.
+          yield* f.startTurn(COORDINATOR, asked);
+          yield* f.beginTurn(COORDINATOR, asking);
           yield* bind(old);
           yield* f.dispatch({
             type: "project.status.set",
@@ -353,6 +357,7 @@ for (const rotate of [true, false]) {
               answer: "Wait",
             },
           });
+          yield* f.endTurn(COORDINATOR, asking, "Asked");
           yield* TestClock.adjust("13 hours");
           const createdAt = yield* f.now;
           yield* f.dispatch({
@@ -465,10 +470,19 @@ for (const rotate of [true, false]) {
                   requested_at: string;
                   completed_at: string;
                   pending_message_id: string;
-                }>`SELECT state,requested_at,completed_at,pending_message_id FROM projection_turns WHERE thread_id=${COORDINATOR}`;
-                assert.lengthOf(turns, 1);
+                }>`SELECT state,requested_at,completed_at,pending_message_id FROM projection_turns WHERE thread_id=${COORDINATOR} ORDER BY requested_at`;
+                assert.lengthOf(turns, 2);
                 assert.deepStrictEqual(
                   { ...turns[0] },
+                  {
+                    state: "completed",
+                    requested_at: NOW,
+                    completed_at: NOW,
+                    pending_message_id: asked,
+                  },
+                );
+                assert.deepStrictEqual(
+                  { ...turns[1] },
                   {
                     state: "completed",
                     requested_at: "2026-09-29T01:03:00.000Z",
