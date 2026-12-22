@@ -297,6 +297,12 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   The outstanding request keeps its original result destination. Other follow-ups queue until
   the peer goes idle. For a provider approval or structured input request, the send tool names
   the peer thread where the operator can respond.
+- **Asleep or stopped.** Both leave the session `stopped`. Only a Stop records
+  `thread.session-stop-requested`, so each server derives `sessionStop` from its own events and
+  reports it on the thread shell. A stopped session without it is unknown (servers before
+  0.0.142): owner sends refuse and queued results wait. Never treat it as asleep.
+- **Refused or uncertain.** A failure marked `turnRefused` (`unsent` over Reach) proves nothing
+  was delivered and frees the sender's claim on the report. Any other failure keeps the claim.
 - **Registry** `remote-agents.json` in the state dir, atomic writes: machine id, peer thread and
   Project ids, creator, title, state (`pending`, `open`, `settled`, `lost`), request in flight,
   queued sends, last phase. Create order: look up the registry by the derived thread id first

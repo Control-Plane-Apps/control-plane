@@ -2533,6 +2533,135 @@ describe("RemoteAgentBridge routing", () => {
     );
   }
 
+  for (const { scenario, blocked } of [
+    {
+      scenario: "busy",
+      blocked: {
+        session: {
+          threadId: ThreadId.make("linked-manager"),
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: TurnId.make("busy"),
+          lastError: null,
+          updatedAt: TEST_NOW,
+        },
+      },
+    },
+    { scenario: "awaiting approval", blocked: { hasPendingApprovals: true } },
+  ] as const) {
+    it.effect(`keeps a worker result for a linked manager that is ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const bridge = yield* RemoteAgentBridge;
+            const engine = yield* OrchestrationEngineService;
+            const manager = makeRecord({ threadId: "linked-manager", manager: true });
+            yield* store.put(manager);
+            yield* queueManagerResult(store, engine, manager, {
+              pushId: "cp-push:child:request",
+              replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            });
+            const live = makePeerThread(manager.threadId, {
+              pinnedAt: TEST_NOW,
+              latestTurn: completedTurn(),
+            });
+            const starts = () => h.peer.commands.filter((c) => c.type === "thread.turn.start");
+            h.peer.threads.set(manager.threadId, { ...live, ...blocked });
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(starts()).toEqual([]);
+            const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+            expect(saved.queuedSends).toHaveLength(1);
+            h.peer.threads.set(manager.threadId, live);
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            expect(starts()).toHaveLength(1);
+          }),
+        );
+      }),
+    );
+  }
+
+  for (const { scenario, sessionStop } of [
+    { scenario: "asleep", sessionStop: "idle" },
+    { scenario: "stopped by a user", sessionStop: "requested" },
+    { scenario: "stopped on 0.0.141", sessionStop: undefined },
+  ] as const) {
+    it.effect(`delivers a worker result to a linked manager that is ${scenario}`, () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const bridge = yield* RemoteAgentBridge;
+            const engine = yield* OrchestrationEngineService;
+            const manager = makeRecord({ threadId: "linked-manager", manager: true });
+            yield* store.put(manager);
+            yield* queueManagerResult(store, engine, manager, {
+              pushId: "cp-push:child:request",
+              replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            });
+            const session = {
+              threadId: ThreadId.make(manager.threadId),
+              status: "stopped" as const,
+              providerName: "codex",
+              runtimeMode: "approval-required" as const,
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: TEST_NOW,
+            };
+            const live = makePeerThread(manager.threadId, {
+              pinnedAt: TEST_NOW,
+              latestTurn: completedTurn(),
+              session,
+              ...(sessionStop ? { sessionStop } : {}),
+            });
+            h.peer.threads.set(manager.threadId, live);
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+            const starts = h.peer.commands.filter((c) => c.type === "thread.turn.start");
+            if (scenario === "asleep") {
+              expect(starts).toHaveLength(1);
+              expect(starts[0]).toMatchObject({ message: { text: "Ready for review." } });
+              expect(saved.inFlight).not.toBeNull();
+              expect(saved.queuedSends).toEqual([]);
+              return;
+            }
+            expect(starts).toEqual([]);
+            expect(saved.inFlight).toBeNull();
+            // Without evidence the result waits instead of being lost.
+            expect(saved.queuedSends).toHaveLength(scenario === "stopped by a user" ? 0 : 1);
+            const notices = h.appended.flatMap((c) =>
+              c.type === "thread.activity.append" && c.activity.kind.startsWith("agent-send.")
+                ? [c.activity.kind]
+                : [],
+            );
+            expect(new Set(notices)).toEqual(
+              new Set([sessionStop ? "agent-send.dropped" : "agent-send.waiting"]),
+            );
+            if (sessionStop) return;
+            h.peer.threads.set(manager.threadId, {
+              ...live,
+              session: { ...session, status: "ready" },
+            });
+            yield* bridge.pollOnce;
+            expect(h.peer.commands.filter((c) => c.type === "thread.turn.start")).toHaveLength(1);
+          }),
+        );
+      }),
+    );
+  }
+
   it.effect("leaves a child pending when a legacy linked receipt has no placement", () =>
     Effect.gen(function* () {
       const h = harness();
@@ -2782,6 +2911,7 @@ describe("RemoteAgentBridge routing", () => {
               manager,
               makePeerThread(manager, {
                 pinnedAt: TEST_NOW,
+                sessionStop: "requested",
                 session: {
                   threadId: manager,
                   status: "stopped",
