@@ -1,6 +1,7 @@
 import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   isLinkTokenScopes,
+  isRenewableLinkSubject,
   linkSubjectHolder,
   LINK_HOLDER_ID_PATTERN,
 } from "../agentMachines/linkToken.ts";
@@ -451,9 +452,11 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          // Only a linked machine's token carries exactly these scopes. Clients get no notes.
+          // Notes go to a linked machine only. Another client can hold a token with the same scopes.
           const linked =
-            principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes]);
+            principal.method === "bearer-access-token" &&
+            isLinkTokenScopes([...principal.scopes]) &&
+            isRenewableLinkSubject(principal.subject);
           const notes = yield* AgentNotes;
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({

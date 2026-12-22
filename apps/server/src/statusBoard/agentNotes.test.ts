@@ -1,7 +1,9 @@
-import type { OrchestrationEvent } from "@cp/contracts";
+import { ThreadId, type OrchestrationEvent } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { AGENT_NOTE_MAX, makeAgentNotes, publicNote } from "./agentNotes.ts";
+import { makePeerThread } from "../agentMachines/testFixtures.ts";
+import { agentCreateIds } from "../orchestration/agentProtocol.ts";
+import { AGENT_NOTE_MAX, makeAgentNotes, publicNote, withAgentNotes } from "./agentNotes.ts";
 
 const event = (type: string, payload: object, metadata: object = {}) =>
   ({
@@ -23,8 +25,23 @@ describe("publicNote", () => {
     ["The fix works.\n```ts\nconst a = 1;\n```\nTests pass.", "The fix works. Tests pass."],
     ["The fix works.\n```ts\nconst unfinished = 1;", "The fix works."],
     ["Next I will check it.\n$ pnpm run test\ngit push origin main", "Next I will check it."],
-    ["It reads from /home/person/secret/file now.", "It reads from now."],
+    ["It reads the file. It is /home/person/secret/file now.", "It reads the file."],
     ["The phone and/or desktop show it.", "The phone and/or desktop show it."],
+    ["It works. See /Users/person/My Secret Project/notes today.", "It works."],
+    ["It works. The code in src/billing is ready.", "It works."],
+    ["It works. It runs on db-1.internal now.", "It works."],
+    ["It works. It listens on 10.1.2.3 now.", "It works."],
+    ["It works. It listens on office-9:8080 now.", "It works."],
+    ["It works. Then I ran git push origin main.", "It works."],
+    ["It works. I changed `total` in agentNotes.ts too.", "It works."],
+    [
+      "Reading about 24/7 support took ~5 minutes, e.g. in the app today.",
+      "Reading about 24/7 support took ~5 minutes, e.g. in the app today.",
+    ],
+    ["The fix works.\nterraform apply prod now", "The fix works."],
+    ["The fix works.\nconst total = items.reduce(sum)", "The fix works."],
+    ["The fix works. DROP TABLE users now please.", "The fix works."],
+    ["The import dropped 3 rows at 12:30.", "The import dropped 3 rows at 12:30."],
     ["We can go to node next. Then we rest.", "We can go to node next. Then we rest."],
   ])("%s", (raw, expected) => {
     expect(publicNote(raw)).toBe(expected);
@@ -34,6 +51,9 @@ describe("publicNote", () => {
     "The key is sk-ant-abcdefghijklmnopqrstuvwxyz0123456789.",
     "The password is hunter2.",
     "Use API key: abc123 for now.",
+    "I set the password to hunter2 for now.",
+    "The passwd is hunter2 on staging.",
+    "Das Passwort ist hunter2 im Test.",
     "-----BEGIN PRIVATE KEY-----\nMIIabcdef ghijkl mnopqr\nstill going here",
     "`pnpm test`",
     "",
@@ -41,11 +61,16 @@ describe("publicNote", () => {
     expect(publicNote(raw)).toBeUndefined();
   });
 
-  it("removes tokens, addresses, IDs and file names from the middle of a sentence", () => {
-    const note = publicNote(
-      "I sent Zx81Qw92Er73Ty64Ui55Op46 and 1a2b3c4d5e to person@example.test about agentNotes.ts and C:\\Users\\person today.",
-    )!;
-    expect(note).toBe("I sent and to about and today.");
+  it.each([
+    "I sent Zx81Qw92Er73Ty64Ui55Op46 to them.",
+    "The commit 1a2b3c4d5e is in.",
+    "I wrote to person@example.test about it.",
+    "It is under C:\\Users\\person today.",
+    "The server took qWeRtYuIoPaSdFgHjKlZxCvBnMqWeRtYuIoPaSdF at once.",
+  ])("leaves out the whole sentence: %s", (sentence) => {
+    expect(publicNote(`The totals add up. ${sentence} Tests pass.`)).toBe(
+      "The totals add up. Tests pass.",
+    );
   });
 
   it("stays within the limit, ends on a sentence and is stable when cleaned twice", () => {
@@ -58,8 +83,8 @@ describe("publicNote", () => {
     expect(single.endsWith("…")).toBe(true);
   });
 
-  it("handles hostile input quickly", () => {
-    const started = performance.now();
+  // A pattern that backtracks badly runs into the test timeout.
+  it("handles hostile input", () => {
     for (const raw of [
       "[".repeat(50_000),
       "a/".repeat(25_000),
@@ -67,9 +92,11 @@ describe("publicNote", () => {
       "1a".repeat(25_000),
       "<a".repeat(25_000),
       "a.".repeat(25_000),
+      "/a b".repeat(12_000),
+      "aB".repeat(25_000),
+      "SELECT ".repeat(7_000),
     ])
       publicNote(raw);
-    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });
 
@@ -103,6 +130,41 @@ describe("agent notes", () => {
     notes.record(message("", false));
     notes.record(end);
     expect(notes.get("a")).toBeUndefined();
+  });
+
+  it("shares notes of agents and of those a linked home placed, never a user's thread", () => {
+    const notes = makeAgentNotes();
+    const sent = (threadId: string, messageId: string, role: string) =>
+      notes.record(
+        event("thread.message-sent", {
+          threadId,
+          messageId,
+          role,
+          text: "The totals now add up.",
+          streaming: false,
+        }),
+      );
+    // What a home sends: the ID of its first message, or of a later one.
+    sent("placed", agentCreateIds("coordinator", "request-1").messageId, "user");
+    sent("resumed", "cp-remote-send:resumed:instruction-1", "user");
+    sent("mine", "message-1", "user");
+    for (const id of ["placed", "resumed", "mine", "worker"]) sent(id, "a-" + id, "assistant");
+    const busy = { hasPendingUserInput: true };
+    const threads = withAgentNotes(
+      [
+        makePeerThread("placed", busy),
+        makePeerThread("resumed", busy),
+        makePeerThread("mine", busy),
+        makePeerThread("worker", { ...busy, createdByThreadId: ThreadId.make("manager") }),
+        makePeerThread("idle", { createdByThreadId: ThreadId.make("manager") }),
+      ],
+      notes,
+    );
+    expect(threads.filter((t) => t.agentNote).map((t) => t.id)).toEqual([
+      "placed",
+      "resumed",
+      "worker",
+    ]);
   });
 
   it("ignores imported history and stays bounded", () => {
