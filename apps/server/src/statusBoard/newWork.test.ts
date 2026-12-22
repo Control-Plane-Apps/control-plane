@@ -123,6 +123,21 @@ describe("new work", () => {
     }),
   );
 
+  it.effect("matches pull requests that linked machines report", () =>
+    Effect.gen(function* () {
+      const { work, sent, state } = setup([agent("a")]);
+      state.rows = boardRows.map((row) =>
+        row.id === "search" ? { ...row, agents: [ThreadId.make("remote")] } : row,
+      );
+      yield* work.report(projectId, "a");
+      work.pullRequest("remote", "https://github.com/acme/app/pull/2");
+      work.pullRequest("a", "https://github.com/acme/app/pull/2");
+      yield* TestClock.adjust(NEW_WORK_WAIT_MS);
+      yield* work.sweep();
+      expect(sent).toMatchObject([{ statusId: "search", track: { agents: ["a"] } }]);
+    }),
+  );
+
   it.effect("leaves an agent the coordinator linked, on any line", () =>
     Effect.gen(function* () {
       const { work, sent, state, seen } = setup([agent("a", "Dark mode")]);

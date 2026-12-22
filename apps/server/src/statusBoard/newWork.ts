@@ -36,6 +36,7 @@ export const NEW_WORK_WAIT_MS = 45_000;
 const ASK_AGAIN_MS = 5 * 60_000;
 const ASKS_MAX = 3;
 const HANDLED_MAX = 2_000;
+const PULL_REQUESTS_MAX = 1_000;
 const FIRST_MESSAGE_MAX = 1_200;
 
 export interface NewWorkAgent extends NewAgent {
@@ -150,11 +151,34 @@ export const makeNewWork = <E, R>(ports: {
   readonly handled: HandledAgents;
 }) => {
   const waiting = new Map<string, Waiting>();
+  // Agents on linked machines report theirs through the progress sink only.
+  const reported = new Map<string, Set<string>>();
   const finish = (agents: readonly string[]) =>
     Effect.suspend(() => {
       for (const agent of agents) waiting.delete(agent);
       return ports.handled.add(agents);
     });
+
+  /** A pull request any agent links, on this machine or another. */
+  const pullRequest = (agent: string, url: string) => {
+    const urls = reported.get(agent) ?? new Set<string>();
+    urls.add(url);
+    reported.delete(agent);
+    reported.set(agent, urls);
+    if (reported.size > PULL_REQUESTS_MAX) reported.delete(reported.keys().next().value!);
+  };
+  const withReported = (known: NewWorkBoard): NewWorkBoard => ({
+    rows: known.rows,
+    pullRequests: new Map(
+      known.rows.map((row) => [
+        row.id,
+        [
+          ...(known.pullRequests.get(row.id) ?? []),
+          ...(row.agents ?? []).flatMap((agent) => [...(reported.get(agent) ?? [])]),
+        ],
+      ]),
+    ),
+  });
 
   /** An unrouted top-level agent. Reporting the same one again is free. */
   const report = Effect.fnUntraced(function* (projectId: ProjectId, agent: string) {
@@ -178,8 +202,9 @@ export const makeNewWork = <E, R>(ports: {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const due = [...waiting.values()].filter((entry) => entry.dueAt <= now);
     for (const [projectId, entries] of Map.groupBy(due, (entry) => entry.projectId)) {
-      const board = yield* ports.board(projectId);
-      if (!board) continue;
+      const known = yield* ports.board(projectId);
+      if (!known) continue;
+      const board = withReported(known);
       const listed = new Set<string>(board.rows.flatMap((row) => row.agents ?? []));
       const lines = new Map<string, NewWorkAgent[]>();
       const already: string[] = [];
@@ -194,7 +219,13 @@ export const makeNewWork = <E, R>(ports: {
           waiting.delete(entry.agent.agent);
           continue;
         }
-        const match = matchNewWork(agent, board);
+        const match = matchNewWork(
+          {
+            ...agent,
+            pullRequests: [...agent.pullRequests, ...(reported.get(agent.agent) ?? [])],
+          },
+          board,
+        );
         entry.open = match.kind === "unknown";
         if (match.kind === "line") lines.set(match.id, [...(lines.get(match.id) ?? []), agent]);
       }
@@ -250,7 +281,7 @@ export const makeNewWork = <E, R>(ports: {
     Effect.andThen(Effect.sleep("5 seconds")),
     Effect.forever,
   );
-  return { report, sweep, pending, settle, run };
+  return { report, pullRequest, sweep, pending, settle, run };
 };
 
 /** Reads a new agent from this server's threads, or its placement on a linked machine. */
