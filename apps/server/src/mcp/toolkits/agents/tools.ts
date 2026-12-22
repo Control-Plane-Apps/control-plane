@@ -683,6 +683,12 @@ export const StatusSetInput = Schema.Struct({
   remove: Schema.optional(
     Schema.Boolean.annotate({ description: "true removes the workstream from the board." }),
   ),
+  revision: Schema.optionalKey(
+    IsoDateTime.annotate({
+      description:
+        "The row's updatedAt from cp_status_list. Pass it when a save says the row changed, after checking that your update still holds.",
+    }),
+  ),
 });
 export type StatusSetInput = typeof StatusSetInput.Type;
 

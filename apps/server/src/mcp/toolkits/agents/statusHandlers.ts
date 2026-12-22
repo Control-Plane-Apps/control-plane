@@ -399,6 +399,7 @@ export const makeStatusCore = Effect.gen(function* () {
             projectId,
             actorThreadId,
             ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
+            ...(input.revision !== undefined ? { expectedRevision: input.revision } : {}),
             change,
             createdAt,
           },

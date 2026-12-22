@@ -23,6 +23,7 @@ import { isActiveManager, remotePhase, managerReport } from "../agentMachines/re
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { noticeHandoff, recoveryPrefix } from "./handoffRecovery.ts";
+import { requestsStatusDecision } from "./statusDecider.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import {
   AGENT_DELIVERY_START_PREFIX,
@@ -280,9 +281,116 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
   return current ? true : refused;
 });
 
+type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.set" }>;
+
+const ROUTINE_KINDS: ReadonlySet<string> = new Set(["in-progress", "waiting", "queued", "done"]);
+
+/** The owning coordinator reporting on work. Questions, answers and user actions are not routine. */
+function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: StatusSetCommand) {
+  const { actorThreadId, change } = command;
+  const board = model.projects.find((p) => p.id === command.projectId)?.assistant;
+  if (
+    !actorThreadId ||
+    command.remoteActor ||
+    command.actor ||
+    board?.coordinatorThreadId !== actorThreadId ||
+    board.archivedAt ||
+    board.retiredAt
+  )
+    return false;
+  const row = board.statuses?.find((s) => s.id === change.id);
+  if (
+    row &&
+    (row.decision ||
+      row.questions?.some((q) => !q.answeredAt) ||
+      !ROUTINE_KINDS.has(statusKindOf(row)))
+  )
+    return false;
+  return (
+    change.kind === "remove" ||
+    (!requestsStatusDecision(change) &&
+      change.state !== "needs-you" &&
+      change.action === undefined &&
+      change.url === undefined &&
+      (change.statusKind === undefined || ROUTINE_KINDS.has(change.statusKind)))
+  );
+}
+
+// The message that started this turn may have waited behind newer edits, or be
+// a replay. Its text must not overwrite a row changed since it arrived, except
+// by this turn's own writes. A coordinator that has read the newer row passes
+// its revision instead, which the decider compares.
+const rowChangedSinceMessage = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { actorThreadId, projectId, change }: StatusSetCommand,
+) {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  if (!board?.statuses?.some((s) => s.id === change.id)) return false;
+  const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
+  // Without a known message or start, any existing row counts as newer.
+  const changed = yield* sql`WITH start AS (
+      SELECT sequence, json_extract(payload_json,'$.messageId') AS message
+      FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND event_type='thread.turn-start-requested'
+        AND (${turn} IS NULL OR json_extract(payload_json,'$.messageId')=(
+          SELECT pending_message_id FROM projection_turns
+          WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
+      ORDER BY sequence DESC LIMIT 1
+    ), message AS (
+      SELECT min(sequence) AS sequence FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND event_type='thread.message-sent'
+        AND json_extract(payload_json,'$.messageId')=(SELECT message FROM start)
+    )
+    SELECT 1 FROM orchestration_events revision
+    WHERE revision.aggregate_kind='project' AND revision.stream_id=${projectId}
+      AND revision.event_type='project.status-updated'
+      AND json_extract(revision.payload_json,'$.statusId')=${change.id}
+      AND revision.sequence > coalesce((SELECT sequence FROM message), 0)
+      AND revision.command_id NOT GLOB 'status-model:*'
+      AND NOT (revision.sequence > coalesce((SELECT sequence FROM start), revision.sequence)
+        AND revision.command_id GLOB 'mcp-status:*'
+        AND json_extract(revision.payload_json,'$.update.actor') IS NOT 'assistant')
+    LIMIT 1`;
+  return changed.length > 0;
+});
+
+/**
+ * Whether this turn may write the row. A turn the user started may write
+ * anything its coordinator can. In a turn an agent started, the coordinator
+ * still saves routine lines on its own board, while a question or a user
+ * action needs the verified result behind it.
+ */
+export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
+  ...args: Parameters<typeof permitsResultStatusWrite>
+) {
+  const [sql, model, command] = args;
+  const verified = yield* permitsResultStatusWrite(...args).pipe(
+    Effect.orElseSucceed(
+      () =>
+        "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+    ),
+  );
+  if (verified === true || !isRoutineCoordinatorWrite(model, command)) return verified;
+  const current =
+    command.expectedRevision !== undefined || !(yield* rowChangedSinceMessage(sql, model, command));
+  if (!current)
+    return "This row changed after the message that started this turn arrived. Read it with cp_status_list. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  // A verified result also renews its assignment on the new revision. Without
+  // one the line is still saved.
+  return Effect.isEffect(verified)
+    ? verified.pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.map((assignment) => assignment || undefined),
+      )
+    : true;
+});
+
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
-export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
+const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
   command: Extract<OrchestrationCommand, { type: "project.status.set" }>,
