@@ -495,16 +495,20 @@ function ThreadRouteContent(
     threadId: selectedThread?.id ?? null,
   });
   const statuses = selectedThreadProject?.assistant?.statuses;
-  const statusItem = useMemo<NativeStackHeaderItem | null>(() => {
-    if (!coordinatorBoard || Platform.OS !== "ios") return null;
+  const statusToggle = useMemo(() => {
+    if (!coordinatorBoard) return null;
     const lines = phoneBoard(statuses ?? []);
+    return <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />;
+  }, [coordinatorBoard, statuses, openStatus]);
+  const statusItem = useMemo<NativeStackHeaderItem | null>(() => {
+    if (!statusToggle || Platform.OS !== "ios") return null;
     return {
       type: "custom",
       identifier: "project-status",
       hidesSharedBackground: true,
-      element: <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />,
+      element: statusToggle,
     };
-  }, [coordinatorBoard, statuses, openStatus]);
+  }, [statusToggle]);
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
     Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
@@ -1035,15 +1039,6 @@ function ThreadRouteContent(
     if (Platform.OS !== "android") return [];
 
     const actions: AndroidHeaderAction[] = [];
-    if (coordinatorBoard)
-      actions.push({
-        accessibilityLabel: "Status",
-        icon: "checkmark.circle",
-        onPress: () =>
-          openStatus(
-            phoneHeaderTarget(phoneBoard(selectedThreadProject?.assistant?.statuses ?? [])),
-          ),
-      });
     if (props.onReturnToThread) {
       actions.push({
         accessibilityLabel: "Return to chat",
@@ -1077,9 +1072,6 @@ function ThreadRouteContent(
     }
     return actions;
   }, [
-    coordinatorBoard,
-    selectedThreadProject?.assistant?.statuses,
-    openStatus,
     assistantHeader.androidActions,
     showGitControls,
     inspectorMode,
@@ -1611,18 +1603,21 @@ function ThreadRouteContent(
           subtitle={assistantScreen !== null ? "Today" : assistantHeader.subtitle}
           leading={<AndroidWorkspaceSidebarButton />}
           trailing={
-            fileInspector.supported && selectedThreadCwd !== null ? (
-              <AndroidHeaderIconButton
-                accessibilityLabel={
-                  inspectorMode !== null && panes.auxiliaryPaneVisible
-                    ? "Hide inspector"
-                    : "Show inspector"
-                }
-                icon="sidebar.right"
-                selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
-                onPress={handleToggleInspector}
-              />
-            ) : null
+            <>
+              {fileInspector.supported && selectedThreadCwd !== null ? (
+                <AndroidHeaderIconButton
+                  accessibilityLabel={
+                    inspectorMode !== null && panes.auxiliaryPaneVisible
+                      ? "Hide inspector"
+                      : "Show inspector"
+                  }
+                  icon="sidebar.right"
+                  selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
+                  onPress={handleToggleInspector}
+                />
+              ) : null}
+              {statusToggle}
+            </>
           }
           onBack={
             layout.usesSplitView
