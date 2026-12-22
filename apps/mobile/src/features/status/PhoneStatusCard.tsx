@@ -1,18 +1,31 @@
 import {
   recommendedAnswerLabel,
+  statusDisplayUpdates,
+  statusDecisionContext,
   type ProjectStatus,
   type ProjectStatusUpdate,
 } from "@cp/contracts";
-import { useEffect, useRef, useState } from "react";
+import { statusReplies } from "@cp/client-runtime/state/projectSummary";
+import * as Crypto from "expo-crypto";
+import { useSyncExternalStore, useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Linking, Pressable, ScrollView, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
-import { phoneLineLabel, selectedAnswers, type PhoneLine, type Picks } from "./phoneStatus.logic";
+import {
+  phoneInactiveDot,
+  phoneLineLabel,
+  selectedAnswers,
+  type PhoneLine,
+  type Picks,
+} from "./phoneStatus.logic";
 
+const replies = statusReplies(() => Crypto.randomUUID());
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
+  scope: string;
+  reply?: (row: ProjectStatus, text: string, questionId: string) => Promise<{ queued: boolean }>;
   updating: ReadonlySet<string>;
   history: (status: ProjectStatus, before?: number) => Promise<Page>;
   move: (status: ProjectStatus, next: boolean) => Promise<void>;
@@ -63,13 +76,11 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
       setBusy(false);
     }
   };
-  const updates = page?.updates.length
-    ? page.updates
-    : [{ at: status.updatedAt, text: status.detail || status.summary }];
+  const updates = statusDisplayUpdates(status, page?.updates);
   return (
     <View style={{ marginLeft: 32, marginTop: 8, gap: 14, paddingBottom: 14 }}>
       {status.kind === "your-move" && status.action ? (
-        status.url ? (
+        status.url && /^https?:\/\//i.test(status.url) ? (
           <Pressable
             accessibilityRole="link"
             onPress={() =>
@@ -139,6 +150,7 @@ function Questions({
         const custom = typeof choice === "object";
         const selected = choice === "recommended";
         const recommended = { ...picks, [id]: "recommended" as const };
+        const context = statusDecisionContext(multi ? undefined : line.status.detail, q.why);
         const font = { fontSize: multi ? 14 : 15, fontWeight: "500" } as const;
         return (
           <View
@@ -151,8 +163,8 @@ function Questions({
             }}
           >
             <Text style={{ ...body, color: c.ink, fontWeight: "600" }}>{q.question}</Text>
-            {!multi && q.why ? (
-              <Text style={{ ...body, color: c.muted, marginTop: 2 }}>{q.why}</Text>
+            {context ? (
+              <Text style={{ ...body, color: c.muted, marginTop: 2 }}>{context}</Text>
             ) : null}
             <Text style={{ ...body, color: c.ink, marginTop: multi ? 0 : 6 }}>
               {q.recommendation}
@@ -240,6 +252,8 @@ export function PhoneStatusCard({
   select,
   hide,
   maxHeight,
+  openHeight,
+  onMeasure,
   actions,
 }: {
   lines: readonly PhoneLine[];
@@ -248,9 +262,14 @@ export function PhoneStatusCard({
   select: (next: boolean, id?: string) => void;
   hide: () => void;
   maxHeight: number;
+  openHeight: number | undefined;
+  onMeasure: (height: number) => void;
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
+  const dot = phoneInactiveDot(lines, next);
+  const key = JSON.stringify([actions.scope, line?.status.id]);
+  const reply = useSyncExternalStore(replies.subscribe, () => replies.read(key));
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -261,6 +280,12 @@ export function PhoneStatusCard({
   const scroll = useRef(0);
   const updateFade = () => setFade(content.current > height.current + scroll.current + 1);
   const multi = !!line && line.questions.length > 1;
+  const showSubmit = multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object");
+  // Leave the header and at least one scrollable line above the reply controls.
+  const replyHeight = Math.max(
+    30,
+    Math.min(100, (openHeight ?? maxHeight) - (showSubmit ? 168 : 108)),
+  );
   const answers = selectedAnswers(line?.questions ?? [], picks);
   const run = async (action: () => Promise<void>) => {
     if (lock.current) return;
@@ -285,6 +310,9 @@ export function PhoneStatusCard({
   const header = { color: c.muted, fontSize: 15, fontWeight: "500" } as const;
   return (
     <View
+      onLayout={
+        openHeight === undefined ? (event) => onMeasure(event.nativeEvent.layout.height) : undefined
+      }
       style={{
         marginHorizontal: 12,
         marginBottom: 10,
@@ -296,6 +324,7 @@ export function PhoneStatusCard({
         borderColor: c.border,
         backgroundColor: c.paper,
         boxShadow: "0 6px 24px rgba(0,0,0,.06)",
+        height: openHeight,
         maxHeight,
       }}
     >
@@ -323,6 +352,10 @@ export function PhoneStatusCard({
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ selected: next === tab }}
+                accessibilityLabel={
+                  next !== tab && dot ? deploy(tab) + ", " + dot.label : deploy(tab)
+                }
+                style={{ justifyContent: "center" }}
                 hitSlop={5}
                 key={deploy(tab)}
                 onPress={() => select(tab)}
@@ -336,6 +369,19 @@ export function PhoneStatusCard({
                 >
                   {deploy(tab)}
                 </Text>
+                {next !== tab && dot && (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      end: -9,
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: c[dot.color],
+                    }}
+                  />
+                )}
               </Pressable>
             ))}
             <View style={{ flex: 1 }} />
@@ -350,7 +396,7 @@ export function PhoneStatusCard({
           <Text style={header}>Hide</Text>
         </Pressable>
       </View>
-      <View style={{ flexShrink: 1, maxHeight: multi ? 430 : undefined }}>
+      <View style={openHeight === undefined ? { flexShrink: 1 } : { flex: 1 }}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
           nestedScrollEnabled
@@ -437,7 +483,41 @@ export function PhoneStatusCard({
           </View>
         ) : null}
       </View>
-      {multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object") ? (
+      {line && actions.reply && (
+        <View
+          style={{ ...row, borderTopWidth: 1, borderColor: c.rule, gap: 8, paddingVertical: 6 }}
+        >
+          <AppTextInput
+            multiline
+            maxLength={20000}
+            style={{ ...body, color: c.ink, flex: 1, maxHeight: replyHeight }}
+            placeholder="Reply to coordinator"
+            accessibilityLabel="Reply to coordinator"
+            editable={reply.state !== "Sending"}
+            value={reply.text}
+            onChangeText={(text) => replies.edit(key, text)}
+          />
+          <Text accessibilityLiveRegion="polite" style={{ color: c.muted }}>
+            {reply.state === "Retry" ? "Unconfirmed" : reply.state}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!reply.text.trim() || reply.state === "Sending"}
+            style={{
+              ...pill,
+              paddingHorizontal: 12,
+              backgroundColor: c.ink,
+              opacity: reply.text.trim() ? 1 : 0.5,
+            }}
+            onPress={() =>
+              void replies.send(key, (text, id) => actions.reply!(line.status, text, id))
+            }
+          >
+            <Text style={{ color: c.paper }}>{reply.state === "Retry" ? "Retry" : "Send"}</Text>
+          </Pressable>
+        </View>
+      )}
+      {showSubmit ? (
         <View
           style={{
             ...row,

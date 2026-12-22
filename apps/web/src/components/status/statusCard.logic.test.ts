@@ -1,3 +1,4 @@
+import { statusCardHeight } from "@cp/client-runtime/state/projectSummary";
 import {
   recommendationReplyText,
   sentRecommendationKeys,
@@ -64,11 +65,11 @@ it("keeps finished work through deployment and excludes scheduled and dismissed 
     row("empty"),
     row("part", { outcomes: [completed, waiting] }),
     row("ready", { outcomes: [completed] }),
-    row("stuck", { signal: "hold" }),
+    row("stuck", { kind: "waiting", signal: "hold" }),
     row("daily", { scheduleId: "daily" }),
     row("shipped", { dismissedAt: first.openedAt, state: "done" }),
   ]);
-  expect(lines.map((l) => l.row.id)).toEqual(["stuck", "ready", "part", "empty", "done"]);
+  expect(lines.map((l) => l.row.id)).toEqual(["ready", "part", "empty", "stuck", "done"]);
   expect(lines.find((l) => l.row.id === "empty")?.progress).toBe(0);
 });
 it("submits only selected current versions together and leaves blank replies open", () => {
@@ -111,7 +112,7 @@ it("places user actions after questions and before other blocked lines", () => {
   expect(lines.map((l) => [l.row.id, l.state])).toEqual([
     ["decide", "question"],
     ["review", "stuck"],
-    ["waiting", "stuck"],
+    ["waiting", "working"],
   ]);
   expect(lines[1]?.questions).toEqual([]);
 });
@@ -221,3 +222,63 @@ it.each([true, false])(
     expect(splitStatusDrafts([prose, prose], null, true).messages).toEqual([prose, prose]);
   },
 );
+
+it("distinguishes routine waits and ignores stray signals on other kinds", () => {
+  expect(
+    cardLines([
+      row("queue", { state: "queued" }),
+      row("wait", { state: "queued", kind: "waiting" }),
+      row("active", { signal: "risk" }),
+      row("risk", { kind: "waiting", signal: "risk" }),
+    ]).map((l) => l.state),
+  ).toEqual(["working", "working", "working", "queued"]);
+});
+
+it("changes the same sign-in line from question to user action to progress on either tab", () => {
+  for (const nextDeploy of [true, false]) {
+    const steps = [
+      row("signin", { nextDeploy, kind: "decide", state: "needs-you", decision: first }),
+      row("signin", {
+        nextDeploy,
+        kind: "your-move",
+        state: "needs-you",
+        action: "Sign in to the test account in the agent's browser.",
+        detail: "This lets the team check the export.",
+      }),
+      row("signin", { nextDeploy, kind: "in-progress", state: "working" }),
+    ];
+    expect(steps.map((item) => cardLines([item])[0]?.state)).toEqual([
+      "question",
+      "stuck",
+      "working",
+    ]);
+  }
+});
+
+it("shows the same outcome progress for release and unslated work", () => {
+  for (const nextDeploy of [true, false]) {
+    const labels = nextDeploy
+      ? ["Ready", "Tested", "In the build"]
+      : ["Planned", "Reviewed", "Shared"];
+    const item = row("guide", {
+      nextDeploy,
+      kind: "in-progress",
+      state: "working",
+      outcomes: labels.map((label, i) => ({ label, complete: i < 2 })),
+    });
+    expect(cardLines([item])[0]?.progress).toBeCloseTo(2 / 3);
+  }
+});
+
+it("measures each opening once and only shrinks when space is lost", () => {
+  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
+  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
+  const first = statusCardHeight(undefined, 800, 563, 700);
+  expect(first).toBe(563);
+  for (const content of [120, 720, 300, 950, 750])
+    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
+  const small = statusCardHeight(first, 600, 750, 280);
+  expect(small).toBe(280);
+  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
+  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
+});

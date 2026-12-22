@@ -21,7 +21,6 @@ import {
   quietRevisionText,
   quietLine,
   quietSummary,
-  quietFold,
   quietVersions,
   quietOwner,
   quietItemLabel,
@@ -208,17 +207,12 @@ type ActivityProps = {
 type QuietHistory = ReturnType<typeof quietMobileHistory>;
 type QuietUpdate = QuietHistory["updates"]["tail"][number];
 
-/**
- * Coordinator history in the conversation: folded work and each published
- * update at its own time. `key` is a user message id, or undefined for the
- * rows after the last direct message.
- */
+// Only actionable updates get a row. Empty turns must add no wrapper or spacing.
 export function QuietInline({
   project,
   history,
   state,
   deck,
-  messages,
   reading,
   at,
 }: {
@@ -231,40 +225,20 @@ export function QuietInline({
   at?: string | undefined;
 }) {
   const tail = at === undefined;
-  const events = (tail ? history.tail : history.before.get(at)) ?? [];
   const updates = (tail ? history.updates.tail : history.updates.before.get(at)) ?? [];
-  const active = tail && history.active;
-  const rows: ({ at: string; update: QuietUpdate } | { at: string; update?: undefined })[] = [
-    ...updates.map((update) => ({ at: update.createdAt, update })),
-    ...(events.length || active ? [{ at: events[0]?.at ?? state.updatedAt }] : []),
-  ].sort((a, b) => a.at.localeCompare(b.at));
-  if (!rows.length) return null;
+  if (!updates.length) return null;
   return (
     <View className={tail ? "px-4 pb-3" : undefined}>
-      {rows.map((row) =>
-        row.update ? (
-          <QuietUpdateRow
-            key={row.update.id}
-            update={row.update}
-            state={state}
-            deck={deck}
-            project={project}
-            reading={reading}
-          />
-        ) : (
-          <Disclosure
-            key="work"
-            activityIcon="agent-messages"
-            reading={reading}
-            running={active}
-            title={active ? "Coordinating agents" : quietFold(events)}
-          >
-            {events.length ? (
-              <Activity project={project} events={events} messages={messages} />
-            ) : null}
-          </Disclosure>
-        ),
-      )}
+      {updates.map((update) => (
+        <QuietUpdateRow
+          key={update.id}
+          update={update}
+          state={state}
+          deck={deck}
+          project={project}
+          reading={reading}
+        />
+      ))}
     </View>
   );
 }
@@ -862,7 +836,7 @@ export function QuietThreadSummary({
   readonly owner: EnvironmentProject;
   reading?: ((open: boolean) => void) | undefined;
   readonly conversing: boolean;
-  history?: ReturnType<typeof quietMobileHistory> | undefined;
+  history?: { tail: readonly QuietActivity[]; lastSend: string | undefined } | undefined;
   readonly scrollCaretVisible?: boolean;
 }) {
   const assistant = owner.assistant?.scope === "global";

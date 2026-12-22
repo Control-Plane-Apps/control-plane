@@ -5,33 +5,18 @@ import {
   visibleCoordinatorItem,
 } from "@cp/client-runtime/state/coordinatorPulse";
 import {
-  deriveWorkLogEntries,
-  workEntryRowLabel,
-  buildWorkEntryExpandedBody,
-} from "../../lib/threadActivity";
-import {
   latestQuietState,
   quietPageState,
   quietAssignmentState,
-  quietIntervals,
-  foldedAnswers,
   coordinatorAlerts,
   quietLine,
   quietMessageGroups,
   quietRevisionText,
   quietVersions,
 } from "@cp/contracts";
-import type {
-  OrchestrationThread,
-  QuietActivity,
-  QuietDecision,
-  QuietThreadState,
-} from "@cp/contracts";
+import type { OrchestrationThread, QuietDecision, QuietThreadState } from "@cp/contracts";
 import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
-import { isCoordinatorWork, isCoordinationReceipt } from "@cp/client-runtime/work-log/presentation";
-
-type Activity = OrchestrationThread["activities"][number];
-const routine = (e: Activity) => isCoordinatorWork(e.kind, e.tone);
+import { coordinatorActivityVisible } from "@cp/client-runtime/work-log/presentation";
 
 export function quietStateFor(
   coordinatorId: string | undefined,
@@ -70,7 +55,7 @@ export function quietConversation(
     activities: detail.activities.filter((event) => {
       if (assistant)
         return !event.turnId || !turns.has(event.turnId) || event.kind === "context-compaction";
-      return !routine(event);
+      return coordinatorActivityVisible(event.kind, event.tone);
     }),
   };
 }
@@ -130,86 +115,9 @@ export function visibleSummary(state: QuietThreadState, expanded: boolean, conve
 export function quietMobileHistory(
   state: QuietThreadState,
   messages: OrchestrationThread["messages"],
-  activities: OrchestrationThread["activities"],
 ) {
-  const { visible, hidden } = quietMessageGroups({
-    quietThread: state,
-    messages,
-    coordinator: true,
-  });
-  const commands = Array.from(
-    deriveWorkLogEntries(
-      activities.filter(
-        (e) => routine(e) && !isCoordinationReceipt(e.kind, e.tone) && !e.kind.startsWith("agent"),
-      ),
-    ),
-  );
-  const events: QuietActivity[] = [
-    ...new Map(
-      [...state.activity, ...foldedAnswers(state)]
-        .filter((e) => e.action !== "Direct steer" && !e.id.startsWith("pulse:"))
-        .map((e) => [e.id, e]),
-    ).values(),
-  ];
-  const known = new Set(events.flatMap((e) => [e.id, e.messageId ?? e.id]));
-  for (const event of activities) {
-    if (
-      !(
-        isCoordinationReceipt(event.kind, event.tone) ||
-        (routine(event) && event.kind.startsWith("agent"))
-      ) ||
-      known.has(event.id)
-    )
-      continue;
-    known.add(event.id);
-    const detail = (event.payload as { detail?: unknown } | null)?.detail;
-    events.push({
-      id: "coordination:" + event.id,
-      source: "",
-      action: event.summary,
-      at: event.createdAt,
-      ...(typeof detail === "string" ? { result: detail } : {}),
-    });
-  }
-  for (const m of hidden) {
-    if (known.has(m.id)) continue;
-    const source = m.source?.kind === "agent" ? m.source : undefined;
-    events.push({
-      id: m.id,
-      at: m.createdAt,
-      source: source?.threadTitle ?? "Coordinator",
-      action: source ? "Reported" : m.role === "reasoning" ? "Thought" : "Update",
-      result: m.text,
-      ...(source?.threadId ? { threadId: source.threadId } : {}),
-    });
-  }
-  const order = new Map(activities.map((event, i) => [String(event.id), i]));
-  commands.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
-  const running = new Set<string>();
-  for (const entry of commands) {
-    if (entry.toolLifecycleStatus === "inProgress") running.add("command:" + entry.id);
-    const result = buildWorkEntryExpandedBody(entry);
-    events.push({
-      id: "command:" + entry.id,
-      at: entry.createdAt,
-      source: "",
-      action: workEntryRowLabel(entry),
-      ...(result ? { result } : {}),
-    });
-  }
-  const work = quietIntervals(
-    visible,
-    events.sort((a, b) => a.at.localeCompare(b.at)).map((e) => ({ ...e, createdAt: e.at })),
-    undefined,
-    true,
-  );
-  const updates = beforeNextMessage(visible, quietMobileUpdates(coordinatorAlerts(state)));
-  return {
-    ...work,
-    // Work after the last direct message is live while anything still runs.
-    active: state.activeCount > 0 || work.tail.some((e) => running.has(e.id)),
-    updates: { before: updates.before, tail: updates.tail },
-  };
+  const { visible } = quietMessageGroups({ quietThread: state, messages, coordinator: true });
+  return { updates: beforeNextMessage(visible, quietMobileUpdates(coordinatorAlerts(state))) };
 }
 
 /**

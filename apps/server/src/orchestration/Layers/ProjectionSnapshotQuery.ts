@@ -478,12 +478,17 @@ function mapProjectShellRow(
             ...withoutSchedulePrompts(row.assistant),
             ...(row.assistant.statuses
               ? {
-                  statuses: row.assistant.statuses.map((status) =>
-                    withStatusPlacements(
-                      handoffStatus(status, handoffs.get(row.projectId) ?? []),
+                  statuses: row.assistant.statuses.map((status) => {
+                    // Keep authored detail and omit absent keys from the MCP response.
+                    const { detail: _handoffDetail, ...projected } = handoffStatus(
+                      status,
+                      handoffs.get(row.projectId) ?? [],
+                    );
+                    return withStatusPlacements(
+                      status.detail ? { ...projected, detail: status.detail } : projected,
                       statusAgents ?? [],
-                    ),
-                  ),
+                    );
+                  }),
                 }
               : {}),
           },

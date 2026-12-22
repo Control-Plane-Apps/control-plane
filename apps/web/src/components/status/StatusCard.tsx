@@ -1,11 +1,17 @@
 import {
+  inactiveStatusDot,
+  statusReplies,
   statusCardDestination,
+  statusCardHeight,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
-import { useEffect, useState, useMemo, useRef } from "react";
+import { randomUUID } from "../../lib/utils";
+import { useSyncExternalStore, useEffect, useState, useMemo, useRef } from "react";
 import { create } from "zustand";
 import {
   recommendedAnswerLabel,
+  statusDisplayUpdates,
+  statusDecisionContext,
   type AssistantNeedsYouReplyResult,
   type ProjectStatus,
   type ProjectStatusUpdate,
@@ -14,7 +20,13 @@ import { cardLines, selectedAnswers, type CardLine, type Choices } from "./statu
 import { DecisionCard } from "./DecisionDeck";
 import "./statusCard.css";
 
+const replies = statusReplies(randomUUID);
 export interface CardActions {
+  reply?: (
+    row: ProjectStatus,
+    text: string,
+    questionId: string,
+  ) => Promise<AssistantNeedsYouReplyResult>;
   legacy?: {
     pending: (status: ProjectStatus) => boolean;
     answer: (status: ProjectStatus, second?: boolean) => void;
@@ -31,6 +43,11 @@ export interface CardActions {
     answers: ReturnType<typeof selectedAnswers>,
   ) => Promise<AssistantNeedsYouReplyResult>;
 }
+function isStatusShortcut(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key">,
+) {
+  return (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g";
+}
 const bucket = (next: boolean) => (next ? "Next deploy" : "Everything else");
 function Mark({ line }: { line: CardLine }) {
   const { state, progress } = line;
@@ -43,10 +60,11 @@ function Mark({ line }: { line: CardLine }) {
       role="img"
       aria-label={
         {
-          working: "On track",
+          working: "In progress",
           queued: "Queued",
+
           question: "Needs you",
-          stuck: "Hit a problem",
+          stuck: "Action needed",
           done: "Done",
         }[state]
       }
@@ -162,9 +180,7 @@ function History({
       current = false;
     };
   }, [history, row.id]);
-  const updates = page?.updates.length
-    ? page.updates
-    : [{ text: row.detail || row.summary, at: row.updatedAt }];
+  const updates = statusDisplayUpdates(row, page?.updates);
   return (
     <>
       {updating && (
@@ -278,6 +294,9 @@ function Detail({
   draftKey: string;
 }) {
   const { row, questions } = line;
+  const reply = useSyncExternalStore(replies.subscribe, () => replies.read(draftKey));
+  const sendReply = () =>
+    actions.reply && replies.send(draftKey, (text, id) => actions.reply!(row, text, id));
   const actionUrl = line.yourMove && row.url && /^https?:\/\//i.test(row.url) ? row.url : undefined;
   const { choices, sending, confirmed } = useDrafts((drafts) => drafts[draftKey] ?? emptyDraft);
   const current = () => useDrafts.getState()[draftKey] ?? emptyDraft;
@@ -347,17 +366,15 @@ function Detail({
         ) : (
           <ol className="sc-decisions" aria-label="Decisions">
             {questions.map((q) => {
+              const context = statusDecisionContext(multiple ? undefined : row.detail, q.why);
               const choice = choices[q.openedAt];
               const disabled =
                 !actions.answer || sending.includes(q.openedAt) || confirmed.includes(q.openedAt);
               return (
                 <li key={q.openedAt}>
                   <p>{q.question}</p>
-                  {!multiple && row.detail && <p className="sc-context">{row.detail}</p>}
-                  <p>
-                    {q.recommendation}
-                    {q.why && " " + q.why}
-                  </p>
+                  {context && <p className="sc-context">{context}</p>}
+                  <p>{q.recommendation}</p>
                   <div className="sc-options">
                     {[false, true].map((custom) => {
                       const selected = choice?.custom === custom;
@@ -401,6 +418,35 @@ function Detail({
           </ol>
         )}
       </div>
+      {actions.reply && (
+        <div className="sc-reply">
+          <textarea
+            rows={1}
+            aria-label="Reply to coordinator"
+            placeholder="Reply to coordinator"
+            value={reply.text}
+            maxLength={20000}
+            disabled={reply.state === "Sending"}
+            onChange={(e) => replies.edit(draftKey, e.target.value)}
+            onKeyDown={(e) => {
+              if (isStatusShortcut(e)) return;
+              e.stopPropagation();
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void sendReply();
+              }
+            }}
+          />
+          <span role="status">{reply.state === "Retry" ? "Unconfirmed" : reply.state}</span>
+          <button
+            type="button"
+            disabled={!reply.text.trim() || reply.state === "Sending"}
+            onClick={() => void sendReply()}
+          >
+            {reply.state === "Retry" ? "Retry" : "Send"}
+          </button>
+        </div>
+      )}
       {(multiple || (questions.length === 1 && choices[questions[0]!.openedAt]?.custom)) && (
         <footer>
           {multiple && (
@@ -434,6 +480,27 @@ export function requestStatusCard(
   useCardRequest.setState({ threadKey, target }, true);
 }
 
+function sizeOnOpen(card: HTMLElement | null) {
+  if (!card) return;
+  // Only measure on mount. Changing tabs or opening a line should never move the header.
+  let pinned = statusCardHeight(
+    undefined,
+    window.innerHeight,
+    card.getBoundingClientRect().height,
+    window.innerHeight,
+  );
+  card.style.height = pinned + "px";
+  const observer = new ResizeObserver(() => {
+    const available = card.getBoundingClientRect().height;
+    if (available > 0 && available < pinned) {
+      pinned = available;
+      card.style.height = pinned + "px";
+    }
+  });
+  observer.observe(card);
+  return () => observer.disconnect();
+}
+
 export function useStatusCard(
   rows: readonly ProjectStatus[],
   actions: CardActions,
@@ -447,21 +514,22 @@ export function useStatusCard(
   const next = line ? !!line.row.nextDeploy : !!page?.next;
   const hide = () => setPage(undefined);
   const available = !!lines.length;
-  const hasNext = lines.some((l) => l.row.nextDeploy);
+  const defaultNext = lines.some((l) => l.row.nextDeploy);
+
   const pending = lines.some((l) => l.questions.length);
   if (page && page.scope !== scope) setPage(undefined);
   useEffect(() => {
     if (!available) return;
     const key = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
+      if (isStatusShortcut(e)) {
         e.preventDefault();
         if (!e.repeat)
-          setPage((old) => (old?.scope === scope ? undefined : { scope, next: hasNext }));
+          setPage((old) => (old?.scope === scope ? undefined : { scope, next: defaultNext }));
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [scope, available, hasNext]);
+  }, [scope, available, defaultNext]);
   const request = useCardRequest((state) => (state?.threadKey === threadKey ? state : null));
   const [handled, setHandled] = useState<typeof request>(null);
   if (request && request !== handled) {
@@ -483,7 +551,7 @@ export function useStatusCard(
       className="sc-toggle"
       aria-label="Status"
       aria-expanded={visible}
-      onClick={() => (visible ? hide() : setPage({ scope, next: hasNext }))}
+      onClick={() => (visible ? hide() : setPage({ scope, next: defaultNext }))}
     >
       <svg
         width="18"
@@ -535,8 +603,9 @@ export function useStatusCard(
     );
     return { card, button, hide, line: line.row };
   }
+  const dot = inactiveStatusDot(lines, (l) => (!!l.row.nextDeploy !== next ? l.state : undefined));
   const card = visible ? (
-    <section className="sc-card" aria-label="Status">
+    <section ref={sizeOnOpen} className="sc-card" aria-label="Status">
       <header>
         {line ? (
           <button type="button" className="sc-back" onClick={() => setPage({ scope, next })}>
@@ -549,6 +618,8 @@ export function useStatusCard(
               type="button"
               key={bucket(b)}
               aria-pressed={next === b}
+              aria-label={next !== b && dot ? bucket(b) + ", " + dot.label : undefined}
+              data-dot={next !== b ? dot?.color : undefined}
               onClick={() => setPage({ scope, next: b })}
             >
               {bucket(b)}
@@ -570,7 +641,9 @@ export function useStatusCard(
         />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>
-          {!lines.length && <li>No Status updates yet.</li>}
+          {!lines.some((l) => !!l.row.nextDeploy === next) && (
+            <li>{next ? "No work slated for the next deploy." : "No other work yet."}</li>
+          )}
           {lines
             .filter((l) => !!l.row.nextDeploy === next)
             .map((l) => (

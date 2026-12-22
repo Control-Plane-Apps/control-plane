@@ -25,7 +25,7 @@
   box-sizing: border-box;
   margin-bottom: 10px;
   min-height: 0;
-  max-height: calc(100dvh - 200px);
+  max-height: calc(100dvh - 64px);
   padding: 9px 18px 6px;
   border-radius: var(--r-composer);
   border: var(--card-border);
@@ -88,6 +88,22 @@
   font-size: 13px;
   font-weight: 500;
 }
+.sc-card header button[data-dot] {
+  position: relative;
+}
+.sc-card header button[data-dot]::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(100% + 4px);
+  top: calc(50% - 3px);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sc-question, #f97316);
+}
+.sc-card header button[data-dot="stuck"]::after {
+  background: var(--sc-stuck, #dc2626);
+}
 .sc-card header button[aria-pressed="false"] {
   color: var(--text-3);
 }
@@ -142,6 +158,8 @@
   list-style: none;
 }
 .sc-scroll {
+  min-height: 0;
+  flex: 1 1 auto;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -352,4 +370,37 @@
   100% {
     opacity: 1;
   }
+}
+.sc-reply {
+  flex-shrink: 0;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 0 6px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 13px;
+}
+.sc-reply textarea {
+  resize: none;
+  field-sizing: content;
+  min-height: 22px;
+  max-height: 100px;
+  flex: 1;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  border: 0;
+  padding: 4px;
+}
+.sc-reply button {
+  border-radius: 18px;
+  background: var(--text);
+  color: var(--composer);
+  padding: 5px 14px;
+  font-weight: 500;
+}
+.sc-reply button:disabled {
+  opacity: 0.5;
 }

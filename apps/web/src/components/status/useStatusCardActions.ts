@@ -1,3 +1,4 @@
+import { statusQuestionTagFor } from "./statusReplyStore";
 import type { ScopedProjectRef, ThreadId } from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
@@ -15,6 +16,7 @@ export function useStatusCardActions(
   coordinatorThreadId: ThreadId | undefined,
   desktopPrimary: boolean,
   supportsCard: boolean,
+  supportsReplies: boolean,
   legacy: NonNullable<CardActions["legacy"]>,
 ): CardActions {
   const history = useAtomCommand(serverEnvironment.statusHistory, { reportFailure: false });
@@ -64,6 +66,24 @@ export function useStatusCardActions(
   return {
     updating,
     history: load,
+    ...(supportsReplies
+      ? {
+          reply: async (row, text, id) => {
+            const tag = statusQuestionTagFor(row);
+            const result = await submit({
+              environmentId,
+              input: {
+                ...project,
+                coordinatorThreadId,
+                statusId: tag.statusId!,
+                reply: { id, text },
+              },
+            });
+            if (result._tag === "Failure") throw result.cause;
+            return result.value;
+          },
+        }
+      : {}),
     move: async (row, nextDeploy) => {
       const result = await move({
         environmentId,

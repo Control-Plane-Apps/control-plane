@@ -1,4 +1,8 @@
-import type { ProjectStatusUpdate, ProjectStatusUpdatedPayload } from "@cp/contracts";
+import {
+  isStatusProgress,
+  type ProjectStatusUpdate,
+  type ProjectStatusUpdatedPayload,
+} from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -77,11 +81,14 @@ export const readStatusUpdates = Effect.fnUntraced(function* (
     Effect.mapError(toPersistenceSqlError("readStatusUpdates")),
   );
   return {
-    updates: rows.slice(0, limit).map(({ at_ms, actor, text }) => ({
-      at: DateTime.formatIso(DateTime.makeUnsafe(at_ms)),
-      actor,
-      text,
-    })),
+    updates: rows
+      .slice(0, limit)
+      .filter((row) => isStatusProgress(row.text))
+      .map(({ at_ms, actor, text }) => ({
+        at: DateTime.formatIso(DateTime.makeUnsafe(at_ms)),
+        actor,
+        text,
+      })),
     ...(rows.length > limit ? { before: rows[limit - 1]!.sequence } : {}),
   };
 });

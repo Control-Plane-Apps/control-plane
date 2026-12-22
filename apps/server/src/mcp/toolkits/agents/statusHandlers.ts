@@ -22,6 +22,9 @@ import {
   isStatusAgentLive,
   remoteStatusAgentShell,
   isStatusBoardVisible,
+  isStatusProgress,
+  isStatusReason,
+  isExternalStatusWait,
   withStatusKind,
   statusStateForKind,
   type OrchestrationAgentMessageSource,
@@ -147,6 +150,10 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (!input.kind)
     return "A Status write requires kind: decide, your-move, in-progress, waiting, queued or done.";
   if (input.remove === true) return { kind: "remove", id: input.id };
+  if (input.kind === "waiting" && input.waitingOn && isExternalStatusWait(input.waitingOn))
+    return "Leave external waits off Status. Track the work the team can do next.";
+  if (input.kind === "waiting" && input.waitingOn && !isStatusProgress(input.waitingOn))
+    return "Name the specific obstacle, what it prevents and what will happen next.";
   const deadline =
     input.deadline === undefined
       ? undefined
@@ -156,11 +163,15 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (deadline != null && Number.isNaN(Date.parse(deadline))) {
     return `Deadline '${deadline}' is not an ISO date-time.`;
   }
+  const { update, detail, summary } = input;
+  // On a question, detail is part of the reason the user reads before answering.
+  const readableDetail = input.kind === "decide" ? isStatusReason : isStatusProgress;
   return {
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.update !== undefined ? { update: input.update } : {}),
+    ...(update && isStatusProgress(update) ? { update } : {}),
+    ...(input.deployVersion !== undefined ? { deployVersion: input.deployVersion } : {}),
     ...(input.nextDeploy !== undefined ? { nextDeploy: input.nextDeploy } : {}),
     ...(input.outcomes !== undefined ? { outcomes: input.outcomes } : {}),
     ...(input.rank !== undefined ? { rank: input.rank } : {}),
@@ -172,8 +183,10 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     ...(input.url !== undefined ? { url: input.url } : {}),
     ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
-    ...(input.detail !== undefined ? { detail: input.detail } : {}),
+    ...(summary !== undefined
+      ? { summary: isStatusProgress(summary) ? summary : (input.title ?? input.kind) }
+      : {}),
+    ...(detail !== undefined && (!detail || readableDetail(detail)) ? { detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
     ...(input.question !== undefined ? { question: input.question } : {}),
     ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
@@ -370,7 +383,11 @@ export const makeStatusCore = Effect.gen(function* () {
   const set = (writer: StatusWriter, input: StatusSetInput, commandKey?: string) =>
     Effect.gen(function* () {
       const { actorThreadId, projectId } = writer;
-      const change = statusChangeOf(input);
+      const previous =
+        input.summary && !isStatusProgress(input.summary)
+          ? (yield* readStatuses(projectId)).find((s) => s.id === input.id)
+          : undefined;
+      const change = statusChangeOf(previous ? { ...input, summary: previous.summary } : input);
       if (typeof change === "string") return yield* new AgentToolFailedError({ detail: change });
       const key = commandKey ?? (yield* crypto.randomUUIDv4.pipe(Effect.orDie));
       const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -406,9 +423,24 @@ export const makeStatusCore = Effect.gen(function* () {
       const stale = rows.flatMap(({ status, stale: reason }) =>
         reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
       );
+      const asking = input.kind === "decide";
+      const updates = [input.summary, input.update, asking ? undefined : input.detail];
+      const boardWarning = [
+        ...(updates.some((t) => t && !isStatusProgress(t))
+          ? [
+              "Rewrite the update in one or two plain sentences about what changed and what comes next. Omit internal identifiers, counts and receipts.",
+            ]
+          : []),
+        ...([input.why, asking ? input.detail : undefined].some((t) => t && !isStatusReason(t))
+          ? [
+              "The user cannot see the reason on this question. Rewrite it in plain words without commit, thread or receipt details.",
+            ]
+          : []),
+      ].join(" ");
       return {
         id: input.id,
         status: rawSaved ? withStatusKind(rawSaved) : null,
+        ...(boardWarning ? { boardWarning: "State saved. " + boardWarning } : {}),
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
         ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),
@@ -512,7 +544,11 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (input.kind === "decide" || requestsStatusDecision(change)) {
             return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
           }
-          if (input.nextDeploy !== undefined || input.outcomes !== undefined)
+          if (
+            input.deployVersion !== undefined ||
+            input.nextDeploy !== undefined ||
+            input.outcomes !== undefined
+          )
             return yield* new AgentToolFailedError({
               detail:
                 "Only the owning Project coordinator can set deployment membership or outcomes.",

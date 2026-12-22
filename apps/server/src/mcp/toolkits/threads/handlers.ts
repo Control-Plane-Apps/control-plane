@@ -171,7 +171,8 @@ export function instructionWindow(
           AND (json_extract(m.source_json,'$.kind')='remote-user' OR
             (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
               (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
-                OR m.message_id GLOB 'cp-status:*:question:*')))
+                OR m.message_id GLOB 'cp-status:*:question:*'
+                OR m.message_id GLOB 'cp-status:*:line:*')))
           AND m.message_id IN (
             SELECT t.pending_message_id FROM projection_turns t
             WHERE t.thread_id=${sender} AND t.turn_id IS NOT NULL

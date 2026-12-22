@@ -202,6 +202,9 @@ export function statusRemoteAgentLabel(
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
   nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  /** The coordinator chose `deployVersion`, so late work never moves it. */
+  deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -226,8 +229,7 @@ export const ProjectStatus = Schema.Struct({
   doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
-   * The user checked this finished workstream off; the panel hides it. Only
-   * the user's `project.status.dismiss` sets it, only on a `done` record, and
+   * A manual or automatic dismissal hides this finished workstream, and
    * any coordinator write that moves the record off `done` clears it.
    */
   dismissedAt: Schema.optional(IsoDateTime),
@@ -245,6 +247,97 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
 /** Presentation only. A user action does not change the underlying stall state. */
 export function showsYourMoveAsStuck(row: KindRow): boolean {
   return statusKindOf(row) === "your-move";
+}
+
+/** Keep internal delivery details out of prose, including older history and fallbacks. */
+export function isStatusProgress(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/^(?:waiting for )?(?:blocker resolution|investigation|work is blocked|blocked|on hold)[.!]?$/i.test(
+      text.trim(),
+    ) &&
+    !/(?:#\d+|\b(?:PR|pull request)\s*#?\d+|\b(?:assignment|assignmentId|thread ID|commit ID|phase ID|request ID|status-model|cp_status_set|OrchestrationEngine)\b)/i.test(
+      text,
+    ) &&
+    !/\b(?:cp-agent-message|cp-remote-send|scope(?:Version)?|phaseId|requestId|threadId|assignmentId|receipts?|handoffs?|worktrees?|refspec|memcap|sha(?:256)?|cgroup|mcp|rpc|payload|revisions?|verified phase|explicit acceptance|result awaiting verification)\b|\b[\da-f]{7,}\b|\bv?\d+\.\d+\.\d+\b|\b\d+\s*(?:\/|of)\s*\d+\b|\b\d+\s+(?:tests?|checks?|files?|passed|failed|workers?)\b|\b(?:phase|request|thread|assignment|agent)\s*(?:id|#|:|=)\s*\S+/i.test(
+      text,
+    ) &&
+    !/^(?:the team reported progress|work is (?:underway|in progress|blocked)|making progress|still working|no (?:new |confirmed )?progress|update pending|working on it|the team reported test results|a problem is holding up work)\b/i.test(
+      text.trim(),
+    )
+  );
+}
+/** A question's reason stays unless it holds an internal record. Versions, counts and everyday
+ * words such as "scope" or "receipts" are plain language here. */
+export function isStatusReason(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/#\d{2,}|\b(?:PR|pull request)\s*#?\d+|\bcp[-_][a-z]+[-_][\w-]+|\b(?:scopeVersion|phaseId|requestId|threadId|assignmentId|commandId|messageId)\b|\bscope\s+v\d+|\breceipts?\s*(?:[:=]|(?:id|revision)\b)|\b(?:phase|request|thread|assignment|agent|commit)\s+id\b/i.test(
+      text,
+    ) &&
+    // A commit or thread ID mixes digits and letters. A plain number or word does not.
+    !/\b(?=[a-f]*\d)(?=\d*[a-f])[\da-f]{7,}\b/i.test(text)
+  );
+}
+export function statusDecisionContext(detail: string | undefined, why: string | undefined) {
+  return [detail, why].filter((text): text is string => !!text && isStatusReason(text)).join(" ");
+}
+
+export function isExternalStatusWait(text: string) {
+  // Match the whole wait. A rejection, a fix or an internal review task still belongs on Status.
+  const target = text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/^(?:(?:is |are )?(?:awaiting|waiting (?:for|on)|pending) )?(?:the )?/i, "")
+    .replace(/[.!]$/, "");
+  return (
+    /^(?:apple|next release|next deploy)$/i.test(target) ||
+    /^(?:apple(?:['’]s)?(?: app(?: store)?)?|app(?: store)?|external|google play|play store) (?:review|approval)$/i.test(
+      target,
+    ) ||
+    /^apple to (?:approve|review) (?:the )?(?:app|build|submission|update)$/i.test(target)
+  );
+}
+
+export function statusDisplayUpdates(
+  row: ProjectStatus,
+  history: readonly ProjectStatusUpdate[] = [],
+) {
+  const visible = history.filter((u) => isStatusProgress(u.text));
+  if (
+    row.kind === "your-move" &&
+    row.detail &&
+    row.detail !== row.action &&
+    isStatusProgress(row.detail)
+  ) {
+    return [
+      { text: row.detail, at: row.updatedAt },
+      ...visible.filter((u) => u.text !== row.detail),
+    ];
+  }
+  if (visible.length) return visible;
+  const text = [
+    row.detail,
+    row.summary,
+    row.waitingOn && "Waiting for " + row.waitingOn + ".",
+  ].find((value) => value && isStatusProgress(value));
+  return text ? [{ text, at: row.updatedAt }] : [];
+}
+
+export const statusMarkOrder = {
+  question: 0,
+  stuck: 1,
+  working: 2,
+  queued: 3,
+  done: 4,
+};
+export function statusMark(row: ProjectStatus, hasQuestions: boolean) {
+  if (hasQuestions) return "question";
+  // Legacy question batches lack a kind. A held or answered batch is not a user action.
+  if (!row.kind && row.state === "needs-you" && row.questions?.length) return "working";
+  const kind = statusKindOf(row);
+  if (kind === "done" || kind === "queued") return kind;
+  return showsYourMoveAsStuck(row) ? "stuck" : "working";
 }
 
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
@@ -282,6 +375,7 @@ export const ProjectStatusChange = Schema.Union([
     statusKind: Schema.optional(ProjectStatusKind),
     update: Schema.optionalKey(TrimmedNonEmptyString),
     nextDeploy: Schema.optionalKey(Schema.Boolean),
+    deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
     outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
     questions: Schema.optionalKey(
       Schema.Array(
@@ -335,6 +429,10 @@ export function statusQuestionMessageId(
   questionId: string,
 ): string {
   return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:question:${questionId}`;
+}
+
+export function statusLineMessageId(projectId: string, statusId: string, id: string) {
+  return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:line:${id}`;
 }
 
 export function statusReminderMessageId(

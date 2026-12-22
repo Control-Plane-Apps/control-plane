@@ -69,7 +69,7 @@ export function StatusToggle({
 }
 export function LineIcon({ line }: { line: PhoneLine }) {
   const c = useStatusColors();
-  const color = c[line.stage];
+  const color = line.stage === "queued" ? c.soft : c[line.stage];
   return (
     <Svg
       width={20}
@@ -79,7 +79,9 @@ export function LineIcon({ line }: { line: PhoneLine }) {
       strokeLinecap="round"
       strokeLinejoin="round"
     >
-      {line.stage === "working" ? (
+      {line.stage === "queued" ? (
+        <Circle cx={9} cy={9} r={7.4} stroke={color} strokeOpacity={0.5} strokeWidth={2.2} />
+      ) : line.stage === "working" ? (
         <>
           <Circle cx={9} cy={9} r={7.4} stroke={color} strokeOpacity={0.2} strokeWidth={2.2} />
           {line.progress > 0 ? (

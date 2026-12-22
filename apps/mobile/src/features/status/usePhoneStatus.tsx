@@ -1,15 +1,19 @@
 import {
   statusCardDestination,
+  statusCardHeight,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
-import { useEffect, useCallback, useMemo, useState } from "react";
-import { Keyboard } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { Keyboard, useWindowDimensions } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
-import { setStatusAskIfEmpty } from "../threads/replyContextStore";
-import { statusReplyTagFor } from "./projectStatus.logic";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
-import { legacyQuestion, phoneBoard, phoneStatusPageKey } from "./phoneStatus.logic";
+import {
+  legacyQuestion,
+  phoneHasQuestions,
+  phoneBoard,
+  phoneStatusPageKey,
+} from "./phoneStatus.logic";
 import { PhoneStatusCard } from "./PhoneStatusCard";
 import { StatusToggle } from "./PhoneStatusIcons";
 import { usePhoneStatusActions } from "./usePhoneStatusActions";
@@ -49,30 +53,24 @@ export function usePhoneStatus(
     if (target && handled === target) consume();
   }, [handled, target, consume]);
   const open = !!project && selected?.key === key;
+  const { height } = useWindowDimensions();
+  const [opening, setOpening] = useState<{ key: string; height: number }>();
+  if (opening && (!open || opening.key !== key)) setOpening(undefined);
+  else if (opening && opening.height > maxHeight) setOpening({ key, height: maxHeight });
   const line = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const actions = usePhoneStatusActions(available ? project : null);
   const decision = actions.legacyHost && legacyQuestion(line);
   const coordinatorThreadId = project?.assistant?.coordinatorThreadId;
   const next = line?.next ?? selected?.next ?? false;
   const hide = () => setSelected(null);
-  const onChange = useCallback(
-    (value: string) => {
-      if (open && value.length) {
-        if (line) setStatusAskIfEmpty(key, statusReplyTagFor(line.status, "ask"));
-        setSelected(null);
-      }
-      change(value);
-    },
-    [change, key, line, open],
-  );
   return {
     open,
-    onChange: open ? onChange : change,
-    placeholder: open ? (line ? "Ask about this" : "Send a message") : undefined,
+    onChange: change,
+
     button: available ? (
       <StatusToggle
         open={open}
-        waiting={lines.some((l) => l.questions.length > 0)}
+        waiting={phoneHasQuestions(lines)}
         toggle={() => {
           if (open) hide();
           else {
@@ -111,6 +109,13 @@ export function usePhoneStatus(
           hide={hide}
           actions={actions}
           maxHeight={maxHeight}
+          openHeight={opening?.height}
+          onMeasure={(content) =>
+            setOpening(
+              (old) =>
+                old ?? { key, height: statusCardHeight(undefined, height, content, maxHeight) },
+            )
+          }
         />
       ) : null,
   };

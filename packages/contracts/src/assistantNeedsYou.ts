@@ -166,11 +166,21 @@ export const StatusMoveInput = Schema.Struct({
 });
 export type StatusMoveInput = typeof StatusMoveInput.Type;
 export const StatusMoveResult = Schema.Struct({ moved: Schema.Boolean });
-export const StatusSubmitInput = Schema.Struct({
-  ...statusTarget,
-  coordinatorThreadId: ThreadId,
-  answers: Schema.Array(StatusResponse).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
-});
+export const StatusSubmitInput = Schema.Union([
+  Schema.Struct({
+    ...statusTarget,
+    coordinatorThreadId: ThreadId,
+    reply: Schema.Struct({
+      id: Schema.String.check(Schema.isUUID()),
+      text: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+    }),
+  }),
+  Schema.Struct({
+    ...statusTarget,
+    coordinatorThreadId: ThreadId,
+    answers: Schema.Array(StatusResponse).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
+  }),
+]);
 export type StatusSubmitInput = typeof StatusSubmitInput.Type;
 export const StatusUpdatingInput = Schema.Struct({ projectId: ProjectId });
 export const StatusUpdatingResult = Schema.Struct({ ids: Schema.Array(ProjectStatusId) });

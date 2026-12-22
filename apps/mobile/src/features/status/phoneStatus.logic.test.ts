@@ -1,4 +1,9 @@
-import { statusCardDestination } from "@cp/client-runtime/state/projectSummary";
+import { statusDecisionContext } from "@cp/contracts";
+import {
+  statusCardHeight,
+  statusCardDestination,
+  statusReplies,
+} from "@cp/client-runtime/state/projectSummary";
 import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -7,6 +12,8 @@ import {
   phoneLineLabel,
   phoneStatusPageKey,
   phoneBoard,
+  phoneHasQuestions,
+  phoneInactiveDot,
   phoneLine,
   selectedAnswers,
 } from "./phoneStatus.logic";
@@ -37,7 +44,9 @@ describe("phone Status", () => {
       status("scheduled", { scheduleId: "s" }),
       status("gone", { dismissedAt: at }),
       status("new"),
-      status("stuck", { kind: "waiting" }),
+      status("stuck", { kind: "waiting", signal: "risk" }),
+      status("queued", { state: "queued" }),
+      status("wait", { state: "queued", kind: "waiting" }),
       status("legacy", { state: "needs-you", decision: first }),
       status("progress", {
         outcomes: [
@@ -50,13 +59,15 @@ describe("phone Status", () => {
     expect(board.map((l) => l.status.id)).toEqual([
       "urgent",
       "legacy",
-      "stuck",
       "progress",
       "new",
+      "stuck",
+      "wait",
+      "queued",
       "finished",
     ]);
     expect(board[0]?.questions).toEqual([second, first]);
-    expect(board[3]?.progress).toBe(0.5);
+    expect(board[2]?.progress).toBe(0.5);
     expect(board.filter((l) => l.next).map((l) => l.status.id)).toEqual(["finished"]);
   });
   it("keeps the oldest tie first and omits stale, unpicked and blank answers", () => {
@@ -88,6 +99,11 @@ describe("phone Status", () => {
   });
   it("separates legacy actions from questions and does not light up a held answer", () => {
     expect(phoneLine(status("action", { state: "needs-you" })).stage).toBe("stuck");
+    expect(
+      phoneLine(
+        status("batch", { state: "needs-you", questions: [{ ...first, answeredAt: later }] }),
+      ).stage,
+    ).toBe("working");
     expect(
       phoneLine(status("held", { state: "needs-you", decision: { ...first, heldAt: later } }))
         .questions,
@@ -128,8 +144,8 @@ describe("Status composer ownership", () => {
   });
   it("announces the stage when the same line changes state", () => {
     const line = status("build");
-    expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
-    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, Stuck");
+    expect(phoneLineLabel(phoneLine(line))).toBe("build, In progress");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, In progress");
     expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
       "build, Needs you",
     );
@@ -169,4 +185,120 @@ it("opens exact 139 and batch versions but falls back to the list for missing, h
       openedAt: first.openedAt,
     }),
   ).toEqual({ next: false });
+  expect(statusCardDestination([legacy], {})).toEqual({ next: false });
+  expect(statusCardDestination(rows, {})).toEqual({ next: true });
+});
+
+it("keeps independent drafts and reuses only the unchanged retry id", async () => {
+  let n = 0;
+  const replies = statusReplies(() => String(++n));
+  replies.edit("thread:a", "Draft A");
+  replies.edit("thread:b", "Draft B");
+  const attempts: string[] = [];
+  await replies.send("thread:a", async (_, id) => {
+    attempts.push(id);
+    throw new Error("lost");
+  });
+  expect(replies.read("thread:a").text).toBe("Draft A");
+  const send = async (_: string, id: string) => {
+    attempts.push(id);
+    return { queued: true };
+  };
+  await Promise.all([replies.send("thread:a", send), replies.send("thread:a", send)]);
+  expect(attempts).toEqual(["1", "1"]);
+  expect(replies.read("thread:a")).toEqual({ text: "", state: "Queued" });
+  expect(replies.read("thread:b").text).toBe("Draft B");
+});
+
+it("changes the same sign-in line from question to user action to progress on either tab", () => {
+  for (const nextDeploy of [true, false]) {
+    const steps = [
+      status("signin", { nextDeploy, kind: "decide", state: "needs-you", decision: first }),
+      status("signin", {
+        nextDeploy,
+        kind: "your-move",
+        state: "needs-you",
+        action: "Sign in to the test account in the agent's browser.",
+        detail: "This lets the team check the export.",
+      }),
+      status("signin", { nextDeploy, kind: "in-progress", state: "working" }),
+    ];
+    expect(steps.map((item) => phoneLine(item).stage)).toEqual(["question", "stuck", "working"]);
+  }
+});
+
+it("shows the same outcome progress for release and unslated work", () => {
+  for (const nextDeploy of [true, false]) {
+    const labels = nextDeploy
+      ? ["Ready", "Tested", "In the build"]
+      : ["Planned", "Reviewed", "Shared"];
+    const item = status("guide", {
+      nextDeploy,
+      kind: "in-progress",
+      state: "working",
+      outcomes: labels.map((label, i) => ({ label, complete: i < 2 })),
+    });
+    expect(phoneLine(item).progress).toBeCloseTo(2 / 3);
+  }
+});
+
+it("measures each opening once and only shrinks when space is lost", () => {
+  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
+  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
+  const first = statusCardHeight(undefined, 800, 563, 700);
+  expect(first).toBe(563);
+  for (const content of [120, 720, 300, 950, 750])
+    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
+  const small = statusCardHeight(first, 600, 750, 280);
+  expect(small).toBe(280);
+  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
+  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
+});
+
+it("lights the composer stack for a decision in the other tab until answered", () => {
+  const slated = status("export", { nextDeploy: true });
+  const other = status("choice", { kind: "decide", questions: [first] });
+  expect(phoneHasQuestions(phoneBoard([slated, other]))).toBe(true);
+  expect(
+    phoneHasQuestions(
+      phoneBoard([slated, { ...other, questions: [{ ...first, answeredAt: later }] }]),
+    ),
+  ).toBe(false);
+  expect(phoneHasQuestions(phoneBoard([slated, status("login", { kind: "your-move" })]))).toBe(
+    false,
+  );
+});
+
+it.each([true, false])(
+  "updates the inactive phone indicator when Next deploy is selected=%s",
+  (next) => {
+    const question = status("q", { nextDeploy: !next, kind: "decide", questions: [first] });
+    const action = status("a", { nextDeploy: !next, kind: "your-move" });
+    const dot = (...rows: ProjectStatus[]) =>
+      phoneInactiveDot(phoneBoard([{ ...action, id: "active", nextDeploy: next }, ...rows]), next);
+    expect(dot(question, action)).toEqual({ color: "stuck", label: "action required" });
+    expect(dot(question, { ...action, dismissedAt: later })).toEqual({
+      color: "question",
+      label: "question waiting",
+    });
+    expect(
+      dot(
+        { ...action, scheduleId: "daily" },
+        { ...question, questions: [{ ...first, answeredAt: later }] },
+        status("waiting", { nextDeploy: !next, kind: "waiting", signal: "hold" }),
+        status("failure", { nextDeploy: !next, kind: "in-progress", signal: "risk" }),
+      ),
+    ).toBeUndefined();
+    expect(dot()).toBeUndefined();
+  },
+);
+
+it("keeps readable phone decision context without legacy assignment and receipt details", () => {
+  expect(statusDecisionContext("Assignment ID: old-code", "Receipt abcdef123")).toBe("");
+  expect(statusDecisionContext("The report is ready.", "Receipt abcdef123")).toBe(
+    "The report is ready.",
+  );
+  expect(statusDecisionContext(undefined, "This lets the team publish.")).toBe(
+    "This lets the team publish.",
+  );
 });

@@ -957,6 +957,60 @@ describe("ReachHost", () => {
       ),
   );
 
+  for (const statusKind of ["done", "in-progress", "decide"] as const) {
+    it.effect(
+      `delivers a free reply on a ${statusKind} row once without answering a decision`,
+      () =>
+        run(
+          Effect.gen(function* () {
+            yield* dispatch({
+              type: "project.status.set",
+              commandId: cid(),
+              projectId: ACME,
+              actorThreadId: ACME_COORD,
+              createdAt: AT,
+              change: {
+                kind: "upsert",
+                id: "ship",
+                title: "Ship",
+                summary: "Ready",
+                statusKind,
+                ...(statusKind === "decide"
+                  ? { question: "Ship?", recommendation: "Yes", answer: "Yes" }
+                  : {}),
+              },
+            });
+            const send = () =>
+              call(
+                "status.submit",
+                {
+                  environmentId: SELF,
+                  projectId: ACME,
+                  coordinatorThreadId: ACME_COORD,
+                  statusId: "ship",
+                  reply: { id: "98ab3cee-99ac-47d9-b102-b8613b300cd2", text: "What changed?" },
+                },
+                AssistantNeedsYouReplyResult,
+              );
+            expect((yield* send()).ok).toBe(true);
+            expect((yield* send()).ok).toBe(true);
+            const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+              threadId: ACME_COORD,
+            });
+            expect(messages).toHaveLength(1);
+            expect(messages[0]?.text).toContain("[status:ship]");
+            expect(messages[0]?.text).toContain("What changed?");
+            const project = Option.getOrThrow(
+              yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+            );
+            const row = project.assistant!.statuses![0]!;
+            expect(row.kind).toBe(statusKind);
+            expect(row.decision?.answeredAt).toBeUndefined();
+          }),
+        ),
+    );
+  }
+
   it.effect("keeps removed versions stale across same-tick replacement and recreation", () =>
     run(
       Effect.gen(function* () {

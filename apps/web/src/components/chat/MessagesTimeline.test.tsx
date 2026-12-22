@@ -2535,8 +2535,8 @@ describe("MessagesTimeline", () => {
   });
 });
 
-describe("coordinator interactions fold", () => {
-  it("keeps routine calls under the Coordinated row and holds its open state as rows arrive", async () => {
+describe("coordinator conversations", () => {
+  it("leaves no coordination rows between messages when more calls arrive", async () => {
     const { quietTimeline } = await import("../quiet/quietThread.logic");
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("requestAnimationFrame", () => 0);
@@ -2610,23 +2610,18 @@ describe("coordinator interactions fold", () => {
     ];
     let renderer: ReactTestRenderer | undefined;
     const text = () => JSON.stringify(renderer!.toJSON());
-    const fold = () =>
-      renderer!.root.find(
-        (node) => node.type === "button" && node.props["aria-expanded"] !== undefined,
-      );
     try {
       await act(() => {
         renderer = create(
           <MessagesTimeline {...buildProps()} timelineEntries={entriesFor(work)} />,
         );
       });
-      expect(text()).toContain("Coordinated 1 agent");
+      expect(text()).toContain("Ship the preview batch");
+      expect(text()).toContain("Thanks");
+      expect(text()).not.toContain("Coordinated");
       expect(text()).not.toContain("Pay at closing");
-      await act(() => fold().props.onClick());
-      expect(text().indexOf("Pay at closing")).toBeLessThan(
-        text().indexOf("Preview batch: locked report"),
-      );
-      // A live call arriving in the same interval joins the open fold.
+      expect(text()).not.toContain("Preview batch: locked report");
+      const before = text();
       await act(() => {
         renderer!.update(
           <MessagesTimeline
@@ -2638,10 +2633,7 @@ describe("coordinator interactions fold", () => {
           />,
         );
       });
-      expect(fold().props["aria-expanded"]).toBe(true);
-      expect(text().match(/"aria-label":"Team roles and scheduling permissions"/g)).toHaveLength(1);
-      await act(() => fold().props.onClick());
-      expect(text()).not.toContain("Team roles and scheduling permissions");
+      expect(text()).toBe(before);
     } finally {
       await act(() => renderer?.unmount());
       vi.unstubAllGlobals();

@@ -545,6 +545,7 @@ export type StatusListInput = typeof StatusListInput.Type;
 export const StatusSetInput = Schema.Struct({
   update: Schema.optionalKey(TrimmedNonEmptyString),
   nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   rank: Schema.optionalKey(ProjectStatusRank),
   questions: Schema.optionalKey(
@@ -564,7 +565,9 @@ export const StatusSetInput = Schema.Struct({
     }),
   ),
   action: Schema.optional(
-    TrimmedNonEmptyString.annotate({ description: "Your move: what the user needs to do." }),
+    TrimmedNonEmptyString.annotate({
+      description: "Exact action only the user can take. Explain what it unblocks in detail.",
+    }),
   ),
   url: Schema.optional(
     Schema.String.annotate({
@@ -1272,7 +1275,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. For waiting give waitingOn, for your-move give action. A clarification guides the status model privately. The model handles routine updates.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. Set three to six real, verifiable outcomes for every workstream on both tabs and update each as evidence arrives. Use nextDeploy true for approved release work and false for unslated work. Only Next deploy requires the final outcomes Tested and In the build. deployVersion (x.y.z) selects a specific release. Track other work equally. Omit external waits like App Review. Write one or two plain sentences about what changed and what comes next, without IDs, versions, counts, receipts or jargon. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. When an agent reports that only the user can unblock work, use your-move on that same line. Put the exact action in action and what it unblocks in detail. Include a working URL when available. For a required sign-in, name the agent's built-in browser and service. Never substitute an external login link for that browser. Restore in-progress when the agent confirms access. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

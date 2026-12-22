@@ -1,3 +1,4 @@
+import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { collectAskCards } from "@cp/client-runtime/state/assistant-home";
 import {
   quietRevisionText,
@@ -114,9 +115,9 @@ const card: NeedsYouItem = {
   },
 };
 describe("quiet thread projection", () => {
-  it("keeps direct requests, approval prompts and direct replies with 200 routine events, leaving the source intact", () => {
+  it("keeps requests, approval prompts and every coordinator reply with 200 routine events, leaving the source intact", () => {
     const shown = quietConversation(raw, state);
-    expect(shown.messages.map((m) => m.text)).toEqual(["question", "answer"]);
+    expect(shown.messages).toEqual(raw.messages);
     expect(shown.activities.map((a) => a.kind)).toEqual(["approval.requested"]);
     expect(raw.messages).toHaveLength(202);
     expect(raw.activities).toHaveLength(2);
@@ -161,6 +162,38 @@ describe("quiet thread projection", () => {
     const result = quietConversation(history, { ...state, activity: [] });
     expect(result.messages).toEqual([scheduled, history.messages[2]]);
     expect(result.activities).toEqual([activities[0]]);
+  });
+  it.each([
+    ["live", undefined],
+    ["after a reload", true],
+  ] as const)("shows the answer to a delegated question %s", (_when, quiet) => {
+    const asked = TurnId.make("asked");
+    const source = {
+      kind: "agent" as const,
+      quietOrigin: true as const,
+      threadId: ThreadId.make("worker"),
+    };
+    const detail = {
+      messages: [
+        { ...message("ask", "user"), turnId: asked },
+        { ...message("delegated", "assistant"), turnId: asked },
+        { ...message("result", "user"), source },
+        message("thinking", "reasoning"),
+        { ...message("final", "assistant"), ...(quiet ? { quiet } : {}) },
+      ],
+      activities: raw.activities,
+    };
+    const turn = { id: "turn", at, source: "worker", action: "Agent turn", turnId };
+    // The answer also survives once its turn leaves the bounded activity window.
+    for (const activity of [state.activity, [turn], []]) {
+      const view = quietConversation(detail, { ...state, activity });
+      expect(view.messages.map((m) => m.id)).toEqual(["ask", "delegated", "final"]);
+      expect(view.activities.map((a) => a.kind)).toEqual(["approval.requested"]);
+    }
+    expect(quietConversation(detail, state, true).messages.map((m) => m.id)).toEqual([
+      "ask",
+      "delegated",
+    ]);
   });
   it("preserves all history for workers and when the server lacks a projection", () => {
     const worker = { id: ThreadId.make("worker"), quietThread: state };
@@ -242,10 +275,9 @@ it("retains loaded activity and hidden messages beyond 200 without exposing dire
     { ...message("recent", "assistant"), quiet: true },
     { ...message("direct", "assistant"), turnId: TurnId.make("direct") },
   ];
-  const expanded = quietMobileHistory(state, messages, []).tail;
-  expect(expanded).toHaveLength(202);
-  expect(expanded.some((e) => e.id === "direct")).toBe(false);
-  expect(expanded.at(-1)?.id).toBe("recent");
+  expect(quietMobileHistory({ ...state, decisions: [] }, messages).updates.tail).toEqual([]);
+  expect(state.activity).toHaveLength(200);
+  expect(messages.at(-1)?.id).toBe("direct");
 });
 
 it("matches an Assistant ask against raw detail while its trusted result stays out of the feed", () => {
@@ -329,18 +361,15 @@ it("places each coordinator update inline at its time and keeps decisions on the
     ],
   };
   const reply = { ...message("reply", "user"), createdAt: t(10), turnId: TurnId.make("direct") };
-  const history = quietMobileHistory(updates, [reply], []);
+  const history = quietMobileHistory(updates, [reply]);
   const before = history.updates.before.get("reply") ?? [];
-  expect(before.map((u) => u.id)).toEqual(["quiet:update:1"]);
-  expect(before[0]?.decisions).toEqual([]);
-  expect(before[0]?.line.unread).toBe(false);
+  expect(before).toEqual([]);
   expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:3"]);
   expect(history.updates.tail[0]?.decisions).toEqual([decision]);
-  expect(history.active).toBe(false);
-  expect(quietMobileHistory({ ...updates, activeCount: 2 }, [reply], []).active).toBe(true);
+  expect(quietMobileHistory({ ...updates, activeCount: 2 }, [reply])).toEqual(history);
 });
 
-it("places an update between a direct message and the coordinator's reply before that reply", () => {
+it("keeps the current question without replaying status between direct messages", () => {
   const t = (minute: number) => `2026-12-19T21:${String(minute).padStart(2, "0")}:00.000Z`;
   const item = (id: string, text: string) => ({
     id,
@@ -387,21 +416,17 @@ it("places an update between a direct message and the coordinator's reply before
     turnId: TurnId.make("direct-2"),
   };
   const worker = { ...message("w", "assistant"), createdAt: t(12) };
-  const history = quietMobileHistory(updates, [ask, worker, reply, next], []);
+  const history = quietMobileHistory(updates, [ask, worker, reply, next]);
   const ids = (key: string) => (history.updates.before.get(key) ?? []).map((u) => u.id);
   expect(ids("ask")).toEqual([]);
-  expect(ids("reply")).toEqual(["quiet:update:1"]);
-  // Stable ties keep publish order.
-  expect(ids("next")).toEqual(["quiet:update:3", "quiet:update:4", "quiet:update:5"]);
+  expect(ids("reply")).toEqual([]);
+  expect(ids("next")).toEqual([]);
   expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:6"]);
   // Decisions stay on the latest update only, and no row shows an unread dot.
   const all = [...history.updates.before.values()].flat().concat(history.updates.tail);
   expect(all.filter((u) => u.decisions.length).map((u) => u.id)).toEqual(["quiet:update:6"]);
   expect(all.every((u) => !u.line.unread)).toBe(true);
-  // A visible reply closes the stretch.
-  expect((history.before.get("reply") ?? []).map((e) => e.id)).toEqual(["w"]);
-  expect(history.before.get("next")).toBeUndefined();
-  expect(history.tail).toEqual([]);
+  expect(history.updates.before.size).toBe(0);
 });
 
 describe("open decisions in the coordinator feed", () => {
@@ -415,7 +440,7 @@ describe("open decisions in the coordinator feed", () => {
     items: [],
   });
   const feed = (latest: QuietThreadState) => {
-    const history = quietMobileHistory(latest, [], []);
+    const history = quietMobileHistory(latest, []);
     return [...history.updates.before.values()].flat().concat(history.updates.tail);
   };
   const answerable = (rows: ReturnType<typeof feed>) => rows.filter((u) => u.decisions.length);
@@ -430,7 +455,7 @@ describe("open decisions in the coordinator feed", () => {
     };
     const rows = feed(latest);
     // The repeat is still folded into one row, which now carries the decision.
-    expect(rows.map((u) => u.id)).toEqual(["quiet:update:1"]);
+    expect(rows.map((u) => u.id)).toEqual(["quiet:update:2"]);
     expect(answerable(rows)).toHaveLength(1);
     expect(rows[0]?.decisions).toEqual([decision]);
     expect(cardForDecision(rows[0]!.line.decision ?? rows[0]!.decisions[0]!, [card])).toBe(card);
@@ -471,7 +496,7 @@ describe("open decisions in the coordinator feed", () => {
       history: [revision(1, 5, [decision]), revision(2, 8, [decision])],
     };
     const rows = feed(latest);
-    expect(rows.length).toBeGreaterThan(0);
+    expect(rows).toEqual([]);
     expect(answerable(rows)).toEqual([]);
   });
 });
@@ -497,16 +522,27 @@ describe("coordinator interactions in a steered turn", () => {
     call("browse", "preview_click"),
   ];
 
-  it("folds routine calls into the history and leaves the rest in the conversation", () => {
+  it("hides internal activity without hiding requests or Assistant commands", () => {
     const view = quietConversation({ messages: [ask], activities }, quiet);
     expect(view.activities).toEqual([]);
-    const history = quietMobileHistory(quiet, [ask], activities);
-    expect(history.tail.map((e) => e.id)).toEqual([
-      "command:send",
-      "command:status",
-      "command:broken",
-      "command:browse",
-    ]);
+    const claim = {
+      ...event,
+      kind: "agent-instruction.claim",
+      summary: "Reserved a coordinator instruction",
+      tone: "info" as const,
+    };
+    const requests = ["approval.requested", "user-input.requested", "auth.required"].map(
+      (kind) => ({ ...claim, kind }),
+    );
+    const failure = { ...claim, kind: "session.error", tone: "error" as const };
+    const mixed = { messages: [ask], activities: [claim, ...requests, ...activities, failure] };
+    expect(quietConversation(mixed, quiet).activities).toEqual([...requests, failure]);
+    expect(quietConversation(mixed, undefined)).toBe(mixed);
+    for (const activeCount of [0, 3]) {
+      const history = quietMobileHistory({ ...quiet, activeCount, decisions: [] }, [ask]);
+      expect(history.updates.before.size).toBe(0);
+      expect(history.updates.tail).toEqual([]);
+    }
     // The Assistant keeps its own calls inline.
     expect(quietConversation({ messages: [ask], activities }, quiet, true).activities).toEqual(
       activities,
@@ -542,8 +578,7 @@ it("filters a replayed pulse without hiding an open decision", () => {
     history: [progress, first, progress],
     items: [{ ...pulse, updatedAt: "2026-12-19T20:04:00.000Z" }],
   });
-  const { updates, before } = quietMobileHistory(current, [reply], []);
-  expect(before.get("reply")).toBeUndefined();
+  const { updates } = quietMobileHistory(current, [reply]);
   const rows = updates.before.get("reply") ?? [];
   expect(rows.map((row) => row.line.visibleText)).toEqual([decision.question]);
   expect(rows[0]?.decisions).toEqual([decision]);
@@ -582,14 +617,14 @@ it("does not recreate old pulse targets after replay", () => {
     })),
   };
   expect(
-    quietMobileHistory(current, [], []).updates.tail.map((row) => [
+    quietMobileHistory(current, []).updates.tail.map((row) => [
       row.line.visibleText,
       row.reply?.revision,
     ]),
   ).toEqual([]);
 });
 
-it("keeps null-turn deliveries in chronological disclosures exactly once across replay", () => {
+it("keeps null-turn deliveries off the coordinator feed across replay", () => {
   const idle = { ...state, activity: [], activeCount: 0 };
   const queued = {
     ...event,
@@ -601,9 +636,7 @@ it("keeps null-turn deliveries in chronological disclosures exactly once across 
   };
   const alone = { messages: [], activities: [queued, queued] };
   expect(quietConversation(alone, idle).activities).toEqual([]);
-  expect(quietMobileHistory(idle, [], alone.activities).tail).toMatchObject([
-    { action: queued.summary, result: queued.payload.detail },
-  ]);
+  expect(quietMobileHistory(idle, []).updates.before.size).toBe(0);
   const direct = { ...message("user", "user"), createdAt: "2026-12-19T20:01:00.000Z" };
   const later = {
     ...queued,
@@ -623,21 +656,10 @@ it("keeps null-turn deliveries in chronological disclosures exactly once across 
     messages: [direct],
     activities: [approval],
   });
-  const history = quietMobileHistory(idle, mixed.messages, mixed.activities);
-  expect(history.before.get("user")?.map((e) => e.id)).toEqual([
-    "coordination:queued",
-    "coordination:error",
-  ]);
-  expect(history.tail.map((e) => e.id)).toEqual(["coordination:later"]);
-  expect(
-    quietMobileHistory(structuredClone(idle), mixed.messages, structuredClone(mixed.activities)),
-  ).toEqual(history);
-  const earlier = { ...queued, createdAt: "2026-12-18T10:00:00.000Z" };
-  expect(
-    quietMobileHistory(state, [], [earlier, earlier]).tail.filter(
-      (e) => e.action === queued.summary,
-    ),
-  ).toHaveLength(1);
+  expect(quietConversation(structuredClone(mixed), structuredClone(idle))).toEqual({
+    messages: [direct],
+    activities: [approval],
+  });
   expect(quietConversation(alone, idle, true)).toEqual(alone);
 });
 
@@ -671,20 +693,19 @@ it("folds turn receipts once without replaying unverified finishes or inferring 
   for (const replay of [snapshot, structuredClone(snapshot)]) {
     const activities = [...markers, markers[0]!];
     expect(quietConversation({ messages: [], activities }, replay).activities).toEqual([]);
-    const history = quietMobileHistory(replay, [], activities);
-    expect(history.tail.map((e) => e.action)).toEqual(["turn.started", "turn.completed"]);
+    const history = quietMobileHistory(replay, []);
     expect(history.updates.tail).toEqual([]);
     const confirmed = {
       ...replay,
       items: [{ ...old, id: '["one","pdf"]', statusId: "pdf", text: "PDF delivered" }],
     };
-    expect(
-      quietMobileHistory(confirmed, [], []).updates.tail.map((u) => u.line.visibleText),
-    ).toEqual([]);
+    expect(quietMobileHistory(confirmed, []).updates.tail.map((u) => u.line.visibleText)).toEqual(
+      [],
+    );
   }
 });
 
-it("keeps the board hold when suppressing the synthetic bullet", () => {
+it("suppresses current and historical holds alongside synthetic bullets", () => {
   const pulse = {
     id: "agent:pulse",
     statusId: "agent:pulse",
@@ -702,11 +723,15 @@ it("keeps the board hold when suppressing the synthetic bullet", () => {
   };
   const overflow = { ...pulse, id: "other", text: "Checks passed. Review is next." };
   const view = quietMobileHistory(
-    { ...state, history: [], decisions: [], items: [pulse, hold, overflow] },
-    [],
+    {
+      ...state,
+      history: [{ ...state, decisions: [], items: [hold] }],
+      decisions: [],
+      items: [pulse, hold, overflow],
+    },
     [],
   );
-  expect(view.updates.tail.map((entry) => entry.line.visibleText)).toEqual([hold.text]);
+  expect(view.updates.tail).toEqual([]);
 });
 
 it("suppresses automatic progress from every source after reload", () => {
@@ -738,7 +763,7 @@ it("suppresses automatic progress from every source after reload", () => {
     activeCount: 0,
   };
   for (const snapshot of [current, structuredClone(current)]) {
-    const rows = quietMobileHistory(snapshot, [], []).updates.tail;
+    const rows = quietMobileHistory(snapshot, []).updates.tail;
     expect(rows).toEqual([]);
   }
 });
@@ -784,11 +809,8 @@ it("restores an older answer and classified reply after the last 200 events", ()
     activities: [],
   };
   const current = quietStateFor("c", detail, detail)!;
-  expect(quietConversation(detail, current).messages).toEqual([answer]);
-  const history = quietMobileHistory(current, detail.messages, []);
-  expect(history.tail.map((e) => e.id)).toEqual(
-    expect.arrayContaining(["answer:answer", "turn:prior", "old"]),
-  );
+  expect(quietConversation(detail, current).messages).toEqual([answer, old]);
+  expect(current.answerReceipts?.some((r) => r.messageId === "answer")).toBe(true);
   expect(
     quietConversation({ ...detail, messages: [answer, { ...old, quiet: false }] }, current)
       .messages,
@@ -818,4 +840,12 @@ it("shows Retry for the current failed answer only while its receipt is live", (
   };
   expect(retry(state)).toBe(false);
   expect(retry({ ...state, answerReceipts: [receipt] })).toBe(true);
+});
+
+it("shows Thinking only for a live coordinator turn, never for an idle session or a finished turn", () => {
+  const turn = { state: "running" as const, startedAt: at, requestedAt: at, completedAt: null };
+  expect(coordinatorThinkingSince(turn)).toBe(at);
+  expect(coordinatorThinkingSince({ ...turn, completedAt: at })).toBeNull();
+  expect(coordinatorThinkingSince({ ...turn, state: "completed" })).toBeNull();
+  expect(coordinatorThinkingSince(undefined)).toBeNull();
 });

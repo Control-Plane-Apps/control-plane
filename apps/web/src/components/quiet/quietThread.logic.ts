@@ -1,31 +1,15 @@
 import {
   latestQuietState,
   quietPageState,
-  foldedAnswers,
   quietAssignmentState,
-  quietActivityLabel,
   quietMessageGroups,
-  TurnId,
   quietAssistantState,
   quietLine,
-  quietFold,
-  quietIntervals,
 } from "@cp/contracts";
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@cp/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
-import { isCoordinatorWork, isCoordinationReceipt } from "@cp/client-runtime/work-log/presentation";
-
-const foldable = (e: WorkLogEntry) =>
-  !e.taskProposal &&
-  !e.questionAnswer &&
-  !e.assistantCard &&
-  !e.sourceActivityKind?.startsWith("approval.") &&
-  !e.sourceActivityKind?.startsWith("user-input.") &&
-  (isCoordinatorWork(e.sourceActivityKind, e.tone) ||
-    e.tone === "thinking" ||
-    !!e.agentSpawn ||
-    (!e.sourceActivityKind && (e.tone === "tool" || !!e.toolTitle || !!e.toolData)));
+import { coordinatorActivityVisible } from "@cp/client-runtime/work-log/presentation";
 
 export function quietState(
   role: string | null,
@@ -63,110 +47,20 @@ export function quietTimeline(
       automated,
     };
 
-  // Provider commands already carry their own lifecycle and call identity. Never
-  // attach another command's output by label, time proximity or shared turn.
-  const receipts: WorkLogEntry[] = [];
-  const remaining = new Map<string, ChatMessage>(hidden.map((m) => [m.id, m]));
-  const seen = new Set<string>();
-  for (const event of [...state.activity, ...foldedAnswers(state)]) {
-    // Pulse details already have a disclosure on the published line.
-    if (event.action === "Direct steer" || event.id.startsWith("pulse:") || seen.has(event.id))
-      continue;
-    seen.add(event.id);
-    // Scoped reports retain the original message id as the event id.
-    const messageId = event.messageId ?? (event.action === "Reported" ? event.id : undefined);
-    const message = messageId ? remaining.get(messageId) : undefined;
-    if (message) remaining.delete(message.id);
-    const threadId =
-      event.threadId ?? (message?.source?.kind === "agent" ? message.source.threadId : undefined);
-    const result = message?.text || event.result;
-    receipts.push({
-      id: "quiet:event:" + event.id,
-      createdAt: message?.createdAt ?? event.at,
-      turnId: message?.turnId ?? (event.turnId ? TurnId.make(event.turnId) : null),
-      tone: "tool",
-      label: quietActivityLabel(event, result),
-      ...(result ? { detail: result } : {}),
-      quietReceipt: threadId ? { threadId } : {},
-    });
-  }
-  for (const message of remaining.values()) {
-    const source = message.source?.kind === "agent" ? message.source : undefined;
-    receipts.push({
-      id: "quiet:message:" + message.id,
-      createdAt: message.createdAt,
-      turnId: message.turnId ?? null,
-      tone: "tool",
-      label: quietActivityLabel(
-        {
-          source: source ? (source.threadTitle ?? "Agent") : "",
-          action: source
-            ? "Reported"
-            : message.role === "reasoning"
-              ? "Thought"
-              : "Assistant update",
-          at: message.createdAt,
-        },
-        message.text,
-      ),
-      detail: message.text,
-      quietReceipt: source?.threadId ? { threadId: source.threadId } : {},
-    });
-  }
-  const normal: WorkLogEntry[] = [];
-  const folded: WorkLogEntry[] = [];
-  for (const entry of work) {
-    if (!foldable(entry)) {
-      normal.push(entry);
-      continue;
-    }
-    if (isCoordinationReceipt(entry.sourceActivityKind, entry.tone)) {
-      if (seen.has(entry.id)) continue;
-      seen.add(entry.id);
-    }
-    folded.push(entry);
-  }
-  const rows = [...folded, ...receipts].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  const { before, tail } = quietIntervals(
-    [...visible, ...normal.map((e) => ({ id: e.id, role: "system", createdAt: e.createdAt }))].sort(
-      (a, b) => a.createdAt.localeCompare(b.createdAt),
-    ),
-    rows,
-    undefined,
-    true,
-  );
-  const fold = (id: string, entries: readonly WorkLogEntry[], active: boolean): WorkLogEntry => {
-    // Count each agent only within the stretch containing its activity.
-    const own = new Set(entries.map((e) => e.id));
-    const events = state.activity.filter((e) => own.has("quiet:event:" + e.id));
-    return {
-      id,
-      createdAt: entries[0]!.createdAt,
-      turnId: null,
-      tone: "tool",
-      label: active ? "Coordinating agents" : quietFold(events),
-      quietReceipt: { entries, active },
-    };
-  };
-  const inline: WorkLogEntry[] = [];
-  for (const [id, entries] of before) inline.push(fold("quiet:before:" + id, entries, false));
-  // Work since the last direct message sits inline too, never in a footer above the composer.
-  const active = state.activeCount > 0 || tail.some((e) => e.toolLifecycleStatus === "inProgress");
-  if (tail.length) inline.push(fold("quiet:tail", tail, active));
-  else if (state.activeCount > 0)
-    inline.push({
-      id: "quiet:tail",
-      createdAt: [state.updatedAt, visible.at(-1)?.createdAt ?? "", normal.at(-1)?.createdAt ?? ""]
-        .sort()
-        .at(-1)!,
-      turnId: null,
-      tone: "tool",
-      label: "Coordinating agents",
-      quietReceipt: { entries: [], active: true },
-    });
   return {
     messages: visible,
-    work: [...normal, ...inline].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    work: work.filter(
+      (e) =>
+        e.taskProposal ||
+        e.questionAnswer ||
+        e.assistantCard ||
+        (!e.toolData &&
+          !e.toolTitle &&
+          !e.agentSpawn &&
+          coordinatorActivityVisible(e.sourceActivityKind, e.tone)) ||
+        e.sourceActivityKind?.startsWith("approval.") ||
+        e.sourceActivityKind?.startsWith("user-input."),
+    ),
     hidden,
     automated,
   };

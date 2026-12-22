@@ -39,6 +39,17 @@ export function withStatusPlacements(
   remoteAgents: readonly StatusRemoteAgent[],
 ): ProjectStatus {
   const agents = remoteAgents.filter((agent) => status.agents?.includes(agent.threadId));
+  const working = remoteAgents.some(
+    (agent) =>
+      agent.state === "open" &&
+      !agent.unreachableSince &&
+      (agent.phase === "starting" || agent.phase === "running") &&
+      (status.agents?.includes(agent.threadId) ||
+        (agent.createdByThreadId && status.agents?.includes(agent.createdByThreadId))),
+  );
+  if (working && status.state === "queued" && status.kind !== "waiting") {
+    return { ...status, state: "working", kind: "in-progress", remoteAgents: agents };
+  }
   if (agents.length) return { ...status, remoteAgents: agents };
   if (!status.remoteAgents) return status;
   const { remoteAgents: _, ...row } = status;
