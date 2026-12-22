@@ -2451,6 +2451,8 @@ const make = Effect.gen(function* () {
         (thread) => thread.id === latest.threadId && thread.projectId === latest.peerProjectId,
       );
       if (!view || view.archivedAt !== null) return yield* lostError(latest);
+      const awaitsUser = view.hasPendingApprovals || view.hasPendingUserInput;
+      const answerFirst = `"${latest.title}" awaits approval or user input. Ask the user to answer it on ${latest.machineLabel}, then send this again.`;
       if (
         input.revisionOf &&
         (view.settledAt !== null || view.createdAt !== (latest.peerCreatedAt ?? latest.createdAt))
@@ -2466,7 +2468,7 @@ const make = Effect.gen(function* () {
           view.latestTurn?.turnId !== input.revisionOf ||
           view.latestTurn.state !== "completed")
       )
-        return yield* placementChanged();
+        return yield* awaitsUser ? refused(answerFirst) : placementChanged();
       if ((managed || (input.requiredAnswer && latest.manager)) && !livePlacement(shell, latest))
         return yield* placementChanged();
       if (input.coordinatorInstruction) {
@@ -2475,14 +2477,8 @@ const make = Effect.gen(function* () {
       const halt = sessionHalt(view);
       if (halt) return yield* refused(haltDetail(halt, latest.title, latest.machineLabel));
       // Any other request waits in the queue for the decision instead.
-      if (
-        (input.coordinatorInstruction || ownerAnswer) &&
-        !managed &&
-        (view.hasPendingApprovals || view.hasPendingUserInput)
-      )
-        return yield* refused(
-          `"${latest.title}" awaits approval or user input. Ask the user to answer it on ${latest.machineLabel}, then send this again.`,
-        );
+      if ((input.coordinatorInstruction || ownerAnswer) && !managed && awaitsUser)
+        return yield* refused(answerFirst);
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
