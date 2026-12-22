@@ -28,6 +28,7 @@ import {
   type TaskLifecycleProject,
 } from "@cp/client-runtime/state/projects";
 import {
+  recommendationReplyText,
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
@@ -60,7 +61,7 @@ import { AssistantMark } from "../assistant/AssistantMark";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
-
+import { sendThreadMessage } from "../status/statusReplyStore";
 import { PlanTaskRow, type PlanTaskRowContext } from "./PlanTaskRow";
 import { ReorderableTaskRows, type TaskDropTargets } from "./ReorderableTaskRows";
 import { CHECK_OFF_LINGER_MS, withLingeringTasks } from "./taskCheckOff";
@@ -331,7 +332,15 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
       },
       onHandToAssistant: (task: Task) => void handToAssistant([task]),
       onOpenStatus: openStatus,
-      onAnswerStatus: openStatus,
+      onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => {
+        const coordinatorId = project.assistant?.coordinatorThreadId;
+        if (coordinatorId === undefined || status.decision === undefined) return;
+        void sendThreadMessage({
+          environmentId: project.environmentId,
+          threadId: coordinatorId,
+          text: recommendationReplyText(status, status.decision),
+        });
+      },
       onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => {
         const threadId = prepareStatusReply(project, statusReplyTagFor(status, "answer"));
         if (threadId !== null) openThread(project, threadId);

@@ -13,6 +13,7 @@ import {
 import {
   findGlobalAssistantProject,
   projectSourceLabel,
+  recommendationReplyText,
   TASK_NOTES_MAX,
   TASK_TITLE_MAX,
   type ProjectStatus,
@@ -32,9 +33,9 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { SettingsRow } from "../settings/components/SettingsRow";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { PillButton } from "../status/ProjectStatusPanel";
-import { statusReplyTagFor } from "../status/projectStatus.logic";
+import { recommendationButtonLabel, statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
-
+import { sendThreadMessage } from "../status/statusReplyStore";
 import { HeaderCircleButton } from "../status/statusUi";
 import { AssistantMark } from "../assistant/AssistantMark";
 import { AskAssistantComposer } from "./AskAssistantComposer";
@@ -107,7 +108,15 @@ export function TaskDetailSheet({ route }: StaticScreenProps<TaskDetailParams>) 
       onEnterSelect: () => undefined,
       onHandToAssistant: (handing: Task) => void handToAssistant([handing]),
       onOpenStatus: openStatus,
-      onAnswerStatus: openStatus,
+      onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => {
+        const coordinatorId = project.assistant?.coordinatorThreadId;
+        if (coordinatorId === undefined || status.decision === undefined) return;
+        void sendThreadMessage({
+          environmentId: project.environmentId,
+          threadId: coordinatorId,
+          text: recommendationReplyText(status, status.decision),
+        });
+      },
       onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => {
         const threadId = prepareStatusReply(project, statusReplyTagFor(status, "answer"));
         if (threadId !== null) openThread(project, threadId);
@@ -539,8 +548,14 @@ function StatusInlineCard(props: {
         <>
           <Text className="pl-[15px] text-[17px] text-foreground">{decision.question}</Text>
           <View className="flex-row flex-wrap items-center gap-2 pl-[15px]">
-            <PillButton label="Answer" tone="primary" icon="checkmark" onPress={props.onAnswer} />
+            <PillButton
+              label={recommendationButtonLabel(decision)}
+              tone="primary"
+              icon="checkmark"
+              onPress={props.onAnswer}
+            />
             <PillButton label="Reply" tone="secondary" onPress={props.onReply} />
+            <Text className="text-[13px] text-foreground-muted">Recommended</Text>
           </View>
         </>
       ) : null}
