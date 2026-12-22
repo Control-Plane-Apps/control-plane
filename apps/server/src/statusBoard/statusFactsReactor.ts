@@ -19,6 +19,7 @@ import {
   pullRequestFactCommand,
   pullRequestFacts,
   readPullRequestBaseline,
+  recordedPullRequest,
   threadPullRequestKey,
   type PullRequestState,
 } from "./pullRequestFacts.ts";
@@ -45,18 +46,24 @@ export const make = Effect.gen(function* () {
   ) {
     const { current, route } = change;
     if (current.source === "stack-dismissed") return;
-    if (change.baseline) return;
+    // This server's own agents are compared with their stored state instead.
+    if (change.baseline && change.machineId === null) return;
     const key = threadPullRequestKey(change.threadId, current);
     let previous: PullRequestState | null = change.previous?.snapshot ?? null;
-    if (change.previous === null) {
+    if (!change.baseline && change.previous === null) {
       if (baseline.has(key)) previous = baseline.get(key)!;
       // Linked before this start and never seen: its state is old, not news.
       else if (Date.parse(current.linkedAt) < startedAtMs) return;
     }
     if (current.snapshot) baseline.delete(key);
     if (route.kind !== "routed") return;
-    for (const fact of pullRequestFacts(previous, current.snapshot))
-      for (const statusId of route.statusIds) {
+    for (const statusId of route.statusIds) {
+      if (change.baseline) {
+        // Nothing says when this happened, except that the line does not say it yet.
+        previous = yield* recordedPullRequest(sql, change.projectId, statusId, current);
+        if (!previous) continue;
+      }
+      for (const fact of pullRequestFacts(previous, current.snapshot)) {
         const commandId = yield* pullRequestFactCommand(
           sql,
           change.projectId,
@@ -73,6 +80,7 @@ export const make = Effect.gen(function* () {
             at: change.at,
           });
       }
+    }
   });
 
   const worker = yield* makeDrainableWorker((change: RoutedPullRequestChange) =>

@@ -25,6 +25,7 @@ import {
   pullRequestBaselinePage,
   pullRequestFactCommand,
   readPullRequestBaseline,
+  recordedPullRequest,
 } from "./pullRequestFacts.ts";
 import {
   AGENT,
@@ -126,6 +127,47 @@ test(
     const next = yield* server();
     yield* next.change(null, link({ state: "merged" }, "acme/app", old));
     expect(yield* history).toEqual(["The pull request is merged."]);
+  }),
+);
+
+test(
+  "catches up on a linked machine from what the line last said",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const linked = { machineId: "desk", baseline: true };
+    const synced = (syncedAt: string, fields: Partial<ThreadPullRequestSnapshot> = {}) =>
+      link({ syncedAt, ...fields });
+    const later = "2026-12-23T00:00:00.000Z";
+    const run = yield* server();
+    // Never mentioned on this line, so nothing says it is news.
+    yield* run.change(null, synced(later, { state: "merged" }), linked);
+    expect(yield* history).toEqual([]);
+    yield* run.change(null, link(), { machineId: "desk" });
+    yield* run.change(link(), link({ checksState: "failing" }), { machineId: "desk" });
+    yield* run.stop;
+
+    const next = yield* server();
+    const said = ["The pull request's checks are failing.", "A pull request is open."];
+    yield* next.change(null, synced(later, { checksState: "failing" }), linked);
+    expect(yield* history).toEqual(said);
+    yield* next.change(
+      null,
+      synced(later, { checksState: "passing", reviewDecision: "approved" }),
+      linked,
+    );
+    said.unshift("The pull request's checks are passing again.", "The pull request is approved.");
+    expect((yield* history).toSorted()).toEqual(said.toSorted());
+    // This server's own agents are compared with what it stored.
+    yield* next.change(null, synced(later, { state: "merged" }), { baseline: true });
+    expect(yield* history).toHaveLength(said.length);
+
+    // A merge is final, whatever the other machine's clock says.
+    yield* next.change(null, synced(T0, { state: "merged" }), linked);
+    yield* next.change(null, synced(later, { state: "merged" }), linked);
+    expect((yield* history)[0]).toBe("The pull request is merged.");
+    // Another agent read it before the merge. That is not a reopening.
+    yield* next.change(null, synced(T0), linked);
+    expect(yield* history).toHaveLength(said.length + 1);
   }),
 );
 
@@ -244,6 +286,10 @@ test(
         state: "merged",
         text: "",
       }),
+    );
+    yield* expectFast(
+      5,
+      recordedPullRequest(sql, PROJECT, "ship", link({ syncedAt: "2026-12-23T00:00:00.000Z" })),
     );
     const run = yield* server();
     let number = 100_000;

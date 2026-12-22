@@ -107,6 +107,13 @@ export const threadPullRequestKey = (
 export const pullRequestFactPrefix = (projectId: string, statusId: string) =>
   `${FACT_PREFIX}pr:${projectId}:${statusId}:`;
 
+const aspectPrefix = (
+  projectId: string,
+  statusId: string,
+  link: ThreadPullRequestLink,
+  aspect: PullRequestAspect,
+) => `${pullRequestFactPrefix(projectId, statusId)}${pullRequestKey(link)}:${aspect}:`;
+
 /**
  * The command that records `fact`, or null when the line already says it. The
  * ID counts the states recorded so far, so a restart, a repeated event or a
@@ -119,7 +126,7 @@ export const pullRequestFactCommand = Effect.fnUntraced(function* (
   link: ThreadPullRequestLink,
   fact: PullRequestFact,
 ) {
-  const prefix = `${pullRequestFactPrefix(projectId, statusId)}${pullRequestKey(link)}:${fact.aspect}:`;
+  const prefix = aspectPrefix(projectId, statusId, link, fact.aspect);
   const [last] = yield* lastCommand(sql, prefix);
   const recorded = last?.id.slice(prefix.length).split(":");
   if (recorded?.[1] === fact.state) return null;
@@ -128,10 +135,43 @@ export const pullRequestFactCommand = Effect.fnUntraced(function* (
   return `${prefix}${String(count).padStart(6, "0")}:${fact.state}`;
 });
 
+/**
+ * What a line last said about a pull request, for a look that has nothing else
+ * to compare with. Null when the line never mentioned it, or when `link` was
+ * read from the host before that: another agent may have seen more since.
+ */
+export const recordedPullRequest = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  statusId: string,
+  link: ThreadPullRequestLink,
+) {
+  if (!link.snapshot) return null;
+  const said: Partial<Record<PullRequestAspect, string>> = {};
+  let saidAt = Number.NEGATIVE_INFINITY;
+  for (const aspect of ["stage", "review", "checks"] as const) {
+    const prefix = aspectPrefix(projectId, statusId, link, aspect);
+    const [last] = yield* lastCommand(sql, prefix);
+    if (!last) continue;
+    said[aspect] = last.id.slice(prefix.length).split(":")[1]!;
+    saidAt = Math.max(saidAt, Date.parse(last.at));
+  }
+  if (saidAt === Number.NEGATIVE_INFINITY) return null;
+  // A merge is final, so it is true however old the read is.
+  if (link.snapshot.state !== "merged" && Date.parse(link.snapshot.syncedAt) <= saidAt) return null;
+  const { stage, review, checks } = said;
+  return {
+    state: stage === "merged" || stage === "closed" ? stage : "open",
+    isDraft: stage === "draft",
+    ...(review === "approved" || review === "changes-requested" ? { reviewDecision: review } : {}),
+    ...(checks === "failing" || checks === "passing" ? { checksState: checks } : {}),
+  } satisfies PullRequestState;
+});
+
 /** Range reads on the receipts primary key. `~` sorts after every character used here. */
 const lastCommand = (sql: SqlClient.SqlClient, prefix: string) =>
-  sql<{ id: string }>`
-    SELECT command_id AS id FROM orchestration_command_receipts
+  sql<{ id: string; at: string }>`
+    SELECT command_id AS id, accepted_at AS at FROM orchestration_command_receipts
     WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"}
     ORDER BY command_id DESC LIMIT 1`;
 
