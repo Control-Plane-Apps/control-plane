@@ -2161,6 +2161,40 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
+  it.effect("keeps the task of an action the user added to Tasks after closing it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const taskId = TaskId.make("added-task");
+        yield* tools.set(COORDINATOR, {
+          ...DONE,
+          kind: "your-move",
+          state: "needs-you",
+          action: "Sign in",
+        });
+        const version = (yield* payouts).kindSince!;
+        for (const action of ["prepare-task", "task-added"] as const)
+          yield* dispatch({
+            type: "project.status.action",
+            commandId: nextCommandId(),
+            projectId: PROJECT_ID,
+            coordinatorThreadId: COORDINATOR,
+            statusId: "payouts",
+            version,
+            action,
+            taskId,
+            createdAt: version,
+          });
+        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
+        const closed = yield* payouts;
+        expect(closed).toMatchObject({ taskId, taskAddedFrom: version, closed: { as: "shipped" } });
+        expect(closed).not.toHaveProperty("userDoneFrom");
+      }),
+    ),
+  );
+
   it.effect("skips scheduled rows, retired boards and rows the user finished on a release", () =>
     Effect.gen(function* () {
       const row: ProjectStatus = {
@@ -2202,6 +2236,7 @@ describe("checking off finished workstreams", () => {
       for (const skipped of [
         release({ ...row, scheduleId: "daily" }),
         release({ ...row, userDoneFrom: NOW }),
+        release({ ...row, taskId: TaskId.make("added"), taskAddedFrom: NOW }),
         release(row, NOW),
       ])
         expect((yield* skipped.pipe(Effect.flip)).message).toContain(

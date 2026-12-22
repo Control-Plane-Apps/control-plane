@@ -519,13 +519,15 @@ export function applyStatusUpsert(input: {
     ? (change.deployVersion ??
       (stored?.deployVersionExplicit ? stored.deployVersion : restoredDeploy(stored)))
     : undefined;
-  // Closing an action the user marked done keeps what their Undo restores.
+  // Closing an action the user finished keeps what their Undo restores, or its task.
   const userDone =
-    stored?.userDoneFrom !== undefined &&
+    (stored?.userDoneFrom !== undefined || stored?.taskAddedFrom !== undefined) &&
     state === "done" &&
     (change.close !== undefined || stored.closed !== undefined)
       ? {
-          userDoneFrom: stored.userDoneFrom,
+          ...(stored.userDoneFrom !== undefined ? { userDoneFrom: stored.userDoneFrom } : {}),
+          ...(stored.taskAddedFrom !== undefined ? { taskAddedFrom: stored.taskAddedFrom } : {}),
+          ...(stored.taskId !== undefined ? { taskId: stored.taskId } : {}),
           ...(stored.action !== undefined ? { action: stored.action } : {}),
           ...(stored.url !== undefined ? { url: stored.url } : {}),
         }
@@ -872,8 +874,9 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       waitsOnAnswer(status) ||
       status.dismissedAt !== undefined ||
       status.scheduleId !== undefined ||
-      // Closing would take away the user's Undo.
-      status.userDoneFrom !== undefined
+      // The user finished this one themselves, so a release leaves it alone.
+      status.userDoneFrom !== undefined ||
+      status.taskAddedFrom !== undefined
     ) {
       return yield* invariant(command.type, "This workstream cannot be closed by a release.");
     }
