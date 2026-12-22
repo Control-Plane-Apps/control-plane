@@ -4188,9 +4188,10 @@ describe("Causal agent replies", () => {
           if (recover) assert.equal(attempts, mode === "cached" ? 1 : 2);
           if (mode === "held") assert.equal(stored.value.waitId, "manual");
           if (mode === "stopped") assert.equal(stored.value.stoppingAt, NOW);
+          // Each refusal that proves nothing was sent frees the answer. A lost reply never does.
           assert.lengthOf(
             yield* f.activities(COORDINATOR, "agent-reply.clarification-refused"),
-            refused || mode === "cached" ? 1 : 0,
+            (refused || mode === "cached" ? 1 : 0) + (allowed || mode === "uncertain" ? 0 : 2),
           );
           if (!allowed) assert.isUndefined(stored.value.inFlight?.answeredPeerMessageId);
           if (allowed) {

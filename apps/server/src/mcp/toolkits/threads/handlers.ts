@@ -305,7 +305,8 @@ const make = Effect.gen(function* () {
     proof: { editTurn: TurnId; resume?: boolean } | { result: MessageId },
   ) {
     let refusal: string | undefined;
-    while (sql) {
+    while (true) {
+      if (!sql) break;
       const [refused] = yield* toSendFailure(sql<{ id: string }>`
         SELECT json_extract(e.payload_json,'$.activity.id') AS id
         FROM orchestration_command_receipts r
@@ -1167,9 +1168,13 @@ const make = Effect.gen(function* () {
   // A refused delivery can leave a permanent rejection receipt, so a new claim
   // needs a new delivery id.
   const attemptId = (reply: Pick<Reply, "parent" | "revision">) =>
-    reply.parent && reply.revision?.retry
-      ? `${reply.parent}:retry:${reply.revision.id}`
-      : reply.parent;
+    reply.parent
+      ? {
+          receiptId: reply.revision?.retry
+            ? `${reply.parent}:retry:${reply.revision.id}`
+            : reply.parent,
+        }
+      : {};
 
   const replyRoute = (...args: Parameters<typeof resolveReply>) =>
     resolveReply(...args).pipe(Effect.map((reply) => reply.route));
@@ -1381,7 +1386,7 @@ const make = Effect.gen(function* () {
         ...(reply.completedAnswer && !reply.reservation
           ? {
               peer: true,
-              receiptId: attemptId(reply),
+              ...attemptId(reply),
               peerMessageLimits: project?.assistant?.peerMessageLimits,
             }
           : {}),
@@ -1743,15 +1748,14 @@ const make = Effect.gen(function* () {
             : { peer: true, peerMessageLimits: scope.project.assistant?.peerMessageLimits }),
           // Only a caller identity keys duplicates. A generated id would make an
           // identical retry look like a new handoff, so those match by text.
-          ...(record.manager && reply.completedAnswer ? { receiptId: attemptId(reply) } : {}),
+          ...(record.manager && reply.completedAnswer ? attemptId(reply) : {}),
         })
         .pipe(
           // Only a matched rejected turn receipt or a cached pre-dispatch
           // refusal proves nonacceptance. Never reopen on transport failure.
           Effect.tapError((error) => {
             if (!("claim" in reply)) return releaseUnsent(sender.id, reply, error);
-            if (!(error.turnRefused || (reply.reservation && error.capacityDeferred)))
-              return Effect.void;
+            if (!provenUnsent(error)) return Effect.void;
             // The same receipt releases both claims, including across a restart.
             const id = reply.reservation
               ? "cp-instruction-refused:" + reply.reservation.key

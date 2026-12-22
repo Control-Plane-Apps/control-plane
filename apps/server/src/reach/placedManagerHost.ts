@@ -196,6 +196,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const { caller, project } = yield* authority.validate;
       const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
       const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
+      const settledAlready = (title: string) =>
+        opFailed(
+          `"${title}" is settled. Send it a message with the new work to wake it. Nothing was sent.`,
+          true,
+        );
+      const notLatest = (title: string) =>
+        opFailed(
+          `This report is not the latest finished work of "${title}", or it is busy again. Read it with cp_agent_read before sending more. Nothing was sent.`,
+          true,
+        );
       const awaiting = (title: string) =>
         opFailed(
           `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
@@ -313,6 +323,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         // A new answer wakes a settled worker as an ordinary message. Only an
         // unsettled worker still has a revision to continue.
         const waking = answer && worker.settledAt !== null;
+        if (assignment && worker.settledAt !== null && !answer)
+          return yield* settledAlready(record.title);
         const inform = observation && record.recoveredRequestId !== assignment;
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
@@ -340,7 +352,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
                 true,
               )))
           )
-            return yield* denied;
+            return yield* notLatest(record.title);
         }
         const delivery = {
           ...(target.assignmentContext && !answer && !inform
@@ -379,6 +391,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         return yield* opFailed(haltDetail(halt, thread.title, null) + " Nothing was sent.", true);
       if (assignment && (thread.hasPendingApprovals || thread.hasPendingUserInput))
         return yield* awaiting(thread.title);
+      if (assignment && thread.settledAt !== null && !answer)
+        return yield* settledAlready(thread.title);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       const pending = Option.getOrNull(
         yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
@@ -396,7 +410,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           (!answer && !inform && !recovered) ||
           !(yield* completedAssignment(sql, caller.id, thread, assignment, answer)))
       )
-        return yield* denied;
+        return yield* notLatest(thread.title);
       const queued = !!assignment || !idle;
       const continuation = result ? attempt(`cp-managed-send:resume:${result}`) : undefined;
       const id = queued

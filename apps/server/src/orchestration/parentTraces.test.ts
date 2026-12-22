@@ -1948,6 +1948,43 @@ const enterState = (f: Fixture, threadId: ThreadId, state: (typeof TARGET_STATES
       yield* sleepThread(f, threadId);
   });
 
+it.effect("tells a sleeping session from a Stop by its recorded events", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const query = yield* ProjectionSnapshotQuery;
+    const reason = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const one = Option.getOrThrow(yield* query.getThreadShellById(threadId));
+      const listed = (yield* query.getShellSnapshot()).threads.find((t) => t.id === threadId);
+      assert.equal(listed?.sessionStop, one.sessionStop);
+      return one.sessionStop;
+    });
+    const stop = (id: string) =>
+      f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(id),
+        threadId: f.worker,
+        createdAt: NOW,
+      });
+    // A session that never ran a turn has no evidence either way.
+    yield* sleepThread(f, f.worker);
+    assert.isUndefined(yield* reason(f.worker));
+    yield* f.startTurn(f.worker, MessageId.make("first"));
+    yield* f.finishTurn(f.worker, TurnId.make("first"), "Done");
+    assert.isUndefined(yield* reason(f.worker));
+    yield* sleepThread(f, f.worker);
+    assert.equal(yield* reason(f.worker), "idle");
+    yield* stop("session-stop-for-settle:one");
+    assert.equal(yield* reason(f.worker), "idle");
+    yield* stop("user-stop");
+    assert.equal(yield* reason(f.worker), "requested");
+    // Only a newer turn clears a Stop.
+    yield* f.startTurn(f.worker, MessageId.make("second"));
+    yield* f.finishTurn(f.worker, TurnId.make("second"), "Done");
+    yield* sleepThread(f, f.worker);
+    assert.equal(yield* reason(f.worker), "idle");
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 for (const from of ["coordinator", "manager"] as const)
   for (const state of TARGET_STATES)
     it.effect(`an owner's message reaches its local agent (${from}, ${state})`, () =>
@@ -2097,10 +2134,10 @@ for (const retry of ["cp_thread_send", "cp_agent_message"] as const)
           deferred.mockRestore();
         }
         assert.lengthOf(yield* f.userMessages(target), 1);
-        const again =
-          retry === "cp_thread_send"
-            ? f.send(sender, target, "First option")
-            : f.peer(sender, target, "First option");
+        const again = Effect.gen(function* () {
+          if (retry === "cp_thread_send") yield* f.send(sender, target, "First option");
+          else yield* f.peer(sender, target, "First option");
+        });
         yield* again;
         yield* again.pipe(Effect.flip);
         assert.lengthOf(yield* f.userMessages(target), 2);
