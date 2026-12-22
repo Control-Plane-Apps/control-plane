@@ -1,3 +1,5 @@
+import { statusOpening } from "../status/phoneStatus.logic";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
 import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import {
   quietDraftChanged,
@@ -50,6 +52,7 @@ import * as Haptics from "expo-haptics";
 import {
   memo,
   useCallback,
+  useImperativeHandle,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -139,9 +142,8 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
 
 export interface ThreadDetailScreenProps {
-  readonly statusTarget?:
-    | import("@cp/client-runtime/state/projectSummary").StatusCardTarget
-    | undefined;
+  readonly statusOpener: React.RefObject<((target: StatusCardTarget) => void) | null>;
+  readonly statusTarget?: StatusCardTarget | undefined;
   readonly consumeStatusTarget: () => void;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
@@ -400,17 +402,31 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       ? 0
       : Math.max(insets.bottom, 12);
   const focusedThread = useIsFocused();
+  const opening = statusOpening({
+    approval: !!props.activePendingApproval,
+    userInput: !!props.activePendingUserInput,
+    composerReplaced: !!props.replaceComposer,
+    syncing: props.threadSyncStatus === "synchronizing",
+    focused: focusedThread,
+  });
   const statusCard = usePhoneStatus(
     focusedThread ? props.assistantTimeline : null,
     selectedThreadKey,
-    props.activePendingApproval ||
-      props.activePendingUserInput ||
-      props.replaceComposer ||
-      props.threadSyncStatus === "synchronizing"
-      ? undefined
-      : props.statusTarget,
+    opening.notification === "open" ? props.statusTarget : undefined,
     props.consumeStatusTarget,
   );
+  useImperativeHandle(props.statusOpener, () => (target: StatusCardTarget) => {
+    if (opening.tap === "decline") {
+      Alert.alert(
+        "Status",
+        props.threadSyncStatus === "synchronizing"
+          ? "Wait for this conversation to sync, then try again."
+          : "Finish the current request, then open Status again.",
+      );
+      return;
+    }
+    statusCard.show(target);
+  });
   const contentPresentationKind = props.contentPresentation.kind;
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer

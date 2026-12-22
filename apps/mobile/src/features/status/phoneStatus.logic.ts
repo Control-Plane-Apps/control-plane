@@ -96,3 +96,87 @@ export function phoneHeaderTarget(lines: readonly PhoneLine[]) {
 export function phoneInactiveDot(lines: readonly PhoneLine[], next: boolean) {
   return inactiveStatusDot(lines, (l) => (l.next !== next ? l.stage : undefined));
 }
+
+export function statusHeaderItems<T>(input: {
+  compactCoordinator: boolean;
+  compactMenu: boolean;
+  split: boolean;
+  assistant: readonly T[];
+  compact: readonly T[];
+  center: readonly T[];
+  status: T | null;
+}) {
+  const items = input.compactCoordinator
+    ? []
+    : input.compactMenu
+      ? [...input.compact, ...input.assistant]
+      : [...input.assistant, ...(input.split ? input.center : input.compact)];
+  if (input.status) items.push(input.status);
+  return items;
+}
+
+export function statusOpening(input: {
+  approval: boolean;
+  userInput: boolean;
+  syncing: boolean;
+  focused: boolean;
+  composerReplaced: boolean;
+}) {
+  const blocked =
+    input.approval || input.userInput || input.composerReplaced || input.syncing || !input.focused;
+  return { tap: blocked ? "decline" : "open", notification: blocked ? "defer" : "open" } as const;
+}
+
+// Keep answers locked across modal dismissal until the command settles. Accepted
+// versions may still be visible while the project snapshot catches up.
+export function phoneAnswerStore() {
+  type Draft = { picks: Picks; pending: readonly string[]; confirmed: readonly string[] };
+  const empty: Draft = { picks: {}, pending: [], confirmed: [] };
+  const drafts = new Map<string, Draft>();
+  const listeners = new Set<() => void>();
+  const read = (key: string) => drafts.get(key) ?? empty;
+  function write(key: string, draft: Draft) {
+    drafts.set(key, draft);
+    for (const notify of listeners) notify();
+  }
+  return {
+    read,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+      };
+    },
+    change(key: string, picks: Picks) {
+      write(key, { ...read(key), picks });
+    },
+    async submit(
+      key: string,
+      answers: ReturnType<typeof selectedAnswers>,
+      send: () => Promise<void>,
+    ) {
+      const draft = read(key);
+      const versions = answers.map((a) => a.openedAt);
+      if (
+        !versions.length ||
+        versions.some((v) => draft.pending.includes(v) || draft.confirmed.includes(v))
+      )
+        return;
+      write(key, { ...draft, pending: [...draft.pending, ...versions] });
+      let accepted = false;
+      try {
+        await send();
+        accepted = true;
+      } finally {
+        const latest = read(key);
+        const picks = { ...latest.picks };
+        if (accepted) for (const version of versions) delete picks[version];
+        write(key, {
+          picks,
+          pending: latest.pending.filter((v) => !versions.includes(v)),
+          confirmed: accepted ? [...latest.confirmed, ...versions] : latest.confirmed,
+        });
+      }
+    },
+  };
+}

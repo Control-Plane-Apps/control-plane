@@ -1,4 +1,7 @@
-import { phoneHeaderTarget, phoneBoard } from "../status/phoneStatus.logic";
+import { StatusToggle } from "../status/PhoneStatusIcons";
+import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
+import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
 import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
@@ -173,7 +176,7 @@ type ThreadRouteScreenRouteProps = StaticScreenProps<{
   /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
   readonly projectCoordinator?: boolean;
   readonly decisionsOpen?: boolean;
-  readonly statusCard?: import("@cp/client-runtime/state/projectSummary").StatusCardTarget;
+  readonly statusCard?: StatusCardTarget;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -423,12 +426,11 @@ function ThreadRouteContent(
   const markReadingQuiet = useCallback((open: boolean) => {
     readingQuiet.current = open;
   }, []);
-  const openStatus = useCallback(
-    (target: import("@cp/client-runtime/state/projectSummary").StatusCardTarget = {}) => {
-      navigation.dispatch(CommonActions.setParams({ statusCard: target }));
-    },
-    [navigation],
-  );
+  const statusOpener = useRef<((target: StatusCardTarget) => void) | null>(null);
+  const openStatus = useCallback((target: StatusCardTarget) => {
+    if (statusOpener.current) statusOpener.current(target);
+    else Alert.alert("Status", "Wait for the conversation to load, then try again.");
+  }, []);
   const statusTarget = useMemo(
     () => params.statusCard ?? (params.decisionsOpen ? {} : undefined),
     [params.statusCard, params.decisionsOpen],
@@ -491,8 +493,18 @@ function ThreadRouteContent(
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
-    openStatus,
   });
+  const statuses = selectedThreadProject?.assistant?.statuses;
+  const statusItem = useMemo<NativeStackHeaderItem | null>(() => {
+    if (!coordinatorBoard || Platform.OS !== "ios") return null;
+    const lines = phoneBoard(statuses ?? []);
+    return {
+      type: "custom",
+      identifier: "project-status",
+      hidesSharedBackground: true,
+      element: <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />,
+    };
+  }, [coordinatorBoard, statuses, openStatus]);
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
     Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
@@ -1328,6 +1340,7 @@ function ThreadRouteContent(
           statuses={selectedThreadProject?.assistant?.statuses}
         >
           <ThreadDetailScreen
+            statusOpener={statusOpener}
             statusTarget={statusTarget}
             consumeStatusTarget={() =>
               navigation.dispatch(
@@ -1515,7 +1528,7 @@ function ThreadRouteContent(
           assistantTab,
           projectChrome !== null,
           projectChrome?.iosLeftItems ?? null,
-          projectChrome?.iosRightItems ?? null,
+          statusItem,
           themeAppearance,
         ]}
         options={{
@@ -1571,19 +1584,18 @@ function ThreadRouteContent(
           unstable_headerRightItems:
             Platform.OS === "ios" && assistantScreen !== null
               ? () => [...assistantScreen.iosRightItems]
-              : Platform.OS === "ios" && projectChrome !== null
-                ? () => [...projectChrome.iosRightItems]
-                : Platform.OS === "ios"
-                  ? () =>
-                      assistantHeader.compactProjectItems !== null
-                        ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
-                        : [
-                            ...assistantHeader.iosItems,
-                            ...(layout.usesSplitView
-                              ? threadCenterHeaderItems
-                              : compactRightHeaderItems),
-                          ]
-                  : undefined,
+              : Platform.OS === "ios"
+                ? () =>
+                    statusHeaderItems<NativeStackHeaderItem | Record<string, unknown>>({
+                      compactCoordinator: projectChrome !== null,
+                      compactMenu: assistantHeader.compactProjectItems !== null,
+                      split: layout.usesSplitView,
+                      assistant: assistantHeader.iosItems,
+                      compact: compactRightHeaderItems,
+                      center: threadCenterHeaderItems,
+                      status: statusItem,
+                    })
+                : undefined,
           unstable_headerSubtitle:
             assistantScreen !== null || showProjectHeader
               ? undefined

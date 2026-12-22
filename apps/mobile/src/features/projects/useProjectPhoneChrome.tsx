@@ -1,5 +1,3 @@
-import { StatusToggle } from "../status/PhoneStatusIcons";
-import { phoneBoard, phoneHeaderTarget } from "../status/phoneStatus.logic";
 import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import { assistantThreadRole, type ThreadId } from "@cp/contracts";
@@ -14,7 +12,6 @@ import { useProjectActions } from "./useProjectActions";
 
 export interface ProjectPhoneChrome {
   readonly iosLeftItems: ReadonlyArray<NativeStackHeaderItem>;
-  readonly iosRightItems: ReadonlyArray<NativeStackHeaderItem>;
   /** The Project menu drawer, mounted once by the thread screen. */
   readonly menu: ReactNode;
 }
@@ -22,9 +19,6 @@ export interface ProjectPhoneChrome {
 export function useProjectPhoneChrome(input: {
   readonly project: EnvironmentProject | null;
   readonly threadId: ThreadId | null;
-  readonly openStatus: (
-    target: import("@cp/client-runtime/state/projectSummary").StatusCardTarget,
-  ) => void;
 }): ProjectPhoneChrome | null {
   const { project } = input;
   const { usesSplitView } = useAdaptiveWorkspaceLayout().layout;
@@ -37,8 +31,6 @@ export function useProjectPhoneChrome(input: {
   const [menuOpen, setMenuOpen] = useState(false);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const projectActions = useProjectActions();
-  const statuses = project?.assistant?.statuses;
-  const { openStatus } = input;
   const title = project?.title ?? "";
   const header = useMemo(() => {
     const iosLeftItems: NativeStackHeaderItem[] = [
@@ -48,22 +40,13 @@ export function useProjectPhoneChrome(input: {
         onPress: () => setMenuOpen(true),
       }),
     ];
-    const lines = phoneBoard(statuses ?? []);
-    const iosRightItems: NativeStackHeaderItem[] = [
-      {
-        type: "custom",
-        identifier: "project-status",
-        hidesSharedBackground: true,
-        element: <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />,
-      },
-    ];
-    return { iosLeftItems, iosRightItems };
-  }, [title, statuses, openStatus]);
+    return { iosLeftItems };
+  }, [title]);
 
   if (!active) return null;
   return {
     iosLeftItems: header.iosLeftItems,
-    iosRightItems: header.iosRightItems,
+
     menu: (
       <ProjectSideMenu
         project={project}

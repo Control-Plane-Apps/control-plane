@@ -14,6 +14,9 @@ import {
   phoneStatusPageKey,
   phoneBoard,
   phoneHeaderTarget,
+  statusHeaderItems,
+  statusOpening,
+  phoneAnswerStore,
   phoneInactiveDot,
   phoneLine,
   selectedAnswers,
@@ -300,3 +303,93 @@ it("prioritizes action over question across tabs and highlights the requested ve
   expect(attention({ ...choice, questions: [] })).toBeUndefined();
   expect(targetedQuestions([first, second], second.openedAt)).toEqual([second, first]);
 });
+
+it("keeps Status reachable with only ordinary progress and preserves existing tablet actions", () => {
+  const progress = phoneBoard([status("work", { kind: "in-progress" })]);
+  expect(phoneHeaderTarget(progress)).toEqual({});
+  const header = {
+    compactCoordinator: false,
+    compactMenu: false,
+    split: true,
+    assistant: ["Memory", "Schedules"],
+    center: ["Git"],
+    compact: ["More"],
+    status: "Status",
+  };
+  expect(statusHeaderItems(header)).toEqual(["Memory", "Schedules", "Git", "Status"]);
+  expect(statusHeaderItems({ ...header, split: false, compactMenu: true })).toEqual([
+    "More",
+    "Memory",
+    "Schedules",
+    "Status",
+  ]);
+  expect(statusHeaderItems({ ...header, split: false, compactCoordinator: true })).toEqual([
+    "Status",
+  ]);
+  expect(statusHeaderItems({ ...header, status: null })).toEqual(["Memory", "Schedules", "Git"]);
+});
+
+it.each(["approval", "userInput", "syncing", "composerReplaced"] as const)(
+  "does not queue taps during %s but keeps notification targets for later",
+  (gate) => {
+    const ready = {
+      approval: false,
+      userInput: false,
+      syncing: false,
+      composerReplaced: false,
+      focused: true,
+    };
+    expect(statusOpening({ ...ready, [gate]: true })).toEqual({
+      tap: "decline",
+      notification: "defer",
+    });
+    expect(statusOpening(ready)).toEqual({ tap: "open", notification: "open" });
+  },
+);
+
+it.each([true, false])(
+  "guards the same answer across dismissal, retaining rejected drafts (accepted=%s)",
+  async (accepted) => {
+    const store = phoneAnswerStore();
+    const key = "project:line";
+    const picks = { [first.openedAt]: { custom: "Only today" } };
+    const batch = selectedAnswers([first], picks);
+    store.change(key, picks);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let sends = 0;
+    const submit = () =>
+      store.submit(key, batch, async () => {
+        sends++;
+        await wait;
+        if (!accepted) throw new Error("offline");
+      });
+    const unsubscribe = store.subscribe(() => {});
+    const pending = submit();
+    unsubscribe();
+    expect(store.read(key).pending).toEqual([first.openedAt]);
+    await submit();
+    expect(sends).toBe(1);
+    let otherSends = 0;
+    await store.submit("project:other", batch, async () => {
+      otherSends++;
+    });
+    expect(otherSends).toBe(1);
+    release();
+    if (accepted) await pending;
+    else await expect(pending).rejects.toThrow("offline");
+    expect(store.read(key).picks).toEqual(accepted ? {} : picks);
+    expect(store.read(key).pending).toEqual([]);
+    await store.submit(key, batch, async () => {
+      sends++;
+    });
+    expect(sends).toBe(accepted ? 1 : 2);
+    const replacement = selectedAnswers([second], { [second.openedAt]: "recommended" });
+    await store.submit(key, replacement, async () => {
+      sends++;
+    });
+    expect(sends).toBe(accepted ? 2 : 3);
+  },
+);

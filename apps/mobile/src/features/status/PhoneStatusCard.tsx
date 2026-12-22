@@ -16,13 +16,14 @@ import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
 import {
   phoneInactiveDot,
+  phoneAnswerStore,
   phoneLineLabel,
   selectedAnswers,
   type PhoneLine,
   type Picks,
 } from "./phoneStatus.logic";
 
-const answerDrafts = new Map<string, Picks>();
+const answerDrafts = phoneAnswerStore();
 const replies = statusReplies(() => Crypto.randomUUID());
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
@@ -135,12 +136,14 @@ function Questions({
   change,
   send,
   busy,
+  confirmed,
 }: {
   line: PhoneLine;
   picks: Picks;
   change: (p: Picks) => void;
   send: (p: Picks) => void;
   busy: boolean;
+  confirmed: readonly string[];
 }) {
   const c = useStatusColors();
   const multi = line.questions.length > 1;
@@ -148,6 +151,7 @@ function Questions({
     <View style={{ marginLeft: 32, marginTop: multi ? 6 : 8 }}>
       {line.questions.map((q, i) => {
         const id = q.openedAt;
+        const disabled = busy || confirmed.includes(id);
         const choice = picks[id];
         const custom = typeof choice === "object";
         const selected = choice === "recommended";
@@ -177,7 +181,7 @@ function Questions({
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ selected }}
-                disabled={busy}
+                disabled={disabled}
                 onPress={() =>
                   multi
                     ? change({ ...picks, [id]: selected ? undefined : "recommended" })
@@ -205,7 +209,7 @@ function Questions({
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ selected: custom }}
-                disabled={busy}
+                disabled={disabled}
                 onPress={() => change({ ...picks, [id]: custom ? undefined : { custom: "" } })}
                 style={{
                   ...pill,
@@ -222,7 +226,7 @@ function Questions({
               <AppTextInput
                 autoFocus
                 accessibilityLabel={q.question}
-                editable={!busy}
+                editable={!disabled}
                 value={choice.custom}
                 style={{
                   ...body,
@@ -269,11 +273,10 @@ export function PhoneStatusCard({
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
-  const [picks, updatePicks] = useState<Picks>(() => answerDrafts.get(key) ?? {});
-  const setPicks = (next: Picks) => {
-    answerDrafts.set(key, next);
-    updatePicks(next);
-  };
+  const draft = useSyncExternalStore(answerDrafts.subscribe, () => answerDrafts.read(key));
+  const { picks, pending, confirmed } = draft;
+  const setPicks = (next: Picks) => answerDrafts.change(key, next);
+  const answering = !!line?.questions.some((q) => pending.includes(q.openedAt));
   const [fade, setFade] = useState(false);
   const height = useRef(0);
   const content = useRef(0);
@@ -301,7 +304,7 @@ export function PhoneStatusCard({
     const selected = selectedAnswers(line.questions, choices);
     if (!selected.length) return;
     Keyboard.dismiss();
-    void run(() => actions.answer(line.status, selected));
+    void run(() => answerDrafts.submit(key, selected, () => actions.answer(line.status, selected)));
   };
   const header = { color: c.muted, fontSize: 15, fontWeight: "500" } as const;
   return (
@@ -408,7 +411,14 @@ export function PhoneStatusCard({
                 </Text>
               </View>
               {line.questions.length ? (
-                <Questions line={line} picks={picks} change={setPicks} send={send} busy={busy} />
+                <Questions
+                  line={line}
+                  picks={picks}
+                  change={setPicks}
+                  send={send}
+                  busy={busy || answering}
+                  confirmed={confirmed}
+                />
               ) : (
                 <History key={line.status.updatedAt} line={line} actions={actions} />
               )}
@@ -514,7 +524,7 @@ export function PhoneStatusCard({
           ) : null}
           <Pressable
             accessibilityRole="button"
-            disabled={busy || !answers.length}
+            disabled={busy || answering || !answers.length}
             onPress={() => send(picks)}
             style={{
               ...pill,

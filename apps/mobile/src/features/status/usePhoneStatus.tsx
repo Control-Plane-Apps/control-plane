@@ -34,8 +34,7 @@ export function usePhoneStatus(
   const [selected, setSelected] = useState<Selection | null>(null);
   const available = project && lines.length > 0;
   const [handled, setHandled] = useState<StatusCardTarget>();
-  if (target && project && target !== handled) {
-    setHandled(target);
+  function show(target: StatusCardTarget) {
     setSelected({
       key,
       openedAt: target.openedAt,
@@ -44,6 +43,10 @@ export function usePhoneStatus(
         target,
       ),
     });
+  }
+  if (target && project && target !== handled) {
+    setHandled(target);
+    show(target);
   }
   useEffect(() => {
     if (target && handled === target) consume();
@@ -93,6 +96,7 @@ export function usePhoneStatus(
     ) : null;
   return {
     open,
+    show,
     isCoordinator: !!project,
     screen: (warning: React.ReactNode) =>
       open ? (
