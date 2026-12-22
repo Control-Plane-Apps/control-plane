@@ -26,7 +26,7 @@ export const compactQuietSnapshots = Effect.fn("compactQuietSnapshots")(function
   const incremental =
     (yield* sql<{ auto_vacuum: number }>`PRAGMA auto_vacuum`)[0]?.auto_vacuum === 2;
   for (;;) {
-    const rows: readonly { sequence: number; snapshot: number }[] = yield* sql`
+    const rows = yield* sql<{ sequence: number; snapshot: number | null }>`
       SELECT sequence, json_type(payload_json,'$.quietThread')='object' AS snapshot
       FROM orchestration_events
       WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated' AND sequence<${before}

@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { compactQuietSnapshots } from "../quietThreads/compact.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
@@ -530,7 +531,9 @@ it.effect(
       const projection = yield* sql<{
         state: string;
       }>`SELECT quiet_thread_json state FROM projection_threads WHERE thread_id=${COORDINATOR}`;
-      expect(JSON.parse(projection[0]!.state)).toEqual(snapshots[0]);
+      expect(
+        yield* Schema.decodeUnknownEffect(Schema.UnknownFromJsonString)(projection[0]!.state),
+      ).toEqual(snapshots[0]);
     }).pipe(Effect.provide(BaseEngineLayer)),
   30000,
 );
@@ -586,7 +589,6 @@ it.live(
       }
     }).pipe(
       Effect.scoped,
-      Effect.provide(SqlitePersistenceMemory),
-      Effect.provide(NodeServices.layer),
+      Effect.provide(SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer))),
     ),
 );
