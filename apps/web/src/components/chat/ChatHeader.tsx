@@ -416,6 +416,9 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {coordinatorProject === null ? (
+        <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1" />
+      ) : null}
     </div>
   );
 });

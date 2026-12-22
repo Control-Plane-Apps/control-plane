@@ -137,6 +137,7 @@ interface RightPanelTabsProps {
   agentsAvailable: boolean;
   deviceAvailable: boolean;
   statusAvailable: boolean;
+  projectCoordinator?: boolean;
   pullRequestStatusSeeds?: Readonly<Record<string, PullRequestTabStatusSeed>>;
   /** Running + waiting subagents; badges the Agents card in the empty state. */
   liveAgentCount: number;
@@ -189,7 +190,7 @@ const SURFACE_DISABLED_REASONS = {
   pullRequests: "No linked pull requests are available for this thread.",
   agents: "Subagents are only available from a thread.",
   device: "Devices are only available from a thread.",
-  status: "Summary is unavailable in this thread.",
+  status: "Status is only available beside a Project coordinator or the Assistant.",
 } as const;
 
 /** Overlays that must win over the launcher's letter shortcuts. */
@@ -1414,7 +1415,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
                   {addSurfaceActions.map((action) => {
-                    if (action.label === "Summary" && !action.available) return null;
+                    if (action.label === "Summary" && props.projectCoordinator) return null;
                     const Icon = action.icon;
                     // Browser collapses into one row: clicking the trigger opens
                     // the default profile (the common case stays one click),

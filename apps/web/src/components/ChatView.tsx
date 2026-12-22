@@ -4864,6 +4864,7 @@ export default function ChatView(props: ChatViewProps) {
   // Any other agent thread gets its own Summary (changes, pull request, subagents).
   const agentSummaryAvailable =
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
+  const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
   const statusSurfaceAvailable = agentSummaryAvailable || assistantSummaryAvailable;
   // Older workspaces persist a shared Summary tab. Retire only the coordinator's tab.
   useEffect(() => {
@@ -11680,6 +11681,7 @@ export default function ChatView(props: ChatViewProps) {
           agentsAvailable
           deviceAvailable={activeThreadRef !== null}
           statusAvailable={statusSurfaceAvailable}
+          projectCoordinator={projectCoordinator}
           liveAgentCount={agentPanelModel.liveCount}
         >
           {rightPanelContent}
@@ -11742,6 +11744,7 @@ export default function ChatView(props: ChatViewProps) {
             agentsAvailable
             deviceAvailable={activeThreadRef !== null}
             statusAvailable={statusSurfaceAvailable}
+            projectCoordinator={projectCoordinator}
             liveAgentCount={agentPanelModel.liveCount}
           >
             {rightPanelContent}

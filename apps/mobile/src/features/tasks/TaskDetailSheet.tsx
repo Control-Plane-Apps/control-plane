@@ -32,7 +32,7 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { SettingsRow } from "../settings/components/SettingsRow";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { PillButton } from "../status/ProjectStatusPanel";
-import { statusReplyTagFor } from "../status/projectStatus.logic";
+import { recommendationButtonLabel, statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
 
 import { HeaderCircleButton } from "../status/statusUi";
@@ -539,8 +539,14 @@ function StatusInlineCard(props: {
         <>
           <Text className="pl-[15px] text-[17px] text-foreground">{decision.question}</Text>
           <View className="flex-row flex-wrap items-center gap-2 pl-[15px]">
-            <PillButton label="Answer" tone="primary" icon="checkmark" onPress={props.onAnswer} />
+            <PillButton
+              label={recommendationButtonLabel(decision)}
+              tone="primary"
+              icon="checkmark"
+              onPress={props.onAnswer}
+            />
             <PillButton label="Reply" tone="secondary" onPress={props.onReply} />
+            <Text className="text-[13px] text-foreground-muted">Recommended</Text>
           </View>
         </>
       ) : null}

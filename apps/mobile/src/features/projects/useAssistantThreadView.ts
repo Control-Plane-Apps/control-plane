@@ -13,7 +13,9 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@cp/contracts";
-import { useCallback, useMemo } from "react";
+import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
+import { ProjectStatusCountButton } from "../status/ProjectStatusCountButton";
+import { createElement, useCallback, useMemo } from "react";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -98,6 +100,15 @@ export function useAssistantThreadHeader(input: {
     });
   const archived = isArchivedAssistant(project);
   const { usesSplitView } = useAdaptiveWorkspaceLayout().layout;
+  const needsYou =
+    role === "agent" &&
+    project &&
+    project.assistant?.scope !== "global" &&
+    !usesSplitView &&
+    serverConfig?.environment.capabilities.projectStatus === true
+      ? projectNeedsYouCount(project)
+      : 0;
+  const navigation = useAppNavigation();
   const items = useMemo(() => {
     const iosItems: NativeStackHeaderItem[] = [];
     const androidActions: AndroidHeaderAction[] = [];
@@ -225,8 +236,25 @@ export function useAssistantThreadHeader(input: {
       );
       androidActions.push({ accessibilityLabel: label, icon: "arrow.turn.left.up", onPress: open });
     }
+    if (needsYou > 0) {
+      iosItems.push({
+        type: "custom",
+        identifier: "thread-right-status-count",
+        hidesSharedBackground: true,
+        element: createElement(ProjectStatusCountButton, {
+          count: needsYou,
+          onPress: () =>
+            navigation.navigate("ProjectStatus", {
+              environmentId: String(project.environmentId),
+              projectId: String(project.id),
+            }),
+        }),
+      });
+    }
     return { iosItems, androidActions, compactProjectItems };
   }, [
+    needsYou,
+    navigation,
     archived,
     usesSplitView,
     memory,

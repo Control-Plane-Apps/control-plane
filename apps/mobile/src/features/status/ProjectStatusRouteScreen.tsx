@@ -1,4 +1,6 @@
-import { ScrollView } from "react-native";
+import { Platform, Pressable, ScrollView, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SUMMARY_SHEET_TOP } from "./summarySheet.logic";
 import { useEffect } from "react";
 import { LinkedBoard } from "../assistant/AssistantBoardSections";
 import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
@@ -17,6 +19,8 @@ import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
 
 import { FloatingHeader, HeaderCircleButton } from "./statusUi";
+
+export const isSummarySheet = Platform.OS === "ios" && !Platform.isPad;
 
 type ProjectStatusRouteParams = {
   readonly environmentId: string;
@@ -74,25 +78,47 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       }),
     );
   }, [direct, coordinator, navigation, environmentId, statusId, openedAt]);
-  return (
-    <ScrollView className="flex-1 bg-screen" contentInsetAdjustmentBehavior="automatic">
-      <FloatingHeader
-        left={
-          <HeaderCircleButton
-            label="Close Status"
-            glyph="close"
-            onPress={() => navigation.goBack()}
-          />
-        }
-        title="Status"
-      />
-      {!direct && linked ? (
-        <LinkedBoard board={linked} actions={actions} overview={overview} />
-      ) : (
-        <Text className="p-4 text-foreground-muted">
-          {direct && coordinator ? "Opening Status…" : "Waiting for the Project board."}
-        </Text>
+  const insets = useSafeAreaInsets();
+  const close = () => navigation.goBack();
+  if (direct && coordinator) return null;
+  const content = (
+    <View
+      className={
+        isSummarySheet ? "flex-1 overflow-hidden rounded-t-[38px] bg-screen" : "flex-1 bg-screen"
+      }
+      style={isSummarySheet ? { marginTop: SUMMARY_SHEET_TOP } : { paddingTop: insets.top }}
+      accessibilityViewIsModal={isSummarySheet}
+      onAccessibilityEscape={isSummarySheet ? close : undefined}
+    >
+      <ScrollView>
+        <FloatingHeader
+          left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
+          title="Summary"
+        />
+        {!direct && linked ? (
+          <LinkedBoard board={linked} actions={actions} overview={overview} />
+        ) : (
+          <Text className="p-4 text-foreground-muted">Waiting for the Project board.</Text>
+        )}
+      </ScrollView>
+      {isSummarySheet && (
+        <View
+          pointerEvents="none"
+          className="absolute inset-0 rounded-t-[38px] border border-hairline"
+        />
       )}
-    </ScrollView>
+    </View>
+  );
+  if (!isSummarySheet) return content;
+  return (
+    <View className="flex-1">
+      <Pressable
+        accessible={false}
+        className="absolute inset-0"
+        style={{ backgroundColor: "rgba(0,0,0,0.18)" }}
+        onPress={close}
+      />
+      {content}
+    </View>
   );
 }
