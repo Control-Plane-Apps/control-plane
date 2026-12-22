@@ -2,7 +2,6 @@ import { isRecommendationPending } from "./projectStatus.logic";
 import {
   AuthOrchestrationOperateScope,
   recommendedAnswerLabel,
-  showsYourMoveAsStuck,
   statusMark,
   statusMarkOrder as order,
   type AuthSessionState,
@@ -25,11 +24,11 @@ export function openQuestions(row: ProjectStatus) {
 }
 export function cardLine(row: ProjectStatus) {
   const questions = openQuestions(row);
-  const yourMove = !questions.length && showsYourMoveAsStuck(row);
   const progress = row.outcomes?.length
     ? row.outcomes.filter((o) => o.complete).length / row.outcomes.length
     : 0;
   const state = statusMark(row, questions.length > 0);
+  const yourMove = state === "stuck";
   return { row, questions, progress, state, yourMove } as const;
 }
 export type CardLine = ReturnType<typeof cardLine>;

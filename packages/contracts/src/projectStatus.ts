@@ -299,6 +299,8 @@ export const statusMarkOrder = {
 };
 export function statusMark(row: ProjectStatus, hasQuestions: boolean) {
   if (hasQuestions) return "question";
+  // Legacy question batches lack a kind. A held or answered batch is not a user action.
+  if (!row.kind && row.state === "needs-you" && row.questions?.length) return "working";
   const kind = statusKindOf(row);
   if (kind === "done" || kind === "queued") return kind;
   return showsYourMoveAsStuck(row) ? "stuck" : "working";

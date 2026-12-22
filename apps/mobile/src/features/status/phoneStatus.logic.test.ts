@@ -99,6 +99,11 @@ describe("phone Status", () => {
   it("separates legacy actions from questions and does not light up a held answer", () => {
     expect(phoneLine(status("action", { state: "needs-you" })).stage).toBe("stuck");
     expect(
+      phoneLine(
+        status("batch", { state: "needs-you", questions: [{ ...first, answeredAt: later }] }),
+      ).stage,
+    ).toBe("working");
+    expect(
       phoneLine(status("held", { state: "needs-you", decision: { ...first, heldAt: later } }))
         .questions,
     ).toEqual([]);
