@@ -267,6 +267,17 @@ export function statusDisplayUpdates(
   history: readonly ProjectStatusUpdate[] = [],
 ) {
   const visible = history.filter((u) => isStatusProgress(u.text));
+  if (
+    row.kind === "your-move" &&
+    row.detail &&
+    row.detail !== row.action &&
+    isStatusProgress(row.detail)
+  ) {
+    return [
+      { text: row.detail, at: row.updatedAt },
+      ...visible.filter((u) => u.text !== row.detail),
+    ];
+  }
   if (visible.length) return visible;
   const text = [
     row.detail,

@@ -232,3 +232,24 @@ it("distinguishes routine waits and ignores stray signals on other kinds", () =>
     ]).map((l) => l.state),
   ).toEqual(["working", "working", "working", "queued"]);
 });
+
+it("changes the same sign-in line from question to user action to progress on either tab", () => {
+  for (const nextDeploy of [true, false]) {
+    const steps = [
+      row("signin", { nextDeploy, kind: "decide", state: "needs-you", decision: first }),
+      row("signin", {
+        nextDeploy,
+        kind: "your-move",
+        state: "needs-you",
+        action: "Sign in to the test account in the agent's browser.",
+        detail: "This lets the team check the export.",
+      }),
+      row("signin", { nextDeploy, kind: "in-progress", state: "working" }),
+    ];
+    expect(steps.map((item) => cardLines([item])[0]?.state)).toEqual([
+      "question",
+      "stuck",
+      "working",
+    ]);
+  }
+});

@@ -195,3 +195,20 @@ it("keeps independent drafts and reuses only the unchanged retry id", async () =
   expect(replies.read("thread:a")).toEqual({ text: "", state: "Queued" });
   expect(replies.read("thread:b").text).toBe("Draft B");
 });
+
+it("changes the same sign-in line from question to user action to progress on either tab", () => {
+  for (const nextDeploy of [true, false]) {
+    const steps = [
+      status("signin", { nextDeploy, kind: "decide", state: "needs-you", decision: first }),
+      status("signin", {
+        nextDeploy,
+        kind: "your-move",
+        state: "needs-you",
+        action: "Sign in to the test account in the agent's browser.",
+        detail: "This lets the team check the export.",
+      }),
+      status("signin", { nextDeploy, kind: "in-progress", state: "working" }),
+    ];
+    expect(steps.map((item) => phoneLine(item).stage)).toEqual(["question", "stuck", "working"]);
+  }
+});

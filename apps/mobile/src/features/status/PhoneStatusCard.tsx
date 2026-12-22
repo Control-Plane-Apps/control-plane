@@ -73,7 +73,7 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
   return (
     <View style={{ marginLeft: 32, marginTop: 8, gap: 14, paddingBottom: 14 }}>
       {status.kind === "your-move" && status.action ? (
-        status.url ? (
+        status.url && /^https?:\/\//i.test(status.url) ? (
           <Pressable
             accessibilityRole="link"
             onPress={() =>

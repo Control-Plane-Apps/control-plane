@@ -142,6 +142,7 @@ it("shows the user's linked action alongside history without answer controls", a
     ...row,
     kind: "your-move",
     action: "Review the notes",
+    detail: "Your review lets the team publish the guide.",
     url: "https://example.org/notes",
   };
   const history = async () => ({
@@ -156,9 +157,12 @@ it("shows the user's linked action alongside history without answer controls", a
     const link = view.root.findByType("a");
     expect(link.children).toEqual([status.action]);
     expect(link.props.href).toBe(status.url);
-    expect(view.root.findByProps({ "aria-label": "Updates" }).findByType("p").children).toEqual([
-      "The draft is ready.",
-    ]);
+    expect(
+      view.root
+        .findByProps({ "aria-label": "Updates" })
+        .findAllByType("p")
+        .map((p) => p.children[0]),
+    ).toEqual([status.detail, "The draft is ready."]);
     expect(view.root.findAllByProps({ "aria-label": "Decisions" })).toHaveLength(0);
     expect(view.root.findAllByType("footer")).toHaveLength(0);
     await act(async () =>
