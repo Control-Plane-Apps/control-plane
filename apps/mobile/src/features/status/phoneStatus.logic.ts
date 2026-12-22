@@ -1,3 +1,4 @@
+import { inactiveStatusDot } from "@cp/client-runtime/state/projectSummary";
 import {
   type ProjectStatus,
   type ProjectStatusDecision,
@@ -89,4 +90,8 @@ export function legacyQuestion(line: PhoneLine | undefined) {
 
 export function phoneHasQuestions(lines: readonly PhoneLine[]) {
   return lines.some((line) => line.questions.length > 0);
+}
+
+export function phoneInactiveDot(lines: readonly PhoneLine[], next: boolean) {
+  return inactiveStatusDot(lines, (l) => (l.next !== next ? l.stage : undefined));
 }

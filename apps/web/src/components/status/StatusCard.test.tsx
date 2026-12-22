@@ -590,3 +590,54 @@ it("keeps the amber composer stack when only the other tab has a question", asyn
     vi.unstubAllGlobals();
   }
 });
+
+it("marks only the other list, prioritizes actions and clears live without moving tabs", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  function Tabs({ rows }: { rows: ProjectStatus[] }) {
+    const { card, button } = useStatusCard(rows, { updating: [] }, "dot");
+    return (
+      <>
+        {button}
+        {card}
+      </>
+    );
+  }
+  const action: ProjectStatus = { ...row, kind: "your-move", questions: [], id: "sign-in" };
+  const other = { ...row, id: "other", nextDeploy: false };
+  const inactive = () => view.root.findByProps({ "aria-pressed": false });
+  const check = (color?: string, label?: string) => {
+    expect(inactive().props["data-dot"]).toBe(color);
+    expect(inactive().props["aria-label"]).toBe(label);
+    expect(view.root.findByProps({ "aria-pressed": true }).props["data-dot"]).toBeUndefined();
+  };
+  try {
+    await act(async () => {
+      view = create(<Tabs rows={[row, other, action]} />);
+    });
+    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    check("question", "Everything else, question waiting");
+    await act(async () => inactive().props.onClick());
+    check("stuck", "Next deploy, action required");
+    await act(async () =>
+      view.update(<Tabs rows={[row, other, { ...action, dismissedAt: first.openedAt }]} />),
+    );
+    check("question", "Next deploy, question waiting");
+    await act(async () =>
+      view.update(
+        <Tabs
+          rows={[
+            other,
+            { ...row, questions: [{ ...first, heldAt: first.openedAt }] },
+            { ...action, scheduleId: "nightly" },
+            { ...action, id: "wait", state: "queued", kind: "waiting", signal: "risk" },
+          ]}
+        />,
+      ),
+    );
+    check();
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});

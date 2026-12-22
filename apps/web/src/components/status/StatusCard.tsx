@@ -1,4 +1,5 @@
 import {
+  inactiveStatusDot,
   statusReplies,
   statusCardDestination,
   statusCardHeight,
@@ -597,6 +598,7 @@ export function useStatusCard(
     );
     return { card, button, hide, line: line.row };
   }
+  const dot = inactiveStatusDot(lines, (l) => (!!l.row.nextDeploy !== next ? l.state : undefined));
   const card = visible ? (
     <section ref={sizeOnOpen} className="sc-card" aria-label="Status">
       <header>
@@ -611,6 +613,8 @@ export function useStatusCard(
               type="button"
               key={bucket(b)}
               aria-pressed={next === b}
+              aria-label={next !== b && dot ? bucket(b) + ", " + dot.label : undefined}
+              data-dot={next !== b ? dot?.color : undefined}
               onClick={() => setPage({ scope, next: b })}
             >
               {bucket(b)}

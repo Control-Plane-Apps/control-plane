@@ -12,6 +12,7 @@ import {
   phoneStatusPageKey,
   phoneBoard,
   phoneHasQuestions,
+  phoneInactiveDot,
   phoneLine,
   selectedAnswers,
 } from "./phoneStatus.logic";
@@ -261,3 +262,27 @@ it("lights the composer stack for a decision in the other tab until answered", (
     false,
   );
 });
+
+it.each([true, false])(
+  "updates the inactive phone indicator when Next deploy is selected=%s",
+  (next) => {
+    const question = status("q", { nextDeploy: !next, kind: "decide", questions: [first] });
+    const action = status("a", { nextDeploy: !next, kind: "your-move" });
+    const dot = (...rows: ProjectStatus[]) =>
+      phoneInactiveDot(phoneBoard([{ ...action, id: "active", nextDeploy: next }, ...rows]), next);
+    expect(dot(question, action)).toEqual({ color: "stuck", label: "action required" });
+    expect(dot(question, { ...action, dismissedAt: later })).toEqual({
+      color: "question",
+      label: "question waiting",
+    });
+    expect(
+      dot(
+        { ...action, scheduleId: "daily" },
+        { ...question, questions: [{ ...first, answeredAt: later }] },
+        status("waiting", { nextDeploy: !next, kind: "waiting", signal: "hold" }),
+        status("failure", { nextDeploy: !next, kind: "in-progress", signal: "risk" }),
+      ),
+    ).toBeUndefined();
+    expect(dot()).toBeUndefined();
+  },
+);

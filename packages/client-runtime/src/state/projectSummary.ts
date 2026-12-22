@@ -2,6 +2,7 @@ import {
   isStatusStale,
   sortProjectStatuses,
   statusKindOf,
+  type statusMark,
   visibleProjectStatuses,
   type ProjectStatus,
   type OrchestrationThreadShell,
@@ -542,4 +543,18 @@ export function statusReplies(uuid: () => string) {
       }
     },
   };
+}
+
+// Use the same visible rows and marks as the list, including answered and held questions.
+export function inactiveStatusDot<T>(
+  lines: readonly T[],
+  otherMark: (line: T) => ReturnType<typeof statusMark> | undefined,
+) {
+  let question = false;
+  for (const line of lines) {
+    const mark = otherMark(line);
+    if (mark === "stuck") return { color: "stuck", label: "action required" } as const;
+    if (mark === "question") question = true;
+  }
+  return question ? ({ color: "question", label: "question waiting" } as const) : undefined;
 }

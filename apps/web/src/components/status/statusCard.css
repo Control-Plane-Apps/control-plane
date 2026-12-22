@@ -88,6 +88,22 @@
   font-size: 13px;
   font-weight: 500;
 }
+.sc-card header button[data-dot] {
+  position: relative;
+}
+.sc-card header button[data-dot]::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(100% + 4px);
+  top: calc(50% - 3px);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sc-question, #f97316);
+}
+.sc-card header button[data-dot="stuck"]::after {
+  background: var(--sc-stuck, #dc2626);
+}
 .sc-card header button[aria-pressed="false"] {
   color: var(--text-3);
 }

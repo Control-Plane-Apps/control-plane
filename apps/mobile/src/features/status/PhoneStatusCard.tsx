@@ -12,7 +12,13 @@ import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
-import { phoneLineLabel, selectedAnswers, type PhoneLine, type Picks } from "./phoneStatus.logic";
+import {
+  phoneInactiveDot,
+  phoneLineLabel,
+  selectedAnswers,
+  type PhoneLine,
+  type Picks,
+} from "./phoneStatus.logic";
 
 const replies = statusReplies(() => Crypto.randomUUID());
 type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
@@ -259,6 +265,7 @@ export function PhoneStatusCard({
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
+  const dot = phoneInactiveDot(lines, next);
   const key = JSON.stringify([actions.scope, line?.status.id]);
   const reply = useSyncExternalStore(replies.subscribe, () => replies.read(key));
   const [menu, setMenu] = useState(false);
@@ -343,6 +350,10 @@ export function PhoneStatusCard({
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ selected: next === tab }}
+                accessibilityLabel={
+                  next !== tab && dot ? deploy(tab) + ", " + dot.label : deploy(tab)
+                }
+                style={{ justifyContent: "center" }}
                 hitSlop={5}
                 key={deploy(tab)}
                 onPress={() => select(tab)}
@@ -356,6 +367,19 @@ export function PhoneStatusCard({
                 >
                   {deploy(tab)}
                 </Text>
+                {next !== tab && dot && (
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      end: -9,
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: c[dot.color],
+                    }}
+                  />
+                )}
               </Pressable>
             ))}
             <View style={{ flex: 1 }} />
