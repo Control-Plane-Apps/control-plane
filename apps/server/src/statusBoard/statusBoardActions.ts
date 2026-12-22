@@ -246,16 +246,27 @@ const waitsOnUser = (row: ProjectStatus) => {
 /** Shipped, closed or dismissed. It still counts as a match, but nothing may touch or reopen it. */
 export const isClosedLine = (row: ProjectStatus) => row.dismissedAt !== undefined;
 
-/** Why the app must leave this line alone. */
-function closed(row: ProjectStatus | undefined) {
+/** Why this line must stay on its tab. A finished or waiting line may move: only its tab changes. */
+function fixed(row: ProjectStatus | undefined) {
   if (!row) return "No such line.";
   if (row.scheduleId !== undefined) return "The line belongs to a schedule.";
-  if (isClosedLine(row) || isDone(row)) return "The line is finished.";
-  if (waitsOnUser(row)) return "The line waits on the user.";
+  if (isClosedLine(row)) return "The line is closed.";
 }
 
-/** A line the app may link agents to or move. */
+/** Why no agent may join this line. */
+function closed(row: ProjectStatus | undefined) {
+  const why = fixed(row);
+  if (why) return why;
+  if (isDone(row!)) return "The line is finished.";
+  if (waitsOnUser(row!)) return "The line waits on the user.";
+}
+
+/** A line the app may link agents to. */
 export const isOpenLine = (row: ProjectStatus) => closed(row) === undefined;
+
+/** "Drop it" can answer such a line's question, so a move there must name the tab. */
+const asksUser = (row: ProjectStatus) =>
+  waitsOnUser(row) || row.decision !== undefined || (row.questions?.length ?? 0) > 0;
 
 // --- Reading a message ------------------------------------------------------
 
@@ -573,8 +584,8 @@ function ownWords(text: string) {
 function resolver(rows: readonly ProjectStatus[], named: ReadonlyMap<number, readonly number[]>) {
   const pick = (candidates: readonly number[]) => {
     if (candidates.length === 1) return candidates[0];
-    const shown = candidates.filter((index) => isShownLine(rows[index]!));
-    return shown.length === 1 ? shown[0] : undefined;
+    const movable = candidates.filter((index) => fixed(rows[index]) === undefined);
+    return movable.length === 1 ? movable[0] : undefined;
   };
   const token = new RegExp(
     `^(?:(?:please|the|our|both|also) )*(${NAME})\\1*(?: (?:line|row|item|card|work))?$`,
@@ -687,6 +698,7 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
 
     const moves: { row: number; tab: Tab }[] = [];
     let adds: Sentence["adds"];
+    let vague = false;
     for (const clause of clausesOf(sentence)) {
       const plain = clause.replace(LEADS, "");
       const candidates = [
@@ -703,9 +715,12 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
       const found = candidates.flatMap(({ act, pattern, tab, exact }) => {
         const object = pattern.exec(act)?.[1];
         if (!object) return [];
-        const targets = object
-          .split(/,? and |, | & | plus /)
-          .map((part) => resolve(part.trim(), exact ?? false, about));
+        const targets = object.split(/,? and |, | & | plus /).map((part) => {
+          const row = resolve(part.trim(), exact ?? false, about);
+          if (!exact || row === undefined || !asksUser(rows[row]!)) return row;
+          vague = true;
+          return undefined;
+        });
         // One name it cannot place makes the whole clause unsafe to act on.
         return targets.every((row) => row !== undefined)
           ? [targets.map((row) => ({ row: row!, tab }))]
@@ -734,7 +749,7 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
         }
       }
     }
-    return { ...base, unclear, moves, ...(adds ? { adds } : {}) };
+    return { ...base, unclear: vague, moves, ...(adds ? { adds } : {}) };
   });
   return { evidence, text, sentences, about: answered };
 }
@@ -785,6 +800,7 @@ function titleFrom(proposed: string, source: string) {
     proposed &&
     proposed.length <= PROJECT_STATUS_TITLE_MAX &&
     !/[\r\n]/.test(proposed) &&
+    isStatusProgress(proposed) &&
     wanted.size > 0 &&
     within(wanted, known)
   )
@@ -793,7 +809,8 @@ function titleFrom(proposed: string, source: string) {
 
 function objectTitle(object: string) {
   const text = object.replace(/^(?:a|an|the|our|some) /, "").trim();
-  if (!words(text).size || text.length > PROJECT_STATUS_TITLE_MAX) return;
+  if (!words(text).size || text.length > PROJECT_STATUS_TITLE_MAX || !isStatusProgress(text))
+    return;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -882,7 +899,7 @@ export function checkBoardActions(input: {
   const move = (action: Extract<BoardAction, { action: "move" }>): string | undefined => {
     const index = rows.findIndex((row) => row.id === action.id);
     const row = rows[index];
-    const stop = closed(row);
+    const stop = fixed(row);
     if (stop) return stop;
     if (changes.has(action.id)) return "The line is already changing.";
     const sources = quoted(action.quote);
@@ -942,7 +959,7 @@ export function checkBoardActions(input: {
         }
         const nextDeploy = tab === "next-deploy";
         if ((row!.nextDeploy ?? false) === nextDeploy) return "The line is already there.";
-        const who = message.evidence.speaker === "user" ? "You asked" : "The coordinator chose";
+        const who = message.evidence.speaker === "user" ? "you" : "the coordinator";
         changes.set(action.id, {
           statusId: action.id,
           expectedRevision: row!.updatedAt,
@@ -951,7 +968,7 @@ export function checkBoardActions(input: {
             nextDeploy,
             reason: plain(action.reason, 240)
               ? action.reason
-              : `${who} to move this to ${nextDeploy ? "Next deploy" : "Everything else"}.`,
+              : `Moved ${nextDeploy ? "into" : "out of"} the next deploy as ${who} asked.`,
           },
           source: `move:${message.evidence.at}:${tab}`,
         });

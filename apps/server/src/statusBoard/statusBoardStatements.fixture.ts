@@ -38,6 +38,11 @@ export const boardRows: ProjectStatus[] = [
     dismissedAt: "2026-01-01T09:00:00.000Z",
   }),
   row("weekly", "Weekly summary", true, { scheduleId: "weekly" }),
+  row("listing", "Store listing", false, {
+    kind: "your-move",
+    state: "needs-you",
+    action: "Approve the new text.",
+  }),
 ];
 
 export interface Statement {
@@ -68,6 +73,8 @@ const unsure = say("hypothetical");
 const others = say("someone else");
 const unknown = say("not one line");
 const untouchable = say("closed line");
+const finished = say("finished line");
+const waiting = say("waits on the user");
 const context = say("in reply");
 const told = say("coordinator", "coordinator");
 
@@ -182,8 +189,27 @@ export const statements: Statement[] = [
   unknown("You dropped Calendar links from the next deploy."),
   unknown("I was going to drop Calendar links from the next deploy."),
 
-  untouchable("Drop Pick a logo from the next deploy."),
-  untouchable("Move Login page refresh to everything else."),
+  finished("Move Login page refresh to everything else.", ["login:else"]),
+  finished("Drop the login work from the next deploy.", ["login:else"]),
+  finished("Login page refresh can wait.", ["login:else"]),
+  finished("Drop Login page refresh and Calendar links from the next deploy.", [
+    "login:else",
+    "calendar:else",
+  ]),
+  finished("Should we drop Login page refresh from the next deploy?"),
+  finished("Login page refresh is done."),
+  finished("Reopen Login page refresh."),
+
+  waiting("Drop Pick a logo from the next deploy.", ["logo:else"]),
+  waiting("Move Store listing to the next deploy.", ["listing:next"]),
+  waiting("Re: Pick a logo [status:logo]\n\nMove this to everything else.", ["logo:else"]),
+  waiting("Re: Pick a logo [status:logo]\n\nDrop it."),
+  waiting("Re: Pick a logo [status:logo]\n\nThe blue one."),
+  waiting("Drop Pick a logo."),
+  waiting("Pick a logo can wait."),
+  waiting("Pull Store listing in."),
+  waiting("Move Pick a logo to everything else. Pull it in."),
+
   untouchable("Move Sidebar icons to the next deploy."),
   untouchable("Drop Weekly summary from the next deploy."),
 
@@ -200,6 +226,8 @@ export const statements: Statement[] = [
   told("Moving Calendar links to Everything else.", ["calendar:else"]),
   told("Done. Export to PDF is now in Everything else.", ["export:else"]),
   told("I'll pull Faster search into the next deploy.", ["search:next"]),
+  told("I moved Login page refresh to Everything else.", ["login:else"]),
+  told("I moved Store listing to the next deploy.", ["listing:next"]),
   told("I can move Dark mode to the next deploy."),
   told("Drop Calendar links from the next deploy."),
   told("My recommendation is to drop Calendar links from the next deploy."),

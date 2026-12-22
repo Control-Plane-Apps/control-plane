@@ -1,4 +1,4 @@
-import type { ProjectStatus, ThreadId } from "@cp/contracts";
+import { isStatusProgress, type ProjectStatus, type ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   checkBoardActions,
@@ -207,24 +207,64 @@ describe("reading the reply", () => {
   });
 
   it("replaces a reason the user should not read", () => {
-    const reason = (value: string) =>
+    const reason = (value: string, speaker: BoardEvidence["speaker"] = "user") =>
       checkBoardActions({
         actions: parseBoardActions([
           {
             action: "move",
             id: "calendar",
             to: "everything-else",
-            quote: "Drop Calendar links",
+            quote: "Calendar links",
             reason: value,
           },
         ]),
-        evidence: [user("Drop Calendar links from the next deploy.")],
+        evidence: [
+          speaker === "user"
+            ? user("Drop Calendar links from the next deploy.")
+            : { speaker, text: "I dropped Calendar links from the next deploy.", at: at(5) },
+        ],
         rows: boardRows,
         history: empty,
       }).changes[0]?.track;
     expect(reason("It needs more review.")).toMatchObject({ reason: "It needs more review." });
-    for (const bad of ["", "Calendar links shipped.", "See #42.", "Agent id: 7", "a\nb"])
-      expect(reason(bad)).toMatchObject({ reason: "You asked to move this to Everything else." });
+    for (const bad of [
+      "",
+      "Calendar links shipped.",
+      "See #42.",
+      "Agent id: 7",
+      "a\nb",
+      "It waits for 1.2.3.",
+      "It has 12 tests left.",
+      "It is late. It needs work. It can wait.",
+    ]) {
+      const [you, coordinator] = [reason(bad), reason(bad, "coordinator")];
+      expect(you).toMatchObject({ reason: "Moved out of the next deploy as you asked." });
+      expect(coordinator).toMatchObject({
+        reason: "Moved out of the next deploy as the coordinator asked.",
+      });
+      for (const track of [you, coordinator])
+        expect(track && "reason" in track && isStatusProgress(track.reason)).toBe(true);
+    }
+  });
+
+  it("moves finished and waiting lines but links no agent to them", () => {
+    const agent = "new-agent" as ThreadId;
+    for (const id of ["login", "logo", "listing", "sidebar", "weekly"])
+      expect(
+        checkBoardActions({
+          actions: parseBoardActions([{ action: "link", agent, id }]),
+          evidence: [],
+          rows: boardRows,
+          history: empty,
+          newAgents: [{ agent, title: "Some work", firstMessage: "Do some work." }],
+        }).changes,
+        id,
+      ).toEqual([]);
+  });
+
+  it("picks no line when a finished one and an open one share the words", () => {
+    const rows = [...boardRows, { ...boardRows[3]!, id: "login-2", title: "Login speed" }];
+    expect(moved([user("Drop the login work from the next deploy.")], empty, { rows })).toEqual([]);
   });
 });
 
@@ -265,6 +305,7 @@ describe("new lines", () => {
     "Add a line for keyboard shortcuts. Actually, no.",
     "Keyboard shortcuts feel slow.",
     "Add it to the board.",
+    "Add a line for issue #42.",
   ])("adds nothing: %s", (text) => expect(add(text, "Keyboard shortcuts")).toEqual([]));
   it("adds nothing for an agent", () => {
     expect(add("Add a line for keyboard shortcuts.", "Keyboard shortcuts", "agent")).toEqual([]);
