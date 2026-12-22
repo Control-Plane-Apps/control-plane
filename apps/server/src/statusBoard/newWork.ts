@@ -106,7 +106,7 @@ export interface HandledAgents {
 }
 
 const HandledFile = Schema.fromJsonString(
-  Schema.Struct({ since: Schema.Number, agents: Schema.Array(Schema.String) }),
+  Schema.Struct({ since: Schema.Finite, agents: Schema.Array(Schema.String) }),
 );
 const decodeHandled = Schema.decodeUnknownEffect(HandledFile);
 const encodeHandled = Schema.encodeEffect(HandledFile);

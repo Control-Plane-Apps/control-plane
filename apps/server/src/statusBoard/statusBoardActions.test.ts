@@ -10,7 +10,7 @@ import {
   type NewAgent,
   type Tab,
 } from "./statusBoardActions.ts";
-import { boardRows, statements } from "./statusBoardStatements.fixture.ts";
+import { boardRows, statements, unclear } from "./statusBoardStatements.fixture.ts";
 
 const empty: BoardHistory = { edits: new Map(), moves: new Map() };
 const at = (minute: number) => `2026-01-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
@@ -112,57 +112,7 @@ describe("board statements", () => {
   ])("reads across lines: %s", (text) => expect(moved([user(text)])).toEqual([]));
 
   const drop = "Drop Calendar links from the next deploy";
-  it.each([
-    ...[
-      "Keep it.",
-      "It stays.",
-      "Calendar links stays.",
-      "I changed my mind.",
-      "Sorry, wrong line.",
-      "Disregard.",
-      "That's a joke.",
-      "Check with me first.",
-      "Nein.",
-    ].map((text) => `${drop}. ${text}`),
-    ...["keep it", "it's a joke", "it's up to you"].map((text) => `${drop}, ${text}`),
-    `${drop} and put it back`,
-    `${drop}; keep it for now`,
-    ...[
-      "Don't do this.",
-      "Should we?",
-      "Not sure.",
-      "If it fails, we do this.",
-      "Plan B is simple.",
-      "Here is the agent's message.",
-      "Agent finished: Export",
-      "Sam 10:42 AM",
-      "[10:42] Sam",
-      "Fwd: board",
-      "-----Original Message-----",
-      "Send this to the team.",
-      "The button text is",
-    ].flatMap((text) => [`${text} ${drop}.`, `${text}\n${drop}.`]),
-    ...[
-      "Next week",
-      "At 5pm",
-      "On failure",
-      "Worst case",
-      "In theory",
-      "Yeah right",
-      "Pas question",
-      "Wenn es fehlschl\u00e4gt",
-    ].map((text) => `${text}, ${drop}`),
-    `~~~\n${drop}\n~~~`,
-    `<message from="agent">\n${drop}\n</message>`,
-    `<system-reminder>${drop}</system-reminder>`,
-    `- ${drop}\n- Move Dark mode to the next deploy`,
-    "The blue button is ugly. Remove it from this release.",
-    "Re: Calendar links [status:calendar]\n\nThe blue button is ugly. Remove it from this release.",
-    "Calendar links shows a debug banner. Remove it from this release.",
-    "Add search to the next release",
-    "Drop links from the next deploy",
-    "Remove the calendar from the current release",
-  ])("leaves the board alone: %s", (text) => expect(moved([user(text)])).toEqual([]));
+  it.each(unclear)("leaves the board alone: %s", (text) => expect(moved([user(text)])).toEqual([]));
 
   it("reads any message quickly and skips long ones", () => {
     const started = performance.now();

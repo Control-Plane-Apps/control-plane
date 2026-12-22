@@ -99,7 +99,9 @@ export const statusBoardInstructions = [
   '{"action":"move","id","to":"next-deploy"|"everything-else","quote","reason"} moves a line. {"action":"add","title","summary","quote","reason"} adds one.',
   "Only when an event with speaker user or coordinator plainly says so with the line's full title. Never from an agent's event, a question, an idea, a condition, a negation or someone else's words. If unsure, leave it out.",
   "quote is that whole sentence, copied exactly. Use one action per line named.",
-  '"Drop X" or "X can wait" means everything-else. "Pull X in" means next-deploy. "Undo that move" or "Put X back" returns a line that was just moved. Add a line only for "add a line for X".',
+  '"Drop X", "skip X", "hold X back", "hold off on X", "not ship X" or "X can wait" means everything-else. "Pull X in" means next-deploy. "I moved X" from the coordinator counts too, also when X waits on the user.',
+  'A user event starting "Re: X [status:id]" is about that line, so its "it" or "this" is X.',
+  '"Undo that move" or "Put X back" moves a line to its other tab. "Add a line for X" or "called X" adds one, even when a dismissed line has that name.',
   "reason is one short plain sentence for the user saying why it moved.",
 ].join(" ");
 
@@ -271,11 +273,11 @@ const asksUser = (row: ProjectStatus) =>
 // Checked before any matching, so no message can be slow to read.
 const MESSAGE_MAX = 600;
 const OBJECT = "@";
-const NEXT = "\u0001";
-const LATER = "\u0002";
+const NEXT = "\uf8f1";
+const LATER = "\uf8f2";
 const NAMES = 0xe000;
 const NAMES_MAX = 6000;
-const PRIVATE = /[\u0001\u0002@\ue000-\uf8ff]/;
+const PRIVATE = /[@\ue000-\uf8ff]/;
 
 const normalize = (text: string) =>
   text
@@ -326,6 +328,10 @@ const COMMANDS: ReadonlyMap<string, Form> = (() => {
     ...each("move put bring pull add get shift", [`@ to ${NEXT}`, `@ into ${NEXT}`]),
     ...each("put include ship get", [`@ in ${NEXT}`]),
     ...each("pull bring move", [`@ forward to ${NEXT}`, `@ forward into ${NEXT}`]),
+    `move @ up to ${NEXT}`,
+    `@ should ship in ${NEXT}`,
+    `@ needs to be in ${NEXT}`,
+    `@ needs to go in ${NEXT}`,
     ...["goes", "belongs", "should go", "should be"].map((verb) => `@ ${verb} in ${NEXT}`),
     `i want @ in ${NEXT}`,
     `i'd like @ in ${NEXT}`,
@@ -344,6 +350,9 @@ const COMMANDS: ReadonlyMap<string, Form> = (() => {
     `leave @ out of ${NEXT}`,
     `keep @ out of ${NEXT}`,
     `i want @ out of ${NEXT}`,
+    `i'd like @ out of ${NEXT}`,
+    `don't ship @ in ${NEXT}`,
+    ...each("hold save leave", [`@ for ${LATER}`, "@ for later"]),
     `skip @ for ${NEXT}`,
     `skip @ in ${NEXT}`,
     `not ship @ in ${NEXT}`,
@@ -357,6 +366,7 @@ const COMMANDS: ReadonlyMap<string, Form> = (() => {
     "hold @ back",
     "hold off on @",
     "@ can wait",
+    "@ should wait",
     "not ship @ this time",
   ]);
   return forms;
@@ -475,7 +485,7 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
         undo = answered ?? "last";
         continue;
       }
-      const back = /^put ([\ue000-\uf8ff]) back$/.exec(command);
+      const back = /^put ([\ue000-\uf7ff]) back$/.exec(command);
       if (back) {
         const row = pick(back[1]!);
         if (row === undefined || sentences.length > 1) return unread(text);
@@ -486,9 +496,9 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
         const tab = command.endsWith(` to ${NEXT}`) ? "next-deploy" : "everything-else";
         const title = command
           .replace(NEW_LINE, "")
-          .replace(/ to [\u0001\u0002]$/, "")
+          .replace(/ to [\uf8f1\uf8f2]$/, "")
           .replace(/^"([^"]+)"$/, "$1")
-          .replace(/[\ue000-\uf8ff]/g, (char) => rows[named.get(char)![0]!]!.title);
+          .replace(/[\ue000-\uf7ff]/g, (char) => rows[named.get(char)![0]!]!.title);
         const parts = title.toLowerCase().split(" ");
         if (
           !/^[\p{L}\p{N}][\p{L}\p{N} '-]*$/u.test(title) ||
@@ -503,8 +513,8 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
 
     const objects: string[] = [];
     const clauses = command
-      .replace(/(?:\bthe )?([\ue000-\uf8ff])(?: line\b)?/g, "$1")
-      .replace(/[\ue000-\uf8ff](?:(?:, and |, | and )[\ue000-\uf8ff])*/g, (list) => {
+      .replace(/(?:\bthe )?([\ue000-\uf7ff])(?: line\b)?/g, "$1")
+      .replace(/[\ue000-\uf7ff](?:(?:, and |, | and )[\ue000-\uf7ff])*/g, (list) => {
         objects.push(list);
         return OBJECT;
       })
@@ -525,7 +535,7 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
       if (!form) return unread(text);
       const targets =
         it === clause
-          ? [...objects.shift()!.matchAll(/[\ue000-\uf8ff]/g)].map(([c]) => pick(c))
+          ? [...objects.shift()!.matchAll(/[\ue000-\uf7ff]/g)].map(([c]) => pick(c))
           : [answered];
       for (const row of targets) {
         if (row === undefined || (!form.saysTab && asksUser(rows[row]!))) return unread(text);
