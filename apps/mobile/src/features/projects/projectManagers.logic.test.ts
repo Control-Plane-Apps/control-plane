@@ -287,11 +287,15 @@ describe("projectMenuAgents", () => {
     const linked = EnvironmentId.make("linked");
     const manager = ThreadId.make("manager");
     const id = ThreadId.make("result");
-    const project = {
+    const project: EnvironmentProject = {
       environmentId: home,
       id: ProjectId.make("project"),
       title: "Project",
       workspaceRoot: "/project",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: before,
+      updatedAt: completedAt,
       assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
       remoteAgents: [
         {
@@ -307,7 +311,7 @@ describe("projectMenuAgents", () => {
           ...(worker ? { createdByThreadId: manager } : {}),
         },
       ],
-    } as EnvironmentProject;
+    };
     const local = {
       environmentId: home,
       id: manager,
