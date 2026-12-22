@@ -343,7 +343,15 @@ describe("plain progress from untrusted reports", () => {
   });
 
   it("omits external waits and retains real activity when proposed prose is cryptic", () => {
-    for (const target of ["App Review", "the next release"])
+    for (const target of [
+      "App Review",
+      "the next release",
+      "Apple App Review",
+      "Apple’s App Store review",
+      "Apple to approve the app",
+      "Apple's App Store approval",
+      "Apple to review the build",
+    ])
       expect(
         validatedChanges(
           [row],
@@ -359,6 +367,23 @@ describe("plain progress from untrusted reports", () => {
     expect(change).toMatchObject({ statusKind: "waiting", signal: "hold" });
     expect(change?.update).not.toContain("Receipt");
   });
+  it("retains internal review work and actionable Apple review failures", () => {
+    const waiting = [{ ...active, statusKind: "waiting" as const }];
+    expect(
+      validatedChanges(
+        [row],
+        [report("Calendar links is waiting for the team to prepare for Apple App Review.")],
+        waiting,
+      ),
+    ).toMatchObject([
+      { statusKind: "waiting", waitingOn: "team to prepare for Apple App Review", signal: "clear" },
+    ]);
+    const failure = "Apple’s App Store review is blocked by a missing login.";
+    expect(validatedChanges([row], [report(failure)], waiting)).toMatchObject([
+      { statusKind: "waiting", waitingOn: failure, signal: "hold" },
+    ]);
+  });
+
   it("never takes a bare hold label as evidence", () => {
     for (const text of [
       "Work is blocked.",

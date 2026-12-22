@@ -390,6 +390,9 @@ describe("cp_status_set", () => {
         for (const waitingOn of [
           "App Review",
           "Waiting on Apple approval.",
+          "Apple App Review",
+          "Apple’s App Store review",
+          "Apple to approve the app",
           "the next release",
           "Google Play review",
         ]) {
@@ -398,7 +401,7 @@ describe("cp_status_set", () => {
         }
         expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
         const waitingOn =
-          "The export failed review because the file is empty. The team is rebuilding it.";
+          "Apple App Review rejected the export because the file is empty. The team is rebuilding it.";
         expect(
           (yield* tools.set(COORDINATOR, { ...base, waitingOn, signal: "hold" })).status,
         ).toMatchObject({ kind: "waiting", waitingOn, signal: "hold" });
@@ -696,6 +699,22 @@ describe("the Assistant's access to every Project's board", () => {
           .set(ASSISTANT_CHANNEL, { ...PAYOUTS, projectId: "remote" })
           .pipe(Effect.flip);
         expect(decision.message).toContain("owning Project");
+        expect(remote.calls).toHaveLength(0);
+        for (const waitingOn of [
+          "Apple App Review",
+          "Apple’s App Store review",
+          "Apple to approve the app",
+        ]) {
+          const error = yield* tools
+            .set(ASSISTANT, {
+              id: "review",
+              projectId: "remote",
+              kind: "waiting",
+              waitingOn,
+            })
+            .pipe(Effect.flip);
+          expect(error.message).toContain("external waits");
+        }
         expect(remote.calls).toHaveLength(0);
         const update = yield* tools
           .set(ASSISTANT, { kind: "done", id: PAYOUTS.id, projectId: "remote" })

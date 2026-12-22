@@ -270,8 +270,18 @@ export function statusDecisionContext(detail: string | undefined, why: string | 
 }
 
 export function isExternalStatusWait(text: string) {
-  return /^(?:(?:is |are )?(?:awaiting|waiting (?:for|on)|pending) )?(?:the )?(?:(?:apple(?:’s|'s)?|app|app store|external|google play|play store) (?:review|approval)|apple|next release|next deploy)[.!]?$/i.test(
-    text.trim().replace(/\s+/g, " "),
+  // Match the whole wait. A rejection, a fix or an internal review task still belongs on Status.
+  const target = text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/^(?:(?:is |are )?(?:awaiting|waiting (?:for|on)|pending) )?(?:the )?/i, "")
+    .replace(/[.!]$/, "");
+  return (
+    /^(?:apple|next release|next deploy)$/i.test(target) ||
+    /^(?:apple(?:['’]s)?(?: app(?: store)?)?|app(?: store)?|external|google play|play store) (?:review|approval)$/i.test(
+      target,
+    ) ||
+    /^apple to (?:approve|review) (?:the )?(?:app|build|submission|update)$/i.test(target)
   );
 }
 
