@@ -40,6 +40,7 @@ import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { projectRemoteAgent } from "./statusPlacements.ts";
 import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contracts";
+import { StatusProgressSinks } from "../statusBoard/linkedProgress.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { agentDeliveryStartId, assignmentAnswer } from "../orchestration/agentProtocol.ts";
 import {
@@ -218,6 +219,7 @@ const harness = (options: HarnessOptions = {}) => {
   const project = options.project ?? homeProject();
   const bridgeDependencies = Layer.mergeAll(
     Layer.mock(OrchestrationEngineService)({
+      subscribeDomainEvents: Effect.succeed(Stream.never),
       latestSequence: Effect.sync(() => appended.length),
       dispatch: (command) =>
         Effect.sync(() => {
@@ -4420,4 +4422,34 @@ describe("restart-split linked results", () => {
       );
     });
   }
+});
+
+it.effect("hands each successful poll to the Status board without changing the poll", () => {
+  const h = harness();
+  const sent: string[] = [];
+  return h
+    .run(
+      Effect.gen(function* () {
+        const bridge = yield* RemoteAgentBridge;
+        yield* seed(h, { createdAt: "1970-01-01T00:00:01.000Z", inFlight: null });
+        const thread = makePeerThread("remote-1", {
+          createdAt: "1970-01-01T00:00:01.000Z",
+          hasPendingUserInput: true,
+        });
+        h.peer.threads.set("remote-1", thread);
+        yield* bridge.start();
+        // The start forks its loops. One interval lets the first poll and its delivery run.
+        yield* TestClock.adjust("4 seconds");
+        const store = yield* RemoteAgentStore;
+        const record = Option.getOrThrow(yield* store.get("remote-1"));
+        expect(record.lastPhase).toBe("waiting_for_input");
+        expect(sent).toEqual(["waiting"]);
+      }).pipe(Effect.scoped),
+    )
+    .pipe(
+      Effect.provideService(
+        StatusProgressSinks,
+        new Set([{ progress: (p) => Effect.sync(() => void sent.push(p.kind)) }]),
+      ),
+    );
 });

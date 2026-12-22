@@ -12,7 +12,9 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -102,6 +104,7 @@ interface World {
   readonly sent: RoutedAgentProgress[];
   readonly pullRequests: RoutedPullRequestChange[];
   readonly local: Map<string, OrchestrationThreadShell>;
+  readonly publish: (event: OrchestrationEvent) => void;
   readonly poll: (machine: string, ...threads: OrchestrationThreadShell[]) => Effect.Effect<void>;
 }
 
@@ -110,6 +113,7 @@ const world = <A, E>(
   test: (w: World) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
+    const events = yield* Queue.unbounded<OrchestrationEvent>();
     const local = new Map<string, OrchestrationThreadShell>();
     const store = yield* makeMemoryRemoteAgentStore;
     for (const record of options.records ?? []) yield* store.put(record);
@@ -126,6 +130,7 @@ const world = <A, E>(
         sent,
         pullRequests,
         local,
+        publish: (event) => Queue.offerUnsafe(events, event),
         poll: (machine, ...threads) =>
           Effect.sync(() => progress.observe(machine, threads)).pipe(
             Effect.andThen(progress.drain),
@@ -137,7 +142,9 @@ const world = <A, E>(
       Effect.provide(
         Layer.mergeAll(
           Layer.succeed(RemoteAgentStore, store),
-          Layer.mock(OrchestrationEngineService)({}),
+          Layer.mock(OrchestrationEngineService)({
+            subscribeDomainEvents: Effect.succeed(Stream.fromQueue(events)),
+          }),
           Layer.mock(ProjectionSnapshotQuery)({
             getProjectShellById: (id) =>
               Effect.succeed(Option.fromNullishOr(options.projects.find((p) => p.id === id))),
@@ -413,6 +420,44 @@ describe("linked agent progress", () => {
           yield* progress.drain;
           expect(sent).toHaveLength(2);
         }),
+    ),
+  );
+
+  it.effect("delivers live events by itself, and the held note without another event", () =>
+    world(
+      { projects: [project("project-1", [line("x", "worker")])] },
+      ({ progress, publish, sent, local }) =>
+        Effect.gen(function* () {
+          local.set(
+            "worker",
+            running("worker", undefined, {
+              projectId: ProjectId.make("project-1"),
+              createdByThreadId: COORDINATOR,
+            }),
+          );
+          yield* Effect.forkScoped(progress.run, { startImmediately: true });
+          const say = (messageId: string, text: string) =>
+            publish(
+              event("thread.message-sent", {
+                threadId: "worker",
+                messageId,
+                role: "assistant",
+                text,
+                streaming: false,
+              }),
+            );
+          say("m1", "The import dropped rows.");
+          yield* TestClock.adjust("1 second");
+          expect(sent.map((p) => p.text)).toEqual(["The import dropped rows."]);
+          say("m2", "The totals now add up.");
+          yield* TestClock.adjust("10 seconds");
+          expect(sent).toHaveLength(1);
+          yield* TestClock.adjust("10 seconds");
+          expect(sent.map((p) => p.text)).toEqual([
+            "The import dropped rows.",
+            "The totals now add up.",
+          ]);
+        }).pipe(Effect.scoped),
     ),
   );
 
