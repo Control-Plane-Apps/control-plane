@@ -4,11 +4,11 @@
  *
  * @module pullRequestFacts
  */
-import type { ThreadPullRequestLink, ThreadPullRequestSnapshot } from "@cp/contracts";
+import type { ThreadPullRequestSnapshot } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { FACT_PREFIX } from "./statusFact.ts";
+import { FACT_PREFIX, acceptedUnder } from "./statusFact.ts";
 
 /** The host fields a fact depends on. */
 export type PullRequestState = Pick<
@@ -107,10 +107,81 @@ export const threadPullRequestKey = (
 export const pullRequestFactPrefix = (projectId: string, statusId: string) =>
   `${FACT_PREFIX}pr:${projectId}:${statusId}:`;
 
+/** A pull request as an agent's link or the host itself described it. */
+export interface SeenPullRequest extends Repository {
+  readonly number: number;
+  readonly snapshot: (PullRequestState & Pick<ThreadPullRequestSnapshot, "syncedAt">) | null;
+}
+
+export interface LinePullRequest extends Repository {
+  readonly number: number;
+  /** Null when the host has not said yet. */
+  readonly state: PullRequestState["state"] | null;
+}
+
+/** Every pull request a line has a fact about, in the last state it recorded. */
+export const recordedPullRequests = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  statusId: string,
+) {
+  const found = new Map<string, LinePullRequest>();
+  const prefix = pullRequestFactPrefix(projectId, statusId);
+  // Oldest first, so the last recorded state stays.
+  for (const { id } of yield* sql<{ id: string }>`
+    SELECT command_id AS id FROM orchestration_command_receipts
+    WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"} AND status='accepted'
+    ORDER BY command_id`) {
+    const match = /^([^/]+)\/(.+)#(\d+):(\w+):\d+:(.+)$/.exec(id.slice(prefix.length));
+    if (!match) continue;
+    const pullRequest = { host: match[1]!, repository: match[2]!, number: Number(match[3]) };
+    const key = pullRequestKey(pullRequest);
+    const state =
+      match[4] !== "stage"
+        ? (found.get(key)?.state ?? null)
+        : match[5] === "merged" || match[5] === "closed"
+          ? match[5]
+          : "open";
+    found.set(key, { ...pullRequest, state });
+  }
+  return found;
+});
+
+/** Lines on an active board that still take facts, of one Project or of all. */
+export const factLines = (sql: SqlClient.SqlClient, projectId?: string) =>
+  sql<{ projectId: string; statusId: string }>`
+    SELECT p.project_id AS projectId, json_extract(line.value,'$.id') AS statusId
+    FROM projection_projects p, json_each(p.assistant_json,'$.statuses') line
+    WHERE p.deleted_at IS NULL AND ${projectId === undefined ? sql`1=1` : sql`p.project_id=${projectId}`}
+      AND json_extract(p.assistant_json,'$.scope') IS NULL
+      AND json_extract(p.assistant_json,'$.archivedAt') IS NULL
+      AND json_extract(p.assistant_json,'$.retiredAt') IS NULL
+      AND json_extract(line.value,'$.dismissedAt') IS NULL
+      AND json_extract(line.value,'$.closed') IS NULL
+      AND json_extract(line.value,'$.scheduleId') IS NULL`;
+
+/** The lines that already have a fact about this pull request, whoever reports it now. */
+export const linesWithPullRequest = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  link: Repository & { readonly number: number },
+) {
+  const found: string[] = [];
+  for (const { statusId } of yield* factLines(sql, projectId))
+    if (
+      yield* acceptedUnder(
+        sql,
+        `${pullRequestFactPrefix(projectId, statusId)}${pullRequestKey(link)}:`,
+      )
+    )
+      found.push(statusId);
+  return found;
+});
+
 const aspectPrefix = (
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: Repository & { readonly number: number },
   aspect: PullRequestAspect,
 ) => `${pullRequestFactPrefix(projectId, statusId)}${pullRequestKey(link)}:${aspect}:`;
 
@@ -123,7 +194,7 @@ export const pullRequestFactCommand = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: Repository & { readonly number: number },
   fact: PullRequestFact,
 ) {
   const prefix = aspectPrefix(projectId, statusId, link, fact.aspect);
@@ -144,7 +215,7 @@ export const recordedPullRequest = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: SeenPullRequest,
 ) {
   if (!link.snapshot) return null;
   const said: Partial<Record<PullRequestAspect, string>> = {};

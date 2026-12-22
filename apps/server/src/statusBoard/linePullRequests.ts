@@ -9,18 +9,7 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import type { RoutedPullRequestChange } from "./linkedProgress.ts";
-import {
-  pullRequestFactPrefix,
-  pullRequestKey,
-  type PullRequestState,
-  type Repository,
-} from "./pullRequestFacts.ts";
-
-export interface LinePullRequest extends Repository {
-  readonly number: number;
-  /** Null when the host has not said yet. */
-  readonly state: PullRequestState["state"] | null;
-}
+import { pullRequestKey, recordedPullRequests, type LinePullRequest } from "./pullRequestFacts.ts";
 
 export interface LinePullRequests {
   readonly pullRequests: ReadonlyMap<string, LinePullRequest>;
@@ -106,25 +95,11 @@ export const linePullRequests = Effect.fnUntraced(function* (
     for (const id of agents)
       for (const child of children.get(id) ?? []) if (!placed.has(child.id)) agents.add(child.id);
 
-    const pullRequests = new Map<string, LinePullRequest>();
-    // Oldest first, so the last recorded state stays. Host data below replaces it.
-    const prefix = pullRequestFactPrefix(projectId, line.id);
-    for (const { id } of yield* sql<{ id: string }>`
-      SELECT command_id AS id FROM orchestration_command_receipts
-      WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"} AND status='accepted'
-      ORDER BY command_id`) {
-      const match = /^([^/]+)\/(.+)#(\d+):(\w+):\d+:(.+)$/.exec(id.slice(prefix.length));
-      if (!match) continue;
-      const found = { host: match[1]!, repository: match[2]!, number: Number(match[3]) };
-      const key = pullRequestKey(found);
-      const state =
-        match[4] !== "stage"
-          ? (pullRequests.get(key)?.state ?? null)
-          : match[5] === "merged" || match[5] === "closed"
-            ? match[5]
-            : "open";
-      pullRequests.set(key, { ...found, state });
-    }
+    const pullRequests = yield* recordedPullRequests(sql, projectId, line.id);
+    /** Host data replaces what was recorded, except that a merge is final. */
+    const take = (key: string, pullRequest: LinePullRequest) => {
+      if (pullRequests.get(key)?.state !== "merged") pullRequests.set(key, pullRequest);
+    };
 
     let complete = true;
     const here: string[] = [];
@@ -135,8 +110,7 @@ export const linePullRequests = Effect.fnUntraced(function* (
         continue;
       }
       const reported = linked.of(projectId, id);
-      for (const found of reported)
-        for (const [key, pullRequest] of found) pullRequests.set(key, pullRequest);
+      for (const found of reported) for (const [key, pullRequest] of found) take(key, pullRequest);
       if (
         !record ||
         record.state === "lost" ||
@@ -151,7 +125,7 @@ export const linePullRequests = Effect.fnUntraced(function* (
         FROM projection_thread_pull_requests WHERE thread_id IN ${sql.in(here)}`) {
         const key = pullRequestKey(row);
         if (row.source === "stack-dismissed") pullRequests.delete(key);
-        else pullRequests.set(key, row);
+        else take(key, row);
       }
     return { pullRequests, complete } satisfies LinePullRequests;
   });

@@ -31,6 +31,13 @@ export const acceptedUnder = (sql: SqlClient.SqlClient, prefix: string) =>
     Effect.map((rows) => rows.length > 0),
   );
 
+/** Whether the board turned down a command under `prefix`. */
+export const refusedUnder = (sql: SqlClient.SqlClient, prefix: string) =>
+  sql`SELECT 1 FROM orchestration_command_receipts
+    WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"} AND status='rejected' LIMIT 1`.pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
+
 export const recordFact = (
   engine: Pick<OrchestrationEngineShape, "dispatch">,
   sql: SqlClient.SqlClient,

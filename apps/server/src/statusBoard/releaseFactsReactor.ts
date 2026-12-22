@@ -53,12 +53,16 @@ import {
   acceptedUnder,
   quietly,
   recordFact,
+  refusedUnder,
   releaseFactPrefix,
   shippedFactPrefix,
 } from "./statusFact.ts";
 
 /** How long a shipped line still learns where its release was installed. */
 const INSTALL_WATCH_MS = 2 * 24 * 60 * 60_000;
+
+/** Linked machines update rarely, and asking wakes a connection to each of them. */
+const LINKED_VERSION_CHECK_MS = 10 * 60_000;
 
 /** Edits often come together. One check after the last of them is enough. */
 const SETTLE_MS = 250;
@@ -311,11 +315,13 @@ export const make = Effect.gen(function* () {
       });
     });
     yield* record(yield* installed.own);
+    // A closed line takes no more facts. After one refusal, stop asking other machines.
+    if (line.closed && (yield* refusedUnder(sql, prefix))) return;
     const waiting: string[] = [];
     for (const id of yield* installed.linkedIds)
       if (!(yield* handled(prefix + id))) waiting.push(id);
     if (!waiting.length) return;
-    if (nowMs - machinesReadAt >= RELEASE_CHECK_MS) {
+    if (nowMs - machinesReadAt >= LINKED_VERSION_CHECK_MS) {
       machinesReadAt = nowMs;
       machines = yield* installed.linked;
     }

@@ -1,4 +1,5 @@
 import {
+  CommandId,
   ProjectStatus,
   TaskId,
   type RemoteAgentRecord,
@@ -23,6 +24,7 @@ import {
   type RoutedPullRequestChange,
   type StatusProgressSink,
 } from "./linkedProgress.ts";
+import { pullRequestFactPrefix } from "./pullRequestFacts.ts";
 import { PublishedReleases, ReleaseLookupError } from "./releaseFacts.ts";
 import { lineAtTime, make, type LookedSink } from "./releaseFactsReactor.ts";
 import {
@@ -452,7 +454,7 @@ test(
 );
 
 test(
-  "says where this app's own release is installed, once per machine, also after it shipped",
+  "says where this app's own release is installed, once per machine, until the line closes",
   Effect.gen(function* () {
     const version = packageJson.version;
     const machines = [
@@ -460,16 +462,56 @@ test(
       { id: "behind", label: "Attic", version: "0.0.1" },
     ];
     yield* linkLocally(merged(7, OWN));
-    yield* shipLine({ ...done, deployVersion: version });
-    const run = yield* server({ own: version, machines, tags: [`v${version}`], contains: [7] });
+    yield* shipLine({ nextDeploy: true, deployVersion: version });
+    const run = yield* server({ own: version, machines, contains: [7] });
     yield* run.later;
     yield* run.later;
-    const said = ["Installed on Desk.", "Installed on Laptop.", CLOSED];
+    const said = ["Installed on Desk.", "Installed on Laptop."];
     expect((yield* history).toSorted()).toEqual(said);
+    // Other machines are asked every ten minutes, not with every check.
+    expect(run.machineReads()).toBe(1);
+    yield* TestClock.adjust("10 minutes");
+    yield* run.check;
+    expect(run.machineReads()).toBe(2);
+
+    run.host.tags = [`v${version}`];
+    yield* shipLine(done);
+    yield* run.later;
     expect((yield* line()).closed?.as).toBe("shipped");
     machines[1]!.version = version;
+    yield* TestClock.adjust("10 minutes");
+    yield* run.check;
+    // Refused once on the closed line. Nobody is asked again.
+    const reads = run.machineReads();
+    for (let round = 0; round < 3; round++) {
+      yield* TestClock.adjust("10 minutes");
+      yield* run.check;
+    }
+    expect(run.machineReads()).toBe(reads);
+    expect((yield* history).toSorted()).toEqual([...said, CLOSED]);
+  }),
+);
+
+test(
+  "ships on a merge the line recorded, whatever an older read still says",
+  Effect.gen(function* () {
+    // The agent settled while this was open, so its stored state is behind.
+    yield* linkLocally(link());
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "project.status.track",
+      commandId: CommandId.make(
+        `${pullRequestFactPrefix(PROJECT, "ship")}github.com/acme/app#7:stage:000001:merged`,
+      ),
+      projectId: PROJECT,
+      statusId: "ship",
+      createdAt: T0,
+      expectedRevision: null,
+      track: { kind: "fact", text: "The pull request is merged." },
+    });
+    const run = yield* server({ tags: ["9.4.0"], contains: [7] });
     yield* run.later;
-    expect((yield* history).toSorted()).toEqual(["Installed on Attic.", ...said]);
     expect((yield* line()).closed?.as).toBe("shipped");
   }),
 );
