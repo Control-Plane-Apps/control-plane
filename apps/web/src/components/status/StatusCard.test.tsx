@@ -49,6 +49,7 @@ function Fixture({
   history,
   legacy,
   send = answer,
+  paused,
 }: {
   status?: ProjectStatus;
   scope?: string;
@@ -56,11 +57,13 @@ function Fixture({
   history?: CardActions["history"];
   legacy?: CardActions["legacy"];
   send?: CardActions["answer"] | null;
+  paused?: string;
 }) {
   const { button, card } = useStatusCard(
     [status],
     {
       updating: [],
+      ...(paused ? { paused } : {}),
       ...(legacy ? { legacy } : {}),
       ...(send ? { answer: send } : {}),
       ...(history ? { history } : {}),
@@ -758,4 +761,21 @@ it("moves a sole action to the named destination and back without leaving detail
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();
   }
+});
+
+it("says once in the list why updates are paused, and drops it when they resume", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  const text = "Status updates are paused: Claude isn't signed in on Studio.";
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<Fixture scope="paused" paused={text} />);
+  });
+  await act(async () => root.root.findByProps({ "aria-label": "Status" }).props.onClick());
+  const back = root.root.findAllByProps({ className: "sc-back" })[0];
+  if (back) await act(async () => back.props.onClick());
+  const notices = () => root.root.findAll((node) => node.props.className === "sc-paused");
+  expect(notices().map((node) => node.children)).toEqual([[text]]);
+  await act(async () => root.update(<Fixture scope="paused" />));
+  expect(notices()).toEqual([]);
+  await act(async () => root.unmount());
 });

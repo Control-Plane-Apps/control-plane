@@ -3,7 +3,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollVie
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import {
-  statusModelDisabledReason,
+  statusProviderDisabledReason,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -315,7 +315,11 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                                 {reference.environment.serverConfig.providers.flatMap(
                                   (provider) => {
                                     const reason = status
-                                      ? statusModelDisabledReason(provider.driver)
+                                      ? (targets
+                                          .flatMap((t) => t.environment.serverConfig.providers)
+                                          .filter((p) => p.instanceId === provider.instanceId)
+                                          .map(statusProviderDisabledReason)
+                                          .find((found) => found !== null) ?? null)
                                       : null;
                                     return provider.models
                                       .filter((model) =>
@@ -323,7 +327,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                                           t.environment.serverConfig.providers.some(
                                             (p) =>
                                               p.enabled &&
-                                              p.supportsTextGeneration !== false &&
+                                              (status || p.supportsTextGeneration !== false) &&
                                               p.instanceId === provider.instanceId &&
                                               p.driver === provider.driver &&
                                               p.models.some((m) => m.slug === model.slug),

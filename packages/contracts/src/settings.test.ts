@@ -10,6 +10,7 @@ import {
   DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
   statusModelDisabledReason,
+  statusProviderDisabledReason,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
@@ -1079,6 +1080,31 @@ describe("ServerSettings.agentPlacement", () => {
       decodeServerSettingsPatch({ agentPlacement: { machines: { "env-mini": null } } }),
     ).toEqual({ agentPlacement: { machines: { "env-mini": null } } });
   });
+});
+
+it("says why a configured provider can't write status updates", () => {
+  const provider = {
+    driver: ProviderDriverKind.make("codex"),
+    auth: { status: "authenticated" },
+  };
+  expect(statusProviderDisabledReason(provider)).toBeNull();
+  expect(statusProviderDisabledReason({ ...provider, supportsTextGeneration: true })).toBeNull();
+  expect(
+    statusProviderDisabledReason({ ...provider, statusModelUnsupportedReason: "Custom address" }),
+  ).toBe("Custom address");
+  expect(
+    statusProviderDisabledReason({
+      ...provider,
+      auth: { status: "unauthenticated" },
+      supportsTextGeneration: false,
+    }),
+  ).toContain("Sign in");
+  expect(statusProviderDisabledReason({ ...provider, supportsTextGeneration: false })).toContain(
+    "isn't ready",
+  );
+  expect(
+    statusProviderDisabledReason({ ...provider, driver: ProviderDriverKind.make("grok") }),
+  ).toContain("tools");
 });
 
 it("limits the status tool restriction to Grok and Cursor drivers", () => {

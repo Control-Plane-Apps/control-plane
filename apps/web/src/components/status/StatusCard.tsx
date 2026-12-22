@@ -36,6 +36,8 @@ export interface CardActions {
     other: (status: ProjectStatus) => void;
   };
   updating: readonly string[];
+  /** Why nothing is being updated, in plain words. */
+  paused?: string;
   history?: (
     id: string,
     before?: number,
@@ -611,6 +613,11 @@ export function useStatusCard(
         />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>
+          {actions.paused && (
+            <li className="sc-paused" role="status">
+              {actions.paused}
+            </li>
+          )}
           {!lines.some((l) => !!l.row.nextDeploy === next) && (
             <li>{next ? "No work slated for the next deploy." : "No other work yet."}</li>
           )}

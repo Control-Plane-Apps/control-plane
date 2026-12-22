@@ -15,6 +15,8 @@ import { vi } from "vite-plus/test";
 
 import type { MuseSdkHost } from "../provider/museSdk.ts";
 import { museModelCapabilities } from "../provider/museModelCatalog.ts";
+import { expectStatusReply, statusReplies, statusReply } from "./statusReplyFixtures.ts";
+import { statusProblem } from "../orchestration/statusModelHealth.ts";
 import { makeMuseTextGeneration } from "./MuseTextGeneration.ts";
 
 const settings = Schema.decodeSync(MuseSettings)({ enabled: true });
@@ -267,6 +269,41 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
       expect(test.host.close).toHaveBeenCalledOnce();
     }),
   );
+
+  for (const [name, { text, progress }] of Object.entries(statusReplies))
+    it.effect("writes status updates with a new model: " + name, () =>
+      Effect.gen(function* () {
+        const test = fixture(finish(text));
+        const service = yield* test.make;
+        const provider = yield* service.openStatusProvider;
+        const raw = yield* statusReply(provider, { instanceId: "muse", model: "muse-next-fast" });
+        yield* expectStatusReply(raw, progress);
+        expect(test.createHost).toHaveBeenCalledWith(expect.objectContaining({ readOnly: true }));
+        expect(test.host.connection.command).toHaveBeenCalledWith(
+          "session/start",
+          expect.objectContaining({ modelId: "muse-next-fast", approvalMode: "denyUnmatched" }),
+        );
+      }),
+    );
+
+  for (const [message, problem] of [
+    ["Authentication required. Run muse login.", "signed-out"],
+    ["Usage limit reached.", "allowance"],
+    ["Internal error.", "unanswered"],
+  ])
+    it.effect("tells why a status update failed: " + problem, () =>
+      Effect.gen(function* () {
+        const test = fixture((emit) =>
+          emit("turn/completed", { terminal: "failed", error: { message } }),
+        );
+        const provider = yield* (yield* test.make).openStatusProvider;
+        const cause = yield* statusReply(provider, { instanceId: "muse", model: "muse" }).pipe(
+          Effect.sandbox,
+          Effect.flip,
+        );
+        expect(statusProblem(cause)).toBe(problem);
+      }),
+    );
 
   it.effect("reports a failed turn without trying another provider", () =>
     Effect.gen(function* () {

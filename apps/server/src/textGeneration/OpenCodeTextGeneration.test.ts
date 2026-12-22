@@ -12,6 +12,8 @@ import { beforeEach, expect } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as OpenCodeRuntime from "../provider/opencodeRuntime.ts";
 import * as OpenCodeServerOwner from "../provider/OpenCodeServerOwner.ts";
+import { expectStatusReply, statusReplies, statusReply } from "./statusReplyFixtures.ts";
+import { statusProblem } from "../orchestration/statusModelHealth.ts";
 import * as OpenCodeTextGeneration from "./OpenCodeTextGeneration.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 
@@ -503,6 +505,39 @@ it.layer(OpenCodeTextGenerationTestLayer)("OpenCodeTextGeneration", (it) => {
           subject: "Tighten OpenCode parsing",
           body: "Handle JSON text output locally.",
         });
+      }),
+    ),
+  );
+
+  for (const [name, { text, progress }] of Object.entries(statusReplies))
+    it.effect("writes status updates with a new model: " + name, () =>
+      withOpenCodeTextGeneration(DEFAULT_OPENCODE_SETTINGS, (textGeneration) =>
+        Effect.gen(function* () {
+          runtimeMock.state.promptResult = { data: { parts: [{ type: "text", text }] } };
+          const provider = yield* textGeneration.openStatusProvider!;
+          const raw = yield* statusReply(provider, {
+            instanceId: "opencode",
+            model: "someone/next-fast",
+          });
+          yield* expectStatusReply(raw, progress);
+        }),
+      ),
+    );
+
+  it.effect("tells a used-up allowance apart in a failed status update", () =>
+    withOpenCodeTextGeneration(DEFAULT_OPENCODE_SETTINGS, (textGeneration) =>
+      Effect.gen(function* () {
+        runtimeMock.state.promptResult = {
+          data: {
+            info: { error: { name: "APIError", data: { message: "429 Too Many Requests" } } },
+          },
+        };
+        const provider = yield* textGeneration.openStatusProvider!;
+        const cause = yield* statusReply(provider, {
+          instanceId: "opencode",
+          model: "someone/next-fast",
+        }).pipe(Effect.sandbox, Effect.flip);
+        expect(statusProblem(cause)).toBe("allowance");
       }),
     ),
   );

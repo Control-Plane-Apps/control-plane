@@ -1,10 +1,7 @@
 import { withAgentDeviceEnvironment } from "../../mcp/McpProviderSession.ts";
 import { AntigravitySettings, ProviderDriverKind, ProviderSetupError } from "@cp/contracts";
 import { HostProcessPlatform } from "@cp/shared/hostProcess";
-import {
-  NodeRuntimeUnavailableError,
-  nodeRuntimeUnavailableMessage,
-} from "@cp/shared/nodeRuntime";
+import { NodeRuntimeUnavailableError, nodeRuntimeUnavailableMessage } from "@cp/shared/nodeRuntime";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -132,9 +129,18 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       // folds the rest under its legacy section, as it does for Codex.
       const classifyModels = (draft: ServerProviderDraft) =>
         modelManifest.current.pipe(
-          Effect.map((manifest) =>
-            stampIdentity(ModelManifest.applyModelManifest(draft, manifest, DRIVER)),
-          ),
+          Effect.map((manifest) => ({
+            ...stampIdentity(ModelManifest.applyModelManifest(draft, manifest, DRIVER)),
+            // Signed in and answering, so only its hooks or MCP servers stand in the way.
+            ...(draft.supportsTextGeneration === false &&
+            draft.status === "ready" &&
+            draft.auth.status === "authenticated"
+              ? {
+                  statusModelUnsupportedReason:
+                    "This Antigravity profile has global hooks or MCP servers, which can't be turned off for status updates.",
+                }
+              : {}),
+          })),
         );
 
       const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (

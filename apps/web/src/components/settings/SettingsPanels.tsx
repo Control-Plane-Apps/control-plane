@@ -21,7 +21,7 @@ import {
 } from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_UNIFIED_SETTINGS,
-  statusModelDisabledReason,
+  statusProviderDisabledReason,
   type DiffLayout,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
@@ -1290,10 +1290,20 @@ export function GeneralSettingsPanel() {
   const backgroundActivityProfileOption = resolveBackgroundActivityProfileOption(settings);
   const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
+  // Unlike the titles picker, this one lists every provider and says why one can't be used.
+  const statusModelInstanceEntries = sortProviderInstanceEntries(
+    applyProviderInstanceSettings(deriveProviderInstanceEntries(serverProviders), settings),
+  );
+  const statusModelOptionsByInstance = getCustomModelOptionsByInstance(
+    settings,
+    serverProviders,
+    settings.statusModelSelection?.instanceId,
+    settings.statusModelSelection?.model,
+  );
   const getStatusModelDisabledReason = (instanceId: ProviderInstanceId, model: string) => {
-    const entry = textGenerationModelInstanceEntries.find((item) => item.instanceId === instanceId);
+    const provider = serverProviders.find((item) => item.instanceId === instanceId);
     return (
-      (entry && statusModelDisabledReason(entry.driverKind)) ??
+      (provider && statusProviderDisabledReason(provider)) ??
       textGenerationModelDisabledReason(instanceId, model)
     );
   };
@@ -1523,8 +1533,8 @@ export function GeneralSettingsPanel() {
                 activeInstanceId={statusModel?.instanceId ?? textGenInstanceId}
                 model={statusModel?.model ?? textGenModel}
                 lockedProvider={null}
-                instanceEntries={textGenerationModelInstanceEntries}
-                modelOptionsByInstance={textGenerationModelOptionsByInstance}
+                instanceEntries={statusModelInstanceEntries}
+                modelOptionsByInstance={statusModelOptionsByInstance}
                 triggerVariant="outline"
                 triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                 {...(mixedStatusModel

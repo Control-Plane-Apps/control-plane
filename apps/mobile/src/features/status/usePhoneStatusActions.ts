@@ -39,6 +39,7 @@ export function usePhoneStatusActions(
     () => new Set(supported && !live.error ? live.data?.ids : []),
     [supported, live.data, live.error],
   );
+  const paused = supported && !live.error ? live.data?.paused : undefined;
   const environmentId = project?.environmentId;
   const projectId = project?.id;
   const coordinatorThreadId = project?.assistant?.coordinatorThreadId;
@@ -88,6 +89,7 @@ export function usePhoneStatusActions(
       : {}),
     legacyHost: host?.capabilities.statusCard === true ? null : { label, online },
     updating,
+    ...(paused ? { paused } : {}),
     history: read,
     async move(status, nextDeploy) {
       const input = target(status);

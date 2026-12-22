@@ -398,7 +398,8 @@ export function affectedRows(
   ).map((row) => row.id);
 }
 
-// Coalesce while a request is active. A failed batch is retried only on new evidence.
+// Coalesce while a request is active. A failed batch joins the next one, which
+// is either new evidence or a retry.
 export function statusQueue(
   run: (
     id: ProjectId,
@@ -411,10 +412,13 @@ export function statusQueue(
     ProjectId,
     { active: boolean; pending: Evidence[]; current: readonly Evidence[]; carry: Evidence[] }
   >();
-  return (id: ProjectId, event: Evidence) => {
+  /** Without an event, tries again with whatever a failure left behind. */
+  const enqueue = (id: ProjectId, event?: Evidence) => {
     const state = queues.get(id) ?? { active: false, pending: [], current: [], carry: [] };
+    if (event) state.pending.push(event);
+    else if (!state.active) state.pending.push(...state.carry.splice(0));
+    if (!state.active && !state.pending.length) return;
     queues.set(id, state);
-    state.pending.push(event);
     const notify = () =>
       signal(id, [...new Set([...state.current, ...state.pending].flatMap((e) => e.ids))]);
     notify();
@@ -461,6 +465,13 @@ export function statusQueue(
         }),
       ),
     );
+  };
+  return {
+    enqueue: (id: ProjectId, event: Evidence) => enqueue(id, event),
+    retry: (id: ProjectId) => enqueue(id),
+    /** Evidence a failed update left behind. */
+    held: (id: ProjectId) => !!queues.get(id)?.carry.length,
+    active: (id: ProjectId) => queues.get(id)?.active === true,
   };
 }
 
@@ -719,11 +730,8 @@ function activeChange(
   return { ...base, statusKind: "in-progress", summary, update: summary };
 }
 
-export function validatedChanges(
-  rows: readonly ProjectStatus[],
-  events: readonly Evidence[],
-  proposed: readonly Proposal[],
-) {
+/** The one report per row that could still change it. Rows without one are left out. */
+export function usableEvidence(rows: readonly ProjectStatus[], events: readonly Evidence[]) {
   const latest = new Map<string, Evidence>();
   const ambiguous = new Set<string>();
   for (const event of events) {
@@ -740,7 +748,7 @@ export function validatedChanges(
       }
     }
   }
-  const result: StatusChange[] = [];
+  const usable = new Map<string, string>();
   for (const row of rows) {
     const evidence = latest.get(row.id);
     if (
@@ -752,10 +760,24 @@ export function validatedChanges(
     )
       continue;
     const body = normalizedReport(reportBody(evidence));
-    if (isExternalStatusWait(scopedReport(row, body))) continue;
+    if (isExternalStatusWait(scopedReport(row, body)) || body === row.summary) continue;
+    usable.set(row.id, body);
+  }
+  return usable;
+}
+
+export function validatedChanges(
+  rows: readonly ProjectStatus[],
+  events: readonly Evidence[],
+  proposed: readonly Proposal[],
+) {
+  const usable = usableEvidence(rows, events);
+  const result: StatusChange[] = [];
+  for (const row of rows) {
+    const body = usable.get(row.id);
+    if (body === undefined) continue;
     const proposal = proposed.find((p) => p.id === row.id);
     const activity = activityIn(row, body);
-    if (body === row.summary) continue;
     const prior = statusKindOf(row);
     const progress =
       proposal?.progress && isStatusProgress(proposal.progress) ? proposal.progress : undefined;
