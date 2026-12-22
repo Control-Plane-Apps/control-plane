@@ -33,7 +33,7 @@ const makeFixture = Effect.fnUntraced(function* (
     readonly cwd: string;
     readonly emit: (update: Update) => Effect.Effect<void>;
     readonly permission: Effect.Effect<unknown>;
-  }) => Effect.Effect<string> = ({ text }) => Effect.succeed(`reply to ${text.split("\n").at(-1)}`),
+  }) => Effect.Effect<string> = ({ text }) => Effect.succeed(`reply to ${text.split("\n").at(-3)}`),
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -133,7 +133,7 @@ const makeFixture = Effect.fnUntraced(function* (
         getConfigOptions: Effect.succeed([]),
         setMode: () => Effect.succeed({}),
         setModel: ignore,
-        prompt: () => Effect.die("The shared session must stay unused."),
+        prompt: () => Effect.die("Updates name their own session."),
         cancel: Effect.void,
         handleSessionUpdate: (handler) => Effect.sync(() => void (onUpdate = handler)),
         handleRequestPermission: (handler) => Effect.sync(() => void (onPermission = handler)),
@@ -186,7 +186,8 @@ it.layer(NodeServices.layer)("AntigravityStatusProvider", (it) => {
       expect(yield* first("three")).toBe("reply to three");
       expect(f.state.launches).toBe(1);
       expect(new Set(f.state.prompts.map((p) => p.sessionId)).size).toBe(3);
-      expect(f.state.models).toEqual(["fast", "fast", "fast"]);
+      // One per update, and one for the empty session waiting for the next.
+      expect(f.state.models).toEqual(["fast", "fast", "fast", "fast"]);
       expect(f.state.prompts[2]!.text).toContain("INSTRUCTIONS\nthree");
       expect(f.state.prompts[2]!.text).not.toContain("one");
       yield* Scope.close(f.scope, Exit.void);
@@ -242,6 +243,26 @@ it.layer(NodeServices.layer)("AntigravityStatusProvider", (it) => {
     }),
   );
 
+  it.effect("prepares the next session early, without a board, and never uses it twice", () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture();
+      const [first, second] = [yield* f.open(), yield* f.open()];
+      yield* first("one");
+      while (f.state.models.length < 2) yield* Effect.yieldNow;
+      expect(f.state.sessions).toBe(2);
+      expect(f.state.prompts.map((p) => p.sessionId)).toEqual([sessionIdOf(1)]);
+      // Both boards want the prepared session. Only one gets it.
+      yield* Effect.all([first("two"), second("three")], { concurrency: 2 });
+      const used = f.state.prompts.map((p) => p.sessionId);
+      expect(used).toContain(sessionIdOf(2));
+      expect(new Set(used).size).toBe(3);
+      // A board on another model doesn't take a session set up for this one.
+      yield* (yield* f.open("slow"))("four");
+      expect(new Set(f.state.prompts.map((p) => p.sessionId)).size).toBe(4);
+      expect(f.state.launches).toBe(1);
+    }),
+  );
+
   it.effect("refuses an unknown model or a profile with hooks before sending the board", () =>
     Effect.gen(function* () {
       const f = yield* makeFixture();
@@ -265,7 +286,7 @@ it.layer(NodeServices.layer)("AntigravityStatusProvider", (it) => {
       const abandoned = yield* Effect.forkChild(generate("one"));
       yield* Deferred.await(entered);
       yield* Fiber.interrupt(abandoned);
-      expect(f.state.cancelled).toEqual([sessionIdOf(2)]);
+      expect(f.state.cancelled).toEqual([sessionIdOf(1)]);
       // Another board may still be using the process.
       expect(f.state.live).toBe(1);
       const stuck = yield* Effect.forkChild(Effect.flip(generate("two")));

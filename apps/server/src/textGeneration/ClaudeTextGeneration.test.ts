@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { ClaudeSettings, ProviderInstanceId } from "@cp/contracts";
 import { HostProcessPlatform, isHostWindows } from "@cp/shared/hostProcess";
+import * as TestClock from "effect/testing/TestClock";
 import { createModelSelection } from "@cp/shared/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -371,6 +372,45 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
           CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
         });
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("returns the line once Claude has answered and lets the CLI end by itself", () =>
+    Effect.gen(function* () {
+      if (yield* isHostWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "early-answer-" });
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "early-answer",
+        source: `
+          import { existsSync, readFileSync, writeFileSync } from "node:fs";
+          const dir = process.env.CLAUDE_CONFIG_DIR;
+          writeFileSync(dir + "/prompt", readFileSync(0, "utf8"));
+          process.stdout.write(${encodeJson(encodeJson({ type: "result", subtype: "success", is_error: false, result: "{}" }) + "\n")});
+          const wait = setInterval(() => {
+            if (!existsSync(dir + "/release")) return;
+            clearInterval(wait);
+            writeFileSync(dir + "/ended", "");
+          }, 10);
+        `,
+      });
+      const service = yield* makeClaudeTextGeneration(
+        decodeClaudeSettings({ binaryPath, homePath: dir }),
+        { HOME: dir, PATH: process.env.PATH },
+      );
+      const provider = yield* service.openStatusProvider;
+      const session = yield* provider.open({
+        modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-test"),
+        instructions: "Return JSON.",
+        prompt: "",
+      });
+      expect(yield* session.generate("BOARD")).toBe("{}");
+      expect(yield* fs.exists(dir + "/ended")).toBe(false);
+      expect(yield* fs.readFileString(dir + "/prompt")).toMatch(/^BOARD\n\nDecide quickly/);
+      yield* fs.writeFileString(dir + "/release", "");
+      while (!(yield* fs.exists(dir + "/ended")))
+        yield* TestClock.withLive(Effect.sleep("10 millis"));
+    }).pipe(Effect.scoped),
   );
 
   it.effect("records why Claude failed without secrets, addresses or supplied text", () =>
