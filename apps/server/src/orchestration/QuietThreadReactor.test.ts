@@ -689,7 +689,7 @@ it.effect("retries failed cleanup without blocking others, then recovers a lost 
     const cleanup = yield* Effect.forkChild(cleanQuietStorage(sql, store));
     yield* TestClock.adjust("5 minutes");
     expect(yield* packedRows(sql)).toEqual([
-      { thread: "c", full: 23, packed: 12 },
+      { thread: "c", full: 21, packed: 14 },
       { thread: "d", full: 0, packed: 5 },
     ]);
     expect(warnings).toHaveLength(1);
@@ -741,7 +741,7 @@ for (const progress of ["finished", "partial"] as const)
       const cleanup = yield* Effect.forkChild(cleanQuietStorage(sql, store));
       yield* TestClock.adjust("30 seconds");
       yield* Fiber.interrupt(cleanup);
-      expect((yield* packedRows(sql))[0]?.packed).toBe(progress === "partial" ? 8 : 18);
+      expect((yield* packedRows(sql))[0]?.packed).toBe(progress === "partial" ? 10 : 18);
       yield* sql`DROP TRIGGER IF EXISTS fail_cleanup`;
       // The database returns to full copies while the sidecar keeps its cursor.
       yield* sql`DELETE FROM orchestration_events`;
@@ -847,6 +847,30 @@ it.effect("leaves a moving Project untouched until its move ends without delayin
     Effect.scoped,
     Effect.provide(SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer))),
   ),
+);
+
+it.effect("stops at a fence that appears during cleanup and resumes after it", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const { store } = yield* sidecar;
+    yield* coordinatorRow(sql, "a", "moving");
+    yield* coordinatorRow(sql, "b", "settled");
+    yield* legacyRows(sql, "a", 1, 12);
+    yield* legacyRows(sql, "b", 1, 6);
+    const cleanup = yield* Effect.forkChild(cleanQuietStorage(sql, store));
+    // Cleanup pauses for 10 ms after each page of two rows.
+    yield* TestClock.adjust("15 millis");
+    yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES ('moving','move')`;
+    yield* TestClock.adjust("5 minutes");
+    expect(yield* packedRows(sql)).toEqual([
+      { thread: "a", full: 8, packed: 4 },
+      { thread: "b", full: 0, packed: 6 },
+    ]);
+    yield* sql`DELETE FROM project_move_fences`;
+    yield* TestClock.adjust("90 seconds");
+    yield* Fiber.join(cleanup);
+    expect((yield* packedRows(sql))[0]).toEqual({ thread: "a", full: 0, packed: 12 });
+  }).pipe(Effect.scoped, Effect.provide(memoryDatabase)),
 );
 
 it.live("finishes shrinking the file after an interrupted attempt", () =>

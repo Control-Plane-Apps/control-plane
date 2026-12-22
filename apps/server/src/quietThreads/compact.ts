@@ -5,7 +5,9 @@ import { minPackedBytes, packQuietPayload } from "./codec.ts";
 
 export class QuietCleanupDeferred extends Data.TaggedError("QuietCleanupDeferred")<{}> {}
 
-export const packPageSize = 4;
+// Rows examined per page, and full copies rewritten per transaction.
+export const packPageSize = 32;
+const packBatchSize = 2;
 
 function pack(text: string) {
   const original: object = JSON.parse(text);
@@ -36,50 +38,53 @@ export const cleanupUndone = Effect.fn("cleanupUndone")(function* (
   return false;
 });
 
-// Pack one page of old full copies, newest first. The write lock comes before
-// the fence check, so a Project move can never start between it and the rewrite.
+// Pack one page of old full copies, newest first. Only rows that need packing
+// are loaded, so passing over finished history stays cheap.
 export const packQuietPage = Effect.fn("packQuietPage")(function* (
   sql: SqlClient.SqlClient,
   thread: string,
   through: number,
   before: number,
 ) {
-  const { rows, changed, damaged } = yield* sql.withTransaction(
+  const rows = yield* sql<{ sequence: number; state: "damaged" | "full" | null }>`
+    SELECT sequence, CASE WHEN octet_length(payload_json)<${minPackedBytes} THEN NULL
+      WHEN NOT json_valid(payload_json) THEN 'damaged'
+      WHEN json_type(payload_json,'$.quietThread')='object' THEN 'full' END AS state
+    FROM orchestration_events
+    WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
+      AND sequence>${through} AND sequence<${before}
+    ORDER BY sequence DESC LIMIT ${packPageSize}`;
+  const full = rows.filter((row) => row.state === "full").map((row) => row.sequence);
+  for (let i = 0; i < full.length; i += packBatchSize) {
+    yield* packRows(sql, thread, full.slice(i, i + packBatchSize));
+    yield* Effect.sleep("10 millis");
+  }
+  // Leave a damaged row exactly as it is.
+  const damaged = rows.filter((row) => row.state === "damaged").map((row) => row.sequence);
+  if (damaged.length) yield* Effect.logWarning("Quiet cleanup skipped damaged events", damaged);
+  return rows;
+});
+
+// The write lock comes before the fence check, so a Project move can never
+// start between it and the rewrite.
+const packRows = (sql: SqlClient.SqlClient, thread: string, sequences: readonly number[]) =>
+  sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`UPDATE project_move_fences SET move_id=move_id WHERE 0`;
       const [fenced] = yield* sql`SELECT 1 FROM project_move_fences WHERE project_id=
         (SELECT project_id FROM projection_threads WHERE thread_id=${thread})`;
       if (fenced) return yield* new QuietCleanupDeferred();
-      const rows = yield* sql<{ sequence: number; payload: string | null }>`
-        SELECT sequence,CASE WHEN octet_length(payload_json)>=${minPackedBytes} THEN payload_json END AS payload
-        FROM orchestration_events
-        WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
-          AND sequence>${through} AND sequence<${before}
-        ORDER BY sequence DESC LIMIT ${packPageSize}`;
-      let changed = false;
-      const damaged: number[] = [];
-      for (const { sequence, payload } of rows) {
-        if (!payload) continue;
-        let packed: string | undefined;
-        try {
-          packed = pack(payload);
-        } catch {
-          // Leave a damaged row exactly as it is.
-          damaged.push(sequence);
-        }
-        if (!packed) continue;
-        changed = true;
-        yield* sql`UPDATE orchestration_events SET payload_json=${packed} WHERE sequence=${sequence}`;
+      for (const { sequence, payload } of yield* sql<{ sequence: number; payload: string }>`
+        SELECT sequence,payload_json AS payload FROM orchestration_events
+        WHERE sequence IN ${sql.in(sequences)}`) {
+        const packed = pack(payload);
+        if (packed)
+          yield* sql`UPDATE orchestration_events SET payload_json=${packed} WHERE sequence=${sequence}`;
       }
-      return { rows, changed, damaged };
     }),
   );
-  if (damaged.length) yield* Effect.logWarning("Quiet cleanup skipped damaged events", damaged);
-  if (changed) yield* Effect.sleep("10 millis");
-  return rows;
-});
 
-// Return freed pages in 1 MB steps. The freelist is durable, so this resumes
+// Return freed pages in 256 KB steps. The freelist is durable, so this resumes
 // after a restart. Retention sweeps keep returning pages if progress stops here.
 export const reclaimQuietPages = Effect.fn("reclaimQuietPages")(function* (
   sql: SqlClient.SqlClient,
@@ -91,7 +96,7 @@ export const reclaimQuietPages = Effect.fn("reclaimQuietPages")(function* (
   );
   let pages = yield* free;
   for (let stalled = 0; pages > 0 && stalled < 10;) {
-    yield* sql`PRAGMA incremental_vacuum(256)`;
+    yield* sql`PRAGMA incremental_vacuum(64)`;
     const remaining = yield* free;
     stalled = remaining < pages ? 0 : stalled + 1;
     pages = remaining;
