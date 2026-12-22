@@ -316,45 +316,83 @@ function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: Statu
   );
 }
 
-// The message that started this turn may have waited behind newer edits, or be
-// a replay. Its text must not overwrite a row changed since it arrived, except
-// by this turn's own writes. A coordinator that has read the newer row passes
-// its revision instead, which the decider compares.
-const rowChangedSinceMessage = Effect.fnUntraced(function* (
+const finishes = (change: StatusSetCommand["change"]) =>
+  change.kind === "remove" || change.statusKind === "done" || change.state === "done";
+
+/**
+ * Why a routine line cannot be saved in this turn, or undefined. The message
+ * that started the turn may have waited behind newer edits, or be a replay, so
+ * its text must not overwrite a row changed since it arrived, except by this
+ * turn's own writes. A coordinator that has read the newer row passes its
+ * revision instead, which the decider compares.
+ */
+const refusesRoutineWrite = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
-  { actorThreadId, projectId, change }: StatusSetCommand,
+  { actorThreadId, projectId, change, expectedRevision }: StatusSetCommand,
 ) {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
-  if (!board?.statuses?.some((s) => s.id === change.id)) return false;
+  const row = board?.statuses?.find((s) => s.id === change.id);
+  if (row?.userDoneFrom)
+    return "The user marked this row done. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
-  // Without a known message or start, any existing row counts as newer.
-  const changed = yield* sql`WITH start AS (
-      SELECT sequence, json_extract(payload_json,'$.messageId') AS message
-      FROM orchestration_events
-      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
-        AND event_type='thread.turn-start-requested'
-        AND (${turn} IS NULL OR json_extract(payload_json,'$.messageId')=(
-          SELECT pending_message_id FROM projection_turns
-          WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
-      ORDER BY sequence DESC LIMIT 1
-    ), message AS (
-      SELECT min(sequence) AS sequence FROM orchestration_events
-      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
-        AND event_type='thread.message-sent'
-        AND json_extract(payload_json,'$.messageId')=(SELECT message FROM start)
-    )
-    SELECT 1 FROM orchestration_events revision
-    WHERE revision.aggregate_kind='project' AND revision.stream_id=${projectId}
-      AND revision.event_type='project.status-updated'
-      AND json_extract(revision.payload_json,'$.statusId')=${change.id}
-      AND revision.sequence > coalesce((SELECT sequence FROM message), 0)
-      AND revision.command_id NOT GLOB 'status-model:*'
-      AND NOT (revision.sequence > coalesce((SELECT sequence FROM start), revision.sequence)
-        AND revision.command_id GLOB 'mcp-status:*'
-        AND json_extract(revision.payload_json,'$.update.actor') IS NOT 'assistant')
-    LIMIT 1`;
-  return changed.length > 0;
+  const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
+    SELECT start.sequence,
+      (SELECT min(sequence) FROM orchestration_events
+        WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND json_extract(payload_json,'$.messageId')=
+            json_extract(start.payload_json,'$.messageId')) AS message,
+      EXISTS (SELECT 1 FROM orchestration_events stop
+        WHERE stop.aggregate_kind='thread' AND stop.stream_id=${actorThreadId}
+          AND stop.sequence > start.sequence AND stop.event_type IN
+            ('thread.session-stop-requested','thread.turn-interrupt-requested')) AS stopped
+    FROM orchestration_events start
+    WHERE start.aggregate_kind='thread' AND start.stream_id=${actorThreadId}
+      AND start.event_type='thread.turn-start-requested'
+      AND (${turn} IS NULL OR json_extract(start.payload_json,'$.messageId')=(
+        SELECT pending_message_id FROM projection_turns
+        WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
+    ORDER BY start.sequence DESC LIMIT 1`;
+  if (start?.stopped)
+    return "This turn was stopped, so it can no longer change the board." as const;
+  // Without a known message or start, every earlier change counts as newer.
+  const changes = yield* sql<{ dismissed: number }>`
+    SELECT json_extract(payload_json,'$.status.dismissedAt') IS NOT NULL AS dismissed
+    FROM orchestration_events
+    WHERE aggregate_kind='project' AND stream_id=${projectId}
+      AND event_type='project.status-updated'
+      AND json_extract(payload_json,'$.statusId')=${change.id}
+      AND sequence > ${start?.message ?? 0}
+      AND command_id NOT GLOB 'status-model:*'
+      AND NOT (sequence > ${start?.sequence ?? Number.MAX_SAFE_INTEGER}
+        AND json_extract(metadata_json,'$.statusAuthor') IS ${actorThreadId})`;
+  if (changes.length && !row)
+    return "This row was removed after the message that started this turn arrived. Use a new id if the work still needs a row." as const;
+  if (changes.length && expectedRevision === undefined)
+    return "This row changed after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  // Checking a row off keeps its revision, so a matching one cannot show it.
+  if (row?.dismissedAt && !finishes(change) && changes.some((c) => c.dismissed))
+    return "This row was checked off after the message that started this turn arrived. Leave it hidden unless the user asks for it." as const;
+  // An agent's result is not proof its assigned work was accepted.
+  if (
+    row?.agents?.length &&
+    finishes(change) &&
+    (change.kind === "remove" || row.state !== "done")
+  ) {
+    const open = yield* Effect.forEach(
+      row.agents,
+      (agent) => sql<{ open: number }>`
+        SELECT q.receipt_state!='verified' AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r
+          WHERE r.request_id=q.request_id AND r.scope_version=q.scope_version
+            AND r.revision=q.receipt_revision AND r.state='not-needed') AS open
+        FROM manager_phases q WHERE q.project_id=${projectId} AND q.receipt_state IS NOT NULL
+          AND (q.manager_id=${agent} OR q.next_worker_id=${agent})
+        ORDER BY q.rowid DESC LIMIT 1`,
+    );
+    if (open.some(([phase]) => phase?.open))
+      return "An agent linked to this row has an assignment that is not verified. Record it as verified or not-needed with cp_agent_receipt first, or unlink the agent if this row is other work." as const;
+  }
+  return undefined;
 });
 
 /**
@@ -374,10 +412,8 @@ export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
     ),
   );
   if (verified === true || !isRoutineCoordinatorWrite(model, command)) return verified;
-  const current =
-    command.expectedRevision !== undefined || !(yield* rowChangedSinceMessage(sql, model, command));
-  if (!current)
-    return "This row changed after the message that started this turn arrived. Read it with cp_status_list. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  const refused = yield* refusesRoutineWrite(sql, model, command);
+  if (refused) return refused;
   // A verified result also renews its assignment on the new revision. Without
   // one the line is still saved.
   return Effect.isEffect(verified)

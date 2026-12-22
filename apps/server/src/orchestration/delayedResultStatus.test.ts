@@ -39,6 +39,7 @@ import {
   type ProviderSession,
   MessageId,
   ProjectId,
+  type ProjectStatus,
   ProviderInstanceId,
   ThreadId,
   TaskId,
@@ -2023,6 +2024,171 @@ describe("Status writes in turns the server starts", () => {
       });
       yield* f.beginTurn(COORDINATOR, T("replay"));
       assert.include(String(yield* Effect.flip(f.set("plan"))), "changed after the message");
+    }),
+  );
+
+  /** A running turn an agent's result started, after `before` ran. */
+  const makeResultTurn = <E, R>(before: (f: Turns) => Effect.Effect<unknown, E, R>) =>
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* before(f);
+      yield* f.startTurn(COORDINATOR, pushIdOf(REPORTER, M("report")), PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      const row = f.sql<{ row: string }>`
+        SELECT json_extract(assistant_json,'$.statuses[0]') AS row
+        FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+        Effect.map((rows) => JSON.parse(rows[0]!.row) as ProjectStatus),
+      );
+      const finish = (id: string, kind: "done" | "remove") =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("finish")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change:
+            kind === "remove"
+              ? { kind, id }
+              : { kind: "upsert", id, statusKind: "done", state: "done" },
+          createdAt: NOW,
+        });
+      const refusedWith = (write: ReturnType<typeof finish>, reason: string) =>
+        Effect.gen(function* () {
+          assert.include(String(yield* Effect.flip(write)), reason);
+        });
+      return { ...f, row, finish, refusedWith };
+    });
+
+  test(
+    "finishes a row only once its agent's newest assignment is verified or not needed",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan", { agents: [REPORTER] }));
+      const phase = (id: string, state: string, stopped: string | null = null) =>
+        f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+          assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+          stopped,accepted,receipt_state,receipt_revision,scope_version)
+          VALUES (${id},${PROJECT},${REPORTER},${COORDINATOR},${id},${id},${id},${id},'x','[]',1,
+          ${stopped},1,${state},1,1)`;
+      const open = "assignment that is not verified";
+      for (const [id, state, stopped] of [
+        ["accepted", "accepted", null],
+        ["stopped", "working", "Stopped by the user"],
+      ] as const) {
+        yield* phase(id, state, stopped);
+        yield* f.refusedWith(f.finish("plan", "done"), open);
+        yield* f.refusedWith(f.finish("plan", "remove"), open);
+        // Progress is still worth recording while the assignment is open.
+        yield* f.set("plan", { agents: [REPORTER] });
+      }
+      yield* f.sql`INSERT INTO manager_phase_receipts(request_id,scope_version,revision,state,evidence,reporter_id,recorded_at)
+        VALUES ('stopped',1,1,'not-needed','Cancelled',${COORDINATOR},${NOW})
+        ON CONFLICT DO UPDATE SET state='not-needed'`;
+      yield* f.finish("plan", "done");
+      yield* phase("next", "verified");
+      yield* f.finish("plan", "remove");
+    }),
+  );
+
+  test(
+    "leaves a row the user marked done as it is",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) =>
+        Effect.gen(function* () {
+          yield* turn.dispatch({
+            type: "project.status.set",
+            commandId: CommandId.make("ask-user"),
+            projectId: PROJECT,
+            actorThreadId: COORDINATOR,
+            change: {
+              kind: "upsert",
+              id: "plan",
+              title: "Plan",
+              summary: "Needs a sign in",
+              statusKind: "your-move",
+              state: "needs-you",
+              action: "Sign in",
+            },
+            createdAt: NOW,
+          });
+          yield* turn.dispatch({
+            type: "project.status.action",
+            commandId: CommandId.make("user-done"),
+            projectId: PROJECT,
+            coordinatorThreadId: COORDINATOR,
+            statusId: "plan",
+            version: NOW,
+            action: "done",
+            taskId: TaskId.make("plan-task"),
+            createdAt: NOW,
+          });
+        }),
+      );
+      const before = yield* f.row;
+      assert.strictEqual(before.userDoneFrom, NOW);
+      yield* f.refusedWith(f.set("plan"), "The user marked this row done");
+      yield* f.refusedWith(f.set("plan", {}, false, before.updatedAt), "user marked this row done");
+      yield* f.refusedWith(f.finish("plan", "remove"), "The user marked this row done");
+      assert.deepStrictEqual(yield* f.row, before);
+    }),
+  );
+
+  test(
+    "keeps edits, removals and check-offs made by others while the message waited",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) =>
+        turn.set("plan").pipe(Effect.andThen(turn.set("gone"))),
+      );
+      const other = (commandId: string, metadata: string) =>
+        f.sql`UPDATE orchestration_events SET metadata_json=${metadata}
+          WHERE command_id=${commandId}`;
+      // The Assistant's edit carries no text, so only its author tells it apart.
+      yield* f.finish("plan", "done");
+      const [edit] = yield* f.sql<{ id: string; author: string }>`
+        SELECT command_id AS id, json_extract(metadata_json,'$.statusAuthor') AS author
+        FROM orchestration_events
+        WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
+      assert.strictEqual(edit!.author, COORDINATOR);
+      yield* f.set("plan");
+      yield* f.finish("plan", "done");
+      yield* other(edit!.id, '{"statusAuthor":"assistant-thread"}');
+      yield* f.refusedWith(f.set("plan"), "changed after the message");
+      const { updatedAt } = yield* f.row;
+      yield* f.dispatch({
+        type: "project.status.dismiss",
+        commandId: CommandId.make("check-off"),
+        projectId: PROJECT,
+        statusId: "plan",
+        updatedAt,
+        dismissed: true,
+        createdAt: NOW,
+      });
+      assert.strictEqual((yield* f.row).updatedAt, updatedAt);
+      yield* f.refusedWith(f.set("plan", {}, false, updatedAt), "was checked off");
+
+      yield* f.finish("gone", "remove");
+      yield* f.set("gone");
+      yield* f.finish("gone", "remove");
+      const [removal] = yield* f.sql<{ id: string }>`SELECT command_id AS id
+        FROM orchestration_events
+        WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
+      yield* other(removal!.id, "{}");
+      yield* f.refusedWith(f.set("gone"), "was removed after the message");
+    }),
+  );
+
+  test(
+    "stops writing once the turn is interrupted",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan"));
+      yield* f.set("plan");
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("interrupt"),
+        threadId: COORDINATOR,
+        turnId: TURN,
+        createdAt: NOW,
+      });
+      yield* f.refusedWith(f.set("plan"), "This turn was stopped");
     }),
   );
 });

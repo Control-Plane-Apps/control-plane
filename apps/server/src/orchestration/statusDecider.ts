@@ -568,6 +568,9 @@ function statusEvent(
       aggregateId: command.projectId,
       occurredAt: command.createdAt,
       commandId: command.commandId,
+      ...(command.type === "project.status.set" && command.actorThreadId && !command.remoteActor
+        ? { metadata: { statusAuthor: command.actorThreadId } }
+        : {}),
     }),
     (base): PlannedOrchestrationEvent => ({
       ...base,
