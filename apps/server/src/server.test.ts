@@ -66,6 +66,7 @@ import * as Config from "effect/Config";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
@@ -416,8 +417,22 @@ const browserOtlpTracingLayer = Layer.mergeAll(
   Layer.succeed(HttpClient.TracerDisabledWhen, () => true),
 );
 
-const makeAuthTestLayer = () =>
+const makeAuthTestLayer = (pairingSubject?: string) =>
   EnvironmentAuth.layer.pipe(
+    Layer.flatMap((context) => {
+      if (!pairingSubject) return Layer.succeedContext(context);
+      const auth = Context.get(context, EnvironmentAuth.EnvironmentAuth);
+      return Layer.succeedContext(
+        Context.add(context, EnvironmentAuth.EnvironmentAuth, {
+          ...auth,
+          issuePairingCredential: (input) =>
+            auth.createPairingLink({
+              ...(input?.scopes ? { scopes: input.scopes } : {}),
+              subject: pairingSubject,
+            }),
+        }),
+      );
+    }),
     Layer.provideMerge(SqlitePersistenceMemory),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(
@@ -1221,15 +1236,6 @@ const buildAppUnderTest = (options?: {
           ...options?.layers?.cloudCliTokenManager,
         }),
       ),
-      Layer.updateService(EnvironmentAuth.EnvironmentAuth, (auth) => {
-        const subject = options?.pairingSubject;
-        if (!subject) return auth;
-        return {
-          ...auth,
-          issuePairingCredential: (input) =>
-            auth.createPairingLink({ ...(input?.scopes ? { scopes: input.scopes } : {}), subject }),
-        };
-      }),
       Layer.updateService(PairingGrantStore.PairingGrantStore, (grants) => {
         const subscribed = options?.onPairingChangesSubscribed;
         if (!subscribed) return grants;
@@ -1248,7 +1254,7 @@ const buildAppUnderTest = (options?: {
           ),
         };
       }),
-      Layer.provideMerge(makeAuthTestLayer()),
+      Layer.provideMerge(makeAuthTestLayer(options?.pairingSubject)),
       Layer.provideMerge(ServerSecretStore.layer),
       Layer.provide(workspaceAndProjectServicesLayer),
       Layer.provideMerge(FetchHttpClient.layer),
