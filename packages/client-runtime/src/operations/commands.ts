@@ -18,7 +18,7 @@ import type { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   type EnvironmentRpcFailure,
   type EnvironmentRpcSuccess,
-  type EnvironmentRpcUnavailableError,
+  EnvironmentRpcUnavailableError,
   isRpcClientError,
   RECONNECT_REQUEST_GRACE_MS,
   request,
@@ -234,6 +234,7 @@ export const updateTask = taskCommand("task.update");
 export const deleteTask = taskCommand("task.delete");
 
 const isDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+const isUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
 const sendProposalAnswer = taskCommand("task.proposal.respond");
 
 /**
@@ -241,17 +242,23 @@ const sendProposalAnswer = taskCommand("task.proposal.respond");
  * as done: its response can be lost with the connection, and a second tap is
  * refused by the server because the proposal no longer waits. So a refused or
  * unconfirmed answer is checked against the server's own task list, which works
- * whatever the server's version.
+ * whatever the server's version. When that list cannot be read either, the
+ * failure says the answer may have gone through.
  */
 export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTaskProposal")(
   function* (input: RespondToTaskProposalInput) {
     // Every send shares one command id, so the server applies it at most once.
     const command = { ...input, ...(yield* timestampedCommandMetadata(input)) };
+    const unknown = new OrchestrationDispatchCommandError({
+      message: "This could not be confirmed, so it may have gone through. It is safe to try again.",
+    });
     const answer = (resend: boolean): CommandEffect =>
       sendProposalAnswer(command).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const error = Cause.squash(cause);
+            // The first send may have landed even when the second cannot go out.
+            if (!resend && isUnavailableError(error)) return yield* unknown;
             // A session that closes mid-request fails it or interrupts it.
             const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
             if (!unconfirmed && !isDispatchCommandError(error)) {
@@ -275,13 +282,10 @@ export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTas
                     "This suggestion was already added to your tasks. Delete the task if you don't want it.",
                 });
               }
-              if (unconfirmed && resend) return yield* answer(false);
+              if (!unconfirmed) return yield* Effect.failCause(cause);
+              if (resend) return yield* answer(false);
             }
-            if (!unconfirmed) return yield* Effect.failCause(cause);
-            return yield* new OrchestrationDispatchCommandError({
-              message:
-                "The connection dropped before this was confirmed, so it may have gone through. It is safe to try again.",
-            });
+            return yield* unknown;
           }),
         ),
       );

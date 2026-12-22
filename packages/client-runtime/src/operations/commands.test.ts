@@ -260,6 +260,8 @@ const makeProposalServer = Effect.fn("TestProposalServer.make")(function* (
     readonly reconnects?: boolean;
     /** The first task list read still lands on the closed session. */
     readonly closedSessionLingers?: boolean;
+    /** The task list never arrives, or the connection goes away right after it. */
+    readonly taskList?: "unreadable" | "then-disconnects";
   } = {},
 ) {
   const proposal: Task = {
@@ -331,10 +333,14 @@ const makeProposalServer = Effect.fn("TestProposalServer.make")(function* (
       if (options.closedSessionLingers === true && snapshots === 1) {
         return Stream.fromEffect(Effect.interrupt);
       }
-      return Stream.make({
+      if (options.taskList === "unreadable") return Stream.never;
+      const list = Stream.make({
         kind: "snapshot",
         snapshot: { snapshotSequence: 7, tasks: [...tasks.values()] },
       });
+      return options.taskList === "then-disconnects"
+        ? list.pipe(Stream.ensuring(SubscriptionRef.set(supervisor.session, Option.none())))
+        : list;
     },
   } as unknown as WsRpcProtocolClient;
   const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
@@ -454,7 +460,31 @@ describe("answering a proposed task", () => {
       const fiber = yield* server.tap(true).pipe(Effect.flip, Effect.forkChild);
       yield* advance("10 seconds");
       const error = yield* Fiber.join(fiber);
-      expect(error.message).toMatch(/connection dropped.*safe to try again/i);
+      expect(error.message).toMatch(/could not be confirmed.*safe to try again/);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("does not show a refusal it could not check as a failed add", () =>
+    Effect.gen(function* () {
+      const server = yield* makeProposalServer({ taskList: "unreadable" });
+      yield* server.tap(true);
+      const fiber = yield* server.tap(true).pipe(Effect.flip, Effect.forkChild);
+      yield* advance("10 seconds");
+      const error = yield* Fiber.join(fiber);
+      expect(error.message).toMatch(/could not be confirmed.*safe to try again/);
+      expect(server.received).toEqual(["tap-1", "tap-2"]);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("says an answer may have landed when it cannot be sent again", () =>
+    Effect.gen(function* () {
+      const server = yield* makeProposalServer({
+        network: ["lose-request"],
+        taskList: "then-disconnects",
+      });
+      const error = yield* server.tap(true).pipe(Effect.flip);
+      expect(error.message).toMatch(/could not be confirmed.*safe to try again/);
+      expect(server.snapshots()).toBe(1);
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 

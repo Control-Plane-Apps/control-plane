@@ -64,6 +64,8 @@ export function ControlPill(props: {
   readonly activateOnPressIn?: boolean;
   readonly variant?: "circle" | "pill" | "primary" | "danger";
   readonly disabled?: boolean;
+  /** Announced as busy; the label says what is under way. */
+  readonly busy?: boolean;
   readonly className?: string;
 }) {
   const variant = props.variant ?? "circle";
@@ -166,7 +168,7 @@ export function ControlPill(props: {
     <Pressable
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityRole="button"
-      accessibilityState={{ disabled: Boolean(props.disabled) }}
+      accessibilityState={{ disabled: Boolean(props.disabled), busy: Boolean(props.busy) }}
       hitSlop={isCircle ? undefined : 3}
       onPress={props.activateOnPressIn ? handlePress : props.onPress}
       onPressIn={props.activateOnPressIn ? handlePressIn : undefined}
