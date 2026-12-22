@@ -137,6 +137,18 @@ const supersede = (current: RemoteAgentRecord, seen: RemoteAgentRecord): RemoteA
   ),
 });
 
+/**
+ * Queues the message that wakes a settled agent ahead of whatever waited through
+ * the settle, such as a result that may not reopen it. Only an attempt that may
+ * have arrived stays in front.
+ */
+const enqueueWaking = (record: RemoteAgentRecord, item: QueuedSend) => {
+  const at = record.queuedSends.findIndex(
+    (send) => send.baselineTurnId === undefined && send.wakes !== item.wakes,
+  );
+  return at < 0 ? [...record.queuedSends, item] : record.queuedSends.toSpliced(at, 0, item);
+};
+
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
     ...(error.code === CREATE_REFUSED
@@ -2794,9 +2806,10 @@ const make = Effect.gen(function* () {
               return current;
             // A failed registry write may have committed the queue entry.
             onDispatch();
+            const enqueue = wakes ? enqueueWaking : enqueueDecision;
             return {
               ...current,
-              queuedSends: enqueueDecision(wakes ? supersede(current, latest) : current, {
+              queuedSends: enqueue(wakes ? supersede(current, latest) : current, {
                 ...(userDecision ? { decision: userDecision } : {}),
                 ...managed,
                 ...waking,
@@ -2924,6 +2937,11 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       const prefix = REMOTE_SEND_PREFIX + current.threadId + ":instruction-";
       const instruction = next.messageId.startsWith(prefix);
+      // Whether the owner wrote again after this settle or crash.
+      const woken = (down: string | null | undefined) =>
+        down != null && current.queuedSends.some((send) => send.wakes === down);
+      const settledAt =
+        "settledAt" in view && typeof view.settledAt === "string" ? view.settledAt : null;
       const recheck = Effect.gen(function* () {
         if (
           !isActivePlacement(current) ||
@@ -2937,7 +2955,7 @@ const make = Effect.gen(function* () {
           .shell(current.machineId, { fresh: true })
           .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
         const live = livePlacement(fresh, current);
-        if (!live || live.settledAt)
+        if (!live || (live.settledAt !== null && !woken(live.settledAt)))
           return yield* new RemoteAgentError({
             detail: "The linked agent was closed or settled. Nothing was sent.",
           });
@@ -2965,17 +2983,15 @@ const make = Effect.gen(function* () {
       // message sent after that wakes the agent.
       if (!isQueuedResult(current, next)) {
         if (sessionHalt(view)) return;
-        const settledAt = "settledAt" in view ? view.settledAt : null;
-        if (settledAt != null && next.wakes !== settledAt) return;
-        const crashed = settledAt == null ? crashedTurn(view) : null;
-        if (crashed && !current.queuedSends.some((send) => send.wakes === crashed)) return;
+        const down = settledAt ?? crashedTurn(view);
+        if (down != null && !woken(down)) return;
       }
       if (next.decision || instruction) {
         if (
           (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||
           current.creatorThreadId !== next.replyTo ||
-          (view.session?.status === "stopped" && !isAsleep(view)) ||
-          ("settledAt" in view && view.settledAt != null)
+          (settledAt === null && view.session?.status === "stopped" && !isAsleep(view)) ||
+          (settledAt !== null && !woken(settledAt))
         )
           return;
         const attempted = next.baselineTurnId !== undefined && !next.decisionPrepared;

@@ -1146,7 +1146,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       if (record.manager && nextResult(record)) {
         if (!thread) continue;
-        if (thread.settledAt !== null && !record.inFlight) {
+        // Its owner's newer message reopens it, and the result then follows.
+        const reopens = record.queuedSends.some((send) => send.wakes === thread.settledAt);
+        if (thread.settledAt !== null && !record.inFlight && !reopens) {
           yield* reconcileSettledResult(record);
           continue;
         }

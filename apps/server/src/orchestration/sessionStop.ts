@@ -48,7 +48,8 @@ export const sessionStopReason = (sql: SqlClient.SqlClient, session: "sessions" 
           AND event_type='thread.turn-start-requested') plain) started) END`;
 };
 
-type SessionView = Pick<OrchestrationThreadShell, "session" | "sessionStop" | "latestTurn">;
+type SessionView = Pick<OrchestrationThreadShell, "session" | "sessionStop" | "latestTurn"> &
+  Partial<Pick<OrchestrationThreadShell, "settledAt">>;
 
 /** The session was put to sleep while idle. Its next message starts it again. */
 export const isAsleep = (thread: Pick<SessionView, "session" | "sessionStop">) =>
@@ -65,10 +66,12 @@ const cutOff = (thread: SessionView) =>
 /**
  * What keeps an agent from starting new work: a Stop, or a session that is down
  * for an unknown reason because its machine predates `sessionStop`. Only the
- * recorded request proves a Stop, never the turn's state.
+ * recorded request proves a Stop, never the turn's state. Settling takes the
+ * session down itself, so a settled agent's reason is never unknown.
  */
 export const sessionHalt = (thread: SessionView): "stopped" | "unknown" | null => {
   if (thread.sessionStop) return thread.sessionStop === "requested" ? "stopped" : null;
+  if (thread.settledAt != null) return null;
   return thread.session?.status === "stopped" || cutOff(thread) ? "unknown" : null;
 };
 

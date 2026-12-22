@@ -2524,6 +2524,22 @@ it.effect("a result does not start between a manager's Stop and its session goin
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+it.effect("a new message wakes a settled agent whose turn history is gone", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.startTurn(f.manager, MessageId.make("earlier"));
+    yield* f.finishTurn(f.manager, TurnId.make("earlier"), "Done");
+    yield* enterState(f, f.manager, "settled");
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM orchestration_events
+      WHERE stream_id=${f.manager} AND event_type='thread.turn-start-requested'`;
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("assign"));
+    yield* f.send(COORDINATOR, f.manager, "Next task");
+    assert.lengthOf(yield* f.pending(f.manager), 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 it.effect("a result queued for a busy manager waits when the user then stops it", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
@@ -2828,7 +2844,14 @@ for (const manager of [true, false])
     );
   }
 
-for (const state of ["settled", "stopped"] as const) {
+for (const state of [
+  "settled",
+  "settled for an unknown reason",
+  "settled before the home closed its request",
+  "stopped",
+] as const) {
+  const settled = state !== "stopped";
+  const closing = state.includes("closed");
   const peer = makeFakePeer({ agentTurns: true, projectPeerMessageLimits: true });
   const services = RemoteAgentsLive.pipe(
     Layer.provideMerge(
@@ -2869,11 +2892,22 @@ for (const state of ["settled", "stopped"] as const) {
           firstMessageAccepted: true,
           firstMessageId: "initial",
           queuedSends: [waiting],
+          ...(closing
+            ? {
+                inFlight: {
+                  messageId: "cp-remote-send:linked-agent:earlier",
+                  replyTo: COORDINATOR,
+                  sentAt: TEST_NOW,
+                  baselineTurnId: null,
+                  suppressed: false,
+                },
+              }
+            : {}),
         }),
       );
       const live = makePeerThread(id, {
         pinnedAt: TEST_NOW,
-        settledAt: state === "settled" ? TEST_NOW : null,
+        settledAt: settled ? TEST_NOW : null,
         latestTurn: {
           turnId: TurnId.make("earlier"),
           state: "completed",
@@ -2891,7 +2925,7 @@ for (const state of ["settled", "stopped"] as const) {
           lastError: null,
           updatedAt: TEST_NOW,
         },
-        sessionStop: state === "settled" ? "idle" : "requested",
+        ...(state.includes("unknown") ? {} : { sessionStop: settled ? "idle" : "requested" }),
       });
       peer.threads.set(id, live);
       yield* f.startTurn(COORDINATOR, MessageId.make("human"));
@@ -2904,13 +2938,19 @@ for (const state of ["settled", "stopped"] as const) {
         sessionStop: undefined,
         session: { ...live.session!, status: "ready" as const },
       };
-      if (state === "stopped") {
+      if (!settled) {
         // It is refused outright, never parked behind the result.
         assert.match(String((yield* Effect.flip(send)).message), /was stopped/);
         assert.deepEqual((yield* saved).queuedSends, [waiting]);
         assert.isEmpty(peer.commands);
       } else {
         yield* send;
+        if (closing) {
+          // It had to queue, and still starts while the manager is settled.
+          assert.isEmpty(peer.commands);
+          yield* store.update(id, (record) => ({ ...record, inFlight: null }));
+          yield* remote.startQueued(yield* saved, live);
+        }
         assert.lengthOf(peer.commands, 1);
         assert.nestedPropertyVal(peer.commands[0], "message.text", "Next task");
         assert.deepEqual((yield* saved).queuedSends, [waiting]);

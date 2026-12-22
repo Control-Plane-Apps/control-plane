@@ -2443,6 +2443,7 @@ describe("RemoteAgentBridge routing", () => {
   for (const scenario of [
     "result only",
     "ordinary follow-up",
+    "newer message",
     "retired coordinator",
     "pending Stop",
   ] as const) {
@@ -2481,6 +2482,12 @@ describe("RemoteAgentBridge routing", () => {
                 queuedSends: [...current.queuedSends, followUp],
               }));
             }
+            if (scenario === "newer message") {
+              yield* store.update(manager.threadId, (current) => ({
+                ...current,
+                queuedSends: [{ ...followUp, wakes: TEST_NOW }, ...current.queuedSends],
+              }));
+            }
             if (scenario === "pending Stop") {
               yield* store.update(manager.threadId, (current) => ({
                 ...current,
@@ -2506,6 +2513,15 @@ describe("RemoteAgentBridge routing", () => {
             yield* bridge.pollOnce;
             const saved = Option.getOrThrow(yield* store.get(manager.threadId));
             expect(saved.resultReceipts).toEqual([pushId]);
+            if (scenario === "newer message") {
+              // The manager reopens, so its result stays its own instead of going to both.
+              expect(h.peer.commands).toMatchObject([
+                { type: "thread.turn.start", message: { text: followUp.text } },
+              ]);
+              expect(h.pushes()).toEqual([]);
+              expect(saved.queuedSends).toHaveLength(1);
+              return;
+            }
             expect(h.peer.commands).toEqual([]);
             if (scenario === "retired coordinator" || scenario === "pending Stop") {
               expect(h.pushes()).toEqual([]);
