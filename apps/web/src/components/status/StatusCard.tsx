@@ -3,12 +3,13 @@ import {
   inactiveStatusDot,
   statusReplies,
   statusCardDestination,
+  statusHeaderTarget,
   targetedQuestions,
   statusAttention,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { randomUUID } from "../../lib/utils";
-import { useSyncExternalStore, useEffect, useState, useMemo, useRef } from "react";
+import { useSyncExternalStore, useEffect, useState, useMemo } from "react";
 import { create } from "zustand";
 import {
   recommendedAnswerLabel,
@@ -227,53 +228,6 @@ function History({
         </button>
       )}
     </>
-  );
-}
-function Move({ row, move }: { row: ProjectStatus; move: NonNullable<CardActions["move"]> }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const dismiss = (e: PointerEvent) => {
-      if (e.target instanceof Node && !ref.current?.contains(e.target)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
-  }, [open]);
-  return (
-    <div
-      ref={ref}
-      className="sc-move"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") setOpen(false);
-      }}
-      onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
-      }}
-    >
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-        Move deploy
-      </button>
-      {open && (
-        <div role="menu" aria-label="Move deploy">
-          {[true, false].map((next) => (
-            <button
-              type="button"
-              key={bucket(next)}
-              role="menuitemradio"
-              aria-checked={!!row.nextDeploy === next}
-              onClick={() => {
-                setOpen(false);
-                if (!!row.nextDeploy !== next) void move(row, next).catch(() => {});
-              }}
-            >
-              {bucket(next)}
-              {!!row.nextDeploy === next && <Check />}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }
 // Keep the draft and submission lock across closing the card, moving a line and
@@ -510,15 +464,19 @@ export function useStatusCard(
   };
   const available = !!lines.length || !!panel;
   const attention = statusAttention(lines.map((l) => l.state));
-  const waiting = lines.find((l) => l.questions.length);
   const toggle = () => {
     if (visible) hide();
     else {
-      setPage(
-        waiting
-          ? { scope, next: !!waiting.row.nextDeploy, id: waiting.row.id }
-          : { scope, next: defaultNext },
+      const target = statusHeaderTarget(
+        lines.map(({ row, state, questions }) => ({ row, stage: state, questions })),
       );
+      setPage({
+        scope,
+        ...statusCardDestination(
+          lines.map((l) => l.row),
+          target,
+        ),
+      });
       panel?.show();
     }
   };
@@ -633,7 +591,16 @@ export function useStatusCard(
           ))
         )}
         <span style={{ flex: 1 }} />
-        {line && actions.move && <Move row={line.row} move={actions.move} />}
+        {line && actions.move && (
+          <button
+            className="sc-move"
+            type="button"
+            disabled={actions.updating.includes(line.row.id)}
+            onClick={() => void actions.move?.(line.row, !next).catch(() => {})}
+          >
+            Move to {bucket(!next)}
+          </button>
+        )}
       </header>
       {line ? (
         <Detail

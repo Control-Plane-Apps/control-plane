@@ -497,8 +497,27 @@ export function targetedQuestions<T extends { openedAt: string }>(
 }
 
 export interface StatusCardTarget {
+  readonly next?: boolean;
   readonly statusId?: string | undefined;
   readonly openedAt?: string | undefined;
+}
+
+// Count visible lines across both tabs, even when one line has several questions.
+export function statusHeaderTarget(
+  lines: readonly {
+    row: ProjectStatus;
+    stage: string;
+    questions: readonly { openedAt: string }[];
+  }[],
+): StatusCardTarget {
+  const pending = lines.filter((l) => l.stage === "question" || l.stage === "stuck");
+  const first = pending[0];
+  if (!first) return {};
+  if (pending.length === 1) {
+    return { statusId: first.row.id, openedAt: first.questions[0]?.openedAt };
+  }
+  const preferred = pending.find((l) => l.stage === "stuck") ?? first;
+  return { next: !!preferred.row.nextDeploy };
 }
 
 // A link to a replaced question must never select its successor.
@@ -513,7 +532,9 @@ export function statusCardDestination(rows: readonly ProjectStatus[], target: St
       ))
   )
     return { id: row.id, next: !!row.nextDeploy };
-  return { next: rows.some((row) => row.nextDeploy && !row.dismissedAt && !row.scheduleId) };
+  return {
+    next: target.next ?? rows.some((row) => row.nextDeploy && !row.dismissedAt && !row.scheduleId),
+  };
 }
 
 // The line page can unmount while its message is in flight. Keep the retry ID

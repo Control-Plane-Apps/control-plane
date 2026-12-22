@@ -270,7 +270,6 @@ export function PhoneStatusCard({
   const dot = phoneInactiveDot(lines, next);
   const key = JSON.stringify([actions.scope, line?.status.id]);
   const reply = useSyncExternalStore(replies.subscribe, () => replies.read(key));
-  const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const draft = useSyncExternalStore(answerDrafts.subscribe, () => answerDrafts.read(key));
@@ -323,9 +322,6 @@ export function PhoneStatusCard({
               <Text style={{ fontSize: 16, color: c.muted, flexShrink: 1 }}>{deploy(next)}</Text>
             </Pressable>
             <View style={{ flex: 1 }} />
-            <Pressable accessibilityRole="button" hitSlop={5} onPress={() => setMenu(!menu)}>
-              <Text style={header}>Move deploy</Text>
-            </Pressable>
           </>
         ) : (
           <>
@@ -410,6 +406,14 @@ export function PhoneStatusCard({
                   {line.status.title}
                 </Text>
               </View>
+              <Pressable
+                accessibilityRole="button"
+                style={{ alignSelf: "flex-start", marginLeft: 30, paddingVertical: 8 }}
+                disabled={busy || answering}
+                onPress={() => void run(() => actions.move(line.status, !next))}
+              >
+                <Text style={{ color: c.muted, fontSize: 14 }}>Move to {deploy(!next)}</Text>
+              </Pressable>
               {line.questions.length ? (
                 <Questions
                   line={line}
@@ -536,50 +540,6 @@ export function PhoneStatusCard({
             <Text style={{ ...header, color: c.paper }}>Submit</Text>
           </Pressable>
         </View>
-      ) : null}
-      {menu && line ? (
-        <>
-          <Pressable
-            accessibilityLabel="Hide Move deploy"
-            style={{ position: "absolute", inset: 0 }}
-            onPress={() => setMenu(false)}
-          />
-          <View
-            style={{
-              position: "absolute",
-              right: 54,
-              top: 46,
-              borderRadius: 16,
-              padding: 6,
-              backgroundColor: c.paper,
-              borderWidth: 1,
-              borderColor: c.border,
-              boxShadow: "0 6px 24px rgba(0,0,0,.09)",
-            }}
-          >
-            {[true, false].map((tab) => (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: tab === next }}
-                key={deploy(tab)}
-                disabled={busy}
-                style={{
-                  ...row,
-                  height: 40,
-                  paddingHorizontal: 12,
-                  backgroundColor: tab === next ? c.chip : "transparent",
-                  borderRadius: 10,
-                }}
-                onPress={() => {
-                  setMenu(false);
-                  if (next !== tab) void run(() => actions.move(line.status, tab));
-                }}
-              >
-                <Text style={{ fontSize: 16, color: c.ink }}>{deploy(tab)}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </>
       ) : null}
     </View>
   );

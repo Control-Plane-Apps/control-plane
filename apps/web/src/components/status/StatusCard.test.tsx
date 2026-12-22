@@ -15,7 +15,7 @@ import {
   sentRecommendationKeys,
 } from "./projectStatus.logic";
 import type { ProjectStatus } from "@cp/contracts";
-import { act } from "react";
+import { act, useState } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 import { requestStatusCard, useStatusCard, type CardActions } from "./StatusCard";
@@ -149,7 +149,6 @@ it("shows the user's linked action alongside history without answer controls", a
       view = create(<Fixture status={status} history={history} />);
     });
     await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
-    await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
     const link = view.root.findByType("a");
     expect(link.children).toEqual([status.action]);
     expect(link.props.href).toBe(status.url);
@@ -624,7 +623,6 @@ it("marks only the other list, prioritizes actions and clears live without movin
       view = create(<Tabs rows={[row, other, action]} />);
     });
     await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
-    await act(async () => view.root.findByProps({ className: "sc-back" }).props.onClick());
     check("question", "Everything else, question waiting");
     await act(async () => inactive().props.onClick());
     check("stuck", "Next deploy, action required");
@@ -711,7 +709,7 @@ it("opens a specific question in the controlled panel, keeps action priority and
     await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     expect(show).toHaveBeenCalledOnce();
     await act(async () => view.update(<Board open />));
-    expect(view.root.findByType("h2").findByType("span").children).toContain(row.title);
+    expect(view.root.findByProps({ "aria-pressed": true }).children).toContain("Everything else");
     await act(async () =>
       requestStatusCard("controlled", { statusId: row.id, openedAt: second.openedAt }),
     );
@@ -720,6 +718,42 @@ it("opens a specific question in the controlled panel, keeps action priority and
     await act(async () => view.update(<Board open answered />));
     await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     expect(close).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("moves a sole action to the named destination and back without leaving detail", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  const action: ProjectStatus = { ...row, kind: "your-move", questions: [], action: "Sign in" };
+  function Board() {
+    const [nextDeploy, setNextDeploy] = useState(true);
+    const { button, card } = useStatusCard(
+      [{ ...action, nextDeploy }],
+      { updating: [], move: async (_, next) => setNextDeploy(next) },
+      "move",
+    );
+    return (
+      <>
+        {button}
+        {card}
+      </>
+    );
+  }
+  try {
+    await act(async () => {
+      view = create(<Board />);
+    });
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
+    for (const name of ["Everything else", "Next deploy"]) {
+      const move = view.root.findByProps({ className: "sc-move" });
+      expect(move.children.join("")).toBe("Move to " + name);
+      await act(async () => move.props.onClick());
+      expect(view.root.findByProps({ className: "sc-back" }).children).toContain(name);
+      expect(view.root.findByProps({ className: "sc-action" }).children).toContain("Sign in");
+    }
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();

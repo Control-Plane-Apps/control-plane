@@ -70,7 +70,6 @@
   margin-bottom: 5px;
   color: var(--text-2);
 }
-.sc-move,
 .sc-card .sc-more {
   font-size: 13px;
   font-weight: 500;
@@ -104,40 +103,10 @@
   gap: 5px;
   margin-left: -3px;
 }
-.sc-move {
-  position: relative;
-}
-.sc-move [role="menu"] {
-  position: absolute;
-  z-index: 5;
-  top: calc(100% + 3px);
-  right: 0;
-  width: 168px;
-  box-sizing: border-box;
-  padding: 7px;
-  border-radius: var(--r-pop);
-  border: var(--card-border);
-  background: var(--surface);
-  box-shadow: var(--menu-shadow);
-  color: var(--text);
-}
-.sc-move [role="menuitemradio"] {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 4px 10px;
-  border-radius: 9px;
-  font: 400 14px/20px system-ui;
-}
-.sc-move [role="menuitemradio"] svg {
-  width: 15px;
-  height: 15px;
+.sc-card .sc-move {
   color: var(--text-2);
-  stroke-width: 2.56;
-}
-.sc-move [role="menuitemradio"]:hover {
-  background: var(--hover);
+  font-size: 13px;
+  text-align: right;
 }
 .sc-card :is(h2, ol, ul, p) {
   margin: 0;

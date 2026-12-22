@@ -246,19 +246,34 @@ it("shows the same outcome progress for release and unslated work", () => {
   }
 });
 
-it("opens the pending question across tabs even when an action takes the header mark", () => {
-  const action = status("login", { nextDeploy: true, kind: "your-move" });
-  const other = status("choice", { kind: "decide", questions: [first] });
-  expect(phoneHeaderTarget(phoneBoard([action, other]))).toEqual({
-    statusId: "choice",
-    openedAt: first.openedAt,
-  });
-  expect(
-    phoneHeaderTarget(
-      phoneBoard([action, { ...other, questions: [{ ...first, answeredAt: later }] }]),
-    ),
-  ).toEqual({});
-});
+it.each([true, false])(
+  "opens one visible line or the priority list, nextDeploy=%s",
+  (nextDeploy) => {
+    const action = status("login", { nextDeploy, kind: "your-move" });
+    const other = status("choice", {
+      nextDeploy: !nextDeploy,
+      kind: "decide",
+      questions: [first, second],
+    });
+    const target = (...rows: ProjectStatus[]) => phoneHeaderTarget(phoneBoard(rows));
+    expect(target(action, other)).toEqual({ next: nextDeploy });
+    expect(target(action, { ...other, questions: [{ ...first, answeredAt: later }] })).toEqual({
+      statusId: "login",
+    });
+    expect(
+      target(other, { ...action, dismissedAt: later }, { ...action, scheduleId: "a" }),
+    ).toEqual({ statusId: "choice", openedAt: second.openedAt });
+    expect(target(other, { ...other, id: "two" })).toEqual({ next: !nextDeploy });
+    expect(target(action, { ...action, id: "two" })).toEqual({ next: nextDeploy });
+    expect(statusCardDestination([action, other], target(action, other))).toEqual({
+      next: nextDeploy,
+    });
+    expect(phoneBoard([action, { ...other, nextDeploy }]).map((l) => l.stage)).toEqual([
+      "question",
+      "stuck",
+    ]);
+  },
+);
 
 it.each([true, false])(
   "updates the inactive phone indicator when Next deploy is selected=%s",

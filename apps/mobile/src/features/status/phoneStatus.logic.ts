@@ -1,4 +1,4 @@
-import { inactiveStatusDot } from "@cp/client-runtime/state/projectSummary";
+import { inactiveStatusDot, statusHeaderTarget } from "@cp/client-runtime/state/projectSummary";
 import {
   type ProjectStatus,
   type ProjectStatusDecision,
@@ -89,8 +89,9 @@ export function legacyQuestion(line: PhoneLine | undefined) {
 }
 
 export function phoneHeaderTarget(lines: readonly PhoneLine[]) {
-  const waiting = lines.find((line) => line.questions.length);
-  return waiting ? { statusId: waiting.status.id, openedAt: waiting.questions[0]?.openedAt } : {};
+  return statusHeaderTarget(
+    lines.map(({ status, stage, questions }) => ({ row: status, stage, questions })),
+  );
 }
 
 export function phoneInactiveDot(lines: readonly PhoneLine[], next: boolean) {
