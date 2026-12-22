@@ -18,7 +18,7 @@ import type { ProjectStatus } from "@cp/contracts";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
-import { useStatusCard, type CardActions } from "./StatusCard";
+import { requestStatusCard, useStatusCard, type CardActions } from "./StatusCard";
 
 const first = {
   question: "Post the notes?",
@@ -44,12 +44,14 @@ const answer = vi.fn(async () => ({ queued: true }));
 function Fixture({
   status = row,
   scope = "a",
+  ready = true,
   history,
   legacy,
   send = answer,
 }: {
   status?: ProjectStatus;
   scope?: string;
+  ready?: boolean;
   history?: CardActions["history"];
   legacy?: CardActions["legacy"];
   send?: CardActions["answer"] | null;
@@ -63,6 +65,7 @@ function Fixture({
       ...(history ? { history } : {}),
     },
     scope,
+    ready ? scope : null,
   );
   return (
     <>
@@ -272,6 +275,10 @@ it("opens the single decision directly from Status without Summary or a portal s
     await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
     const button = (text: string) =>
       view.root.findAllByType("button").find((b) => b.children.includes(text))!;
+    await act(async () => view.update(<Fixture status={status} send={null} />));
+    expect(button("Wait").props.disabled).toBe(true);
+    expect(button("Other").props.disabled).toBe(true);
+    await act(async () => view.update(<Fixture status={status} send={null} legacy={legacy} />));
     await act(async () => button("Wait").props.onClick());
     expect(legacy.answer).toHaveBeenCalledExactlyOnceWith(status, true);
     await act(async () =>
@@ -470,5 +477,33 @@ it("does not clear a replacement reply or edited prose after attachment preparat
     expect(useStatusReplyStore.getState().tagsByThreadKey[key]?.openedAt).toBe(second.openedAt);
   } finally {
     clearComposerReply(key);
+  }
+});
+
+it("waits for the targeted coordinator, opens once and falls back to the list for a replaced question", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  let view!: ReactTestRenderer;
+  try {
+    requestStatusCard("target", { statusId: row.id, openedAt: first.openedAt });
+    await act(async () => {
+      view = create(<Fixture scope="unrelated" />);
+    });
+    expect(view.root.findAllByType("section")).toHaveLength(0);
+    await act(async () => view.update(<Fixture scope="target" ready={false} />));
+    expect(view.root.findAllByType("section")).toHaveLength(0);
+    await act(async () => view.update(<Fixture scope="target" />));
+    expect(view.root.findAllByType("ol")).toHaveLength(1);
+    await act(async () => view.root.findByProps({ "aria-label": "Hide Status" }).props.onClick());
+    await act(async () => view.update(<Fixture scope="target" />));
+    expect(view.root.findAllByType("section")).toHaveLength(0);
+    await act(async () => {
+      requestStatusCard("target", { statusId: row.id, openedAt: "old" });
+      requestStatusCard("target", { statusId: row.id, openedAt: first.openedAt }, true);
+    });
+    expect(view.root.findAllByType("ul")).toHaveLength(1);
+    expect(view.root.findAllByType("ol")).toHaveLength(0);
+  } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
   }
 });

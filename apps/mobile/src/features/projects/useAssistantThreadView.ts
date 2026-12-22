@@ -13,8 +13,7 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@cp/contracts";
-import { createElement, useCallback, useMemo } from "react";
-import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
+import { useCallback, useMemo } from "react";
 
 import type { AndroidHeaderAction } from "../../components/AndroidScreenHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -22,8 +21,6 @@ import { useEnvironmentServerConfig } from "../../state/entities";
 import { environmentThreadShells } from "../../state/threads";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
-import { ProjectStatusCountButton } from "../status/ProjectStatusCountButton";
-import { useTaskPalette } from "../tasks/taskUi";
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { resolveAssistantHeaderActions } from "./assistantThreadHeader";
 import {
@@ -79,8 +76,6 @@ export function useAssistantThreadHeader(input: {
   readonly isGitRepo: boolean;
   /** Leaves the coordinator once its Project is deleted from the header. */
   readonly onProjectDeleted: () => void;
-  /** Opens the coordinator's Status board (full screen on phone, beside it on iPad). */
-  readonly onOpenStatus?: () => void;
 }): {
   readonly showGitControls: boolean;
   readonly subtitle: string | null;
@@ -88,7 +83,7 @@ export function useAssistantThreadHeader(input: {
   readonly compactProjectItems: NativeStackHeaderItemMenu["menu"]["items"] | null;
   readonly androidActions: ReadonlyArray<AndroidHeaderAction>;
 } {
-  const { project, thread, onProjectDeleted, onOpenStatus } = input;
+  const { project, thread, onProjectDeleted } = input;
   const projectActions = useProjectActions();
   const openProjectThread = useOpenProjectThread();
   const role = assistantThreadRole(project, thread?.id);
@@ -103,14 +98,6 @@ export function useAssistantThreadHeader(input: {
     });
   const archived = isArchivedAssistant(project);
   const { usesSplitView } = useAdaptiveWorkspaceLayout().layout;
-  // The Status pill: the coordinator only, on servers that keep a Status board.
-  const statusAvailable =
-    role === "coordinator" &&
-    onOpenStatus !== undefined &&
-    serverConfig?.environment.capabilities.projectStatus === true;
-  const needsYou = project === null ? 0 : projectNeedsYouCount(project);
-  const statusTint = useTaskPalette().warningText;
-
   const items = useMemo(() => {
     const iosItems: NativeStackHeaderItem[] = [];
     const androidActions: AndroidHeaderAction[] = [];
@@ -118,42 +105,11 @@ export function useAssistantThreadHeader(input: {
     if (project === null) return { iosItems, androidActions, compactProjectItems };
     const compactProject = projectMenu && !usesSplitView && project.assistant?.scope !== "global";
 
-    // On phone the Status pill needs the bar's room: Memory and Schedules
-    // move into the Project menu instead of taking their own buttons.
-    const showCount =
-      !usesSplitView &&
-      needsYou > 0 &&
-      role !== null &&
-      project.assistant?.scope !== "global" &&
-      serverConfig?.environment.capabilities.projectStatus === true &&
-      onOpenStatus !== undefined;
-    const foldIntoMenu = projectMenu && !usesSplitView && (statusAvailable || showCount);
     const folded: Array<{ label: string; icon: SfSymbolName; onPress: () => void }> = [];
-
-    if (statusAvailable && onOpenStatus !== undefined) {
-      if (usesSplitView)
-        iosItems.push(
-          withNativeGlassHeaderItem({
-            type: "button",
-            label: needsYou > 0 ? `Summary · ${needsYou} need you` : "Summary",
-            labelStyle: needsYou > 0 ? { color: statusTint, fontWeight: "600" } : undefined,
-            accessibilityLabel: needsYou > 0 ? `Summary, ${needsYou} need you` : "Summary",
-            identifier: "thread-right-status",
-            onPress: onOpenStatus,
-          }),
-        );
-      if (!usesSplitView && !showCount)
-        folded.push({ label: "Summary", icon: "checklist", onPress: onOpenStatus });
-      androidActions.push({
-        accessibilityLabel: needsYou > 0 ? `Summary, ${needsYou} need you` : "Summary",
-        icon: { ios: "checklist", android: "check" },
-        onPress: onOpenStatus,
-      });
-    }
 
     if (memory) {
       const openMemory = () => projectActions.openProjectFile(project, "MEMORY.md");
-      if (compactProject || foldIntoMenu)
+      if (compactProject)
         folded.push({ label: "Memory", icon: "book.closed", onPress: openMemory });
       else
         iosItems.push(
@@ -175,7 +131,7 @@ export function useAssistantThreadHeader(input: {
 
     if (schedules) {
       const openSchedules = () => projectActions.openSchedules(project);
-      if (compactProject || foldIntoMenu)
+      if (compactProject)
         folded.push({ label: "Schedules", icon: "clock", onPress: openSchedules });
       else
         iosItems.push(
@@ -269,26 +225,9 @@ export function useAssistantThreadHeader(input: {
       );
       androidActions.push({ accessibilityLabel: label, icon: "arrow.turn.left.up", onPress: open });
     }
-    if (showCount) {
-      iosItems.push({
-        type: "custom",
-        identifier: "thread-right-status-count",
-        hidesSharedBackground: true,
-        element: createElement(ProjectStatusCountButton, {
-          count: needsYou,
-          onPress: onOpenStatus,
-        }),
-      });
-    }
     return { iosItems, androidActions, compactProjectItems };
   }, [
     archived,
-    needsYou,
-    onOpenStatus,
-    statusTint,
-    statusAvailable,
-    role,
-    serverConfig,
     usesSplitView,
     memory,
     onProjectDeleted,

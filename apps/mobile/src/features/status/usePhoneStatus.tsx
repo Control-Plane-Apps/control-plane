@@ -1,4 +1,8 @@
-import { useCallback, useMemo, useState } from "react";
+import {
+  statusCardDestination,
+  type StatusCardTarget,
+} from "@cp/client-runtime/state/projectSummary";
+import { useEffect, useCallback, useMemo, useState } from "react";
 import { Keyboard } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { setStatusReplyTag } from "../threads/replyContextStore";
@@ -21,6 +25,8 @@ export function usePhoneStatus(
   key: string,
   maxHeight: number,
   change: (value: string) => void,
+  target: StatusCardTarget | undefined,
+  consume: () => void,
 ) {
   const project =
     timeline?.role === "coordinator" && !timeline.globalAssistant ? timeline.project : null;
@@ -28,7 +34,21 @@ export function usePhoneStatus(
   const lines = useMemo(() => phoneBoard(statuses ?? []), [statuses]);
   const [selected, setSelected] = useState<Selection | null>(null);
   const available = project && lines.length > 0;
-  const open = !!available && selected?.key === key;
+  const [handled, setHandled] = useState<StatusCardTarget>();
+  if (target && project && target !== handled) {
+    setHandled(target);
+    setSelected({
+      key,
+      ...statusCardDestination(
+        lines.map((l) => l.status),
+        target,
+      ),
+    });
+  }
+  useEffect(() => {
+    if (target && handled === target) consume();
+  }, [handled, target, consume]);
+  const open = !!project && selected?.key === key;
   const line = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const actions = usePhoneStatusActions(available ? project : null);
   const decision = actions.legacyHost && legacyQuestion(line);
@@ -65,7 +85,7 @@ export function usePhoneStatus(
     card:
       decision && line && project && coordinatorThreadId && actions.legacyHost ? (
         <LegacyDecision
-          key={phoneStatusPageKey(key, line, next)}
+          key={JSON.stringify([key, line.status.id, decision.openedAt])}
           close={hide}
           item={{
             project,

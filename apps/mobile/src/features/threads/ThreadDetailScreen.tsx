@@ -140,6 +140,10 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
 
 export interface ThreadDetailScreenProps {
+  readonly statusTarget?:
+    | import("@cp/client-runtime/state/projectSummary").StatusCardTarget
+    | undefined;
+  readonly consumeStatusTarget: () => void;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly selectedThread: OrchestrationThreadShell;
@@ -408,6 +412,13 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         (composerExpanded ? 142 : 92),
     ),
     props.onChangeDraftMessage,
+    props.activePendingApproval ||
+      props.activePendingUserInput ||
+      props.replaceComposer ||
+      props.threadSyncStatus === "synchronizing"
+      ? undefined
+      : props.statusTarget,
+    props.consumeStatusTarget,
   );
   const contentPresentationKind = props.contentPresentation.kind;
   // One floating pill above the composer: it reads the connection phase while
@@ -928,7 +939,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     )
       return;
     const key = JSON.stringify([selectedThreadKey, question.target.id, question.target.version]);
-    const attempt = decisionDeckAttempt(attempted.current, key, statusCard.open);
+    const attempt = decisionDeckAttempt(
+      attempted.current,
+      key,
+      statusCard.open || !!props.statusTarget,
+    );
     attempted.current = attempt.attempted;
     if (!attempt.open) return;
     if (
@@ -945,6 +960,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   }, [
     question,
     statusCard.open,
+    props.statusTarget,
     focusedThread,
     showContent,
     contentPresentationKind,

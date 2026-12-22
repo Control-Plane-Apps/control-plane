@@ -29,7 +29,6 @@ import {
 import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
 import {
   assistantThreadRole,
-  countStatusesNeedingUser,
   composerReplyLabel,
   statusReplyDisplayTitle,
   isStandingAgent,
@@ -66,10 +65,7 @@ import {
   type WorktreeSetupSnapshot,
 } from "@cp/contracts";
 import { type EnvironmentConnectionPresentation } from "@cp/client-runtime/connection";
-import {
-  wasBootstrapThreadDeleted,
-  wasBootstrapThreadNotCreated,
-} from "@cp/client-runtime/errors";
+import { wasBootstrapThreadDeleted, wasBootstrapThreadNotCreated } from "@cp/client-runtime/errors";
 import { readPastedComposerContext } from "./composerInlineTokenPaste";
 import { isPasteAsTextShortcut } from "@cp/client-runtime/text-paste";
 import { type CodexArtifactTemplate } from "@cp/client-runtime/codex-artifact-templates";
@@ -239,7 +235,7 @@ import { PullRequestsUnavailableState } from "./pullRequest/PullRequestsUnavaila
 import { RightPanelTabs } from "./RightPanelTabs";
 import { AgentsPanel } from "./AgentsPanel";
 import { SchedulesPanel } from "./schedules/SchedulesPanel";
-import { ProjectStatusPanel } from "./status/ProjectStatusPanel";
+
 import { coordinatorAlerts, quietOwner } from "@cp/contracts";
 import { quietUpdates, assistantUpdateState } from "./quiet/quietUpdates";
 import { quietState, quietTimeline } from "./quiet/quietThread.logic";
@@ -255,7 +251,7 @@ import {
 import { requestDecision } from "./quiet/decisionRequest";
 import { canDeliverDecision, currentLegacyDecision } from "./status/statusCard.logic";
 import { useStatusCardActions } from "./status/useStatusCardActions";
-import { useStatusCard } from "./status/StatusCard";
+import { useStatusCard, requestStatusCard } from "./status/StatusCard";
 import { DecisionDeckSlot } from "./status/DecisionDeck";
 import { AgentSummary } from "./status/AgentSummary";
 import {
@@ -271,7 +267,6 @@ import {
   statusDraftReplaced,
 } from "./chat/composerReplyContext";
 import {
-  ASK_FOR_UPDATE_PROMPT,
   isRecommendationPending,
   recommendationKey,
   recommendationReplyText,
@@ -430,10 +425,7 @@ import {
 } from "../state/server";
 import { terminalEnvironment } from "../state/terminal";
 import { threadEnvironment, useEnvironmentThread } from "../state/threads";
-import {
-  requestOlderThreadTurns,
-  threadHasOlderTurns,
-} from "@cp/client-runtime/state/threads";
+import { requestOlderThreadTurns, threadHasOlderTurns } from "@cp/client-runtime/state/threads";
 import { resolveProviderSkillsForCwd } from "@cp/client-runtime/providerSkills";
 import { vcsEnvironment } from "../state/vcs";
 import { sourceControlEnvironment } from "../state/sourceControl";
@@ -1759,12 +1751,16 @@ export default function ChatView(props: ChatViewProps) {
   const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
   const composerTerminalContextsRef = useRef<TerminalContextDraft[]>([]);
   useLayoutEffect(
-    () => desktopUpdateBarrier.observeDraft(() =>
-      promptRef.current.length > 0 ||
-      composerImagesRef.current.length > 0 ||
-      composerFilesRef.current.length > 0 ||
-      composerDraftHasUserContent(useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)),
-    ),
+    () =>
+      desktopUpdateBarrier.observeDraft(
+        () =>
+          promptRef.current.length > 0 ||
+          composerImagesRef.current.length > 0 ||
+          composerFilesRef.current.length > 0 ||
+          composerDraftHasUserContent(
+            useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+          ),
+      ),
     [composerDraftTarget],
   );
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
@@ -4853,15 +4849,12 @@ export default function ChatView(props: ChatViewProps) {
   const statusBoardEnabled =
     assistantRole === "coordinator" &&
     activeThreadRef !== null &&
-    serverConfig?.environment.capabilities.projectStatus === true;
+    activeProject?.assistant?.scope !== "global" &&
+    (serverConfig?.environment.capabilities.projectStatus === true ||
+      !!activeProject?.assistant?.statuses?.length);
   const projectStatuses = statusBoardEnabled
     ? (activeProject?.assistant?.statuses ?? EMPTY_PROJECT_STATUSES)
     : EMPTY_PROJECT_STATUSES;
-  const statusNeedsCount = countStatusesNeedingUser(projectStatuses);
-  const statusPanelOpen = rightPanelOpen && activeRightPanelSurface?.kind === "status";
-  const toggleStatusSurface = useCallback(() => {
-    if (activeThreadRef) useRightPanelStore.getState().toggle(activeThreadRef, "status");
-  }, [activeThreadRef]);
   const openStatusSurface = useCallback(() => {
     if (activeThreadRef) useRightPanelStore.getState().open(activeThreadRef, "status");
   }, [activeThreadRef]);
@@ -4871,8 +4864,32 @@ export default function ChatView(props: ChatViewProps) {
   // Any other agent thread gets its own Summary (changes, pull request, subagents).
   const agentSummaryAvailable =
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
-  const statusSurfaceAvailable =
-    agentSummaryAvailable || assistantSummaryAvailable || statusBoardEnabled;
+  const statusSurfaceAvailable = agentSummaryAvailable || assistantSummaryAvailable;
+  // Older workspaces persist a shared Summary tab. Retire only the coordinator's tab.
+  useEffect(() => {
+    if (
+      !activeThreadRef ||
+      !activeThreadKey ||
+      assistantRole !== "coordinator" ||
+      assistantSummaryAvailable ||
+      !activeProject ||
+      activeProject.assistant?.scope === "global" ||
+      !rightPanelState.surfaces.some((s) => s.kind === "status")
+    )
+      return;
+    if (rightPanelOpen && activeRightPanelSurface?.kind === "status")
+      requestStatusCard(activeThreadKey, {}, true);
+    useRightPanelStore.getState().closeSurface(activeThreadRef, "status");
+  }, [
+    activeThreadRef,
+    activeThreadKey,
+    assistantRole,
+    assistantSummaryAvailable,
+    activeProject,
+    rightPanelState.surfaces,
+    rightPanelOpen,
+    activeRightPanelSurface,
+  ]);
   // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
   useEffect(() => {
     if (!activeThreadRef || !assistantSummaryAvailable || shouldUseRightPanelSheet) return;
@@ -4920,15 +4937,6 @@ export default function ChatView(props: ChatViewProps) {
       composerRef.current?.focusAtEnd();
     },
     [activeThreadKey],
-  );
-  const startStatusQuestion = (status: ProjectStatus) => {
-    if (!activeThreadKey) return;
-    setComposerReply(activeThreadKey, { kind: "status", tag: statusQuestionTagFor(status) });
-    composerRef.current?.focusAtEnd();
-  };
-  const askStatusUpdate = useCallback(
-    (status: ProjectStatus) => startStatusReply(status, ASK_FOR_UPDATE_PROMPT),
-    [startStatusReply],
   );
   const clearReply = useCallback(() => {
     if (activeThreadKey) clearComposerReply(activeThreadKey);
@@ -4983,7 +4991,9 @@ export default function ChatView(props: ChatViewProps) {
     );
   };
   const statusActions = useStatusCardActions(
-    statusBoardEnabled ? activeProjectRef : null,
+    statusBoardEnabled && serverConfig?.environment.capabilities.projectStatus
+      ? activeProjectRef
+      : null,
     activeThreadRef?.threadId,
     isElectron && activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget",
     serverConfig?.environment.capabilities.statusCard === true,
@@ -5019,7 +5029,13 @@ export default function ChatView(props: ChatViewProps) {
   const statusCard = useStatusCard(
     projectStatuses,
     statusActions,
-    activeProjectRef ? scopedProjectKey(activeProjectRef) : "",
+    statusBoardEnabled && activeProjectRef ? scopedProjectKey(activeProjectRef) : "",
+    statusBoardEnabled &&
+      activeEnvironmentBootstrapComplete &&
+      !activePendingApproval &&
+      !activePendingProgress
+      ? activeThreadKey
+      : null,
   );
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
   const startQuoteReply = useCallback(
@@ -6546,6 +6562,16 @@ export default function ChatView(props: ChatViewProps) {
       (isWorking && !quietWorking)
     )
       return;
+    if (!quietAssistant) {
+      if (
+        statusBoardEnabled &&
+        !statusCard.card &&
+        !activePendingApproval &&
+        !activePendingProgress
+      )
+        requestStatusCard(activeThreadKey, autoQuestion, true);
+      return;
+    }
     requestDecision({
       threadKey: activeThreadKey,
       target: autoQuestion,
@@ -6558,6 +6584,11 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef,
     quiet,
     autoQuestion,
+    quietAssistant,
+    statusBoardEnabled,
+    activePendingApproval,
+    activePendingProgress,
+    statusCard.card,
     threadSyncPhase,
     composerHasUnsentContent,
     statusReplyTag,
@@ -10716,16 +10747,6 @@ export default function ChatView(props: ChatViewProps) {
         onOpenPullRequest={pullRequestsSurfaceAvailable ? addPullRequestsSurface : null}
         onOpenSubagents={addAgentsSurface}
       />
-    ) : renderedRightPanelSurface?.kind === "status" && activeThreadRef ? (
-      <ProjectStatusPanel
-        threadRef={activeThreadRef}
-        project={activeProject}
-        onReply={startStatusReply}
-        onQuestion={startStatusQuestion}
-        onAskForUpdate={askStatusUpdate}
-        onGoWithRecommendation={sendStatusAnswer}
-        sentRecommendations={sentStatusRecommendations}
-      />
     ) : renderedRightPanelSurface?.kind === "agents" ? (
       <AgentsPanel
         model={agentPanelModel}
@@ -10935,14 +10956,6 @@ export default function ChatView(props: ChatViewProps) {
           ) : (
             <ChatHeader
               assistantRole={assistantRole}
-              {...(statusBoardEnabled
-                ? {
-                    onToggleStatus: toggleStatusSurface,
-                    statusNeedsCount,
-                    statusNeedsCountStale: activeEnvironmentShell.data?.status !== "live",
-                    statusOpen: statusPanelOpen,
-                  }
-                : {})}
               {...(assistantRole === "agent"
                 ? { onOpenCoordinator: openActiveCoordinator, onOpenManager: openLinkedThread }
                 : {})}
@@ -11078,6 +11091,7 @@ export default function ChatView(props: ChatViewProps) {
                                 )?.title ?? "Project"
                             : undefined,
                           openDecision: (target, order) => {
+                            if (!quietAssistant) return requestStatusCard(activeThreadKey, target);
                             requestDecision({ threadKey: activeThreadKey, target, order });
                             useRightPanelStore.getState().open(activeThreadRef, "status");
                           },

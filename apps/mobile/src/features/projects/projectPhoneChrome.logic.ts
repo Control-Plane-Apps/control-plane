@@ -83,11 +83,9 @@ export function projectSideMenuCapabilities(
       }
     | undefined,
 ): {
-  readonly canViewSummary: boolean;
   readonly canSchedule: boolean;
 } {
   return {
-    canViewSummary: capabilities?.projectStatus === true,
     canSchedule: capabilities?.projectSchedules !== undefined,
   };
 }

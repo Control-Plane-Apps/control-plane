@@ -189,7 +189,7 @@ const SURFACE_DISABLED_REASONS = {
   pullRequests: "No linked pull requests are available for this thread.",
   agents: "Subagents are only available from a thread.",
   device: "Devices are only available from a thread.",
-  status: "Status is only available beside a Project coordinator or the Assistant.",
+  status: "Summary is unavailable in this thread.",
 } as const;
 
 /** Overlays that must win over the launcher's letter shortcuts. */
@@ -1414,6 +1414,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
                   {addSurfaceActions.map((action) => {
+                    if (action.label === "Summary" && !action.available) return null;
                     const Icon = action.icon;
                     // Browser collapses into one row: clicking the trigger opens
                     // the default profile (the common case stays one click),

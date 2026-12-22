@@ -1,3 +1,4 @@
+import { statusCardDestination } from "@cp/client-runtime/state/projectSummary";
 import type { ProjectStatus, ProjectStatusDecision } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -144,4 +145,28 @@ it("routes only the current open single decision to the legacy deck", () => {
     legacyQuestion(phoneLine({ ...open, decision: { ...first, answeredAt: later } })),
   ).toBeUndefined();
   expect(legacyQuestion(phoneLine({ ...open, questions: [second] }))).toBeUndefined();
+});
+
+it("opens exact 139 and batch versions but falls back to the list for missing, held or replaced questions", () => {
+  const legacy = status("one", { state: "needs-you", decision: first });
+  const batch = status("two", { state: "needs-you", questions: [first, second], nextDeploy: true });
+  const rows = [legacy, batch];
+  expect(statusCardDestination(rows, { statusId: "one", openedAt: first.openedAt })).toEqual({
+    id: "one",
+    next: false,
+  });
+  expect(statusCardDestination(rows, { statusId: "two", openedAt: second.openedAt })).toEqual({
+    id: "two",
+    next: true,
+  });
+  expect(statusCardDestination(rows, { statusId: "gone" })).toEqual({ next: true });
+  expect(statusCardDestination(rows, { statusId: "one", openedAt: second.openedAt })).toEqual({
+    next: true,
+  });
+  expect(
+    statusCardDestination([{ ...legacy, decision: { ...first, heldAt: later } }], {
+      statusId: "one",
+      openedAt: first.openedAt,
+    }),
+  ).toEqual({ next: false });
 });

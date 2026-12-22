@@ -1,3 +1,7 @@
+import {
+  statusCardDestination,
+  type StatusCardTarget,
+} from "@cp/client-runtime/state/projectSummary";
 import { useEffect, useState, useMemo, useRef } from "react";
 import { create } from "zustand";
 import {
@@ -420,17 +424,32 @@ function Detail({
     </>
   );
 }
-export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActions, scope: string) {
+const useCardRequest = create<{ threadKey: string; target: StatusCardTarget } | null>(() => null);
+export function requestStatusCard(
+  threadKey: string,
+  target: StatusCardTarget = {},
+  passive = false,
+) {
+  if (passive && useCardRequest.getState()?.threadKey === threadKey) return;
+  useCardRequest.setState({ threadKey, target }, true);
+}
+
+export function useStatusCard(
+  rows: readonly ProjectStatus[],
+  actions: CardActions,
+  scope: string,
+  threadKey?: string | null,
+) {
   const lines = useMemo(() => cardLines(rows), [rows]);
   const [page, setPage] = useState<{ scope: string; next: boolean; id?: string }>();
-  const visible = !!lines.length && page?.scope === scope;
+  const visible = page?.scope === scope;
   const line = visible ? lines.find((l) => l.row.id === page?.id) : undefined;
   const next = line ? !!line.row.nextDeploy : !!page?.next;
   const hide = () => setPage(undefined);
   const available = !!lines.length;
   const hasNext = lines.some((l) => l.row.nextDeploy);
   const pending = lines.some((l) => l.questions.length);
-  if (page && (!available || page.scope !== scope)) setPage(undefined);
+  if (page && page.scope !== scope) setPage(undefined);
   useEffect(() => {
     if (!available) return;
     const key = (e: KeyboardEvent) => {
@@ -443,6 +462,21 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [scope, available, hasNext]);
+  const request = useCardRequest((state) => (state?.threadKey === threadKey ? state : null));
+  const [handled, setHandled] = useState<typeof request>(null);
+  if (request && request !== handled) {
+    setHandled(request);
+    setPage({
+      scope,
+      ...statusCardDestination(
+        lines.map((l) => l.row),
+        request.target,
+      ),
+    });
+  }
+  useEffect(() => {
+    if (request && useCardRequest.getState() === request) useCardRequest.setState(null, true);
+  }, [request]);
   const button = available ? (
     <button
       type="button"
@@ -475,7 +509,7 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
     </button>
   ) : null;
   if (
-    actions.legacy &&
+    (actions.legacy || (!actions.answer && !line?.row.questions)) &&
     line?.questions.length === 1 &&
     line.row.decision &&
     line.questions[0]?.openedAt === line.row.decision.openedAt
@@ -488,10 +522,11 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
           status={line.row}
           position={1}
           total={1}
-          sending={legacy.pending(line.row)}
-          onAnswer={legacy.answer}
+          disabled={!legacy}
+          sending={legacy?.pending(line.row) ?? false}
+          onAnswer={legacy?.answer ?? (() => {})}
           onOther={(row) => {
-            legacy.other(row);
+            legacy?.other(row);
             hide();
           }}
           onClose={hide}
@@ -535,6 +570,7 @@ export function useStatusCard(rows: readonly ProjectStatus[], actions: CardActio
         />
       ) : (
         <ul className="sc-scroll" key={bucket(next)}>
+          {!lines.length && <li>No Status updates yet.</li>}
           {lines
             .filter((l) => !!l.row.nextDeploy === next)
             .map((l) => (

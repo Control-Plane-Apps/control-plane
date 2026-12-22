@@ -39,10 +39,7 @@ import {
   ThreadId,
   type ProjectScript,
 } from "@cp/contracts";
-import {
-  requestOlderThreadTurns,
-  threadHasOlderTurns,
-} from "@cp/client-runtime/state/threads";
+import { requestOlderThreadTurns, threadHasOlderTurns } from "@cp/client-runtime/state/threads";
 import {
   projectScriptCwd,
   projectScriptRuntimeEnv,
@@ -141,7 +138,6 @@ import {
 import { ReplyTitleProvider } from "./ComposerReplyBar";
 import { ThreadTasksFooter } from "../tasks/ThreadTaskAccessories";
 import { useThreadTaskProposalAccessory } from "../tasks/ThreadTaskProposals";
-import { ProjectStatusInspector } from "../status/ProjectStatusInspector";
 
 interface ThreadInspectorSelection {
   readonly routeThreadIdentity: string | null;
@@ -175,6 +171,7 @@ type ThreadRouteScreenRouteProps = StaticScreenProps<{
   /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
   readonly projectCoordinator?: boolean;
   readonly decisionsOpen?: boolean;
+  readonly statusCard?: import("@cp/client-runtime/state/projectSummary").StatusCardTarget;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -388,16 +385,11 @@ function ThreadRouteContent(
     if (navigation.canGoBack()) navigation.goBack();
     else navigation.dispatch(StackActions.replace("Home"));
   }, [navigation]);
-  // Status opens beside the coordinator on iPad, full screen on phone. The
-  // inspector state is declared below, so the handler is read through a ref.
-  const openStatusRef = useRef<() => void>(() => undefined);
-  const handleOpenStatus = useCallback(() => openStatusRef.current(), []);
   const assistantHeader = useAssistantThreadHeader({
     project: selectedThreadProject,
     thread: selectedThread,
     isGitRepo: gitStatus.data?.isRepo ?? true,
     onProjectDeleted: leaveDeletedThread,
-    onOpenStatus: handleOpenStatus,
   });
   const { showGitControls } = assistantHeader;
   const assistantToolbarItems = useMemo(
@@ -475,13 +467,11 @@ function ThreadRouteContent(
       quiet.activeCount);
   const assistantTab = assistantScreen?.showTabBar === true;
   const headerHeight = useContext(HeaderHeightContext) ?? 0;
-  // A Project coordinator on iPhone: menu button and circular Summary count.
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
     decisionsOpen: params.decisionsOpen === true,
     closeDecisions: () => navigation.dispatch(CommonActions.setParams({ decisionsOpen: false })),
-    onOpenSummary: handleOpenStatus,
   });
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
@@ -494,19 +484,11 @@ function ThreadRouteContent(
     hasPhoneProject: phoneProject !== null,
     hasAssistantScreen: assistantScreen !== null,
   });
-  // Reserve the wider toolbar on both sides so UIKit can center even a truncated title.
-  // When projectChrome owns the right slot (single 44pt circle), do not reserve 120pt for
-  // assistantHeader.iosItems, which are not mounted on the Project coordinator.
-  const hasStatusCount =
-    projectChrome === null &&
-    assistantHeader.iosItems.some(
-      (item) => item.type === "custom" && item.identifier === "thread-right-status-count",
-    );
   const projectTitleMaxWidth = phoneCoordinator
     ? coordinatorTitleMaxWidth({
         windowWidth,
         safeAreaHorizontal: Math.max(safeAreaInsets.left, safeAreaInsets.right),
-        hasStatusCount,
+        hasStatusCount: false,
       })
     : undefined;
   const projectHeader = useCallback(
@@ -681,22 +663,6 @@ function ThreadRouteContent(
     setInspectorSelection({ routeThreadIdentity, mode: "git" });
     showAuxiliaryPane("inspector");
   }, [fileInspector.supported, navigation, routeThreadIdentity, selectedThread, showAuxiliaryPane]);
-  openStatusRef.current = () => {
-    if (selectedThreadProject === null) return;
-    if (!fileInspector.supported) {
-      navigation.navigate("ProjectStatus", {
-        environmentId: String(selectedThreadProject.environmentId),
-        projectId: String(selectedThreadProject.id),
-      });
-      return;
-    }
-    if (inspectorMode === "status" && panes.auxiliaryPaneVisible) {
-      toggleAuxiliaryPane();
-      return;
-    }
-    setInspectorSelection({ routeThreadIdentity, mode: "status" });
-    showAuxiliaryPane("inspector");
-  };
   const handleOpenFilesInspector = useCallback(() => {
     if (selectedThread === null || selectedThreadCwd === null) {
       return;
@@ -792,17 +758,6 @@ function ThreadRouteContent(
       selectedThreadProject?.title,
     ],
   );
-  const StatusInspector = useCallback(
-    () =>
-      selectedThreadProject !== null ? (
-        <ProjectStatusInspector
-          project={selectedThreadProject}
-          headerInset={inspectorHeaderInset}
-          onClose={toggleAuxiliaryPane}
-        />
-      ) : null,
-    [inspectorHeaderInset, selectedThreadProject, toggleAuxiliaryPane],
-  );
   const RouteInspector = useCallback(
     () => props.renderInspector?.(inspectorHeaderInset),
     [inspectorHeaderInset, props.renderInspector],
@@ -815,14 +770,12 @@ function ThreadRouteContent(
           Git={showGitControls ? GitInspector : undefined}
           mode={inspectorMode}
           Route={props.renderInspector ? RouteInspector : undefined}
-          Status={StatusInspector}
         />
       ),
     [
       FilesInspector,
       GitInspector,
       RouteInspector,
-      StatusInspector,
       inspectorMode,
       props.renderInspector,
       showGitControls,
@@ -1344,6 +1297,10 @@ function ThreadRouteContent(
           statuses={selectedThreadProject?.assistant?.statuses}
         >
           <ThreadDetailScreen
+            statusTarget={params.statusCard}
+            consumeStatusTarget={() =>
+              navigation.dispatch(CommonActions.setParams({ statusCard: undefined }))
+            }
             selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
             repository={selectedThreadProject?.repositoryIdentity ?? null}
             contentPresentation={contentPresentation}

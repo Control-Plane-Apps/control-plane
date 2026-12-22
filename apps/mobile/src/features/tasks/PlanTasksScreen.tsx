@@ -28,7 +28,6 @@ import {
   type TaskLifecycleProject,
 } from "@cp/client-runtime/state/projects";
 import {
-  recommendationReplyText,
   findGlobalAssistantProject,
   taskPeriodFor,
   TASK_INTENT_MAX,
@@ -61,7 +60,7 @@ import { AssistantMark } from "../assistant/AssistantMark";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { statusReplyTagFor } from "../status/projectStatus.logic";
 import { prepareStatusReply } from "../status/ProjectStatusRouteScreen";
-import { sendThreadMessage } from "../status/statusReplyStore";
+
 import { PlanTaskRow, type PlanTaskRowContext } from "./PlanTaskRow";
 import { ReorderableTaskRows, type TaskDropTargets } from "./ReorderableTaskRows";
 import { CHECK_OFF_LINGER_MS, withLingeringTasks } from "./taskCheckOff";
@@ -306,8 +305,15 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const listTasks = useMemo(() => withLingeringTasks(tasks, lingering), [tasks, lingering]);
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
 
-  const context: PlanTaskRowContext = useMemo(
-    () => ({
+  const context: PlanTaskRowContext = useMemo(() => {
+    const openStatus = (project: EnvironmentProject, status: ProjectStatus) =>
+      navigation.navigate("ProjectStatus", {
+        environmentId: String(project.environmentId),
+        projectId: String(project.id),
+        statusId: status.id,
+        openedAt: status.decision?.openedAt,
+      });
+    return {
       today,
       actions,
       projects,
@@ -324,28 +330,15 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         setSelectedIds(new Set([task.id]));
       },
       onHandToAssistant: (task: Task) => void handToAssistant([task]),
-      onOpenStatus: (project: EnvironmentProject) =>
-        navigation.navigate("ProjectStatus", {
-          environmentId: String(project.environmentId),
-          projectId: String(project.id),
-        }),
-      onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => {
-        const coordinatorId = project.assistant?.coordinatorThreadId;
-        if (coordinatorId === undefined || status.decision === undefined) return;
-        void sendThreadMessage({
-          environmentId: project.environmentId,
-          threadId: coordinatorId,
-          text: recommendationReplyText(status, status.decision),
-        });
-      },
+      onOpenStatus: openStatus,
+      onAnswerStatus: openStatus,
       onReplyStatus: (project: EnvironmentProject, status: ProjectStatus) => {
         const threadId = prepareStatusReply(project, statusReplyTagFor(status, "answer"));
         if (threadId !== null) openThread(project, threadId);
       },
       onOpenThread: openThread,
-    }),
-    [actions, handToAssistant, linger, navigation, openThread, projects, showUndo, today],
-  );
+    };
+  }, [actions, handToAssistant, linger, navigation, openThread, projects, showUndo, today]);
 
   const lifecycleProjects = projects as ReadonlyArray<TaskLifecycleProject>;
   const visible = useCallback(
