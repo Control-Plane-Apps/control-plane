@@ -1,10 +1,12 @@
 import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   isLinkTokenScopes,
+  isRenewableLinkSubject,
   linkSubjectHolder,
   LINK_HOLDER_ID_PATTERN,
 } from "../agentMachines/linkToken.ts";
 import { Reach } from "../reach/Reach.ts";
+import { AgentNotes, withAgentNotes } from "../statusBoard/agentNotes.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
@@ -449,10 +451,17 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // Notes go to a linked machine only. Another client can hold a token with the same scopes.
+          const linked =
+            principal.method === "bearer-access-token" &&
+            isLinkTokenScopes([...principal.scopes]) &&
+            isRenewableLinkSubject(principal.subject);
+          const notes = yield* AgentNotes;
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
+              ...(linked ? { threads: withAgentNotes(snapshot.threads, notes) } : {}),
               projectPeerMessageLimits: true,
               projectRequiredModel: true,
               projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,

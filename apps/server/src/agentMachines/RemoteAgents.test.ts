@@ -9,6 +9,7 @@ import {
   ThreadId,
   TurnId,
   MessageId,
+  type OrchestrationEvent,
   type OrchestrationThreadDetailPage,
 } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
@@ -34,6 +35,7 @@ import {
 } from "../orchestration/agentProtocol.ts";
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
+import { makeAgentNotes, withAgentNotes } from "../statusBoard/agentNotes.ts";
 import { linkTokenSubject } from "./linkToken.ts";
 import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
@@ -1032,6 +1034,23 @@ describe("RemoteAgents.reserve and start", () => {
         expect(start.message.text).toContain("You are running on Mac Mini");
         expect(start.message.text).toContain("Compare plans.");
         expect(start.runtimeMode).toBe("approval-required");
+        // With no creator to go by, that machine knows its agent by this message.
+        const notes = makeAgentNotes();
+        for (const role of ["user", "assistant"] as const)
+          notes.record({
+            type: "thread.message-sent",
+            metadata: {},
+            occurredAt: start.createdAt,
+            payload: {
+              threadId: start.threadId,
+              messageId: role === "user" ? start.message.messageId : "reply",
+              role,
+              text: "The plans are compared.",
+              streaming: false,
+            },
+          } as unknown as OrchestrationEvent);
+        const placed = makePeerThread(start.threadId, { hasPendingUserInput: true });
+        expect(withAgentNotes([placed], notes)[0]!.agentNote?.text).toBe("The plans are compared.");
       }
       expect(record.state).toBe("open");
       expect(record.inFlight).toMatchObject({

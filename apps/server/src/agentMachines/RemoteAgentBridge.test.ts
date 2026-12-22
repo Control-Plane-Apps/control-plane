@@ -40,6 +40,7 @@ import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { projectRemoteAgent } from "./statusPlacements.ts";
 import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contracts";
+import { StatusProgressSinks } from "../statusBoard/linkedProgress.ts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { agentDeliveryStartId, assignmentAnswer } from "../orchestration/agentProtocol.ts";
 import {
@@ -218,6 +219,7 @@ const harness = (options: HarnessOptions = {}) => {
   const project = options.project ?? homeProject();
   const bridgeDependencies = Layer.mergeAll(
     Layer.mock(OrchestrationEngineService)({
+      subscribeDomainEvents: Effect.succeed(Stream.never),
       latestSequence: Effect.sync(() => appended.length),
       dispatch: (command) =>
         Effect.sync(() => {
@@ -4421,3 +4423,86 @@ describe("restart-split linked results", () => {
     });
   }
 });
+
+it.effect("hands each successful poll to the Status board without changing the poll", () => {
+  const h = harness();
+  const sent: string[] = [];
+  return h
+    .run(
+      Effect.gen(function* () {
+        const bridge = yield* RemoteAgentBridge;
+        yield* seed(h, { createdAt: "1970-01-01T00:00:01.000Z", inFlight: null });
+        const thread = makePeerThread("remote-1", {
+          createdAt: "1970-01-01T00:00:01.000Z",
+          hasPendingUserInput: true,
+        });
+        h.peer.threads.set("remote-1", thread);
+        yield* bridge.start();
+        // The start forks its loops. One interval lets the first poll and its delivery run.
+        yield* TestClock.adjust("4 seconds");
+        const store = yield* RemoteAgentStore;
+        const record = Option.getOrThrow(yield* store.get("remote-1"));
+        expect(record.lastPhase).toBe("waiting_for_input");
+        expect(sent).toEqual(["waiting"]);
+      }).pipe(Effect.scoped),
+    )
+    .pipe(
+      Effect.provideService(
+        StatusProgressSinks,
+        new Set([{ progress: (p) => Effect.sync(() => void sent.push(p.kind)) }]),
+      ),
+    );
+});
+
+for (const observer of ["fails", "never returns", "cannot read the snapshot"] as const) {
+  it.effect(`delivers a result on the same poll when the Status observer ${observer}`, () => {
+    const h = harness();
+    let calls = 0;
+    const sink = {
+      progress: () =>
+        Effect.suspend(() => {
+          calls++;
+          return observer === "never returns" ? Effect.never : Effect.die("observer broke");
+        }),
+    };
+    const createdAt = "1970-01-01T00:00:01.000Z";
+    return h
+      .run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, { createdAt }, { createdAt, hasPendingUserInput: true }, finishedMessages);
+          yield* bridge.start();
+          // The agent waits first, so the observer is busy with that when the result comes.
+          yield* TestClock.adjust("1 second");
+          expect(calls).toBe(1);
+          expect(h.pushes()).toHaveLength(0);
+          h.peer.threads.set(
+            "remote-1",
+            makePeerThread("remote-1", {
+              createdAt,
+              latestTurn: completedTurn(),
+              // Fresh progress on the result's own poll, so waiting for the observer would show.
+              agentNote: { text: "The plans are compared.", at: createdAt },
+              ...(observer === "cannot read the snapshot" ? { pullRequests: null as never } : {}),
+            }),
+          );
+          // No clock moves here: delivery may not wait for the observer at all.
+          const poll = yield* Effect.forkChild(bridge.pollOnce, { startImmediately: true });
+          for (let i = 0; i < 1_000 && !poll.pollUnsafe(); i++) yield* Effect.yieldNow;
+          expect(poll.pollUnsafe()).toBeDefined();
+          expect(h.pushes().map((push) => push.commandId)).toEqual([
+            "cp-push:remote-1:cp-agent-message:coordinator:r1",
+          ]);
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+          // Later polls keep working and deliver it once.
+          yield* TestClock.adjust("30 seconds");
+          expect(h.pushes()).toHaveLength(1);
+          // The observer did get to that note, or was stopped by the snapshot it cannot read.
+          if (observer === "cannot read the snapshot") expect(calls).toBeGreaterThanOrEqual(1);
+          else expect(calls).toBeGreaterThanOrEqual(2);
+        }).pipe(Effect.scoped),
+      )
+      .pipe(Effect.provideService(StatusProgressSinks, new Set([sink])));
+  });
+}
