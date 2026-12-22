@@ -28,6 +28,7 @@ import {
   runAttachmentSideEffects,
 } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { ThreadDeletionReactor } from "../orchestration/Services/ThreadDeletionReactor.ts";
+import { nextSlotDelayMs, SWEEP_OFFSETS } from "../orchestration/sweepSchedule.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   computeRetentionCutoffIso,
@@ -1584,8 +1585,10 @@ const make = Effect.gen(function* () {
               let cutShort = false;
 
               // True (and records that work was left for a later tick) once the tick budget is spent.
+              // Every step asks first, so this is also where waiting requests get a turn.
               const overBudget = () =>
-                Clock.currentTimeMillis.pipe(
+                Effect.yieldNow.pipe(
+                  Effect.andThen(Clock.currentTimeMillis),
                   Effect.map((nowMs) => {
                     const exceeded = nowMs - tickStartedMs >= policy.tickBudgetMs;
                     if (exceeded) cutShort = true;
@@ -2416,7 +2419,6 @@ const make = Effect.gen(function* () {
                     break;
                   }
                   if (yield* overBudget()) break;
-                  yield* Effect.yieldNow;
                 }
 
                 let bStopped = false;
@@ -2863,12 +2865,20 @@ const make = Effect.gen(function* () {
     // Sweep every sweepIntervalMs with batchRows, or every backlogSweepIntervalMs with
     // backlogBatchRows while a backlog drains.
     const loop = Effect.gen(function* () {
-      let delayMs = policy.sweepIntervalMs;
+      // Steady sweeps keep to their own slot, away from the minute sweeps.
+      const anchorMs =
+        (yield* Clock.currentTimeMillis) + Duration.toMillis(SWEEP_OFFSETS.databaseRetention);
+      const steadyDelayMs = Effect.map(Clock.currentTimeMillis, (nowMs) =>
+        nextSlotDelayMs(nowMs, anchorMs, policy.sweepIntervalMs),
+      );
+      let delayMs = yield* steadyDelayMs;
       let batchRows = policy.batchRows;
       for (;;) {
         yield* Effect.sleep(Duration.millis(delayMs));
         const result = yield* tick(batchRows);
-        delayMs = nextSweepDelayMs(policy, result);
+        delayMs = isBacklogDraining(result)
+          ? nextSweepDelayMs(policy, result)
+          : yield* steadyDelayMs;
         batchRows = nextSweepBatchRows(policy, result);
       }
     });

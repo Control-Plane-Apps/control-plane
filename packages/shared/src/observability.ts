@@ -134,8 +134,49 @@ export interface TraceSink {
   close: () => Effect.Effect<void>;
 }
 
+/**
+ * The longest silence between two span events (a span starting or ending). While
+ * the main thread is blocked no span can start or end, so the silence that covers a
+ * stall names the work around it.
+ */
+export interface SpanSilence {
+  readonly ms: number;
+  /** The span that started or ended last before the silence. */
+  readonly before: Tracer.AnySpan | undefined;
+  /** The span that started or ended first after it, or undefined when none has yet. */
+  readonly after: Tracer.AnySpan | undefined;
+}
+
+/** Remembers only the longest silence since the last `take`, so noting an event stays cheap. */
+export class SpanActivity {
+  private lastAtMs = performance.now();
+  private last: Tracer.AnySpan | undefined;
+  private longest: SpanSilence = { ms: 0, before: undefined, after: undefined };
+
+  note(span: Tracer.AnySpan): void {
+    const atMs = performance.now();
+    const ms = atMs - this.lastAtMs;
+    if (ms > this.longest.ms) this.longest = { ms, before: this.last, after: span };
+    this.lastAtMs = atMs;
+    this.last = span;
+  }
+
+  /** The longest silence since the last call, counting one that is still open. */
+  take(): SpanSilence {
+    const atMs = performance.now();
+    const openMs = atMs - this.lastAtMs;
+    const longest =
+      openMs > this.longest.ms ? { ms: openMs, before: this.last, after: undefined } : this.longest;
+    this.longest = { ms: 0, before: undefined, after: undefined };
+    this.lastAtMs = atMs;
+    return longest;
+  }
+}
+
 export interface LocalFileTracerOptions extends TraceSinkOptions {
   readonly delegate?: Tracer.Tracer;
+  /** Told about every span start and end. */
+  readonly activity?: SpanActivity;
   readonly sink?: TraceSink;
 }
 
@@ -454,14 +495,17 @@ class LocalFileSpan implements Tracer.Span {
   events: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>;
   private readonly delegate: Tracer.Span;
   private readonly push: (record: EffectTraceRecord) => void;
+  private readonly activity: SpanActivity | undefined;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
     delegate: Tracer.Span,
     push: (record: EffectTraceRecord) => void,
+    activity: SpanActivity | undefined,
   ) {
     this.delegate = delegate;
     this.push = push;
+    this.activity = activity;
     this.name = delegate.name;
     this.spanId = delegate.spanId;
     this.traceId = delegate.traceId;
@@ -476,6 +520,7 @@ class LocalFileSpan implements Tracer.Span {
     };
     this.attributes = new Map();
     this.events = [];
+    activity?.note(this);
   }
 
   end(endTime: bigint, exit: Exit.Exit<unknown, unknown>): void {
@@ -486,6 +531,7 @@ class LocalFileSpan implements Tracer.Span {
       exit,
     };
     this.delegate.end(endTime, exit);
+    this.activity?.note(this);
 
     if (this.sampled) {
       this.push(spanToTraceRecord(this));
@@ -530,7 +576,12 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
 
   return Tracer.make({
     span(spanOptions) {
-      return new LocalFileSpan(spanOptions, delegate.span(spanOptions), sink.push);
+      return new LocalFileSpan(
+        spanOptions,
+        delegate.span(spanOptions),
+        sink.push,
+        options.activity,
+      );
     },
     ...(delegate.context ? { context: delegate.context } : {}),
   });

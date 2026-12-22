@@ -16,7 +16,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -26,6 +25,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+import { repeatOnSlots, type SweepStart } from "./sweepSchedule.ts";
 import { pullRequestMatchesProject, readSweepSnapshot } from "./ThreadPullRequestReactor.ts";
 import {
   isAutoSettlementCandidate,
@@ -36,7 +36,7 @@ import {
 export class ThreadSettlementReactor extends Context.Service<
   ThreadSettlementReactor,
   {
-    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly start: (options?: SweepStart) => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
   }
 >()("t3/orchestration/ThreadSettlementReactor") {}
@@ -115,6 +115,8 @@ export const make = Effect.gen(function* () {
     // dispatch skips it for this snapshot instead of retrying through a lookup.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+        // Most threads settle nothing and never wait, so give requests a turn per thread.
+        yield* Effect.yieldNow;
         const settings = resolveProjectSettings(
           yield* settingsService.getSettings,
           thread.projectId,
@@ -313,6 +315,7 @@ export const make = Effect.gen(function* () {
       groups.values(),
       (group) =>
         Effect.gen(function* () {
+          yield* Effect.yieldNow;
           const pullRequest = yield* pullRequestFor(group);
           if (pullRequest === undefined) return;
           yield* Effect.forEach(group, (thread) => settleThread(thread, pullRequest), {
@@ -371,17 +374,17 @@ export const make = Effect.gen(function* () {
 
   const start: ThreadSettlementReactor["Service"]["start"] = Effect.fn(
     "ThreadSettlementReactor.start",
-  )(function* () {
+  )(function* (options) {
     const settingsChanges = yield* settingsService.subscribeChanges;
     const mergedPullRequests = yield* pullRequests.subscribeMerges;
     const events = yield* engine.subscribeDomainEvents;
     const initialSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     let lastSettlementSettings = autoSettlementSettingsKey(initialSettings);
     yield* forkParked(
-      Effect.gen(function* () {
-        yield* worker.enqueue(undefined);
-        yield* worker.drain;
-      }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
+      repeatOnSlots(worker.enqueue(undefined).pipe(Effect.andThen(worker.drain)), {
+        interval: "1 minute",
+        ...options,
+      }),
     );
     yield* forkParked(
       Stream.runForEach(settingsChanges, (settings) => {

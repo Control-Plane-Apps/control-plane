@@ -1,7 +1,4 @@
-import {
-  canonicalRepositoryKey,
-  sourceControlRepositorySelector,
-} from "@cp/shared/sourceControl";
+import { canonicalRepositoryKey, sourceControlRepositorySelector } from "@cp/shared/sourceControl";
 import {
   CommandId,
   type OrchestrationEvent,
@@ -18,7 +15,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -29,11 +25,12 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+import { repeatOnSlots, type SweepStart } from "./sweepSchedule.ts";
 
 export class ThreadPullRequestReactor extends Context.Service<
   ThreadPullRequestReactor,
   {
-    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly start: (options?: SweepStart) => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
   }
 >()("t3/orchestration/ThreadPullRequestReactor") {}
@@ -173,6 +170,8 @@ export const make = Effect.gen(function* () {
       groups.values(),
       (group) =>
         Effect.gen(function* () {
+          // Cached lookups never leave this fiber, so give waiting requests a turn per group.
+          yield* Effect.yieldNow;
           const first = group[0]!;
           const snapshotProject = projects.get(first.projectId);
           if (snapshotProject === undefined) return finishBackfill(group);
@@ -303,6 +302,7 @@ export const make = Effect.gen(function* () {
             updates,
             ({ thread, branchPullRequest, replacement }) =>
               Effect.gen(function* () {
+                yield* Effect.yieldNow;
                 const uuid = yield* crypto.randomUUIDv4;
                 yield* engine.dispatch({
                   type: "thread.pull-request.sync",
@@ -401,20 +401,21 @@ export const make = Effect.gen(function* () {
     return Effect.void;
   };
 
-  const start = Effect.fn("ThreadPullRequestReactor.start")(function* () {
+  const start = Effect.fn("ThreadPullRequestReactor.start")(function* (options?: SweepStart) {
     const events = yield* engine.subscribeDomainEvents;
     yield* forkParked(Stream.runForEach(events, processEvent));
     // Run without client demand. Saved branch lookups share GitManager's
     // provider cache and retry backoff with status and automatic settlement.
     yield* forkParked(
-      Effect.gen(function* () {
-        yield* worker.enqueue({ threadId: null, refresh: false, backfill: true });
-        yield* worker.drain;
-        yield* Effect.gen(function* () {
-          yield* worker.enqueue({ threadId: null, refresh: false });
-          yield* worker.drain;
-        }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.delay("1 minute"));
-      }).pipe(Effect.asVoid),
+      Effect.suspend(() => {
+        let backfill = true;
+        const sweep = Effect.suspend(() => {
+          const request = { threadId: null, refresh: false, backfill };
+          backfill = false;
+          return worker.enqueue(request);
+        }).pipe(Effect.andThen(worker.drain));
+        return repeatOnSlots(sweep, { interval: "1 minute", ...options });
+      }),
     );
   });
 

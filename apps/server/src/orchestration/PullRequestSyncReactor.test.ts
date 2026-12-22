@@ -286,6 +286,40 @@ function applySync(
 }
 
 describe("PullRequestSyncReactor", () => {
+  it.effect("lets waiting requests run while a sweep works through cached pull requests", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const pullRequests = 400;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: pullRequests }, (_, index) =>
+              makeThread(`thread-${index}`, { pullRequests: [makeLink(index + 1, {})] }),
+            ),
+          ),
+        });
+        // Each turn of the event loop is a chance for a request to be answered.
+        let turns = 0;
+        let immediate = setImmediate(function count() {
+          turns += 1;
+          immediate = setImmediate(count);
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => clearImmediate(immediate)));
+        yield* Effect.gen(function* () {
+          const reactor = yield* PullRequestSyncReactor.PullRequestSyncReactor;
+          yield* reactor.start();
+          yield* Deferred.succeed(fixture.activation, undefined);
+          yield* Queue.take(fixture.snapshotReads);
+          const before = turns;
+          yield* reactor.drain;
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, pullRequests);
+          // Eight pull requests are read at a time.
+          assert.isAtLeast(turns - before, pullRequests / 8);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
   it.effect("syncs a newly linked merged PR without waiting for the periodic sweep", () =>
     Effect.scoped(
       Effect.gen(function* () {
