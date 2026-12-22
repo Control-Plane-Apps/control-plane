@@ -37,7 +37,7 @@ const stageLabels = {
   stuck: "Action needed",
 
   queued: "Queued",
-  working: "On track",
+  working: "In progress",
   done: "Done",
 };
 

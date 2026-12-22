@@ -1,7 +1,7 @@
 import { FetchHttpClient } from "effect/unstable/http";
 import packageJson from "../../package.json" with { type: "json" };
 import { requirePeerIdentity } from "../agentMachines/AgentMachineClient.ts";
-import { statusExpiry } from "./statusDecider.ts";
+import { includesRelease, statusExpiry } from "./statusDecider.ts";
 import { currentHandoffs, pendingInterruption, recoveryWake } from "./handoffRecovery.ts";
 
 /**
@@ -286,24 +286,9 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
   ].join("\n");
 }
 
-type Machines = Readonly<Record<string, { readonly baseUrl: string }>>;
-export const fleetOnRelease = <E>(
-  version: string,
-  local: string,
-  machines: Machines,
-  read: (url: string, id: string) => Effect.Effect<string, E>,
-) =>
-  version === local && /^\d+\.\d+\.\d+$/.test(version)
-    ? Effect.forEach(
-        Object.entries(machines),
-        ([id, config]) =>
-          read(config.baseUrl, id).pipe(
-            Effect.map((value) => value === version),
-            Effect.orElseSucceed(() => false),
-          ),
-        { concurrency: 4 },
-      ).pipe(Effect.map((matches) => matches.every(Boolean)))
-    : Effect.succeed(false);
+/** Every machine runs `target` or later. Null is a machine whose version could not be read. */
+export const fleetOnRelease = (target: string, versions: readonly (string | null)[]) =>
+  versions.every((version) => version !== null && includesRelease(version, target));
 
 export const make = Effect.gen(function* () {
   const linkedOwners = yield* makeStatusPlacements;
@@ -578,14 +563,13 @@ export const make = Effect.gen(function* () {
         if (status.state !== "done" || status.dismissedAt || status.scheduleId) continue;
         const target = statusExpiry(status, nowMs);
         if (target === null) yield* expire(projectId, status, null);
-        else if (target === packageJson.version)
+        else if (target && includesRelease(packageJson.version, target))
           deploy.push({ projectId, status, version: target });
         else if (!status.nextDeploy) schedule(Date.parse(statusKindSince(status)) + 86_400_000);
       }
     }
-    // Other release targets are reconsidered at startup after a local update.
-    const release = deploy[0]?.version;
-    if (!release) return;
+    // Later release targets are reconsidered at startup after a local update.
+    if (!deploy.length) return;
     if (!force && nowMs < nextDeployCheck) {
       schedule(nextDeployCheck);
       return;
@@ -593,16 +577,20 @@ export const make = Effect.gen(function* () {
     nextDeployCheck = nowMs + 60_000;
     schedule(nextDeployCheck);
     const machines = config.agentPlacement.machines;
-    const ready = yield* fleetOnRelease(release, packageJson.version, machines, (url, id) =>
-      requirePeerIdentity(url, id).pipe(
-        Effect.map((d) => d.serverVersion),
-        Effect.provide(FetchHttpClient.layer),
-      ),
+    const versions = yield* Effect.forEach(
+      Object.entries(machines),
+      ([id, { baseUrl }]) =>
+        requirePeerIdentity(baseUrl, id).pipe(
+          Effect.map((d) => d.serverVersion),
+          Effect.provide(FetchHttpClient.layer),
+          Effect.orElseSucceed(() => null),
+        ),
+      { concurrency: 4 },
     );
-    if (!ready) return;
     const current = (yield* settings.getSettings).agentPlacement.machines;
     if (Object.entries(current).some(([id, m]) => machines[id]?.baseUrl !== m.baseUrl)) return;
-    for (const { projectId, status } of deploy) yield* expire(projectId, status, release);
+    for (const { projectId, status, version } of deploy)
+      if (fleetOnRelease(version, versions)) yield* expire(projectId, status, version);
   });
 
   const runSweep = (force: boolean) =>

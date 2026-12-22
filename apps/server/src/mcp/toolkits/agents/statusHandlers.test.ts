@@ -1,6 +1,7 @@
 import { readStatusUpdates } from "../../../orchestration/statusUpdates.ts";
 import packageJson from "../../../../package.json" with { type: "json" };
 import * as Deferred from "effect/Deferred";
+import { FetchHttpClient } from "effect/unstable/http";
 import { quietStatus } from "../../../orchestration/quietStatus.ts";
 import { overviewProjectsOf } from "../assistant/handlers.ts";
 import { AssistantNeedsYou } from "../../../reach/AssistantNeedsYou.ts";
@@ -451,6 +452,20 @@ describe("cp_status_set", () => {
           status: { kind: "in-progress", summary },
         });
         expect(result.status?.detail).toBeFalsy();
+      }),
+    ),
+  );
+  it.effect("keeps a plain reason on a question and warns when a reason is hidden", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const plain = "This blocks the 0.0.142 release.";
+        const shown = yield* tools.set(COORDINATOR, { ...PAYOUTS, detail: plain, why: plain });
+        expect(shown).not.toHaveProperty("boardWarning");
+        expect(shown.status).toMatchObject({ detail: plain, decision: { why: plain } });
+        const why = "Receipt abcdef0123 was accepted.";
+        const hidden = yield* tools.set(COORDINATOR, { ...PAYOUTS, detail: plain, why });
+        expect(hidden.boardWarning).toContain("reason");
       }),
     ),
   );
@@ -1848,6 +1863,161 @@ describe("checking off finished workstreams", () => {
         expect(visible[0]?.kind).toBe("in-progress");
         expect(visible[0]?.dismissedAt).toBeUndefined();
       }),
+    ),
+  );
+
+  const installed = packageJson.version;
+  const install = (version: string) => {
+    packageJson.version = version;
+  };
+  const eventCount = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [row] = yield* sql<{ count: number }>`SELECT count(*) AS count FROM orchestration_events`;
+    return row!.count;
+  });
+  // A new reactor stands in for the restart that installs a release.
+  const restartSweep = StatusDeadlineReactor.make.pipe(
+    Effect.provide(ProjectionProjectRepositoryLive),
+    Effect.flatMap((reactor) => reactor.sweep),
+  );
+  const release = (complete: boolean) => ({
+    nextDeploy: true,
+    outcomes: ["Exported", "Tested", "In the build"].map((label) => ({ label, complete })),
+  });
+  const LINE = { id: "export", title: "Report export", summary: "The export is ready." } as const;
+  const exportRow = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, "export"));
+
+  it.effect("clears a superseded release once no machine is older, offline or unknown", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        install("0.0.142");
+        const peers: Record<string, string | null> = { a: "0.0.143", b: null };
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          agentPlacement: {
+            machines: Object.fromEntries(
+              Object.keys(peers).map((id) => [
+                id,
+                { label: id, baseUrl: `http://${id}.test`, enabled: true, preference: 50 },
+              ]),
+            ),
+          },
+        });
+        const answer = ((input: string | URL | Request) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const environmentId = url.hostname.split(".")[0]!;
+          const serverVersion = peers[environmentId];
+          if (!serverVersion) return Promise.reject(new Error("offline"));
+          return Promise.resolve(
+            Response.json({
+              environmentId,
+              label: environmentId,
+              platform: { os: "linux", arch: "x64" },
+              serverVersion,
+              orchestrationProtocolVersion: 1,
+              capabilities: { repositoryIdentity: true },
+            }),
+          );
+        }) as typeof globalThis.fetch;
+        const sweep = restartSweep.pipe(Effect.provideService(FetchHttpClient.Fetch, answer));
+        yield* (yield* statusTools).set(COORDINATOR, {
+          ...LINE,
+          ...release(true),
+          kind: "done",
+          deployVersion: "0.0.99",
+        });
+        const before = yield* eventCount;
+        for (const version of [null, "0.0.98", "unknown"]) {
+          peers.b = version;
+          yield* sweep;
+          expect((yield* exportRow).dismissedAt).toBeUndefined();
+        }
+        expect(yield* eventCount).toBe(before);
+        peers.b = "0.0.100";
+        yield* sweep;
+        yield* sweep;
+        expect((yield* exportRow).dismissedAt).toBeDefined();
+        expect(yield* eventCount).toBe(before + 1);
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
+    ),
+  );
+
+  it.effect("moves slipped work to the release that ships it, once, across restarts", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        install("0.0.141");
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...LINE, ...release(false), kind: "in-progress" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.142");
+        install("0.0.142");
+        yield* restartSweep;
+        yield* tools.set(COORDINATOR, { ...LINE, ...release(true), kind: "done" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.143");
+        const before = yield* eventCount;
+        yield* restartSweep;
+        yield* restartSweep;
+        expect((yield* exportRow).dismissedAt).toBeUndefined();
+        expect(yield* eventCount).toBe(before);
+        // Another write on finished work keeps its release.
+        install("0.0.143");
+        yield* tools.set(COORDINATOR, { ...LINE, kind: "done" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.143");
+        const written = yield* eventCount;
+        yield* restartSweep;
+        yield* restartSweep;
+        expect((yield* exportRow).dismissedAt).toBeDefined();
+        expect(yield* eventCount).toBe(written + 1);
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
+    ),
+  );
+
+  it.effect("moves a slipped line on Done, Undo Done and Done, unless its version was chosen", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const act = (id: string, action: "done" | "undo-done", version: string) =>
+          Effect.flatMap(DateTime.now, (now) =>
+            dispatch({
+              type: "project.status.action",
+              commandId: nextCommandId(),
+              projectId: PROJECT_ID,
+              coordinatorThreadId: COORDINATOR,
+              statusId: id,
+              version,
+              action,
+              taskId: TaskId.make(id + "-task"),
+              createdAt: DateTime.formatIso(now),
+            }),
+          );
+        for (const chosen of [false, true]) {
+          install("0.0.141");
+          const id = chosen ? "chosen" : "planned";
+          const row = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, id));
+          yield* tools.set(COORDINATOR, {
+            ...release(true),
+            id,
+            title: id,
+            summary: "Check the report.",
+            action: "Open the report.",
+            kind: "your-move",
+            ...(chosen ? { deployVersion: "0.0.142" } : {}),
+          });
+          const opened = (yield* row).kindSince!;
+          install("0.0.142");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "done", opened);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.143");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "undo-done", opened);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.143");
+          install("0.0.143");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "done", (yield* row).kindSince!);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.144");
+          yield* restartSweep;
+          expect((yield* row).dismissedAt !== undefined).toBe(chosen);
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
     ),
   );
 

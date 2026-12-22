@@ -203,6 +203,8 @@ export const ProjectStatus = Schema.Struct({
   ...kindFields,
   nextDeploy: Schema.optionalKey(Schema.Boolean),
   deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  /** The coordinator chose `deployVersion`, so late work never moves it. */
+  deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -265,8 +267,20 @@ export function isStatusProgress(text: string): boolean {
     )
   );
 }
+/** A question's reason stays unless it holds an internal record. Versions, counts and everyday
+ * words such as "scope" or "receipts" are plain language here. */
+export function isStatusReason(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/#\d{2,}|\b(?:PR|pull request)\s*#?\d+|\bcp[-_][a-z]+[-_][\w-]+|\b(?:scopeVersion|phaseId|requestId|threadId|assignmentId|commandId|messageId)\b|\bscope\s+v\d+|\breceipts?\s*(?:[:=]|(?:id|revision)\b)|\b(?:phase|request|thread|assignment|agent|commit)\s+id\b/i.test(
+      text,
+    ) &&
+    // A commit or thread ID mixes digits and letters. A plain number or word does not.
+    !/\b(?=[a-f]*\d)(?=\d*[a-f])[\da-f]{7,}\b/i.test(text)
+  );
+}
 export function statusDecisionContext(detail: string | undefined, why: string | undefined) {
-  return [detail, why].filter((text): text is string => !!text && isStatusProgress(text)).join(" ");
+  return [detail, why].filter((text): text is string => !!text && isStatusReason(text)).join(" ");
 }
 
 export function isExternalStatusWait(text: string) {

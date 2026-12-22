@@ -60,7 +60,7 @@ function Mark({ line }: { line: CardLine }) {
       role="img"
       aria-label={
         {
-          working: "On track",
+          working: "In progress",
           queued: "Queued",
 
           question: "Needs you",

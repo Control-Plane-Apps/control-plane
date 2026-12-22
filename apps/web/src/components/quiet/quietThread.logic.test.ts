@@ -113,8 +113,8 @@ describe("quiet coordinator timeline", () => {
   });
   it("keeps direct and uncertain answers, errors and permissions, with raw receipts available", () => {
     const view = quietTimeline(quietState("coordinator", state), messages, work);
-    expect(view.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
-    expect(view.hidden.map((m) => m.id)).toEqual(["request", "routine"]);
+    expect(view.messages.map((m) => m.id)).toEqual(["routine", "person", "reply", "unknown"]);
+    expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
     expect(plain(view)).toEqual(work.slice(1));
     expect(view.work).toEqual(work.slice(1));
     expect(messages).toHaveLength(5);
@@ -136,7 +136,7 @@ describe("quiet coordinator timeline", () => {
     for (const activeCount of [0, 2]) {
       const result = quietTimeline({ ...state, activeCount }, messages, internal);
       expect(result.work).toEqual([]);
-      expect(result.messages.map((m) => m.id)).toEqual(["person", "reply", "unknown"]);
+      expect(result.messages.map((m) => m.id)).toEqual(["routine", "person", "reply", "unknown"]);
     }
     expect(quietTimeline(undefined, messages, internal).work).toBe(internal);
     expect(quietTimeline(state, messages, internal, true).work).toEqual(internal);
@@ -151,7 +151,7 @@ describe("quiet coordinator timeline", () => {
     const view = quietTimeline(state, [...messages, message("steer", "user", "auto")], work);
     expect(view.hidden.map((m) => m.id)).toEqual(["request"]);
   });
-  it("hides explicitly automated replies but retains schedules", () => {
+  it("keeps uncertain replies without board evidence and retains schedules", () => {
     const past = { ...message("old", "assistant", "past"), quiet: true };
     const scheduled = {
       ...message("schedule", "user", "brief", true),
@@ -161,7 +161,35 @@ describe("quiet coordinator timeline", () => {
       ...message("unknown", "user", "other"),
       source: { kind: "agent" as const, threadId: ThreadId.make("worker") },
     };
-    expect(quietTimeline(state, [past, scheduled, unknown], []).messages).toEqual([scheduled]);
+    expect(quietTimeline(state, [past, scheduled, unknown], []).messages).toEqual([
+      past,
+      scheduled,
+    ]);
+  });
+  it.each([
+    ["live", undefined],
+    ["after a reload", true],
+  ] as const)("shows the answer to a delegated question %s", (_when, quiet) => {
+    const thread = [
+      message("ask", "user", "asked"),
+      message("delegated", "assistant", "asked"),
+      message("result", "user", "auto", true),
+      message("thinking", "reasoning", "auto"),
+      { ...message("final", "assistant", "auto"), ...(quiet ? { quiet } : {}) },
+    ];
+    const unlinked = {
+      ...state,
+      activity: [{ id: "auto", at, source: "Agent", action: "Agent turn", turnId: "auto" }],
+    };
+    // The answer also survives once its turn leaves the bounded activity window.
+    for (const current of [state, unlinked, { ...state, activity: [] }]) {
+      const view = quietTimeline(current, thread, work);
+      expect(view.messages.map((m) => m.id)).toEqual(["ask", "delegated", "final"]);
+      expect(view.hidden.map((m) => m.id)).toEqual(["result", "thinking"]);
+      expect(view.work).toEqual(work.slice(1));
+    }
+    const assistant = quietTimeline(state, thread, work, true).messages.map((m) => m.id);
+    expect(assistant).toEqual(["ask", "delegated"]);
   });
   it("ignores older detail snapshots while preserving cross-device reads", () => {
     const newer = { ...state, revision: 2 };
@@ -611,7 +639,7 @@ it("merges earlier answer and turn evidence once and respects a durable direct s
   const page = [answer, old];
   const current = quietState("coordinator", state, state, page)!;
   const view = quietTimeline(current, page, []);
-  expect(view.messages).toEqual([answer]);
+  expect(view.messages).toEqual([answer, old]);
   expect(view.work).toEqual([]);
   expect(current.answerReceipts).toEqual(answer.quietEvidence.answers);
   expect(quietTimeline(current, [answer, { ...old, quiet: false }], []).messages).toHaveLength(2);

@@ -23,6 +23,7 @@ import {
   remoteStatusAgentShell,
   isStatusBoardVisible,
   isStatusProgress,
+  isStatusReason,
   isExternalStatusWait,
   withStatusKind,
   statusStateForKind,
@@ -163,6 +164,8 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     return `Deadline '${deadline}' is not an ISO date-time.`;
   }
   const { update, detail, summary } = input;
+  // On a question, detail is part of the reason the user reads before answering.
+  const readableDetail = input.kind === "decide" ? isStatusReason : isStatusProgress;
   return {
     kind: "upsert",
     id: input.id,
@@ -183,7 +186,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
     ...(summary !== undefined
       ? { summary: isStatusProgress(summary) ? summary : (input.title ?? input.kind) }
       : {}),
-    ...(detail !== undefined && (!detail || isStatusProgress(detail)) ? { detail } : {}),
+    ...(detail !== undefined && (!detail || readableDetail(detail)) ? { detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
     ...(input.question !== undefined ? { question: input.question } : {}),
     ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
@@ -420,15 +423,24 @@ export const makeStatusCore = Effect.gen(function* () {
       const stale = rows.flatMap(({ status, stale: reason }) =>
         reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
       );
+      const asking = input.kind === "decide";
+      const updates = [input.summary, input.update, asking ? undefined : input.detail];
+      const boardWarning = [
+        ...(updates.some((t) => t && !isStatusProgress(t))
+          ? [
+              "Rewrite the update in one or two plain sentences about what changed and what comes next. Omit internal identifiers, counts and receipts.",
+            ]
+          : []),
+        ...([input.why, asking ? input.detail : undefined].some((t) => t && !isStatusReason(t))
+          ? [
+              "The user cannot see the reason on this question. Rewrite it in plain words without commit, thread or receipt details.",
+            ]
+          : []),
+      ].join(" ");
       return {
         id: input.id,
         status: rawSaved ? withStatusKind(rawSaved) : null,
-        ...([input.summary, input.update, input.detail].some((t) => t && !isStatusProgress(t))
-          ? {
-              boardWarning:
-                "State saved. Rewrite the update in one or two plain sentences about what changed and what comes next. Omit internal identifiers, counts and receipts.",
-            }
-          : {}),
+        ...(boardWarning ? { boardWarning: "State saved. " + boardWarning } : {}),
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
         ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),

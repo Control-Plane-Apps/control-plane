@@ -349,23 +349,13 @@ it("keeps scheduled, already hidden and unversioned deploy rows, using doneAt ac
     expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
 });
 
-it.effect("requires the exact running release on local and every configured peer", () =>
-  Effect.gen(function* () {
-    const machines = { a: { baseUrl: "one" }, b: { baseUrl: "two" }, c: { baseUrl: "three" } };
-    const check = (local: string, last: string | null) =>
-      fleetOnRelease("1.2.3", local, machines, (_url, id) =>
-        id !== "c"
-          ? Effect.succeed("1.2.3")
-          : last === null
-            ? Effect.fail("offline")
-            : Effect.succeed(last),
-      );
-    for (const version of [null, "", "unknown", "1.2.2", "1.2.4"])
-      expect(yield* check("1.2.3", version)).toBe(false);
-    expect(yield* check("1.2.2", "1.2.3")).toBe(false);
-    expect(yield* check("1.2.3", "1.2.3")).toBe(true);
-  }),
-);
+it("accepts a version at or above the target and blocks older, offline or unknown machines", () => {
+  expect(fleetOnRelease("0.0.142", ["0.0.142", "0.0.143", "0.1.0"])).toBe(true);
+  expect(fleetOnRelease("0.0.99", ["0.0.142"])).toBe(true);
+  for (const version of [null, "", "unknown", "0.0.99", "0.0.141", "0.0.142-beta.1"])
+    expect(fleetOnRelease("0.0.142", ["0.0.142", version])).toBe(false);
+  expect(fleetOnRelease("unknown", ["0.0.142"])).toBe(false);
+});
 
 it("uses a planned release only on entry, retains its target and never binds legacy updates", () => {
   const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({

@@ -322,25 +322,13 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
     if (message.role === "user" && !receipt(message)) direct.add(message.turnId);
   }
   for (const id of direct) automated.delete(id);
-  const boardTurns = new Set(
-    thread.quietThread.activity.flatMap((event) =>
-      event.action === "Agent turn" && event.boardStatusId && event.threadId && event.turnId
-        ? [event.turnId]
-        : [],
-    ),
-  );
   const visible = thread.messages.filter((message) => {
     if (thread.coordinator) {
+      // A worker's result can start the turn that answers the user. Never hide a
+      // coordinator's reply because of what started its turn.
       if (
         message.role === "reasoning" ||
-        (message.role === "user" &&
-          message.source?.kind === "agent" &&
-          !message.source.scheduleId) ||
-        (message.role === "assistant" &&
-          message.turnId &&
-          automated.has(message.turnId) &&
-          (message.quiet === true || boardTurns.has(message.turnId)) &&
-          !message.attachments?.length)
+        (message.role === "user" && message.source?.kind === "agent" && !message.source.scheduleId)
       ) {
         hidden.push(message);
         return false;

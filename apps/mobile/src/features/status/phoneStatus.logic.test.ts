@@ -144,8 +144,8 @@ describe("Status composer ownership", () => {
   });
   it("announces the stage when the same line changes state", () => {
     const line = status("build");
-    expect(phoneLineLabel(phoneLine(line))).toBe("build, On track");
-    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, On track");
+    expect(phoneLineLabel(phoneLine(line))).toBe("build, In progress");
+    expect(phoneLineLabel(phoneLine({ ...line, kind: "waiting" }))).toBe("build, In progress");
     expect(phoneLineLabel(phoneLine({ ...line, state: "needs-you", decision: first }))).toBe(
       "build, Needs you",
     );

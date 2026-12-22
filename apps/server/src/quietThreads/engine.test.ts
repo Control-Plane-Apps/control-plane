@@ -451,8 +451,9 @@ it.effect("restores only the requested page's evidence after the live window rol
       expect(merged.answerReceipts).toEqual(answerReceipts);
       expect(foldedAnswers(merged)).toHaveLength(240);
       const groups = quietMessageGroups({ quietThread: merged, messages: page, coordinator: true });
-      expect(groups.hidden.map((m) => m.id)).toEqual(activity.map((_, i) => "reply" + i));
-      expect(groups.visible).toHaveLength(240);
+      expect(groups.hidden).toEqual([]);
+      expect(groups.visible).toHaveLength(480);
+      expect(groups.automated.size).toBe(240);
     }
     db.close();
   }).pipe(Effect.provide(NodeServices.layer)),

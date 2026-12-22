@@ -115,9 +115,9 @@ const card: NeedsYouItem = {
   },
 };
 describe("quiet thread projection", () => {
-  it("keeps direct requests, approval prompts and direct replies with 200 routine events, leaving the source intact", () => {
+  it("keeps requests, approval prompts and every coordinator reply with 200 routine events, leaving the source intact", () => {
     const shown = quietConversation(raw, state);
-    expect(shown.messages.map((m) => m.text)).toEqual(["question", "answer"]);
+    expect(shown.messages).toEqual(raw.messages);
     expect(shown.activities.map((a) => a.kind)).toEqual(["approval.requested"]);
     expect(raw.messages).toHaveLength(202);
     expect(raw.activities).toHaveLength(2);
@@ -160,8 +160,40 @@ describe("quiet thread projection", () => {
       activities: [event, ...activities],
     };
     const result = quietConversation(history, { ...state, activity: [] });
-    expect(result.messages).toEqual([scheduled]);
+    expect(result.messages).toEqual([scheduled, history.messages[2]]);
     expect(result.activities).toEqual([activities[0]]);
+  });
+  it.each([
+    ["live", undefined],
+    ["after a reload", true],
+  ] as const)("shows the answer to a delegated question %s", (_when, quiet) => {
+    const asked = TurnId.make("asked");
+    const source = {
+      kind: "agent" as const,
+      quietOrigin: true as const,
+      threadId: ThreadId.make("worker"),
+    };
+    const detail = {
+      messages: [
+        { ...message("ask", "user"), turnId: asked },
+        { ...message("delegated", "assistant"), turnId: asked },
+        { ...message("result", "user"), source },
+        message("thinking", "reasoning"),
+        { ...message("final", "assistant"), ...(quiet ? { quiet } : {}) },
+      ],
+      activities: raw.activities,
+    };
+    const turn = { id: "turn", at, source: "worker", action: "Agent turn", turnId };
+    // The answer also survives once its turn leaves the bounded activity window.
+    for (const activity of [state.activity, [turn], []]) {
+      const view = quietConversation(detail, { ...state, activity });
+      expect(view.messages.map((m) => m.id)).toEqual(["ask", "delegated", "final"]);
+      expect(view.activities.map((a) => a.kind)).toEqual(["approval.requested"]);
+    }
+    expect(quietConversation(detail, state, true).messages.map((m) => m.id)).toEqual([
+      "ask",
+      "delegated",
+    ]);
   });
   it("preserves all history for workers and when the server lacks a projection", () => {
     const worker = { id: ThreadId.make("worker"), quietThread: state };
@@ -777,7 +809,7 @@ it("restores an older answer and classified reply after the last 200 events", ()
     activities: [],
   };
   const current = quietStateFor("c", detail, detail)!;
-  expect(quietConversation(detail, current).messages).toEqual([answer]);
+  expect(quietConversation(detail, current).messages).toEqual([answer, old]);
   expect(current.answerReceipts?.some((r) => r.messageId === "answer")).toBe(true);
   expect(
     quietConversation({ ...detail, messages: [answer, { ...old, quiet: false }] }, current)

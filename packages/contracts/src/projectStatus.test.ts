@@ -13,6 +13,7 @@ import {
   ProjectStatus,
   ProjectStatusKind,
   showsYourMoveAsStuck,
+  statusDecisionContext,
   statusStateForKind,
   isStatusBoardVisible,
   composerReplyLabel,
@@ -470,4 +471,36 @@ describe("status wire compatibility", () => {
     expect(isStatusBoardVisible({ ...decoded, state: "working" })).toBe(true);
     expect(isStatusBoardVisible({ ...decoded, state: "working", scheduleId: "daily" })).toBe(false);
   });
+});
+
+it("shows a plain reason on a question and hides only internal records", () => {
+  for (const reason of [
+    "This blocks the 0.0.142 release.",
+    "It keeps the scope small.",
+    "Customers need receipts.",
+    "5 of 6 checks passed, so this is the last step.",
+    "Work is blocked until you choose.",
+    "It affects 2500000 rows.",
+    "This is the #1 request from customers.",
+  ]) {
+    expect(statusDecisionContext(undefined, reason)).toBe(reason);
+    expect(statusDecisionContext(reason, undefined)).toBe(reason);
+  }
+  for (const reason of [
+    "Fixed in 027fa03f28.",
+    "See thread f7281677-e09f-84f6-aed7-404f5564b85b.",
+    "threadId 12",
+    "Assignment ID: old-code",
+    "Receipt revision 3 was accepted.",
+    "Receipt: accepted",
+    "scopeVersion 2",
+    "scope v2",
+    "cp-agent-message:abc:run",
+    "PR #367 needs it.",
+    " ",
+  ])
+    expect(statusDecisionContext(undefined, reason)).toBe("");
+  expect(statusDecisionContext("The report is ready.", "Fixed in 027fa03f28.")).toBe(
+    "The report is ready.",
+  );
 });

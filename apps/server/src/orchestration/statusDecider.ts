@@ -10,6 +10,7 @@
  * version. Only the user's own client command arms auto-accept.
  */
 import packageJson from "../../package.json" with { type: "json" };
+import { compareSemverVersions, parseSemver } from "@cp/shared/semver";
 import {
   PROJECT_STATUS_AGENTS_MAX,
   PROJECT_STATUS_ANSWER_MAX,
@@ -233,6 +234,23 @@ export function plannedRelease(version: string) {
   const parts = /^(\d+\.\d+\.)(\d+)$/.exec(version);
   if (!parts || !Number.isSafeInteger(Number(parts[2]) + 1)) return;
   return parts[1] + String(Number(parts[2]) + 1);
+}
+
+/** True when `version` includes `target`. An unreadable version never does. */
+export function includesRelease(version: string, target: string) {
+  return (
+    /^\d+\.\d+\.\d+$/.test(target) &&
+    parseSemver(version) !== null &&
+    compareSemverVersions(version, target) >= 0
+  );
+}
+
+/** Work finished after its automatic target went live ships in the next release instead. */
+function releaseWhenDone(status: ProjectStatus | undefined) {
+  const target = status?.deployVersion;
+  return target && !status.deployVersionExplicit && includesRelease(packageJson.version, target)
+    ? (plannedRelease(packageJson.version) ?? target)
+    : target;
 }
 
 function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
@@ -491,10 +509,18 @@ export function applyStatusUpsert(input: {
     nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
   const deployVersion = nextDeploy
     ? (change.deployVersion ??
-      (entering ? plannedRelease(packageJson.version) : stored?.deployVersion))
+      (entering
+        ? plannedRelease(packageJson.version)
+        : state === "done" && stored?.state !== "done"
+          ? releaseWhenDone(stored)
+          : stored?.deployVersion))
     : undefined;
+  const deployVersionExplicit =
+    nextDeploy &&
+    (change.deployVersion !== undefined || (!entering && stored?.deployVersionExplicit));
   const next: ProjectStatus = {
     ...(deployVersion ? { deployVersion } : {}),
+    ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
     ...(questions ? { questions } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
@@ -1153,16 +1179,21 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
-    const { deployVersion: _version, ...rest } = status;
+    const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const planned =
+      command.action === "next-deploy" ? plannedRelease(packageJson.version) : undefined;
     const target =
-      command.action === "next-deploy"
-        ? status.nextDeploy
-          ? status.deployVersion
-          : plannedRelease(packageJson.version)
-        : undefined;
+      command.action === "next-deploy" && status.nextDeploy
+        ? {
+            ...(deployVersion ? { deployVersion } : {}),
+            ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
+          }
+        : planned
+          ? { deployVersion: planned }
+          : {};
     return yield* statusEvent(command, status.id, {
       ...rest,
-      ...(target ? { deployVersion: target } : {}),
+      ...target,
       nextDeploy: command.action === "next-deploy",
       updatedAt: nextStatusVersion(status.updatedAt, command.createdAt),
     });
@@ -1170,7 +1201,7 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    // Undo restores the action in the same release, including its original target.
+    // Undo keeps the target. Marking it done again moves a target that has since shipped.
     const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
@@ -1198,8 +1229,10 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "task-added" && !status.taskId) {
     return yield* invariant(command.type, "Reserve the task before marking it added.");
   }
+  const deployVersion = releaseWhenDone(status);
   return yield* statusEvent(command, status.id, {
     ...status,
+    ...(deployVersion ? { deployVersion } : {}),
     ...(command.action === "done"
       ? { userDoneFrom: command.version }
       : { taskAddedFrom: command.version }),
