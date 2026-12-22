@@ -45,6 +45,7 @@ import {
   queueManagerResult,
   sameManager,
 } from "../orchestration/AgentCompletionReactor.ts";
+import { haltDetail, sessionDown } from "../orchestration/sessionStop.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
@@ -1285,7 +1286,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const route = yield* resolveRecipient(record, next.replyTo);
           if (!route) continue;
           const result = next.messageId.startsWith(resultPrefix(record));
-          const stoppedResult = result && thread.session?.status === "stopped";
+          const halt = result ? sessionDown(thread) : null;
+          const stoppedResult = halt === "stopped";
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
           // temporary holds, but never let the coordinator skip that creator.
@@ -1298,6 +1300,31 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const permitted = manager
             ? manager.state === "open" && !manager.stoppingAt && next.replyTo === manager.threadId
             : route.target === next.replyTo && route.blockedManagerId === undefined;
+          // Never drop a result on a guess. Keep it until the reason is known.
+          if (halt === "unknown") {
+            const id = "cp-queued-result-waiting:" + next.messageId;
+            const createdAt = yield* nowIso;
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: route.project.assistant!.coordinatorThreadId,
+              activity: {
+                id: EventId.make(id),
+                tone: "error",
+                kind: "agent-send.waiting",
+                summary: "Result waiting for the manager",
+                payload: {
+                  detail: haltDetail(halt, record.title, record.machineLabel),
+                  agentThreadId: record.threadId,
+                  messageId: next.messageId,
+                },
+                turnId: null,
+                createdAt,
+              },
+              createdAt,
+            });
+            continue;
+          }
           if (
             (result &&
               (record.manager !== true ||

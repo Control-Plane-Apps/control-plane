@@ -72,7 +72,9 @@ it("keeps completed rows and siblings for legacy readers in either order", () =>
     const expected = pair(machine([completed, started]));
     expect(roundTrip(check, result)).toStrictEqual(expected);
     expect(roundTrip({ ...check, supportsPendingTurnover: false }, result)).toStrictEqual(expected);
-    expect(roundTrip(current, result)).toStrictEqual(pair(machine([completed, ...pending, started])));
+    expect(roundTrip(current, result)).toStrictEqual(
+      pair(machine([completed, ...pending, started])),
+    );
   }
 });
 

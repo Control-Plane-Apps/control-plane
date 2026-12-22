@@ -42,6 +42,8 @@ export class ReachError extends Schema.TaggedError<ReachError>()("ReachError", {
   machineId: Schema.String,
   machineLabel: Schema.String,
   detail: Schema.String,
+  /** The machine proved that nothing was delivered. */
+  unsent: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -278,17 +280,18 @@ export const make = Effect.gen(function* () {
         ),
       );
       const response = decodeResponse(raw);
-      const refused = (detail: string) =>
+      const refused = (detail: string, unsent?: true) =>
         new ReachError({
           kind: "refused",
           machineId: machine.id,
           machineLabel: machine.label,
           detail,
+          ...(unsent ? { unsent } : {}),
         });
       if (Option.isNone(response)) {
         return yield* refused(`${machine.label} sent an answer this machine cannot read.`);
       }
-      if (!response.value.ok) return yield* refused(response.value.error);
+      if (!response.value.ok) return yield* refused(response.value.error, response.value.unsent);
       return yield* Schema.decodeUnknownEffect(result)(response.value.result).pipe(
         Effect.mapError(() => refused(`${machine.label} sent an answer this machine cannot read.`)),
       );

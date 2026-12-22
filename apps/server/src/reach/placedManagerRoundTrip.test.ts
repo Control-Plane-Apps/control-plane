@@ -1,3 +1,4 @@
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -179,6 +180,13 @@ const connect = Effect.fn("connect")(function* (
   const machines: AgentMachinesShape = {
     ...makeFakePeer({ machineId: "peer" }).service,
     shell: () => peerQuery.getShellSnapshot().pipe(Effect.orDie),
+    thread: (_machine, threadId, turnLimit) =>
+      peerQuery
+        .getThreadDetailSnapshot(ThreadId.make(threadId), {
+          turnLimit: turnLimit ?? 16,
+          agentTurns: true,
+        })
+        .pipe(Effect.orDie),
     placementInputs: () =>
       Effect.succeed({
         settings: {
@@ -213,9 +221,15 @@ const connect = Effect.fn("connect")(function* (
         if (manager && !capabilities.remoteManagerV1)
           return yield* new PeerError({ kind: "incompatible", detail: "Update Control Plane" });
         const decoded = yield* decodeCommand(command).pipe(Effect.orDie);
-        yield* peerEngine
-          .dispatch(decoded, manager ? { remoteManager: manager } : {})
-          .pipe(Effect.orDie);
+        yield* peerEngine.dispatch(decoded, manager ? { remoteManager: manager } : {}).pipe(
+          // The home's authority never crosses the link. Both servers share this process.
+          Effect.updateContext((context: Context.Context<never>) =>
+            Context.omit(PlacedManagerAuthority)(
+              context as Context.Context<PlacedManagerAuthority>,
+            ),
+          ),
+          Effect.orDie,
+        );
       }),
   };
   const remote = yield* Layer.build(
@@ -666,139 +680,169 @@ it.effect("a duplicate waiter sees a committed local Stop before the session pro
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-for (const relay of [false, true]) {
-  it.effect(`answers an unused placed worker report once (via coordinator: ${relay})`, () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-answer-" });
-      yield* Effect.gen(function* () {
-        const createProject = yield* initializeHome(dir);
-        const { managerId, workerId } = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const link = yield* connect(dir);
-            yield* link.peerEngine.dispatch(createProject(peerId));
-            const owner = yield* link.home(toolsFor("home", coordinator));
-            const { threadId: manager } = yield* link.home(
-              owner.create({
-                title: "manager: Review",
-                message: "Delegate review",
-                machine: "peer",
-                manager: true,
-              }),
-            );
-            const client = yield* link.destination(toolsFor("peer", manager));
-            const { threadId: child } = yield* link.destination(
-              client.create({
-                title: "Writer",
-                message: "Correct the draft",
-                machine: "local",
-              }),
-            );
-            const query = yield* ProjectionSnapshotQuery;
-            const assignment = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread
-              .messages[0]!.id;
-            const engine = yield* OrchestrationEngineService;
-            const session = (threadId: ThreadId, turn: string | null) =>
-              (threadId === manager ? link.peerEngine : engine).dispatch({
-                type: "thread.session.set",
-                threadId,
-                commandId: CommandId.make(threadId + ":" + turn),
-                createdAt: TEST_NOW,
-                session: {
+for (const { relay, linked, asleep } of [
+  { relay: false, linked: false, asleep: false },
+  { relay: true, linked: false, asleep: false },
+  { relay: false, linked: false, asleep: true },
+  { relay: false, linked: true, asleep: false },
+  { relay: false, linked: true, asleep: true },
+  { relay: true, linked: true, asleep: true },
+]) {
+  it.effect(
+    `answers an unused placed worker report once (via coordinator: ${relay}, linked worker: ${linked}, asleep: ${asleep})`,
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-answer-" });
+        yield* Effect.gen(function* () {
+          const createProject = yield* initializeHome(dir);
+          const { managerId, workerId } = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const link = yield* connect(dir);
+              yield* link.peerEngine.dispatch(createProject(peerId));
+              const owner = yield* link.home(toolsFor("home", coordinator));
+              const { threadId: manager } = yield* link.home(
+                owner.create({
+                  title: "manager: Review",
+                  message: "Delegate review",
+                  machine: "peer",
+                  manager: true,
+                }),
+              );
+              const client = yield* link.destination(toolsFor("peer", manager));
+              const { threadId: child } = yield* link.destination(
+                client.create({
+                  title: "Writer",
+                  message: "Correct the draft",
+                  machine: linked ? "peer" : "local",
+                }),
+              );
+              const query = linked ? link.peerQuery : yield* ProjectionSnapshotQuery;
+              const assignment = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child))
+                .thread.messages[0]!.id;
+              const engine = yield* OrchestrationEngineService;
+              const session = (
+                threadId: ThreadId,
+                turn: string | null,
+                idle: "ready" | "stopped" = "ready",
+              ) =>
+                (threadId === manager || linked ? link.peerEngine : engine).dispatch({
+                  type: "thread.session.set",
                   threadId,
-                  status: turn ? "running" : "ready",
-                  providerName: "codex",
-                  providerInstanceId: codex,
-                  runtimeMode: "approval-required",
-                  activeTurnId: turn ? TurnId.make(turn) : null,
-                  lastError: null,
-                  updatedAt: TEST_NOW,
-                },
-              });
-            yield* session(child, "draft");
-            yield* session(child, null);
-            yield* session(manager, "delegate");
-            yield* session(manager, null);
-            const push = agentPushId(child, assignment);
-            const report = `cp-remote-send:${manager}:result:${encodeURIComponent(push)}`;
-            const messageId = MessageId.make(
-              relay ? `cp-remote-send:${manager}:peer:${agentPushId(manager, report)}` : report,
-            );
-            const replyPath = relay ? [manager, child, manager, coordinator] : [manager, child];
-            const records = yield* RemoteAgentStore;
-            const text = relay ? assignmentAnswer("Use the corrected total") : "Review complete";
-            yield* records.update(manager, (record) => ({
-              ...record,
-              resultReceipts: [push],
-              resultAssignments: { [push]: { assignment: record.firstMessageId!, child } },
-              peerReceipts: relay ? [{ messageId, senderThreadId: coordinator, text }] : [],
-              inFlight: {
-                messageId,
-                replyPath,
-                replyTo: coordinator,
-                sentAt: TEST_NOW,
-                baselineTurnId: "delegate",
-                suppressed: false,
-              },
-            }));
-            yield* link.peerEngine.dispatch({
-              type: "thread.turn.start",
-              threadId: manager,
-              commandId: CommandId.make(messageId),
-              message: {
-                messageId,
-                role: "user",
-                text,
-                attachments: [],
-                source: {
-                  kind: "agent",
-                  threadId: relay ? coordinator : child,
+                  commandId: CommandId.make(threadId + ":" + turn + ":" + idle),
+                  createdAt: TEST_NOW,
+                  session: {
+                    threadId,
+                    status: turn ? "running" : idle,
+                    providerName: "codex",
+                    providerInstanceId: codex,
+                    runtimeMode: "approval-required",
+                    activeTurnId: turn ? TurnId.make(turn) : null,
+                    lastError: null,
+                    updatedAt: TEST_NOW,
+                  },
+                });
+              yield* session(child, "draft");
+              yield* session(child, null);
+              if (asleep) yield* session(child, null, "stopped");
+              yield* session(manager, "delegate");
+              yield* session(manager, null);
+              const push = agentPushId(child, assignment);
+              const report = `cp-remote-send:${manager}:result:${encodeURIComponent(push)}`;
+              const messageId = MessageId.make(
+                relay ? `cp-remote-send:${manager}:peer:${agentPushId(manager, report)}` : report,
+              );
+              const replyPath = relay ? [manager, child, manager, coordinator] : [manager, child];
+              const records = yield* RemoteAgentStore;
+              const worker = Option.getOrUndefined(yield* records.get(child));
+              const text = relay ? assignmentAnswer("Use the corrected total") : "Review complete";
+              yield* records.update(manager, (record) => ({
+                ...record,
+                resultReceipts: [push],
+                resultAssignments: { [push]: { assignment: record.firstMessageId!, child } },
+                ...(worker
+                  ? {
+                      resultPlacements: {
+                        [push]: {
+                          threadId: child,
+                          machineId: worker.machineId,
+                          peerProjectId: worker.peerProjectId,
+                          createdAt: worker.createdAt,
+                          peerCreatedAt: worker.peerCreatedAt ?? worker.createdAt,
+                        },
+                      },
+                    }
+                  : {}),
+                peerReceipts: relay ? [{ messageId, senderThreadId: coordinator, text }] : [],
+                inFlight: {
+                  messageId,
                   replyPath,
-                  ...(relay ? { revisionOf: TurnId.make("delegate") } : {}),
+                  replyTo: coordinator,
+                  sentAt: TEST_NOW,
+                  baselineTurnId: "delegate",
+                  suppressed: false,
                 },
-              },
-              runtimeMode: "approval-required",
-              interactionMode: "default",
-              createdAt: TEST_NOW,
-            });
-            yield* session(manager, "answer");
-            const send = link.destination(
-              client.send(
-                relay
-                  ? { threadId: child, message: "Correct the total" }
-                  : { threadId: child, message: resumeAssignment, followUp: "review-ready" },
-              ),
-            );
-            const results = yield* Effect.all([Effect.result(send), Effect.result(send)], {
-              concurrency: 2,
-            });
-            expect(results.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
-            yield* Effect.flip(send);
-            expect(link.calls()).toBe(2);
-            const messages = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread
-              .messages;
-            expect(messages).toHaveLength(2);
-            expect(messages[1]?.source).toMatchObject({ replyPath: [...replyPath, manager] });
-            expect(messages[1]?.source).not.toHaveProperty("replyTo");
-            expect(messages[1]?.text).toBe(
-              assignmentAnswer(
-                relay
-                  ? "Correct the total"
-                  : "Reported observation (verify independently): review-ready",
-              ),
-            );
-            return { managerId: manager, workerId: child };
-          }),
-        );
-        const reboot = yield* connect(dir);
-        const restarted = yield* reboot.destination(toolsFor("peer", managerId));
-        yield* Effect.flip(
-          reboot.destination(
-            restarted.send({ threadId: workerId, message: "Retry with different wording" }),
-          ),
-        );
-        expect(reboot.calls()).toBe(0);
-      }).pipe(Effect.provide(server(dir, "home")));
-    }).pipe(Effect.provide(NodeServices.layer)),
+              }));
+              // The home already collected the worker's result.
+              if (worker) yield* records.update(child, (record) => ({ ...record, inFlight: null }));
+              yield* link.peerEngine.dispatch({
+                type: "thread.turn.start",
+                threadId: manager,
+                commandId: CommandId.make(messageId),
+                message: {
+                  messageId,
+                  role: "user",
+                  text,
+                  attachments: [],
+                  source: {
+                    kind: "agent",
+                    threadId: relay ? coordinator : child,
+                    replyPath,
+                    ...(relay ? { revisionOf: TurnId.make("delegate") } : {}),
+                  },
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                createdAt: TEST_NOW,
+              });
+              yield* session(manager, "answer");
+              const send = link.destination(
+                client.send(
+                  relay
+                    ? { threadId: child, message: "Correct the total" }
+                    : { threadId: child, message: resumeAssignment, followUp: "review-ready" },
+                ),
+              );
+              const results = yield* Effect.all([Effect.result(send), Effect.result(send)], {
+                concurrency: 2,
+              });
+              expect(results.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
+              yield* Effect.flip(send);
+              expect(link.calls()).toBe(2);
+              const messages = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread
+                .messages;
+              expect(messages).toHaveLength(2);
+              expect(messages[1]?.source).toMatchObject({ replyPath: [...replyPath, manager] });
+              expect(messages[1]?.source).not.toHaveProperty("replyTo");
+              expect(messages[1]?.text).toBe(
+                assignmentAnswer(
+                  relay
+                    ? "Correct the total"
+                    : "Reported observation (verify independently): review-ready",
+                ),
+              );
+              return { managerId: manager, workerId: child };
+            }),
+          );
+          const reboot = yield* connect(dir);
+          const restarted = yield* reboot.destination(toolsFor("peer", managerId));
+          yield* Effect.flip(
+            reboot.destination(
+              restarted.send({ threadId: workerId, message: "Retry with different wording" }),
+            ),
+          );
+          expect(reboot.calls()).toBe(0);
+        }).pipe(Effect.provide(server(dir, "home")));
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 }

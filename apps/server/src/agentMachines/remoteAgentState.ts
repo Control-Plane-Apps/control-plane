@@ -85,6 +85,7 @@ export type PeerThreadView = Pick<
   OrchestrationThreadShell,
   | "latestTurn"
   | "session"
+  | "sessionStop"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "latestUserMessageAt"

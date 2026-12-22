@@ -31,6 +31,7 @@ import {
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
 import { completedAssignment, recoveredDelivery } from "../orchestration/managedContinuation.ts";
+import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
 import {
   agentPushId,
   answerPrefix,
@@ -193,7 +194,13 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
 
     const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
       const { caller, project } = yield* authority.validate;
-      const denied = opFailed("Only a one-off agent you manage can receive this request.");
+      const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
+      const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
+      const awaiting = (title: string) =>
+        opFailed(
+          `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
+          true,
+        );
       if (
         target.threadId === caller.id ||
         target.threadId === project.assistant?.coordinatorThreadId ||
@@ -295,6 +302,17 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
         )
           return yield* denied;
+        const halt = sessionHalt(worker);
+        if (halt)
+          return yield* opFailed(
+            haltDetail(halt, record.title, record.machineLabel) + " Nothing was sent.",
+            true,
+          );
+        if (assignment && (worker.hasPendingApprovals || worker.hasPendingUserInput))
+          return yield* awaiting(record.title);
+        // A new answer wakes a settled worker as an ordinary message. Only an
+        // unsettled worker still has a revision to continue.
+        const waking = answer && worker.settledAt !== null;
         const inform = observation && record.recoveredRequestId !== assignment;
         if (result && assignment) {
           const prior = manager?.resultPlacements?.[result];
@@ -307,18 +325,20 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             prior.createdAt !== record.createdAt ||
             prior.peerCreatedAt !== worker.createdAt ||
             !worker.latestTurn ||
-            !(yield* remote.verifyRevision(
-              record,
-              {
-                requestId: MessageId.make(assignment),
-                turnId: worker.latestTurn.turnId,
-                recipient: caller.id,
-                machineId: record.machineId,
-                projectId: worker.projectId,
-                peerCreatedAt: worker.createdAt,
-              },
-              true,
-            ))
+            (waking && worker.latestTurn.state !== "completed") ||
+            (!waking &&
+              !(yield* remote.verifyRevision(
+                record,
+                {
+                  requestId: MessageId.make(assignment),
+                  turnId: worker.latestTurn.turnId,
+                  recipient: caller.id,
+                  machineId: record.machineId,
+                  projectId: worker.projectId,
+                  peerCreatedAt: worker.createdAt,
+                },
+                true,
+              )))
           )
             return yield* denied;
         }
@@ -331,12 +351,19 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           replyTo: caller.id,
           replyPath: target.replyPath,
           runtimeMode: record.runtimeMode,
-          receiptId: result ?? request.requestId,
-          ...(result && worker.latestTurn ? { revisionOf: worker.latestTurn.turnId } : {}),
-          ...(answer || inform ? { peer: true } : {}),
+          receiptId: result ? attempt(result) : request.requestId,
+          ...(result && worker.latestTurn && !waking
+            ? { revisionOf: worker.latestTurn.turnId }
+            : {}),
           managedOneOff: true,
         };
-        const { queued } = yield* remote.send(record, delivery);
+        const { queued } = yield* remote
+          .send(record, delivery)
+          .pipe(
+            Effect.mapError((error) =>
+              opFailed(error.detail, error.turnRefused === true || error.capacityDeferred === true),
+            ),
+          );
         return { threadId: target.threadId, threadTitle: record.title, queued };
       }
       if (
@@ -347,6 +374,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         (yield* lineage.creatorOf(thread.id)) !== caller.id
       )
         return yield* denied;
+      const halt = sessionHalt(thread);
+      if (halt)
+        return yield* opFailed(haltDetail(halt, thread.title, null) + " Nothing was sent.", true);
+      if (assignment && (thread.hasPendingApprovals || thread.hasPendingUserInput))
+        return yield* awaiting(thread.title);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       const pending = Option.getOrNull(
         yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
@@ -362,11 +394,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           !idle ||
           (result && manager?.resultPlacements?.[result]) ||
           (!answer && !inform && !recovered) ||
-          !(yield* completedAssignment(sql, caller.id, thread, assignment)))
+          !(yield* completedAssignment(sql, caller.id, thread, assignment, answer)))
       )
         return yield* denied;
       const queued = !!assignment || !idle;
-      const continuation = result ? `cp-managed-send:resume:${result}` : undefined;
+      const continuation = result ? attempt(`cp-managed-send:resume:${result}`) : undefined;
       const id = queued
         ? agentSendId(thread.id, continuation ? `managed-v2:${continuation}` : request.requestId)
         : `agent-message:${thread.id}:${request.requestId}`;
@@ -395,17 +427,27 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         threadId: thread.id,
         createdAt,
       };
-      const dispatch = engine.dispatch(
-        queued
-          ? { ...base, type: "thread.message.user.append", message }
-          : {
-              ...base,
-              type: "thread.turn.start",
-              message: { ...message, role: "user" },
-              runtimeMode: thread.runtimeMode,
-              interactionMode: thread.interactionMode,
-            },
-      );
+      const dispatch = engine
+        .dispatch(
+          queued
+            ? { ...base, type: "thread.message.user.append", message }
+            : {
+                ...base,
+                type: "thread.turn.start",
+                message: { ...message, role: "user" },
+                runtimeMode: thread.runtimeMode,
+                interactionMode: thread.interactionMode,
+              },
+        )
+        .pipe(
+          Effect.mapError((error) =>
+            opFailed(
+              error.message,
+              error._tag === "AgentCapacityDeferred" ||
+                error._tag === "OrchestrationCommandInvariantError",
+            ),
+          ),
+        );
       if (answer || inform) {
         yield* dispatch.pipe(
           Effect.provideService(PlacedManagerAuthority, {
@@ -419,7 +461,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
     });
     return runManagerOperation(handlers, input.operation, send).pipe(
       Effect.provideService(PlacedManagerAuthority, authority),
-      Effect.mapError((error) => opFailed(error.message)),
+      Effect.mapError((error) =>
+        opFailed(error.message, "unsent" in error && error.unsent === true),
+      ),
     );
   };
 });

@@ -1,6 +1,7 @@
 import type { MessageId, ThreadId, TurnId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { sessionStopReason } from "./sessionStop.ts";
 import { agentCreateIds, agentDeliveryStartId, agentPeerMessageId } from "./agentProtocol.ts";
 
 export interface ManagedAnswer {
@@ -61,7 +62,8 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
       AND worker.pending_approval_count=0 AND worker.pending_user_input_count=0
       AND os.status='running' AND os.active_turn_id=${answeringTurn}
       AND answer.pending_message_id=${question} AND answer.state='running'
-      AND ((${askingTurn} IS NULL AND ask.state='completed' AND ws.status IN ('ready','idle')
+      AND ((${askingTurn} IS NULL AND ask.state='completed'
+            AND (ws.status IN ('ready','idle') OR ${sessionStopReason(sql, "ws")}='idle')
             AND ws.active_turn_id IS NULL AND ws.last_error IS NULL)
         OR (ask.state='running' AND ws.status='running' AND ws.active_turn_id=${askingTurn}
             AND ask.turn_id=ws.active_turn_id))
@@ -102,7 +104,11 @@ export const verifyManagedAnswer = Effect.fnUntraced(function* (
           AND (later.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
             'thread.settled','thread.archived','thread.deleted','thread.unpinned')
             OR (later.event_type='thread.session-set' AND json_extract(later.payload_json,'$.session.status')
-              IN ('stopped','error','interrupted'))
+              IN ('stopped','error','interrupted')
+              -- A finished worker may have fallen asleep since it asked.
+              AND NOT (later.stream_id=worker.thread_id AND ask.state='completed'
+                AND json_extract(later.payload_json,'$.session.status')='stopped'
+                AND ${sessionStopReason(sql, "ws")} IS 'idle'))
             OR (later.stream_id=worker.thread_id AND (
               -- A committed answer on this same turn does not supersede
               -- the assignment. Its claim and start share one sequence.

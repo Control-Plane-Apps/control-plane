@@ -99,6 +99,7 @@ import {
   type ProjectionThreadDetailQuery,
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
+import { sessionStopReason } from "../sessionStop.ts";
 import { listTaskIntents, listTasks } from "../../persistence/ProjectionTasks.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -1487,6 +1488,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     thread: ProjectionThreadDbRowSchema,
     turn: Schema.NullOr(ShellLatestTurnRow),
     session: Schema.NullOr(ProjectionThreadSessionDbRowSchema),
+    sessionStop: Schema.NullOr(Schema.Literals(["idle", "requested"])),
     hasLinks: Schema.Number,
   });
   // The partial user index already stores replyTo. Avoid fetching a potentially
@@ -1512,6 +1514,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         sessions.provider_session_id AS "providerSessionId", sessions.provider_thread_id AS "providerThreadId",
         sessions.runtime_mode AS "sessionRuntimeMode", sessions.active_turn_id AS "activeTurnId",
         sessions.last_error AS "lastError", sessions.updated_at AS "sessionUpdatedAt",
+        ${sessionStopReason(sql, "sessions")} AS "sessionStop",
         ${single ? sql`EXISTS (SELECT 1 FROM projection_thread_pull_requests links WHERE links.thread_id=threads.thread_id)` : sql`0`} AS "hasLinks"
       FROM projection_threads threads
       LEFT JOIN projection_turns turns ON turns.thread_id=threads.thread_id AND turns.turn_id=threads.latest_turn_id AND threads.archived_at IS NULL
@@ -1528,6 +1531,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         rows.map((row) => ({
           thread: row,
           hasLinks: row.hasLinks,
+          sessionStop: row.sessionStop,
           turn: row.turnId === null ? null : row,
           session:
             row.status === null
@@ -3136,7 +3140,7 @@ pending_approval_requests AS (
                     )
                   : Result.failVoid,
               ),
-              threads: Arr.filterMap(threadRows, ({ thread: row, turn, session }) => {
+              threads: Arr.filterMap(threadRows, ({ thread: row, turn, session, sessionStop }) => {
                 return row.deletedAt === null
                   ? Result.succeed({
                       id: row.threadId,
@@ -3173,6 +3177,7 @@ pending_approval_requests AS (
                       titleRegeneration: mapTitleRegeneration(row),
                       titleState: row.titleState,
                       session: session ? mapSessionRow(session) : null,
+                      ...(sessionStop ? { sessionStop } : {}),
                       latestUserMessageAt: row.latestUserMessageAt,
                       hasPendingApprovals: row.pendingApprovalCount > 0,
                       hasPendingUserInput: row.pendingUserInputCount > 0,
@@ -3656,7 +3661,7 @@ pending_approval_requests AS (
         ),
       );
       if (Option.isNone(threadRow)) return Option.none<OrchestrationThreadShell>();
-      const { thread: row, turn, session, hasLinks } = threadRow.value;
+      const { thread: row, turn, session, sessionStop, hasLinks } = threadRow.value;
       const pullRequestRows = hasLinks
         ? yield* listThreadPullRequestRowsByThread({ threadId }).pipe(
             Effect.mapError(
@@ -3714,6 +3719,7 @@ pending_approval_requests AS (
         titleRegeneration: mapTitleRegeneration(row),
         titleState: row.titleState,
         session: session ? mapSessionRow(session) : null,
+        ...(sessionStop ? { sessionStop } : {}),
         latestUserMessageAt: row.latestUserMessageAt,
         hasPendingApprovals: row.pendingApprovalCount > 0,
         hasPendingUserInput: row.pendingUserInputCount > 0,

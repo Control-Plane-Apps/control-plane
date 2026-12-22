@@ -25,7 +25,11 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { formatPeerMessage } from "../orchestration/agentPeers.ts";
-import { agentCreateIds, agentPeerMessageId } from "../orchestration/agentProtocol.ts";
+import {
+  agentCreateIds,
+  agentPeerMessageId,
+  assignmentAnswer,
+} from "../orchestration/agentProtocol.ts";
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
 import { linkTokenSubject } from "./linkToken.ts";
@@ -73,6 +77,31 @@ const createInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteIn
   createdAt: TEST_NOW,
   ...overrides,
 });
+
+const finishedTurn = (turnId: string) => ({
+  turnId: TurnId.make(turnId),
+  state: "completed" as const,
+  requestedAt: TEST_NOW,
+  startedAt: TEST_NOW,
+  completedAt: TEST_NOW,
+  assistantMessageId: null,
+});
+const idleSession = (threadId: string, status: "ready" | "stopped") => ({
+  threadId: ThreadId.make(threadId),
+  status,
+  providerName: "codex",
+  runtimeMode: "approval-required" as const,
+  activeTurnId: null,
+  lastError: null,
+  updatedAt: TEST_NOW,
+});
+/** What the agent's machine reports for a stopped session; 0.0.141 reports nothing. */
+const stopEvidence = (state: string) =>
+  state === "asleep"
+    ? { sessionStop: "idle" as const }
+    : state === "stopped"
+      ? { sessionStop: "requested" as const }
+      : {};
 
 const harness = (
   options?: FakePeerOptions & {
@@ -1464,6 +1493,54 @@ describe("placed manager follow-ups", () => {
         ),
       }),
     );
+
+  for (const state of ["awake", "asleep", "stopped", "unknown"] as const) {
+    it.effect(`a placed manager answers its linked worker's finished report (${state})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness({ bare: true });
+        peer.threads.set(owner.threadId, actor);
+        peer.threads.set(child.threadId, {
+          ...view,
+          latestTurn: finishedTurn("done"),
+          session: idleSession(child.threadId, state === "awake" ? "ready" : "stopped"),
+          ...stopEvidence(state),
+        });
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            yield* store.put(owner);
+            yield* store.put(child);
+            const result = yield* Effect.result(
+              asManager(
+                remote.send(child, {
+                  ...input,
+                  text: assignmentAnswer("Use the corrected total"),
+                  revisionOf: TurnId.make("done"),
+                  receiptId: "cp-push:remote-1:assignment",
+                }),
+              ),
+            );
+            if (state === "awake" || state === "asleep") {
+              expect(result).toMatchObject({ _tag: "Success", success: { queued: false } });
+              expect(peer.commands).toHaveLength(1);
+              return;
+            }
+            expect(peer.commands).toEqual([]);
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: {
+                turnRefused: true,
+                detail: expect.stringMatching(
+                  state === "stopped" ? /was stopped/ : /Update Control Plane on Mac Mini/,
+                ),
+              },
+            });
+          }),
+        );
+      }),
+    );
+  }
 
   it.effect(
     "persists the original creator placement only on an authenticated first reservation",

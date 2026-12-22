@@ -62,6 +62,7 @@ import {
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
+import { isAsleep } from "../../../orchestration/sessionStop.ts";
 import { ProjectionProjectRepositoryLive } from "../../../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepositoryLive } from "../../../persistence/Layers/ProjectionTurns.ts";
@@ -1116,7 +1117,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               child.projectId !== manager.project.id ||
               child.archivedAt != null ||
               child.settledAt != null ||
-              child.session?.status === "stopped"
+              (child.session?.status === "stopped" && !isAsleep(child))
             )
               return yield* stopped();
           }

@@ -133,7 +133,11 @@ export class AgentBusyError extends Schema.TaggedError<AgentBusyError>()("AgentB
 
 export class AgentToolFailedError extends Schema.TaggedError<AgentToolFailedError>()(
   "AgentToolFailedError",
-  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+    unsent: Schema.optionalKey(Schema.Literal(true)),
+  },
 ) {
   override get message(): string {
     return this.detail;
@@ -1179,7 +1183,7 @@ const AgentStopTool = Tool.make("cp_agent_stop", {
 
 const AgentSettleTool = Tool.make("cp_agent_settle", {
   description:
-    "Settle an idle agent after receiving its result and handling follow-ups. Coordinators can settle any Project agent. Standing managers can settle only one-off agents they created. Pending work blocks settlement. A settled agent stays readable and keeps its standing role if pinned. A new message wakes it.",
+    "Settle an idle agent after receiving its result and handling follow-ups. Coordinators can settle any Project agent. Standing managers can settle only one-off agents they created. Pending work blocks settlement. A settled agent stays readable and keeps its standing role if pinned. A new message from you wakes it, unless it was stopped.",
   parameters: AgentSettleInput,
   success: AgentSettleResult,
   failure: AgentToolError,

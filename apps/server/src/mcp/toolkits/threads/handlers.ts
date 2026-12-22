@@ -11,6 +11,7 @@ import {
   completedAssignment,
   recoveredDelivery,
 } from "../../../orchestration/managedContinuation.ts";
+import { haltDetail, sessionHalt } from "../../../orchestration/sessionStop.ts";
 import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import {
   managerPhases,
@@ -143,6 +144,21 @@ type PeerTarget =
   | { readonly kind: "local"; readonly thread: OrchestrationThreadShell }
   | { readonly kind: "remote"; readonly record: RemoteAgentRecord };
 
+const revisionClaim = (
+  target: ThreadId,
+  proof: { editTurn: TurnId } | { result: MessageId },
+): string =>
+  "editTurn" in proof ? `cp-revision:${target}:${proof.editTurn}` : `cp-resume:${proof.result}`;
+
+/** Only a refusal recorded before anything was accepted proves the message was not sent. */
+const provenUnsent = (error: object) =>
+  ("turnRefused" in error && error.turnRefused === true) ||
+  ("capacityDeferred" in error && error.capacityDeferred === true) ||
+  ("unsent" in error && error.unsent === true) ||
+  ("_tag" in error &&
+    (error._tag === "AgentCapacityDeferred" ||
+      error._tag === "OrchestrationCommandInvariantError"));
+
 const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const isOpenRemote = (record: RemoteAgentRecord) =>
@@ -243,13 +259,13 @@ const make = Effect.gen(function* () {
         type: "thread.activity.append",
         threadId: sender,
         commandId: CommandId.make(
-          "editTurn" in proof
-            ? `cp-revision:${target}:${proof.editTurn}`
-            : "result" in proof
-              ? `cp-resume:${proof.result}`
-              : refusal
-                ? `cp-clarification-retry:${refusal}`
-                : answerClaim(target, proof.question),
+          "question" in proof
+            ? refusal
+              ? `cp-clarification-retry:${refusal}`
+              : answerClaim(target, proof.question)
+            : refusal
+              ? `cp-reply-retry:${refusal}`
+              : revisionClaim(target, proof),
         ),
         activity: {
           id,
@@ -278,6 +294,56 @@ const make = Effect.gen(function* () {
       ? id
       : null;
   });
+
+  // Every path that answers one report competes for the same claim. A refusal
+  // proven to precede delivery grants exactly one new claim, so an uncertain
+  // send still blocks a repeat.
+  const claimRevision = Effect.fn("ThreadsToolkit.claimRevision")(function* (
+    sender: ThreadId,
+    target: ThreadId,
+    turnId: TurnId,
+    proof: { editTurn: TurnId; resume?: boolean } | { result: MessageId },
+  ) {
+    let refusal: string | undefined;
+    while (sql) {
+      const [refused] = yield* toSendFailure(sql<{ id: string }>`
+        SELECT json_extract(e.payload_json,'$.activity.id') AS id
+        FROM orchestration_command_receipts r
+        JOIN orchestration_events e ON e.sequence=r.result_sequence AND e.command_id=r.command_id
+        JOIN orchestration_command_receipts refused
+          ON refused.command_id='cp-reply-refused:' || json_extract(e.payload_json,'$.activity.id')
+          AND refused.aggregate_id=r.aggregate_id AND refused.status='accepted'
+        WHERE r.command_id=${refusal ? `cp-reply-retry:${refusal}` : revisionClaim(target, proof)}
+          AND r.aggregate_id=${sender} AND r.status='accepted'`);
+      if (!refused) break;
+      refusal = refused.id;
+    }
+    const id = yield* claimReply(sender, target, turnId, proof, refusal);
+    return id ? { id, turnId, retry: refusal !== undefined } : null;
+  });
+
+  const releaseRevision = (sender: ThreadId, claim: { id: EventId; turnId: TurnId }) =>
+    Effect.gen(function* () {
+      const id = "cp-reply-refused:" + claim.id;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* toSendFailure(
+        engine.dispatch({
+          type: "thread.activity.append",
+          threadId: sender,
+          commandId: CommandId.make(id),
+          createdAt,
+          activity: {
+            id: EventId.make(id),
+            kind: "agent-reply.refused",
+            tone: "info",
+            summary: "Answer refused before delivery",
+            payload: { claim: claim.id },
+            turnId: claim.turnId,
+            createdAt,
+          },
+        }),
+      );
+    });
 
   const followUpDenied = () =>
     new ThreadSendFailedError({
@@ -691,10 +757,17 @@ const make = Effect.gen(function* () {
       messageId &&
       messageId.startsWith(
         `cp-remote-send:${sender.id}:result:${encodeURIComponent(agentPushId(target, ""))}`,
-      ) &&
-      (yield* claimReply(sender.id, target, active, { result: messageId }))
-    )
-      return { completedAnswer: !!placedAnswer, parent: messageId, route: { replyPath } };
+      )
+    ) {
+      const revision = yield* claimRevision(sender.id, target, active, { result: messageId });
+      if (revision)
+        return {
+          completedAnswer: !!placedAnswer,
+          revision,
+          parent: messageId,
+          route: { replyPath },
+        };
+    }
     const relayed =
       valid &&
       active &&
@@ -711,12 +784,13 @@ const make = Effect.gen(function* () {
       path.at(-3) === target &&
       path.at(-4) === sender.id &&
       relayedReportId(sender.id, target, messageId);
-    if (
-      relayed &&
-      messageId &&
-      (yield* claimReply(sender.id, target, active, { result: MessageId.make(relayed) }))
-    )
-      return { completedAnswer: true, parent: messageId, route: { replyPath } };
+    if (relayed && messageId) {
+      const revision = yield* claimRevision(sender.id, target, active, {
+        result: MessageId.make(relayed),
+      });
+      if (revision)
+        return { completedAnswer: true, revision, parent: messageId, route: { replyPath } };
+    }
     if (explicit && (!resume || intent !== "resume" || !push)) return yield* followUpDenied();
     // Legacy results can lack the outbound edge. Never turn a missing path
     // into permission to send the assignment back to its source.
@@ -966,11 +1040,12 @@ const make = Effect.gen(function* () {
         )
           editTurn = binding.turnId;
       }
-      if (
+      const revision =
         editTurn &&
-        (yield* claimReply(sender.id, target, turnId, { editTurn, resume: continuing }))
-      )
+        (yield* claimRevision(sender.id, target, turnId, { editTurn, resume: continuing }));
+      if (editTurn && revision)
         return {
+          revision,
           parent: continuing ? messageId : undefined,
           route: { replyPath, revisionOf: editTurn },
         };
@@ -1003,7 +1078,7 @@ const make = Effect.gen(function* () {
           local?.id === target &&
           local.projectId === sender.projectId &&
           (yield* toSendFailure(lineage.creatorOf(target))) === sender.id &&
-          (yield* toSendFailure(completedAssignment(sql, sender.id, local, request)))
+          (yield* toSendFailure(completedAssignment(sql, sender.id, local, request, true)))
         ) {
           const original = Option.getOrUndefined(
             yield* toSendFailure(
@@ -1013,16 +1088,13 @@ const make = Effect.gen(function* () {
           if (original && original.text !== outgoing) completed = local.latestTurn?.turnId;
         }
       }
-      if (
+      const revision =
         completed &&
-        // The original revision remains consumed. Only an identical, newly
-        // reserved retry of a proven refusal can reuse that verified answer.
-        (reservation?.refusedAnswer === completed ||
-          (!reservation?.refusedAnswer &&
-            (yield* claimReply(sender.id, target, active, { editTurn: completed, resume: true }))))
-      )
+        (yield* claimRevision(sender.id, target, active, { editTurn: completed, resume: true }));
+      if (completed && revision)
         return {
           completedAnswer: true,
+          revision,
           reservation,
           parent: messageId,
           route: { replyPath, revisionOf: completed },
@@ -1069,6 +1141,35 @@ const make = Effect.gen(function* () {
     );
     return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
   });
+
+  type Reply = Effect.Success<ReturnType<typeof resolveReply>>;
+
+  // A proven refusal frees every claim the reply took. Any other failure may
+  // have been delivered, so its claims stay used.
+  const releaseUnsent = (sender: ThreadId, reply: Reply, error: object) =>
+    Effect.gen(function* () {
+      if (!provenUnsent(error)) return;
+      if ("revision" in reply && reply.revision) yield* releaseRevision(sender, reply.revision);
+      const held =
+        "instruction" in reply && reply.instruction
+          ? reply.instruction
+          : "reservation" in reply
+            ? reply.reservation
+            : undefined;
+      if (held)
+        yield* releaseRefused(
+          sender,
+          held,
+          reply.completedAnswer && "revisionOf" in reply.route ? reply.route.revisionOf : undefined,
+        );
+    });
+
+  // A refused delivery can leave a permanent rejection receipt, so a new claim
+  // needs a new delivery id.
+  const attemptId = (reply: Pick<Reply, "parent" | "revision">) =>
+    reply.parent && reply.revision?.retry
+      ? `${reply.parent}:retry:${reply.revision.id}`
+      : reply.parent;
 
   const replyRoute = (...args: Parameters<typeof resolveReply>) =>
     resolveReply(...args).pipe(Effect.map((reply) => reply.route));
@@ -1280,7 +1381,7 @@ const make = Effect.gen(function* () {
         ...(reply.completedAnswer && !reply.reservation
           ? {
               peer: true,
-              receiptId: reply.parent,
+              receiptId: attemptId(reply),
               peerMessageLimits: project?.assistant?.peerMessageLimits,
             }
           : {}),
@@ -1290,16 +1391,7 @@ const make = Effect.gen(function* () {
         runtimeMode: record.runtimeMode,
       })
       .pipe(
-        Effect.tapError((error) => {
-          const held = reply.instruction ?? reply.reservation;
-          return held && (error.turnRefused || error.capacityDeferred)
-            ? releaseRefused(
-                sender.id,
-                held,
-                reply.completedAnswer ? reply.route.revisionOf : undefined,
-              )
-            : Effect.void;
-        }),
+        Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
       );
     return { threadId: ThreadId.make(record.threadId), threadTitle: record.title, queued };
@@ -1577,11 +1669,15 @@ const make = Effect.gen(function* () {
               threadId: target.peer.threadId,
               message: assignmentAnswer(message),
               adoptedMessageId: reply.parent,
+              ...(reply.revision?.retry ? { retryId: reply.revision.id } : {}),
               replyPath: reply.route.replyPath ?? [sender.id],
             },
           },
           ThreadSendResult,
-        ).pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
+        ).pipe(
+          Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
+          Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.message })),
+        );
         return {
           threadId: sent.threadId,
           title: sent.threadTitle,
@@ -1647,16 +1743,14 @@ const make = Effect.gen(function* () {
             : { peer: true, peerMessageLimits: scope.project.assistant?.peerMessageLimits }),
           // Only a caller identity keys duplicates. A generated id would make an
           // identical retry look like a new handoff, so those match by text.
-          ...(record.manager && reply.completedAnswer ? { receiptId: reply.parent } : {}),
+          ...(record.manager && reply.completedAnswer ? { receiptId: attemptId(reply) } : {}),
         })
         .pipe(
           // Only a matched rejected turn receipt or a cached pre-dispatch
           // refusal proves nonacceptance. Never reopen on transport failure.
           Effect.tapError((error) => {
-            if (
-              !("claim" in reply) ||
-              !(error.turnRefused || (reply.reservation && error.capacityDeferred))
-            )
+            if (!("claim" in reply)) return releaseUnsent(sender.id, reply, error);
+            if (!(error.turnRefused || (reply.reservation && error.capacityDeferred)))
               return Effect.void;
             // The same receipt releases both claims, including across a restart.
             const id = reply.reservation
@@ -1768,6 +1862,7 @@ const make = Effect.gen(function* () {
         return result(false, true, false);
       case "pair-exhausted":
       case "recipient-exhausted":
+        if (reply.revision) yield* releaseRevision(sender.id, reply.revision);
         return yield* new PeerBudgetExhaustedError({
           to: recipient.title,
           limit: decision.limit,
@@ -1792,7 +1887,7 @@ const make = Effect.gen(function* () {
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(
-      idle
+      (idle
         ? engine.dispatch(
             {
               type: "thread.turn.start",
@@ -1821,7 +1916,8 @@ const make = Effect.gen(function* () {
               createdAt,
             },
             { localAgentSender: sender.id },
-          ),
+          )
+      ).pipe(Effect.tapError((error) => releaseUnsent(sender.id, reply, error))),
     );
     const coordinatorNotified = shouldNotify
       ? yield* notifyCoordinator(
@@ -2199,11 +2295,15 @@ const make = Effect.gen(function* () {
                   ...("parent" in reply && reply.parent && reply.route.replyPath
                     ? { adoptedMessageId: reply.parent }
                     : {}),
+                  ...(reply.revision?.retry ? { retryId: reply.revision.id } : {}),
                   replyPath: reply.route.replyPath ?? [sender.value.id],
                 },
               },
               ThreadSendResult,
-            ).pipe(Effect.mapError(failed));
+            ).pipe(
+              Effect.tapError((error) => releaseUnsent(sender.value.id, reply, error)),
+              Effect.mapError(failed),
+            );
           }
           if (input.followUp) return yield* followUpDenied();
           return yield* toSendFailure(
@@ -2294,6 +2394,19 @@ const make = Effect.gen(function* () {
           );
           return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
         }
+        if (route?.replyTo === sender.value.id && workerId === null) {
+          const halt = sessionHalt(target);
+          if (halt) return yield* instructionDenied(haltDetail(halt, target.title, null));
+          // A manager's request waits in the queue for the decision instead.
+          if (
+            project &&
+            agentManagerRole(project, sender.value) === "coordinator" &&
+            (target.hasPendingApprovals || target.hasPendingUserInput)
+          )
+            return yield* instructionDenied(
+              `"${target.title}" awaits approval or user input. Ask the user to answer it, then send this again.`,
+            );
+        }
         let coordinatorInstruction: string | undefined;
         if (
           sql &&
@@ -2308,16 +2421,8 @@ const make = Effect.gen(function* () {
           const creator = yield* toSendFailure(lineage.creatorOf(target.id));
           if (creator !== sender.value.id)
             return yield* instructionDenied("Cannot verify the agent creator.");
-          if (target.settledAt || target.archivedAt)
-            return yield* instructionDenied("The agent is settled or archived.");
-          if (
-            target.session?.status === "stopped" ||
-            target.session?.status === "interrupted" ||
-            target.latestTurn?.state === "interrupted"
-          )
-            return yield* instructionDenied("The agent was stopped or interrupted.");
-          if (target.hasPendingApprovals || target.hasPendingUserInput)
-            return yield* instructionDenied("The agent awaits approval or user input.");
+          if (target.archivedAt)
+            return yield* instructionDenied("The agent is archived. Start a new agent instead.");
           if (yield* placementHomeOf(target))
             return yield* instructionDenied("Agent handoff is held on another machine.");
           // Empty shells must bind their original creation receipt below.
@@ -2442,9 +2547,7 @@ const make = Effect.gen(function* () {
                           text,
                           // A rejected local command can have a permanent receipt.
                           // Only a proven refusal permits a new delivery ID.
-                          ...(reply.completedAnswer && reply.reservation?.refusedAnswer
-                            ? [reply.reservation.key]
-                            : []),
+                          ...(reply.revision?.retry ? [reply.revision.id] : []),
                         ]).pipe(Effect.orDie),
                       ),
                     )
@@ -2487,20 +2590,7 @@ const make = Effect.gen(function* () {
                   },
               { localAgentSender: sender.value.id, ...(answer ? { managedAnswer: answer } : {}) },
             )
-            .pipe(
-              Effect.tapError((error) => {
-                const held = reply.instruction ?? reply.reservation;
-                return held &&
-                  (error._tag === "AgentCapacityDeferred" ||
-                    error._tag === "OrchestrationCommandInvariantError")
-                  ? releaseRefused(
-                      sender.value.id,
-                      held,
-                      reply.completedAnswer ? reply.route.revisionOf : undefined,
-                    )
-                  : Effect.void;
-              }),
-            ),
+            .pipe(Effect.tapError((error) => releaseUnsent(sender.value.id, reply, error))),
         );
         if (binding) {
           const delivered = yield* toSendFailure(

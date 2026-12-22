@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
+import { sessionStopReason } from "./sessionStop.ts";
 
 // The admission turn may have finished before the target becomes idle.
 // Its durable claim must still belong to the current coordinator.
@@ -18,7 +19,8 @@ export const instructionBlock = Effect.fnUntraced(function* (
      OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT c.thread_id
      OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Coordinator ownership changed.'
    WHEN c.pending_approval_count>0 OR c.pending_user_input_count>0 THEN 'Coordinator awaits approval or user input.'
-   WHEN s.status IN ('stopped','interrupted') OR t.state NOT IN ('running','completed')
+   WHEN s.status='interrupted' OR (s.status='stopped' AND ${sessionStopReason(sql, "s")} IS NOT 'idle')
+     OR t.state NOT IN ('running','completed')
      OR (t.state='running' AND s.active_turn_id IS NOT t.turn_id)
      OR (${queued ? 0 : 1}=1 AND t.state!='running') THEN 'The originating turn is no longer eligible.'
    WHEN ${remoteProject ?? null} IS NOT NULL THEN NULL
@@ -29,7 +31,10 @@ export const instructionBlock = Effect.fnUntraced(function* (
        AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
         AND json_extract(e.payload_json,'$.event.type')='thread.created')) ORDER BY sequence DESC LIMIT 1)
      THEN 'Agent ownership changed.'
-   WHEN w.settled_at IS NOT NULL OR ws.status IN ('stopped','interrupted') THEN 'The agent was stopped or settled.'
+   -- Only a new message may reopen a settled agent, never one that waited.
+   WHEN w.settled_at IS NOT NULL AND ${queued ? 1 : 0}=1 THEN 'The agent was settled after this message was queued. Send it again to wake the agent.'
+   WHEN ws.status='interrupted' OR (ws.status='stopped' AND ${sessionStopReason(sql, "ws")} IS NOT 'idle')
+     THEN 'The agent was stopped. Ask the user to open it and send it a message to restart it.'
    WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 THEN 'Agent awaits approval or user input.'
  END AS reason
  FROM projection_thread_activities a

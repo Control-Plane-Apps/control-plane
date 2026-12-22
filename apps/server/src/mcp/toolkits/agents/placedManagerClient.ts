@@ -62,7 +62,15 @@ export const callManagerHome = <A, I>(
         result,
         { fresh: true, timeout: Duration.minutes(2) },
       )
-      .pipe(Effect.mapError((cause) => new AgentToolFailedError({ detail: cause.detail })));
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new AgentToolFailedError({
+              detail: cause.detail,
+              ...(cause.unsent ? { unsent: true } : {}),
+            }),
+        ),
+      );
   });
 
 type Handler<Input, Result> = (input: Input) => Effect.Effect<Result, AgentToolError>;

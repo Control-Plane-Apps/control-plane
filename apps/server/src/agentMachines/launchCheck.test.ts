@@ -154,8 +154,7 @@ describe("decideLaunch", () => {
     assert.deepStrictEqual(decision, {
       ok: false,
       kind: "linux",
-      reason:
-        "Not enough memory on Office-2 (host): 7.5 GB available, 7.8 GB cushion",
+      reason: "Not enough memory on Office-2 (host): 7.5 GB available, 7.8 GB cushion",
     });
   });
 

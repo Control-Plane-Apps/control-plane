@@ -1,3 +1,4 @@
+import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
 import { instructionBlock } from "../orchestration/coordinatorInstruction.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
@@ -808,7 +809,7 @@ const make = Effect.gen(function* () {
               (!isContinuation(input.text) && !input.text.startsWith(answerPrefix)) ||
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
-                (!live.session || live.session.status === "ready")));
+                isResting(live)));
       if (input.revisionOf) {
         const live = yield* verifyRevisionTarget(current);
         if (!checkAvailability(live)) {
@@ -2343,19 +2344,22 @@ const make = Effect.gen(function* () {
         if (!stored || !samePlacement(stored, record) || stored.creatorThreadId !== input.sender.id)
           return yield* refused("Linked agent ownership or placement changed.");
         if (stored.waitId) return yield* refused(onHold(stored).detail);
-        if (!isActivePlacement(stored))
+        // A new instruction from the owner may wake an agent that was settled.
+        const settled = stored.state === "settled" && !stored.archiveConfirmed;
+        if (!isActivePlacement(settled ? { ...stored, state: "open", endedAt: null } : stored))
           return yield* refused(
             stored.stoppingAt || stored.inFlight?.suppressed
-              ? "A Stop is pending."
-              : "The linked agent is inactive or on hold.",
+              ? `A Stop is pending for "${stored.title}" on ${stored.machineLabel}. Wait for it to finish.`
+              : stored.unreachableSince || stored.lastPhase === "stale"
+                ? `${stored.machineLabel} is not reachable. Send this again when it is back online.`
+                : `"${stored.title}" is closed or on hold. Check it in cp_agent_list, or start a new agent.`,
           );
       }
       if (caller) yield* caller.recheck;
       const managed = caller ? managedBinding(record, caller.original) : undefined;
       if (
         managed &&
-        (input.peer ||
-          input.replyTo !== input.sender.id ||
+        (input.replyTo !== input.sender.id ||
           !stored ||
           !sameManagedState(stored, record) ||
           !canManage(stored, input.sender.id, managed))
@@ -2430,15 +2434,15 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       if (input.coordinatorInstruction) {
         if (!livePlacement(shell, latest)) return yield* refused("Linked agent placement changed.");
-        if (
-          view.settledAt ||
-          view.session?.status === "stopped" ||
-          view.session?.status === "interrupted" ||
-          view.latestTurn?.state === "interrupted"
-        )
-          return yield* refused("The linked agent is stopped or settled.");
-        if (view.hasPendingApprovals || view.hasPendingUserInput)
-          return yield* refused("The linked agent awaits approval or user input.");
+      }
+      if (input.coordinatorInstruction || managed) {
+        const halt = sessionHalt(view);
+        if (halt) return yield* refused(haltDetail(halt, latest.title, latest.machineLabel));
+        // A manager's request waits in the queue for the decision instead.
+        if (!managed && (view.hasPendingApprovals || view.hasPendingUserInput))
+          return yield* refused(
+            `"${latest.title}" awaits approval or user input. Ask the user to answer it on ${latest.machineLabel}, then send this again.`,
+          );
       }
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
@@ -2615,6 +2619,8 @@ const make = Effect.gen(function* () {
                   : undefined,
             });
             if (decision.kind !== "send" || answering !== undefined) return current;
+            // The bridge retries a saved entry, so its fate is no longer known here.
+            onDispatch();
             return {
               ...current,
               peerReceipts: [...previous, receipt],
@@ -2823,15 +2829,14 @@ const make = Effect.gen(function* () {
           .shell(current.machineId, { fresh: true })
           .pipe(Effect.mapError((error) => unavailable(current.machineLabel, error)));
         const live = livePlacement(fresh, current);
-        if (
-          !live ||
-          live.settledAt ||
-          live.session?.status === "stopped" ||
-          live.session?.status === "interrupted" ||
-          live.latestTurn?.state === "interrupted"
-        )
+        if (!live || live.settledAt)
           return yield* new RemoteAgentError({
-            detail: "The linked agent is unavailable, settled or stopped. Nothing was sent.",
+            detail: "The linked agent was closed or settled. Nothing was sent.",
+          });
+        const halt = sessionHalt(live);
+        if (halt)
+          return yield* new RemoteAgentError({
+            detail: haltDetail(halt, current.title, current.machineLabel) + " Nothing was sent.",
           });
         if (isThreadBusy(live))
           return yield* new RemoteAgentError({
@@ -2848,11 +2853,13 @@ const make = Effect.gen(function* () {
         if (reason) return yield* new RemoteAgentError({ detail: reason + " Nothing was sent." });
       });
       if (instruction) yield* recheck;
+      // A queued request waits behind a Stop or a settle. Only a new message wakes the agent.
+      if (managed && (sessionHalt(view) || ("settledAt" in view && view.settledAt != null))) return;
       if (next.decision || instruction) {
         if (
           (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||
           current.creatorThreadId !== next.replyTo ||
-          view.session?.status === "stopped" ||
+          (view.session?.status === "stopped" && !isAsleep(view)) ||
           ("settledAt" in view && view.settledAt != null)
         )
           return;
@@ -2870,7 +2877,7 @@ const make = Effect.gen(function* () {
             !detail.thread.deletedAt &&
             !detail.thread.archivedAt &&
             !detail.thread.settledAt &&
-            detail.thread.session?.status !== "stopped" &&
+            (detail.thread.session?.status !== "stopped" || isAsleep(view)) &&
             !detail.thread.messages.some((m) => m.id === next.messageId) &&
             !detail.page.agentTurns?.some((t) => t.requestId === next.messageId)
           ) {
@@ -3096,6 +3103,12 @@ const make = Effect.gen(function* () {
               : detail.thread.pinnedAt != null))
         )
           return false;
+        // Thread detail does not say why a session stopped. Only the shell does.
+        if (resume && detail.thread.session && detail.thread.session.status !== "ready") {
+          const shell = yield* machines.shell(record.machineId, { fresh: true });
+          const live = livePlacement(shell, record);
+          if (!live || !isAsleep(live)) return false;
+        }
         const request = detail.thread.messages.find(
           (m) => m.id === binding.requestId && m.role === "user",
         );
@@ -3116,8 +3129,7 @@ const make = Effect.gen(function* () {
                 ? detail.thread.latestTurn?.turnId === t.turnId &&
                   detail.thread.latestTurn.state === "completed" &&
                   detail.thread.messages.findLast((m) => m.role === "user")?.id ===
-                    binding.requestId &&
-                  (!detail.thread.session || detail.thread.session.status === "ready")
+                    binding.requestId
                 : t.verifiedEdit === true),
           ) === true
         );
@@ -3209,11 +3221,14 @@ const make = Effect.gen(function* () {
           }),
         ).pipe(
           Effect.mapError((error) =>
-            !dispatched &&
-            (input.coordinatorInstruction ||
-              (record.manager && input.requiredAnswer && !input.peer))
-              ? new RemoteAgentError({ detail: error.detail, turnRefused: true })
-              : error,
+            // Nothing left this machine, so the caller may send again.
+            dispatched || error.turnRefused
+              ? error
+              : new RemoteAgentError({
+                  detail: error.detail,
+                  ...(error.capacityDeferred ? { capacityDeferred: true } : {}),
+                  turnRefused: true,
+                }),
           ),
         );
       }),
