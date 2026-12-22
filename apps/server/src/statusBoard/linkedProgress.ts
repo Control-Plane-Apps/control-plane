@@ -279,7 +279,7 @@ export function makeProgressObserver() {
                   : "Waiting for an answer.",
           }
         : state.halted && phase === "running"
-          ? { kind: "resumed", text: "The agent is working again." }
+          ? { kind: "resumed", text: "Work has resumed." }
           : undefined;
     state.now = halted;
     // A session that is only starting has not resumed yet, so keep the mark.

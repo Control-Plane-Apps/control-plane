@@ -22,7 +22,7 @@ import * as StatusDeadlineReactor from "../StatusDeadlineReactor.ts";
 import { ReleaseFactsReactor } from "../../statusBoard/releaseFactsReactor.ts";
 import { StatusFactsReactor } from "../../statusBoard/statusFactsReactor.ts";
 import * as StorageCleanup from "../../storageCleanup.ts";
-import { startLiveWiring } from "../../statusBoard/liveWiring.ts";
+import { LiveWiring } from "../../statusBoard/liveWiring.ts";
 import { PushNotifier } from "../../push/PushNotifier.ts";
 import { DatabaseRetention } from "../../persistence/DatabaseRetention.ts";
 
@@ -44,6 +44,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const startStatusModel = yield* StatusModelReactor;
   const statusFacts = yield* StatusFactsReactor;
   const releaseFacts = yield* ReleaseFactsReactor;
+  const liveWiring = yield* LiveWiring;
   const pushNotifier = yield* PushNotifier;
   const databaseRetention = yield* DatabaseRetention;
 
@@ -61,7 +62,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     yield* startStatusModel;
     yield* statusFacts.start;
     yield* releaseFacts.start;
-    yield* startLiveWiring;
+    yield* liveWiring.start;
     yield* pushNotifier.start();
     yield* startQuietThreads.pipe(
       Effect.catchCause((cause) => Effect.logWarning("Quiet thread storage unavailable", cause)),

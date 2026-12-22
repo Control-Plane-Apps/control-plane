@@ -103,6 +103,7 @@ import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.
 import * as StatusDeadlineReactor from "./orchestration/StatusDeadlineReactor.ts";
 import * as InstalledVersions from "./statusBoard/installedVersions.ts";
 import * as ReleaseFacts from "./statusBoard/releaseFacts.ts";
+import * as LiveWiring from "./statusBoard/liveWiring.ts";
 import * as ReleaseFactsReactor from "./statusBoard/releaseFactsReactor.ts";
 import * as StatusFactsReactor from "./statusBoard/statusFactsReactor.ts";
 import * as TaskCommitmentRollover from "./orchestration/TaskCommitmentRollover.ts";
@@ -284,6 +285,7 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       QuietThreadReactor.layer,
       StatusModelReactor.layer,
       StatusFactsReactor.layer,
+      LiveWiring.layer,
       ReleaseFactsLive,
     ),
   ),
