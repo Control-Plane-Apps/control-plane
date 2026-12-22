@@ -1,5 +1,5 @@
 import { parseChanges } from "../orchestration/statusModel.ts";
-import { type ModelSelection, ProviderInstanceId } from "@cp/contracts";
+import { ProviderInstanceId, TextGenerationError } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
 import type { StatusProvider } from "./TextGeneration.ts";
@@ -23,20 +23,27 @@ export const statusReplies = {
   "no change": { text: '{"changes":[]}', progress: [] },
 };
 
-export const statusReply = Effect.fnUntraced(function* (
-  provider: StatusProvider,
-  modelSelection: Pick<ModelSelection, "model"> & { readonly instanceId: string },
-) {
-  const session = yield* provider.open({
-    modelSelection: {
-      ...modelSelection,
-      instanceId: ProviderInstanceId.make(modelSelection.instanceId),
-    },
-    prompt: "",
-    instructions: "Shared instructions.",
-  });
-  return yield* session.generate("Shared board.");
-});
+const failed = (cause: unknown) =>
+  new TextGenerationError({ operation: "generateThreadTitle", detail: "Failed.", cause });
+/** One update through a provider, opened the way the status board opens it. */
+export const statusReply = <E, R>(
+  provider: Effect.Effect<StatusProvider, E, R>,
+  selection: { readonly instanceId: string; readonly model: string },
+) => {
+  const modelSelection = {
+    ...selection,
+    instanceId: ProviderInstanceId.make(selection.instanceId),
+  };
+  return provider.pipe(
+    Effect.mapError(failed),
+    Effect.flatMap((p) =>
+      p
+        .open({ modelSelection, prompt: "", instructions: "Shared instructions." })
+        .pipe(Effect.mapError(failed)),
+    ),
+    Effect.flatMap((session) => session.generate("Shared board.").pipe(Effect.mapError(failed))),
+  );
+};
 
 export const expectStatusReply = Effect.fnUntraced(function* (
   raw: string,

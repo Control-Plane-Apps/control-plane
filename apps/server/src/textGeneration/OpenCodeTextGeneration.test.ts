@@ -514,8 +514,7 @@ it.layer(OpenCodeTextGenerationTestLayer)("OpenCodeTextGeneration", (it) => {
       withOpenCodeTextGeneration(DEFAULT_OPENCODE_SETTINGS, (textGeneration) =>
         Effect.gen(function* () {
           runtimeMock.state.promptResult = { data: { parts: [{ type: "text", text }] } };
-          const provider = yield* textGeneration.openStatusProvider!;
-          const raw = yield* statusReply(provider, {
+          const raw = yield* statusReply(textGeneration.openStatusProvider!, {
             instanceId: "opencode",
             model: "someone/next-fast",
           });
@@ -532,8 +531,7 @@ it.layer(OpenCodeTextGenerationTestLayer)("OpenCodeTextGeneration", (it) => {
             info: { error: { name: "APIError", data: { message: "429 Too Many Requests" } } },
           },
         };
-        const provider = yield* textGeneration.openStatusProvider!;
-        const cause = yield* statusReply(provider, {
+        const cause = yield* statusReply(textGeneration.openStatusProvider!, {
           instanceId: "opencode",
           model: "someone/next-fast",
         }).pipe(Effect.sandbox, Effect.flip);

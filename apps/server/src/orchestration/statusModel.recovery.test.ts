@@ -31,7 +31,11 @@ const settle = TestClock.withLive(Effect.sleep("3 millis"));
 const board = Effect.fnUntraced(function* (
   name: string,
   use: (h: {
-    readonly state: { answer: Effect.Effect<string, unknown>; auth: string; enabled: boolean };
+    readonly state: {
+      answer: Effect.Effect<string, TextGenerationError>;
+      auth: string;
+      enabled: boolean;
+    };
     readonly calls: { instance: string; prompt: string }[];
     readonly writes: Write[];
     readonly report: (text: string, id?: string) => Effect.Effect<void>;
@@ -54,7 +58,7 @@ const board = Effect.fnUntraced(function* (
   const calls: { instance: string; prompt: string }[] = [];
   const writes: Write[] = [];
   const state = {
-    answer: Effect.succeed("") as Effect.Effect<string, unknown>,
+    answer: Effect.succeed("") as Effect.Effect<string, TextGenerationError>,
     auth: "authenticated",
     enabled: true,
   };

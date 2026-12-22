@@ -275,7 +275,7 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
       Effect.gen(function* () {
         const test = fixture(finish(text));
         const service = yield* test.make;
-        const provider = yield* service.openStatusProvider;
+        const provider = service.openStatusProvider;
         const raw = yield* statusReply(provider, { instanceId: "muse", model: "muse-next-fast" });
         yield* expectStatusReply(raw, progress);
         expect(test.createHost).toHaveBeenCalledWith(expect.objectContaining({ readOnly: true }));
@@ -296,7 +296,7 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
         const test = fixture((emit) =>
           emit("turn/completed", { terminal: "failed", error: { message } }),
         );
-        const provider = yield* (yield* test.make).openStatusProvider;
+        const provider = (yield* test.make).openStatusProvider;
         const cause = yield* statusReply(provider, { instanceId: "muse", model: "muse" }).pipe(
           Effect.sandbox,
           Effect.flip,

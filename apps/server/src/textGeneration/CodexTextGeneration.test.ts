@@ -165,13 +165,14 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
-  const withStatusStub = Effect.fnUntraced(function* (turn: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-status-fixture-" });
-    const binaryPath = writeFakeCli({
-      name: "codex",
-      directory: dir,
-      source: `
+  const withStatusStub = Effect.fnUntraced(
+    function* (turn: string) {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-status-fixture-" });
+      const binaryPath = writeFakeCli({
+        name: "codex",
+        directory: dir,
+        source: `
         import { createInterface } from "node:readline";
         const features = {};
         const args = process.argv.slice(2);
@@ -203,20 +204,29 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           if (method === "thread/unsubscribe") reply({});
         }
       `,
-    });
-    const service = yield* makeCodexTextGeneration(
-      decodeCodexSettings({ binaryPath, homePath: dir }),
-      { PATH: process.env.PATH, HOME: dir },
-      Effect.die("Must not resolve a fallback model"),
-    );
-    return yield* service.openStatusProvider;
-  });
+      });
+      const service = yield* makeCodexTextGeneration(
+        decodeCodexSettings({ binaryPath, homePath: dir }),
+        { PATH: process.env.PATH, HOME: dir },
+        Effect.die("Must not resolve a fallback model"),
+      );
+      return yield* service.openStatusProvider;
+    },
+    Effect.mapError(
+      (cause) =>
+        new TextGenerationError({
+          operation: "generateThreadTitle",
+          detail: "Stub failed.",
+          cause,
+        }),
+    ),
+  );
   const selection = { instanceId: "codex", model: "gpt-9-next-fast" };
 
   for (const [name, { text, progress }] of Object.entries(statusReplies))
     it.effect("writes status updates with a new model: " + name, () =>
       Effect.gen(function* () {
-        const provider = yield* withStatusStub(
+        const provider = withStatusStub(
           `fail("Reconnecting", true); finish(${encodeScenario(text)});`,
         );
         yield* expectStatusReply(yield* statusReply(provider, selection), progress);
@@ -225,7 +235,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
 
   it.effect("tells a used-up allowance apart in a failed status update", () =>
     Effect.gen(function* () {
-      const provider = yield* withStatusStub('fail("You are out of messages", false);');
+      const provider = withStatusStub('fail("You are out of messages", false);');
       const cause = yield* statusReply(provider, selection).pipe(Effect.sandbox, Effect.flip);
       expect(statusProblem(cause)).toBe("allowance");
     }),
