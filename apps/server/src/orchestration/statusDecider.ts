@@ -27,6 +27,7 @@ import {
   type ProjectAssistant,
   type RemoteAgentRecord,
   type ProjectStatus,
+  type ProjectStatusClosedAs,
   type ProjectStatusDecision,
   type ProjectStatusUpdate,
   isAutoAcceptArmed,
@@ -58,7 +59,7 @@ type StatusAutomateCommand = Extract<OrchestrationCommand, { type: "project.stat
 type StatusActionCommand = Extract<OrchestrationCommand, { type: "project.status.action" }>;
 type StatusDismissCommand = Extract<
   OrchestrationCommand,
-  { type: "project.status.dismiss" | "project.status.expire" }
+  { type: "project.status.dismiss" | "project.status.close" }
 >;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
@@ -474,7 +475,18 @@ export function applyStatusUpsert(input: {
   const detail = optionalText(change.detail, stored?.detail);
   // A checked-off row stays hidden while it stays done; any move back to
   // active work shows it again, so new work or a new question is never hidden.
-  const dismissedAt = state === "done" ? stored?.dismissedAt : undefined;
+  if (change.close !== undefined && state !== "done")
+    return "Only finished work can be shipped, closed or reopened. Set kind to done in the same write.";
+  const closed =
+    change.close === "shipped" || change.close === "closed"
+      ? stored?.closed?.as === change.close
+        ? stored.closed
+        : { at: now, as: change.close, by: "coordinator" as const }
+      : state === "done" && change.close === undefined
+        ? stored?.closed
+        : undefined;
+  const dismissedAt =
+    state !== "done" || change.close === "reopen" ? undefined : (stored?.dismissedAt ?? closed?.at);
   const doneAt =
     state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
@@ -514,6 +526,7 @@ export function applyStatusUpsert(input: {
       ...(questions ?? []).map((q) => q.openedAt),
     )!,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
+    ...(closed ? { closed } : {}),
   };
   return syncQuestion(next);
 }
@@ -602,6 +615,9 @@ export function requestsStatusDecision(change: StatusSetCommand["change"]): bool
   );
 }
 
+const closeLine = (as: ProjectStatusClosedAs | undefined) =>
+  as === "shipped" ? "Shipped." : as === "closed" ? "Closed." : "Back on the board.";
+
 /** `project.status.set`: one agent write. */
 export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   readModel: OrchestrationReadModel,
@@ -683,12 +699,14 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     if (
       !model &&
       (change.kind === "upsert"
-        ? change.nextDeploy !== undefined || change.outcomes !== undefined
+        ? change.nextDeploy !== undefined ||
+          change.outcomes !== undefined ||
+          change.close !== undefined
         : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
     ) {
       return yield* invariant(
         command.type,
-        "Only the owning Project coordinator can set deployment membership or outcomes.",
+        "Only the owning Project coordinator can set deployment membership or outcomes, or close work.",
       );
     }
     if (
@@ -759,7 +777,12 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     now: command.createdAt,
   });
   if (typeof next === "string") return yield* invariant(command.type, next);
-  const text = change.update ?? (change.summary !== stored?.summary ? change.summary : undefined);
+  const said = change.update ?? (change.summary !== stored?.summary ? change.summary : undefined);
+  // Closing and reopening always leave a line, so a wrong close can be traced and undone.
+  const text =
+    next.closed?.as !== stored?.closed?.as || change.close === "reopen"
+      ? [closeLine(next.closed?.as), said].filter(Boolean).join(" ")
+      : said;
   return yield* statusEvent(
     command,
     change.id,
@@ -774,14 +797,8 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   );
 });
 
-/** Undefined keeps the row, null expires by age. Next deploy rows stay: only their coordinator knows what shipped. */
-export function statusExpiry(status: ProjectStatus, now: number) {
-  if (status.state !== "done" || status.scheduleId || status.dismissedAt || status.nextDeploy)
-    return undefined;
-  return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
-}
-
 /**
+ * `project.status.close`: a confirmed release takes a finished row off.
  * `project.status.dismiss`: the user checks a finished row off, or undoes it.
  * Dismissing needs the record to still be done at the version the user saw.
  * Undo only clears the mark, keeping every coordinator edit made since.
@@ -802,22 +819,24 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
   if (status === undefined) {
     return yield* invariant(command.type, "That workstream is no longer on the board.");
   }
-  if (command.type === "project.status.expire") {
+  if (command.type === "project.status.close") {
     if (
       status.updatedAt !== command.updatedAt ||
-      statusExpiry(status, Date.parse(command.createdAt)) !== command.deployVersion
+      status.state !== "done" ||
+      status.dismissedAt !== undefined
     ) {
-      return yield* invariant(command.type, "This workstream is no longer due for dismissal.");
+      return yield* invariant(command.type, "This workstream is no longer finished and showing.");
     }
     return yield* statusEvent(
       command,
       status.id,
-      { ...status, dismissedAt: command.createdAt },
       {
-        actor: "status-model",
-        at: command.createdAt,
-        text: "Cleared 24 hours after completion.",
+        ...status,
+        dismissedAt: command.createdAt,
+        closed: { at: command.createdAt, as: command.as, by: "release" },
       },
+      // Older clients cannot read a new history actor. `closed.by` names the app.
+      { actor: "status-model", at: command.createdAt, text: command.text },
     );
   }
   if (command.dismissed) {
@@ -836,7 +855,7 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
   if (status.dismissedAt === undefined) {
     return yield* invariant(command.type, "That workstream is already showing.");
   }
-  const { dismissedAt: _undone, ...shown } = status;
+  const { dismissedAt: _undone, closed: _closed, ...shown } = status;
   return yield* statusEvent(command, status.id, shown);
 });
 

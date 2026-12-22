@@ -17,7 +17,6 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import {
   applyStatusUpsert,
-  statusExpiry,
   decideStatusSet,
   statusReplyEvents,
   STATUS_DECISION_OWNER_ONLY,
@@ -324,29 +323,6 @@ it.effect("allows only attributed history on open questions and legacy user acti
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
-
-it("keeps scheduled, already hidden and Next deploy rows, using doneAt across edits", () => {
-  const done = {
-    ...create(),
-    kindSince: undefined,
-    state: "done" as const,
-    kind: "done" as const,
-    doneAt: now,
-    updatedAt: "2026-12-21T03:00:00Z",
-  };
-  const time = Date.parse(now) + 86_400_000;
-  expect(statusExpiry(done, time)).toBeNull();
-  expect(statusExpiry({ ...done, doneAt: undefined }, time)).toBeUndefined();
-  expect(statusExpiry({ ...done, doneAt: undefined }, time + 10_800_000)).toBeNull();
-  for (const patch of [
-    { scheduleId: "daily" },
-    { dismissedAt: now },
-    { nextDeploy: true },
-    { nextDeploy: true, deployVersion: "0.0.1" },
-    { state: "working" as const },
-  ])
-    expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
-});
 
 it("keeps only the release the coordinator names and drops one an older server filled in", () => {
   const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({

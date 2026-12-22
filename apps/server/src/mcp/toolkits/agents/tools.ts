@@ -683,6 +683,12 @@ export const StatusSetInput = Schema.Struct({
   remove: Schema.optional(
     Schema.Boolean.annotate({ description: "true removes the workstream from the board." }),
   ),
+  close: Schema.optionalKey(
+    Schema.Literals(["shipped", "closed", "reopen"]).annotate({
+      description:
+        "With kind done, takes the row off the board: shipped once the work is live, closed when there is nothing to deploy. The row and when it closed stay retrievable with includeHidden. reopen puts back a row closed by mistake.",
+    }),
+  ),
   revision: Schema.optionalKey(
     IsoDateTime.annotate({
       description:
@@ -1272,7 +1278,7 @@ const ScheduleDeleteTool = Tool.make("cp_schedule_delete", {
 
 const StatusListTool = Tool.make("cp_status_list", {
   description:
-    "List this Project's Status board: one record per visible workstream with stale reasons inline. Pass stale: true for only flagged rows, or includeHidden: true to also retrieve hidden rows. The Assistant can pass projectId to list any Project in its reach.",
+    "List this Project's Status board: one record per workstream, including finished work not yet shipped, with stale reasons inline. Pass stale: true for only flagged rows, or includeHidden: true to also retrieve shipped, closed and scheduled rows. The Assistant can pass projectId to list any Project in its reach.",
   parameters: StatusListInput,
   success: StatusListResult,
   failure: StatusToolError,
@@ -1286,7 +1292,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. Set three to six real, verifiable outcomes for every workstream on both tabs and update each as evidence arrives. Use nextDeploy true for approved release work and false for unslated work. Only Next deploy requires the final outcomes Tested and In the build. deployVersion (x.y.z) selects a specific release. Track other work equally. Omit external waits like App Review. Write one or two plain sentences about what changed and what comes next, without IDs, versions, counts, receipts or jargon. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. When an agent reports that only the user can unblock work, use your-move on that same line. Put the exact action in action and what it unblocks in detail. Include a working URL when available. For a required sign-in, name the agent's built-in browser and service. Never substitute an external login link for that browser. Restore in-progress when the agent confirms access. A clarification guides the status model privately. The model handles routine updates.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. Set three to six real, verifiable outcomes for every workstream on both tabs and update each as evidence arrives. Use nextDeploy true for approved release work and false for unslated work. Only Next deploy requires the final outcomes Tested and In the build. deployVersion (x.y.z) names a specific release. Use done only for work that is reviewed, tested and ready to ship: in the next deploy, or in a future one on Everything else. Finished rows stay until you close them. Once the work ships, set close to shipped. When there is nothing to deploy, set close to closed. Track other work equally. Omit external waits like App Review. Write one or two plain sentences about what changed and what comes next, without IDs, versions, counts, receipts or jargon. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. When an agent reports that only the user can unblock work, use your-move on that same line. Put the exact action in action and what it unblocks in detail. Include a working URL when available. For a required sign-in, name the agent's built-in browser and service. Never substitute an external login link for that browser. Restore in-progress when the agent confirms access. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,

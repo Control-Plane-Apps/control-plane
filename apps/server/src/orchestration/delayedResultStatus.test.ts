@@ -1222,10 +1222,10 @@ for (const variant of [
           { id: "work", kind: "done" },
           "finished",
         );
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.kind, "done");
         // The closed row cannot reopen as a question from the same report.
         yield* Effect.flip(ask("reopen"));
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.kind, "done");
         return;
       }
       if (variant === "bridge finishing") {
@@ -1240,7 +1240,7 @@ for (const variant of [
           { id: "work", kind: "done" },
           "finished",
         );
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.kind, "done");
         return;
       }
       const original = Option.getOrThrow(yield* store.get(manager));

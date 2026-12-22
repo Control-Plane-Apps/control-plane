@@ -1,4 +1,3 @@
-import { statusExpiry } from "./statusDecider.ts";
 import {
   alreadyNotified,
   currentHandoffs,
@@ -27,7 +26,6 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   CommandId,
   isAutoAcceptArmed,
-  statusKindSince,
   MessageId,
   type OrchestrationEvent,
   type ProjectAssistant,
@@ -530,40 +528,6 @@ export const make = Effect.gen(function* () {
     );
 
     nextAtMs = result.nextAtMs;
-    const schedule = (at: number) => {
-      nextAtMs = Math.min(nextAtMs ?? at, at);
-    };
-    const expire = (projectId: ProjectId, status: ProjectStatus) =>
-      isolated(
-        { projectId, status },
-        withProjectWriter(
-          sql,
-          projectId,
-          engine
-            .dispatch({
-              type: "project.status.expire",
-              commandId: CommandId.make(
-                `status-expire:${projectId}:${status.id}:${status.updatedAt}`,
-              ),
-              projectId,
-              statusId: status.id,
-              updatedAt: status.updatedAt,
-              deployVersion: null,
-              createdAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
-            })
-            .pipe(Effect.asVoid),
-          "status",
-        ),
-      );
-    for (const { projectId, assistant, deletedAt } of rows) {
-      if (deletedAt || !assistant || assistant.archivedAt || assistant.retiredAt || assistant.scope)
-        continue;
-      for (const status of assistant.statuses ?? []) {
-        if (status.state !== "done" || status.dismissedAt || status.scheduleId) continue;
-        if (statusExpiry(status, nowMs) === null) yield* expire(projectId, status);
-        else if (!status.nextDeploy) schedule(Date.parse(statusKindSince(status)) + 86_400_000);
-      }
-    }
   });
 
   const runSweep = (force: boolean) =>
