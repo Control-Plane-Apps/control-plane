@@ -1316,6 +1316,10 @@ describe("Status writes during mixed coordinator turns", () => {
     "restart",
     "next turn",
     "missing root",
+    "missing active turn",
+    "refreshed session",
+    "interrupted session",
+    "switched session",
   ] as const) {
     test(
       scenario,
@@ -1355,6 +1359,28 @@ describe("Status writes during mixed coordinator turns", () => {
         const request = M(scenario === "reserved" ? "cp-status:wake" : "steer");
         yield* f.startTurn(COORDINATOR, request, scenario === "synthetic" ? source : undefined);
         if (scenario === "superseded request") yield* f.startTurn(COORDINATOR, M("newer"));
+        if (scenario === "missing active turn") {
+          yield* f.setSession(COORDINATOR, "running", null);
+          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          return;
+        }
+        if (
+          scenario === "refreshed session" ||
+          scenario === "interrupted session" ||
+          scenario === "switched session"
+        ) {
+          yield* f.beginTurn(COORDINATOR, turn);
+          // Keep the current projection identical and vary only the intervening
+          // history, so a switch back cannot be mistaken for continuous ownership.
+          if (scenario !== "refreshed session") {
+            yield* sql`UPDATE orchestration_events SET payload_json=json_set(payload_json,
+              '$.session.status',${scenario === "interrupted session" ? "interrupted" : "running"},
+              '$.session.activeTurnId',${scenario === "switched session" ? "other" : turn})
+              WHERE sequence=(SELECT max(sequence) FROM orchestration_events WHERE stream_id=${COORDINATOR}
+                AND event_type='thread.session-set')`;
+          }
+          yield* f.beginTurn(COORDINATOR, turn);
+        }
         if (scenario !== "queued")
           yield* f.dispatch({
             type: "thread.activity.append",
@@ -1389,7 +1415,11 @@ describe("Status writes during mixed coordinator turns", () => {
         }
         if (scenario === "missing root")
           yield* sql`UPDATE projection_turns SET pending_message_id=NULL WHERE thread_id=${COORDINATOR} AND turn_id=${turn}`;
-        if (scenario === "result first" || scenario === "next turn") {
+        if (
+          scenario === "result first" ||
+          scenario === "next turn" ||
+          scenario === "refreshed session"
+        ) {
           yield* write();
           if (scenario !== "next turn") return;
           yield* f.endTurn(COORDINATOR, turn, "");

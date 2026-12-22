@@ -149,7 +149,8 @@ export const carriedStatusAssignment = (
     : undefined;
 
 // Consult the durable acknowledgment rather than the bounded activity list.
-// An earlier turn's steer, a pending start, and a synthetic wake are not user input.
+// Providers can repeat the running session while acknowledging a steer. Require
+// the same turn at the request and uninterrupted ownership through the write.
 const acceptedDirectSteer = (
   sql: SqlClient.SqlClient,
   actor: ThreadId,
@@ -175,13 +176,20 @@ const acceptedDirectSteer = (
         AND active.stream_id=ack.stream_id AND active.event_type='thread.session-set'
         AND active.sequence>${root} AND active.sequence<request.sequence
         AND active.sequence=(SELECT max(s.sequence) FROM orchestration_events s
-          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id AND s.sequence<ack.sequence
+          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id AND s.sequence<request.sequence
             AND s.event_type IN ('thread.session-set','thread.history-restored','thread.created'))
         AND json_extract(active.payload_json,'$.session.activeTurnId')=${turn}
         AND json_extract(active.payload_json,'$.session.status')='running')
       AND NOT EXISTS (SELECT 1 FROM orchestration_events stop WHERE stop.aggregate_kind='thread'
         AND stop.stream_id=ack.stream_id AND stop.sequence>${root}
         AND stop.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested'))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events transition
+        WHERE transition.aggregate_kind='thread' AND transition.stream_id=ack.stream_id
+          AND transition.sequence>request.sequence
+          AND (transition.event_type IN ('thread.created','thread.history-restored')
+            OR (transition.event_type='thread.session-set' AND (
+              json_extract(transition.payload_json,'$.session.status') IS NOT 'running'
+              OR json_extract(transition.payload_json,'$.session.activeTurnId') IS NOT ${turn}))))
     LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
 
 // Run inside serialized command processing. Appended results may still be
@@ -211,7 +219,8 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   const [latestRequest] = yield* latestStart(actorThreadId);
   let adopted = latestRequest;
   const session = model.threads.find((thread) => thread.id === actorThreadId)?.session;
-  if (session?.status === "running" && session.activeTurnId) {
+  if (session?.status === "running") {
+    if (!session.activeTurnId) return "The running session has no active turn ID.";
     // A queued start cannot change the authority of a running turn in either direction.
     const [root, extra] = yield* sql<{ messageId: string; direct: number }>`
       SELECT t.pending_message_id AS messageId, (m.source_json IS NULL
