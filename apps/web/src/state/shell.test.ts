@@ -4,7 +4,7 @@ import type { EnvironmentShellState } from "@cp/client-runtime/state/shell";
 import { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/unstable/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { createAllEnvironmentProjectSnapshotsReadyAtom, isEnvironmentRemoved } from "./shell";
 
@@ -62,6 +62,21 @@ describe("thread environment removal", () => {
     );
     expect(isEnvironmentRemoved(catalogState([REMOTE]), LOCAL, true)).toBe(false);
     expect(isEnvironmentRemoved(catalogState([LOCAL]), REMOTE, true)).toBe(true);
+  });
+
+  it("only waits for primary discovery when desktop runs its local server", () => {
+    try {
+      for (const enabled of [true, false]) {
+        vi.stubGlobal("window", {
+          location: { href: "file:///index.html" },
+          desktopBridge: { getLocalEnvironmentEnabled: () => enabled },
+        });
+        expect(isEnvironmentRemoved(catalogState([REMOTE]), REMOTE)).toBe(false);
+        expect(isEnvironmentRemoved(catalogState([]), REMOTE)).toBe(!enabled);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps disconnected entries and detects the last removal on hosted clients", () => {
