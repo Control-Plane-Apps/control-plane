@@ -271,7 +271,8 @@ const make = Effect.gen(function* () {
           AND (json_extract(m.source_json,'$.kind')='remote-user' OR
             (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
               (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
-                OR m.message_id GLOB 'cp-status:*:question:*')))
+                OR m.message_id GLOB 'cp-status:*:question:*'
+                OR m.message_id GLOB 'cp-status:*:line:*')))
           AND EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=m.thread_id
             AND t.turn_id IS NOT NULL AND t.row_id <= (SELECT row_id FROM current_turn)
             AND (t.pending_message_id=m.message_id OR EXISTS (

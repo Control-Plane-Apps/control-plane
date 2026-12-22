@@ -7,6 +7,7 @@ import {
   MessageId,
   ProjectId,
   ProviderInstanceId,
+  statusLineMessageId,
   ThreadId,
   TurnId,
   type OrchestrationAgentMessageSource,
@@ -1418,6 +1419,24 @@ it.effect(
       yield* f.beginTurn(COORDINATOR, TurnId.make("reset"));
       yield* send(0);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("a user's reply on a Status line resets the instruction limit", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const send = (i: number) => f.send(COORDINATOR, f.manager, "Instruction " + i);
+    const first = TurnId.make("first");
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, first);
+    for (let i = 0; i < 32; i++) yield* send(i);
+    assert.include((yield* send(32).pipe(Effect.flip)).message, "32");
+    yield* f.endTurn(COORDINATOR, first, "Done");
+    const reply = statusLineMessageId(PROJECT, "export", "98ab3cee-99ac-47d9-b102-b8613b300cd2");
+    yield* f.startTurn(COORDINATOR, MessageId.make(reply));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("replied"));
+    yield* send(32);
+    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
 for (const version of ["no evidence", "no peer limits", "139 and 140"] as const) {
