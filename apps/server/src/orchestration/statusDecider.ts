@@ -63,7 +63,7 @@ type StatusDismissCommand = Extract<
 >;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
-function invariant(commandType: string, detail: string) {
+export function invariant(commandType: string, detail: string) {
   return new OrchestrationCommandInvariantError({ commandType, detail });
 }
 
@@ -80,7 +80,7 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
-function validStatusUpdate(text: string): boolean {
+export function validStatusUpdate(text: string): boolean {
   return (
     text.trim().length > 0 &&
     text.length <= PROJECT_STATUS_DETAIL_MAX &&
@@ -495,7 +495,13 @@ export function applyStatusUpsert(input: {
   const deployVersion = nextDeploy
     ? (change.deployVersion ?? (stored?.deployVersionExplicit ? stored.deployVersion : undefined))
     : undefined;
+  // The coordinator's own move or release is newer than the app's move.
+  const movedFrom =
+    nextDeploy === stored?.nextDeploy && deployVersion === stored?.deployVersion
+      ? stored?.movedFrom
+      : undefined;
   const next: ProjectStatus = {
+    ...(movedFrom ? { movedFrom } : {}),
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
@@ -1173,7 +1179,7 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
-    const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const { deployVersion, deployVersionExplicit, movedFrom: _movedFrom, ...rest } = status;
     const target =
       command.action === "next-deploy" && status.nextDeploy && deployVersionExplicit
         ? { ...(deployVersion ? { deployVersion } : {}), deployVersionExplicit }

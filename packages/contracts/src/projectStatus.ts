@@ -245,6 +245,14 @@ export const ProjectStatus = Schema.Struct({
    * closed. Any coordinator write that moves the record off `done` clears it.
    */
   dismissedAt: Schema.optional(IsoDateTime),
+  /** Where the row was before the app moved it between tabs, so a move back restores its release. */
+  movedFrom: Schema.optionalKey(
+    Schema.Struct({
+      at: IsoDateTime,
+      nextDeploy: Schema.Boolean,
+      deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+  ),
   /** Always set with `dismissedAt`, the only one of the two older clients read. */
   closed: Schema.optionalKey(ProjectStatusClosed),
 });
