@@ -30,8 +30,9 @@ import {
   XIcon,
   CloudIcon,
 } from "~/icons";
-import { useCanGoBack, useLocation, useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 
+import { useExitSettings } from "./settingsExit";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -124,7 +125,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     ? (projectGroups.find((group) => group.projectKey === scopeSearch.project) ?? null)
     : null;
   const showProjectGroup = isSettingsOverviewVisible(scopeSearch);
-  const canGoBack = useCanGoBack();
+  const exitSettings = useExitSettings();
   const { isMobile, setOpenMobile, open, setOpen } = useSidebar();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -194,12 +195,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   );
   const handleBackClick = useCallback(() => {
     if (isMobile) setOpenMobile(false);
-    if (canGoBack) {
-      window.history.back();
-      return;
-    }
-    void navigate({ to: "/" });
-  }, [canGoBack, isMobile, navigate, setOpenMobile]);
+    exitSettings();
+  }, [exitSettings, isMobile, setOpenMobile]);
   const clearSearch = useCallback(() => {
     setQuery("");
     setActiveResultIndex(0);

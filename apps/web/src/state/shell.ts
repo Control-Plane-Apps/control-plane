@@ -20,6 +20,7 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { isHostedStaticApp } from "../hostedPairing";
+import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
@@ -69,6 +70,32 @@ export const allEnvironmentShellCachesReadAtom = Atom.make((get) => {
   return true;
 }).pipe(Atom.withLabel("web-all-environment-shell-caches-read"));
 
+function expectsPrimaryEnvironment(): boolean {
+  return !isHostedStaticApp() && (typeof window === "undefined" || !isLocalEnvironmentDisabled());
+}
+
+export function isEnvironmentRemoved(
+  catalog: EnvironmentCatalogState,
+  environmentId: EnvironmentId,
+  requiresPrimaryEnvironment = expectsPrimaryEnvironment(),
+): boolean {
+  if (!catalog.isReady || catalog.entries.has(environmentId)) return false;
+  return catalogDiscoveryComplete(catalog, requiresPrimaryEnvironment);
+}
+
+function catalogDiscoveryComplete(
+  catalog: EnvironmentCatalogState,
+  requiresPrimaryEnvironment: boolean,
+) {
+  // Persisted connections can arrive before the platform registers its primary.
+  return (
+    !requiresPrimaryEnvironment ||
+    Array.from(catalog.entries.values()).some(
+      (entry) => entry.target._tag === "PrimaryConnectionTarget",
+    )
+  );
+}
+
 /** Cached or missing snapshots cannot establish that a saved project no longer exists. */
 export function createAllEnvironmentProjectSnapshotsReadyAtom(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
@@ -80,14 +107,7 @@ export function createAllEnvironmentProjectSnapshotsReadyAtom(input: {
     // The persisted catalog can emit before platform discovery registers the
     // primary environment. Neither that gap nor an empty catalog proves absence.
     if (!catalog.isReady || catalog.entries.size === 0) return false;
-    if (
-      input.requiresPrimaryEnvironment &&
-      !Array.from(catalog.entries.values()).some(
-        (entry) => entry.target._tag === "PrimaryConnectionTarget",
-      )
-    ) {
-      return false;
-    }
+    if (!catalogDiscoveryComplete(catalog, input.requiresPrimaryEnvironment)) return false;
     for (const environmentId of enabledEnvironmentIds(catalog)) {
       const shell = get(input.shellStateValueAtom(environmentId));
       if (shell.status !== "live" || Option.isNone(shell.snapshot)) return false;
@@ -100,5 +120,5 @@ export const allEnvironmentProjectSnapshotsReadyAtom =
   createAllEnvironmentProjectSnapshotsReadyAtom({
     catalogValueAtom: environmentCatalog.catalogValueAtom,
     shellStateValueAtom: environmentShell.stateValueAtom,
-    requiresPrimaryEnvironment: !isHostedStaticApp(),
+    requiresPrimaryEnvironment: expectsPrimaryEnvironment(),
   });
