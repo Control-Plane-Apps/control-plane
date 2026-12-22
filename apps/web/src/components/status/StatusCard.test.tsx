@@ -101,7 +101,7 @@ it("preserves partial answers across hide and back, isolates project drafts and 
     await act(async () =>
       view.root.findByType("input").props.onChange({ target: { value: "Only public ones" } }),
     );
-    await click("Hide Status");
+    await click("Status");
     await click("Status");
     expect(view.root.findByType("input").props.value).toBe("Only public ones");
     await click("Next deploy");
@@ -148,7 +148,7 @@ it("shows the user's linked action alongside history without answer controls", a
     await act(async () => {
       view = create(<Fixture status={status} history={history} />);
     });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
     const link = view.root.findByType("a");
     expect(link.children).toEqual([status.action]);
@@ -184,7 +184,7 @@ it("keeps drafts across remounts, moves and failed batches and locks duplicate s
     <Fixture status={status} scope="test:batch" send={readOnly ? null : send} />
   );
   const open = async () => {
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
   };
   const submit = () => view.root.findByType("footer").findByType("button");
   const input = () => view.root.findByType("input");
@@ -271,7 +271,7 @@ it("opens the single decision directly from Status without Summary or a portal s
     await act(async () => {
       view = create(<Fixture status={status} send={null} legacy={legacy} />);
     });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     const button = (text: string) =>
       view.root.findAllByType("button").find((b) => b.children.includes(text))!;
     await act(async () => view.update(<Fixture status={status} send={null} />));
@@ -322,7 +322,7 @@ it.each(["confirmed", "rejected"])(
       await act(async () => {
         view = create(fixture(row));
       });
-      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
       await act(async () => controls()[0]!.props.onClick());
       await act(async () => submit().props.onClick());
       expect(send).toHaveBeenCalledWith(row, [{ openedAt: first.openedAt, response: "Post" }]);
@@ -404,7 +404,7 @@ it.each(["confirmed", "rejected"])(
       await act(async () => {
         view = create(fixture(old));
       });
-      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
       await act(async () => button("Post").props.onClick());
       await act(async () => view.update(fixture(old)));
       expect(button("Other").props.disabled).toBe(true);
@@ -445,7 +445,7 @@ it.each(["confirmed", "rejected"])(
       expect(tag()).toBeUndefined();
       retireConfirmedRetries(key, [taken]);
       expect(entries()).toEqual([sent]);
-      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
       expect(button("Sending...").props.disabled).toBe(true);
       expect(button("Other").props.disabled).toBe(true);
     } finally {
@@ -490,7 +490,7 @@ it("waits for the targeted coordinator, opens once and falls back to the list fo
     expect(view.root.findAllByType("section")).toHaveLength(0);
     await act(async () => view.update(<Fixture scope="target" />));
     expect(view.root.findAllByType("ol")).toHaveLength(1);
-    await act(async () => view.root.findByProps({ "aria-label": "Hide Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     await act(async () => view.update(<Fixture scope="target" />));
     expect(view.root.findAllByType("section")).toHaveLength(0);
     await act(async () => {
@@ -529,7 +529,7 @@ it.each([true, false])(
       await act(async () => {
         view = create(<Card />);
       });
-      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
       await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
       const input = () => view.root.findByType("textarea");
       await act(async () => input().props.onChange({ target: { value: "What changed?" } }));
@@ -564,7 +564,13 @@ it("keeps the amber header mark when only the other tab has a question", async (
     const { card, button } = useStatusCard(
       [
         { ...row, kind: "in-progress", state: "working", questions: [] },
-        { ...row, id: "other", nextDeploy: false, questions: resolved ? [] : [first] },
+        {
+          ...row,
+          id: "other",
+          kind: "decide",
+          nextDeploy: false,
+          questions: resolved ? [] : [first],
+        },
       ],
       { updating: [] },
       "tabs",
@@ -580,12 +586,13 @@ it("keeps the amber header mark when only the other tab has a question", async (
     await act(async () => {
       view = create(<Tabs resolved={false} />);
     });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     expect(view.root.findByProps({ className: "sc-back" }).children).toContain("Everything else");
-    const stack = () => view.root.findByProps({ className: "sc-toggle" }).findByType("rect");
-    expect(stack().props.fill).toContain("--sc-question");
+    const icon = () => view.root.findByProps({ className: "sc-toggle" });
+    expect(icon().findByType("span").children).toEqual(["?"]);
+    expect(icon().findByType("rect").props.fill).toBeUndefined();
     await act(async () => view.update(<Tabs resolved />));
-    expect(stack().props.fill).toBeUndefined();
+    expect(icon().findAllByType("span")).toHaveLength(0);
   } finally {
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();
@@ -616,7 +623,7 @@ it("marks only the other list, prioritizes actions and clears live without movin
     await act(async () => {
       view = create(<Tabs rows={[row, other, action]} />);
     });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     await act(async () => view.root.findByProps({ className: "sc-back" }).props.onClick());
     check("question", "Everything else, question waiting");
     await act(async () => inactive().props.onClick());
@@ -657,7 +664,7 @@ it("hides legacy receipt detail while keeping the decision and its readable cont
     await act(async () => {
       view = create(fixture("Assignment ID: internal-only"));
     });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     const text = () => JSON.stringify(view.toJSON());
     expect(text()).toContain(first.question);
     expect(text()).not.toContain("internal-only");
@@ -701,7 +708,7 @@ it("opens a specific question in the controlled panel, keeps action priority and
       "Action needed",
     );
     expect(JSON.stringify(view.toJSON())).not.toContain(first.question);
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     expect(show).toHaveBeenCalledOnce();
     await act(async () => view.update(<Board open />));
     expect(view.root.findByType("h2").findByType("span").children).toContain(row.title);
@@ -711,7 +718,7 @@ it("opens a specific question in the controlled panel, keeps action priority and
     const content = JSON.stringify(view.toJSON());
     expect(content.indexOf(second.question)).toBeLessThan(content.lastIndexOf(first.question));
     await act(async () => view.update(<Board open answered />));
-    await act(async () => view.root.findByProps({ "aria-label": "Hide Status" }).props.onClick());
+    await act(async () => view.root.findByProps({ className: "sc-toggle" }).props.onClick());
     expect(close).toHaveBeenCalledOnce();
   } finally {
     await act(async () => view?.unmount());

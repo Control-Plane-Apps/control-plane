@@ -573,16 +573,7 @@ export function useStatusCard(
         strokeLinecap="round"
       >
         <path d="M4.8 9.8q.5-2 2.7-2h9q2.2 0 2.7 2M6.3 5.6q.5-2 2.7-2h6q2.2 0 2.7 2" />
-        <rect
-          x="3.5"
-          y="12"
-          width="17"
-          height="8.5"
-          rx="3.5"
-          {...(attention?.symbol === "?"
-            ? { stroke: "var(--sc-question, #f97316)", fill: "var(--sc-question, #f97316)" }
-            : {})}
-        />
+        <rect x="3.5" y="12" width="17" height="8.5" rx="3.5" />
       </svg>
       {attention && (
         <span aria-hidden style={{ background: attention.color }}>
@@ -643,9 +634,6 @@ export function useStatusCard(
         )}
         <span style={{ flex: 1 }} />
         {line && actions.move && <Move row={line.row} move={actions.move} />}
-        <button type="button" aria-label="Hide Status" onClick={hide}>
-          Hide
-        </button>
       </header>
       {line ? (
         <Detail

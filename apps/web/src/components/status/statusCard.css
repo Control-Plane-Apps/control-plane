@@ -23,8 +23,7 @@
   line-height: 21px;
   overflow-wrap: anywhere;
 }
-.dark .sc-card,
-.dark .sc-toggle {
+.dark .sc-card {
   --sc-progress: var(--agent);
   --sc-done: var(--ok);
   --sc-stuck: var(--bad);
@@ -49,12 +48,13 @@
   flex: none;
 }
 .sc-toggle {
-  width: 30px;
-  height: 30px;
+  position: relative;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  color: var(--text-3);
+  color: var(--text);
 }
 .sc-toggle[aria-expanded="true"],
 .sc-toggle:hover {
@@ -70,7 +70,6 @@
   margin-bottom: 5px;
   color: var(--text-2);
 }
-.sc-card header > button:last-child,
 .sc-move,
 .sc-card .sc-more {
   font-size: 13px;
@@ -393,12 +392,6 @@
   opacity: 0.5;
 }
 
-.sc-toggle {
-  position: relative;
-  color: var(--text);
-  width: 34px;
-  height: 34px;
-}
 .sc-toggle span {
   display: inline-grid;
   place-items: center;
