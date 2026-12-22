@@ -1,8 +1,7 @@
-import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
-import {
-  hasUnseenCompletion,
-  resolveSidebarThreadStatus,
-} from "@cp/client-runtime/state/thread-status";
+import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { SIDEBAR_TITLE_LABEL } from "@cp/client-runtime/state/thread-status";
+import { SymbolView } from "../../components/AppSymbol";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 
@@ -12,6 +11,8 @@ import { cn } from "../../lib/cn";
 import { useThreadVisitMap } from "../../state/thread-visits";
 import {
   groupProjectManagers,
+  menuRunState,
+  managerRows,
   managerRunState,
   visibleWorkers,
   type AgentRunState,
@@ -24,11 +25,12 @@ import {
 // same list.
 
 interface OpenState {
+  readonly idleOpen: boolean;
   readonly expanded: ReadonlySet<string>;
   readonly showAll: ReadonlySet<string>;
 }
 
-const EMPTY_OPEN: OpenState = { expanded: new Set(), showAll: new Set() };
+const EMPTY_OPEN: OpenState = { idleOpen: false, expanded: new Set(), showAll: new Set() };
 const openByProject = new Map<string, OpenState>();
 const listeners = new Set<() => void>();
 
@@ -51,33 +53,22 @@ function updateOpen(projectKey: string, update: (state: OpenState) => OpenState)
   for (const listener of listeners) listener();
 }
 
-function runStateOf(
-  thread: EnvironmentThreadShell,
-  visits: Readonly<Record<string, string>>,
-): AgentRunState {
-  const status = resolveSidebarThreadStatus(thread);
-  if (status === "working" || status === "monitoring") return "working";
-  const lastVisitedAt = visits[`${thread.environmentId}:${thread.id}`];
-  return status === "ready" && hasUnseenCompletion({ latestTurn: thread.latestTurn, lastVisitedAt })
-    ? "finished"
-    : null;
-}
-
 function RunDot(props: { readonly state: AgentRunState }) {
+  if (props.state === "needs-you" || props.state === "failed")
+    return (
+      <Text className="text-[13px] text-foreground-muted">{SIDEBAR_TITLE_LABEL[props.state]}</Text>
+    );
   if (props.state === "working") return <StatusDot size={8} />;
   if (props.state === "finished") return <StatusDot state="done" size={8} />;
   return null;
 }
 
 function spoken(title: string, state: AgentRunState) {
-  return state === "working"
-    ? `${title}, Working`
-    : state === "finished"
-      ? `${title}, Finished`
-      : title;
+  return state ? `${title}, ${SIDEBAR_TITLE_LABEL[state]}` : title;
 }
 
 export function ProjectManagersSection(props: {
+  readonly project: EnvironmentProject;
   readonly projectKey: string;
   /** The Project's agents in menu order (coordinator excluded). */
   readonly agents: ReadonlyArray<EnvironmentThreadShell>;
@@ -90,19 +81,46 @@ export function ProjectManagersSection(props: {
   const getOpen = useCallback(() => openByProject.get(projectKey) ?? EMPTY_OPEN, [projectKey]);
   const open = useSyncExternalStore(subscribeOpen, getOpen);
   const stateOf = useCallback(
-    (thread: EnvironmentThreadShell) => runStateOf(thread, visits),
-    [visits],
+    (thread: EnvironmentThreadShell) =>
+      menuRunState(thread, visits[scopedThreadKey(thread.environmentId, thread.id)], props.project),
+    [visits, props.project],
   );
-  const groups = useMemo(
-    () => groupProjectManagers(props.agents, stateOf, (thread) => props.settled.has(thread)),
-    [props.agents, props.settled, stateOf],
+  const rows = useMemo(
+    () =>
+      managerRows(
+        groupProjectManagers(props.agents, stateOf, (thread) => props.settled.has(thread)),
+        stateOf,
+        open.idleOpen,
+      ),
+    [props.agents, props.settled, stateOf, open.idleOpen],
   );
-  if (groups.length === 0) return null;
+  if (!rows.length) return null;
 
   return (
     <View>
       <Text className="pt-6 pb-1.5 text-[15px] leading-5 text-foreground-muted">Managers</Text>
-      {groups.map(({ manager, workers }) => {
+      {rows.map((row) => {
+        if ("idleCount" in row)
+          return (
+            <Pressable
+              key="idle-disclosure"
+              accessibilityRole="button"
+              accessibilityLabel={`${row.idleCount} idle managers`}
+              accessibilityState={{ expanded: open.idleOpen }}
+              className="min-h-[44px] flex-row items-center gap-2"
+              onPress={() =>
+                updateOpen(projectKey, (current) => ({ ...current, idleOpen: !current.idleOpen }))
+              }
+            >
+              <Text className="text-[15px] text-foreground-muted">{row.idleCount} idle</Text>
+              <SymbolView
+                name={open.idleOpen ? "chevron.up" : "chevron.down"}
+                size={12}
+                tintColorClassName="accent-icon-subtle"
+              />
+            </Pressable>
+          );
+        const { manager, workers } = row;
         const id = String(manager.id);
         const state = managerRunState(stateOf(manager), workers, stateOf);
         const expandable = workers.length > 0;
@@ -132,7 +150,9 @@ export function ProjectManagersSection(props: {
               <Text
                 className={cn(
                   "min-w-0 flex-1 text-[17px] leading-[22px]",
-                  state === null ? "text-ink-40" : "text-foreground",
+                  state === null && !workers.some((worker) => stateOf(worker) !== null)
+                    ? "text-ink-40"
+                    : "text-foreground",
                 )}
                 numberOfLines={1}
               >

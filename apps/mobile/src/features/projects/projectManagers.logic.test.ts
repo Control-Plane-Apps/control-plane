@@ -2,6 +2,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   groupProjectManagers,
+  menuRunState,
+  managerRows,
   managerRunState,
   settledProjectMenuAgents,
   visibleWorkers,
@@ -210,5 +212,60 @@ describe("Project menu without settled agents", () => {
       ["lead", ["worker"]],
       ["orphan", []],
     ]);
+  });
+});
+
+describe("phone manager rows", () => {
+  const stateOf = (entry: Agent) => entry.state;
+  const list = (agents: Agent[], open = false) =>
+    managerRows(groupProjectManagers(agents, stateOf), stateOf, open).map((row) =>
+      "idleCount" in row ? row.idleCount : row.manager.id,
+    );
+
+  it("keeps two active managers above eleven idle ones through expansion and collapse", () => {
+    const idle = Array.from({ length: 11 }, (_, i) => agent(String(i)));
+    const agents = [
+      ...idle,
+      agent("one", "working"),
+      agent("two"),
+      agent("worker", "working", "two"),
+    ];
+    expect(list(agents)).toEqual(["one", "two", 11]);
+    expect(list(agents, true)).toEqual(["one", "two", 11, ...ids(idle)]);
+    expect(list(agents, false)).toEqual(["one", "two", 11]);
+    expect(list([...agents, agent("new", "working", "0")])).toEqual(["0", "one", "two", 10]);
+  });
+
+  it("keeps attention and unseen results visible on managers and workers", () => {
+    for (const state of ["needs-you", "failed", "finished"] as const) {
+      expect(
+        list([agent("manager"), agent("worker", state, "manager"), agent("solo", state)]),
+      ).toEqual(["manager", "solo"]);
+    }
+  });
+
+  it("respects visits, questions, approvals and failures", () => {
+    const base = {
+      backgroundLiveness: null,
+      session: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      latestTurn: { state: "completed", completedAt: "2026-12-01T10:00:00Z" },
+    } as const;
+    const seen = base.latestTurn.completedAt;
+    expect(menuRunState(base, undefined, null)).toBe("finished");
+    expect(menuRunState(base, seen, null)).toBeNull();
+    expect(menuRunState({ ...base, hasPendingApprovals: true }, seen, null)).toBe("needs-you");
+    expect(menuRunState({ ...base, hasPendingUserInput: true }, seen, null)).toBe("needs-you");
+    expect(
+      menuRunState(
+        {
+          ...base,
+          session: { status: "error", updatedAt: "2026-12-01T11:00:00Z", lastError: "failed" },
+        },
+        seen,
+        null,
+      ),
+    ).toBe("failed");
   });
 });

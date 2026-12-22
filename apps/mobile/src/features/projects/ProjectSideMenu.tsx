@@ -128,6 +128,7 @@ export function ProjectSideMenu(props: {
       actions={actions}
     >
       <ProjectManagersSection
+        project={project}
         projectKey={scopedProjectKey(project.environmentId, project.id)}
         agents={agents}
         settled={settled}

@@ -6,12 +6,42 @@ import {
   type AssistantAgentSectionInput,
 } from "@cp/client-runtime/state/assistants";
 
-/** What a menu row's dot says: running now, finished and unseen, or nothing. */
-export type AgentRunState = "working" | "finished" | null;
+import {
+  resolveSidebarTitleState,
+  type SidebarTitleState,
+} from "@cp/client-runtime/state/thread-status";
+
+export type AgentRunState = Exclude<SidebarTitleState, "idle"> | null;
+
+export function menuRunState(
+  thread: Parameters<typeof resolveSidebarTitleState>[0],
+  lastVisitedAt: string | undefined,
+  project: Parameters<typeof resolveSidebarTitleState>[3],
+): AgentRunState {
+  const state = resolveSidebarTitleState(thread, lastVisitedAt, false, project);
+  return state === "idle" ? null : state;
+}
+
+/** Keep the disclosure in place when the list expands below it. */
+export function managerRows<T>(
+  groups: ReadonlyArray<ManagerGroup<T>>,
+  stateOf: (thread: T) => AgentRunState,
+  idleOpen = false,
+): ReadonlyArray<ManagerGroup<T> | { idleCount: number }> {
+  const active: ManagerGroup<T>[] = [];
+  const idle: ManagerGroup<T>[] = [];
+  for (const group of groups) {
+    const visible =
+      stateOf(group.manager) !== null || group.workers.some((worker) => stateOf(worker) !== null);
+    (visible ? active : idle).push(group);
+  }
+  if (!idle.length) return active;
+  return [...active, { idleCount: idle.length }, ...(idleOpen ? idle : [])];
+}
 
 export interface ManagerGroup<T> {
   readonly manager: T;
-  /** Finished first, then working, then the rest, each in the order given. */
+  /** Attention first, then finished, working, then the rest, each in the order given. */
   readonly workers: ReadonlyArray<T>;
 }
 
@@ -33,10 +63,10 @@ export function readCreatedByThreadId(thread: ManagedThread): string | null {
 /** How many workers an open manager shows before "N more". */
 export const MANAGER_WORKER_LIMIT = 4;
 
-const RUN_ORDER = { finished: 0, working: 1 } as const;
+const RUN_ORDER = { failed: 0, "needs-you": 0, finished: 1, working: 2 } as const;
 
 function runRank(state: AgentRunState): number {
-  return state === null ? 2 : RUN_ORDER[state];
+  return state === null ? 3 : RUN_ORDER[state];
 }
 
 /**
