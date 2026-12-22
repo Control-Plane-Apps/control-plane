@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { processGeneration } from "../processGeneration.ts";
 import { DEFAULT_INDEX_BUDGET_BYTES, renderIndex } from "./ledgerIndex.ts";
 import {
   findById,
@@ -478,5 +479,109 @@ describe("renderIndex", () => {
     expect(bytes).toBeLessThanOrEqual(16_384);
     expect(bytes).toBeGreaterThan(8 * 1024);
     expect(index).toMatch(/- \d+ more not listed/);
+  });
+});
+
+describe("writer lock", () => {
+  const lockFile = () => NodePath.join(root, ".git", "ledger-writer.lock");
+  const heldBy = (lock: object | string) =>
+    NodeFSP.writeFile(lockFile(), typeof lock === "string" ? lock : JSON.stringify(lock));
+  const here = { host: "Studio.home.local", machine: "machine-a" };
+  const open = async (lockOwner: { host: string; machine: string | null } = here) => {
+    const next = new LedgerWriter({ root, lockOwner });
+    try {
+      await next.open();
+      return JSON.parse(await NodeFSP.readFile(lockFile(), "utf8")) as { pid: number };
+    } finally {
+      await next.close();
+    }
+  };
+  const deadPid = () => NodeChildProcess.spawnSync(process.execPath, ["-e", ""]).pid;
+  const withLiveProcess = async (use: (pid: number) => Promise<void>) => {
+    const child = NodeChildProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+    try {
+      await use(child.pid!);
+    } finally {
+      child.kill();
+    }
+  };
+  const started = (pid: number) => processGeneration(process.platform, pid);
+  const expectKept = async (lock: object) => {
+    await heldBy(lock);
+    await expect(open()).rejects.toBeInstanceOf(LedgerLockedError);
+    expect(JSON.parse(await NodeFSP.readFile(lockFile(), "utf8"))).toEqual(lock);
+  };
+
+  beforeEach(() => writer.close());
+
+  it("recovers a dead writer's lock on the same host, also one from an older version", async () => {
+    for (const lock of [{ ...here, started: "then" }, { host: here.host }]) {
+      await heldBy({ ...lock, pid: deadPid() });
+      expect((await open()).pid).toBe(process.pid);
+    }
+  });
+
+  it("recovers a dead writer's lock after this machine's host name changed", async () => {
+    await heldBy({ ...here, pid: deadPid(), started: "then" });
+    const renamed = await open({ ...here, host: "Nicks-Studio.local" });
+    expect(renamed).toMatchObject({ pid: process.pid, host: "Nicks-Studio.local" });
+  });
+
+  it("never takes a live writer's lock, whatever the host is called now", async () => {
+    await withLiveProcess(async (pid) => {
+      await expectKept({ ...here, pid, started: started(pid) });
+      await expectKept({ ...here, host: "Old-Name.local", pid, started: started(pid) });
+      // Without a start time there is no telling, so it counts as live.
+      await expectKept({ host: here.host, pid });
+    });
+    await expectKept({ ...here, pid: process.pid, started: started(process.pid) });
+  });
+
+  it("recovers a lock whose pid now belongs to a later process", async () => {
+    await withLiveProcess(async (pid) => {
+      await heldBy({ ...here, pid, started: "an earlier start" });
+      expect((await open()).pid).toBe(process.pid);
+    });
+  });
+
+  it("never takes a lock that is or may be another machine's", async () => {
+    const pid = deadPid();
+    await expectKept({ ...here, machine: "machine-b", pid, started: "then" });
+    await expectKept({ host: "Other.local", pid });
+    await expectKept({ host: "Other.local", machine: null, pid, started: "then" });
+  });
+
+  it("recovers a half-written lock only once nobody can still be writing it", async () => {
+    await heldBy('{"pid":');
+    await expect(open()).rejects.toBeInstanceOf(LedgerLockedError);
+    const past = new Date(Date.now() - 60_000);
+    await NodeFSP.utimes(lockFile(), past, past);
+    expect((await open()).pid).toBe(process.pid);
+  });
+
+  it("lets exactly one of several starting writers recover a stale lock", async () => {
+    for (let round = 0; round < 10; round++) {
+      await heldBy({ ...here, pid: deadPid(), started: "then" });
+      const writers = Array.from({ length: 2 }, () => new LedgerWriter({ root, lockOwner: here }));
+      const results = await Promise.allSettled(writers.map((next) => next.open()));
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      await Promise.all(writers.map((next) => next.close()));
+    }
+    const files = await NodeFSP.readdir(NodePath.join(root, ".git"));
+    expect(files.filter((file) => file.includes("ledger-writer"))).toEqual([]);
+  });
+
+  it("names this real machine the same way each time", async () => {
+    const real = async () => {
+      const next = new LedgerWriter({ root });
+      await next.open();
+      const lock = JSON.parse(await NodeFSP.readFile(lockFile(), "utf8")) as object;
+      await next.close();
+      return lock;
+    };
+    const first = await real();
+    expect(first).toEqual(await real());
+    if (process.platform === "darwin")
+      expect(first).toMatchObject({ machine: expect.stringMatching(/^[0-9a-f]{16}$/) });
   });
 });
