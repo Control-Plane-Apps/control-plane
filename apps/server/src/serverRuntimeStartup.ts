@@ -1,8 +1,4 @@
-import {
-  AGENT_FIRST_MESSAGE_PREFIX,
-  isAgentPushMessageId,
-  MANAGER_PHASE_PREFIX,
-} from "./orchestration/agentProtocol.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, MANAGER_PHASE_PREFIX } from "./orchestration/agentProtocol.ts";
 import { managerPhases } from "./orchestration/managerPhases.ts";
 import { restartAllowedByStop, restartAuthorization } from "./orchestration/restartStop.ts";
 import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
@@ -921,85 +917,6 @@ export const reconcileProviderSessions = Effect.gen(function* () {
     }
 
     yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
-  }
-
-  // An accepted agent message whose session never began starting has no orphan
-  // above to settle. No provider saw it, so say so: the request's sender gets the
-  // failure as its result, and a worker's result starts once more.
-  const orphaned = new Set(orphanedThreads.map((thread) => thread.id));
-  const unstarted = yield* sql<{
-    threadId: ThreadId;
-    messageId: MessageId;
-    title: string;
-    text: string;
-    notify: ThreadId | null;
-  }>`
-    SELECT t.thread_id AS "threadId", t.pending_message_id AS "messageId", r.title, m.text,
-      CASE WHEN json_extract(m.source_json,'$.replyTo') IS NULL THEN sender.thread_id END AS notify
-    FROM projection_turns t
-    JOIN projection_threads r ON r.thread_id=t.thread_id
-      AND r.deleted_at IS NULL AND r.archived_at IS NULL
-    JOIN projection_thread_messages m ON m.message_id=t.pending_message_id AND m.thread_id=t.thread_id
-    LEFT JOIN projection_threads sender ON sender.thread_id=json_extract(m.source_json,'$.threadId')
-      AND sender.deleted_at IS NULL
-    LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
-    WHERE t.turn_id IS NULL AND t.state='pending' AND json_extract(m.source_json,'$.kind')='agent'
-      AND (s.thread_id IS NULL OR (s.active_turn_id IS NULL AND s.status NOT IN ('starting','running')))`;
-  for (const { threadId, messageId, title, text, notify } of unstarted) {
-    if (orphaned.has(threadId) || liveThreadIds.has(threadId)) continue;
-    const createdAt = DateTime.formatIso(yield* DateTime.now);
-    const append = (id: string, to: ThreadId, kind: string, summary: string, payload: object) =>
-      orchestrationEngine
-        .dispatch({
-          type: "thread.activity.append",
-          commandId: CommandId.make(id),
-          threadId: to,
-          activity: {
-            id: EventId.make(id),
-            tone: "error",
-            kind,
-            summary,
-            payload,
-            turnId: null,
-            createdAt,
-          },
-          createdAt,
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterrupts(cause)
-              ? Effect.failCause(cause)
-              : Effect.logWarning("failed to report an unstarted agent message", {
-                  threadId: to,
-                  cause,
-                }),
-          ),
-        );
-    // Only a request returns a result, so any other sender hears it here. This
-    // goes first: the failure below is what ends the search after a crash.
-    if (notify && !isAgentPushMessageId(messageId))
-      yield* append(
-        `cp-unstarted-notice:${messageId}`,
-        notify,
-        "agent-send.dropped",
-        `"${title}" never started your message`,
-        {
-          detail: `Control Plane restarted before "${title}" began this message, so none of it ran. Send it again if it still applies: ${text}`,
-          agentThreadId: threadId,
-          messageId,
-        },
-      );
-    yield* append(
-      `cp-unstarted:${messageId}`,
-      threadId,
-      "provider.turn.start.failed",
-      "Message not started",
-      {
-        requestId: messageId,
-        detail:
-          "Control Plane restarted before the agent began this message, so none of it ran. Send it again.",
-      },
-    );
   }
 }).pipe(
   Effect.catchCause((cause) =>

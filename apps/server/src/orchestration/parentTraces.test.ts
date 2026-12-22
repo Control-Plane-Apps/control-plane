@@ -53,10 +53,6 @@ import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
 import { ServerConfig } from "../config.ts";
-import { ProviderService } from "../provider/Services/ProviderService.ts";
-import { ProviderSessionDirectory } from "../provider/Services/ProviderSessionDirectory.ts";
-import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
@@ -69,7 +65,9 @@ import {
   agentPushId,
   assignmentAnswer,
   resumeAssignment,
+  agentDeliveryStartId,
 } from "./agentProtocol.ts";
+import { AgentCapacityDeferred } from "./Errors.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -393,6 +391,7 @@ const makeFixture = Effect.gen(function* () {
     userMessages,
     dispatch,
     appendActivity,
+    withReactor,
     drain: withReactor(() => Effect.void),
   };
 });
@@ -2253,6 +2252,88 @@ it.effect("a result never wakes a manager that was interrupted and then fell asl
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+it.effect("a deferred start retries on the timer, never in a loop", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    const engine = yield* OrchestrationEngineService;
+    const start = agentDeliveryStartId(agentPushId(f.worker, original));
+    let attempts = 0;
+    let refuse = true;
+    // The engine's own check refuses although the reactor's earlier look passed.
+    const raced = OrchestrationEngineService.of({
+      ...engine,
+      dispatch: (command, options) =>
+        Effect.suspend(() => {
+          if (command.commandId !== start) return engine.dispatch(command, options);
+          attempts++;
+          return refuse
+            ? Effect.fail(new AgentCapacityDeferred({ detail: "Awaits approval." }))
+            : engine.dispatch(command, options);
+        }),
+    });
+    yield* f
+      .withReactor((drain) =>
+        Effect.gen(function* () {
+          assert.equal(attempts, 1);
+          yield* drain;
+          yield* drain;
+          assert.equal(attempts, 1);
+          for (const expected of [2, 3]) {
+            yield* TestClock.adjust("5 seconds");
+            yield* drain;
+            assert.equal(attempts, expected);
+          }
+          refuse = false;
+          yield* TestClock.adjust("5 seconds");
+          yield* drain;
+          assert.equal(attempts, 4);
+          yield* TestClock.adjust("1 minute");
+          yield* drain;
+          assert.equal(attempts, 4);
+        }),
+      )
+      .pipe(Effect.provideService(OrchestrationEngineService, raced));
+    assert.lengthOf(yield* f.pending(f.manager), 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+for (const block of ["stop", "approval"] as const)
+  it.effect(`a scheduled run ignores the agent start check (${block})`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.startTurn(f.manager, MessageId.make("earlier"));
+      yield* f.finishTurn(f.manager, TurnId.make("earlier"), "Done");
+      if (block === "stop")
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("late"),
+          threadId: f.manager,
+          createdAt: NOW,
+        });
+      else
+        yield* f.appendActivity(f.manager, "approval.requested", {
+          requestId: "approval-1",
+          requestKind: "command",
+        });
+      const run = MessageId.make("cp-schedule:project-personal:brief:2026-09-28T13:00:00.000Z");
+      yield* f.startTurn(f.manager, run, {
+        kind: "agent",
+        threadTitle: "Morning brief",
+        scheduleId: "brief",
+      });
+      assert.deepEqual(yield* f.pending(f.manager), [run]);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+
 it.effect("finds a result that lands while an agent is being stopped, and no older one", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
@@ -2429,79 +2510,6 @@ for (const state of LOCAL_STATES)
       }
       if (!wasStopped(state)) return;
       yield* expectHandover(f, 0);
-    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
-  );
-
-/** What startup does when no provider session survived the restart. */
-const restartServer = reconcileProviderSessions.pipe(
-  Effect.provide(
-    Layer.mergeAll(
-      ServerSettings.layerTest(),
-      Layer.mock(ProviderSessionDirectory)({
-        listBindings: () => Effect.succeed([]),
-        getBinding: () => Effect.succeed(Option.none()),
-      }),
-      Layer.mock(ProviderService)({ listSessions: () => Effect.succeed([]) }),
-    ),
-  ),
-);
-
-for (const kind of ["request", "message", "result"] as const)
-  it.effect(`a ${kind} that a restart cut off before it ran is not lost`, () =>
-    Effect.gen(function* () {
-      const f = yield* makeFixture;
-      yield* f.parent("parent");
-      yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
-      if (kind === "result") {
-        yield* f.startTurn(f.worker, original, {
-          kind: "agent",
-          threadId: f.manager,
-          replyTo: f.manager,
-          replyPath: [COORDINATOR, f.manager],
-        });
-        yield* sleepThread(f, f.manager);
-        yield* f.finishTurn(f.worker, partial, "Finished");
-        yield* f.drain;
-      } else {
-        yield* f.startTurn(f.worker, MessageId.make("earlier"));
-        yield* f.finishTurn(f.worker, TurnId.make("earlier"), "Done");
-        yield* sleepThread(f, f.worker);
-        yield* f.parent("review");
-        yield* f.beginTurn(f.manager, TurnId.make("review"));
-        yield* kind === "request"
-          ? f.send(f.manager, f.worker, "Next task")
-          : f.peer(f.manager, f.worker, "Next task");
-        yield* f.endTurn(f.manager, TurnId.make("review"), "Sent");
-      }
-      const target = kind === "result" ? f.manager : f.worker;
-      const accepted = yield* f.pending(target);
-      assert.lengthOf(accepted, 1);
-      const sql = yield* SqlClient.SqlClient;
-      const notices = sql<{ detail: string }>`
-        SELECT json_extract(payload_json,'$.detail') AS detail FROM projection_thread_activities
-        WHERE thread_id=${f.manager} AND kind='agent-send.dropped'`;
-      const told = f
-        .userMessages(f.manager)
-        .pipe(Effect.map((rows) => rows.filter((row) => row.text.includes("none of it ran"))));
-      yield* restartServer;
-      yield* f.drain;
-      if (kind === "result") {
-        assert.deepEqual(yield* f.pending(f.manager), accepted);
-        yield* f.finishTurn(f.manager, TurnId.make("read"), "Read it");
-      } else assert.isEmpty(yield* f.pending(f.worker));
-      const check = Effect.gen(function* () {
-        assert.lengthOf(yield* told, kind === "request" ? 1 : 0);
-        assert.deepEqual(
-          (yield* notices).map((row) => row.detail.includes("Next task")),
-          kind === "message" ? [true] : [],
-        );
-      });
-      yield* check;
-      // Another restart repeats nothing.
-      yield* restartServer;
-      yield* f.drain;
-      yield* check;
-      if (kind === "result") assert.isEmpty(yield* f.pending(f.manager));
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
