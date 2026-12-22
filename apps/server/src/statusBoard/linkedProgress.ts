@@ -76,6 +76,8 @@ export interface AgentPullRequestChange extends AgentChange {
   readonly current: ThreadPullRequestLink;
   /** Null when newly linked, or first seen since this server started. */
   readonly previous: ThreadPullRequestLink | null;
+  /** Already there on a silent first look. Something to remember, not news. */
+  readonly baseline: boolean;
 }
 
 interface Observed<A> {
@@ -172,7 +174,7 @@ export function makeProgressObserver() {
   const observe = (
     agent: ObservedAgent,
     nowMs: number,
-    /** Remember an agent not seen before without reporting it. */
+    /** Remember an agent not seen before without reporting it as news. */
     silent: boolean,
     out: ObservedChanges,
   ) => {
@@ -213,8 +215,11 @@ export function makeProgressObserver() {
       const key = pullRequestKey(current);
       const previous = state.pullRequests.get(key) ?? null;
       state.pullRequests.set(key, current);
-      if (!quiet && !(previous && samePullRequest(previous, current)))
-        out.pullRequests.push({ change: { ...base, current, previous }, creators });
+      if (!(previous && samePullRequest(previous, current)))
+        out.pullRequests.push({
+          change: { ...base, current, previous, baseline: quiet },
+          creators,
+        });
     }
     if (settled) {
       state.pending = undefined;

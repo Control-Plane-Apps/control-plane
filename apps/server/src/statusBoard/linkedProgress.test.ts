@@ -393,6 +393,27 @@ describe("linked agent progress", () => {
     ),
   );
 
+  it.effect("marks pull requests found on the silent first look, once, as a baseline", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, sent, pullRequests }) =>
+        Effect.gen(function* () {
+          const has = (state: "open" | "merged") =>
+            running("remote-1", "Old news from before.", { pullRequests: [pullRequest(state)] });
+          yield* poll("mini", has("open"));
+          yield* poll("mini", has("open"));
+          yield* poll("mini", has("merged"));
+          expect(
+            pullRequests.map((p) => [p.baseline, p.previous?.snapshot?.state, p.route.kind]),
+          ).toEqual([
+            [true, undefined, "routed"],
+            [false, "open", "routed"],
+          ]);
+          expect(sent).toEqual([]);
+        }),
+    ),
+  );
+
   it.effect("puts local agents through the same rules", () =>
     world(
       { projects: [project("project-1", [line("x", "manager")])] },
