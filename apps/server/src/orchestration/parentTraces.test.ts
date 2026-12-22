@@ -1909,6 +1909,63 @@ for (const uncertain of [false, true])
       }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
+it.effect("a manager answers a linked worker's report after later work started", () =>
+  Effect.gen(function* () {
+    const worker = ThreadId.make("linked-worker");
+    const requestId = MessageId.make("cp-remote-send:linked-worker:assignment");
+    const turnId = TurnId.make("reported");
+    const record = makeRecord({
+      threadId: worker,
+      homeProjectId: PROJECT,
+      creatorThreadId: ThreadId.make("manager"),
+    });
+    const sent: unknown[] = [];
+    const f = yield* makeFixture.pipe(
+      Effect.provide(
+        Layer.mock(RemoteAgents)({
+          ...localOnlyRemoteAgents,
+          find: () => Effect.succeed([record]),
+          verifyRevision: () => Effect.succeed(false),
+          send: (_, input) =>
+            Effect.gen(function* () {
+              sent.push(input);
+              if (sent.length === 1)
+                return yield* new RemoteAgentError({ detail: "Refused", turnRefused: true });
+              return { queued: true };
+            }),
+        }),
+      ),
+    );
+    yield* f.parent("parent");
+    const push = agentPushId(worker, requestId);
+    yield* f.startTurn(f.manager, MessageId.make(push), {
+      kind: "agent",
+      threadId: worker,
+      replyPath: [COORDINATOR, f.manager, worker],
+      linkedResult: {
+        requestId,
+        turnId,
+        machineId: record.machineId,
+        projectId: ProjectId.make(record.peerProjectId),
+        recipient: f.manager,
+        peerCreatedAt: record.createdAt,
+      },
+    });
+    yield* f.beginTurn(f.manager, TurnId.make("review"));
+    const answer = f.send(f.manager, worker, "First option");
+    yield* answer.pipe(Effect.flip);
+    yield* answer;
+    yield* answer.pipe(Effect.flip);
+    yield* f.send(f.manager, worker, "Second option").pipe(Effect.flip);
+    assert.lengthOf(sent, 2);
+    for (const input of sent) {
+      assert.include(input, { text: assignmentAnswer("First option") });
+      assert.notProperty(input, "revisionOf");
+      assert.notProperty(input, "peer");
+    }
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 const sleepThread = (f: Fixture, threadId: ThreadId) =>
   f.endTurn(threadId, TurnId.make("idle"), "", "stopped");
 
@@ -2066,6 +2123,21 @@ it.effect("a queued instruction never reopens an agent settled after it was sent
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+it.effect("a manager's queued request never reopens a worker settled after it was sent", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.beginTurn(f.manager, TurnId.make("assign"));
+    yield* f.startTurn(f.worker, MessageId.make("own-work"));
+    yield* f.beginTurn(f.worker, TurnId.make("busy"));
+    yield* f.send(f.manager, f.worker, "Later");
+    yield* f.endTurn(f.worker, TurnId.make("busy"), "Done");
+    yield* enterState(f, f.worker, "settled");
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.worker));
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 it.effect("a queued instruction starts after both the coordinator and agent fall asleep", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
@@ -2083,7 +2155,7 @@ it.effect("a queued instruction starts after both the coordinator and agent fall
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-for (const state of ["awake", "asleep", "stopped", "settled"] as const)
+for (const state of ["awake", "asleep", "busy", "later", "stopped", "settled", "approval"] as const)
   it.effect(`a manager answers a finished local worker's report once (${state})`, () =>
     Effect.gen(function* () {
       const f = yield* makeFixture;
@@ -2098,16 +2170,26 @@ for (const state of ["awake", "asleep", "stopped", "settled"] as const)
       yield* f.finishTurn(f.worker, partial, "Which option?");
       yield* f.drain;
       yield* f.beginTurn(f.manager, TurnId.make("review"));
-      yield* enterState(f, f.worker, state);
+      yield* enterState(f, f.worker, state === "later" ? "busy" : state);
+      if (state === "later") yield* f.endTurn(f.worker, TurnId.make("busy"), "Done");
       const answer = f.send(f.manager, f.worker, "First option");
-      if (state === "stopped") {
-        yield* answer.pipe(Effect.flip);
-        assert.lengthOf(yield* f.userMessages(f.worker), 1);
+      const before = (yield* f.userMessages(f.worker)).length;
+      if (state === "stopped" || state === "approval") {
+        const denied = yield* answer.pipe(Effect.flip);
+        assert.include(denied.message, state === "stopped" ? "was stopped" : "awaits approval");
+        assert.lengthOf(yield* f.userMessages(f.worker), before);
         return;
       }
       yield* answer;
       yield* answer.pipe(Effect.flip);
-      assert.lengthOf(yield* f.userMessages(f.worker), 2);
+      yield* f.peer(f.manager, f.worker, "First option again").pipe(Effect.flip);
+      assert.lengthOf(yield* f.userMessages(f.worker), before + 1);
+      if (state !== "busy") return;
+      // The answer waits for the newer work, then starts once.
+      assert.isEmpty(yield* f.pending(f.worker));
+      yield* f.endTurn(f.worker, TurnId.make("busy"), "Done");
+      yield* f.drain;
+      assert.lengthOf(yield* f.pending(f.worker), 1);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 

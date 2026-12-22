@@ -25,7 +25,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { admissionLayer } from "../agentMachines/admission.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
-import { RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
@@ -690,10 +690,12 @@ for (const { relay, linked, state } of [
   { relay: true, linked: false, state: "awake" },
   { relay: false, linked: false, state: "asleep" },
   { relay: false, linked: false, state: "settled" },
+  { relay: false, linked: false, state: "busy" },
   { relay: false, linked: true, state: "awake" },
   { relay: false, linked: true, state: "asleep" },
   { relay: true, linked: true, state: "asleep" },
   { relay: false, linked: true, state: "settled" },
+  { relay: false, linked: true, state: "busy" },
   { relay: false, linked: true, state: "refused" },
   { relay: false, linked: true, state: "uncertain" },
 ] as const) {
@@ -730,6 +732,7 @@ for (const { relay, linked, state } of [
               const assignment = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child))
                 .thread.messages[0]!.id;
               const engine = yield* OrchestrationEngineService;
+              let changes = 0;
               const session = (
                 threadId: ThreadId,
                 turn: string | null,
@@ -738,7 +741,7 @@ for (const { relay, linked, state } of [
                 (threadId === manager || linked ? link.peerEngine : engine).dispatch({
                   type: "thread.session.set",
                   threadId,
-                  commandId: CommandId.make(threadId + ":" + turn + ":" + idle),
+                  commandId: CommandId.make(`${threadId}:session:${++changes}`),
                   createdAt: TEST_NOW,
                   session: {
                     threadId,
@@ -826,9 +829,11 @@ for (const { relay, linked, state } of [
                 createdAt: TEST_NOW,
               });
               yield* session(manager, "answer");
+              // The manager's next request already started when it answers the report.
+              if (state === "busy") yield* session(child, "newer");
               const send = link.destination(
                 client.send(
-                  relay || state === "settled"
+                  relay || state === "settled" || state === "busy"
                     ? { threadId: child, message: "Correct the total" }
                     : { threadId: child, message: resumeAssignment, followUp: "review-ready" },
                 ),
@@ -867,6 +872,21 @@ for (const { relay, linked, state } of [
               expect(results.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
               yield* Effect.flip(send);
               expect(link.calls()).toBe(state === "refused" || state === "settled" ? 3 : 2);
+              if (linked && state === "busy") {
+                // The answer waits on the home until the newer turn ends.
+                yield* session(child, null);
+                yield* link.home(
+                  Effect.gen(function* () {
+                    const remote = yield* RemoteAgents;
+                    const waiting = Option.getOrThrow(yield* records.get(child));
+                    expect(waiting.queuedSends).toHaveLength(1);
+                    const view = Option.getOrThrow(yield* query.getThreadShellById(child));
+                    yield* remote.startQueued(waiting, view);
+                    yield* remote.startQueued(waiting, view);
+                    expect(Option.getOrThrow(yield* records.get(child)).queuedSends).toEqual([]);
+                  }),
+                );
+              }
               const messages = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread
                 .messages;
               expect(messages).toHaveLength(2);
@@ -874,7 +894,7 @@ for (const { relay, linked, state } of [
               expect(messages[1]?.source).not.toHaveProperty("replyTo");
               expect(messages[1]?.text).toBe(
                 assignmentAnswer(
-                  relay || state === "settled"
+                  relay || state === "settled" || state === "busy"
                     ? "Correct the total"
                     : "Reported observation (verify independently): review-ready",
                 ),

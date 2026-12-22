@@ -1,4 +1,4 @@
-import type { OrchestrationThreadShell, ThreadId } from "@cp/contracts";
+import type { OrchestrationThreadShell, ThreadId, TurnId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentDeliveryStartId, capacityWaitId } from "./agentProtocol.ts";
@@ -19,6 +19,24 @@ export const recoveredDelivery = Effect.fnUntraced(function* (
       AND waited.status='accepted' AND admitted.status='accepted'
       AND admitted.result_sequence>waited.result_sequence`;
   return !!match;
+});
+
+/** The finished turn of `request`, which `owner` assigned to `target`, even if later work followed. */
+export const reportedTurn = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  owner: ThreadId,
+  target: ThreadId,
+  request: string,
+) {
+  const [match] = yield* sql<{ turn_id: TurnId }>`
+    SELECT t.turn_id FROM projection_turns t
+    JOIN projection_thread_messages m ON m.message_id=t.pending_message_id AND m.thread_id=t.thread_id
+    WHERE t.thread_id=${target} AND t.pending_message_id=${request} AND t.turn_id IS NOT NULL
+      AND t.state='completed' AND m.role='user'
+      AND json_extract(m.source_json,'$.threadId')=${owner}
+      AND json_extract(m.source_json,'$.replyTo')=${owner}
+    ORDER BY t.row_id DESC LIMIT 1`;
+  return match?.turn_id;
 });
 
 /**

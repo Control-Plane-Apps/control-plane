@@ -518,7 +518,14 @@ const make = Effect.gen(function* () {
     if (child.manager) return yield* placementChanged();
     const original = yield* readManager(child, reserving);
     const recheck = Effect.gen(function* () {
-      const grant = yield* authority.validate.pipe(Effect.mapError(placementChanged));
+      const grant = yield* authority.validate.pipe(
+        // A timeout or lost link says nothing about the placement.
+        Effect.mapError((error) =>
+          error.detail === undefined
+            ? placementChanged()
+            : new RemoteAgentError({ detail: error.detail }),
+        ),
+      );
       const latest = yield* readManager(child, reserving);
       if (
         !samePlacement(latest, original) ||
@@ -2436,7 +2443,8 @@ const make = Effect.gen(function* () {
       if (input.coordinatorInstruction) {
         if (!livePlacement(shell, latest)) return yield* refused("Linked agent placement changed.");
       }
-      if (input.coordinatorInstruction || managed) {
+      const ownerAnswer = !input.revisionOf && input.text.startsWith(answerPrefix);
+      if (input.coordinatorInstruction || managed || ownerAnswer) {
         const halt = sessionHalt(view);
         if (halt) return yield* refused(haltDetail(halt, latest.title, latest.machineLabel));
         // A manager's request waits in the queue for the decision instead.
@@ -2454,6 +2462,8 @@ const make = Effect.gen(function* () {
       let unverified = "The assignment is no longer the active running turn.";
       if (
         !input.coordinatorInstruction &&
+        // This answers an earlier report, not a question from the running turn.
+        !ownerAnswer &&
         request &&
         !request.suppressed &&
         !request.noResult &&
@@ -2864,7 +2874,11 @@ const make = Effect.gen(function* () {
       });
       if (instruction) yield* recheck;
       // A queued request waits behind a Stop or a settle. Only a new message wakes the agent.
-      if (managed && (sessionHalt(view) || ("settledAt" in view && view.settledAt != null))) return;
+      if (
+        (managed || next.text.startsWith(answerPrefix)) &&
+        (sessionHalt(view) || ("settledAt" in view && view.settledAt != null))
+      )
+        return;
       if (next.decision || instruction) {
         if (
           (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||

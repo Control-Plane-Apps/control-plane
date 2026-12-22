@@ -14,6 +14,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
+import { AgentsUnavailableError } from "../mcp/toolkits/agents/tools.ts";
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { describe, expect, it } from "@effect/vitest";
@@ -1541,6 +1542,94 @@ describe("placed manager follow-ups", () => {
       }),
     );
   }
+
+  for (const state of ["asleep", "busy", "stopped", "unknown"] as const) {
+    it.effect(`an answer without a current revision respects a Stop (${state})`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness({ bare: true });
+        peer.threads.set(child.threadId, {
+          ...view,
+          latestTurn: finishedTurn("later"),
+          session: idleSession(child.threadId, "stopped"),
+          ...stopEvidence(state),
+        });
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            const inFlight = {
+              messageId: "later",
+              replyTo: owner.threadId,
+              sentAt: TEST_NOW,
+              baselineTurnId: "done",
+              suppressed: false,
+            };
+            yield* store.put(state === "busy" ? { ...child, inFlight } : child);
+            if (state === "busy")
+              peer.threads.set(child.threadId, { ...view, latestTurn: finishedTurn("done") });
+            const result = yield* Effect.result(
+              remote.send(child, {
+                text: assignmentAnswer("Use the corrected total"),
+                sender: input.sender,
+                replyTo: owner.threadId,
+                runtimeMode: child.runtimeMode,
+                receiptId: "report",
+              }),
+            );
+            const queued = Option.getOrThrow(yield* store.get(child.threadId)).queuedSends;
+            expect(peer.commands).toHaveLength(state === "asleep" ? 1 : 0);
+            expect(queued).toHaveLength(state === "busy" ? 1 : 0);
+            expect(result).toMatchObject(
+              state === "asleep" || state === "busy"
+                ? { _tag: "Success", success: { queued: state === "busy" } }
+                : { _tag: "Failure", failure: { turnRefused: true } },
+            );
+            if (state !== "busy") return;
+            // A Stop or settle that lands while the answer waits keeps it waiting.
+            yield* store.update(child.threadId, (record) => ({ ...record, inFlight: null }));
+            const idle = Option.getOrThrow(yield* store.get(child.threadId));
+            const done = { ...view, latestTurn: finishedTurn("later") };
+            for (const halted of [
+              {
+                ...done,
+                session: idleSession(child.threadId, "stopped"),
+                ...stopEvidence("stopped"),
+              },
+              { ...done, settledAt: TEST_NOW },
+            ])
+              yield* remote.startQueued(idle, halted);
+            expect(peer.commands).toEqual([]);
+            yield* remote.startQueued(idle, done);
+            expect(peer.commands).toHaveLength(1);
+          }),
+        );
+      }),
+    );
+  }
+
+  it.effect("a home check that times out keeps its reason and sends nothing", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness({ bare: true });
+      peer.threads.set(owner.threadId, actor);
+      peer.threads.set(child.threadId, view);
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          yield* store.put(owner);
+          yield* store.put(child);
+          const error = yield* remote.send(child, input).pipe(
+            Effect.provideService(PlacedManagerAuthority, {
+              validate: Effect.fail(new AgentsUnavailableError({ detail: "Mac Mini timed out." })),
+            }),
+            Effect.flip,
+          );
+          expect(error).toMatchObject({ detail: "Mac Mini timed out.", turnRefused: true });
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    }),
+  );
 
   it.effect(
     "persists the original creator placement only on an authenticated first reservation",

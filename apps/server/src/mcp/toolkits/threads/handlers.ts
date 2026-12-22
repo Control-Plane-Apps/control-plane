@@ -9,6 +9,7 @@ import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
   completedAssignment,
+  reportedTurn,
   recoveredDelivery,
 } from "../../../orchestration/managedContinuation.ts";
 import { haltDetail, sessionHalt } from "../../../orchestration/sessionStop.ts";
@@ -1057,6 +1058,9 @@ const make = Effect.gen(function* () {
       const local = directTarget ?? (peer?.kind === "local" ? peer.thread : undefined);
       const binding = agent?.linkedResult;
       let completed: TurnId | undefined;
+      // The worker moved on to later work, so the answer follows it as an
+      // ordinary message. A reserved coordinator instruction already does.
+      let ordinary = false;
       if (request && !isRemotePeerRequestId(request) && !request.endsWith(":lost")) {
         if (
           owned &&
@@ -1067,9 +1071,13 @@ const make = Effect.gen(function* () {
           owned.threadId === target &&
           owned.creatorThreadId === sender.id &&
           owned.homeProjectId === sender.projectId &&
-          (yield* remote.verifyRevision(owned, binding, true))
+          binding.machineId === owned.machineId &&
+          binding.projectId === owned.peerProjectId &&
+          binding.peerCreatedAt === (owned.peerCreatedAt ?? owned.createdAt)
         ) {
-          completed = binding.turnId;
+          const latest = yield* remote.verifyRevision(owned, binding, true);
+          ordinary = !latest && !reservation;
+          if (latest || ordinary) completed = binding.turnId;
         } else if (
           sql &&
           (request.startsWith("cp-agent-message:") ||
@@ -1078,15 +1086,35 @@ const make = Effect.gen(function* () {
               !request.startsWith(agentSendId(target, "peer:")))) &&
           local?.id === target &&
           local.projectId === sender.projectId &&
-          (yield* toSendFailure(lineage.creatorOf(target))) === sender.id &&
-          (yield* toSendFailure(completedAssignment(sql, sender.id, local, request, true)))
+          (yield* toSendFailure(lineage.creatorOf(target))) === sender.id
         ) {
+          const latest = yield* toSendFailure(
+            completedAssignment(sql, sender.id, local, request, true),
+          );
+          if (!latest && !reservation) {
+            const halt = sessionHalt(local);
+            const blocked = halt
+              ? haltDetail(halt, local.title, null)
+              : local.hasPendingApprovals || local.hasPendingUserInput
+                ? `"${local.title}" awaits approval or user input. Ask the user to answer it, then send this again.`
+                : undefined;
+            if (blocked) {
+              const detail = blocked + " Nothing was sent.";
+              return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+            }
+            ordinary = !local.archivedAt;
+          }
           const original = Option.getOrUndefined(
             yield* toSendFailure(
               messageRows.getByMessageId({ messageId: MessageId.make(request) }),
             ),
           );
-          if (original && original.text !== outgoing) completed = local.latestTurn?.turnId;
+          if (original && original.text !== outgoing)
+            completed = latest
+              ? local.latestTurn?.turnId
+              : ordinary
+                ? yield* toSendFailure(reportedTurn(sql, sender.id, target, request))
+                : undefined;
         }
       }
       const revision =
@@ -1098,7 +1126,7 @@ const make = Effect.gen(function* () {
           revision,
           reservation,
           parent: messageId,
-          route: { replyPath, revisionOf: completed },
+          route: { replyPath, ...(ordinary ? {} : { revisionOf: completed }) },
         };
     }
     if (reservation?.refusedAnswer) {
@@ -1385,9 +1413,10 @@ const make = Effect.gen(function* () {
         assignmentContext: input.assignmentContext,
         ...(reply.completedAnswer && !reply.reservation
           ? {
-              peer: true,
               ...attemptId(reply),
-              peerMessageLimits: project?.assistant?.peerMessageLimits,
+              ...("revisionOf" in reply.route
+                ? { peer: true, peerMessageLimits: project?.assistant?.peerMessageLimits }
+                : {}),
             }
           : {}),
         text: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,

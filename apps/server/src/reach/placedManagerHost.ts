@@ -30,7 +30,11 @@ import {
 } from "../mcp/toolkits/agents/tools.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
-import { completedAssignment, recoveredDelivery } from "../orchestration/managedContinuation.ts";
+import {
+  completedAssignment,
+  recoveredDelivery,
+  reportedTurn,
+} from "../orchestration/managedContinuation.ts";
 import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
 import {
   agentPushId,
@@ -320,9 +324,10 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           );
         if (assignment && (worker.hasPendingApprovals || worker.hasPendingUserInput))
           return yield* awaiting(record.title);
-        // A new answer wakes a settled worker as an ordinary message. Only an
-        // unsettled worker still has a revision to continue.
-        const waking = answer && worker.settledAt !== null;
+        // An answer to a settled worker, or to one that moved on to later work,
+        // goes out as an ordinary message. Only the latest finished work has a
+        // revision to continue.
+        let ordinary = answer && worker.settledAt !== null;
         if (assignment && worker.settledAt !== null && !answer)
           return yield* settledAlready(record.title);
         const inform = observation && record.recoveredRequestId !== assignment;
@@ -336,23 +341,25 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             prior.peerProjectId !== record.peerProjectId ||
             prior.createdAt !== record.createdAt ||
             prior.peerCreatedAt !== worker.createdAt ||
-            !worker.latestTurn ||
-            (waking && worker.latestTurn.state !== "completed") ||
-            (!waking &&
-              !(yield* remote.verifyRevision(
-                record,
-                {
-                  requestId: MessageId.make(assignment),
-                  turnId: worker.latestTurn.turnId,
-                  recipient: caller.id,
-                  machineId: record.machineId,
-                  projectId: worker.projectId,
-                  peerCreatedAt: worker.createdAt,
-                },
-                true,
-              )))
+            !worker.latestTurn
           )
             return yield* notLatest(record.title);
+          const latest =
+            !ordinary &&
+            (yield* remote.verifyRevision(
+              record,
+              {
+                requestId: MessageId.make(assignment),
+                turnId: worker.latestTurn.turnId,
+                recipient: caller.id,
+                machineId: record.machineId,
+                projectId: worker.projectId,
+                peerCreatedAt: worker.createdAt,
+              },
+              true,
+            ));
+          if (!latest && !answer) return yield* notLatest(record.title);
+          ordinary = !latest;
         }
         const delivery = {
           ...(target.assignmentContext && !answer && !inform
@@ -364,7 +371,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           replyPath: target.replyPath,
           runtimeMode: record.runtimeMode,
           receiptId: result ? attempt(result) : request.requestId,
-          ...(result && worker.latestTurn && !waking
+          ...(result && worker.latestTurn && !ordinary
             ? { revisionOf: worker.latestTurn.turnId }
             : {}),
           managedOneOff: true,
@@ -404,11 +411,14 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const inform = observation && !recovered;
       if (
         assignment &&
-        (pending ||
-          !idle ||
-          (result && manager?.resultPlacements?.[result]) ||
-          (!answer && !inform && !recovered) ||
-          !(yield* completedAssignment(sql, caller.id, thread, assignment, answer)))
+        ((result && manager?.resultPlacements?.[result]) ||
+          // An answer is new content, so it can follow work the worker started since.
+          (answer
+            ? !(yield* reportedTurn(sql, caller.id, thread.id, assignment))
+            : pending ||
+              !idle ||
+              (!inform && !recovered) ||
+              !(yield* completedAssignment(sql, caller.id, thread, assignment))))
       )
         return yield* notLatest(thread.title);
       const queued = !!assignment || !idle;
