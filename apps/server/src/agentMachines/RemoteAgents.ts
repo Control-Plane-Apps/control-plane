@@ -2716,10 +2716,15 @@ const make = Effect.gen(function* () {
           : caller?.recheck;
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
+      // Nothing queued may wake a settled agent, so its owner's new message goes
+      // first and whatever waits follows it.
+      const wakes =
+        view.settledAt !== null &&
+        (input.coordinatorInstruction !== undefined || managed !== undefined || ownerAnswer);
       if (
         (busy ||
           userDecision ||
-          latest.queuedSends.length > 0 ||
+          (latest.queuedSends.length > 0 && !wakes) ||
           (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {

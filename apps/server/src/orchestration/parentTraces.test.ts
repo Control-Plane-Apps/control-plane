@@ -2039,6 +2039,96 @@ it.effect("tells a sleeping session from a Stop by its recorded events", () =>
     yield* f.finishTurn(f.worker, TurnId.make("second"), "Done");
     yield* sleepThread(f, f.worker);
     assert.equal(yield* reason(f.worker), "idle");
+    // A user's interrupt still counts once the session is put to sleep.
+    yield* f.startTurn(f.worker, MessageId.make("third"));
+    yield* f.beginTurn(f.worker, TurnId.make("third"));
+    yield* f.dispatch({
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make("user-interrupt"),
+      threadId: f.worker,
+      turnId: TurnId.make("third"),
+      createdAt: NOW,
+    });
+    yield* f.endTurn(f.worker, TurnId.make("third"), "");
+    assert.isUndefined(yield* reason(f.worker));
+    yield* sleepThread(f, f.worker);
+    assert.equal(yield* reason(f.worker), "requested");
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("a result never wakes a manager that was interrupted and then fell asleep", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.startTurn(f.manager, MessageId.make("own-work"));
+    yield* f.beginTurn(f.manager, TurnId.make("busy"));
+    yield* f.dispatch({
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make("user-interrupt"),
+      threadId: f.manager,
+      turnId: TurnId.make("busy"),
+      createdAt: NOW,
+    });
+    yield* f.endTurn(f.manager, TurnId.make("busy"), "");
+    yield* sleepThread(f, f.manager);
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    yield* f.drain;
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+    const results = (yield* f.userMessages(f.manager)).filter((m) => m.text.includes("Finished"));
+    assert.lengthOf(results, 1);
+    yield* f.startTurn(f.manager, MessageId.make("resume"));
+    yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+    yield* f.drain;
+    yield* f.drain;
+    assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
+it.effect("a waiting result never blocks a new message to a settled local manager", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.startTurn(f.manager, MessageId.make("own-work"));
+    yield* f.beginTurn(f.manager, TurnId.make("busy"));
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    yield* f.drain;
+    // It settles before the waiting result can start.
+    yield* f.endTurn(f.manager, TurnId.make("busy"), "Done");
+    yield* enterState(f, f.manager, "settled");
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("again"));
+    yield* f.send(COORDINATOR, f.manager, "Next task");
+    const started: string[] = [];
+    for (let turn = 0; turn < 3; turn++) {
+      yield* f.drain;
+      const [next] = yield* f.pending(f.manager);
+      if (!next) break;
+      started.push(next);
+      yield* f.finishTurn(f.manager, TurnId.make(`turn-${turn}`), "Done");
+    }
+    const messages = yield* f.userMessages(f.manager);
+    const text = (id: string) => messages.find((m) => m.id === id)?.text;
+    assert.deepEqual(started.map(text), ["Next task"]);
+    // Settling closed the older result, so it starts nothing. Its text stays in the thread.
+    assert.lengthOf(
+      messages.filter((m) => m.text.includes("Finished")),
+      1,
+    );
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -2382,6 +2472,109 @@ for (const manager of [true, false])
         }).pipe(Effect.provide(services)),
     );
   }
+
+for (const state of ["settled", "stopped"] as const) {
+  const peer = makeFakePeer({ agentTurns: true, projectPeerMessageLimits: true });
+  const services = RemoteAgentsLive.pipe(
+    Layer.provideMerge(
+      Layer.succeed(AgentMachines, {
+        ...peer.service,
+        shell: (...args) =>
+          peer.service.shell(...args).pipe(
+            Effect.map((shell) => ({
+              ...shell,
+              projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+            })),
+          ),
+      }),
+    ),
+    Layer.provideMerge(MemoryRemoteAgentStore),
+    Layer.provideMerge(EngineLayer),
+  );
+  it.effect(`a waiting result never blocks a new message to a ${state} linked manager`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const store = yield* RemoteAgentStore;
+      const remote = yield* RemoteAgents;
+      const id = ThreadId.make("linked-agent");
+      const waiting = {
+        messageId: `cp-remote-send:${id}:result:${encodeURIComponent("cp-push:child:request")}`,
+        replyTo: COORDINATOR,
+        replyPath: [COORDINATOR, id, ThreadId.make("child")],
+        sender: { id: "child", title: "Helper" },
+        text: "Ready for review.",
+        queuedAt: TEST_NOW,
+      };
+      yield* store.put(
+        makeRecord({
+          threadId: id,
+          manager: true,
+          homeProjectId: PROJECT,
+          creatorThreadId: COORDINATOR,
+          firstMessageAccepted: true,
+          firstMessageId: "initial",
+          queuedSends: [waiting],
+        }),
+      );
+      const live = makePeerThread(id, {
+        pinnedAt: TEST_NOW,
+        settledAt: state === "settled" ? TEST_NOW : null,
+        latestTurn: {
+          turnId: TurnId.make("earlier"),
+          state: "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+        session: {
+          threadId: id,
+          status: "stopped",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: TEST_NOW,
+        },
+        sessionStop: state === "settled" ? "idle" : "requested",
+      });
+      peer.threads.set(id, live);
+      yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+      yield* f.beginTurn(COORDINATOR, TurnId.make("assign"));
+      const send = f.send(COORDINATOR, id, "Next task");
+      const saved = store.get(id).pipe(Effect.map(Option.getOrThrow));
+      const awake = {
+        ...live,
+        settledAt: null,
+        sessionStop: undefined,
+        session: { ...live.session!, status: "ready" as const },
+      };
+      if (state === "stopped") {
+        // It is refused outright, never parked behind the result.
+        assert.match(String((yield* Effect.flip(send)).message), /was stopped/);
+        assert.deepEqual((yield* saved).queuedSends, [waiting]);
+        assert.isEmpty(peer.commands);
+      } else {
+        yield* send;
+        assert.lengthOf(peer.commands, 1);
+        assert.nestedPropertyVal(peer.commands[0], "message.text", "Next task");
+        assert.deepEqual((yield* saved).queuedSends, [waiting]);
+        yield* store.update(id, (record) => ({ ...record, inFlight: null }));
+      }
+      peer.threads.set(id, awake);
+      const start = saved.pipe(Effect.flatMap((record) => remote.startQueued(record, awake)));
+      yield* start;
+      yield* start;
+      assert.lengthOf(
+        peer.commands.filter(
+          (c) => c.type === "thread.turn.start" && c.message.text === "Ready for review.",
+        ),
+        1,
+      );
+      assert.isEmpty((yield* saved).queuedSends);
+    }).pipe(Effect.provide(services)),
+  );
+}
 
 for (const uncertain of [false, true])
   it.effect(`cp_agent_message after a failed cp_thread_send answer (uncertain: ${uncertain})`, () =>

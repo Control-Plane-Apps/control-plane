@@ -1319,7 +1319,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                 kind: "agent-send.waiting",
                 summary: "Result waiting for the manager",
                 payload: {
-                  detail: haltDetail(halt, record.title, record.machineLabel),
+                  detail:
+                    haltDetail(halt, record.title, record.machineLabel) +
+                    (next.sender
+                      ? ` The result of "${next.sender.title}" (${next.sender.id}) waits for it. Read it with cp_agent_read.`
+                      : ""),
                   agentThreadId: record.threadId,
                   messageId: next.messageId,
                 },

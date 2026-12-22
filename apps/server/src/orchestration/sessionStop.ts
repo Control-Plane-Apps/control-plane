@@ -7,8 +7,10 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
  * records `thread.session-stop-requested`. Settling also requests one, but
  * the settled state carries that meaning on its own. Retention keeps both the
  * latest turn start and every Stop, so this never depends on timing. A Stop
- * counts before the session shows it, so nothing starts in between. Null means
- * the session is up, or nothing recorded proves either reason.
+ * counts before the session shows it, so nothing starts in between. An
+ * interrupted turn leaves the session up, so it counts once the session is
+ * down: falling asleep must not turn a user's interrupt into permission to
+ * resume. Null means the session is up, or nothing recorded proves a reason.
  */
 export const sessionStopReason = (sql: SqlClient.SqlClient, session: "sessions" | "s" | "ws") => {
   const alias = sql.literal(session);
@@ -16,7 +18,8 @@ export const sessionStopReason = (sql: SqlClient.SqlClient, session: "sessions" 
     SELECT CASE
       WHEN EXISTS (SELECT 1 FROM orchestration_events halt
         WHERE halt.aggregate_kind='thread' AND halt.stream_id=${alias}.thread_id
-          AND halt.event_type='thread.session-stop-requested'
+          AND (halt.event_type='thread.session-stop-requested'
+            OR (halt.event_type='thread.turn-interrupt-requested' AND ${alias}.status='stopped'))
           AND halt.sequence>COALESCE(started.sequence,0)
           AND (halt.command_id GLOB 'session-stop-for-settle:*') IS NOT 1) THEN 'requested'
       WHEN ${alias}.status='stopped' AND started.sequence IS NOT NULL THEN 'idle' END

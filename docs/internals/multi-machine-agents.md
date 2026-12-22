@@ -298,8 +298,8 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   the peer goes idle. For a provider approval or structured input request, the send tool names
   the peer thread where the operator can respond.
 - **Asleep or stopped.** Both leave the session `stopped`. Only a Stop records
-  `thread.session-stop-requested`, so each server derives `sessionStop` from its own events and
-  reports it on the thread shell. A stopped session without it is unknown (servers before
+  `thread.session-stop-requested`, or an interrupt before the session went down, so each server
+  derives `sessionStop` from its own events and reports it on the thread shell. A stopped session without it is unknown (servers before
   0.0.142). Never treat it as asleep. Owner sends refuse, and results keep their text and wait
   for the manager to be resumed. A settled manager's results go to the coordinator instead,
   because settling ends the role and can happen automatically.

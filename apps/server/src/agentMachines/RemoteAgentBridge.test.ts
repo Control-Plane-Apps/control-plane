@@ -2718,6 +2718,16 @@ describe("RemoteAgentBridge routing", () => {
                 : [],
             );
             expect(new Set(notices)).toEqual(new Set(["agent-send.waiting"]));
+            // The coordinator can find the text without the manager.
+            expect(h.appended).toContainEqual(
+              expect.objectContaining({
+                activity: expect.objectContaining({
+                  payload: expect.objectContaining({
+                    detail: expect.stringMatching(/"Helper" \(child\).*cp_agent_read/),
+                  }),
+                }),
+              }),
+            );
             // Its owner resumes it, and the result follows once.
             h.peer.threads.set(manager.threadId, {
               ...live,
