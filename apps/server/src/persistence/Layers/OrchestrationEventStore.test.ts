@@ -177,6 +177,23 @@ layer("OrchestrationEventStore", (it) => {
     }),
   );
 
+  it.effect("fails visibly on a damaged compressed state", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const event = yield* store.append(messageEvent(ThreadId.make("damaged"), "damaged"));
+      yield* sql`UPDATE orchestration_events SET event_type='thread.meta-updated', payload_json=
+        '{"threadId":"damaged","updatedAt":"2026-01-01T00:00:00.000Z","quietThreadZstd":{"data":"bad","bytes":1}}'
+        WHERE sequence=${event.sequence}`;
+      const result = yield* Effect.result(
+        Stream.runCollect(store.readFromSequence(event.sequence - 1, 1)),
+      );
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") assert.isTrue(isPersistenceDecodeError(result.failure));
+      yield* sql`DELETE FROM orchestration_events WHERE sequence=${event.sequence}`;
+    }),
+  );
+
   it.effect("reads one aggregate through the captured head across pruned global gaps", () =>
     Effect.gen(function* () {
       const store = yield* OrchestrationEventStore;

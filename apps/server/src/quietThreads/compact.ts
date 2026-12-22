@@ -8,15 +8,33 @@ export class QuietCleanupDeferred extends Data.TaggedError("QuietCleanupDeferred
 export const packPageSize = 4;
 
 function pack(text: string) {
-  try {
-    const original: object = JSON.parse(text);
-    const packed = packQuietPayload(original);
-    return packed === original ? undefined : JSON.stringify(packed);
-  } catch {
-    // Leave a damaged row exactly as it is.
-    return undefined;
-  }
+  const original: object = JSON.parse(text);
+  const packed = packQuietPayload(original);
+  return packed === original ? undefined : JSON.stringify(packed);
 }
+
+// An automatic rollback restores the database but not the sidecar holding the
+// cleanup cursor. Rows the cursor calls finished are then full copies again.
+// The oldest large row of each finished range tells, without reading the rest.
+export const cleanupUndone = Effect.fn("cleanupUndone")(function* (
+  sql: SqlClient.SqlClient,
+  thread: string,
+  cursor: { through: number; head: number; before: number },
+) {
+  for (const [first, last] of [
+    [0, cursor.through],
+    [cursor.before, cursor.head],
+  ] as const) {
+    const [row] = yield* sql<{ full: number | null }>`
+      SELECT CASE WHEN json_valid(payload) THEN json_type(payload,'$.quietThread')='object' END AS full
+      FROM (SELECT payload_json AS payload FROM orchestration_events
+        WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
+          AND sequence>=${first} AND sequence<=${last} AND octet_length(payload_json)>=4096
+        ORDER BY sequence LIMIT 1)`;
+    if (row?.full) return true;
+  }
+  return false;
+});
 
 // Pack one page of old full copies, newest first. The write lock comes before
 // the fence check, so a Project move can never start between it and the rewrite.
@@ -26,7 +44,7 @@ export const packQuietPage = Effect.fn("packQuietPage")(function* (
   through: number,
   before: number,
 ) {
-  const { rows, changed } = yield* sql.withTransaction(
+  const { rows, changed, damaged } = yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`UPDATE project_move_fences SET move_id=move_id WHERE 0`;
       const [fenced] = yield* sql`SELECT 1 FROM project_move_fences WHERE project_id=
@@ -39,15 +57,24 @@ export const packQuietPage = Effect.fn("packQuietPage")(function* (
           AND sequence>${through} AND sequence<${before}
         ORDER BY sequence DESC LIMIT ${packPageSize}`;
       let changed = false;
+      const damaged: number[] = [];
       for (const { sequence, payload } of rows) {
-        const packed = payload && pack(payload);
+        if (!payload) continue;
+        let packed: string | undefined;
+        try {
+          packed = pack(payload);
+        } catch {
+          // Leave a damaged row exactly as it is.
+          damaged.push(sequence);
+        }
         if (!packed) continue;
         changed = true;
         yield* sql`UPDATE orchestration_events SET payload_json=${packed} WHERE sequence=${sequence}`;
       }
-      return { rows, changed };
+      return { rows, changed, damaged };
     }),
   );
+  if (damaged.length) yield* Effect.logWarning("Quiet cleanup skipped damaged events", damaged);
   if (changed) yield* Effect.sleep("10 millis");
   return rows;
 });
