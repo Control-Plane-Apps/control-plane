@@ -1797,11 +1797,18 @@ describe("Status writes in turns the server starts", () => {
           yield* f.set("plan");
           yield* f.endTurn(COORDINATOR, T("user-turn"), "Edited");
         }
+        const [{ revision }] = yield* f.sql<{ revision: string }>`
+          SELECT json_extract(s.value,'$.updatedAt') AS revision
+          FROM projection_projects, json_each(assistant_json,'$.statuses') s
+          WHERE project_id=${PROJECT} AND json_extract(s.value,'$.id')='plan'`.pipe(
+          Effect.map((rows) => [rows[0]!] as const),
+        );
         yield* f.dispatch({
           type: "project.status.set",
           commandId: CommandId.make("status-model:progress"),
           projectId: PROJECT,
           actor: "status-model",
+          expectedRevision: revision,
           change: { kind: "upsert", id: "plan", summary: "Review is under way" },
           createdAt: NOW,
         });
