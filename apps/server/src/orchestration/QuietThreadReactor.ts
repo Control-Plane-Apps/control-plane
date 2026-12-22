@@ -70,7 +70,7 @@ import {
 // advance the event sequence without changing the work or receipt revision.
 const pageSize = 32;
 // These pages hold complete coordinator states, a few hundred kilobytes each.
-const statePageSize = 8;
+const statePageSize = 16;
 function recoverPages<Row extends { sequence: number }, E>(
   store: QuietStore,
   thread: string,
