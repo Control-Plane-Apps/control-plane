@@ -441,6 +441,26 @@ export const ProjectStatusChange = Schema.Union([
 ]);
 export type ProjectStatusChange = typeof ProjectStatusChange.Type;
 
+/** One write by the app itself, for `project.status.track`. */
+export const ProjectStatusTrack = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("fact"), text: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("link"), agents: Schema.Array(ThreadId) }),
+  Schema.Struct({
+    kind: Schema.Literal("add"),
+    title: TrimmedNonEmptyString,
+    summary: TrimmedNonEmptyString,
+    nextDeploy: Schema.Boolean,
+    agents: Schema.Array(ThreadId),
+    reason: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("move"),
+    nextDeploy: Schema.Boolean,
+    reason: TrimmedNonEmptyString,
+  }),
+]);
+export type ProjectStatusTrack = typeof ProjectStatusTrack.Type;
+
 export function isStatusMessageId(id: string): boolean {
   return id.startsWith(STATUS_MESSAGE_PREFIX);
 }
