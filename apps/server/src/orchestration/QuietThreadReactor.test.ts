@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - real SQLite files for WAL and shrink checks.
 import * as Fiber from "effect/Fiber";
 import * as Hash from "effect/Hash";
 import * as Schema from "effect/Schema";
@@ -465,6 +466,7 @@ const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unkno
 const decodeOlder = Schema.decodeUnknownSync(ThreadMetaUpdatedPayload);
 
 // Repeated filler would compress unrealistically well.
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 function variedText(length: number, seed: number) {
   let text = "";
   for (let i = 0; text.length < length; i++)
@@ -578,7 +580,7 @@ it.effect(
         ...Array.from({ length: 64 }, (_, i) => stateAt(i)),
         { ...stateAt(63), readRevision: 11 },
       ]);
-      expect(JSON.stringify(events)).not.toContain("quietThreadZstd");
+      expect(encodeJson(events)).not.toContain("quietThreadZstd");
       const page = yield* Stream.runCollect(
         engine.readThreadEvents({
           threadId: COORDINATOR,
@@ -603,7 +605,7 @@ it.effect(
       );
       expect(moved).toEqual(events.slice(0, moved.length));
       expect(moved.length).toBeGreaterThan(1);
-      const encoded = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e.payload)), 0);
+      const encoded = events.reduce((n, e) => n + Buffer.byteLength(encodeJson(e.payload)), 0);
       expect(rows[0]!.expanded).toBe(encoded);
       const db = new NodeSqlite.DatabaseSync(":memory:");
       try {
@@ -805,7 +807,7 @@ it.effect("writes far less to the WAL for each update than a full copy", () =>
       const packed = walSize() - start;
       for (let n = 0; n < updates; n++)
         yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
-          VALUES (${"full-" + n},'thread','full',${n},'thread.meta-updated',${NOW},'system',${JSON.stringify(payloadAt(n))},'{}')`;
+          VALUES (${"full-" + n},'thread','full',${n},'thread.meta-updated',${NOW},'system',${encodeJson(payloadAt(n))},'{}')`;
       const full = walSize() - start - packed;
       expect(full / updates).toBeGreaterThan(200_000);
       expect(packed).toBeGreaterThan(0);
