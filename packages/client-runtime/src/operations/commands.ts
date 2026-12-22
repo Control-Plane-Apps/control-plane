@@ -24,6 +24,7 @@ import {
   request,
   subscribe,
 } from "../rpc/client.ts";
+import { SOCKET_LIVENESS_TIMEOUT_MS } from "../rpc/liveness.ts";
 
 type CommandType = ClientOrchestrationCommand["type"];
 type CommandOf<T extends CommandType> = Extract<ClientOrchestrationCommand, { readonly type: T }>;
@@ -238,12 +239,24 @@ const isUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
 const sendProposalAnswer = taskCommand("task.proposal.respond");
 
 /**
+ * How long one send of an answer may go without a response: waiting out a
+ * reconnect, then noticing that the new connection is dead too. Past that the
+ * server is connected but not answering. With one resend and a check of the
+ * task list after each, an answer settles in about 130 seconds at worst.
+ */
+const PROPOSAL_ANSWER_TIMEOUT_MS = RECONNECT_REQUEST_GRACE_MS + SOCKET_LIVENESS_TIMEOUT_MS;
+
+/**
  * Adds or dismisses a proposed task. An answer that already took effect counts
  * as done: its response can be lost with the connection, and a second tap is
  * refused by the server because the proposal no longer waits. So a refused or
  * unconfirmed answer is checked against the server's own task list, which works
  * whatever the server's version. When that list cannot be read either, the
  * failure says the answer may have gone through.
+ *
+ * A send that is never answered is ended, so later answers are not queued
+ * behind it. The server may still apply it, which is safe: a resend shares its
+ * command id, and only the first answer to a suggestion ever takes effect.
  */
 export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTaskProposal")(
   function* (input: RespondToTaskProposalInput) {
@@ -254,6 +267,11 @@ export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTas
     });
     const answer = (resend: boolean): CommandEffect =>
       sendProposalAnswer(command).pipe(
+        // Unconfirmed, the same as a session that closes mid-request.
+        Effect.timeoutOrElse({
+          duration: PROPOSAL_ANSWER_TIMEOUT_MS,
+          orElse: () => Effect.interrupt,
+        }),
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const error = Cause.squash(cause);
