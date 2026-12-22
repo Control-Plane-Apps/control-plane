@@ -148,6 +148,21 @@ export const carriedStatusAssignment = (
     ? assignment
     : undefined;
 
+// Check the original message as well as the projection. A lost source on a
+// projected agent message must never turn its quoted text into a user request.
+const directMessage = (sql: SqlClient.SqlClient) => sql`
+  m.role='user' AND m.message_id NOT GLOB 'agent-*' AND m.message_id NOT GLOB 'server:*'
+  AND (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
+    OR m.message_id GLOB 'cp-status:*:question:*')
+  AND EXISTS (SELECT 1 FROM orchestration_events original
+    WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
+      AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
+      AND json_extract(original.payload_json,'$.messageId')=m.message_id
+      AND json_extract(original.payload_json,'$.role')='user'
+      AND ((m.source_json IS NULL AND json_type(original.payload_json,'$.source') IS NULL)
+        OR (json_extract(m.source_json,'$.kind')='remote-user'
+          AND json_extract(original.payload_json,'$.source.kind')='remote-user')))`;
+
 // Consult the durable acknowledgment rather than the bounded activity list.
 // Providers can repeat the running session while acknowledging a steer. Require
 // the same turn at the request and uninterrupted ownership through the write.
@@ -165,7 +180,7 @@ const acceptedDirectSteer = (
         AND r.stream_id=ack.stream_id AND r.event_type='thread.turn-start-requested' AND r.sequence<ack.sequence)
     JOIN projection_thread_messages m ON m.thread_id=ack.stream_id AND m.role='user'
       AND m.message_id=json_extract(request.payload_json,'$.messageId') AND m.source_json IS NULL
-      AND m.message_id NOT GLOB 'cp-*' AND m.message_id NOT GLOB 'server:*'
+      AND m.message_id NOT GLOB 'cp-*' AND ${directMessage(sql)}
     WHERE ack.aggregate_kind='thread' AND ack.stream_id=${actor} AND ack.sequence>${root}
       AND ack.event_type='thread.activity-appended' AND ack.command_id GLOB 'server:user-steer:*'
       AND json_extract(ack.payload_json,'$.activity.kind')='provider.user-steer.accepted'
@@ -222,28 +237,41 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   if (session?.status === "running") {
     if (!session.activeTurnId) return "The running session has no active turn ID.";
     // A queued start cannot change the authority of a running turn in either direction.
-    const [root, extra] = yield* sql<{ messageId: string; direct: number }>`
-      SELECT t.pending_message_id AS messageId, (m.source_json IS NULL
-        AND m.message_id NOT GLOB 'cp-*' AND m.message_id NOT GLOB 'server:*') AS direct
+    const [root, extra] = yield* sql<{ messageId: string }>`
+      SELECT t.pending_message_id AS messageId
       FROM projection_thread_sessions s JOIN projection_turns t
         ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id AND t.state='running'
       JOIN projection_thread_messages m ON m.thread_id=t.thread_id
         AND m.message_id=t.pending_message_id AND m.role='user'
       WHERE s.thread_id=${actorThreadId} AND s.status='running' AND s.active_turn_id=${session.activeTurnId}`;
     if (!root || extra) return "The running turn has no unambiguous request.";
-    if (!isAgentPushMessageId(root.messageId)) {
-      if (latestRequest && isAgentPushMessageId(latestRequest.messageId)) return !!root.direct;
-      return true;
-    }
-    if (latestRequest?.messageId !== root.messageId) {
+    if (latestRequest?.messageId !== root.messageId)
       [adopted] = yield* latestStart(actorThreadId, root.messageId);
-      if (!adopted) return "The running result has no matching start.";
-      if (yield* acceptedDirectSteer(sql, actorThreadId, session.activeTurnId, adopted.sequence))
-        return true;
-    }
+    if (!adopted) return "The running turn has no matching start.";
+    if (
+      latestRequest?.messageId !== root.messageId &&
+      (yield* acceptedDirectSteer(sql, actorThreadId, session.activeTurnId, adopted.sequence))
+    )
+      return true;
   }
   const start = adopted;
-  if (!start || !isAgentPushMessageId(start.messageId)) return true;
+  // A freshly created coordinator may seed the board before its first session.
+  if (!start) {
+    if (session || !model.threads.some((t) => t.id === actorThreadId)) return false;
+    const [prior] = yield* sql`SELECT 1 FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND (event_type='thread.session-set' OR (event_type='thread.message-sent'
+          AND (json_extract(payload_json,'$.source.threadId') IS NOT NULL
+            OR json_extract(payload_json,'$.messageId') GLOB 'cp-push:*'))) LIMIT 1`;
+    return !prior;
+  }
+  if (!isAgentPushMessageId(start.messageId)) {
+    const [direct] = yield* sql`SELECT 1 FROM orchestration_events request
+      JOIN projection_thread_messages m ON m.thread_id=request.stream_id
+        AND m.message_id=json_extract(request.payload_json,'$.messageId')
+      WHERE request.sequence=${start.sequence} AND ${directMessage(sql)}`;
+    return !!direct;
+  }
   const [delivery] = yield* sql<{ sender: string | null }>`
     SELECT json_extract(source_json, '$.threadId') AS sender
     FROM projection_thread_messages
