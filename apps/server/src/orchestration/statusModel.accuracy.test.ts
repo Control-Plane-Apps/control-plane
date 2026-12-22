@@ -8,11 +8,12 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { decideStatusSet } from "./statusDecider.ts";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import {
   acceptsEvidence,
   affectedRows,
   parseChanges,
+  statusOutput,
   statusWrite,
   validatedChanges,
   type Evidence,
@@ -203,6 +204,93 @@ describe("plain progress from untrusted reports", () => {
     expect(validatedChanges([row], [report("No change since the last report.")], [])).toEqual([]);
     expect(acceptsEvidence(row.id, row.updatedAt, [{ ...build, turnOnly: true }])).toBe(false);
   });
+  it.effect(
+    "shows ordinary sentences and discards protected claims before row and history writes",
+    () =>
+      Effect.gen(function* () {
+        const progress = "The missing license arrived. Checks resumed.";
+        const protectedClaims = "Completed, merged, included in the build and released.";
+        const response = {
+          id: row.id,
+          title: row.title,
+          statusKind: "in-progress",
+          progress,
+          protectedClaims,
+        } as const;
+        const raw = Schema.encodeSync(Schema.fromJsonString(statusOutput))({ changes: [response] });
+        const { changes } = yield* parseChanges(raw);
+        expect(changes[0]).not.toHaveProperty("protectedClaims");
+        for (const stored of [
+          row,
+          { ...row, kind: "done" as const },
+          { ...row, kind: "your-move" as const },
+        ]) {
+          const [change] = validatedChanges(
+            [stored],
+            [report("The license arrived. Checks have resumed.")],
+            changes,
+          );
+          const write = statusWrite(stored, change!)?.change;
+          expect(write?.update).toBe(progress);
+          expect(JSON.stringify([change, write])).not.toContain(protectedClaims);
+          if (stored === row)
+            expect(write).toMatchObject({ summary: "The missing license arrived." });
+          else expect(write).toEqual({ kind: "upsert", id: row.id, update: progress });
+        }
+      }),
+  );
+  it.effect("ordinary prose has no authority over stages or coordinator outcomes", () =>
+    Effect.gen(function* () {
+      for (const outcomes of [row.outcomes!, tested]) {
+        const stored = { ...row, outcomes };
+        for (const statusKind of ["done", "waiting", "queued", "in-progress"]) {
+          const response = {
+            id: row.id,
+            title: row.title,
+            statusKind,
+            progress: "Work is complete. Merged and released in the build.",
+          };
+          const { changes } = yield* parseChanges(JSON.stringify({ changes: [response] }));
+          const [change] = validatedChanges([stored], [build], changes);
+          const write = statusWrite(stored, change!)?.change;
+          expect(write).toMatchObject({ statusKind: stored.kind });
+          expect(write).not.toHaveProperty("outcomes");
+          expect(change).not.toHaveProperty("outcomes");
+          expect(validatedChanges([], [build], changes)).toEqual([]);
+        }
+      }
+    }),
+  );
+  it.effect("keeps blocker details in progress and ignores malformed or unsplit wording", () =>
+    Effect.gen(function* () {
+      const progress = "Checks failed because the license is missing. Renew it to resume.";
+      const request = {
+        id: row.id,
+        title: row.title,
+        statusKind: "waiting",
+        progress,
+        signal: "hold",
+      };
+      const { changes } = yield* parseChanges(
+        JSON.stringify({
+          changes: [request, { ...request, progress: "One. Two. Three." }, unsafe],
+        }),
+      );
+      const [change] = validatedChanges(
+        [row],
+        [report("Checks failed. Work is blocked.")],
+        changes,
+      );
+      expect(change).toMatchObject({ update: progress, statusKind: "waiting", signal: "hold" });
+      expect(changes[1]).not.toHaveProperty("progress");
+      expect(changes[2]).toEqual({
+        id: row.id,
+        title: unsafe.title,
+        statusKind: "done",
+        signal: "risk",
+      });
+    }),
+  );
   it.effect("retains a valid batch when a proposed summary is long", () =>
     Effect.gen(function* () {
       const { changes } = yield* parseChanges(
@@ -327,18 +415,33 @@ it.effect(
       } as const;
       for (const outcomes of [row.outcomes!, tested]) {
         const stored = { ...row, outcomes };
+        const { changes } = yield* parseChanges(
+          JSON.stringify({
+            changes: [
+              {
+                id: row.id,
+                title: row.title,
+                statusKind: "done",
+                progress: "All work is complete. The feature shipped.",
+                protectedClaims: "Merged into main.",
+              },
+            ],
+          }),
+        );
+        const [change] = validatedChanges([stored], [build], changes);
         const write = {
           type: command.type,
           actor: "status-model",
           projectId,
           commandId: CommandId.make("status-model:checks"),
           createdAt: command.createdAt,
-          expectedRevision: stored.updatedAt,
-          change: { kind: "upsert", id: row.id, update: "Checks are underway." },
+          ...statusWrite(stored, change!)!,
         } as const;
-        expect(yield* decideStatusSet(model(stored), write)).toMatchObject({
-          payload: { status: { outcomes } },
+        const event = yield* decideStatusSet(model(stored), write);
+        expect(event).toMatchObject({
+          payload: { status: { kind: stored.kind, outcomes } },
         });
+        expect(JSON.stringify(event)).not.toContain("Merged into main.");
         yield* Effect.flip(
           decideStatusSet(model(stored), {
             ...write,
