@@ -56,6 +56,8 @@ export const RemoteAgentQueuedSend = Schema.Struct({
     }),
   ),
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
+  /** The owner's later message replaced this one. It never starts, and its sender is told. */
+  superseded: Schema.optionalKey(Schema.Literal(true)),
   /** Recheck the original one-off placement before delivering a held manager request. */
   managedOneOff: Schema.optionalKey(Schema.Boolean),
   managedPeerCreatedAt: Schema.optionalKey(Schema.String),
@@ -202,8 +204,6 @@ export const RemoteAgentRecord = Schema.Struct({
   /** An acknowledged peer archive, distinct from settling an idle worker. */
   archiveConfirmed: Schema.optionalKey(Schema.Literal(true)),
   stoppingAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  /** An acknowledged Stop the manager's machine does not show yet. Results wait until it does. */
-  stopUnseen: Schema.optionalKey(Schema.Literal(true)),
   workspaceObservedFor: Schema.optionalKey(Schema.String),
   handoffContext: Schema.optionalKey(Schema.NullOr(Schema.String)),
   handoffHomeMachine: Schema.optionalKey(Schema.String),

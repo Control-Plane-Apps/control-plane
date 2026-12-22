@@ -205,13 +205,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       recipient.projectId === project.id &&
       (recipient.id === coordinatorId ||
         // A peer's message is answered to that peer, which does not manage the agent.
-        (peer && recipient.settledAt === null) ||
-        canManageAgent(project, recipient, {
-          id: ThreadId.make(record.threadId),
-          projectId: project.id,
-          pinnedAt: null,
-          createdByThreadId: ThreadId.make(record.creatorThreadId),
-        }));
+        // Nor does a result reopen a settled manager, so the coordinator takes it.
+        (recipient.settledAt === null &&
+          (peer ||
+            canManageAgent(project, recipient, {
+              id: ThreadId.make(record.threadId),
+              projectId: project.id,
+              pinnedAt: null,
+              createdByThreadId: ThreadId.make(record.creatorThreadId),
+            }))));
     return {
       project,
       manager,
@@ -835,6 +837,49 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }));
   });
 
+  // The owner's later message went first and replaced these. Tell each sender once.
+  const dropSuperseded = (record: RemoteAgentRecord) =>
+    withRemoteAgentLock(
+      record.threadId,
+      Effect.gen(function* () {
+        const current = Option.getOrNull(yield* store.get(record.threadId));
+        for (const send of current?.queuedSends.filter((item) => item.superseded) ?? []) {
+          const sender = Option.getOrNull(
+            yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
+          );
+          const route = sender ? null : yield* resolveRecipient(record, send.replyTo);
+          const threadId = sender?.id ?? route?.project.assistant?.coordinatorThreadId;
+          if (!threadId) continue;
+          const id = `cp-queued-superseded:${send.messageId}`;
+          const createdAt = yield* nowIso;
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make(id),
+            threadId,
+            activity: {
+              id: EventId.make(id),
+              tone: "error",
+              kind: "agent-send.dropped",
+              summary: `Queued message dropped: ${record.title} moved on to a newer message`,
+              payload: {
+                detail: `"${record.title}" was settled or stopped while this message waited, and a newer message restarted it. Send this again if it still applies: ${send.text}`,
+                agentThreadId: record.threadId,
+                messageId: send.messageId,
+              },
+              turnId: null,
+              createdAt,
+            },
+            createdAt,
+          });
+          yield* update(record, (latest) => ({
+            ...latest,
+            queuedSends: latest.queuedSends.filter((item) => item.messageId !== send.messageId),
+          }));
+        }
+        return Option.getOrNull(yield* store.get(record.threadId));
+      }),
+    );
+
   // Dismiss marks an agent lost but leaves its queue so each sender hears
   // that its message was dropped. One notice per message, then dequeue.
   const dropDismissedQueue = (record: RemoteAgentRecord) =>
@@ -1094,6 +1139,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       if (record.unreachableSince) {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
       }
+      if (record.queuedSends.some((send) => send.superseded)) {
+        const current = yield* dropSuperseded(record);
+        if (!current || !samePlacement(current, record)) continue;
+        record = current;
+      }
       if (record.manager && nextResult(record)) {
         if (!thread) continue;
         if (thread.settledAt !== null && !record.inFlight) {
@@ -1287,11 +1337,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           if (!route) continue;
           const result = next.messageId.startsWith(resultPrefix(record));
           const halt = result ? sessionDown(thread) : null;
-          if (result && record.stopUnseen) {
-            // The session can still read as ready just after a Stop.
-            if (!thread.sessionStop && thread.session?.status !== "stopped") continue;
-            yield* update(record, (current) => Struct.omit(current, ["stopUnseen"]));
-          }
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
           // temporary holds, but never let the coordinator skip that creator.

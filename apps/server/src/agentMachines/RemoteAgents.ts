@@ -112,6 +112,10 @@ export function isRemotePeerRequestId(messageId: string): boolean {
   return messageId.startsWith(REMOTE_SEND_PREFIX) && messageId.includes(`:${REMOTE_PEER_SEGMENT}`);
 }
 
+/** A finished worker's result waiting for its linked manager. */
+const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
+  send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
+
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
     ...(error.code === CREATE_REFUSED
@@ -124,7 +128,12 @@ const unavailable = (label: string, error: PeerError) =>
     error.kind === "turn-refused"
       ? { lifecycleRefused: true as const }
       : {}),
-    ...(error.kind === "turn-refused" ? { turnRefused: true as const } : {}),
+    // A deferral commits nothing. One that no spare capacity can clear, such as a
+    // Stop, is a refusal to the sender. A queued delivery keeps its place.
+    ...(error.kind === "turn-refused" ||
+    (error.kind === "deferred" && !error.code && !capacityWake(error.detail))
+      ? { turnRefused: true as const }
+      : {}),
     detail:
       error.kind === "turn-refused" || error.kind === "deferred"
         ? error.detail
@@ -1075,7 +1084,11 @@ const make = Effect.gen(function* () {
           input.origin === "create" ? input.bundledCreate : undefined,
         ).pipe(
           Effect.tapError((error) => {
-            if (queued && (queued.decision || instruction) && error.capacityDeferred) {
+            if (
+              queued &&
+              (queued.decision || instruction) &&
+              (error.capacityDeferred || (queued.decision && error.turnRefused))
+            ) {
               // Explicit deferral proves no effect. A lost response keeps the
               // baseline and requires reconciliation instead of a second send.
               return store
@@ -2035,8 +2048,7 @@ const make = Effect.gen(function* () {
         return { stopped: true, archived: false };
       }
       const working = record.inFlight !== null && !record.inFlight.suppressed;
-      const isResult = (send: QueuedSend) =>
-        send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
+      const isResult = (send: QueuedSend) => isQueuedResult(record, send);
       const dropped = record.queuedSends.filter((send) => !isResult(send)).length;
       // Before the interrupt: the bridge must not push the cut-off request's result.
       yield* store
@@ -2110,7 +2122,6 @@ const make = Effect.gen(function* () {
             // Stop cancels requests. A finished worker's result is receipted
             // here only, so it waits for the manager to be resumed.
             queuedSends: current.queuedSends.filter(isResult),
-            ...(current.manager ? { stopUnseen: true as const } : {}),
           }))
           .pipe(Effect.mapError(storeFailed));
       }
@@ -2390,6 +2401,11 @@ const make = Effect.gen(function* () {
         (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
       )
         return yield* placementChanged();
+      const ownerAnswer = !input.revisionOf && input.text.startsWith(answerPrefix);
+      if (ownerAnswer && stored?.creatorThreadId !== input.sender.id)
+        return yield* refused(
+          `"${record.title}" has another manager now. Ask the coordinator to send it.`,
+        );
       if (
         input.revisionOf &&
         (!stored ||
@@ -2456,16 +2472,17 @@ const make = Effect.gen(function* () {
       if (input.coordinatorInstruction) {
         if (!livePlacement(shell, latest)) return yield* refused("Linked agent placement changed.");
       }
-      const ownerAnswer = !input.revisionOf && input.text.startsWith(answerPrefix);
-      if (input.coordinatorInstruction || managed || ownerAnswer) {
-        const halt = sessionHalt(view);
-        if (halt) return yield* refused(haltDetail(halt, latest.title, latest.machineLabel));
-        // A manager's request waits in the queue for the decision instead.
-        if (!managed && (view.hasPendingApprovals || view.hasPendingUserInput))
-          return yield* refused(
-            `"${latest.title}" awaits approval or user input. Ask the user to answer it on ${latest.machineLabel}, then send this again.`,
-          );
-      }
+      const halt = sessionHalt(view);
+      if (halt) return yield* refused(haltDetail(halt, latest.title, latest.machineLabel));
+      // Any other request waits in the queue for the decision instead.
+      if (
+        (input.coordinatorInstruction || ownerAnswer) &&
+        !managed &&
+        (view.hasPendingApprovals || view.hasPendingUserInput)
+      )
+        return yield* refused(
+          `"${latest.title}" awaits approval or user input. Ask the user to answer it on ${latest.machineLabel}, then send this again.`,
+        );
       const request = latest.inFlight;
       const busy = request !== null || isThreadBusy(view);
       // Only the recipient of an outstanding worker message can answer it mid-turn.
@@ -2618,7 +2635,11 @@ const make = Effect.gen(function* () {
       const limits = linkedPeerLimits(requested, shell);
       if (input.peer) {
         if (view.settledAt != null)
-          return yield* new RemoteAgentError({ detail: "The peer is no longer active." });
+          return yield* refused(
+            latest.creatorThreadId === input.sender.id
+              ? `"${latest.title}" is settled. Send it with cp_thread_send to wake it.`
+              : `"${latest.title}" is settled. Only its manager can wake it.`,
+          );
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
@@ -2799,6 +2820,21 @@ const make = Effect.gen(function* () {
         baselineTurnId: view.latestTurn?.turnId ?? null,
         createdAt,
       });
+      // Requests that waited through the settle are out of date. Results still
+      // count, and an attempt that may have arrived needs reconciling instead.
+      if (wakes && latest.queuedSends.length)
+        yield* store
+          .update(record.threadId, (current) => ({
+            ...current,
+            queuedSends: current.queuedSends.map((send) =>
+              send.baselineTurnId === undefined &&
+              !isQueuedResult(record, send) &&
+              latest.queuedSends.some((old) => old.messageId === send.messageId)
+                ? { ...send, superseded: true as const }
+                : send,
+            ),
+          }))
+          .pipe(Effect.mapError(storeFailed));
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
 
@@ -2806,6 +2842,7 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const expected = record.queuedSends[0];
       if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
+      if (expected.superseded) return;
       const current = Option.getOrNull(
         yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
       );
@@ -2813,6 +2850,31 @@ const make = Effect.gen(function* () {
       if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
       if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
         return yield* placementChanged();
+      const answer = next.text.startsWith(answerPrefix);
+      if (
+        next.revisionOf &&
+        (answer || isContinuation(next.text)) &&
+        view.latestTurn &&
+        view.latestTurn.turnId !== next.revisionOf
+      ) {
+        // Another turn ran while this waited, so its exact revision can never
+        // match again. An answer still applies. A bare continuation does not.
+        const { revisionOf: _turn, revisionPlacement: _placement, ...ordinary } = next;
+        yield* store
+          .update(current.threadId, (latest) =>
+            samePlacement(latest, current) && latest.queuedSends[0]?.messageId === next.messageId
+              ? {
+                  ...latest,
+                  queuedSends: [
+                    answer ? ordinary : { ...next, superseded: true as const },
+                    ...latest.queuedSends.slice(1),
+                  ],
+                }
+              : latest,
+          )
+          .pipe(Effect.mapError(storeFailed));
+        return;
+      }
       if (
         next.revisionOf &&
         (("settledAt" in view && view.settledAt != null) ||
@@ -2891,12 +2953,10 @@ const make = Effect.gen(function* () {
         if (reason) return yield* new RemoteAgentError({ detail: reason + " Nothing was sent." });
       });
       if (instruction) yield* recheck;
-      // A queued request waits behind a Stop or a settle. Only a new message wakes the agent.
-      if (
-        (managed || next.text.startsWith(answerPrefix)) &&
-        (sessionHalt(view) || ("settledAt" in view && view.settledAt != null))
-      )
-        return;
+      // A queued request waits behind a Stop, and a manager's request or an answer
+      // behind a settle too. Only a new message wakes the agent.
+      if (!isQueuedResult(current, next) && sessionHalt(view)) return;
+      if ((managed || answer) && "settledAt" in view && view.settledAt != null) return;
       if (next.decision || instruction) {
         if (
           (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||

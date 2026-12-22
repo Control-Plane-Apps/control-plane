@@ -1664,6 +1664,13 @@ describe("RemoteAgentBridge delivery", () => {
             expect(h.peer.commands).toEqual([]);
             yield* bridge.pollOnce;
             expect(yield* current).toMatchObject({ inFlight: null, queuedSends: [queued] });
+            // The interrupt holds the queue until a person resumes the agent.
+            yield* bridge.pollOnce;
+            expect((yield* current).inFlight).toBeNull();
+            h.peer.threads.set("remote-1", {
+              ...h.peer.threads.get("remote-1")!,
+              latestTurn: completedTurn("resumed"),
+            });
             yield* bridge.pollOnce;
             expect((yield* current).inFlight?.messageId).toBe(queued.messageId);
           }),
@@ -2484,6 +2491,7 @@ describe("RemoteAgentBridge routing", () => {
               manager.threadId,
               makePeerThread(manager.threadId, {
                 settledAt: TEST_NOW,
+                sessionStop: "idle",
                 session: {
                   threadId: ThreadId.make(manager.threadId),
                   status: "stopped",
@@ -2637,8 +2645,10 @@ describe("RemoteAgentBridge routing", () => {
               const queue = store
                 .get(manager.threadId)
                 .pipe(Effect.map((saved) => Option.getOrThrow(saved).queuedSends));
-              // The acknowledged Stop is not visible on the session yet.
-              for (const status of ["ready", "stopped"] as const) {
+              // Only 0.0.142 reports a Stop before the session shows it.
+              for (const status of evidence.sessionStop
+                ? (["ready", "stopped"] as const)
+                : (["stopped"] as const)) {
                 h.peer.threads.set(manager.threadId, {
                   ...live,
                   session: session(status),
@@ -2931,7 +2941,13 @@ describe("RemoteAgentBridge routing", () => {
               const remote = yield* RemoteAgents;
               yield* remote.stop(queued, { archive: false });
             }
-            h.peer.threads.set(manager, makePeerThread(manager, { pinnedAt: TEST_NOW }));
+            h.peer.threads.set(
+              manager,
+              makePeerThread(manager, {
+                pinnedAt: TEST_NOW,
+                ...(action === "Stop" ? { sessionStop: "requested" as const } : {}),
+              }),
+            );
             yield* bridge.pollOnce;
             if (action === "consumption") {
               expect(h.peer.commands).toHaveLength(1);
