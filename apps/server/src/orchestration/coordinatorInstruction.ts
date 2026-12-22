@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
 import { sessionStopReason } from "./sessionStop.ts";
+import { fromLatestCreation } from "./threadCreation.ts";
 
 // The admission turn may have finished before the target becomes idle.
 // Its durable claim must still belong to the current coordinator.
@@ -25,11 +26,9 @@ export const instructionBlock = Effect.fnUntraced(function* (
      OR (${queued ? 0 : 1}=1 AND t.state!='running') THEN 'The originating turn is no longer eligible.'
    WHEN ${remoteProject ?? null} IS NOT NULL THEN NULL
    WHEN w.thread_id IS NULL OR w.project_id!=c.project_id OR w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL
-     OR c.thread_id IS NOT (SELECT coalesce(json_extract(e.payload_json,'$.createdByThreadId'),
-      json_extract(e.payload_json,'$.event.payload.createdByThreadId'))
-      FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id=w.thread_id
-       AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
-        AND json_extract(e.payload_json,'$.event.type')='thread.created')) ORDER BY sequence DESC LIMIT 1)
+     OR c.thread_id IS NOT (SELECT coalesce(json_extract(payload_json,'$.createdByThreadId'),
+      json_extract(payload_json,'$.event.payload.createdByThreadId'))
+      ${fromLatestCreation(sql, sql`w.thread_id`)})
      THEN 'Agent ownership changed.'
    -- Only a new message may reopen a settled agent, never one that waited.
    WHEN w.settled_at IS NOT NULL AND ${queued ? 1 : 0}=1 THEN 'The agent was settled after this message was queued. Send it again to wake the agent.'

@@ -278,8 +278,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
 
   /**
    * Whether `manager` manages each of `threads`. Creators are read only for a
-   * standing manager, and only for threads it could have created: each read
-   * walks that thread's event stream, so callers narrow `threads` first.
+   * standing manager, and only for threads it could have created: each is its
+   * own query, so callers narrow `threads` first.
    */
   const managesThread = Effect.fn("AgentsToolkit.managesThread")(function* (
     manager: Manager,

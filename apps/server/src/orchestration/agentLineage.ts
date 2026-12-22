@@ -23,6 +23,7 @@ import {
   toPersistenceSqlError,
   type ProjectionRepositoryError,
 } from "../persistence/Errors.ts";
+import { fromLatestCreation } from "./threadCreation.ts";
 
 export interface AgentLineageShape {
   /** The manager that created `threadId` with `cp_agent_create`, or null. */
@@ -34,9 +35,6 @@ export interface AgentLineageShape {
 export const makeAgentLineage = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // The (aggregate_kind, stream_id, sequence) index narrows this to one
-  // stream, but the walk back to its creation is linear in the stream's
-  // length. Use it for single lookups, never per event.
   const findLatestCreation = SqlSchema.findOneOption({
     Request: Schema.Struct({ threadId: ThreadId }),
     Result: Schema.Struct({ createdByThreadId: Schema.NullOr(ThreadId) }),
@@ -45,13 +43,7 @@ export const makeAgentLineage = Effect.gen(function* () {
         SELECT CASE WHEN event_type = 'thread.history-restored'
                     THEN json_extract(payload_json, '$.event.payload.createdByThreadId')
                     ELSE json_extract(payload_json, '$.createdByThreadId') END AS "createdByThreadId"
-        FROM orchestration_events
-        WHERE aggregate_kind = 'thread'
-          AND stream_id = ${threadId}
-          AND (event_type = 'thread.created' OR (event_type = 'thread.history-restored'
-            AND json_extract(payload_json, '$.event.type') = 'thread.created'))
-        ORDER BY sequence DESC
-        LIMIT 1
+        ${fromLatestCreation(sql, threadId)}
       `,
   });
 
