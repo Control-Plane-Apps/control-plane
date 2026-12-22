@@ -21,12 +21,14 @@ type DraftThreadRouteState = {
 export type ThreadRouteRenderState = "loading" | "ready" | "missing";
 
 export function resolveThreadRouteRenderState(input: {
+  environmentRemoved?: boolean;
   bootstrapComplete: boolean;
   serverThreadShellExists: boolean;
   serverThreadDetailExists: boolean;
   serverThreadDetailDeleted: boolean;
   draftThreadExists: boolean;
 }): ThreadRouteRenderState {
+  if (input.environmentRemoved) return "missing";
   if (!input.bootstrapComplete) {
     return "loading";
   }

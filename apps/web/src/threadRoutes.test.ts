@@ -13,6 +13,20 @@ import {
 } from "./threadRoutes";
 
 describe("threadRoutes", () => {
+  it("returns home without waiting for a removed environment's snapshot", () => {
+    const pending = {
+      bootstrapComplete: false,
+      serverThreadShellExists: false,
+      serverThreadDetailExists: false,
+      serverThreadDetailDeleted: false,
+      draftThreadExists: false,
+    };
+    expect(resolveThreadRouteRenderState({ ...pending, environmentRemoved: false })).toBe(
+      "loading",
+    );
+    expect(resolveThreadRouteRenderState({ ...pending, environmentRemoved: true })).toBe("missing");
+  });
+
   it("builds canonical thread route params from a scoped ref", () => {
     const ref = scopeThreadRef("env-1" as never, ThreadId.make("thread-1"));
 

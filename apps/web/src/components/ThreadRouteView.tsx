@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@cp/client-runtime/environment";
 import type { ScopedThreadRef } from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -13,6 +14,7 @@ import {
   useBackgroundDraftSubmissionPending,
   useComposerDraftStore,
 } from "../composerDraftStore";
+import { environmentCatalog } from "../connection/catalog";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import {
   useThread,
@@ -22,7 +24,7 @@ import {
   useThreadStatus,
 } from "../state/entities";
 import { useEnvironmentQuery } from "../state/query";
-import { environmentShell } from "../state/shell";
+import { environmentShell, isEnvironmentRemoved } from "../state/shell";
 import {
   buildThreadRouteParams,
   resolveThreadRouteRenderState,
@@ -81,7 +83,7 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   const serverThreadShell = useThreadShell(serverThreadRef);
   const serverThreadDetail = useThreadDetail(serverThreadRef);
   const serverThreadStatus = useThreadStatus(serverThreadRef);
-  const bootstrapComplete = shell.data?.snapshot._tag === "Some";
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const draftThread = useComposerDraftStore((store) =>
     serverThreadRef ? store.getDraftThreadByRef(serverThreadRef) : null,
   );
@@ -112,7 +114,9 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
     setChatViewKey(nextChatViewKey);
   }
   const renderState = resolveThreadRouteRenderState({
-    bootstrapComplete,
+    environmentRemoved:
+      target.kind === "server" && isEnvironmentRemoved(catalog, target.threadRef.environmentId),
+    bootstrapComplete: shell.data?.snapshot._tag === "Some",
     serverThreadShellExists: serverThreadShell !== null,
     serverThreadDetailExists: serverThreadDetail !== null,
     serverThreadDetailDeleted: serverThreadStatus === "deleted",
@@ -160,7 +164,7 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   }, [canonicalThreadRef, draftSession, navigate, target.kind]);
 
   useEffect(() => {
-    if (target.kind !== "server" || !bootstrapComplete) {
+    if (target.kind !== "server") {
       return;
     }
     // Navigation already resolved onto this path, so a drop aimed here
@@ -171,7 +175,7 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
       clearPendingFileDropsForThread(target.threadRef);
       void navigate({ to: "/", replace: true });
     }
-  }, [bootstrapComplete, navigate, renderState, target]);
+  }, [navigate, renderState, target]);
 
   useEffect(() => {
     if (target.kind !== "server" || !serverThreadStarted || !draftThread) {
