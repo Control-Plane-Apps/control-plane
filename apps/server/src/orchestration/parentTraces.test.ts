@@ -2334,6 +2334,49 @@ for (const block of ["stop", "approval"] as const)
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
+for (const by of ["a delivery pass", "cp_agent_stop"] as const)
+  it.effect(`a result handed over by ${by} wakes the coordinator in a quiet Project`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      const engine = yield* OrchestrationEngineService;
+      const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+      if (by === "a delivery pass") yield* enterState(f, f.manager, "stopped");
+      yield* f.withReactor((drain) =>
+        Effect.gen(function* () {
+          const id = agentPushId(f.worker, original);
+          yield* f.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId: f.manager,
+            message: {
+              messageId: MessageId.make(id),
+              text: output,
+              attachments: [],
+              source: { kind: "agent", threadId: f.worker, replyPath: [f.manager, f.worker] },
+            },
+            createdAt: NOW,
+          });
+          if (by === "a delivery pass")
+            yield* (yield* AgentCompletionReactor.AgentCompletionReactor).enqueueProject(PROJECT);
+          else
+            yield* handOverResults(
+              engine,
+              { coordinatorThreadId: COORDINATOR } as ProjectAssistant,
+              yield* queries.listWaitingResults(f.manager, (yield* engine.latestSequence) + 1),
+            );
+          yield* drain;
+          // Nothing else happens in the Project.
+          assert.lengthOf(
+            (yield* f.userMessages(COORDINATOR)).filter((m) => m.text.includes(output)),
+            1,
+          );
+          assert.lengthOf(yield* f.pending(COORDINATOR), 1);
+          assert.isEmpty(yield* f.pending(f.manager));
+        }),
+      );
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+
 it.effect("finds a result that lands while an agent is being stopped, and no older one", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;

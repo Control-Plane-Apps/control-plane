@@ -102,7 +102,7 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
-import { droppedNotice, handOverResults, supersededId } from "./resultHandover.ts";
+import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
@@ -1376,7 +1376,10 @@ export const make = Effect.gen(function* () {
       case "thread.message-sent":
         return event.payload.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
           isScheduleMessageId(event.payload.messageId) ||
-          isStatusMessageId(event.payload.messageId)
+          isStatusMessageId(event.payload.messageId) ||
+          // Handed over by a pass that had already read the coordinator's work,
+          // or by a stop tool: nothing else may happen here to wake it.
+          isHandedOverId(event.payload.messageId)
           ? enqueueThreadProject(event.payload.threadId, true)
           : Effect.void;
       case "thread.activity-appended":
