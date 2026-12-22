@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   OrchestrationCommand,
   ProjectId,
@@ -13,6 +14,7 @@ import {
   TurnId,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,11 +22,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { admissionLayer } from "../agentMachines/admission.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
+import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
@@ -58,6 +62,7 @@ import {
   assignmentAnswer,
   resumeAssignment,
 } from "../orchestration/agentProtocol.ts";
+import * as AgentCompletionReactor from "../orchestration/AgentCompletionReactor.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -181,6 +186,8 @@ const connect = Effect.fn("connect")(function* (
   const capabilities = { remoteManagerV1: true, returnLink: true };
   const dispatched: string[] = [];
   const refusals: PeerError[] = [];
+  // Runs once on the peer, after the home's checks and before the peer admits the next turn.
+  const race: { next?: Effect.Effect<void> } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
   const silent: { read?: "manager" | "worker" | "history" | "home"; shells: number } = {
     shells: 0,
@@ -244,6 +251,11 @@ const connect = Effect.fn("connect")(function* (
         if (manager && !capabilities.remoteManagerV1)
           return yield* new PeerError({ kind: "incompatible", detail: "Update Control Plane" });
         const decoded = yield* decodeCommand(command).pipe(Effect.orDie);
+        const late = race.next;
+        if (late && command.type === "thread.turn.start") {
+          delete race.next;
+          yield* late;
+        }
         yield* peerEngine.dispatch(decoded, manager ? { remoteManager: manager } : {}).pipe(
           // The home's authority never crosses the link. Both servers share this process.
           Effect.updateContext((context: Context.Context<never>) =>
@@ -251,7 +263,11 @@ const connect = Effect.fn("connect")(function* (
               context as Context.Context<PlacedManagerAuthority>,
             ),
           ),
-          Effect.orDie,
+          // The peer answers a deferral as one that committed nothing.
+          Effect.catchTag("AgentCapacityDeferred", (error) =>
+            Effect.fail(new PeerError({ kind: "deferred", detail: error.detail })),
+          ),
+          Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
         );
       }),
   };
@@ -312,6 +328,7 @@ const connect = Effect.fn("connect")(function* (
     capabilities,
     dispatched,
     refusals,
+    race,
     silent,
     calls: () => calls,
     disableManagerRpc: () => {
@@ -1158,4 +1175,453 @@ for (const from of ["coordinator", "manager"] as const)
         expect(reboot.dispatched).toEqual([]);
       }).pipe(Effect.provide(server(dir, "home")));
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+type Link = Effect.Success<ReturnType<typeof connect>>;
+type Side = "home" | "peer";
+const HELD_STATES = [
+  "asleep",
+  "stopped",
+  "slept, then stopped",
+  "stopped, then slept",
+  "interrupted, then slept",
+  "turn interrupted, then slept",
+  "settled",
+  "approval",
+] as const;
+
+/** A manager and its worker, each idle after a first turn, on two real servers. */
+const makeTeam = Effect.fn("makeTeam")(function* (
+  link: Link,
+  createProject: Effect.Success<ReturnType<typeof initializeHome>>,
+  on: { readonly manager: Side; readonly worker: Side },
+) {
+  yield* link.peerEngine.dispatch(createProject(peerId));
+  const homeEngine = yield* OrchestrationEngineService;
+  const homeQuery = yield* ProjectionSnapshotQuery;
+  let step = 0;
+  const id = (label: string) => CommandId.make(`team:${label}:${++step}`);
+  // Messages sort by time, so every step happens a second after the last one.
+  const tick = TestClock.adjust("1 second").pipe(
+    Effect.andThen(DateTime.now),
+    Effect.map(DateTime.formatIso),
+  );
+  const sides = new Map<ThreadId, Side>([[coordinator, "home"]]);
+  const engineOf = (thread: ThreadId) =>
+    sides.get(thread) === "peer" ? link.peerEngine : homeEngine;
+  const dispatch = (thread: ThreadId, command: (createdAt: string) => OrchestrationCommand) =>
+    tick.pipe(Effect.flatMap((createdAt) => engineOf(thread).dispatch(command(createdAt))));
+  const session = (
+    thread: ThreadId,
+    status: "ready" | "stopped" | "running",
+    turn: string | null = null,
+  ) =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.session.set",
+      threadId: thread,
+      commandId: id("session"),
+      createdAt,
+      session: {
+        threadId: thread,
+        status,
+        providerName: "codex",
+        providerInstanceId: codex,
+        runtimeMode: "approval-required",
+        activeTurnId: turn ? TurnId.make(turn) : null,
+        lastError: null,
+        updatedAt: createdAt,
+      },
+    }));
+  const begin = (thread: ThreadId, turn: string) => session(thread, "running", turn);
+  const finish = Effect.fnUntraced(function* (thread: ThreadId, turn: string, text: string) {
+    const messageId = MessageId.make("answer:" + turn);
+    yield* dispatch(thread, (createdAt) => ({
+      type: "thread.message.assistant.delta",
+      commandId: id("delta"),
+      threadId: thread,
+      messageId,
+      delta: text,
+      turnId: TurnId.make(turn),
+      createdAt,
+    }));
+    yield* dispatch(thread, (createdAt) => ({
+      type: "thread.message.assistant.complete",
+      commandId: id("complete"),
+      threadId: thread,
+      messageId,
+      turnId: TurnId.make(turn),
+      createdAt,
+    }));
+    yield* session(thread, "ready");
+  });
+  /** A message the user typed into the thread. */
+  const human = (thread: ThreadId, text: string) =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.turn.start",
+      threadId: thread,
+      commandId: id("human"),
+      message: { messageId: MessageId.make(id("human")), role: "user", text, attachments: [] },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt,
+    }));
+  const stop = (thread: ThreadId) =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.session.stop",
+      threadId: thread,
+      commandId: id("user-stop"),
+      createdAt,
+    }));
+  const settle = Effect.fnUntraced(function* (thread: ThreadId) {
+    yield* dispatch(thread, (createdAt) => ({
+      type: "thread.settle",
+      threadId: thread,
+      commandId: id("settle"),
+    }));
+    yield* dispatch(thread, (createdAt) => ({
+      type: "thread.session.stop",
+      threadId: thread,
+      commandId: CommandId.make("session-stop-for-settle:" + id("settle")),
+      createdAt,
+    }));
+    yield* session(thread, "stopped");
+  });
+  const approval = (thread: ThreadId, kind: "approval.requested" | "approval.resolved") =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.activity.append",
+      threadId: thread,
+      commandId: id("approval"),
+      activity: {
+        id: EventId.make(id("approval")),
+        tone: "approval",
+        kind,
+        summary: kind,
+        payload: { requestId: "approval-1", requestKind: "command" },
+        turnId: null,
+        createdAt,
+      },
+      createdAt,
+    }));
+  const enter = Effect.fnUntraced(function* (
+    thread: ThreadId,
+    state: (typeof HELD_STATES)[number],
+  ) {
+    if (state === "settled") return yield* settle(thread);
+    if (state === "approval") return yield* approval(thread, "approval.requested");
+    if (state.endsWith("interrupted, then slept")) {
+      yield* human(thread, "Own work");
+      yield* begin(thread, "own");
+      yield* dispatch(thread, (createdAt) => ({
+        type: "thread.turn.interrupt",
+        threadId: thread,
+        commandId: id("interrupt"),
+        ...(state.startsWith("turn") ? { turnId: TurnId.make("own") } : {}),
+        createdAt,
+      }));
+      yield* session(thread, "ready");
+    }
+    if (state === "slept, then stopped") yield* session(thread, "stopped");
+    if (state.includes("stopped")) yield* stop(thread);
+    yield* session(thread, "stopped");
+  });
+
+  const poll = yield* link.home(
+    Effect.gen(function* () {
+      const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+      const bridge = yield* makeRemoteAgentBridge;
+      yield* reactor.start();
+      // One pass collects a result and the next one delivers it.
+      return Effect.gen(function* () {
+        for (let pass = 0; pass < 3; pass++) {
+          yield* reactor.drain;
+          yield* bridge.pollOnce;
+        }
+        yield* reactor.drain;
+      });
+    }).pipe(Effect.provide(yield* link.home(Layer.build(AgentCompletionReactor.layer)))),
+  );
+
+  yield* human(coordinator, "Plan the work");
+  yield* begin(coordinator, "plan");
+  const owner = yield* link.home(toolsFor("home", coordinator));
+  const { threadId: manager } = yield* link.home(
+    owner.create({
+      title: "manager: Review",
+      message: "Delegate the review",
+      machine: on.manager === "peer" ? "peer" : "local",
+      manager: true,
+    }),
+  );
+  sides.set(manager, on.manager);
+  yield* begin(manager, "delegate");
+  const managerTools =
+    on.manager === "peer"
+      ? yield* link.destination(toolsFor("peer", manager))
+      : yield* link.home(toolsFor("home", manager));
+  const asManager = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    on.manager === "peer" ? link.destination(effect) : link.home(effect);
+  yield* tick;
+  const { threadId: worker } = yield* asManager(
+    managerTools.create({
+      title: "Writer",
+      message: "Correct the draft",
+      machine: on.worker === "peer" ? "peer" : "local",
+    }),
+  );
+  sides.set(worker, on.worker);
+  yield* begin(worker, "draft");
+  yield* finish(manager, "delegate", "Delegated");
+
+  const received = (thread: ThreadId, text: string) =>
+    (sides.get(thread) === "peer" ? link.peerQuery : homeQuery)
+      .getThreadDetailSnapshot(thread)
+      .pipe(
+        Effect.map(
+          (detail) =>
+            Option.getOrThrow(detail).thread.messages.filter(
+              (message) => message.role === "user" && message.text.includes(text),
+            ).length,
+        ),
+      );
+  /** How many turns the thread has been asked to start. */
+  const starts = (thread: ThreadId) =>
+    Effect.gen(function* () {
+      const rows = yield* engineOf(thread)
+        .readEvents(0)
+        .pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "thread.turn-start-requested" && event.payload.threadId === thread,
+          ),
+          Stream.runCollect,
+        );
+      return rows.length;
+    });
+  const notices = homeQuery
+    .getThreadDetailSnapshot(coordinator)
+    .pipe(
+      Effect.map((detail) =>
+        Option.getOrThrow(detail).thread.activities.filter(
+          (activity) => activity.kind === "agent-send.dropped",
+        ),
+      ),
+    );
+  return {
+    manager,
+    worker,
+    owner,
+    managerTools,
+    asManager,
+    poll,
+    begin,
+    finish,
+    human,
+    stop,
+    settle,
+    approval,
+    enter,
+    received,
+    starts,
+    notices,
+  };
+});
+
+const withTeam = <E, R>(
+  on: { readonly manager: Side; readonly worker: Side },
+  body: (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+  ) => Effect.Effect<void, E, R>,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "linked-team-" });
+    return yield* Effect.gen(function* () {
+      const createProject = yield* initializeHome(dir);
+      const link = yield* connect(dir);
+      yield* body(yield* makeTeam(link, createProject, on), link);
+    }).pipe(Effect.provide(server(dir, "home")));
+  }).pipe(Effect.provide(NodeServices.layer));
+
+for (const on of [
+  { manager: "peer", worker: "home" },
+  { manager: "peer", worker: "peer" },
+  { manager: "home", worker: "peer" },
+] as const)
+  for (const state of HELD_STATES)
+    it.effect(
+      `a result respects its manager's state (${on.worker} worker, ${on.manager} manager, ${state})`,
+      () =>
+        withTeam(on, (team) =>
+          Effect.gen(function* () {
+            yield* team.enter(team.manager, state);
+            const before = yield* team.starts(team.manager);
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            yield* team.poll;
+            const woke = (yield* team.starts(team.manager)) - before;
+            if (state === "asleep") {
+              expect(woke).toBe(1);
+              expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
+              return;
+            }
+            expect(woke).toBe(0);
+            if (state === "settled") {
+              expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
+              return;
+            }
+            // It arrives once after the user answers or resumes the manager.
+            if (state === "approval") {
+              yield* team.approval(team.manager, "approval.resolved");
+              // No turn follows an answer here, so the home looks again by itself.
+              yield* TestClock.adjust("5 seconds");
+            } else {
+              yield* team.human(team.manager, "Carry on");
+              yield* team.begin(team.manager, "resumed");
+              yield* team.finish(team.manager, "resumed", "Back");
+            }
+            const resumed = yield* team.starts(team.manager);
+            yield* team.poll;
+            yield* team.poll;
+            expect((yield* team.starts(team.manager)) - resumed).toBe(1);
+            expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
+          }),
+        ),
+    );
+
+for (const { from, on } of [
+  { from: "coordinator", on: { manager: "peer", worker: "home" } },
+  { from: "manager", on: { manager: "home", worker: "peer" } },
+  { from: "manager", on: { manager: "peer", worker: "peer" } },
+  { from: "manager", on: { manager: "peer", worker: "home" } },
+] as const)
+  for (const state of HELD_STATES)
+    it.effect(
+      `a message respects its target's state (${from}, ${on.manager} manager, ${on.worker} worker, ${state})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            const target = from === "coordinator" ? team.manager : team.worker;
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            yield* team.poll;
+            if (from === "manager") yield* team.begin(team.manager, "review");
+            else {
+              yield* team.begin(team.manager, "review");
+              yield* team.finish(team.manager, "review", "Reviewed");
+              yield* team.poll;
+            }
+            yield* team.enter(target, state);
+            const before = yield* team.starts(target);
+            const told = yield* outcome(
+              from === "coordinator"
+                ? link.home(team.owner.send({ threadId: target, message: "Next task" }))
+                : team.asManager(
+                    team.managerTools.send({ threadId: target, message: "Next task" }),
+                  ),
+            );
+            yield* team.poll;
+            const woke = (yield* team.starts(target)) - before;
+            if (state === "asleep" || state === "settled") {
+              expect(told).toBe("sent");
+              expect(woke).toBe(1);
+            } else {
+              if (state === "approval") expect(told).toMatch(/^sent$|awaits approval/);
+              else expect(told).toContain("was stopped");
+              expect(woke).toBe(0);
+            }
+          }),
+        ),
+    );
+
+for (const kind of ["message", "result"] as const)
+  it.effect(`a Stop between the home's check and the peer's start holds the ${kind}`, () =>
+    withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const before = yield* team.starts(team.manager);
+        link.race.next = team.stop(team.manager).pipe(Effect.orDie, Effect.asVoid);
+        if (kind === "result") {
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* team.poll;
+        } else {
+          yield* team.poll;
+          expect(
+            yield* outcome(
+              link.home(team.owner.send({ threadId: team.manager, message: "Next task" })),
+            ),
+          ).toContain("was stopped");
+        }
+        expect(link.race.next).toBeUndefined();
+        expect(yield* team.starts(team.manager)).toBe(before);
+        yield* team.human(team.manager, "Carry on");
+        yield* team.begin(team.manager, "resumed");
+        yield* team.finish(team.manager, "resumed", "Back");
+        const resumed = yield* team.starts(team.manager);
+        // The refusal proved nothing arrived, so the message may be sent again.
+        if (kind === "message")
+          expect(
+            yield* outcome(
+              link.home(team.owner.send({ threadId: team.manager, message: "Next task" })),
+            ),
+          ).toBe("sent");
+        yield* team.poll;
+        expect((yield* team.starts(team.manager)) - resumed).toBe(1);
+        expect(
+          yield* team.received(team.manager, kind === "result" ? "Draft corrected" : "Next task"),
+        ).toBe(1);
+      }),
+    ),
+  );
+
+it.effect("a new message wakes a settled linked manager past an older queued one", () =>
+  withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const send = (message: string) =>
+        outcome(link.home(team.owner.send({ threadId: team.manager, message })));
+      yield* team.poll;
+      yield* team.human(team.manager, "Own work");
+      yield* team.begin(team.manager, "own");
+      expect(yield* send("Old task")).toBe("sent");
+      yield* team.finish(team.manager, "own", "Done");
+      yield* team.settle(team.manager);
+      const before = yield* team.starts(team.manager);
+      yield* team.poll;
+      expect(yield* team.starts(team.manager)).toBe(before);
+      yield* team.finish(coordinator, "plan", "Planned");
+      yield* team.human(coordinator, "Go on");
+      yield* team.begin(coordinator, "again");
+      expect(yield* send("New task")).toBe("sent");
+      yield* team.begin(team.manager, "new");
+      yield* team.finish(team.manager, "new", "New done");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(team.manager, "New task")).toBe(1);
+      expect(yield* team.received(team.manager, "Old task")).toBe(0);
+      expect(yield* team.notices).toMatchObject([
+        { payload: { detail: expect.stringContaining("Old task") } },
+      ]);
+    }),
+  ),
+);
+
+for (const on of [
+  { manager: "peer", worker: "home" },
+  { manager: "home", worker: "peer" },
+] as const)
+  it.effect(`stopping a sleeping ${on.manager} manager keeps its worker's result`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* team.poll;
+        yield* team.enter(team.manager, "asleep");
+        yield* link.home(team.owner.stop(team.manager));
+        const before = yield* team.starts(team.manager);
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        expect(yield* team.starts(team.manager)).toBe(before);
+        yield* team.human(team.manager, "Carry on");
+        yield* team.begin(team.manager, "resumed");
+        yield* team.finish(team.manager, "resumed", "Back");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
+      }),
+    ),
   );
