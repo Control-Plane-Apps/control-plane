@@ -163,7 +163,7 @@ function checkRegistry(raw: string | null) {
       !agent.queuedSends.every(
         (send: Record<string, unknown> | null) =>
           send &&
-          isWaitingResult(agent.threadId, send) &&
+          isWaitingResult(agent.threadId, send, agent.state) &&
           hasTextFields(send, "text", "replyTo", "queuedAt"),
       ) ||
       (agent.resultReceipts !== undefined &&

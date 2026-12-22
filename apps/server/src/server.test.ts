@@ -8824,8 +8824,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               readThreadEvents: () => Stream.make(event, answer),
             },
             projectionSnapshotQuery: {
-              getThreadDetailSnapshot: () =>
+              getThreadDetailSnapshot: (_threadId, window) =>
                 Effect.gen(function* () {
+                  // None here shows below that the query's flag arrived.
+                  if (window?.includeArchived) return Option.none();
                   yield* PubSub.publishAll(liveEvents, [event, answer]);
                   return Option.some({
                     snapshotSequence: 1,
@@ -8852,6 +8854,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(response.status, 200);
         assert.deepEqual(httpSnapshot.thread.messages, [{ ...message, role }]);
         assert.equal(httpSnapshot.page?.threadSequence, 2);
+        const archived = yield* fetchEffect(
+          yield* getHttpServerUrl(
+            `/api/orchestration/threads/${defaultThreadId}?turnLimit=1&includeArchived=true`,
+          ),
+          { headers: { cookie: yield* getAuthenticatedSessionCookieHeader() } },
+        );
+        assert.equal(archived.status, 404);
         const wsUrl = yield* getWsServerUrl("/ws");
         for (const afterSequence of [undefined, 1]) {
           const items = yield* Effect.scoped(

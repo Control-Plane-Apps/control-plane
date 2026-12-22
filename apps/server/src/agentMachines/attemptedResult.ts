@@ -6,8 +6,8 @@ import type { RemoteAgentQueuedSend, RemoteAgentRecord } from "./RemoteAgentStor
 
 /**
  * Whether a send whose reply was lost reached the agent, read from the agent's
- * own thread. `gone` means the thread is archived or deleted, so nothing can
- * tell any more. Fails when the machine cannot be read.
+ * own thread, archived or not. Null means its machine does not have the thread.
+ * Fails when the machine cannot be read.
  */
 export const findAttempt = Effect.fn("findAttempt")(function* (
   machines: Pick<AgentMachinesShape, "thread">,
@@ -17,9 +17,9 @@ export const findAttempt = Effect.fn("findAttempt")(function* (
   let cursor: string | undefined;
   while (true) {
     const detail = Option.getOrNull(
-      yield* machines.thread(record.machineId, record.threadId, 16, cursor),
+      yield* machines.thread(record.machineId, record.threadId, 16, cursor, undefined, true),
     );
-    if (!detail) return "gone" as const;
+    if (!detail || detail.thread.projectId !== record.peerProjectId) return null;
     const { messages } = detail.thread;
     if (messages.some((message) => message.id === send.messageId)) return "arrived" as const;
     const next = detail.page?.hasMore ? detail.page.beforeCursor : undefined;

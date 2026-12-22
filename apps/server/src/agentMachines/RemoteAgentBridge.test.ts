@@ -2449,8 +2449,11 @@ describe("RemoteAgentBridge routing", () => {
   for (const working of [false, true])
     it.effect(`hands over a result whose manager was archived on its machine (${working})`, () =>
       Effect.gen(function* () {
-        // An archived thread is missing from the machine's shell snapshot.
         const h = harness({ replayPush: true });
+        h.peer.threads.set(
+          "linked-manager",
+          makePeerThread("linked-manager", { archivedAt: TEST_NOW }),
+        );
         yield* h.run(
           Effect.gen(function* () {
             const store = yield* RemoteAgentStore;

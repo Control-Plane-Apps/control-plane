@@ -28,14 +28,18 @@ for (const [messageId, found, reads] of [
         const hasMore = index + 1 < pages.length;
         return Effect.succeed(
           Option.some({
-            thread: { messages: pages[index] },
+            thread: { projectId: "peer-project", messages: pages[index] },
             page: { hasMore, beforeCursor: hasMore ? String(index + 1) : null },
           }),
         );
       }) as unknown as AgentMachinesShape["thread"];
       const result = yield* findAttempt(
         { thread },
-        { machineId: "peer", threadId: "manager" } as RemoteAgentRecord,
+        {
+          machineId: "peer",
+          threadId: "manager",
+          peerProjectId: "peer-project",
+        } as RemoteAgentRecord,
         { messageId, baselineTurnId: "t1" } as RemoteAgentQueuedSend,
       );
       expect(result).toBe(found);

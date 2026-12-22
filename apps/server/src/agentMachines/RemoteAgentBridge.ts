@@ -1021,7 +1021,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             ? {
                 ...latest,
                 queuedSends: latest.queuedSends.map((send) =>
-                  send.messageId.startsWith(resultPrefix(latest))
+                  send.messageId.startsWith(resultPrefix(latest)) &&
+                  !isAttemptedResult(latest, send)
                     ? { ...send, handover: send.handover ?? "settled" }
                     : send,
                 ),
@@ -1031,7 +1032,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const current = yield* handOverQueued(record.threadId);
         if (!current || current.state !== "lost") return;
         for (const send of current.queuedSends) {
-          if (send.handover) continue;
+          if (send.handover || isAttemptedResult(current, send)) continue;
           const sender = Option.getOrNull(
             yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
           );
@@ -1128,36 +1129,98 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       : null;
   });
 
-  const attemptChecks = new Map<string, number>();
+  const machineChecks = new Map<string, number>();
 
-  const reportUnconfirmed = Effect.fnUntraced(function* (
+  /**
+   * Asks the manager's machine something that decides who gets a result. While
+   * it gives no answer the result stays where it is, the coordinator is told
+   * once, and the machine is asked again every 30 seconds.
+   */
+  const askMachine = <A, E>(
     record: RemoteAgentRecord,
     send: RemoteAgentQueuedSend,
-    sender: NonNullable<RemoteAgentQueuedSend["sender"]>,
-    coordinator: ThreadId,
-  ) {
-    const id = `cp-result-waiting:${send.messageId}`;
-    const createdAt = yield* nowIso;
-    const worker = sender.title.trim() || "An agent";
-    yield* engine.dispatch({
-      type: "thread.activity.append",
-      commandId: CommandId.make(id),
-      threadId: coordinator,
-      activity: {
-        id: EventId.make(id),
-        tone: "error",
-        kind: "agent-send.waiting",
-        summary: `Result waiting: ${worker} finished while ${record.title} was being closed`,
-        payload: {
-          detail: `${record.machineLabel} cannot be reached to confirm whether "${record.title}" already has this result. It will come here if it does not. To read it now, use cp_agent_read with ${sender.id}.`,
-          agentThreadId: sender.id,
-          messageId: send.messageId,
+    question: Effect.Effect<A | null, E>,
+  ) =>
+    Effect.gen(function* () {
+      const now = yield* nowMs;
+      if (now < (machineChecks.get(send.messageId) ?? 0)) return null;
+      const answer = yield* question.pipe(Effect.orElseSucceed(() => null));
+      if (answer !== null) {
+        machineChecks.delete(send.messageId);
+        return answer;
+      }
+      machineChecks.set(send.messageId, now + 30_000);
+      const coordinator = yield* handoverTarget(record);
+      const { sender } = send;
+      if (!coordinator || !sender) return null;
+      const id = `cp-result-unconfirmed:${send.messageId}`;
+      const createdAt = yield* nowIso;
+      yield* engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(id),
+        threadId: coordinator.id,
+        activity: {
+          id: EventId.make(id),
+          tone: "error",
+          kind: "agent-send.waiting",
+          summary: `Result waiting: ${record.title} cannot be checked`,
+          payload: {
+            detail: `Control Plane could not confirm on ${record.machineLabel} whether "${record.title}" already has the result of "${sender.title}" (${sender.id}), so it was not passed on. It keeps checking. Read the result now with cp_agent_read. If ${record.machineLabel} runs an older Control Plane, update it.`,
+            agentThreadId: record.threadId,
+            messageId: send.messageId,
+          },
+          turnId: null,
+          createdAt,
         },
-        turnId: null,
         createdAt,
-      },
-      createdAt,
+      });
+      return null;
     });
+
+  /**
+   * True once the machine confirms the manager is archived. A thread can also be
+   * missing for another reason, such as a Project move, and then come back.
+   */
+  const isArchived = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) =>
+    askMachine(
+      record,
+      send,
+      machines.thread(record.machineId, record.threadId, 1, undefined, undefined, true).pipe(
+        Effect.map((detail) => {
+          const thread = Option.getOrNull(detail)?.thread;
+          return thread?.archivedAt &&
+            thread.projectId === record.peerProjectId &&
+            thread.createdAt === peerCreatedAt(record)
+            ? true
+            : null;
+        }),
+      ),
+    ).pipe(Effect.map((answer) => answer === true));
+
+  /** A send whose reply was lost, so it may have arrived. */
+  const isAttemptedResult = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) =>
+    send.baselineTurnId !== undefined && send.messageId.startsWith(resultPrefix(record));
+
+  /**
+   * Settles an attempted result of a closed manager. If it arrived it is done.
+   * If it never did, it is marked for the coordinator.
+   */
+  const confirmAttempt = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    send: RemoteAgentQueuedSend,
+    reason: "stopped" | "settled",
+  ) {
+    const found = yield* askMachine(record, send, findAttempt(machines, record, send));
+    if (found === null) return;
+    yield* update(record, (latest) => ({
+      ...latest,
+      queuedSends: latest.queuedSends.flatMap((item) => {
+        if (item.messageId !== send.messageId) return [item];
+        return found === "arrived"
+          ? []
+          : [{ ...Struct.omit(item, ["baselineTurnId"]), handover: reason }];
+      }),
+    }));
   });
 
   /**
@@ -1165,14 +1228,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
    * from the queue. The push id is fixed, so repeating this after a restart
    * delivers nothing twice. Works from the home record alone, so a manager that
    * is closed or on an unreachable machine still hands over. Returns the record.
-   *
-   * A result whose reply was lost may already be with the manager, so its
-   * machine is asked first. Until it answers, the result waits and the
-   * coordinator is told once. A dismissed manager is not waited for.
    */
   const handOverQueued = Effect.fn("RemoteAgentBridge.handOverQueued")(function* (
     threadId: string,
   ) {
+    const seen = Option.getOrNull(yield* store.get(threadId));
+    if (seen && !isBusyRecord(seen))
+      for (const send of seen.queuedSends)
+        if (isAttemptedResult(seen, send)) yield* confirmAttempt(seen, send, "settled");
     const record = Option.getOrNull(yield* store.get(threadId));
     if (!record?.queuedSends.some((send) => send.handover)) return record;
     const target = yield* handoverTarget(record);
@@ -1180,29 +1243,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     for (const send of record.queuedSends) {
       const sender = send.sender;
       if (!send.handover || !sender) continue;
-      let unsure = false;
-      if (send.baselineTurnId !== undefined) {
-        const now = yield* nowMs;
-        if (now < (attemptChecks.get(send.messageId) ?? 0)) continue;
-        const found = yield* findAttempt(machines, record, send).pipe(
-          Effect.orElseSucceed(() => null),
-        );
-        if (found === null && record.state !== "lost") {
-          // An unreachable machine must not slow down every poll.
-          attemptChecks.set(send.messageId, now + 30_000);
-          yield* reportUnconfirmed(record, send, sender, target.id);
-          continue;
-        }
-        attemptChecks.delete(send.messageId);
-        if (found === "arrived") {
-          yield* store.update(threadId, (latest) => ({
-            ...latest,
-            queuedSends: latest.queuedSends.filter((item) => item.messageId !== send.messageId),
-          }));
-          continue;
-        }
-        unsure = found !== "absent";
-      }
       const id = agentPushId(sender.id, send.messageId);
       // A worker that became the coordinator has no one to report to.
       if (sender.id !== target.id)
@@ -1212,7 +1252,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           threadId: target.id,
           message: {
             messageId: MessageId.make(id),
-            text: `${send.text}\n\n${blockedHandoff(record.threadId, send.handover, unsure)}`,
+            text: `${send.text}\n\n${blockedHandoff(record.threadId, send.handover)}`,
             attachments: [],
             source: {
               kind: "agent",
@@ -1268,18 +1308,18 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const shell = yield* machines.shell(current.machineId, { fresh: true });
         const peer = shell.threads.find((t) => t.id === current.threadId);
         if (
-          // A thread archived on its machine is missing from the shell.
           peer &&
           (peer.projectId !== current.peerProjectId ||
             peer.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
-            peer.archivedAt !== null ||
-            (peer.settledAt == null && sessionHalt(peer) !== "stopped") ||
-            isThreadBusy(peer))
+            (peer.archivedAt === null &&
+              ((peer.settledAt == null && sessionHalt(peer) !== "stopped") || isThreadBusy(peer))))
         )
           return;
         const target = yield* handoverTarget(current);
         if (!target || target.id === sender.id) return;
-        const reason = !peer || peer.settledAt != null ? "settled" : "stopped";
+        if (!peer && !(yield* isArchived(current, head))) return;
+        const reason = !peer || peer.archivedAt || peer.settledAt ? "settled" : "stopped";
+        if (isAttemptedResult(current, head)) yield* confirmAttempt(current, head, reason);
         // Mark it first: from here on only the coordinator can receive it, even
         // if this server restarts or the manager is resumed before it arrives.
         yield* store.update(current.threadId, (latest) =>
@@ -1292,7 +1332,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             ? {
                 ...latest,
                 queuedSends: latest.queuedSends.map((send) =>
-                  send.messageId === head.messageId ? { ...send, handover: reason } : send,
+                  send.messageId === head.messageId && !isAttemptedResult(latest, send)
+                    ? { ...send, handover: reason }
+                    : send,
                 ),
               }
             : latest,
@@ -1424,6 +1466,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           yield* reconcileClosedResult(record);
           continue;
         }
+        // Calling it lost would pass its results on, so that needs proof too.
+        if (!candidate && !(yield* isArchived(record, nextResult(record)!))) continue;
       }
       // A settled thread is idle and wakes on a follow-up, so it can clear a hold too.
       if (record.waitId && thread) {
@@ -1831,7 +1875,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     );
     yield* refreshProjectShells(records);
     for (const record of records) {
-      if (record.queuedSends.some((send) => send.handover))
+      if (
+        record.queuedSends.some(
+          (send) => send.handover || (!isBusyRecord(record) && isAttemptedResult(record, send)),
+        )
+      )
         yield* handOverQueued(record.threadId).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("waiting results not handed over", {

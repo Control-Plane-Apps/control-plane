@@ -174,6 +174,18 @@ it("does not wait for a worker result that no manager has started", () => {
   expect(idle(result)).toBe(true);
   // It may have reached the manager already, so the bridge must settle it first.
   expect(idle({ ...result, baselineTurnId: null })).toBe(false);
+  // A closed manager can wait for its machine for as long as that takes.
+  for (const state of ["settled", "lost"])
+    expect(
+      linkedQueueIdle([
+        {
+          threadId: "manager",
+          state,
+          inFlight: null,
+          queuedSends: [{ ...result, baselineTurnId: null }],
+        },
+      ]),
+    ).toBe(true);
   expect(idle({ messageId: "cp-remote-send:manager:request" })).toBe(false);
   expect(idle({ messageId: "cp-remote-send:other:result:one" })).toBe(false);
 });

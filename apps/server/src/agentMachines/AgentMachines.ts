@@ -166,6 +166,8 @@ export interface AgentMachinesShape {
     turnLimit: number,
     beforeCursor?: string,
     decisionRequest?: string,
+    /** Machines before 0.0.142 still answer none for an archived thread. */
+    includeArchived?: boolean,
   ) => Effect.Effect<Option.Option<OrchestrationThreadDetailSnapshot>, PeerError>;
   readonly resolveModel: (
     machineId: string,
@@ -2088,9 +2090,17 @@ const make = Effect.gen(function* () {
     workspace,
     placementInputs,
     shell,
-    thread: (machineId, threadId, turnLimit, beforeCursor, decisionRequest) =>
+    thread: (machineId, threadId, turnLimit, beforeCursor, decisionRequest, includeArchived) =>
       withPeer(machineId, ({ baseUrl, token }) =>
-        fetchPeerThread(baseUrl, token, threadId, turnLimit, beforeCursor, decisionRequest),
+        fetchPeerThread(
+          baseUrl,
+          token,
+          threadId,
+          turnLimit,
+          beforeCursor,
+          decisionRequest,
+          includeArchived,
+        ),
       ),
     dispatch: (machineId, command, estimate, manager, bundledCreate) =>
       withPeer(

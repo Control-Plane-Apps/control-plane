@@ -24,7 +24,7 @@ export function linkedQueueIdle(
     (record) =>
       record.state !== "pending" &&
       record.inFlight === null &&
-      record.queuedSends.every((send) => isWaitingResult(record.threadId, send)),
+      record.queuedSends.every((send) => isWaitingResult(record.threadId, send, record.state)),
   );
 }
 

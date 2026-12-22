@@ -472,6 +472,7 @@ export const fetchPeerThread = (
   turnLimit: number,
   beforeCursor?: string,
   decisionRequest?: string,
+  includeArchived?: boolean,
 ): Effect.Effect<
   Option.Option<OrchestrationThreadDetailSnapshot>,
   PeerError,
@@ -487,6 +488,7 @@ export const fetchPeerThread = (
           payload: {
             turnLimit,
             ...(decisionRequest ? { decisionRequest } : {}),
+            ...(includeArchived ? { includeArchived: "true" } : {}),
             agentTurns: "true",
             ...(beforeCursor ? { beforeCursor } : {}),
           },

@@ -478,6 +478,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
                     ...(args.payload.decisionRequest
                       ? { decisionRequest: args.payload.decisionRequest }
                       : {}),
+                    ...(args.payload.includeArchived === "true" ? { includeArchived: true } : {}),
                     ...(args.payload.agentTurns === "true" ? { agentTurns: true } : {}),
                     ...(args.payload.beforeCursor !== undefined
                       ? { beforeCursor: args.payload.beforeCursor }

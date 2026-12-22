@@ -191,7 +191,13 @@ const connect = Effect.fn("connect")(function* (
   // With `loseReply`, the peer admits that turn and its answer never comes back.
   const race: { next?: Effect.Effect<void, PeerError>; loseReply?: boolean } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
-  const silent: { read?: "manager" | "worker" | "history" | "home" | "answer"; shells: number } = {
+  // "old" is a machine from before archived threads could be read. "missing" answers without the
+  // threads in `hidden`, for example while its Project moves.
+  const silent: {
+    read?: "manager" | "worker" | "history" | "home" | "answer" | "old" | "missing";
+    hidden?: ThreadId;
+    shells: number;
+  } = {
     shells: 0,
   };
   const timeout = new PeerError({
@@ -204,19 +210,29 @@ const connect = Effect.fn("connect")(function* (
       Effect.suspend(() =>
         silent.read === "manager" || (silent.read === "worker" && ++silent.shells > 1)
           ? Effect.fail(timeout)
-          : peerQuery.getShellSnapshot().pipe(Effect.orDie),
+          : peerQuery.getShellSnapshot().pipe(
+              Effect.orDie,
+              Effect.map((shell) =>
+                silent.read === "missing"
+                  ? { ...shell, threads: shell.threads.filter((t) => t.id !== silent.hidden) }
+                  : shell,
+              ),
+            ),
       ),
-    thread: (_machine, threadId, turnLimit, beforeCursor) =>
+    thread: (_machine, threadId, turnLimit, beforeCursor, _decision, includeArchived) =>
       Effect.suspend(() =>
         silent.read === "history"
           ? Effect.fail(timeout)
-          : peerQuery
-              .getThreadDetailSnapshot(ThreadId.make(threadId), {
-                turnLimit: turnLimit ?? 16,
-                agentTurns: true,
-                ...(beforeCursor ? { beforeCursor } : {}),
-              })
-              .pipe(Effect.orDie),
+          : silent.read === "missing" && threadId === silent.hidden
+            ? Effect.succeed(Option.none())
+            : peerQuery
+                .getThreadDetailSnapshot(ThreadId.make(threadId), {
+                  turnLimit: turnLimit ?? 16,
+                  agentTurns: true,
+                  ...(beforeCursor ? { beforeCursor } : {}),
+                  ...(includeArchived && silent.read !== "old" ? { includeArchived } : {}),
+                })
+                .pipe(Effect.orDie),
       ),
     placementInputs: () =>
       Effect.succeed({
@@ -1383,19 +1399,20 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     yield* session(thread, "stopped");
   });
 
-  const poll = yield* link.home(
+  const { poll, react } = yield* link.home(
     Effect.gen(function* () {
       const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
       const bridge = yield* makeRemoteAgentBridge;
       yield* reactor.start();
       // One pass collects a result and the next one delivers it.
-      return Effect.gen(function* () {
+      const poll = Effect.gen(function* () {
         for (let pass = 0; pass < 3; pass++) {
           yield* reactor.drain;
           yield* bridge.pollOnce;
         }
         yield* reactor.drain;
       });
+      return { poll, react: reactor.drain };
     }).pipe(Effect.provide(yield* link.home(Layer.build(AgentCompletionReactor.layer)))),
   );
 
@@ -1493,6 +1510,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     managerTools,
     asManager,
     poll,
+    react,
     begin,
     finish,
     human,
@@ -1939,32 +1957,109 @@ for (const worker of ["home", "peer"] as const)
               expect(link.silent.read).toBe("manager");
               expect(yield* team.received(team.manager, "Draft corrected")).toBe(arrived ? 1 : 0);
               if (arrived && worker === "peer") yield* team.begin(team.manager, "review");
-              // An archived history cannot be read, so that stop checks first.
+              // Nobody guesses while the manager's history cannot be read.
               const archive = by.endsWith("archive");
-              if (archive) delete link.silent.read;
-              else link.silent.read = "history";
+              link.silent.read = "history";
               if (by === "user") yield* team.stop(team.manager);
               else yield* link.home(team.owner.stop(team.manager, archive));
               yield* team.sleep(team.manager);
-              yield* team.poll;
-              yield* team.poll;
-              if (!archive) {
-                // Nobody guesses while the manager's history cannot be read.
+              const store = yield* RemoteAgentStore;
+              for (const read of archive ? (["history", "old"] as const) : (["history"] as const)) {
+                link.silent.read = read;
+                yield* team.poll;
+                yield* TestClock.adjust("2 minutes");
+                yield* team.poll;
                 expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
-                expect(yield* team.noticesIn(coordinator, "agent-send.waiting")).toHaveLength(1);
+                const { queuedSends } = Option.getOrThrow(yield* store.get(team.manager));
+                expect(queuedSends).toMatchObject([{ text: expect.any(String) }]);
+                expect(queuedSends[0]).not.toHaveProperty("handover");
               }
+              const waiting = yield* team.noticesIn(coordinator, "agent-send.waiting");
+              expect(waiting).toHaveLength(1);
+              expect(waiting[0]?.payload).toMatchObject({
+                detail: expect.stringContaining(team.worker),
+              });
               delete link.silent.read;
               yield* TestClock.adjust("2 minutes");
               yield* team.poll;
               yield* team.poll;
               expect(yield* team.received(coordinator, "Draft corrected")).toBe(arrived ? 0 : 1);
-              const store = yield* RemoteAgentStore;
               expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toEqual([]);
             }),
           ),
       );
 
-it.effect("a result nobody can confirm reaches the coordinator once and says so", () =>
+for (const busy of [false, true])
+  it.effect(`a manager missing from its machine keeps its result (request running: ${busy})`, () =>
+    withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        yield* team.poll;
+        yield* team.human(team.manager, "Own work");
+        yield* team.begin(team.manager, "own");
+        if (busy) {
+          yield* team.finish(team.manager, "own", "Done");
+          yield* link.home(team.owner.send({ threadId: team.manager, message: "Check the plan" }));
+          yield* team.begin(team.manager, "check");
+        }
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        link.silent.hidden = team.manager;
+        link.silent.read = "missing";
+        yield* team.poll;
+        yield* TestClock.adjust("2 minutes");
+        yield* team.poll;
+        expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+        expect(yield* team.noticesIn(coordinator, "agent-send.waiting")).toHaveLength(1);
+        delete link.silent.read;
+        yield* team.finish(team.manager, busy ? "check" : "own", "Done");
+        yield* team.poll;
+        yield* TestClock.adjust("2 minutes");
+        yield* team.poll;
+        expect(yield* team.received(team.manager, "Draft corrected")).toBe(1);
+        expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+      }),
+    ),
+  );
+
+for (const arrived of [true, false])
+  it.effect(`a dismissed manager's result with a lost reply is checked first (${arrived})`, () =>
+    withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        yield* team.poll;
+        yield* team.human(team.manager, "Own work");
+        yield* team.begin(team.manager, "own");
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        const store = yield* RemoteAgentStore;
+        if (arrived) {
+          yield* team.finish(team.manager, "own", "Done");
+          link.race.loseReply = true;
+          yield* team.poll;
+        }
+        link.silent.read = "history";
+        // The home tried to send it, and only the manager's machine knows more.
+        yield* store.update(team.manager, (record) => ({
+          ...record,
+          state: "lost" as const,
+          inFlight: null,
+          queuedSends: record.queuedSends.map((send) => ({
+            ...send,
+            baselineTurnId: send.baselineTurnId ?? null,
+          })),
+        }));
+        yield* team.poll;
+        expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+        expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toHaveLength(1);
+        delete link.silent.read;
+        yield* TestClock.adjust("2 minutes");
+        yield* team.poll;
+        expect(yield* team.received(coordinator, "Draft corrected")).toBe(arrived ? 0 : 1);
+        expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toEqual([]);
+      }),
+    ),
+  );
+
+it.effect("a manager archived on its own machine passes its waiting result on once", () =>
   withTeam({ manager: "peer", worker: "home" }, (team, link) =>
     Effect.gen(function* () {
       yield* team.poll;
@@ -1972,21 +2067,83 @@ it.effect("a result nobody can confirm reaches the coordinator once and says so"
       yield* team.begin(team.manager, "own");
       yield* team.finish(team.worker, "draft", "Draft corrected");
       yield* team.poll;
-      yield* team.finish(team.manager, "own", "Done");
-      link.race.loseReply = true;
+      yield* link.peerEngine.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("user-archive"),
+        threadId: team.manager,
+      });
+      // A machine from before 0.0.142 cannot say that it was archived.
+      link.silent.read = "old";
       yield* team.poll;
-      // Unreadable until it is archived, and an archived thread stays that way.
-      link.silent.read = "history";
-      yield* link.home(team.owner.stop(team.manager, true));
+      expect(yield* team.received(coordinator, "Draft corrected")).toBe(0);
+      expect(yield* team.noticesIn(coordinator, "agent-send.waiting")).toHaveLength(1);
       delete link.silent.read;
       yield* TestClock.adjust("2 minutes");
       yield* team.poll;
       yield* team.poll;
-      expect(yield* team.received(coordinator, "it may already have acted on it")).toBe(1);
       expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
     }),
   ),
 );
+
+for (const worker of ["home", "peer"] as const)
+  it.effect(`interrupting a home manager wakes the coordinator for its result (${worker})`, () =>
+    withTeam({ manager: "home", worker }, (team) =>
+      Effect.gen(function* () {
+        yield* team.poll;
+        yield* team.finish(coordinator, "plan", "Planned");
+        yield* team.poll;
+        yield* team.begin(coordinator, "report");
+        yield* team.finish(coordinator, "report", "Read");
+        yield* team.human(team.manager, "Own work");
+        yield* team.begin(team.manager, "own");
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        const before = yield* team.starts(coordinator);
+        yield* team.stop(team.manager);
+        // Nothing else happens in the Project.
+        yield* team.react;
+        expect(yield* team.received(coordinator, "Draft corrected")).toBe(1);
+        expect((yield* team.starts(coordinator)) - before).toBe(1);
+      }),
+    ),
+  );
+
+for (const asked of ["coordinator", "manager"] as const)
+  it.effect(`cp_thread_send names cp_agent_message for a worker's question (${asked})`, () =>
+    withTeam({ manager: "home", worker: "peer" }, (team, link) =>
+      Effect.gen(function* () {
+        const asks = asked === "coordinator" ? coordinator : team.manager;
+        const tools = asked === "coordinator" ? team.owner : team.managerTools;
+        yield* team.poll;
+        let worker = team.worker;
+        if (asked === "coordinator") {
+          worker = (yield* link.home(
+            team.owner.create({ title: "Checker", message: "Check the totals", machine: "peer" }),
+          )).threadId;
+          team.place(worker, "peer");
+          yield* team.begin(worker, "check");
+          yield* team.finish(coordinator, "plan", "Planned");
+        }
+        yield* team.poll;
+        if (asked === "coordinator") {
+          yield* team.begin(coordinator, "report");
+          yield* team.finish(coordinator, "report", "Read");
+        }
+        const asker = yield* link.destination(toolsFor("peer", worker));
+        yield* link.destination(asker.message({ to: asks, message: "Which total is right?" }));
+        yield* team.poll;
+        yield* team.begin(asks, "question");
+        const refused = yield* outcome(
+          link.home(tools.send({ threadId: worker, message: "The second total" })),
+        );
+        expect(refused).toContain("cp_agent_message");
+        expect(yield* team.received(worker, "The second total")).toBe(0);
+        yield* link.home(tools.message({ to: worker, message: "The second total" }));
+        expect(yield* team.received(worker, "The second total")).toBe(1);
+      }),
+    ),
+  );
 
 for (const on of [
   { manager: "home", worker: "peer" },

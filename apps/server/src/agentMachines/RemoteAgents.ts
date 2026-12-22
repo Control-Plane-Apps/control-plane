@@ -46,7 +46,6 @@ import * as Semaphore from "effect/Semaphore";
 
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { CREATE_REFUSED, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
-import { findAttempt } from "./attemptedResult.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
@@ -120,12 +119,18 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
 /**
  * What stays queued once a manager is closed. Its requests are cancelled. A
  * finished worker's result is receipted here only, so the bridge sends it to
- * the coordinator. A replaced message stays until its sender has been told.
+ * the coordinator. One that may have reached the manager stays unmarked until
+ * the manager's machine has answered. A replaced message stays until its sender
+ * has been told.
  */
 const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
   record.queuedSends
     .filter((send) => isQueuedResult(record, send) || send.superseded)
-    .map((send) => (send.superseded ? send : { ...send, handover: send.handover ?? reason }));
+    .map((send) =>
+      send.superseded || send.baselineTurnId !== undefined
+        ? send
+        : { ...send, handover: send.handover ?? reason },
+    );
 
 /**
  * Marks requests that waited through a settle as out of date. Results still
@@ -2101,32 +2106,6 @@ const make = Effect.gen(function* () {
       );
     });
 
-  /**
-   * An archived thread cannot be read, so before archiving, find out which
-   * results with a lost reply arrived. One that cannot be checked stays marked.
-   */
-  const confirmAttempts = Effect.fn("RemoteAgents.confirmAttempts")(function* (
-    record: RemoteAgentRecord,
-  ) {
-    for (const send of record.queuedSends) {
-      if (send.baselineTurnId === undefined || !isQueuedResult(record, send)) continue;
-      const found = yield* findAttempt(machines, record, send).pipe(
-        Effect.orElseSucceed(() => "gone" as const),
-      );
-      if (found === "gone") continue;
-      yield* store
-        .update(record.threadId, (current) => ({
-          ...current,
-          queuedSends: current.queuedSends.flatMap((item) => {
-            if (item.messageId !== send.messageId) return [item];
-            const { baselineTurnId: _baseline, ...unsent } = item;
-            return found === "arrived" ? [] : [unsent];
-          }),
-        }))
-        .pipe(Effect.mapError(storeFailed));
-    }
-  });
-
   const stop: RemoteAgentsShape["stop"] = (record, options) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
@@ -2185,7 +2164,6 @@ const make = Effect.gen(function* () {
         record,
       ).pipe(Effect.tapError((error) => (working ? Effect.void : recoverFirstRefusal(error))));
       if (options.archive) {
-        yield* confirmAttempts(record);
         yield* sendLifecycle(
           options,
           {
@@ -2241,7 +2219,6 @@ const make = Effect.gen(function* () {
           record,
         );
       if (options.archive) {
-        yield* confirmAttempts(record);
         yield* sendLifecycle(
           options,
           {

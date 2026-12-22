@@ -17,9 +17,9 @@ import {
 import type { AgentDelivery } from "./agentPushes.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
-/** Ends a result that its manager never read, or may have read if `unsure`. */
-export const blockedHandoff = (manager: string, reason: "stopped" | "settled", unsure = false) =>
-  `Handoff blocked. Manager ${manager} ${reason === "stopped" ? "was stopped" : "was settled or archived"} ${unsure ? "while this result was being delivered, and its thread can no longer be read, so it may already have acted on it" : "before receiving this result"}. Do not direct the worker yourself.`;
+/** Ends a result that its manager never read. */
+export const blockedHandoff = (manager: string, reason: "stopped" | "settled") =>
+  `Handoff blocked. Manager ${manager} ${reason === "stopped" ? "was stopped" : "was settled or archived"} before receiving this result. Do not direct the worker yourself.`;
 
 /** A result `handOverResults` moved: the id of one push inside another. */
 export const isHandedOverId = (messageId: string) =>

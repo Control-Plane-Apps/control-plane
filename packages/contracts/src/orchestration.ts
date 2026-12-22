@@ -1346,6 +1346,8 @@ export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThr
  */
 export const OrchestrationThreadDetailWindow = Schema.Struct({
   decisionRequest: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Also answer for an archived thread. Older servers report it as not found. */
+  includeArchived: Schema.optionalKey(Schema.Boolean),
   agentTurns: Schema.optionalKey(Schema.Boolean),
   turnLimit: Schema.optionalKey(PositiveInt),
   beforeCursor: Schema.optionalKey(TrimmedNonEmptyString),

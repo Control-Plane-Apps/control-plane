@@ -3794,6 +3794,7 @@ pending_approval_requests AS (
       }
     | {
         readonly mode: "client";
+        readonly includeArchived?: boolean;
       };
 
   const listProjectedThreadActivities = Effect.fn(
@@ -3866,7 +3867,9 @@ pending_approval_requests AS (
         threadId,
         handoff,
         includeArchived:
-          activityRead.mode === "raw" && activityRead.query?.includeArchived === true,
+          activityRead.mode === "raw"
+            ? activityRead.query?.includeArchived === true
+            : activityRead.includeArchived === true,
       }).pipe(
         Effect.mapError(
           toPersistenceSqlOrDecodeError(
@@ -4288,6 +4291,7 @@ pending_approval_requests AS (
             emptyBounds ?? bounds,
             {
               mode: "client",
+              ...(window.includeArchived ? { includeArchived: true } : {}),
             },
             handoff,
           );
