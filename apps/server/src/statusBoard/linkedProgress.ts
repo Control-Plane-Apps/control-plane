@@ -445,9 +445,9 @@ interface Outbox {
 }
 const FRESH = { tries: 0, notBefore: Number.NEGATIVE_INFINITY };
 
-export const makeLinkedProgress = Effect.fnUntraced(function* (
+export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
   /** Reads one machine's threads. Used once per start, for machines the bridge has no reason to poll. */
-  readMachine: (machineId: string) => Effect.Effect<readonly OrchestrationThreadShell[], unknown>,
+  readMachine: (machineId: string) => Effect.Effect<readonly OrchestrationThreadShell[], E>,
 ) {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
