@@ -1,6 +1,6 @@
 {
   "name": "@cp/desktop",
-  "version": "0.0.141",
+  "version": "0.0.142",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.cjs",
