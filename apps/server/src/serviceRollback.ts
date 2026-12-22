@@ -6,6 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { digest, trustedServiceReader } from "./serviceReader.ts";
+import { isWaitingResult } from "./waitingResult.ts";
 import type { PendingServiceUpdate } from "./cloud/serviceProtocol.ts";
 
 const blocked = (reason: string) =>
@@ -159,7 +160,12 @@ function checkRegistry(raw: string | null) {
       agent.handoff != null ||
       agent.stoppingAt != null ||
       !Array.isArray(agent.queuedSends) ||
-      agent.queuedSends.length ||
+      !agent.queuedSends.every(
+        (send: Record<string, unknown> | null) =>
+          send &&
+          isWaitingResult(agent.threadId, send) &&
+          hasTextFields(send, "text", "replyTo", "queuedAt"),
+      ) ||
       (agent.resultReceipts !== undefined &&
         (!Array.isArray(agent.resultReceipts) ||
           agent.resultReceipts.some((id: unknown) => !text(id)) ||
@@ -190,6 +196,7 @@ function checkRegistry(raw: string | null) {
       throw blocked("invalid result placement");
     // Settling does not retire deduplication or archive evidence.
     protectedResults ||=
+      agent.queuedSends.some((send: { handover?: unknown }) => send.handover !== undefined) ||
       agent.resultReceipts !== undefined ||
       placements !== undefined ||
       agent.archiveConfirmed !== undefined;

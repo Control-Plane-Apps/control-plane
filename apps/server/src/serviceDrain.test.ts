@@ -149,6 +149,7 @@ it("leaves pending linked receipts and queued sends with their existing owner", 
   const request = Object.freeze({ messageId: "request", replyTo: "manager" });
   const queued = Object.freeze([{ messageId: "follow-up", replyTo: "manager" }]);
   const record = Object.freeze({
+    threadId: "manager",
     state: "open",
     inFlight: request,
     queuedSends: queued,
@@ -164,4 +165,15 @@ it("leaves pending linked receipts and queued sends with their existing owner", 
   expect(record.inFlight).toBe(request);
   expect(record.queuedSends).toBe(queued);
   expect(record.resultReceipts).toEqual(["previous"]);
+});
+
+it("does not wait for a worker result that no manager has started", () => {
+  const result = { messageId: "cp-remote-send:manager:result:one" };
+  const idle = (send: { messageId: string; baselineTurnId?: string | null }) =>
+    linkedQueueIdle([{ threadId: "manager", state: "open", inFlight: null, queuedSends: [send] }]);
+  expect(idle(result)).toBe(true);
+  // It may have reached the manager already, so the bridge must settle it first.
+  expect(idle({ ...result, baselineTurnId: null })).toBe(false);
+  expect(idle({ messageId: "cp-remote-send:manager:request" })).toBe(false);
+  expect(idle({ messageId: "cp-remote-send:other:result:one" })).toBe(false);
 });

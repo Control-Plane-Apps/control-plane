@@ -127,6 +127,48 @@ it.layer(NodeServices.layer)("registry rollback", (it) => {
     }
   }
 
+  const waiting = {
+    messageId: "cp-remote-send:manager:result:one",
+    text: "Finished",
+    replyTo: "manager",
+    queuedAt: createdAt,
+    sender: { id: "worker", title: "Worker" },
+  } as const;
+  for (const [name, send, refusal] of [
+    ["allows a waiting worker result", waiting, null],
+    [
+      "needs a verified reader for a result on its way to the coordinator",
+      { ...waiting, handover: "stopped" },
+      /unverified .*reader/,
+    ],
+    [
+      "blocks a result that may have reached the manager",
+      { ...waiting, baselineTurnId: null },
+      /unresolved/,
+    ],
+    [
+      "blocks a queued request",
+      { ...waiting, messageId: "cp-remote-send:manager:request" },
+      /unresolved/,
+    ],
+  ] as const)
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const test = yield* fixture("0.0.121", {
+          ...manager,
+          state: "open",
+          endedAt: null,
+          queuedSends: [send],
+        });
+        yield* Effect.promise(() =>
+          refusal
+            ? expect(test.restore()).rejects.toThrow(refusal)
+            : expect(test.restore()).resolves.toBeUndefined(),
+        );
+        assert.strictEqual(yield* test.fs.readFileString(test.file), test.raw);
+      }),
+    );
+
   it.effect("allows a legacy reader when the registry has no protected fields", () =>
     Effect.gen(function* () {
       const test = yield* fixture("0.0.121", manager);

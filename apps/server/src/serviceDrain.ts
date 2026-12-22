@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import { isWaitingResult } from "./waitingResult.ts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 export const drainEnabled = (config: {
@@ -8,13 +9,22 @@ export const drainEnabled = (config: {
 
 // The bridge alone may retire requests or deliver queued sends. Read its strict
 // inventory under the same generation fence as the database idle check.
-export function linkedQueueIdle(records: readonly {
-  readonly state: string;
-  readonly inFlight: unknown;
-  readonly queuedSends: readonly unknown[];
-}[]) {
+export function linkedQueueIdle(
+  records: readonly {
+    readonly threadId: string;
+    readonly state: string;
+    readonly inFlight: unknown;
+    readonly queuedSends: readonly {
+      readonly messageId: string;
+      readonly baselineTurnId?: unknown;
+    }[];
+  }[],
+) {
   return records.every(
-    (record) => record.state !== "pending" && record.inFlight === null && record.queuedSends.length === 0,
+    (record) =>
+      record.state !== "pending" &&
+      record.inFlight === null &&
+      record.queuedSends.every((send) => isWaitingResult(record.threadId, send)),
   );
 }
 
