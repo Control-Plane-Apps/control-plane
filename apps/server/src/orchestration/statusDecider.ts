@@ -227,7 +227,17 @@ export function rowVersion(status: ProjectStatus | undefined) {
   );
 }
 
-/** The coordinator's release from before the app moved this line, for a move back. */
+/** What a line outside Next deploy remembers: the release the coordinator chose for it. */
+const rememberedDeploy = (
+  status: ProjectStatus | undefined,
+): Pick<ProjectStatus, "removedDeploy"> =>
+  status?.nextDeploy && status.deployVersionExplicit && status.deployVersion
+    ? { removedDeploy: { version: status.deployVersion, explicit: true } }
+    : status?.removedDeploy
+      ? { removedDeploy: status.removedDeploy }
+      : {};
+
+/** The coordinator's release from before this line was moved out, for a move back. */
 const restoredDeploy = (status: ProjectStatus | undefined) =>
   status?.removedDeploy?.explicit ? status.removedDeploy.version : undefined;
 
@@ -537,7 +547,7 @@ export function applyStatusUpsert(input: {
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
-    ...(!nextDeploy && stored?.removedDeploy ? { removedDeploy: stored.removedDeploy } : {}),
+    ...(nextDeploy ? {} : rememberedDeploy(stored)),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
     kind,
@@ -1224,14 +1234,12 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
-    const { deployVersion, deployVersionExplicit, removedDeploy, ...rest } = status;
+    const { deployVersion, deployVersionExplicit, removedDeploy: _removed, ...rest } = status;
     const release =
       status.nextDeploy && deployVersionExplicit ? deployVersion : restoredDeploy(status);
     const target =
       command.action === "everything-else"
-        ? removedDeploy
-          ? { removedDeploy }
-          : {}
+        ? rememberedDeploy(status)
         : release
           ? { deployVersion: release, deployVersionExplicit: true }
           : {};

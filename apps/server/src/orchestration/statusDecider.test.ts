@@ -204,7 +204,7 @@ it("preserves explicit waiting signals until cleared or the work changes kind", 
   expect(typeof upsert({ statusKind: "done", signal: "risk" }, [row])).toBe("string");
 });
 
-describe("a line the app moved out of Next deploy", () => {
+describe("a line moved out of Next deploy", () => {
   const removedDeploy = { version: "1.2.3", explicit: true };
   const line = (removed: ProjectStatus["removedDeploy"] = removedDeploy): ProjectStatus => ({
     id: "release",
@@ -244,40 +244,74 @@ describe("a line the app moved out of Next deploy", () => {
     expect(filled).not.toHaveProperty("removedDeploy");
   });
 
+  /** The user moves the line with the buttons on the card. */
+  const move = (row: ProjectStatus, action: "next-deploy" | "everything-else") => {
+    const project = ProjectId.make("p");
+    const coordinator = ThreadId.make("coordinator");
+    return Effect.map(
+      decideStatusAction(
+        {
+          projects: [
+            {
+              id: project,
+              deletedAt: null,
+              assistant: { coordinatorThreadId: coordinator, statuses: [row] },
+            },
+          ],
+          threads: [],
+        } as unknown as OrchestrationReadModel,
+        {
+          type: "project.status.action",
+          commandId: CommandId.make(action),
+          projectId: project,
+          coordinatorThreadId: coordinator,
+          statusId: "release",
+          version: row.updatedAt,
+          action,
+          taskId: TaskId.make("task"),
+          createdAt: LATER,
+        },
+      ),
+      (event) => (event as { payload: { status: ProjectStatus } }).payload.status,
+    );
+  };
+
   it.effect("gets its release back when the user moves it back, and keeps it otherwise", () =>
     Effect.gen(function* () {
-      const project = ProjectId.make("p");
-      const coordinator = ThreadId.make("coordinator");
-      const board = {
-        projects: [
-          {
-            id: project,
-            deletedAt: null,
-            assistant: { coordinatorThreadId: coordinator, statuses: [line()] },
-          },
-        ],
-        threads: [],
-      } as unknown as OrchestrationReadModel;
-      const move = (action: "next-deploy" | "everything-else") =>
-        Effect.map(
-          decideStatusAction(board, {
-            type: "project.status.action",
-            commandId: CommandId.make(action),
-            projectId: project,
-            coordinatorThreadId: coordinator,
-            statusId: "release",
-            version: NOW,
-            action,
-            taskId: TaskId.make("task"),
-            createdAt: LATER,
-          }),
-          (event) => (event as { payload: { status: ProjectStatus } }).payload.status,
-        );
-      const back = yield* move("next-deploy");
+      const back = yield* move(line(), "next-deploy");
       expect(back).toMatchObject(restored);
       expect(back).not.toHaveProperty("removedDeploy");
-      const kept = yield* move("everything-else");
+      const kept = yield* move(line(), "everything-else");
       expect(kept).toMatchObject({ nextDeploy: false, removedDeploy });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  const save = (row: ProjectStatus, change: Record<string, unknown>) =>
+    Effect.sync(() => upsert(change, [row]) as ProjectStatus);
+  const out = {
+    user: (row: ProjectStatus) => move(row, "everything-else"),
+    coordinator: (row: ProjectStatus) => save(row, { nextDeploy: false }),
+  };
+  const back = {
+    user: (row: ProjectStatus) => move(row, "next-deploy"),
+    coordinator: (row: ProjectStatus) => save(row, { nextDeploy: true }),
+  };
+  for (const leaving of ["user", "coordinator"] as const)
+    for (const returning of ["user", "coordinator"] as const)
+      it.effect(`survives the ${leaving} moving it out and the ${returning} moving it back`, () =>
+        Effect.gen(function* () {
+          const { removedDeploy: _none, ...bare } = line();
+          const moved = yield* out[leaving]({ ...bare, ...restored });
+          expect(moved).toMatchObject({ nextDeploy: false, removedDeploy });
+          for (const key of ["deployVersion", "deployVersionExplicit"])
+            expect(moved).not.toHaveProperty(key);
+          const edited = yield* save(moved, { summary: "Nearly done" });
+          const returned = yield* back[returning](edited);
+          expect(returned).toMatchObject({ ...restored, summary: "Nearly done" });
+          expect(returned).not.toHaveProperty("removedDeploy");
+          // A version an older server filled in was never a choice worth keeping.
+          const filled = yield* out[leaving]({ ...bare, nextDeploy: true, deployVersion: "1.2.3" });
+          expect(filled).not.toHaveProperty("removedDeploy");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      );
 });

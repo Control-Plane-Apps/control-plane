@@ -217,7 +217,7 @@ export const ProjectStatus = Schema.Struct({
   deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   /** The coordinator chose `deployVersion`, so late work never moves it. */
   deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
-  /** The target the app removed when it moved this line out of Next deploy. Moving it back restores it. */
+  /** The release this line had when it left Next deploy. Moving it back restores an explicit one. */
   removedDeploy: Schema.optionalKey(
     Schema.Struct({
       version: TrimmedNonEmptyString,
