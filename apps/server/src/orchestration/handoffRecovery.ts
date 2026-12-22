@@ -313,12 +313,17 @@ export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): 
   const blocked = singleAssignment
     ? active.find((row) => row.held || row.state === "blocked" || row.reason)
     : undefined;
-  // A manager's aggregate can still be running after its own turn ends.
-  // An exact assignment never inherits activity from a different workstream.
+  // A blocked manager can have an independently running child. Only an
+  // aggregate may reflect that activity, and a hold still takes precedence.
+  const aggregateManager =
+    !exact.length && blocked && !active.some((row) => row.held) ? blocked.target : undefined;
   if (
-    !blocked &&
     candidates.some(
       (row) =>
+        (!blocked ||
+          (row.manager === aggregateManager &&
+            row.target !== aggregateManager &&
+            row.assignment !== blocked.assignment)) &&
         !row.held &&
         !row.reason &&
         row.state !== "verified" &&

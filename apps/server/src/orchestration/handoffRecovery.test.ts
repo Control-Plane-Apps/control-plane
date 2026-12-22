@@ -209,3 +209,45 @@ it("keeps exact workstream holds and blockers ahead of sibling activity", () => 
     "in-progress",
   );
 });
+
+it("shows a running child on the aggregate while keeping its manager's own assignment blocked", () => {
+  const parent = {
+    ...row,
+    manager: row.coordinator,
+    state: "blocked" as const,
+    reason: "Waiting for review",
+    completed: 1,
+  };
+  const child = { ...row, target: ThreadId.make("child"), assignment: "tests", running: true };
+  const aggregate: ProjectStatus = {
+    ...status,
+    id: "aggregate",
+    kind: "queued",
+    detail: "Checking the build.",
+  };
+  const hold: ProjectStatus = {
+    ...aggregate,
+    kind: "waiting",
+    signal: "hold",
+    waitingOn: "Approval",
+  };
+  for (const rows of [
+    [parent, child],
+    [child, parent],
+  ]) {
+    expect(handoffStatus(status, rows)).toMatchObject({
+      kind: "waiting",
+      waitingOn: parent.reason,
+    });
+    expect(handoffStatus(aggregate, rows)).toMatchObject({
+      kind: "in-progress",
+      detail: aggregate.detail,
+    });
+    expect(handoffStatus(hold, rows)).toBe(hold);
+  }
+  expect(handoffStatus(aggregate, [{ ...parent, held: 1 }, child]).kind).toBe("waiting");
+  expect(handoffStatus(aggregate, [parent, { ...child, held: 1 }]).kind).toBe("waiting");
+  expect(handoffStatus(aggregate, [parent, { ...child, running: false, completed: 1 }]).kind).toBe(
+    "waiting",
+  );
+});
