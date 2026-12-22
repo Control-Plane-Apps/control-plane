@@ -2446,6 +2446,46 @@ describe("RemoteAgentBridge routing", () => {
       }),
     );
 
+  for (const working of [false, true])
+    it.effect(`hands over a result whose manager was archived on its machine (${working})`, () =>
+      Effect.gen(function* () {
+        // An archived thread is missing from the machine's shell snapshot.
+        const h = harness({ replayPush: true });
+        yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const bridge = yield* RemoteAgentBridge;
+            const engine = yield* OrchestrationEngineService;
+            const manager = makeRecord({
+              threadId: "linked-manager",
+              manager: true,
+              ...(working ? { inFlight: request({ noResult: true }) } : {}),
+            });
+            yield* store.put(manager);
+            yield* queueManagerResult(store, engine, manager, {
+              pushId: "cp-push:child:request",
+              replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+              sender: { id: "child", title: "Helper" },
+              text: "Ready for review.",
+              createdAt: TEST_NOW,
+            });
+            for (let poll = 0; poll < 3; poll++) yield* bridge.pollOnce;
+            const saved = Option.getOrThrow(yield* store.get(manager.threadId));
+            expect(saved).toMatchObject({ state: "lost", queuedSends: [] });
+            expect(h.pushes()).toMatchObject([
+              {
+                threadId: COORDINATOR,
+                message: {
+                  text: expect.stringMatching(/^Ready for review\.[^]*linked-manager/),
+                  source: { threadId: "child" },
+                },
+              },
+            ]);
+          }),
+        );
+      }),
+    );
+
   it.effect("drops a queued answer from a manager the worker no longer has", () =>
     Effect.gen(function* () {
       const h = harness();

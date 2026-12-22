@@ -302,9 +302,9 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   a request after the latest turn start, so each server derives `sessionStop` from its own events,
   including those a Project move restored, and reports it on the thread shell. A session that is
   down without it is unknown (servers before 0.0.142). Never treat it as asleep. A new message
-  wakes an agent that is asleep, crashed or settled, but one queued before a crash or a settle
-  never does. That message goes ahead of any result waiting there. Sends to a stopped agent
-  are refused. Results for a stopped or settled manager go to the coordinator once and never return
+  wakes an agent that is asleep, crashed or settled. One queued before a crash starts by itself,
+  but one queued before a settle never does. The new message goes ahead of any result waiting there. Sends to a stopped agent
+  are refused. Results for a stopped, settled or archived manager go to the coordinator once and never return
   to it, even after it is resumed. A result waits only while its manager is busy, awaits the user,
   or is down for an unknown reason. The handover is recorded before or with the coordinator's copy
   (`handover` on a queued send, or the result's own start receipt at home), so a restart or a resume

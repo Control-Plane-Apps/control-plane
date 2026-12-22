@@ -646,12 +646,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
-  // Results waiting in one thread. A Stop by an agent closes the queue, so one
-  // that landed while that Stop was under way is found by its append order.
+  // Results one thread never started when it was closed at `closedAt`. Closing
+  // ends the queue, so these are found by their append order. Anything from
+  // before the previous close was left there on purpose, or by an older server.
   const findWaitingResults = SqlSchema.findAll({
-    Request: Schema.Struct({ threadId: Schema.String, since: Schema.Number }),
+    Request: Schema.Struct({ threadId: Schema.String, closedAt: Schema.Number }),
     Result: AgentDeliveryRow,
-    execute: ({ threadId, since }) => sql`
+    execute: ({ threadId, closedAt }) => sql`
       SELECT m.thread_id AS "threadId", m.message_id AS "messageId", m.text,
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
@@ -665,7 +666,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
         AND (${pendingDelivery({ threadId })} OR (${notStarted} AND (
           SELECT result_sequence FROM orchestration_command_receipts
-          WHERE command_id = m.message_id) > ${since}))
+          WHERE command_id = m.message_id) > COALESCE((
+            SELECT MAX(sequence) FROM orchestration_events
+            WHERE aggregate_kind = 'thread' AND stream_id = ${threadId} AND sequence < ${closedAt}
+              AND event_type IN ('thread.settled','thread.session-stop-requested','thread.turn-interrupt-requested')
+          ), 0)))
       ORDER BY m.rowid
     `,
   });
@@ -738,12 +743,12 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       ),
     );
 
-  /** Results `threadId` has not started, counting any appended after `since` despite a Stop. */
+  /** Results `threadId` had not started when the event `closedAt` closed it. */
   const listWaitingResults = (
     threadId: ThreadId,
-    since: number,
+    closedAt: number,
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
-    findWaitingResults({ threadId, since }).pipe(
+    findWaitingResults({ threadId, closedAt }).pipe(
       Effect.mapError(toRepositoryError("listWaitingResults")),
     );
 

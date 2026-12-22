@@ -1286,6 +1286,25 @@ export const make = Effect.gen(function* () {
       }
     });
 
+  /** Results a manager had not read when it was closed go to the coordinator. */
+  const handOverClosed = Effect.fn("AgentCompletionReactor.handOverClosed")(function* (
+    threadId: ThreadId,
+    closedAt: number,
+    reason: "stopped" | "settled",
+  ) {
+    const thread = yield* getThread(threadId);
+    if (!thread) return;
+    const project = Option.getOrNull(yield* projects.getById({ projectId: thread.projectId }));
+    const assistant = project?.assistant;
+    if (!assistant || assistant.archivedAt != null || assistant.coordinatorThreadId === threadId)
+      return;
+    const coordinator = yield* getThread(assistant.coordinatorThreadId);
+    if (!coordinator || coordinator.deletedAt !== null || coordinator.archivedAt !== null) return;
+    const results = yield* queries.listWaitingResults(threadId, closedAt);
+    yield* handOverResults(engine, assistant, results, reason);
+    if (results.length) yield* enqueue(thread.projectId);
+  });
+
   /** The events that can make a result owed or a thread idle for delivery. */
   const processEvent = (event: OrchestrationEvent) => {
     if (event.metadata.historyImport === true) return Effect.void;
@@ -1307,6 +1326,16 @@ export const make = Effect.gen(function* () {
         return event.payload.activity.kind === "provider.turn.start.failed"
           ? enqueueThreadProject(event.payload.threadId, true)
           : Effect.void;
+      case "thread.settled":
+      case "thread.archived":
+        return handOverClosed(event.payload.threadId, event.sequence, "settled");
+      case "thread.session-stop-requested":
+      case "thread.turn-interrupt-requested":
+        // Settling and moving an agent also stop its session. Neither is a Stop.
+        return event.commandId?.startsWith("session-stop-for-settle:") ||
+          event.commandId?.startsWith("cp-handoff-stop:")
+          ? Effect.void
+          : handOverClosed(event.payload.threadId, event.sequence, "stopped");
       case "thread.unarchived":
         return enqueueThreadProject(event.payload.threadId, true);
       // Unarchive, Set as coordinator, and Move to Tasks (a null marker).

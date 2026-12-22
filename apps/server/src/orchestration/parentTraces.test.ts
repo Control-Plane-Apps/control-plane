@@ -2363,10 +2363,10 @@ it.effect("finds a result that lands while an agent is being stopped, and no old
       });
     yield* land("closed by an earlier Stop");
     yield* stop("earlier");
-    const since = yield* engine.latestSequence;
     yield* land("landed meanwhile");
     yield* stop("this one");
-    const waiting = yield* queries.listWaitingResults(f.manager, since);
+    const stopped = yield* engine.latestSequence;
+    const waiting = yield* queries.listWaitingResults(f.manager, stopped);
     assert.deepEqual(
       waiting.map((result) => result.text),
       ["landed meanwhile"],
@@ -2375,13 +2375,84 @@ it.effect("finds a result that lands while an agent is being stopped, and no old
     yield* handOverResults(engine, assistant, waiting);
     // The claim commits with the append, so a second attempt changes nothing.
     yield* handOverResults(engine, assistant, waiting);
-    assert.isEmpty(yield* queries.listWaitingResults(f.manager, since));
+    assert.isEmpty(yield* queries.listWaitingResults(f.manager, stopped));
     const reports = (yield* f.userMessages(COORDINATOR)).filter((m) =>
       m.text.includes("landed meanwhile"),
     );
     assert.lengthOf(reports, 1);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
+
+for (const [close, waits] of [
+  // A busy manager, or one with an open approval, cannot be settled.
+  ["settle", "capacity"],
+  ["archive", "capacity"],
+  ["archive", "busy"],
+  ["archive", "approval"],
+] as const)
+  it.effect(`a result waiting in a home manager survives a user's ${close} (${waits})`, () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.parent("parent");
+      yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+      yield* f.startTurn(f.worker, original, {
+        kind: "agent",
+        threadId: f.manager,
+        replyTo: f.manager,
+        replyPath: [COORDINATOR, f.manager],
+      });
+      if (waits !== "capacity") {
+        yield* f.startTurn(f.manager, MessageId.make("own-work"));
+        yield* f.beginTurn(f.manager, TurnId.make("busy"));
+      }
+      if (waits === "approval")
+        yield* f.appendActivity(f.manager, "approval.requested", {
+          requestId: "approval-1",
+          requestKind: "command",
+        });
+      const engine = yield* OrchestrationEngineService;
+      const full = OrchestrationEngineService.of({
+        ...engine,
+        dispatch: (command, options) =>
+          waits === "capacity" && command.type === "thread.turn.start"
+            ? Effect.fail(new AgentCapacityDeferred({ detail: "This machine is full." }))
+            : engine.dispatch(command, options),
+      });
+      const reports = f
+        .userMessages(COORDINATOR)
+        .pipe(Effect.map((all) => all.filter((m) => m.text.includes("Finished"))));
+      yield* f
+        .withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.finishTurn(f.worker, partial, "Finished");
+            yield* drain;
+            assert.isEmpty(yield* reports);
+            yield* f.dispatch({
+              type: close === "settle" ? "thread.settle" : "thread.archive",
+              commandId: CommandId.make("close"),
+              threadId: f.manager,
+            });
+            yield* drain;
+          }),
+        )
+        .pipe(Effect.provideService(OrchestrationEngineService, full));
+      const [report, ...others] = yield* reports;
+      assert.isEmpty(others);
+      assert.match(report!.text, /Handoff blocked\. Manager .* was settled or archived/);
+      // Reopening it brings nothing back, and a restart repeats nothing.
+      if (close === "archive")
+        yield* f.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("reopen"),
+          threadId: f.manager,
+        });
+      if (waits !== "capacity") yield* f.endTurn(f.manager, TurnId.make("busy"), "Done");
+      const pending = (yield* f.pending(f.manager)).length;
+      yield* f.drain;
+      assert.lengthOf(yield* f.pending(f.manager), pending);
+      assert.lengthOf(yield* reports, 1);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
 
 it.effect("a waiting result never blocks a new message to a settled local manager", () =>
   Effect.gen(function* () {

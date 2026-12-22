@@ -13,7 +13,7 @@ import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts
 
 /** Ends a result that its manager never read. */
 export const blockedHandoff = (manager: string, reason: "stopped" | "settled") =>
-  `Handoff blocked. Manager ${manager} ${reason === "stopped" ? "was stopped" : "settled"} before receiving this result. Do not direct the worker yourself.`;
+  `Handoff blocked. Manager ${manager} ${reason === "stopped" ? "was stopped" : "was settled or archived"} before receiving this result. Do not direct the worker yourself.`;
 
 /**
  * Sends results waiting in a closed manager's thread to the coordinator. Each

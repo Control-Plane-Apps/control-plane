@@ -885,7 +885,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       state: "lost",
       endedAt: createdAt,
       inFlight: null,
-      queuedSends: [],
+      // The next poll passes results it never read to the coordinator.
+      queuedSends: current.queuedSends.filter((send) =>
+        send.messageId.startsWith(resultPrefix(current)),
+      ),
       lastPhase: "failed",
     }));
   });
@@ -939,9 +942,22 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     withRemoteAgentLock(
       record.threadId,
       Effect.gen(function* () {
-        const current = Option.getOrNull(yield* store.get(record.threadId));
+        yield* update(record, (latest) =>
+          latest.state === "lost"
+            ? {
+                ...latest,
+                queuedSends: latest.queuedSends.map((send) =>
+                  send.messageId.startsWith(resultPrefix(latest))
+                    ? { ...send, handover: send.handover ?? "settled" }
+                    : send,
+                ),
+              }
+            : latest,
+        );
+        const current = yield* handOverQueued(record.threadId);
         if (!current || current.state !== "lost") return;
         for (const send of current.queuedSends) {
+          if (send.handover) continue;
           const sender = Option.getOrNull(
             yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
           );
@@ -1095,17 +1111,18 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const shell = yield* machines.shell(current.machineId, { fresh: true });
         const peer = shell.threads.find((t) => t.id === current.threadId);
         if (
-          !peer ||
-          peer.projectId !== current.peerProjectId ||
-          peer.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
-          peer.archivedAt !== null ||
-          (peer.settledAt == null && sessionHalt(peer) !== "stopped") ||
-          isThreadBusy(peer)
+          // A thread archived on its machine is missing from the shell.
+          peer &&
+          (peer.projectId !== current.peerProjectId ||
+            peer.createdAt !== (current.peerCreatedAt ?? current.createdAt) ||
+            peer.archivedAt !== null ||
+            (peer.settledAt == null && sessionHalt(peer) !== "stopped") ||
+            isThreadBusy(peer))
         )
           return;
         const target = yield* handoverTarget(current);
         if (!target || target.id === sender.id) return;
-        const reason = peer.settledAt != null ? "settled" : "stopped";
+        const reason = !peer || peer.settledAt != null ? "settled" : "stopped";
         // Mark it first: from here on only the coordinator can receive it, even
         // if this server restarts or the manager is resumed before it arrives.
         yield* store.update(current.threadId, (latest) =>
@@ -1124,7 +1141,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             : latest,
         );
         const left = yield* handOverQueued(current.threadId);
-        if (reason === "settled" && left?.queuedSends.length === 0)
+        if (peer?.settledAt != null && left?.queuedSends.length === 0)
           yield* store.update(current.threadId, (latest) =>
             sameManager(current, latest) &&
             latest.state === "open" &&
@@ -1238,11 +1255,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         record = current;
       }
       if (record.manager && nextResult(record)) {
-        if (!thread) continue;
         // Its owner's newer message reopens it, and the result then follows.
-        const reopens = record.queuedSends.some((send) => send.wakes === thread.settledAt);
+        const reopens =
+          thread !== undefined &&
+          record.queuedSends.some((send) => send.wakes === thread.settledAt);
         const closed =
-          thread.settledAt !== null || (sessionHalt(thread) === "stopped" && !isThreadBusy(thread));
+          thread === undefined ||
+          thread.settledAt !== null ||
+          (sessionHalt(thread) === "stopped" && !isThreadBusy(thread));
         if (closed && !record.inFlight && !record.waitId && !reopens) {
           yield* reconcileClosedResult(record);
           continue;
