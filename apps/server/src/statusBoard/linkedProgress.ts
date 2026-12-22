@@ -38,6 +38,7 @@ import { creatorLookup, routeAgent, type AgentRoute } from "./agentRouting.ts";
 export const AGENT_NOTE_INTERVAL_MS = 20_000;
 /** Lets a burst of local events, and the plan step recorded beside them, settle into one read. */
 const COALESCE = Duration.millis(250);
+const SINK_TIMEOUT = Duration.seconds(10);
 const MAX_AGENTS = 4_000;
 const MAX_SENT_TEXTS = 30;
 const MAX_CREATORS = 16;
@@ -451,6 +452,8 @@ export const makeLinkedProgress = Effect.gen(function* () {
     });
     const send = (effect: Effect.Effect<void> | undefined) =>
       (effect ?? Effect.void).pipe(
+        // One stuck listener must not hold back everyone's later progress.
+        Effect.timeout(SINK_TIMEOUT),
         Effect.catchCause((cause) =>
           Effect.logWarning("Status progress was not delivered", { cause: String(cause) }),
         ),

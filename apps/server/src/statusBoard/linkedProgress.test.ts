@@ -482,6 +482,28 @@ describe("linked agent progress", () => {
     ),
   );
 
+  it.effect("gives up on a stuck sink and carries on", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, sent }) =>
+        Effect.gen(function* () {
+          const sinks = yield* StatusProgressSinks;
+          const good = [...sinks];
+          sinks.clear();
+          sinks.add({ progress: () => Effect.never });
+          for (const sink of good) sinks.add(sink);
+          yield* poll("mini", running("remote-1"));
+          yield* Effect.forkChild(poll("mini", running("remote-1", "Still delivered fine.")), {
+            startImmediately: true,
+          });
+          yield* TestClock.adjust("9 seconds");
+          expect(sent).toHaveLength(0);
+          yield* TestClock.adjust("1 second");
+          expect(sent).toHaveLength(1);
+        }),
+    ),
+  );
+
   it.effect("survives a failing sink", () =>
     world(
       { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },

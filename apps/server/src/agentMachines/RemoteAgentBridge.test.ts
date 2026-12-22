@@ -4453,3 +4453,49 @@ it.effect("hands each successful poll to the Status board without changing the p
       ),
     );
 });
+
+for (const observer of ["fails", "never returns", "cannot read the snapshot"] as const) {
+  it.effect(`delivers a result on the same poll when the Status observer ${observer}`, () => {
+    const h = harness();
+    let calls = 0;
+    const sink = {
+      progress: () =>
+        Effect.suspend(() => {
+          calls++;
+          return observer === "never returns" ? Effect.never : Effect.die("observer broke");
+        }),
+    };
+    const createdAt = "1970-01-01T00:00:01.000Z";
+    return h
+      .run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          yield* seed(h, { createdAt }, { createdAt, hasPendingUserInput: true }, finishedMessages);
+          yield* bridge.start();
+          // The agent waits first, so the observer is busy with that when the result comes.
+          yield* TestClock.adjust("1 second");
+          expect(calls).toBe(1);
+          expect(h.pushes()).toHaveLength(0);
+          h.peer.threads.set(
+            "remote-1",
+            makePeerThread("remote-1", {
+              createdAt,
+              latestTurn: completedTurn(),
+              ...(observer === "cannot read the snapshot" ? { pullRequests: null as never } : {}),
+            }),
+          );
+          // No clock moves here: delivery may not wait for the observer at all.
+          yield* bridge.pollOnce;
+          expect(h.pushes().map((push) => push.commandId)).toEqual([
+            "cp-push:remote-1:cp-agent-message:coordinator:r1",
+          ]);
+          expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+          // Later polls keep working and deliver it once.
+          yield* TestClock.adjust("30 seconds");
+          expect(h.pushes()).toHaveLength(1);
+        }).pipe(Effect.scoped),
+      )
+      .pipe(Effect.provideService(StatusProgressSinks, new Set([sink])));
+  });
+}
