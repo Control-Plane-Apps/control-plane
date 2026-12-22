@@ -2539,6 +2539,57 @@ for (const from of ["coordinator", "manager"] as const)
       }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
     );
 
+for (const block of ["stop", "approval"] as const)
+  for (const usePeer of [false, true])
+    it.effect(
+      `a local manager hears why a ${block} just before the start blocked it (peer: ${usePeer})`,
+      () =>
+        Effect.gen(function* () {
+          const engine = yield* OrchestrationEngineService;
+          let land: Effect.Effect<void> = Effect.void;
+          const raced = OrchestrationEngineService.of({
+            ...engine,
+            dispatch: (command, options) =>
+              Effect.suspend(() => {
+                const first = command.type === "thread.turn.start" ? land : Effect.void;
+                if (command.type === "thread.turn.start") land = Effect.void;
+                return first.pipe(Effect.andThen(engine.dispatch(command, options)));
+              }),
+          });
+          const f = yield* makeFixture.pipe(
+            Effect.provideService(OrchestrationEngineService, raced),
+          );
+          yield* f.startTurn(f.worker, MessageId.make("earlier"));
+          yield* f.finishTurn(f.worker, TurnId.make("earlier"), "Done");
+          yield* f.parent("parent");
+          yield* f.beginTurn(f.manager, TurnId.make("assign"));
+          land = (
+            block === "approval"
+              ? f.appendActivity(f.worker, "approval.requested", {
+                  requestId: "approval-1",
+                  requestKind: "command",
+                })
+              : f.dispatch({
+                  type: "thread.session.stop",
+                  commandId: CommandId.make("late"),
+                  threadId: f.worker,
+                  createdAt: NOW,
+                })
+          ).pipe(Effect.orDie);
+          const before = (yield* f.userMessages(f.worker)).length;
+          const error = usePeer
+            ? yield* Effect.flip(f.peer(f.manager, f.worker, "Next"))
+            : yield* Effect.flip(f.send(f.manager, f.worker, "Next"));
+          assert.include(
+            String(error.message),
+            block === "approval"
+              ? '"Worker" awaits approval or user input. Ask the user to answer it, then send this again.'
+              : '"Worker" was stopped. Ask the user to open it and send it a message to restart it.',
+          );
+          assert.lengthOf(yield* f.userMessages(f.worker), before);
+        }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+    );
+
 for (const state of LOCAL_STATES)
   it.effect(`a finished worker's result reaches its local manager (${state})`, () =>
     Effect.gen(function* () {

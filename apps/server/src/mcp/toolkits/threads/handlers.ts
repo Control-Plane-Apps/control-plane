@@ -2138,16 +2138,17 @@ const make = Effect.gen(function* () {
 
   const toSendFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
-      // Its text is written for the sender: what holds the agent, and what to do.
-      Effect.catchIf(
-        (error): error is E & AgentCapacityDeferred => isDeferred(error),
-        (error) => Effect.fail(new ThreadSendFailedError({ cause: error, detail: error.detail })),
-      ),
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.interrupt
-          : Effect.fail(new ThreadSendFailedError({ cause })),
-      ),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+        const error = Cause.squash(cause);
+        return Effect.fail(
+          new ThreadSendFailedError({
+            cause,
+            // Its text is written for the sender: what holds the agent, and what to do.
+            ...(isDeferred(error) ? { detail: error.detail } : {}),
+          }),
+        );
+      }),
     );
 
   const denied = () =>
