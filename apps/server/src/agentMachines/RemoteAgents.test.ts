@@ -111,6 +111,7 @@ const harness = (
     afterDispatch?: () => Effect.Effect<void>;
     afterWorkspace?: () => void;
     afterShell?: (machineId: string) => void;
+    duringShell?: () => Effect.Effect<unknown>;
     coordinator?: () => ThreadId | undefined;
   },
   agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
@@ -147,6 +148,7 @@ const harness = (
             shell: (...args) =>
               peer.service.shell(...args).pipe(
                 Effect.tap(() => Effect.sync(() => options.afterShell?.(args[0]))),
+                Effect.tap(() => options.duringShell?.() ?? Effect.void),
                 Effect.map((shell) => ({
                   ...shell,
                   projects: shell.projects.map((project) => {
@@ -428,6 +430,66 @@ describe("remote revision delivery", () => {
       }),
     );
   });
+
+  for (const peerMessage of [true, false])
+    it.effect(
+      `refuses an answer when the worker is reassigned while its machine is read (peer: ${peerMessage})`,
+      () => {
+        let reassign: Effect.Effect<unknown> = Effect.void;
+        const { peer, run } = harness({ bare: true, duringShell: () => reassign });
+        peer.threads.set(child.threadId, { ...live, latestTurn: turn("newer") });
+        return run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            yield* store.put(child);
+            reassign = store
+              .update(child.threadId, (record) => ({ ...record, creatorThreadId: "replacement" }))
+              .pipe(Effect.orDie);
+            const { revisionOf: _turn, ...rest } = input;
+            const error = yield* Effect.flip(
+              remote.send(child, {
+                ...rest,
+                ...(peerMessage ? { peer: true } : {}),
+                text: assignmentAnswer("Use the corrected total"),
+              }),
+            );
+            expect(error.detail).toContain(peerMessage ? "another manager now" : "no longer open");
+            expect(peer.commands).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
+          }),
+        );
+      },
+    );
+
+  for (const state of ["settled", "open"] as const)
+    it.effect(`tells the owner how to wake a settled worker (home record: ${state})`, () => {
+      const { peer, run } = harness();
+      peer.threads.set(child.threadId, { ...live, settledAt: TEST_NOW });
+      return run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          yield* store.put({ ...child, state });
+          const { revisionOf: _turn, ...rest } = input;
+          for (const [sender, words] of [
+            [child.creatorThreadId, "Send it with cp_thread_send"],
+            ["someone-else", "Only its manager can wake it"],
+          ] as const) {
+            const error = yield* Effect.flip(
+              remote.send(child, {
+                ...rest,
+                peer: true,
+                sender: { id: sender, title: "Sender" },
+                replyTo: sender,
+              }),
+            );
+            expect(error.detail).toContain(words);
+          }
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    });
 
   for (const change of ["pinned", "promoted"] as const)
     it.effect(`refuses a directly managed worker ${change} after queueing before dispatch`, () => {

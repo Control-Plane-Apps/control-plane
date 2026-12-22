@@ -1392,9 +1392,10 @@ const make = Effect.gen(function* () {
     }
     // Both tools compete for the same guarded manager question receipt.
     const scope = peerScopeOf(sender, project);
-    const manager =
+    const answers =
       scope?.coordinatorId === sender.id &&
-      isActiveManager(record, sender.id) &&
+      record.creatorThreadId === sender.id &&
+      isOpenRemote(record) &&
       !sender.hasPendingApprovals &&
       !sender.hasPendingUserInput &&
       !sender.settledAt;
@@ -1411,13 +1412,13 @@ const make = Effect.gen(function* () {
       managedRequest: record,
       content: !!input.followUp && !isContinuation(input.message),
       explicit: !!input.followUp,
-      ...(manager ? { peer: target } : {}),
+      ...(answers ? { peer: target } : {}),
       intent:
         input.threadId === record.threadId && (input.followUp || input.message === resumeAssignment)
           ? "resume"
           : undefined,
     });
-    if (manager && reply.claim) {
+    if (answers && reply.claim) {
       const sent = yield* sendPeer(scope, target, input.message, false, reply);
       return { threadId: sent.threadId, threadTitle: sent.title, queued: sent.queued };
     }

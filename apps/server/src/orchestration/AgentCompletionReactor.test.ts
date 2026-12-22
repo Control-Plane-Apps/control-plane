@@ -4149,8 +4149,12 @@ describe("Causal agent replies", () => {
             assert.equal(latest.inFlight?.messageId, assignment);
             return;
           }
-          yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
-          const answer = f.peer(COORDINATOR, linked, "The annual plan");
+          // Either tool answers the question, under the same claim.
+          const answer = Effect.gen(function* () {
+            if (mode === "initial" || mode === "wrong-turn")
+              yield* f.send(COORDINATOR, linked, "The annual plan");
+            else yield* f.peer(COORDINATOR, linked, "The annual plan");
+          });
           if (refused || mode === "cached") {
             const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);
             assert.include(error.message, "Destination peer budget exhausted");
@@ -4165,7 +4169,10 @@ describe("Causal agent replies", () => {
           }
           if (recover) {
             const results = yield* Effect.all(
-              [answer, f.peer(COORDINATOR, linked, "The annual plan instead")].map(Effect.result),
+              [
+                Effect.result(answer),
+                Effect.result(f.peer(COORDINATOR, linked, "The annual plan instead")),
+              ],
               { concurrency: 2 },
             );
             assert.lengthOf(

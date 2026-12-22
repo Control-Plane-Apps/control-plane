@@ -2434,11 +2434,14 @@ const make = Effect.gen(function* () {
         (!stored || !samePlacement(stored, record) || !isActivePlacement(stored))
       )
         return yield* placementChanged();
+      const settledPeer = (peer: RemoteAgentRecord) =>
+        peer.creatorThreadId === input.sender.id
+          ? `"${peer.title}" is settled. Send it with cp_thread_send to wake it.`
+          : `"${peer.title}" is settled. Only its manager can wake it.`;
       const ownerAnswer = !input.revisionOf && input.text.startsWith(answerPrefix);
+      const otherManager = `"${record.title}" has another manager now. Ask the coordinator to send it.`;
       if (ownerAnswer && stored?.creatorThreadId !== input.sender.id)
-        return yield* refused(
-          `"${record.title}" has another manager now. Ask the coordinator to send it.`,
-        );
+        return yield* refused(otherManager);
       if (
         input.revisionOf &&
         (!stored ||
@@ -2471,7 +2474,9 @@ const make = Effect.gen(function* () {
         latest.stoppingAt ||
         (input.peer && latest.state !== "open")
       )
-        return yield* new RemoteAgentError({ detail: "This agent cannot receive messages." });
+        return yield* input.peer && latest?.state === "settled"
+          ? refused(settledPeer(latest))
+          : new RemoteAgentError({ detail: "This agent cannot receive messages." });
       if (latest.waitId) return yield* onHold(latest);
       const createdAt = yield* nowIso;
       const shell = yield* machines.shell(latest.machineId, { fresh: true }).pipe(
@@ -2665,12 +2670,7 @@ const make = Effect.gen(function* () {
       const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
       const limits = linkedPeerLimits(requested, shell);
       if (input.peer) {
-        if (view.settledAt != null)
-          return yield* refused(
-            latest.creatorThreadId === input.sender.id
-              ? `"${latest.title}" is settled. Send it with cp_thread_send to wake it.`
-              : `"${latest.title}" is settled. Only its manager can wake it.`,
-          );
+        if (view.settledAt != null) return yield* refused(settledPeer(latest));
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
         const receipt = { messageId, senderThreadId: input.sender.id, text: input.text };
         let decision: PeerBudgetDecision | undefined;
@@ -2678,6 +2678,7 @@ const make = Effect.gen(function* () {
           .update(record.threadId, (current) => {
             if (input.revisionOf && !currentRevision(current, latest)) return current;
             if (current.state !== "open" || current.stoppingAt || current.waitId) return current;
+            if (ownerAnswer && current.creatorThreadId !== input.sender.id) return current;
             const previous = current.peerReceipts ?? [];
             decision = decidePeerBudget({
               limits,
@@ -2716,6 +2717,8 @@ const make = Effect.gen(function* () {
             };
           })
           .pipe(Effect.mapError(storeFailed));
+        if (ownerAnswer && Option.isSome(saved) && saved.value.creatorThreadId !== input.sender.id)
+          return yield* refused(otherManager);
         if (!decision || Option.isNone(saved))
           return yield* new RemoteAgentError({ detail: "The peer cannot receive messages." });
         if (decision.kind === "duplicate") {
