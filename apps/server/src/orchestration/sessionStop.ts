@@ -14,38 +14,41 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
  * crashed or aborted its turn leaves no request either, so it reads as idle.
  * Null means the session is running, or nothing recorded proves a reason.
  *
- * A Project move stores each event inside `thread.history-restored`. Those are
- * read only past the latest event of the plain kind, so a moved thread costs
- * nothing extra once it has run a turn here.
+ * A Project move stores each event inside `thread.history-restored`. Only the
+ * latest one that starts or stops work counts, and only past the latest plain
+ * turn start. The GLOB skips the other events without parsing their JSON, since
+ * every snapshot reads this until the moved thread runs a turn here.
  */
 export const sessionStopReason = (sql: SqlClient.SqlClient, session: "sessions" | "s" | "ws") => {
   const alias = sql.literal(session);
   return sql`CASE WHEN ${alias}.thread_id IS NOT NULL THEN (
+    WITH plain AS MATERIALIZED (SELECT MAX(sequence) AS sequence FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${alias}.thread_id
+        AND event_type='thread.turn-start-requested'),
+    moved AS MATERIALIZED (SELECT event.sequence,
+        json_extract(event.payload_json,'$.event.type')='thread.turn-start-requested' AS started
+      FROM orchestration_events event
+      WHERE event.aggregate_kind='thread' AND event.stream_id=${alias}.thread_id
+        AND event.event_type='thread.history-restored'
+        AND event.sequence>COALESCE((SELECT sequence FROM plain),0)
+        AND event.payload_json GLOB '*-requested"*'
+        AND json_extract(event.payload_json,'$.event.type') IN ('thread.turn-start-requested',
+          'thread.session-stop-requested','thread.turn-interrupt-requested')
+        AND (json_extract(event.payload_json,'$.event.commandId') GLOB 'session-stop-for-settle:*'
+          OR json_extract(event.payload_json,'$.event.commandId') GLOB 'cp-handoff-stop:*') IS NOT 1
+      ORDER BY event.sequence DESC LIMIT 1)
     SELECT CASE
-      WHEN EXISTS (SELECT 1 FROM orchestration_events halt
-        WHERE halt.aggregate_kind='thread' AND halt.stream_id=${alias}.thread_id
-          AND halt.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
-          AND halt.sequence>COALESCE(started.sequence,0)
-          AND (halt.command_id GLOB 'session-stop-for-settle:*'
-            OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1)
+      WHEN (SELECT started FROM moved)=0
         OR EXISTS (SELECT 1 FROM orchestration_events halt
         WHERE halt.aggregate_kind='thread' AND halt.stream_id=${alias}.thread_id
-          AND halt.event_type='thread.history-restored'
-          AND halt.sequence>COALESCE(started.sequence,0)
-          AND json_extract(halt.payload_json,'$.event.type')
-            IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
-          AND (json_extract(halt.payload_json,'$.event.commandId') GLOB 'session-stop-for-settle:*'
-            OR json_extract(halt.payload_json,'$.event.commandId') GLOB 'cp-handoff-stop:*') IS NOT 1)
+          AND halt.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
+          AND halt.sequence>COALESCE((SELECT sequence FROM moved),(SELECT sequence FROM plain),0)
+          AND (halt.command_id GLOB 'session-stop-for-settle:*'
+            OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1)
         THEN 'requested'
-      WHEN ${alias}.status NOT IN ('starting','running') AND started.sequence IS NOT NULL THEN 'idle' END
-    FROM (SELECT COALESCE((SELECT moved.sequence FROM orchestration_events moved
-        WHERE moved.aggregate_kind='thread' AND moved.stream_id=${alias}.thread_id
-          AND moved.event_type='thread.history-restored' AND moved.sequence>COALESCE(plain.sequence,0)
-          AND json_extract(moved.payload_json,'$.event.type')='thread.turn-start-requested'
-        ORDER BY moved.sequence DESC LIMIT 1), plain.sequence) AS sequence
-      FROM (SELECT MAX(sequence) AS sequence FROM orchestration_events
-        WHERE aggregate_kind='thread' AND stream_id=${alias}.thread_id
-          AND event_type='thread.turn-start-requested') plain) started) END`;
+      WHEN ${alias}.status NOT IN ('starting','running')
+        AND COALESCE((SELECT started FROM moved),(SELECT sequence FROM plain)) IS NOT NULL
+        THEN 'idle' END) END`;
 };
 
 type SessionView = Pick<OrchestrationThreadShell, "session" | "sessionStop" | "latestTurn"> &
