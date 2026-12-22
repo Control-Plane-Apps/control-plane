@@ -1,4 +1,5 @@
 import { makePeerThread } from "./agentMachines/testFixtures.ts";
+import { UNTAGGED_LINK_SUBJECT } from "./agentMachines/linkToken.ts";
 import { AgentNotes, makeAgentNotes } from "./statusBoard/agentNotes.ts";
 import * as Legacy from "./reach/status139.fixture.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -527,6 +528,8 @@ const makeBrowserOtlpPayload = (spanName: string) =>
   });
 
 const buildAppUnderTest = (options?: {
+  /** Makes pairing links as this subject, such as the one a machine link gets. */
+  pairingSubject?: string;
   onPairingChangesSubscribed?: Effect.Effect<void>;
   config?: Partial<ServerConfig.ServerConfig["Service"]>;
   layers?: {
@@ -1218,6 +1221,15 @@ const buildAppUnderTest = (options?: {
           ...options?.layers?.cloudCliTokenManager,
         }),
       ),
+      Layer.updateService(EnvironmentAuth.EnvironmentAuth, (auth) => {
+        const subject = options?.pairingSubject;
+        if (!subject) return auth;
+        return {
+          ...auth,
+          issuePairingCredential: (input) =>
+            auth.createPairingLink({ ...(input?.scopes ? { scopes: input.scopes } : {}), subject }),
+        };
+      }),
       Layer.updateService(PairingGrantStore.PairingGrantStore, (grants) => {
         const subscribed = options?.onPairingChangesSubscribed;
         if (!subscribed) return grants;
@@ -6060,6 +6072,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     } as unknown as OrchestrationEvent);
     return Effect.gen(function* () {
       yield* buildAppUnderTest({
+        pairingSubject: UNTAGGED_LINK_SUBJECT,
         layers: {
           projectionSnapshotQuery: {
             getShellSnapshot: () =>
@@ -6072,11 +6085,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           },
         },
       });
-      const note = Effect.fnUntraced(function* (scope?: string) {
-        const token = yield* exchangeAccessToken(
-          defaultDesktopBootstrapToken,
-          scope ? { scope } : undefined,
-        );
+      const note = Effect.fnUntraced(function* (credential: string, scope?: string) {
+        const token = yield* exchangeAccessToken(credential, scope ? { scope } : undefined);
         const response = yield* HttpClient.get("/api/orchestration/shell", {
           headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
         });
@@ -6086,11 +6096,16 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(shell.threads.length, 1);
         return shell.threads[0]?.agentNote?.text;
       });
-      assert.equal(
-        yield* note("orchestration:read orchestration:operate"),
-        "The totals now add up.",
-      );
-      assert.equal(yield* note(), undefined);
+      const scope = "orchestration:read orchestration:operate";
+      const paired = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: yield* getAuthenticatedSessionCookieHeader() },
+        body: yield* HttpBody.json({ scopes: scope.split(" ") }),
+      });
+      const link = (yield* paired.json) as { readonly credential: string };
+      assert.equal(yield* note(link.credential, scope), "The totals now add up.");
+      // A client may hold the same scopes, and still is not a linked machine.
+      assert.equal(yield* note(defaultDesktopBootstrapToken, scope), undefined);
+      assert.equal(yield* note(defaultDesktopBootstrapToken), undefined);
     }).pipe(Effect.provideService(AgentNotes, notes), Effect.provide(NodeHttpServer.layerTest));
   });
 

@@ -196,14 +196,14 @@ export const make = Effect.gen(function* () {
     Effect.ignore,
   );
 
-  const self = Effect.gen(function* () {
-    const descriptor = yield* environment.getDescriptor;
-    return { environmentId: descriptor.environmentId as string, label: descriptor.label };
-  });
+  // The id and label never change while the server runs. The full descriptor also
+  // reads secrets and settings from disk, so calls must not rebuild it.
+  const descriptor = yield* environment.getDescriptor;
+  const me = { environmentId: descriptor.environmentId as string, label: descriptor.label };
+  const self = Effect.succeed(me);
 
   const call: ReachShape["call"] = (machine, op, input, caller, result, options) =>
     Effect.gen(function* () {
-      const me = yield* self;
       const requestId = (yield* crypto.randomUUIDv4.pipe(Effect.orDie)).replaceAll("-", "");
       noteSent(
         { requestId, op, inputHash: reachInputHash(input), receiver: machine.id },

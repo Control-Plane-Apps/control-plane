@@ -28,7 +28,10 @@ import { QuietThreadEngine } from "../../quietThreads/engine.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
-import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
+import {
+  OrchestrationProjectionSnapshotQueryLive,
+  quietTurnRows,
+} from "./ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -228,6 +231,40 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("looks up a page's quiet turns without scanning the thread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const thread = ThreadId.make("coordinator");
+    const now = "2026-12-22T00:00:00.000Z";
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<500)
+      SELECT ${thread}, 't'||n, 'm'||n, 'completed', ${now}, '[]' FROM history`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      SELECT pending_message_id, thread_id, 'user', '', 0, ${now}, ${now}, CASE turn_id
+        WHEN 't2' THEN NULL
+        WHEN 't3' THEN json_object('kind','agent','quietOrigin',json('true'),'scheduleId','s')
+        WHEN 't4' THEN json_object('kind','agent')
+        ELSE json_object('kind','agent','quietOrigin',json('true')) END
+      FROM projection_turns`;
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('steer',${thread},'t5','info','provider.user-steer.accepted','','{}',${now})`;
+    const read = quietTurnRows(sql, thread, ["t1", "t2", "t3", "t4", "t5", "missing"]);
+    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${read}`;
+    const steps = plan.map((row) => row.detail).join("\n");
+    assert.match(
+      steps,
+      /^SCAN page .*\nSEARCH t .*\(thread_id=\? AND turn_id=\?\)\nSEARCH m .*message_id=\?/,
+    );
+    assert.deepStrictEqual(
+      (yield* read).map((row) => ({ ...row })),
+      [
+        { turnId: "t1", direct: 0 },
+        { turnId: "t5", direct: 1 },
+      ],
+    );
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
 
 const projectionSnapshotLayer = it.layer(
   OrchestrationProjectionSnapshotQueryLive.pipe(

@@ -134,7 +134,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const sql = Option.getOrNull(yield* Effect.serviceOption(SqlClient.SqlClient));
   const environment = Option.getOrNull(yield* Effect.serviceOption(ServerEnvironment));
   const context = yield* makePlacedAgentContextLoader;
-  const progress = yield* makeLinkedProgress;
+  const progress = yield* makeLinkedProgress((id) =>
+    machines.shell(id).pipe(Effect.map((shell) => shell.threads)),
+  );
   // Coalesce wakes without blocking result collection on linked placement.
   const wakes = yield* Queue.sliding<void>(1);
   const wakeBacklog = Effect.asVoid(Queue.offer(wakes, undefined));

@@ -31,6 +31,7 @@ import {
   StatusProgressSinks,
   addStatusProgressSink,
   makeLinkedProgress,
+  type AgentPullRequestChange,
   type LinkedProgressShape,
   type RoutedAgentProgress,
   type RoutedPullRequestChange,
@@ -104,17 +105,27 @@ interface World {
   readonly sent: RoutedAgentProgress[];
   readonly pullRequests: RoutedPullRequestChange[];
   readonly local: Map<string, OrchestrationThreadShell>;
+  /** Project reads that fail before the next one works. */
+  readonly breakReads: (times: number) => void;
+  readonly requested: string[];
   readonly publish: (event: OrchestrationEvent) => void;
   readonly poll: (machine: string, ...threads: OrchestrationThreadShell[]) => Effect.Effect<void>;
 }
 
 const world = <A, E>(
-  options: { projects: OrchestrationProjectShell[]; records?: RemoteAgentRecord[] },
+  options: {
+    projects: OrchestrationProjectShell[];
+    records?: RemoteAgentRecord[];
+    local?: OrchestrationThreadShell[];
+    machines?: (machineId: string) => Effect.Effect<OrchestrationThreadShell[], string>;
+  },
   test: (w: World) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
     const events = yield* Queue.unbounded<OrchestrationEvent>();
-    const local = new Map<string, OrchestrationThreadShell>();
+    const local = new Map((options.local ?? []).map((t) => [t.id as string, t]));
+    const requested: string[] = [];
+    let broken = 0;
     const store = yield* makeMemoryRemoteAgentStore;
     for (const record of options.records ?? []) yield* store.put(record);
     const sent: RoutedAgentProgress[] = [];
@@ -124,12 +135,19 @@ const world = <A, E>(
         progress: (p) => Effect.sync(() => void sent.push(p)),
         pullRequest: (p) => Effect.sync(() => void pullRequests.push(p)),
       });
-      const progress = yield* makeLinkedProgress;
+      const progress = yield* makeLinkedProgress((id) =>
+        Effect.suspend(() => {
+          requested.push(id);
+          return options.machines?.(id) ?? Effect.fail("offline");
+        }),
+      );
       yield* test({
         progress,
         sent,
         pullRequests,
         local,
+        requested,
+        breakReads: (times) => void (broken = times),
         publish: (event) => Queue.offerUnsafe(events, event),
         poll: (machine, ...threads) =>
           Effect.sync(() => progress.observe(machine, threads)).pipe(
@@ -146,8 +164,11 @@ const world = <A, E>(
             subscribeDomainEvents: Effect.succeed(Stream.fromQueue(events)),
           }),
           Layer.mock(ProjectionSnapshotQuery)({
+            getProjectShells: () => Effect.succeed(options.projects),
             getProjectShellById: (id) =>
-              Effect.succeed(Option.fromNullishOr(options.projects.find((p) => p.id === id))),
+              broken-- > 0
+                ? Effect.die("database is locked")
+                : Effect.succeed(Option.fromNullishOr(options.projects.find((p) => p.id === id))),
             getThreadShellById: (id) => Effect.succeed(Option.fromNullishOr(local.get(id))),
           }),
         ),
@@ -362,7 +383,8 @@ describe("linked agent progress", () => {
       ({ poll, sent }) =>
         Effect.gen(function* () {
           yield* poll("mini", running("remote-1"));
-          const long = "The importer is done. See https://example.test/x " + "word ".repeat(200);
+          const long =
+            "The importer is done. See https://example.test/x now. " + "word ".repeat(200);
           yield* poll("mini", running("remote-1", long));
           expect(sent[0]!.text).toContain("The importer is done.");
           expect(sent[0]!.text).not.toContain("example");
@@ -419,11 +441,6 @@ describe("linked agent progress", () => {
       { projects: [project("project-1", [line("x", "manager")])] },
       ({ progress, sent, local }) =>
         Effect.gen(function* () {
-          const home = (id: string, creator: string) =>
-            running(id, undefined, {
-              projectId: ProjectId.make("project-1"),
-              createdByThreadId: ThreadId.make(creator),
-            });
           local.set("manager", home("manager", "coordinator"));
           local.set("worker", home("worker", "manager"));
           local.set("loose", home("loose", "coordinator"));
@@ -496,10 +513,13 @@ describe("linked agent progress", () => {
           yield* Effect.forkChild(poll("mini", running("remote-1", "Still delivered fine.")), {
             startImmediately: true,
           });
-          yield* TestClock.adjust("9 seconds");
-          expect(sent).toHaveLength(0);
           yield* TestClock.adjust("1 second");
           expect(sent).toHaveLength(1);
+          yield* TestClock.adjust("9 seconds");
+          // The stuck one had its time. News keeps going to the others at once.
+          const waiting = running("remote-1", undefined, { hasPendingUserInput: true });
+          yield* poll("mini", waiting);
+          expect(sent.map((p) => p.kind)).toEqual(["note", "waiting"]);
         }),
     ),
   );
@@ -517,6 +537,250 @@ describe("linked agent progress", () => {
           yield* poll("mini", running("remote-1"));
           yield* poll("mini", running("remote-1", "Still delivered fine."));
           expect(sent).toHaveLength(1);
+        }),
+    ),
+  );
+});
+
+const home = (id: string, creator: string, overrides: Partial<OrchestrationThreadShell> = {}) =>
+  running(id, undefined, {
+    projectId: ProjectId.make("project-1"),
+    createdByThreadId: ThreadId.make(creator),
+    ...overrides,
+  });
+const states = (changes: readonly AgentPullRequestChange[]) =>
+  changes.map((p) => [
+    p.threadId,
+    p.baseline,
+    p.previous?.snapshot?.state,
+    p.current.snapshot?.state,
+  ]);
+
+describe("the first look after a start", () => {
+  it.effect("reports a merge from while the home was down, linked and local, once", () =>
+    world(
+      {
+        projects: [
+          project("project-1", [
+            line("x", "settled-far", "settled-near", "live-far"),
+            { ...line("gone", "hidden"), dismissedAt: T0 } as never,
+          ]),
+        ],
+        records: [
+          makeRecord({ threadId: "settled-far", machineId: "tower", state: "settled" }),
+          makeRecord({ threadId: "loose", machineId: "laptop", state: "settled" }),
+          makeRecord({ threadId: "live-far", machineId: "mini" }),
+        ],
+        local: [
+          home("settled-near", "coordinator", {
+            settledAt: T0,
+            pullRequests: [pullRequest("merged")],
+          }),
+          home("hidden", "coordinator", { pullRequests: [pullRequest("merged")] }),
+        ],
+        machines: () =>
+          Effect.succeed([
+            running("settled-far", "Old news from before.", {
+              settledAt: T0,
+              pullRequests: [pullRequest("merged")],
+            }),
+          ]),
+      },
+      ({ progress, poll, pullRequests, requested, sent, local }) =>
+        Effect.gen(function* () {
+          yield* Effect.forkScoped(progress.run, { startImmediately: true });
+          // The look, then the machine's answer.
+          yield* TestClock.adjust("1 second");
+          yield* TestClock.adjust("1 second");
+          // No event and no poll was needed. Only the machine nothing else asks was asked.
+          expect(requested).toEqual(["tower"]);
+          expect(states(pullRequests)).toEqual([
+            ["settled-near", true, undefined, "merged"],
+            ["settled-far", true, undefined, "merged"],
+          ]);
+          yield* poll(
+            "mini",
+            running("live-far", "Old news from before.", { pullRequests: [pullRequest("merged")] }),
+          );
+          expect(states(pullRequests).slice(2)).toEqual([["live-far", true, undefined, "merged"]]);
+          // The same agent speaking later repeats nothing.
+          local.set("settled-near", { ...local.get("settled-near")!, settledAt: null });
+          progress.record(event("thread.pull-request-synced", { threadId: "settled-near" }));
+          yield* TestClock.adjust("10 minutes");
+          expect(pullRequests).toHaveLength(3);
+          expect(requested).toEqual(["tower"]);
+          expect(sent).toEqual([]);
+        }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("starts with the first listener and asks an offline machine again later", () => {
+    let online = false;
+    return world(
+      {
+        projects: [project("project-1", [line("x", "remote-1")])],
+        records: [makeRecord({ state: "settled" })],
+        machines: () =>
+          online
+            ? Effect.succeed([
+                running("remote-1", undefined, {
+                  settledAt: T0,
+                  pullRequests: [pullRequest("merged")],
+                }),
+              ])
+            : Effect.fail("offline"),
+      },
+      ({ progress, requested }) =>
+        Effect.gen(function* () {
+          (yield* StatusProgressSinks).clear();
+          yield* Effect.forkScoped(progress.run, { startImmediately: true });
+          yield* TestClock.adjust("1 minute");
+          expect(requested).toEqual([]);
+          const seen: RoutedPullRequestChange[] = [];
+          yield* addStatusProgressSink({
+            pullRequest: (p) => Effect.sync(() => void seen.push(p)),
+          });
+          yield* TestClock.adjust("1 second");
+          yield* TestClock.adjust("1 second");
+          expect(requested).toHaveLength(1);
+          online = true;
+          yield* TestClock.adjust("5 minutes");
+          yield* TestClock.adjust("1 second");
+          expect(requested).toHaveLength(2);
+          expect(states(seen)).toEqual([["remote-1", true, undefined, "merged"]]);
+        }).pipe(Effect.scoped),
+    );
+  });
+
+  it.effect("marks an agent that was already waiting", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, sent }) =>
+        Effect.gen(function* () {
+          const waiting = running("remote-1", "Old news here.", { hasPendingUserInput: true });
+          yield* poll("mini", waiting);
+          yield* poll("mini", waiting);
+          expect(sent.map((p) => [p.kind, p.baseline])).toEqual([["waiting", true]]);
+        }),
+    ),
+  );
+});
+
+describe("delivery", () => {
+  const board = {
+    projects: [project("project-1", [line("x", "remote-1")])],
+    records: [makeRecord()],
+  };
+  const waiting = (note?: string) => running("remote-1", note, { hasPendingUserInput: true });
+
+  it.effect("sends no note over a waiting agent", () =>
+    world(board, ({ poll, sent, progress }) =>
+      Effect.gen(function* () {
+        yield* poll("mini", running("remote-1"));
+        yield* poll("mini", waiting("The export is ready."));
+        yield* poll("mini", waiting("The import is ready."));
+        yield* TestClock.adjust("1 minute");
+        yield* progress.drain;
+        expect(sent.map((p) => p.kind)).toEqual(["waiting"]);
+      }),
+    ),
+  );
+
+  it.effect("tries again after a failed board read, unless the agent moved on", () =>
+    world(board, ({ poll, sent, progress, breakReads }) =>
+      Effect.gen(function* () {
+        yield* poll("mini", running("remote-1"));
+        breakReads(1);
+        yield* poll("mini", waiting());
+        expect(sent).toEqual([]);
+        yield* TestClock.adjust("20 seconds");
+        yield* progress.drain;
+        expect(sent.map((p) => p.kind)).toEqual(["waiting"]);
+
+        yield* poll("mini", running("remote-1"));
+        breakReads(1);
+        yield* poll("mini", waiting());
+        yield* poll("mini", withStatus(running("remote-1"), "ready"));
+        yield* TestClock.adjust("1 minute");
+        yield* progress.drain;
+        expect(sent.map((p) => p.kind)).toEqual(["waiting", "resumed"]);
+      }),
+    ),
+  );
+
+  it.effect("limits the whole batch, and tells of waiting before pull requests", () =>
+    world(board, ({ poll }) =>
+      Effect.gen(function* () {
+        const seen: string[] = [];
+        const sinks = yield* StatusProgressSinks;
+        sinks.clear();
+        sinks.add({
+          progress: (p) => Effect.sync(() => void seen.push(p.kind)),
+          pullRequest: (p) =>
+            Effect.sleep("4 seconds").pipe(
+              Effect.andThen(Effect.sync(() => void seen.push("#" + p.current.number))),
+            ),
+        });
+        const links = [1, 2, 3, 4, 5].map((number) => ({ ...pullRequest("open"), number }));
+        yield* poll("mini", running("remote-1"));
+        const drained = yield* Effect.forkChild(
+          poll(
+            "mini",
+            running("remote-1", undefined, { hasPendingUserInput: true, pullRequests: links }),
+          ),
+          { startImmediately: true },
+        );
+        yield* TestClock.adjust("10 seconds");
+        expect(drained.pollUnsafe()).toBeDefined();
+        expect(seen).toEqual(["waiting", "#1", "#2"]);
+      }),
+    ),
+  );
+
+  it.effect("a missed pull request change is folded into the next one", () =>
+    world(board, ({ poll, pullRequests, breakReads }) =>
+      Effect.gen(function* () {
+        const has = (state: "open" | "merged", syncedAt = T0) =>
+          running("remote-1", undefined, { pullRequests: [pullRequest(state, syncedAt)] });
+        yield* poll("mini", running("remote-1"));
+        breakReads(1);
+        yield* poll("mini", has("open"));
+        yield* TestClock.adjust("20 seconds");
+        yield* poll("mini", has("merged"));
+        expect(states(pullRequests)).toEqual([["remote-1", false, undefined, "merged"]]);
+      }),
+    ),
+  );
+
+  it.effect("keeps a machine from speaking for an agent that lives elsewhere", () =>
+    world(
+      {
+        projects: [project("project-1", [line("x", "manager", "rogue")])],
+        records: [
+          makeRecord({ threadId: "manager", machineId: "laptop", manager: true }),
+          makeRecord({ threadId: "rogue", machineId: "tower", manager: true }),
+        ],
+        local: [home("near", "coordinator")],
+      },
+      ({ poll, sent }) =>
+        Effect.gen(function* () {
+          const under = (id: string, creator: string, note?: string) =>
+            running(id, note, { createdByThreadId: ThreadId.make(creator) });
+          yield* poll("laptop", running("manager"), under("native", "manager"));
+          yield* poll("tower", running("rogue"));
+          yield* poll(
+            "tower",
+            running("rogue"),
+            under("native", "rogue", "This must stay out."),
+            under("near", "rogue", "This must stay out."),
+          );
+          expect(sent).toEqual([]);
+          yield* poll(
+            "laptop",
+            running("manager"),
+            under("native", "manager", "The totals now add up."),
+          );
+          expect(sent.map((p) => [p.threadId, p.machineId])).toEqual([["native", "laptop"]]);
         }),
     ),
   );
@@ -561,6 +825,18 @@ describe("the polled snapshot", () => {
     const decoded = Schema.decodeUnknownSync(older)(wire);
     expect(decoded.threads).toHaveLength(750);
     expect(decoded.threads[0]).not.toHaveProperty("agentNote");
+  });
+
+  it("drops a note it can't read and keeps the rest", () => {
+    const wire = JSON.parse(JSON.stringify(encodeSnapshot(snapshot(withAgentNotes(fleet, notes)))));
+    wire.threads[0].agentNote = { text: 5 };
+    wire.threads[1].agentNote = "words";
+    const { threads } = Schema.decodeUnknownSync(OrchestrationShellSnapshot)(wire);
+    expect(threads.slice(0, 3).map((thread) => thread.agentNote !== undefined)).toEqual([
+      false,
+      false,
+      true,
+    ]);
   });
 
   it("adds notes to running agents only and stays small", () => {
