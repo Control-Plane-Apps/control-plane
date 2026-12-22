@@ -1171,9 +1171,10 @@ export const OrchestrationThreadShell = Schema.Struct({
   titleState: Schema.optional(Schema.NullOr(ThreadTitleState)),
   session: Schema.NullOr(OrchestrationSession),
   /**
-   * Why a `stopped` session is stopped: put to sleep while idle, or a recorded
-   * Stop. Derived on read. Absent when it is not stopped, when nothing recorded
-   * proves the reason, or from servers before 0.0.142: never assume sleep.
+   * "requested" once a Stop is recorded after the latest turn start, even before
+   * the session shows it. "idle" when a `stopped` session was only put to sleep.
+   * Derived on read. Absent otherwise, when nothing recorded proves the reason,
+   * and from servers before 0.0.142: never assume sleep.
    */
   sessionStop: Schema.optional(Schema.Literals(["idle", "requested"])),
   latestUserMessageAt: Schema.NullOr(IsoDateTime),

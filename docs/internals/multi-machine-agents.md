@@ -300,7 +300,9 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
 - **Asleep or stopped.** Both leave the session `stopped`. Only a Stop records
   `thread.session-stop-requested`, so each server derives `sessionStop` from its own events and
   reports it on the thread shell. A stopped session without it is unknown (servers before
-  0.0.142): owner sends refuse and queued results wait. Never treat it as asleep.
+  0.0.142). Never treat it as asleep. Owner sends refuse, and results keep their text and wait
+  for the manager to be resumed. A settled manager's results go to the coordinator instead,
+  because settling ends the role and can happen automatically.
 - **Refused or uncertain.** A failure marked `turnRefused` (`unsent` over Reach) proves nothing
   was delivered and frees the sender's claim on the report. Any other failure keeps the claim.
 - **Registry** `remote-agents.json` in the state dir, atomic writes: machine id, peer thread and

@@ -678,9 +678,8 @@ export const make = Effect.gen(function* () {
       recipient.archivedAt === null &&
       recipient.projectId === project.id &&
       (requested === coordinatorId ||
-        // An automatic result never reopens a manager that was settled or stopped.
+        // Settling ends the management role, so the coordinator takes the result.
         (recipient.settledAt === null &&
-          !(yield* wasStopped(recipient.threadId)) &&
           canManageAgent(project, managedThread(recipient), {
             ...managedThread(agent),
             createdByThreadId: creator,
@@ -1049,8 +1048,19 @@ export const make = Effect.gen(function* () {
         createdAt,
       });
     }
+    // A result never restarts a manager that was stopped. It stays in the
+    // thread and starts once the owner's next message has run.
+    const holdResults =
+      project !== null &&
+      recipientId !== project.assistant.coordinatorThreadId &&
+      deliveries.some((delivery) => delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)) &&
+      (yield* wasStopped(recipientId));
     // The query orders both first attempts and retries by append order.
-    const pending = deliveries.filter((delivery) => !delivery.handled);
+    const pending = deliveries.filter(
+      (delivery) =>
+        !delivery.handled &&
+        !(holdResults && delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)),
+    );
     for (const [index, head] of pending.entries()) {
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {

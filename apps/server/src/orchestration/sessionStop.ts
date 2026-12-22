@@ -6,19 +6,20 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
  * The idle reaper stops a session without a request, while a Stop always
  * records `thread.session-stop-requested`. Settling also requests one, but
  * the settled state carries that meaning on its own. Retention keeps both the
- * latest turn start and every Stop, so this never depends on timing. Null
- * means the session is not stopped, or nothing recorded proves either reason.
+ * latest turn start and every Stop, so this never depends on timing. A Stop
+ * counts before the session shows it, so nothing starts in between. Null means
+ * the session is up, or nothing recorded proves either reason.
  */
 export const sessionStopReason = (sql: SqlClient.SqlClient, session: "sessions" | "s" | "ws") => {
   const alias = sql.literal(session);
-  return sql`CASE WHEN ${alias}.status='stopped' THEN (
+  return sql`CASE WHEN ${alias}.thread_id IS NOT NULL THEN (
     SELECT CASE
       WHEN EXISTS (SELECT 1 FROM orchestration_events halt
         WHERE halt.aggregate_kind='thread' AND halt.stream_id=${alias}.thread_id
           AND halt.event_type='thread.session-stop-requested'
           AND halt.sequence>COALESCE(started.sequence,0)
           AND (halt.command_id GLOB 'session-stop-for-settle:*') IS NOT 1) THEN 'requested'
-      WHEN started.sequence IS NOT NULL THEN 'idle' END
+      WHEN ${alias}.status='stopped' AND started.sequence IS NOT NULL THEN 'idle' END
     FROM (SELECT MAX(sequence) AS sequence FROM orchestration_events
       WHERE aggregate_kind='thread' AND stream_id=${alias}.thread_id
         AND event_type='thread.turn-start-requested') started) END`;
@@ -36,8 +37,8 @@ export const isResting = (thread: SessionView) =>
 
 /** Whether a session that is down was stopped, or cannot be told apart from one that sleeps. */
 export const sessionDown = (thread: SessionView): "stopped" | "unknown" | null => {
-  if (thread.session?.status !== "stopped" || thread.sessionStop === "idle") return null;
-  return thread.sessionStop === "requested" ? "stopped" : "unknown";
+  if (thread.sessionStop === "requested") return "stopped";
+  return thread.session?.status === "stopped" && thread.sessionStop !== "idle" ? "unknown" : null;
 };
 
 /**

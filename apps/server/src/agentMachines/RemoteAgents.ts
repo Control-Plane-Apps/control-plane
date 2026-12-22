@@ -2027,7 +2027,9 @@ const make = Effect.gen(function* () {
         return { stopped: true, archived: false };
       }
       const working = record.inFlight !== null && !record.inFlight.suppressed;
-      const dropped = record.queuedSends.length;
+      const isResult = (send: QueuedSend) =>
+        send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
+      const dropped = record.queuedSends.filter((send) => !isResult(send)).length;
       // Before the interrupt: the bridge must not push the cut-off request's result.
       yield* store
         .update(record.threadId, (current) => ({
@@ -2097,7 +2099,10 @@ const make = Effect.gen(function* () {
               : {}),
             stoppingAt: null,
             inFlight: null,
-            queuedSends: [],
+            // Stop cancels requests. A finished worker's result is receipted
+            // here only, so it waits for the manager to be resumed.
+            queuedSends: current.queuedSends.filter(isResult),
+            ...(current.manager ? { stopUnseen: true as const } : {}),
           }))
           .pipe(Effect.mapError(storeFailed));
       }

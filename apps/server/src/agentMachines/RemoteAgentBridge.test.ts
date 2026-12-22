@@ -2588,12 +2588,84 @@ describe("RemoteAgentBridge routing", () => {
     );
   }
 
+  for (const evidence of [{ sessionStop: "requested" }, {}] as const) {
+    it.effect(
+      `keeps a queued worker result through Stop until the owner resumes (${evidence.sessionStop ?? "0.0.141 peer"})`,
+      () =>
+        Effect.gen(function* () {
+          const h = harness();
+          yield* h.run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              const bridge = yield* RemoteAgentBridge;
+              const remote = yield* RemoteAgents;
+              const engine = yield* OrchestrationEngineService;
+              const manager = makeRecord({ threadId: "linked-manager", manager: true });
+              yield* store.put(manager);
+              yield* queueManagerResult(store, engine, manager, {
+                pushId: "cp-push:child:request",
+                replyPath: [ThreadId.make(manager.threadId), ThreadId.make("child")],
+                sender: { id: "child", title: "Helper" },
+                text: "Ready for review.",
+                createdAt: TEST_NOW,
+              });
+              yield* store.update(manager.threadId, (current) => ({
+                ...current,
+                queuedSends: [
+                  { messageId: "later", replyTo: COORDINATOR, queuedAt: TEST_NOW, text: "Next." },
+                  ...current.queuedSends,
+                ],
+              }));
+              const session = (status: "ready" | "stopped") => ({
+                threadId: ThreadId.make(manager.threadId),
+                status,
+                providerName: "codex",
+                runtimeMode: "approval-required" as const,
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: TEST_NOW,
+              });
+              const live = makePeerThread(manager.threadId, {
+                pinnedAt: TEST_NOW,
+                latestTurn: completedTurn(),
+                session: session("ready"),
+              });
+              h.peer.threads.set(manager.threadId, live);
+              const current = Option.getOrThrow(yield* store.get(manager.threadId));
+              yield* remote.stop(current, { archive: false });
+              const starts = () => h.peer.commands.filter((c) => c.type === "thread.turn.start");
+              const queue = store
+                .get(manager.threadId)
+                .pipe(Effect.map((saved) => Option.getOrThrow(saved).queuedSends));
+              // The acknowledged Stop is not visible on the session yet.
+              for (const status of ["ready", "stopped"] as const) {
+                h.peer.threads.set(manager.threadId, {
+                  ...live,
+                  session: session(status),
+                  ...evidence,
+                });
+                yield* bridge.pollOnce;
+                yield* bridge.pollOnce;
+                expect(starts()).toEqual([]);
+                expect(yield* queue).toMatchObject([{ text: "Ready for review." }]);
+              }
+              h.peer.threads.set(manager.threadId, live);
+              yield* bridge.pollOnce;
+              yield* bridge.pollOnce;
+              expect(starts()).toMatchObject([{ message: { text: "Ready for review." } }]);
+              expect(yield* queue).toEqual([]);
+            }),
+          );
+        }),
+    );
+  }
+
   for (const { scenario, sessionStop } of [
     { scenario: "asleep", sessionStop: "idle" },
     { scenario: "stopped by a user", sessionStop: "requested" },
     { scenario: "stopped on 0.0.141", sessionStop: undefined },
   ] as const) {
-    it.effect(`delivers a worker result to a linked manager that is ${scenario}`, () =>
+    it.effect(`never loses a worker result for a linked manager that is ${scenario}`, () =>
       Effect.gen(function* () {
         const h = harness();
         yield* h.run(
@@ -2639,23 +2711,24 @@ describe("RemoteAgentBridge routing", () => {
             }
             expect(starts).toEqual([]);
             expect(saved.inFlight).toBeNull();
-            // Without evidence the result waits instead of being lost.
-            expect(saved.queuedSends).toHaveLength(scenario === "stopped by a user" ? 0 : 1);
+            expect(saved.queuedSends).toMatchObject([{ text: "Ready for review." }]);
             const notices = h.appended.flatMap((c) =>
               c.type === "thread.activity.append" && c.activity.kind.startsWith("agent-send.")
                 ? [c.activity.kind]
                 : [],
             );
-            expect(new Set(notices)).toEqual(
-              new Set([sessionStop ? "agent-send.dropped" : "agent-send.waiting"]),
-            );
-            if (sessionStop) return;
+            expect(new Set(notices)).toEqual(new Set(["agent-send.waiting"]));
+            // Its owner resumes it, and the result follows once.
             h.peer.threads.set(manager.threadId, {
               ...live,
+              sessionStop: undefined,
               session: { ...session, status: "ready" },
             });
             yield* bridge.pollOnce;
-            expect(h.peer.commands.filter((c) => c.type === "thread.turn.start")).toHaveLength(1);
+            yield* bridge.pollOnce;
+            expect(h.peer.commands.filter((c) => c.type === "thread.turn.start")).toMatchObject([
+              { message: { text: "Ready for review." } },
+            ]);
           }),
         );
       }),
@@ -2868,7 +2941,9 @@ describe("RemoteAgentBridge routing", () => {
               yield* Schema.encodeEffect(codec)(persisted),
             );
             expect(restored.resultReceipts).toEqual([pushId]);
-            expect(restored.queuedSends).toEqual([]);
+            // Stop keeps the text for whoever resumes the manager.
+            const kept = action === "Stop" ? queued.queuedSends : [];
+            expect(restored.queuedSends).toEqual(kept);
             yield* store.put(restored);
             // Recreate the crash window where the manager has drained the queue
             // but the child still points to the completed assignment.
@@ -2879,7 +2954,7 @@ describe("RemoteAgentBridge routing", () => {
             expect(
               h.peer.commands.filter((command) => command.type === "thread.turn.start"),
             ).toHaveLength(action === "Stop" ? 0 : 1);
-            expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toEqual([]);
+            expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toEqual(kept);
             expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
             expect(h.pushes()).toEqual([]);
           }),
@@ -2947,7 +3022,10 @@ describe("RemoteAgentBridge routing", () => {
               "earlier",
               "cp-push:remote-1:cp-agent-message:coordinator:r1",
             ]);
-            expect(reconciled.queuedSends).toEqual([]);
+            // The result keeps its text until the owner resumes the manager.
+            expect(reconciled.queuedSends).toMatchObject([
+              { sender: { id: "remote-1" }, text: expect.stringContaining("finished") },
+            ]);
             expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
             expect(h.enqueued).toEqual([HOME_PROJECT]);
             expect(h.pushes()).toEqual([]);

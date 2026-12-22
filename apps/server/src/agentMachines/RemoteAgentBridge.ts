@@ -1287,7 +1287,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           if (!route) continue;
           const result = next.messageId.startsWith(resultPrefix(record));
           const halt = result ? sessionDown(thread) : null;
-          const stoppedResult = halt === "stopped";
+          if (result && record.stopUnseen) {
+            // The session can still read as ready just after a Stop.
+            if (!thread.sessionStop && thread.session?.status !== "stopped") continue;
+            yield* update(record, (current) => Struct.omit(current, ["stopUnseen"]));
+          }
           const manager = route.manager;
           // A held assignment still belongs to its linked creator. Wait for
           // temporary holds, but never let the coordinator skip that creator.
@@ -1300,8 +1304,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const permitted = manager
             ? manager.state === "open" && !manager.stoppingAt && next.replyTo === manager.threadId
             : route.target === next.replyTo && route.blockedManagerId === undefined;
-          // Never drop a result on a guess. Keep it until the reason is known.
-          if (halt === "unknown") {
+          // Keep the result and its text until the owner resumes the manager,
+          // or until its machine can say why the session is down.
+          if (halt) {
             const id = "cp-queued-result-waiting:" + next.messageId;
             const createdAt = yield* nowIso;
             yield* engine.dispatch({
@@ -1328,7 +1333,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           if (
             (result &&
               (record.manager !== true ||
-                stoppedResult ||
                 route.project.assistant?.scope === "global" ||
                 thread.settledAt !== null ||
                 thread.pinnedAt === null ||
@@ -1337,7 +1341,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               (next.replyTo !== record.creatorThreadId || !permitted))
           ) {
             // A stale pin or changed route cannot prove settlement.
-            if (result && !stoppedResult) continue;
+            if (result) continue;
             const id = "cp-queued-handoff-blocked:" + next.messageId;
             const createdAt = yield* nowIso;
             yield* engine.dispatch({
@@ -1348,13 +1352,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                 id: EventId.make(id),
                 tone: "error",
                 kind: "agent-send.dropped",
-                summary: stoppedResult
-                  ? "Result held back because the manager stopped"
-                  : "Queued request blocked because management changed",
+                summary: "Queued request blocked because management changed",
                 payload: {
-                  detail: stoppedResult
-                    ? "Review the child result before explicitly restarting the manager."
-                    : "Check the current owner before assigning this work again.",
+                  detail: "Check the current owner before assigning this work again.",
                   agentThreadId: record.threadId,
                   messageId: next.messageId,
                 },

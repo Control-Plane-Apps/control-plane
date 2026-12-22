@@ -2104,9 +2104,48 @@ for (const state of TARGET_STATES)
       // An automatic result never reopens a stopped or settled manager.
       assert.equal(wakes, state === "awake" || state === "asleep" ? 1 : 0);
       if (state === "awake" || state === "asleep") assert.lengthOf(results, 1);
-      if (state === "settled") assert.isNotNull(shell.settledAt);
+      if (state === "settled") {
+        assert.isNotNull(shell.settledAt);
+        const reports = yield* f.userMessages(COORDINATOR);
+        assert.lengthOf(
+          reports.filter((m) => m.text.includes("Finished")),
+          1,
+        );
+      }
+      if (state !== "stopped") return;
+      // The text waits in the manager's own thread until its owner resumes it.
+      assert.lengthOf(results, 1);
+      yield* f.startTurn(f.manager, MessageId.make("resume"));
+      yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+      yield* f.drain;
+      yield* f.drain;
+      assert.deepEqual(yield* f.pending(f.manager), [results[0]!.id]);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
+
+it.effect("a result does not start between a manager's Stop and its session going down", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.parent("parent");
+    yield* f.finishTurn(f.manager, TurnId.make("assign"), "Assigned");
+    yield* f.startTurn(f.worker, original, {
+      kind: "agent",
+      threadId: f.manager,
+      replyTo: f.manager,
+      replyPath: [COORDINATOR, f.manager],
+    });
+    yield* f.dispatch({
+      type: "thread.session.stop",
+      commandId: CommandId.make("user-stop"),
+      threadId: f.manager,
+      createdAt: NOW,
+    });
+    yield* f.finishTurn(f.worker, partial, "Finished");
+    yield* f.drain;
+    yield* f.drain;
+    assert.isEmpty(yield* f.pending(f.manager));
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
 
 it.effect("a queued instruction never reopens an agent settled after it was sent", () =>
   Effect.gen(function* () {
@@ -2312,6 +2351,7 @@ for (const manager of [true, false])
             // The refusal proved nothing was sent, so the same text may be sent once it clears.
             peer.threads.set(id, {
               ...live,
+              sessionStop: undefined,
               hasPendingApprovals: false,
               latestTurn: { ...live.latestTurn!, state: "completed", completedAt: TEST_NOW },
               session: { ...live.session!, status: "ready", activeTurnId: null },

@@ -202,6 +202,8 @@ export const RemoteAgentRecord = Schema.Struct({
   /** An acknowledged peer archive, distinct from settling an idle worker. */
   archiveConfirmed: Schema.optionalKey(Schema.Literal(true)),
   stoppingAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** An acknowledged Stop the manager's machine does not show yet. Results wait until it does. */
+  stopUnseen: Schema.optionalKey(Schema.Literal(true)),
   workspaceObservedFor: Schema.optionalKey(Schema.String),
   handoffContext: Schema.optionalKey(Schema.NullOr(Schema.String)),
   handoffHomeMachine: Schema.optionalKey(Schema.String),
