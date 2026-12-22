@@ -63,6 +63,7 @@ const server = (host: {
     const lookups: string[] = [];
     const proofs: string[] = [];
     let machineReads = 0;
+    let boardReads = 0;
     const store = yield* makeMemoryRemoteAgentStore;
     for (const record of host.records ?? []) yield* store.put(record);
     const scope = yield* Scope.make();
@@ -90,7 +91,13 @@ const server = (host: {
           return host.machines ?? [];
         }),
       }),
-      Effect.provideService(RemoteAgentStore, store),
+      Effect.provideService(RemoteAgentStore, {
+        ...store,
+        list: Effect.suspend(() => {
+          boardReads += 1;
+          return store.list;
+        }),
+      }),
       Effect.provideService(Scope.Scope, scope),
     );
     yield* reactor.start.pipe(
@@ -102,6 +109,8 @@ const server = (host: {
       lookups,
       proofs,
       machineReads: () => machineReads,
+      boardReads: () => boardReads,
+      drain: reactor.drain,
       check: reactor.check,
       later: TestClock.adjust("61 seconds").pipe(Effect.andThen(reactor.check)),
       stop: Scope.close(scope, Exit.void),
@@ -165,6 +174,37 @@ test(
     // Found, so the host is not asked again. This app's version says nothing about that repository.
     expect(run.lookups).toHaveLength(asked);
     expect(run.machineReads()).toBe(0);
+  }),
+);
+
+test(
+  "checks a board once for a burst of edits",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* shipLine({ nextDeploy: true, deployVersion: "9.4.0" });
+    const run = yield* server({ tags: ["9.4.0"], contains: [7] });
+    yield* TestClock.adjust("1 second");
+    yield* run.drain;
+    const before = run.boardReads();
+    for (let edit = 0; edit < 10; edit++) yield* shipLine({ summary: `Edit ${edit}` });
+    yield* shipLine(done);
+    expect(run.boardReads()).toBe(before);
+    yield* TestClock.adjust("1 second");
+    yield* run.drain;
+    expect(run.boardReads()).toBe(before + 1);
+    // The one check saw the last edit, and the next edit gets its own.
+    expect((yield* line()).closed?.as).toBe("shipped");
+    yield* setLine({
+      id: "other",
+      title: "Other",
+      summary: "Next",
+      nextDeploy: true,
+      statusKind: "in-progress",
+      deployVersion: "9.5.0",
+    });
+    yield* TestClock.adjust("1 second");
+    yield* run.drain;
+    expect(run.boardReads()).toBe(before + 2);
   }),
 );
 

@@ -60,6 +60,9 @@ import {
 /** How long a shipped line still learns where its release was installed. */
 const INSTALL_WATCH_MS = 2 * 24 * 60 * 60_000;
 
+/** Edits often come together. One check after the last of them is enough. */
+const SETTLE_MS = 250;
+
 /** The release the coordinator named. An older app may have left one nobody chose. */
 const namedRelease = (line: ProjectStatus) =>
   line.nextDeploy &&
@@ -366,8 +369,11 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  /** A check that has yet to begin reads whatever changes before it does. */
+  let waiting = false;
   const checks = yield* makeDrainableWorker(() =>
     Effect.gen(function* () {
+      waiting = false;
       for (const projectId of stale) {
         stale.delete(projectId);
         const project = yield* snapshots.getProjectShellById(ProjectId.make(projectId));
@@ -379,6 +385,17 @@ export const make = Effect.gen(function* () {
     }).pipe(quietly("release sweep")),
   );
 
+  const request = (settle: number) =>
+    Effect.suspend(() => {
+      if (waiting) return Effect.void;
+      waiting = true;
+      return Effect.sleep(settle).pipe(
+        Effect.andThen(checks.enqueue(undefined)),
+        Effect.forkChild,
+        Effect.asVoid,
+      );
+    });
+
   const processEvent = (event: OrchestrationEvent) => {
     switch (event.type) {
       case "project.status-updated": {
@@ -388,13 +405,13 @@ export const make = Effect.gen(function* () {
         if (status) board.set(statusId, status);
         else board.delete(statusId);
         return status?.nextDeploy && !event.commandId?.startsWith(FACT_PREFIX)
-          ? checks.enqueue(undefined)
+          ? request(SETTLE_MS)
           : Effect.void;
       }
       case "project.meta-updated":
         if (event.payload.assistant === undefined) return Effect.void;
         stale.add(event.payload.projectId);
-        return checks.enqueue(undefined);
+        return request(SETTLE_MS);
       case "project.deleted":
         boards.delete(event.payload.projectId);
         return Effect.void;
@@ -413,9 +430,7 @@ export const make = Effect.gen(function* () {
     for (const row of yield* projects.listAll())
       if (!row.deletedAt) boards.set(row.projectId, boardOf(row.assistant));
     yield* forkParked(Stream.runForEach(events, processEvent));
-    yield* forkParked(
-      checks.enqueue(undefined).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
-    );
+    yield* forkParked(request(0).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid));
   }).pipe(quietly("release start"));
 
   return {
