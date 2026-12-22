@@ -198,6 +198,9 @@ Markdown with a link in place of each chip. Older messages that were sent before
 show their context. Stashing a prompt keeps its chips and what they point to; restoring brings
 them back.
 
+On mobile, hold down on a message and choose **Select text** to copy just part of it. The text
+opens without Markdown symbols. Quotes and code blocks have their own copy button.
+
 On mobile, tap a chip to inspect its content. File references open the current file; attached
 files show the copy that was attached to the message.
 

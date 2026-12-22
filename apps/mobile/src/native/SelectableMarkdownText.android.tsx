@@ -7,6 +7,7 @@ import { useMemo } from "react";
 import { highlightCodeSnippet } from "../features/review/shikiReviewHighlighter";
 import { themeColorWithAlpha } from "../lib/mobileTheme";
 import { useUniwindTheme } from "../lib/useUniwindTheme";
+import { MarkdownWithQuoteCopy } from "./MarkdownQuotes";
 
 type MobileSelectableMarkdownTextProps = Omit<SelectableMarkdownTextProps, "highlightCode"> & {
   readonly pullRequestUrl?: string | null;
@@ -33,10 +34,18 @@ export function SelectableMarkdownText(props: MobileSelectableMarkdownTextProps)
     [props.textStyle, selectionColor, selectionHandleColor],
   );
   return (
-    <T3SelectableMarkdownText
-      {...props}
-      textStyle={textStyle}
-      highlightCode={highlightCodeSnippet}
+    <MarkdownWithQuoteCopy
+      markdown={props.markdown}
+      preserveSoftBreaks={props.preserveSoftBreaks}
+      tintColor={textStyle.mutedColor}
+      renderMarkdown={(part) => (
+        <T3SelectableMarkdownText
+          {...props}
+          markdown={part}
+          textStyle={textStyle}
+          highlightCode={highlightCodeSnippet}
+        />
+      )}
     />
   );
 }

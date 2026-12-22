@@ -2,7 +2,15 @@ import { useReplyTitle } from "./ComposerReplyBar";
 import type { ParsedQuoteReply, ParsedStatusReply } from "@cp/contracts";
 import * as Haptics from "expo-haptics";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
-import { ActionSheetIOS, Alert, Platform, Pressable, StyleSheet, View } from "react-native";
+import {
+  ActionSheetIOS,
+  Alert,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+  type AccessibilityActionEvent,
+} from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   interpolate,
@@ -47,32 +55,58 @@ export const QuoteReplyHighlightContext = createContext<{
   readonly token: number;
 } | null>(null);
 
-/** Long-press actions for a message: Reply, Copy. A native sheet, not a context menu, so
- *  it never competes with the selectable text's own long-press selection. */
-export function showMessageActions(input: {
+interface MessageActionHandlers {
   readonly onReply: (() => void) | null;
   readonly onCopy: (() => void) | null;
-}): void {
-  const actions = [
-    ...(input.onReply ? [{ title: "Reply", run: input.onReply }] : []),
-    ...(input.onCopy ? [{ title: "Copy", run: input.onCopy }] : []),
+  readonly onSelectText: (() => void) | null;
+}
+
+function messageActions(input: MessageActionHandlers) {
+  return [
+    ...(input.onReply ? [{ name: "reply", label: "Reply", run: input.onReply }] : []),
+    ...(input.onCopy ? [{ name: "copy", label: "Copy", run: input.onCopy }] : []),
+    ...(input.onSelectText
+      ? [{ name: "select-text", label: "Select text", run: input.onSelectText }]
+      : []),
   ];
+}
+
+/** The long-press menu's actions as screen reader actions, for the same pressable. */
+export function messageAccessibilityActions(input: MessageActionHandlers) {
+  const actions = messageActions(input);
+  return {
+    accessibilityActions: actions.map(({ name, label }) => ({ name, label })),
+    onAccessibilityAction: (event: AccessibilityActionEvent) =>
+      actions.find((action) => action.name === event.nativeEvent.actionName)?.run(),
+  };
+}
+
+/** Long-press actions for a message: Reply, Copy, Select text. A native sheet, not a context menu, so
+ *  it never competes with the selectable text's own long-press selection. */
+export function showMessageActions(input: MessageActionHandlers): void {
+  const actions = messageActions(input);
   if (actions.length === 0) return;
   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
   if (Platform.OS === "ios") {
     ActionSheetIOS.showActionSheetWithOptions(
       {
-        options: [...actions.map((action) => action.title), "Cancel"],
+        options: [...actions.map((action) => action.label), "Cancel"],
         cancelButtonIndex: actions.length,
       },
       (index) => actions[index]?.run(),
     );
     return;
   }
-  Alert.alert("Message", undefined, [
-    ...actions.map((action) => ({ text: action.title, onPress: action.run })),
-    { text: "Cancel", style: "cancel" as const },
-  ]);
+  // Android alerts show at most three buttons, so a full menu closes by tapping outside it.
+  Alert.alert(
+    "Message",
+    undefined,
+    [
+      ...actions.map((action) => ({ text: action.label, onPress: action.run })),
+      ...(actions.length < 3 ? [{ text: "Cancel", style: "cancel" as const }] : []),
+    ],
+    { cancelable: true },
+  );
 }
 
 function replyHaptic() {
