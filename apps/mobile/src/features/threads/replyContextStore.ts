@@ -25,6 +25,19 @@ export function setStatusReplyTag(key: string, tag: StatusReplyTag) {
   setReplyContext(key, { kind: "status", tag });
 }
 
+// A task or notification can open another line over an existing composer.
+export function setStatusAskIfEmpty(key: string, tag: StatusReplyTag) {
+  const draft = getComposerDraftSnapshot(key);
+  if (
+    draft.text.trim() ||
+    draft.attachments.length ||
+    draft.context?.records.length ||
+    readReplyContext(key)
+  )
+    return;
+  setStatusReplyTag(key, tag);
+}
+
 export function setQuoteReply(key: string, quote: QuoteReplyDraft) {
   if (isPulseReply(quote)) {
     clearReplyContext(key);

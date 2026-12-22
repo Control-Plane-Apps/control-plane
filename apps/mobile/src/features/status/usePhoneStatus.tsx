@@ -5,7 +5,7 @@ import {
 import { useEffect, useCallback, useMemo, useState } from "react";
 import { Keyboard } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
-import { setStatusReplyTag } from "../threads/replyContextStore";
+import { setStatusAskIfEmpty } from "../threads/replyContextStore";
 import { statusReplyTagFor } from "./projectStatus.logic";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
@@ -58,7 +58,7 @@ export function usePhoneStatus(
   const onChange = useCallback(
     (value: string) => {
       if (open && value.length) {
-        if (line) setStatusReplyTag(key, statusReplyTagFor(line.status, "ask"));
+        if (line) setStatusAskIfEmpty(key, statusReplyTagFor(line.status, "ask"));
         setSelected(null);
       }
       change(value);
