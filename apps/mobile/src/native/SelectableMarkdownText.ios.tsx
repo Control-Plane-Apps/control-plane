@@ -3,6 +3,7 @@ import {
   type SelectableMarkdownTextProps,
 } from "@cp/mobile-markdown-text/renderer";
 
+import { MarkdownWithQuoteCopy } from "./MarkdownQuotes";
 import { ThreadPullRequestMarkdown } from "./ThreadPullRequestMarkdown.ios";
 import { highlightCodeSnippet } from "../features/review/shikiReviewHighlighter";
 
@@ -25,7 +26,14 @@ export function hasNativeSelectableMarkdownText(): boolean {
 
 export function SelectableMarkdownText(props: MobileSelectableMarkdownTextProps) {
   const renderMarkdown = (markdown: string) => (
-    <T3SelectableMarkdownText {...props} markdown={markdown} highlightCode={highlightCodeSnippet} />
+    <MarkdownWithQuoteCopy
+      markdown={markdown}
+      preserveSoftBreaks={props.preserveSoftBreaks}
+      tintColor={props.textStyle.mutedColor}
+      renderMarkdown={(part) => (
+        <T3SelectableMarkdownText {...props} markdown={part} highlightCode={highlightCodeSnippet} />
+      )}
+    />
   );
   return props.pullRequestUrl !== undefined && props.onLinkPress ? (
     <ThreadPullRequestMarkdown

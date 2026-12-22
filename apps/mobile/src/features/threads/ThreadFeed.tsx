@@ -110,6 +110,7 @@ import {
   StyleSheet,
   Text as NativeText,
   type ColorValue,
+  type ViewStyle,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -156,6 +157,8 @@ import {
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
 import { CopyTextButton } from "../../components/CopyTextButton";
+import { markdownPlainText } from "../../lib/markdownPlainText";
+import { QuoteCopyFrame } from "../../native/MarkdownQuotes";
 import {
   AgentRepliedLabel,
   AssistantAttributionLabel,
@@ -238,6 +241,7 @@ import {
   type QuoteReplyFeedActions,
 } from "./QuoteReplyFeed";
 import { setQuoteReply } from "./replyContextStore";
+import { SelectMessageTextSheet, type SelectableMessage } from "./SelectMessageTextSheet";
 import { TaskAskChip } from "./TaskAskChip";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
@@ -1289,6 +1293,14 @@ function useMarkdownStyles(
             soft_break: () => <NativeText>{"\n"}</NativeText>,
           }
         : {}),
+      blockquote: ({ node, children }) => (
+        <QuoteCopyFrame
+          text={markdownPlainText(node, { preserveSoftBreaks })}
+          tintColor={inlineTextColor}
+        >
+          <View style={baseStyles.blockquote as ViewStyle}>{children}</View>
+        </QuoteCopyFrame>
+      ),
       code_block: ({ content = "", language }) => (
         <MarkdownCodeBlock
           backgroundColor={blockBackgroundColor}
@@ -1462,6 +1474,8 @@ function useMarkdownStyles(
   ]);
 }
 
+const SELECT_TEXT_ACCESSIBILITY_ACTION = { name: "select-text", label: "Select text" };
+
 function ThreadAgentMessageRow(props: {
   readonly label: string;
   readonly text: string;
@@ -1472,6 +1486,7 @@ function ThreadAgentMessageRow(props: {
     readonly onOpenThread: (threadId: ThreadId) => void;
   } | null;
   readonly onReply?: () => void;
+  readonly onSelectText: (message: SelectableMessage) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const body = props.text.trim();
@@ -1480,19 +1495,24 @@ function ThreadAgentMessageRow(props: {
     ? () => replied.onOpenThread(replied.presentation.linkThreadId)
     : undefined;
   const label = replied ? `${replied.presentation.displayName} replied` : props.label;
+  const selectableText = messageTextWithoutReplyHeaders(body);
+  const selectText =
+    selectableText.trim().length > 0
+      ? () => props.onSelectText({ role: "user", text: selectableText })
+      : null;
   return (
     <View className="mb-1 px-1">
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label}
         accessibilityState={{ expanded }}
-        accessibilityActions={
-          replied
-            ? [{ name: "open", label: `Open ${replied.presentation.displayName}` }]
-            : undefined
-        }
+        accessibilityActions={[
+          ...(replied ? [{ name: "open", label: `Open ${replied.presentation.displayName}` }] : []),
+          ...(selectText ? [SELECT_TEXT_ACCESSIBILITY_ACTION] : []),
+        ]}
         onAccessibilityAction={(event) => {
           if (event.nativeEvent.actionName === "open") openReplier?.();
+          if (event.nativeEvent.actionName === "select-text") selectText?.();
         }}
         onPress={() => {
           if (body.length > 0) setExpanded((value) => !value);
@@ -1506,6 +1526,7 @@ function ThreadAgentMessageRow(props: {
                 ? () =>
                     copyTextWithHaptic(body, { target: "thread-message", feedback: "selection" })
                 : null,
+            onSelectText: selectText,
           })
         }
         className="min-h-11 flex-row items-center gap-2"
@@ -1571,6 +1592,8 @@ function renderFeedEntry(
     readonly onCopyWorkRow: (rowId: string, value: string) => void;
     /** Starts a quote-reply to a message (swipe right or the long-press menu). */
     readonly onReplyToMessage: (messageId: string) => void;
+    /** Opens a message's text for selecting part of it (the long-press menu). */
+    readonly onSelectMessageText: (message: SelectableMessage) => void;
     readonly onToggleWorkGroup: (groupId: string, anchorKey: string) => void;
     readonly onToggleWorkRow: (rowId: string, anchorKey: string) => void;
     readonly onToggleTurnFold: (turnId: TurnId) => void;
@@ -1746,6 +1769,7 @@ function renderFeedEntry(
                 : null
             }
             onReply={replyToMessage}
+            onSelectText={props.onSelectMessageText}
           />
         </QuoteReplySwipeRow>
       );
@@ -1808,17 +1832,17 @@ function renderFeedEntry(
           attachment.uploadedAttachmentId ? [attachment.uploadedAttachmentId] : [],
         ),
       ]);
-      const hasVisibleText =
-        replaceComposerContextReferences(body, (reference) => {
-          const record = message.context?.records.find(
-            (candidate) => candidate.contextId === reference.contextId,
-          );
-          return record?.kind === "image" &&
-            "attachmentId" in record &&
-            imageIdsAbove.has(record.attachmentId)
-            ? ""
-            : reference.source;
-        }).trim().length > 0;
+      const visibleText = replaceComposerContextReferences(body, (reference) => {
+        const record = message.context?.records.find(
+          (candidate) => candidate.contextId === reference.contextId,
+        );
+        return record?.kind === "image" &&
+          "attachmentId" in record &&
+          imageIdsAbove.has(record.attachmentId)
+          ? ""
+          : reference.source;
+      });
+      const hasVisibleText = visibleText.trim().length > 0;
       const hasImages = imageAttachments.length > 0 || pendingImages.length > 0;
       // A message of only images is just its thumbnails, with no empty bubble under them.
       const showBubble =
@@ -1837,6 +1861,9 @@ function renderFeedEntry(
         }
         copyTextWithHaptic(copyText, { target: "thread-message", feedback: "selection" });
       };
+      const selectUserText = hasVisibleText
+        ? () => props.onSelectMessageText({ role: "user", text: visibleText })
+        : null;
       return (
         <QuoteReplySwipeRow messageId={message.id} iconColor={iconSubtleColor}>
           <View className="mb-[18px] items-end">
@@ -1897,12 +1924,19 @@ function renderFeedEntry(
             ) : null}
             {showBubble ? (
               <Pressable
-                accessibilityHint="Long press to reply or copy"
+                accessibilityHint="Long press to reply, copy or select text"
+                accessibilityActions={
+                  selectUserText ? [SELECT_TEXT_ACCESSIBILITY_ACTION] : undefined
+                }
+                onAccessibilityAction={(event) => {
+                  if (event.nativeEvent.actionName === "select-text") selectUserText?.();
+                }}
                 delayLongPress={350}
                 onLongPress={() =>
                   showMessageActions({
                     onReply: entry.pendingMessage && !entry.acknowledged ? null : replyToMessage,
                     onCopy: message.text.trim().length > 0 ? copyUserMessage : null,
+                    onSelectText: selectUserText,
                   })
                 }
                 className="min-w-0 gap-2 rounded-[22px] py-[10px]"
@@ -2003,6 +2037,8 @@ function renderFeedEntry(
       if (renderedText.trim().length === 0) return;
       copyTextWithHaptic(renderedText, { target: "thread-message", feedback: "selection" });
     };
+    const selectAssistantText = () =>
+      props.onSelectMessageText({ role: "assistant", text: renderedText });
     const markdownBody = (
       <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
         <AssistantMarkdownContent
@@ -2023,12 +2059,17 @@ function renderFeedEntry(
         >
           {renderedText.trim().length > 0 ? (
             <Pressable
-              accessibilityHint="Long press to reply or copy"
+              accessibilityHint="Long press to reply, copy or select text"
+              accessibilityActions={[SELECT_TEXT_ACCESSIBILITY_ACTION]}
+              onAccessibilityAction={(event) => {
+                if (event.nativeEvent.actionName === "select-text") selectAssistantText();
+              }}
               delayLongPress={350}
               onLongPress={() =>
                 showMessageActions({
                   onReply: message.streaming ? null : replyToMessage,
                   onCopy: copyAssistantMessage,
+                  onSelectText: selectAssistantText,
                 })
               }
             >
@@ -2361,6 +2402,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   } = interactionState;
   const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   const [expandedVideo, setExpandedVideo] = useState<VideoPreviewSource | null>(null);
+  const [selectingMessage, setSelectingMessage] = useState<SelectableMessage | null>(null);
   const fileShareSourceIdentifier = useId();
   const shareFileChip = useFileChipShare(
     props.environmentId,
@@ -2370,6 +2412,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   useEffect(() => {
     setExpandedVideo(null);
     setExpandedFile(null);
+    setSelectingMessage(null);
   }, [props.environmentId, props.threadId, props.contentPresentation.kind]);
   const horizontalPadding = 20;
   const contentHorizontalPadding = deriveCenteredContentHorizontalPadding({
@@ -3391,6 +3434,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             isWorking: props.activeWorkStartedAt !== null,
             onCopyWorkRow,
             onReplyToMessage,
+            onSelectMessageText: setSelectingMessage,
             onToggleWorkGroup,
             onToggleWorkRow,
             onToggleTurnFold,
@@ -3697,6 +3741,13 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               onRequestClose={() => setExpandedVideo(null)}
             />
             <FilePreviewModal source={expandedFile} onRequestClose={() => setExpandedFile(null)} />
+            {selectingMessage ? (
+              <SelectMessageTextSheet
+                message={selectingMessage}
+                textStyle={markdownStyles.assistant.nativeTextStyle}
+                onClose={() => setSelectingMessage(null)}
+              />
+            ) : null}
           </View>
         </PresentationSource>
       </QuoteReplyHighlightContext.Provider>
