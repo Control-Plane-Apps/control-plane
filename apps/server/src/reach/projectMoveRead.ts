@@ -1,3 +1,4 @@
+import { expandedPayloadBytes } from "../quietThreads/codec.ts";
 // @effect-diagnostics nodeBuiltinImport:off - incremental hashing keeps large projections out of memory.
 import * as NodeCrypto from "node:crypto";
 import type { ThreadId } from "@cp/contracts";
@@ -30,7 +31,7 @@ export const readMovePage = Effect.fnUntraced(function* (
   limit = 128,
 ) {
   const lengths = yield* sql<{ size: number }>`SELECT
-    octet_length(payload_json)+octet_length(metadata_json) AS size
+    ${sql.literal(expandedPayloadBytes)}+octet_length(metadata_json) AS size
     FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${threadId}
     AND sequence>${after} AND sequence<=${head} ORDER BY sequence LIMIT ${limit}`;
   let size = 0;

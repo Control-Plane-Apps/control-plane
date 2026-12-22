@@ -25,7 +25,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { compactQuietSnapshots } from "../quietThreads/compact.ts";
+import { expandQuietPayload } from "../quietThreads/codec.ts";
+import { compactQuietSnapshots, reclaimQuietPages } from "../quietThreads/compact.ts";
 import { QuietStore } from "../quietThreads/store.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import {
@@ -107,15 +108,28 @@ export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* 
     thread,
     "thread",
     (through, before) =>
-      sql<{ sequence: number; activity: string | null; answers: string | null }>`
-      SELECT sequence, json_extract(payload_json,'$.quietThread.activity') AS activity,
-        json_extract(payload_json,'$.quietThread.answerReceipts') AS answers
+      sql<{ sequence: number; payload: string | null }>`
+      SELECT sequence, CASE WHEN event_type='thread.history-restored'
+        THEN json_extract(payload_json,'$.event.payload') ELSE payload_json END AS payload
       FROM orchestration_events
-      WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
-        AND sequence > ${through} AND sequence < ${before}
+      WHERE aggregate_kind='thread' AND stream_id=${thread}
+        AND sequence > max(${through},(SELECT coalesce(max(sequence),0) FROM orchestration_events
+          WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.deleted'
+            AND substr(command_id,1,19)='cp-project-cleanup:')) AND sequence < ${before}
+        AND (event_type='thread.meta-updated' OR (event_type='thread.history-restored'
+          AND json_extract(payload_json,'$.event.type')='thread.meta-updated'))
       ORDER BY sequence DESC LIMIT ${pageSize}`,
     (rows) => {
-      for (const row of rows) {
+      for (const entry of rows) {
+        if (!entry.payload) continue;
+        const payload = expandQuietPayload(JSON.parse(entry.payload));
+        if (!payload || typeof payload !== "object" || !("quietThread" in payload)) continue;
+        const state = payload.quietThread;
+        if (!state || typeof state !== "object") continue;
+        const row = {
+          answers: "answerReceipts" in state ? JSON.stringify(state.answerReceipts) : null,
+          activity: "activity" in state ? JSON.stringify(state.activity) : null,
+        };
         if (row.answers && row.answers !== lastAnswers) {
           store.recoverAnswers(thread, row.answers);
           lastAnswers = row.answers;
@@ -261,6 +275,14 @@ export const layer = Layer.effect(
       const now = () => clock.currentTimeMillisUnsafe();
       const store = new QuietStore(db);
       const engine = new QuietThreadEngine(store, now);
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          const threads = yield* sql<{ thread_id: string }>`SELECT thread_id FROM projection_threads
+            WHERE quiet_thread_json IS NOT NULL`;
+          for (const row of threads) yield* compactQuietSnapshots(sql, row.thread_id);
+          yield* reclaimQuietPages(sql);
+        }).pipe(Effect.catchCause((cause) => Effect.logWarning("Quiet snapshot cleanup failed", cause))),
+      );
       const recovered = new Set<string>();
       const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
@@ -521,21 +543,10 @@ export const layer = Layer.effect(
               return;
             }
             const previous = current.quietThread;
-            if (!recovered.has(threadId)) {
-              if (!global) {
-                engine.seedEvidence(threadId, previous);
-                yield* recoverQuietEvidence(sql, store, threadId, p.id);
-              }
+            if (!global && !recovered.has(threadId)) {
+              engine.seedEvidence(threadId, previous);
+              yield* recoverQuietEvidence(sql, store, threadId, p.id);
               recovered.add(threadId);
-              if (previous) {
-                yield* Effect.forkScoped(
-                  compactQuietSnapshots(sql, threadId).pipe(
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning("Quiet snapshot cleanup failed", threadId, cause),
-                    ),
-                  ),
-                );
-              }
             }
             const pending = engine.reconcile(threadId, previous, global);
             const visible = new Set(previous?.items.map((item) => item.id));

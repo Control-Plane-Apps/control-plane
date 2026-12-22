@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { expandedPayloadBytes } from "../quietThreads/codec.ts";
 import { compactQuietSnapshots } from "../quietThreads/compact.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
 import * as NodeSqlite from "node:sqlite";
@@ -499,7 +500,7 @@ it.effect(
           commandId: CommandId.make("busy-" + activeCount),
           threadId: COORDINATOR,
           createdAt: NOW,
-          quietThread: { ...state, activeCount },
+          quietThread: { ...state, activeCount, activity: state.activity.map((item, i) => ({ ...item, id: String(activeCount+i) })) },
         });
       const first = yield* publish(0);
       for (let i = 1; i < 64; i++) yield* publish(i);
@@ -515,19 +516,37 @@ it.effect(
       const accepted = yield* read("read");
       expect(yield* read("second-device")).toEqual(accepted);
       expect(yield* read("second-device")).toEqual(accepted);
+      yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${PROJECT},'move')`;
+      expect((yield* Effect.flip(read("fenced")))._tag).toBe("OrchestrationProjectMoveFencedError");
+      yield* sql`DELETE FROM project_move_fences WHERE project_id=${PROJECT}`;
       const rows = yield* sql<{
+        expanded: number;
         bytes: number;
         count: number;
-      }>`SELECT sum(octet_length(payload_json)) bytes,count(*) count
+      }>`SELECT sum(${sql.literal(expandedPayloadBytes)}) expanded,sum(octet_length(payload_json)) bytes,count(*) count
       FROM orchestration_events WHERE sequence>=${first.sequence} AND stream_id=${COORDINATOR} AND event_type='thread.meta-updated'`;
       const { bytes, count } = rows[0]!;
       expect(count).toBe(65);
       expect(bytes).toBeLessThan(300_000);
+      expect(rows[0]!.expanded).toBeGreaterThan(15_000_000);
       const events = yield* Stream.runCollect(engine.readEvents(first.sequence - 1, 100));
       const snapshots = events.flatMap((e) =>
         e.type === "thread.meta-updated" && e.payload.quietThread ? [e.payload.quietThread] : [],
       );
-      expect(snapshots).toEqual([{ ...state, activeCount: 63, readRevision: 11 }]);
+      expect(snapshots).toHaveLength(65);
+      expect(snapshots[0]).toEqual({ ...state, activeCount: 0 });
+      expect(snapshots.at(-1)).toMatchObject({ activeCount: 63, readRevision: 11 });
+      const page = yield* Stream.runCollect(engine.readThreadEvents({
+        threadId: COORDINATOR, fromSequenceExclusive: first.sequence+29,
+        toSequenceInclusive: accepted.sequence, limit: 3,
+      }));
+      expect(page.map(event => event.type === "thread.meta-updated" && event.payload.quietThread?.activeCount)).toEqual([30,31,32]);
+      const db = new NodeSqlite.DatabaseSync(":memory:");
+      try {
+        yield* recoverQuietEvidence(sql, new QuietStore(db), COORDINATOR, PROJECT);
+        expect(db.prepare("SELECT count(*) n FROM quiet_activity").get()?.n).toBe(263);
+        expect(db.prepare("SELECT count(*) n FROM quiet_answers").get()?.n).toBe(1);
+      } finally { db.close(); }
       const projection = yield* sql<{
         state: string;
       }>`SELECT quiet_thread_json state FROM projection_threads WHERE thread_id=${COORDINATOR}`;
@@ -535,7 +554,7 @@ it.effect(
         yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
           projection[0]!.state,
         ),
-      ).toEqual(snapshots[0]);
+      ).toEqual(snapshots.at(-1));
     }).pipe(Effect.provide(BaseEngineLayer)),
   30000,
 );
@@ -568,23 +587,24 @@ it.live(
       yield* sql`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<35)
     INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
     SELECT 'legacy'||n,'thread',${COORDINATOR},n,'thread.meta-updated',${NOW},'system',
-      json_object('title','kept','quietThread',json_object('revision',n,'activity',
+      json_object('title','kept','quietThread',json_object('revision',n,'padding',hex(zeroblob(2048)),'activity',
         json_array(json_object('id','event'||n,'at',${NOW},'source','Worker','action','Reported')))),'{}'
     FROM ids`;
       yield* recoverQuietEvidence(sql, new QuietStore(db), COORDINATOR, PROJECT);
       yield* sql`CREATE TRIGGER interrupt_cleanup BEFORE UPDATE ON orchestration_events WHEN OLD.sequence=20
     BEGIN SELECT RAISE(ABORT,'interrupt'); END`;
-      const count = sql`SELECT count(*) n FROM orchestration_events WHERE json_type(payload_json,'$.quietThread')='object'`;
+      const count = sql`SELECT count(*) n FROM orchestration_events WHERE json_type(payload_json,'$.quietThread.revision')='integer'`;
       expect(yield* Effect.flip(compactQuietSnapshots(sql, COORDINATOR))).toBeDefined();
-      expect(yield* count).toEqual([{ n: 28 }]);
+      expect(yield* count).toEqual([{ n: 23 }]);
       yield* sql`DROP TRIGGER interrupt_cleanup`;
       for (let pass = 0; pass < 2; pass++) {
+        yield* compactQuietSnapshots(sql, COORDINATOR);
+        db.exec("DELETE FROM quiet_activity; DELETE FROM quiet_recovery_cursor");
         const store = new QuietStore(db);
         yield* recoverQuietEvidence(sql, store, COORDINATOR, PROJECT);
-        yield* compactQuietSnapshots(sql, COORDINATOR);
-        expect(yield* count).toEqual([{ n: 1 }]);
+        expect(yield* count).toEqual([{ n: 0 }]);
         expect(
-          yield* sql`SELECT max(json_extract(payload_json,'$.quietThread.revision')) revision,
+          yield* sql`SELECT count(json_extract(payload_json,'$.quietThread.zstdV1')) revision,
       count(json_extract(payload_json,'$.title')) titles FROM orchestration_events`,
         ).toEqual([{ revision: 35, titles: 35 }]);
         expect(store.activity(COORDINATOR, 30, 10)).toHaveLength(5);

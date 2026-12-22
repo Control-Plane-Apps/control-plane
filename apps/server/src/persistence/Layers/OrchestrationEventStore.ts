@@ -1,3 +1,4 @@
+import { expandedPayloadBytes, packQuietPayload, expandQuietPayload } from "../../quietThreads/codec.ts";
 import {
   CommandId,
   EventId,
@@ -32,7 +33,16 @@ import {
 } from "../Services/OrchestrationEventStore.ts";
 
 const encodeProjectIcon = Schema.encodeSync(ProjectIconOverride);
-const decodeEvent = Schema.decodeUnknownEffect(OrchestrationEvent);
+const decode = Schema.decodeUnknownEffect(OrchestrationEvent);
+function decodeEvent(row: typeof OrchestrationEventPersistedRowSchema.Type) {
+  if (row.type !== "thread.meta-updated") return decode(row);
+  try {
+    return decode({ ...row, payload: expandQuietPayload(row.payload) });
+  } catch {
+    // Fail through the ordinary persisted-event schema error channel.
+    return decode({ ...row, payload: null });
+  }
+}
 const UnknownFromJsonString = Schema.fromJsonString(Schema.Unknown);
 const EventMetadataFromJsonString = Schema.fromJsonString(OrchestrationEventMetadata);
 
@@ -238,7 +248,7 @@ const makeEventStore = Effect.gen(function* () {
       sql`
         SELECT
           COUNT(*) AS "eventCount",
-          COALESCE(SUM(octet_length(payload_json)), 0) AS "payloadBytes",
+          COALESCE(SUM(${sql.literal(expandedPayloadBytes)}), 0) AS "payloadBytes",
           COALESCE(MAX(event_type IN (
             'thread.created', 'project.created'
           ) OR (CASE WHEN event_type='thread.history-restored' AND json_valid(payload_json) THEN json_extract(payload_json,'$.event.type') END='thread.created')), 0) AS "hasCreateEvent"
@@ -269,7 +279,7 @@ const makeEventStore = Effect.gen(function* () {
       payloadJson:
         "projectIcon" in event.payload && event.payload.projectIcon
           ? { ...event.payload, projectIcon: encodeProjectIcon(event.payload.projectIcon) }
-          : event.payload,
+          : event.type === "thread.meta-updated" ? packQuietPayload(event.payload) : event.payload,
       metadataJson: event.metadata,
     }).pipe(
       Effect.mapError(

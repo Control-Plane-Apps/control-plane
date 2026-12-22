@@ -1,3 +1,4 @@
+import { expandedPayloadBytes } from "../../quietThreads/codec.ts";
 import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
 import { readQuietPage } from "../../quietThreads/store.ts";
 import { ServerConfig } from "../../config.ts";
@@ -1212,7 +1213,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       sql`
         SELECT
           COUNT(*) AS "eventCount",
-          COALESCE(SUM(octet_length(payload_json)), 0) AS "payloadBytes"
+          COALESCE(SUM(${sql.literal(expandedPayloadBytes)}), 0) AS "payloadBytes"
         FROM orchestration_events
         WHERE sequence > ${fromSequenceExclusive}
           AND sequence <= ${toSequenceInclusive}
