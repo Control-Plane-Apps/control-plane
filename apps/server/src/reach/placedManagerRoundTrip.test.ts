@@ -991,3 +991,101 @@ for (const { relay, linked, state } of [
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 }
+
+for (const from of ["coordinator", "manager"] as const)
+  it.effect(`an uncertain message from the ${from} is never sent again after a restart`, () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-uncertain-" });
+      yield* Effect.gen(function* () {
+        const createProject = yield* initializeHome(dir);
+        const engine = yield* OrchestrationEngineService;
+        const lost = new PeerError({ kind: "unreachable", detail: "Response lost" });
+        const attempt = Effect.fnUntraced(function* (
+          link: Effect.Success<ReturnType<typeof connect>>,
+          manager: ThreadId,
+          child: ThreadId,
+        ) {
+          if (from === "coordinator") {
+            const owner = yield* link.home(toolsFor("home", coordinator));
+            return yield* outcome(link.home(owner.send({ threadId: manager, message: "Next" })));
+          }
+          const client = yield* link.destination(toolsFor("peer", manager));
+          return yield* outcome(
+            link.destination(client.send({ threadId: child, message: "Next" })),
+          );
+        });
+        const ids = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const link = yield* connect(dir);
+            const { manager, child, records } = yield* reportedWorker(link, createProject, {
+              relay: false,
+              linked: true,
+              state: "awake",
+            });
+            if (from === "coordinator") {
+              yield* link.peerEngine.dispatch({
+                type: "thread.session.set",
+                threadId: manager,
+                commandId: CommandId.make("manager-idle"),
+                createdAt: TEST_NOW,
+                session: {
+                  threadId: manager,
+                  status: "ready",
+                  providerName: "codex",
+                  providerInstanceId: codex,
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              });
+              yield* records.update(manager, (record) => ({ ...record, inFlight: null }));
+              yield* engine.dispatch({
+                type: "thread.turn.start",
+                threadId: coordinator,
+                commandId: CommandId.make("human"),
+                message: {
+                  messageId: MessageId.make("human"),
+                  role: "user",
+                  text: "Continue",
+                  attachments: [],
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                createdAt: TEST_NOW,
+              });
+              yield* engine.dispatch({
+                type: "thread.session.set",
+                threadId: coordinator,
+                commandId: CommandId.make("coordinator-busy"),
+                createdAt: TEST_NOW,
+                session: {
+                  threadId: coordinator,
+                  status: "running",
+                  providerName: "codex",
+                  providerInstanceId: codex,
+                  runtimeMode: "approval-required",
+                  activeTurnId: TurnId.make("human"),
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                },
+              });
+            }
+            const before = link.dispatched.length;
+            link.refusals.push(lost);
+            expect(yield* attempt(link, manager, child)).not.toBe("sent");
+            // It reached the link, so nobody knows whether it was delivered.
+            expect(link.dispatched).toHaveLength(before + 1);
+            return { manager, child };
+          }),
+        );
+        const reboot = yield* connect(dir);
+        // Even a refusal that comes before any delivery must not free the first attempt.
+        reboot.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted" }));
+        for (let retry = 0; retry < 3; retry++)
+          expect(yield* attempt(reboot, ids.manager, ids.child)).not.toBe("sent");
+        expect(reboot.dispatched).toEqual([]);
+      }).pipe(Effect.provide(server(dir, "home")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
