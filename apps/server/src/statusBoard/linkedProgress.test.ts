@@ -23,13 +23,14 @@ import {
   makePeerThread,
   makeRecord,
 } from "../agentMachines/testFixtures.ts";
-import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { RemoteAgentStore, type RemoteAgentStoreShape } from "../agentMachines/RemoteAgentStore.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { AgentNotes, makeAgentNotes, withAgentNotes } from "./agentNotes.ts";
 import {
   StatusProgressSinks,
   addStatusProgressSink,
+  linkedAgents,
   makeLinkedProgress,
   type AgentPullRequestChange,
   type LinkedProgressShape,
@@ -102,6 +103,7 @@ const pullRequest = (state: "open" | "merged", syncedAt = T0) =>
 
 interface World {
   readonly progress: LinkedProgressShape;
+  readonly store: RemoteAgentStoreShape;
   readonly sent: RoutedAgentProgress[];
   readonly pullRequests: RoutedPullRequestChange[];
   readonly local: Map<string, OrchestrationThreadShell>;
@@ -143,6 +145,7 @@ const world = <A, E>(
       );
       yield* test({
         progress,
+        store,
         sent,
         pullRequests,
         local,
@@ -781,6 +784,116 @@ describe("delivery", () => {
             under("native", "manager", "The totals now add up."),
           );
           expect(sent.map((p) => [p.threadId, p.machineId])).toEqual([["native", "laptop"]]);
+        }),
+    ),
+  );
+});
+
+describe("what one machine can make this server hold", () => {
+  const under = (id: string, creator: string, overrides: Partial<OrchestrationThreadShell> = {}) =>
+    running(id, undefined, { createdByThreadId: ThreadId.make(creator), ...overrides });
+  const numbered = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ ...pullRequest("open"), number: i + 1 }));
+
+  it("follows a worker through 16 managers and no further", () => {
+    const chain = Array.from({ length: 40 }, (_, i) => under(`w${i + 1}`, i ? `w${i}` : "manager"));
+    const found = linkedAgents(
+      "mini",
+      [running("manager"), ...chain],
+      [makeRecord({ threadId: "manager", manager: true })],
+    );
+    expect(found.map((agent) => agent.thread.id)).toEqual([
+      "manager",
+      ...Array.from({ length: 16 }, (_, i) => `w${i + 1}`),
+    ]);
+  });
+
+  it("looks at 1,000 agents on one machine", () => {
+    const workers = Array.from({ length: 1_200 }, (_, i) => under(`w${i}`, "manager"));
+    const records = [makeRecord({ threadId: "manager", manager: true })];
+    expect(linkedAgents("mini", [running("manager"), ...workers], records)).toHaveLength(1_000);
+  });
+
+  it.effect("reports 50 pull requests of one agent", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, pullRequests }) =>
+        Effect.gen(function* () {
+          yield* poll("mini", running("remote-1"));
+          yield* poll("mini", running("remote-1", undefined, { pullRequests: numbered(60) }));
+          expect(pullRequests.map((p) => p.current.number)).toEqual(
+            numbered(50).map((link) => link.number),
+          );
+        }),
+    ),
+  );
+
+  it.effect("forgets a pull request once its link is removed", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, pullRequests }) =>
+        Effect.gen(function* () {
+          const has = (...links: ThreadPullRequestLink[]) =>
+            running("remote-1", undefined, { pullRequests: links });
+          yield* poll("mini", has());
+          yield* poll("mini", has(...numbered(2)));
+          yield* poll("mini", has(...numbered(1)));
+          yield* poll("mini", has(...numbered(2)));
+          // The one that stayed is known. The one that came back is new again.
+          expect(pullRequests.map((p) => [p.current.number, p.previous])).toEqual([
+            [1, null],
+            [2, null],
+            [2, null],
+          ]);
+        }),
+    ),
+  );
+
+  it.effect("forgets a machine's agents once none of them is this home's", () =>
+    world(
+      {
+        projects: [project("project-1", [line("x", "manager", "other")])],
+        records: [
+          makeRecord({ threadId: "manager", manager: true }),
+          makeRecord({ threadId: "other", machineId: "tower" }),
+        ],
+      },
+      ({ poll, store, progress, pullRequests }) =>
+        Effect.gen(function* () {
+          const links = { pullRequests: numbered(1) };
+          const machine = [running("manager"), under("native", "manager", links)];
+          const tower = running("other", undefined, links);
+          yield* poll("mini", ...machine);
+          yield* poll("tower", tower);
+          yield* store.remove("manager");
+          yield* progress.drain;
+          // The worker now runs on the other machine, which may speak for it from here on.
+          yield* store.put(makeRecord({ threadId: "manager", machineId: "tower", manager: true }));
+          yield* poll("tower", tower, ...machine);
+          yield* store.put(makeRecord({ threadId: "manager", manager: true }));
+          yield* poll("mini", running("manager", undefined, links));
+          expect(pullRequests.map((p) => [p.machineId, p.threadId, p.baseline])).toEqual([
+            ["mini", "native", true],
+            ["tower", "other", true],
+            ["tower", "native", false],
+            ["mini", "manager", true],
+          ]);
+        }),
+    ),
+  );
+
+  it.effect("cleans and shortens a linked agent's title", () =>
+    world(
+      { projects: [project("project-1", [line("x", "remote-1")])], records: [makeRecord()] },
+      ({ poll, sent }) =>
+        Effect.gen(function* () {
+          const secret = "ghp_" + "a1B2".repeat(9);
+          const title = `Fix\n  the login ${secret} ` + "again ".repeat(100);
+          yield* poll("mini", running("remote-1", undefined, { title }));
+          yield* poll("mini", running("remote-1", "The login works again.", { title }));
+          expect(sent[0]!.title).toMatch(/^Fix the login \S+ again/);
+          expect(sent[0]!.title).not.toContain(secret);
+          expect(sent[0]!.title.length).toBeLessThanOrEqual(200);
         }),
     ),
   );
