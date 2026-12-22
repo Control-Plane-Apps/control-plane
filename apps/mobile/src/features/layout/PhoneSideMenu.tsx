@@ -21,7 +21,7 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
-import { phoneMenuWidth, isMenuDismissSwipe } from "./phoneMenu.logic";
+import { phoneMenuFrame, phoneMenuWidth, isMenuDismissSwipe } from "./phoneMenu.logic";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppGlyph, type AppGlyphName } from "../../components/AppSymbolGlyph";
@@ -42,6 +42,7 @@ export function PhoneMenuHost({ children }: { readonly children: ReactNode }) {
   const [menu, setMenu] = useState<Menu | null>(null);
   const [offset] = useState(() => new Animated.Value(0));
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const menuWidth = phoneMenuWidth(width);
   const reduced = useReducedMotion();
   const { themeAppearance } = useAppearancePreferences();
@@ -90,7 +91,7 @@ export function PhoneMenuHost({ children }: { readonly children: ReactNode }) {
             style={{ backgroundColor: isDark ? "#171717" : "#fafafa" }}
             pointerEvents={open ? "auto" : "none"}
           >
-            <View style={{ width: menuWidth, flex: 1 }}>{menu.content}</View>
+            <View style={phoneMenuFrame(menuWidth, insets)}>{menu.content}</View>
           </View>
         )}
         <Animated.View
@@ -150,7 +151,6 @@ export function PhoneSideMenu(props: {
   /** Rendered under the actions, e.g. a Project's Agents list. */
   readonly children?: ReactNode;
 }) {
-  const insets = useSafeAreaInsets();
   const setMenu = use(MenuContext);
   const focused = useIsFocused();
   const { open, onClose } = props;
@@ -167,9 +167,10 @@ export function PhoneSideMenu(props: {
     };
     const content = (
       <ScrollView
+        contentInsetAdjustmentBehavior="never"
         contentContainerStyle={{
-          paddingTop: insets.top + 8,
-          paddingBottom: insets.bottom + 16,
+          paddingTop: 8,
+          paddingBottom: 16,
           paddingLeft: 22,
           paddingRight: 22,
         }}
@@ -201,7 +202,7 @@ export function PhoneSideMenu(props: {
     setMenu(menu);
     // Keep the last rows visible while closing, even if the route has unmounted.
     return () => setMenu((current) => (current === menu ? { ...menu, open: false } : current));
-  }, [focused, insets.bottom, insets.top, onClose, open, props, setMenu]);
+  }, [focused, onClose, open, props, setMenu]);
 
   return null;
 }
