@@ -148,6 +148,42 @@ export const carriedStatusAssignment = (
     ? assignment
     : undefined;
 
+// Consult the durable acknowledgment rather than the bounded activity list.
+// An earlier turn's steer, a pending start, and a synthetic wake are not user input.
+const acceptedDirectSteer = (
+  sql: SqlClient.SqlClient,
+  actor: ThreadId,
+  turn: string,
+  root: number,
+) =>
+  sql`SELECT 1 FROM orchestration_events ack
+    JOIN orchestration_command_receipts receipt ON receipt.command_id=ack.command_id
+      AND receipt.aggregate_id=ack.stream_id AND receipt.result_sequence=ack.sequence AND receipt.status='accepted'
+    JOIN orchestration_events request ON request.sequence=(
+      SELECT max(r.sequence) FROM orchestration_events r WHERE r.aggregate_kind='thread'
+        AND r.stream_id=ack.stream_id AND r.event_type='thread.turn-start-requested' AND r.sequence<ack.sequence)
+    JOIN projection_thread_messages m ON m.thread_id=ack.stream_id AND m.role='user'
+      AND m.message_id=json_extract(request.payload_json,'$.messageId') AND m.source_json IS NULL
+      AND m.message_id NOT GLOB 'cp-*' AND m.message_id NOT GLOB 'server:*'
+    WHERE ack.aggregate_kind='thread' AND ack.stream_id=${actor} AND ack.sequence>${root}
+      AND ack.event_type='thread.activity-appended' AND ack.command_id GLOB 'server:user-steer:*'
+      AND json_extract(ack.payload_json,'$.activity.kind')='provider.user-steer.accepted'
+      AND json_extract(ack.payload_json,'$.activity.turnId')=${turn}
+      AND json_extract(ack.payload_json,'$.activity.payload.requestId')=m.message_id
+      AND request.sequence>${root}
+      AND EXISTS (SELECT 1 FROM orchestration_events active WHERE active.aggregate_kind='thread'
+        AND active.stream_id=ack.stream_id AND active.event_type='thread.session-set'
+        AND active.sequence>${root} AND active.sequence<request.sequence
+        AND active.sequence=(SELECT max(s.sequence) FROM orchestration_events s
+          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id AND s.sequence<ack.sequence
+            AND s.event_type IN ('thread.session-set','thread.history-restored','thread.created'))
+        AND json_extract(active.payload_json,'$.session.activeTurnId')=${turn}
+        AND json_extract(active.payload_json,'$.session.status')='running')
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events stop WHERE stop.aggregate_kind='thread'
+        AND stop.stream_id=ack.stream_id AND stop.sequence>${root}
+        AND stop.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested'))
+    LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
+
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
 export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
@@ -161,14 +197,43 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   if (command.remoteActor || command.actor === "status-model") return true;
   if (!command.actorThreadId) return false;
   const { actorThreadId, projectId, change } = command;
-  const latestStart = (threadId: string) => sql<{ messageId: string; sequence: number }>`
+  const latestStart = (threadId: string, messageId?: string) => sql<{
+    messageId: string;
+    sequence: number;
+  }>`
     SELECT json_extract(payload_json, '$.messageId') AS messageId, sequence
     FROM orchestration_events
     WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
       AND event_type = 'thread.turn-start-requested'
+      AND (${messageId ?? null} IS NULL OR json_extract(payload_json,'$.messageId')=${messageId ?? null})
     ORDER BY sequence DESC LIMIT 1
   `;
-  const [start] = yield* latestStart(actorThreadId);
+  const [latestRequest] = yield* latestStart(actorThreadId);
+  let adopted = latestRequest;
+  const session = model.threads.find((thread) => thread.id === actorThreadId)?.session;
+  if (session?.status === "running" && session.activeTurnId) {
+    // A queued start cannot change the authority of a running turn in either direction.
+    const [root, extra] = yield* sql<{ messageId: string; direct: number }>`
+      SELECT t.pending_message_id AS messageId, (m.source_json IS NULL
+        AND m.message_id NOT GLOB 'cp-*' AND m.message_id NOT GLOB 'server:*') AS direct
+      FROM projection_thread_sessions s JOIN projection_turns t
+        ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id AND t.state='running'
+      JOIN projection_thread_messages m ON m.thread_id=t.thread_id
+        AND m.message_id=t.pending_message_id AND m.role='user'
+      WHERE s.thread_id=${actorThreadId} AND s.status='running' AND s.active_turn_id=${session.activeTurnId}`;
+    if (!root || extra) return "The running turn has no unambiguous request.";
+    if (!isAgentPushMessageId(root.messageId)) {
+      if (latestRequest && isAgentPushMessageId(latestRequest.messageId)) return !!root.direct;
+      return true;
+    }
+    if (latestRequest?.messageId !== root.messageId) {
+      [adopted] = yield* latestStart(actorThreadId, root.messageId);
+      if (!adopted) return "The running result has no matching start.";
+      if (yield* acceptedDirectSteer(sql, actorThreadId, session.activeTurnId, adopted.sequence))
+        return true;
+    }
+  }
+  const start = adopted;
   if (!start || !isAgentPushMessageId(start.messageId)) return true;
   const [delivery] = yield* sql<{ sender: string | null }>`
     SELECT json_extract(source_json, '$.threadId') AS sender

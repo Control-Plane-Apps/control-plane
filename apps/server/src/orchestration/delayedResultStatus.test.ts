@@ -88,23 +88,27 @@ vi.mock("../agentMachines/verifiedManagerCreator.ts", async (importOriginal) => 
 });
 
 // A fresh in-memory database per test.
-const BaseEngineLayer = OrchestrationEngineLive.pipe(
-  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-  Layer.provideMerge(ThreadBackgroundLiveness.layer),
-  Layer.provide(ThreadPlanProgress.layer),
-  Layer.provideMerge(OrchestrationProjectionPipelineLive),
-  Layer.provide(OrchestrationEventStoreLive),
-  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-  Layer.provide(RepositoryIdentityResolver.layer),
-  Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(
-    ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-completion-reactor-" }),
-  ),
-  Layer.provideMerge(NodeServices.layer),
-);
+const engineOn = (
+  database: Layer.Layer<SqlClient.SqlClient, Layer.Error<typeof SqlitePersistenceMemory>>,
+) =>
+  OrchestrationEngineLive.pipe(
+    Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+    Layer.provideMerge(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provideMerge(OrchestrationProjectionPipelineLive),
+    Layer.provide(OrchestrationEventStoreLive),
+    Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+    Layer.provide(RepositoryIdentityResolver.layer),
+    Layer.provideMerge(database),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "cp-agent-completion-reactor-" }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
 
 // The real engine requires admission even for a synthetic managed first turn.
 
+const BaseEngineLayer = engineOn(SqlitePersistenceMemory);
 const EngineLayer = BaseEngineLayer.pipe(Layer.provideMerge(allowAllAdmission()));
 
 const NOW = "2026-09-28T12:00:00.000Z";
@@ -1296,3 +1300,104 @@ for (const variant of [
     );
   });
 }
+
+describe("Status writes during mixed coordinator turns", () => {
+  for (const scenario of [
+    "user first",
+    "result first",
+    "queued",
+    "synthetic",
+    "reserved",
+    "wrong turn",
+    "wrong request",
+    "untrusted receipt",
+    "superseded request",
+    "accepted before another result",
+    "restart",
+    "next turn",
+    "missing root",
+  ] as const) {
+    test(
+      scenario,
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        const sql = yield* SqlClient.SqlClient;
+        yield* f.createProject;
+        const worker = A("reporter");
+        const turn = T("active");
+        const source = { kind: "agent", threadId: worker, threadTitle: "Worker" } as const;
+        const result = (id: string) => f.startTurn(COORDINATOR, pushIdOf(worker, M(id)), source);
+        const write = (dispatch = f.dispatch) =>
+          dispatch({
+            type: "project.status.set",
+            actorThreadId: COORDINATOR,
+            projectId: PROJECT,
+            commandId: CommandId.make(f.nextId("write")),
+            createdAt: NOW,
+            change: {
+              kind: "upsert",
+              id: "different",
+              title: "Plan",
+              summary: "Ready for review",
+              statusKind: "in-progress",
+              state: "working",
+            },
+          });
+        if (scenario === "user first") {
+          yield* f.startTurn(COORDINATOR, M("user"));
+          yield* f.beginTurn(COORDINATOR, turn);
+          yield* result("queued");
+          yield* write();
+          return;
+        }
+        yield* result("old");
+        yield* f.beginTurn(COORDINATOR, turn);
+        const request = M(scenario === "reserved" ? "cp-status:wake" : "steer");
+        yield* f.startTurn(COORDINATOR, request, scenario === "synthetic" ? source : undefined);
+        if (scenario === "superseded request") yield* f.startTurn(COORDINATOR, M("newer"));
+        if (scenario !== "queued")
+          yield* f.dispatch({
+            type: "thread.activity.append",
+            threadId: COORDINATOR,
+            commandId: CommandId.make(
+              scenario === "untrusted receipt" ? "fake" : "server:user-steer:ack",
+            ),
+            createdAt: NOW,
+            activity: {
+              id: EventId.make("ack"),
+              kind: "provider.user-steer.accepted",
+              summary: "Accepted",
+              tone: "info",
+              createdAt: NOW,
+              turnId: scenario === "wrong turn" ? T("other") : turn,
+              payload: { requestId: scenario === "wrong request" ? "other" : request },
+            },
+          });
+        if (scenario === "restart") {
+          const rebuilt = engineOn(Layer.succeed(SqlClient.SqlClient, sql)).pipe(
+            Layer.provideMerge(allowAllAdmission()),
+          );
+          return yield* Effect.gen(function* () {
+            const engine = yield* OrchestrationEngineService;
+            yield* write((command) => engine.dispatch(command).pipe(Effect.asVoid));
+          }).pipe(Effect.provide(rebuilt));
+        }
+        if (scenario === "accepted before another result") {
+          yield* result("queued");
+          yield* write();
+          return;
+        }
+        if (scenario === "missing root")
+          yield* sql`UPDATE projection_turns SET pending_message_id=NULL WHERE thread_id=${COORDINATOR} AND turn_id=${turn}`;
+        if (scenario === "result first" || scenario === "next turn") {
+          yield* write();
+          if (scenario !== "next turn") return;
+          yield* f.endTurn(COORDINATOR, turn, "");
+          yield* result("new");
+          yield* f.beginTurn(COORDINATOR, T("new"));
+        }
+        assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+      }),
+    );
+  }
+});
