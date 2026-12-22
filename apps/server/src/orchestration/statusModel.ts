@@ -47,11 +47,23 @@ const rawChanges = Schema.Struct({
 });
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 const isSignal = Schema.is(fields.signal.schema);
+const enumWord = (value: unknown) =>
+  typeof value === "string"
+    ? value
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_]+/g, "-")
+        .replace(/[.!]$/, "")
+        .replace(/^inprogress$/, "in-progress")
+    : value;
 // Repair only slips that grant nothing: validatedChanges still takes the stage
 // from the evidence, and protectedClaims is discarded either way.
 function tidyChange(value: unknown): unknown {
   if (!isRecord(value)) return value;
-  const { statusKind, signal, protectedClaims, ...rest } = value;
+  const { protectedClaims, ...rest } = value;
+  const statusKind = enumWord(rest.statusKind);
+  const signal = enumWord(rest.signal);
+  delete rest.signal;
   const misplaced = statusKind === "hold" || statusKind === "risk" ? statusKind : undefined;
   const known = isSignal(signal) ? signal : misplaced;
   return {
@@ -152,9 +164,7 @@ export function statusWrite(
     },
   };
 }
-const decodeReply = Schema.decodeUnknownEffect(Schema.fromJsonString(rawChanges), {
-  onExcessProperty: "error",
-});
+const decodeReply = Schema.decodeUnknownEffect(Schema.fromJsonString(rawChanges));
 const decodeChange = Schema.decodeUnknownOption(Schema.Union([progressResponse, legacyChange]), {
   onExcessProperty: "error",
 });

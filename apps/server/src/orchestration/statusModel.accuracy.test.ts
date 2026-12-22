@@ -328,14 +328,28 @@ describe("plain progress from untrusted reports", () => {
         ],
         [{ signal: "The license is missing." }, { statusKind: "waiting" }],
         [{ signal: null, protectedClaims: null }, { statusKind: "waiting" }],
+        [{ statusKind: " Waiting " }, { statusKind: "waiting" }],
+        [{ statusKind: "IN_PROGRESS" }, { statusKind: "in-progress" }],
+        [{ statusKind: "InProgress" }, { statusKind: "in-progress" }],
+        [{ statusKind: "In progress" }, { statusKind: "in-progress" }],
+        [
+          { statusKind: "HOLD", signal: "Risk." },
+          { statusKind: "waiting", signal: "risk" },
+        ],
+        [{ statusKind: 3 }, undefined],
         [{ statusKind: "blocked" }, undefined],
-        [{ statusKind: "decide" }, undefined],
+        [{ statusKind: "Decide" }, undefined],
         [{ statusKind: "your-move" }, undefined],
         [{ question: "Renew it?" }, undefined],
         [{ progress: "" }, undefined],
       ] as const) {
         const raw = encodeJson({ changes: [{ ...change, ...slip }, good] });
-        for (const reply of [raw, "```json\n" + raw + "\n```"]) {
+        for (const reply of [
+          raw,
+          "```json\n" + raw + "\n```",
+          "Here is the update:\n" + raw + "\nLet me know if you need more.",
+          raw.replace(/\}$/, ',"notes":"none"}'),
+        ]) {
           const { changes } = yield* parseChanges(reply);
           expect(changes, raw).toStrictEqual([
             ...(fixed ? [{ id: row.id, title: row.title, progress, ...fixed }] : []),
