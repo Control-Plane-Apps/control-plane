@@ -2040,7 +2040,11 @@ describe("Status writes in turns the server starts", () => {
         FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
         Effect.map((rows) => JSON.parse(rows[0]!.row) as ProjectStatus),
       );
-      const finish = (id: string, kind: "done" | "remove") =>
+      const finish = (
+        id: string,
+        kind: "done" | "remove",
+        extra: { readonly close?: "shipped" | "reopen"; readonly revision?: string } = {},
+      ) =>
         f.dispatch({
           type: "project.status.set",
           commandId: CommandId.make(`mcp-status:${f.nextId("finish")}`),
@@ -2049,7 +2053,14 @@ describe("Status writes in turns the server starts", () => {
           change:
             kind === "remove"
               ? { kind, id }
-              : { kind: "upsert", id, statusKind: "done", state: "done" },
+              : {
+                  kind: "upsert",
+                  id,
+                  statusKind: "done",
+                  state: "done",
+                  ...(extra.close ? { close: extra.close } : {}),
+                },
+          ...(extra.revision ? { expectedRevision: extra.revision } : {}),
           createdAt: NOW,
         });
       const refusedWith = (write: ReturnType<typeof finish>, reason: string) =>
@@ -2129,6 +2140,9 @@ describe("Status writes in turns the server starts", () => {
       yield* f.refusedWith(f.set("plan", {}, false, before.updatedAt), "user marked this row done");
       yield* f.refusedWith(f.finish("plan", "remove"), "The user marked this row done");
       assert.deepStrictEqual(yield* f.row, before);
+      // It can still leave the board once it ships.
+      yield* f.finish("plan", "done", { close: "shipped" });
+      assert.strictEqual((yield* f.row).closed?.as, "shipped");
     }),
   );
 
@@ -2164,6 +2178,10 @@ describe("Status writes in turns the server starts", () => {
       });
       assert.strictEqual((yield* f.row).updatedAt, updatedAt);
       yield* f.refusedWith(f.set("plan", {}, false, updatedAt), "was checked off");
+      yield* f.refusedWith(
+        f.finish("plan", "done", { close: "reopen", revision: updatedAt }),
+        "was checked off",
+      );
 
       yield* f.finish("gone", "remove");
       yield* f.set("gone");

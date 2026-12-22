@@ -333,7 +333,8 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
 ) {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === change.id);
-  if (row?.userDoneFrom)
+  const close = change.kind === "upsert" ? change.close : undefined;
+  if (row?.userDoneFrom && (close === undefined || close === "reopen"))
     return "The user marked this row done. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
   const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
@@ -371,7 +372,11 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (changes.length && expectedRevision === undefined)
     return "This row changed after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
   // Checking a row off keeps its revision, so a matching one cannot show it.
-  if (row?.dismissedAt && !finishes(change) && changes.some((c) => c.dismissed))
+  if (
+    row?.dismissedAt &&
+    (!finishes(change) || close === "reopen") &&
+    changes.some((c) => c.dismissed)
+  )
     return "This row was checked off after the message that started this turn arrived. Leave it hidden unless the user asks for it." as const;
   // An agent's result is not proof its assigned work was accepted.
   if (

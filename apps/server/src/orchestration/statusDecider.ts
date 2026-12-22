@@ -205,13 +205,13 @@ function nextDecision(
 
 /** UI commands and nudges use this timestamp as a version. Two writes can
  * legitimately share a clock tick, including edits queued while offline. */
-function nextStatusVersion(prior: string | undefined, now: string): string {
+export function nextStatusVersion(prior: string | undefined, now: string): string {
   if (!prior) return now;
   const previous = Date.parse(prior);
   return Date.parse(now) > previous ? now : DateTime.formatIso(DateTime.makeUnsafe(previous + 1));
 }
 
-function latestVersion(...versions: Array<string | undefined>) {
+export function latestVersion(...versions: Array<string | undefined>) {
   return versions.reduce<string | undefined>(
     (latest, value) =>
       value && (!latest || Date.parse(value) > Date.parse(latest)) ? value : latest,
@@ -219,7 +219,7 @@ function latestVersion(...versions: Array<string | undefined>) {
   );
 }
 
-function rowVersion(status: ProjectStatus | undefined) {
+export function rowVersion(status: ProjectStatus | undefined) {
   return latestVersion(
     status?.updatedAt,
     status?.decision?.openedAt,
@@ -551,7 +551,7 @@ function syncQuestion(status: ProjectStatus): ProjectStatus {
   return { ...status, questions: updated, decision: currentQuestion(updated) };
 }
 
-function statusEvent(
+export function statusEvent(
   command:
     | StatusSetCommand
     | StatusDeadlineCommand
