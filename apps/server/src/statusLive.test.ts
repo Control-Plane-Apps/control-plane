@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { StatusSetInput } from "./mcp/toolkits/agents/tools.ts";
-import { setStatusUpdating, subscribeStatusUpdating } from "./statusLive.ts";
+import { setStatusPaused, setStatusUpdating, subscribeStatusUpdating } from "./statusLive.ts";
 
 const isClientCommand = Schema.is(ClientOrchestrationCommand);
 const decodeStatusInput = Schema.decodeUnknownSync(StatusSetInput);
@@ -48,5 +48,19 @@ it.effect("publishes a snapshot on subscribe, replaces the set and clears it on 
     expect(
       Array.from(yield* subscribeStatusUpdating(id).pipe(Stream.take(1), Stream.runCollect)),
     ).toEqual([{ ids: [] }]);
+  }),
+);
+
+it.effect("keeps the paused notice while rows come and go, and for a client that joins later", () =>
+  Effect.gen(function* () {
+    const id = ProjectId.make("paused");
+    const latest = subscribeStatusUpdating(id).pipe(Stream.take(1), Stream.runCollect);
+    setStatusPaused(id, "Paused.");
+    setStatusUpdating(id, ["one"]);
+    expect(Array.from(yield* latest)).toEqual([{ ids: ["one"], paused: "Paused." }]);
+    setStatusUpdating(id, []);
+    expect(Array.from(yield* latest)).toEqual([{ ids: [], paused: "Paused." }]);
+    setStatusPaused(id, undefined);
+    expect(Array.from(yield* latest)).toEqual([{ ids: [] }]);
   }),
 );

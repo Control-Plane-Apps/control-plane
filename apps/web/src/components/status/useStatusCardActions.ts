@@ -1,5 +1,5 @@
 import { statusQuestionTagFor } from "./statusReplyStore";
-import type { ScopedProjectRef, ThreadId } from "@cp/contracts";
+import type { ScopedProjectRef, StatusUpdatingResult, ThreadId } from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import { useCallback, useMemo } from "react";
@@ -10,6 +10,7 @@ import { canWriteStatusCard } from "./statusCard.logic";
 import type { CardActions } from "./StatusCard";
 
 const noSession = Atom.make(null);
+const idle: typeof StatusUpdatingResult.Type = { ids: [] };
 
 export function useStatusCardActions(
   project: ScopedProjectRef | null,
@@ -25,18 +26,19 @@ export function useStatusCardActions(
   const live = useMemo(
     () =>
       Atom.make((get) => {
-        if (!project || !supportsCard) return [];
+        if (!project || !supportsCard) return idle;
         const result = get(
           serverEnvironment.statusUpdating({
             environmentId: project.environmentId,
             input: { projectId: project.projectId },
           }),
         );
-        return result._tag === "Success" ? result.value.ids : [];
+        return result._tag === "Success" ? result.value : idle;
       }),
     [project, supportsCard],
   );
-  const updating = useAtomValue(live);
+  const { ids: updating, paused } = useAtomValue(live);
+  const state = paused ? { updating, paused } : { updating };
   const load = useCallback(
     async (statusId: string, before?: number) => {
       if (!project) return { updates: [] };
@@ -55,16 +57,16 @@ export function useStatusCardActions(
       : noSession,
   );
   const canWrite = canWriteStatusCard(project !== null, desktopPrimary, session);
-  if (!project) return { updating };
+  if (!project) return state;
   if (!supportsCard) {
-    return coordinatorThreadId && canWrite ? { updating, legacy } : { updating };
+    return coordinatorThreadId && canWrite ? { ...state, legacy } : state;
   }
   if (!coordinatorThreadId || !canWrite) {
-    return { updating, history: load };
+    return { ...state, history: load };
   }
   const { environmentId } = project;
   return {
-    updating,
+    ...state,
     history: load,
     ...(supportsReplies
       ? {

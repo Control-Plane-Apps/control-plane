@@ -1,10 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  ProviderInstanceId,
-  ProviderSetupError,
-} from "@cp/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL, ProviderInstanceId, ProviderSetupError } from "@cp/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -132,6 +128,9 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
       let sessionUpdate: Parameters<TextRuntime["handleSessionUpdate"]>[0] = () => Effect.void;
 
       return {
+        // Only the shared Status helper sends raw requests. See AntigravityStatusProvider.test.ts.
+        request: () => Effect.die("Unexpected raw request."),
+        notify: () => Effect.die("Unexpected raw notification."),
         start: () =>
           Effect.gen(function* () {
             if (options.startError) return yield* options.startError;

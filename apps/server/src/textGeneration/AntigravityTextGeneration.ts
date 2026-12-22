@@ -1,4 +1,3 @@
-import { statusOutput } from "../orchestration/statusModel.ts";
 import { type ModelSelection, type ProviderSetupError, TextGenerationError } from "@cp/contracts";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cp/shared/git";
 import { extractJsonObject } from "@cp/shared/schemaJson";
@@ -12,11 +11,17 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { type AcpError, AcpRequestError } from "effect-acp/errors";
+import type { AcpError } from "effect-acp/errors";
 
 import { applyAntigravityAcpModelSelection } from "../provider/acp/AntigravityAcpSupport.ts";
 import { removeAntigravitySessionFiles } from "../provider/acp/AntigravitySessionFiles.ts";
 import type { AcpSessionRuntime } from "../provider/acp/AcpSessionRuntime.ts";
+import {
+  ANTIGRAVITY_MAX_OUTPUT_CHARS as MAX_OUTPUT_CHARS,
+  isAntigravityHelperSessionId as isNativeSessionId,
+  makeAntigravityStatusProvider,
+  refuseAntigravityTools,
+} from "./AntigravityStatusProvider.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
@@ -31,9 +36,7 @@ import {
 } from "./TextGenerationUtils.ts";
 
 const ANTIGRAVITY_TIMEOUT_MS = 180_000;
-const MAX_OUTPUT_CHARS = 128_000;
 const isTextGenerationError = Schema.is(TextGenerationError);
-const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 const Configuration = Schema.Record(Schema.String, Schema.Unknown);
 const decodeConfiguration = Schema.decodeEffect(Schema.fromJsonString(Configuration));
 const decodeConfigurationObject = Schema.decodeUnknownEffect(Configuration);
@@ -58,6 +61,8 @@ type AntigravityTextRuntime = Pick<
   | "handleTerminalKill"
   | "handleTerminalRelease"
   | "handleUnknownExtRequest"
+  | "request"
+  | "notify"
 >;
 
 export interface AntigravityTextGenerationOptions {
@@ -164,36 +169,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             Deferred.fail(rejected, new TextGenerationError({ operation, detail })).pipe(
               Effect.asVoid,
             );
-          const rejectToolRequest = () =>
-            reject("Antigravity text generation requested a tool or user input.").pipe(
-              Effect.andThen(
-                Effect.fail(
-                  new AcpRequestError({
-                    code: -32601,
-                    errorMessage: "Tools and user input are disabled for text generation.",
-                  }),
-                ),
-              ),
-            );
-
-          yield* runtime.handleRequestPermission(() =>
-            reject("Antigravity text generation requested a tool permission or user input.").pipe(
-              Effect.as({ outcome: { outcome: "cancelled" as const } }),
-            ),
-          );
-          yield* runtime.handleElicitation(() =>
-            reject("Antigravity text generation requested user input.").pipe(
-              Effect.as({ action: { action: "decline" as const } }),
-            ),
-          );
-          yield* runtime.handleReadTextFile(rejectToolRequest);
-          yield* runtime.handleWriteTextFile(rejectToolRequest);
-          yield* runtime.handleCreateTerminal(rejectToolRequest);
-          yield* runtime.handleTerminalOutput(rejectToolRequest);
-          yield* runtime.handleTerminalWaitForExit(rejectToolRequest);
-          yield* runtime.handleTerminalKill(rejectToolRequest);
-          yield* runtime.handleTerminalRelease(rejectToolRequest);
-          yield* runtime.handleUnknownExtRequest(rejectToolRequest);
+          yield* refuseAntigravityTools(runtime, reject);
           yield* runtime.handleSessionUpdate((notification) =>
             Effect.gen(function* () {
               const update = notification.update;
@@ -406,19 +382,13 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
-    openStatusProvider: Effect.succeed({
-      open: (input: TextGeneration.StatusInput) =>
-        Effect.succeed({
-          close: Effect.void,
-          generate: (prompt: string) =>
-            runAntigravityJson({
-              operation: "generateThreadTitle",
-              outputSchema: statusOutput,
-              modelSelection: input.modelSelection,
-              prompt: input.instructions + "\n" + prompt,
-            }).pipe(Effect.map(Schema.encodeSync(Schema.fromJsonString(statusOutput)))),
-        }),
-    }),
+    openStatusProvider: makeAntigravityStatusProvider({
+      ...options,
+      available: available.pipe(Effect.orElseSucceed(() => false)),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    ),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

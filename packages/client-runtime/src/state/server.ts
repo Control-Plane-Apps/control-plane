@@ -8,6 +8,7 @@ import {
   type ServerLifecycleStreamReadyEvent,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
+  type StatusUpdatingResult,
   WS_METHODS,
 } from "@cp/contracts";
 import * as Cause from "effect/Cause";
@@ -1234,7 +1235,7 @@ export function createServerEnvironmentAtoms<R, E>(
         Stream.unwrap(
           Effect.gen(function* () {
             const supervisor = yield* EnvironmentSupervisor;
-            const clear = Stream.make({ ids: [] as readonly string[] });
+            const clear: Stream.Stream<typeof StatusUpdatingResult.Type> = Stream.make({ ids: [] });
             return SubscriptionRef.changes(supervisor.session).pipe(
               Stream.switchMap(
                 Option.match({

@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/unstable/http";
 import { ChildProcessSpawner } from "effect/unstable/process";
 
+import { codexStatusUnsupportedReason } from "../../textGeneration/CodexCoordinatorAnswer.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import { ServerConfig } from "../../config.ts";
@@ -138,12 +139,17 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       const processEnv = mergeProviderInstanceEnvironment(environment);
       const homeLayout = yield* resolveCodexHomeLayout(config);
       const continuationIdentity = codexContinuationIdentity(homeLayout);
-      const stampIdentity = withInstanceIdentity({
+      const withIdentity = withInstanceIdentity({
         instanceId,
         driverKind: DRIVER_KIND,
         displayName,
         accentColor,
         continuationGroupKey: continuationIdentity.continuationKey,
+      });
+      const statusModelUnsupportedReason = codexStatusUnsupportedReason(config, processEnv);
+      const stampIdentity = (draft: Parameters<typeof withIdentity>[0]) => ({
+        ...withIdentity(draft),
+        ...(statusModelUnsupportedReason ? { statusModelUnsupportedReason } : {}),
       });
       yield* materializeCodexShadowHome(homeLayout).pipe(
         Effect.mapError(

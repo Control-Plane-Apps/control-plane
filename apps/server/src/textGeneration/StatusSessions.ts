@@ -1,9 +1,10 @@
-import { statusModelDisabledReason } from "@cp/contracts";
+import { PROVIDER_DISPLAY_NAMES, statusModelDisabledReason } from "@cp/contracts";
 import type { ModelSelection, ProjectId, ServerProvider, ServerSettings } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as Clock from "effect/Clock";
+import { StatusModelBlocked, StatusUpdateInterrupted } from "../orchestration/statusModelHealth.ts";
 import type { ProviderInstance } from "../provider/ProviderDriver.ts";
 import type { StatusInput, StatusProvider } from "./TextGeneration.ts";
 
@@ -11,33 +12,63 @@ export function statusSelection(
   settings: Pick<ServerSettings, "statusModelSelection" | "textGenerationModelSelection">,
   providers: readonly ServerProvider[],
 ): ModelSelection | undefined {
-  const available = providers.filter(
-    (p) =>
-      p.enabled &&
-      p.installed &&
-      p.supportsTextGeneration !== false &&
-      p.availability !== "unavailable" &&
-      p.status !== "disabled" &&
-      p.status !== "error" &&
-      p.auth.status !== "unauthenticated",
-  );
   const chosen = settings.statusModelSelection;
-  if (chosen) return available.some((p) => p.instanceId === chosen.instanceId) ? chosen : undefined;
+  const provider = statusProvider(settings, providers);
+  if (!provider || providerProblem(provider)) return;
+  if (chosen) return chosen;
+  const luna = provider.models
+    .filter((m) => !m.isCustom && !m.isLegacy && /^gpt-\d+(?:\.\d+)*-luna$/.test(m.slug))
+    .sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }))[0];
+  if (luna) return { instanceId: provider.instanceId, model: luna.slug };
+}
+
+function providerProblem(p: ServerProvider): StatusModelBlocked["problem"] | undefined {
+  if (!p.enabled || !p.installed || p.availability === "unavailable" || p.status === "disabled")
+    return "unavailable";
+  if (p.auth.status === "unauthenticated") return "signed-out";
+  if (p.status === "error") return "unanswered";
+  if (
+    p.supportsTextGeneration === false ||
+    p.statusModelUnsupportedReason ||
+    statusModelDisabledReason(p.driver)
+  )
+    return "unsupported";
+}
+
+/** Why `statusSelection` found nothing to use. */
+export function statusBlocked(
+  settings: Pick<ServerSettings, "statusModelSelection" | "textGenerationModelSelection">,
+  providers: readonly ServerProvider[],
+): StatusModelBlocked {
+  const provider = statusProvider(settings, providers);
+  // Nothing is chosen and Codex isn't in use here, so nobody expects updates.
+  if (!settings.statusModelSelection && (!provider || !provider.enabled || !provider.installed))
+    return new StatusModelBlocked({ problem: "unavailable" });
+  return new StatusModelBlocked({
+    problem: (provider && providerProblem(provider)) ?? "unavailable",
+    provider: provider ? statusProviderName(provider) : "The chosen provider",
+  });
+}
+
+export const statusProviderName = (
+  provider: Pick<ServerProvider, "driver" | "displayName">,
+): string => provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
+
+function statusProvider(
+  settings: Pick<ServerSettings, "statusModelSelection" | "textGenerationModelSelection">,
+  providers: readonly ServerProvider[],
+): ServerProvider | undefined {
+  const chosen = settings.statusModelSelection;
+  if (chosen) return providers.find((p) => p.instanceId === chosen.instanceId);
   const title = settings.textGenerationModelSelection;
   // Resolve the account before availability. A temporarily offline account must
   // never redirect project data to another instance.
   const instances = providers.filter((p) => p.driver === "codex");
-  const codex =
+  return (
     instances.find((p) => p.instanceId === title.instanceId) ??
     instances.find((p) => p.instanceId === "codex" && p.enabled) ??
-    (instances.filter((p) => p.enabled).length === 1
-      ? instances.find((p) => p.enabled)
-      : undefined);
-  if (!codex || !available.includes(codex)) return;
-  const luna = codex.models
-    .filter((m) => !m.isCustom && !m.isLegacy && /^gpt-\d+(?:\.\d+)*-luna$/.test(m.slug))
-    .sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }))[0];
-  if (luna) return { instanceId: codex.instanceId, model: luna.slug };
+    (instances.filter((p) => p.enabled).length === 1 ? instances.find((p) => p.enabled) : undefined)
+  );
 }
 
 const idleMs = 300_000;
@@ -96,10 +127,15 @@ export const makeStatusSessions = Effect.gen(function* () {
     owner = "",
     stillCurrent: Effect.Effect<boolean> = Effect.succeed(true),
   ) {
-    if (statusModelDisabledReason(instance.driverKind))
-      return yield* Effect.fail("No isolated status provider");
     const open = instance.textGeneration.openStatusProvider;
-    if (!open) return yield* Effect.fail("No isolated status provider");
+    if (!open || statusModelDisabledReason(instance.driverKind))
+      return yield* new StatusModelBlocked({
+        problem: "unsupported",
+        provider: statusProviderName({
+          driver: instance.driverKind,
+          displayName: instance.displayName,
+        }),
+      });
     const now = yield* Clock.currentTimeMillis;
     const config = instance.textGeneration.statusPoolKey;
     const identity = config === undefined ? instance : JSON.stringify([config, account]);
@@ -145,7 +181,9 @@ export const makeStatusSessions = Effect.gen(function* () {
       if (pending.get(id) !== request) {
         yield* session.close.pipe(Effect.timeout("2 seconds"), Effect.ignoreCause);
         yield* release(acquired);
-        return yield* Effect.fail("Status provider changed during acquisition");
+        return yield* new StatusUpdateInterrupted({
+          reason: "Status provider changed during acquisition",
+        });
       }
       pending.delete(id);
       entry = { pool, instance, key, owner, session, count: 0, used: now };
@@ -157,7 +195,9 @@ export const makeStatusSessions = Effect.gen(function* () {
       pools.get(identity) !== entry.pool
     ) {
       if (sessions.get(id) === entry) yield* forget(id);
-      return yield* Effect.fail("Status provider changed before generation");
+      return yield* new StatusUpdateInterrupted({
+        reason: "Status provider changed before generation",
+      });
     }
     entry.used = now;
     const text = yield* entry.session.generate(input.prompt).pipe(Effect.onError(() => forget(id)));

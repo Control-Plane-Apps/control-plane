@@ -203,6 +203,8 @@ export const ServerProvider = Schema.Struct({
   requiresNewThreadForModelChange: Schema.optional(Schema.Boolean),
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
+  // Why this instance's own configuration rules out isolated status updates.
+  statusModelUnsupportedReason: Schema.optional(TrimmedNonEmptyString),
   setup: Schema.optional(
     Schema.Struct({
       canAuthenticate: Schema.Boolean,

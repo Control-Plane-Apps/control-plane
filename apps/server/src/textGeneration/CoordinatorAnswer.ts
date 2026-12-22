@@ -15,8 +15,12 @@ export interface CoordinatorAnswerInput {
   readonly question: string;
 }
 
-export const answerError = (detail: string) =>
-  new TextGenerationError({ operation: "generateCoordinatorAnswer", detail });
+export const answerError = (detail: string, cause?: unknown) =>
+  new TextGenerationError({
+    operation: "generateCoordinatorAnswer",
+    detail,
+    ...(cause === undefined ? {} : { cause }),
+  });
 
 export const answerInstructions = [
   "Answer the user's question about the published update as their project coordinator.",

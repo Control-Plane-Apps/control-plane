@@ -325,7 +325,7 @@ describe("status model", () => {
             const gate = yield* Deferred.make<void>();
             const batches: string[][] = [];
             const signals: (readonly string[])[] = [];
-            const enqueue = statusQueue(
+            const { enqueue } = statusQueue(
               (_, events) =>
                 Effect.gen(function* () {
                   batches.push(events.map((e) => e.text));
@@ -414,7 +414,7 @@ it.effect(
         const started = yield* Deferred.make<void>();
         const resume = yield* Deferred.make<void>();
         const batches: string[][] = [];
-        const enqueue = statusQueue(
+        const { enqueue } = statusQueue(
           (_, events, superseded) =>
             Effect.gen(function* () {
               batches.push(events.map((e) => e.text));

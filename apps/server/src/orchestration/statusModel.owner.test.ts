@@ -17,6 +17,7 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { subscribeStatusUpdating } from "../statusLive.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { layer, StatusModelReactor } from "./StatusModelReactor.ts";
 import createEvents from "../persistence/Migrations/001_OrchestrationEvents.ts";
 import createHistory from "../persistence/Migrations/083_StatusUpdates.ts";
@@ -80,11 +81,14 @@ it.effect(
           const refresh = {
             type: "project.meta-updated",
             sequence: 2,
+            occurredAt: "2026-01-01",
             commandId: "remote-status:refresh",
             metadata: {},
             payload: { projectId: project },
           } as OrchestrationEvent;
           const shellOnly = name === "startup" || name === "reconnect";
+          // Only a failure can move a line without a report. A plain finish says nothing.
+          const finished = shellOnly ? "failed" : "completed";
           const stream = Stream.fromIterable(
             shellOnly
               ? [refresh, refresh, { ...refresh, sequence: 3 } as OrchestrationEvent]
@@ -104,7 +108,7 @@ it.effect(
                 },
               ],
             },
-            remoteAgents: [{ ...linked, phase: "completed" }],
+            remoteAgents: [{ ...linked, phase: finished }],
           };
           const instanceId = ProviderInstanceId.make("codex");
           const instance = {
@@ -132,7 +136,7 @@ it.effect(
                       generate: (prompt: string) =>
                         Effect.gen(function* () {
                           calls.push(name);
-                          expect(prompt).toContain(shellOnly ? "open completed" : "Tests passed");
+                          expect(prompt).toContain(shellOnly ? "open failed" : "Tests passed");
                           // Acquire the generation permit normally. Replace the owner
                           // only as the separate write permit is acquired.
                           if (replaceOwner)
@@ -180,7 +184,7 @@ it.effect(
                   makeRecord({
                     homeProjectId: project,
                     threadId: linked.threadId,
-                    lastPhase: subscribed || name === "reconnect" ? "completed" : "running",
+                    lastPhase: subscribed || name === "reconnect" ? finished : "running",
                   }),
                 ]),
               } as unknown as RemoteAgentStore["Service"]),
@@ -188,11 +192,14 @@ it.effect(
                 getProjectShells: () => Effect.succeed([shell]),
                 getProjectShellById: () =>
                   Effect.succeed(
-                    Option.some({ ...shell, remoteAgents: [{ ...linked, phase: "completed" }] }),
+                    Option.some({ ...shell, remoteAgents: [{ ...linked, phase: finished }] }),
                   ),
                 getThreadShellById: () =>
                   Effect.succeed(Option.some({ id: owner, projectId: project })),
               } as unknown as ProjectionSnapshotQuery["Service"]),
+              Effect.provideService(ServerEnvironment, {
+                getDescriptor: Effect.succeed({ label: "Studio" }),
+              } as unknown as ServerEnvironment["Service"]),
               Effect.provideService(ProviderInstanceRegistry, {
                 listInstances: Effect.succeed([instance]),
                 streamChanges: Stream.empty,

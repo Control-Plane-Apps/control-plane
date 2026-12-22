@@ -183,4 +183,8 @@ export const StatusSubmitInput = Schema.Union([
 ]);
 export type StatusSubmitInput = typeof StatusSubmitInput.Type;
 export const StatusUpdatingInput = Schema.Struct({ projectId: ProjectId });
-export const StatusUpdatingResult = Schema.Struct({ ids: Schema.Array(ProjectStatusId) });
+export const StatusUpdatingResult = Schema.Struct({
+  ids: Schema.Array(ProjectStatusId),
+  /** Plain words for why the board is not being kept up to date. Absent while it is. */
+  paused: Schema.optionalKey(Schema.String),
+});

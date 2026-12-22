@@ -1328,6 +1328,23 @@ export function statusModelDisabledReason(driver: ProviderDriverKind): string | 
     : null;
 }
 
+/** Why a configured provider can't be picked for status updates, in the picker's words. */
+export function statusProviderDisabledReason(provider: {
+  readonly driver: ProviderDriverKind;
+  readonly supportsTextGeneration?: boolean | undefined;
+  readonly statusModelUnsupportedReason?: string | undefined;
+  readonly auth: { readonly status: string };
+}): string | null {
+  const reason =
+    statusModelDisabledReason(provider.driver) ?? provider.statusModelUnsupportedReason ?? null;
+  if (reason) return reason;
+  if (provider.auth.status === "unauthenticated")
+    return "Sign in to this provider to use it for status updates.";
+  return provider.supportsTextGeneration === false
+    ? "This provider isn't ready for status updates."
+    : null;
+}
+
 /**
  * Default enabled state for a built-in driver when neither the envelope nor
  * the config blob carries a flag. Derived from the driver's settings schema

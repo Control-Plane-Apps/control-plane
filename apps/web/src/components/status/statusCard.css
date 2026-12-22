@@ -125,6 +125,11 @@
 .sc-card footer {
   border-top: 1px solid var(--border);
 }
+.sc-card .sc-paused {
+  padding: 8px 0;
+  color: var(--text-2);
+  text-wrap: pretty;
+}
 .sc-card ul button,
 .sc-card h2 {
   display: flex;

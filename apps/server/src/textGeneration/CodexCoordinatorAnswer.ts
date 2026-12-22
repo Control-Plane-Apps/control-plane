@@ -72,6 +72,30 @@ const isIsolated = Schema.is(
   }),
 );
 
+const isFailure = Schema.is(
+  Schema.Struct({
+    error: Schema.Struct({
+      message: Schema.String,
+      codexErrorInfo: Schema.optional(Schema.Unknown),
+    }),
+    willRetry: Schema.optionalKey(Schema.Boolean),
+  }),
+);
+const isFailedTurn = Schema.is(
+  Schema.Struct({ turn: Schema.Struct({ error: Schema.Struct({ message: Schema.String }) }) }),
+);
+// Why the turn failed, for telling a used-up allowance or a lost sign-in apart.
+// Kept as the cause, so the wording people see never contains it.
+function turnFailure(params: unknown) {
+  if (isFailure(params)) {
+    const { message, codexErrorInfo } = params.error;
+    return new Error(
+      (typeof codexErrorInfo === "string" ? codexErrorInfo + ": " : "") + message.slice(0, 160),
+    );
+  }
+  return isFailedTurn(params) ? new Error(params.turn.error.message.slice(0, 160)) : undefined;
+}
+
 const hasThreadId = Schema.is(Schema.Struct({ threadId: Schema.String }));
 const isTurn = Schema.is(Schema.Struct({ turn: Schema.Struct({ id: Schema.NonEmptyString }) }));
 const isCompleted = Schema.is(
@@ -97,6 +121,12 @@ function isolatable(config: CodexSettings, source: NodeJS.ProcessEnv) {
     !source.HOME
   );
 }
+
+/** Shown in the model picker, where this account can't be chosen for status updates. */
+export const codexStatusUnsupportedReason = (config: CodexSettings, source: NodeJS.ProcessEnv) =>
+  isolatable(config, source)
+    ? undefined
+    : "This Codex setup uses its own launch options, API key or address, which can't be kept separate for status updates.";
 
 // Compare only inputs used by the isolated process. Never pool configurations
 // that would fail the launch checks, even if another instance is already open.
@@ -298,6 +328,8 @@ export const makeCodexStatusProvider = Effect.fnUntraced(function* (
                   !method.startsWith("hook/")
                 )
                   return false;
+                // Codex is still working on the turn.
+                if (method === "error" && isFailure(params) && params.willRetry) return false;
                 return hasThreadId(params)
                   ? params.threadId === threadId
                   : method !== "turn/completed";
@@ -318,6 +350,7 @@ export const makeCodexStatusProvider = Effect.fnUntraced(function* (
             if (events._tag === "None" || events.value.method !== "turn/completed") {
               return yield* answerError(
                 "Codex could not complete the isolated turn on the selected model.",
+                events._tag === "Some" ? turnFailure(events.value.params) : undefined,
               );
             }
             const result = events.value.params;
@@ -326,7 +359,10 @@ export const makeCodexStatusProvider = Effect.fnUntraced(function* (
               result.threadId !== threadId ||
               result.turn.id !== turn.turn.id
             ) {
-              return yield* answerError("Codex returned an invalid isolated completion.");
+              return yield* answerError(
+                "Codex returned an invalid isolated completion.",
+                turnFailure(result),
+              );
             }
             const last = result.turn.items.at(-1);
             if (last?.type !== "agentMessage" || !last.text)

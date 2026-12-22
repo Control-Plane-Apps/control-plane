@@ -31,6 +31,8 @@ export interface PhoneStatusActions {
   scope: string;
   reply?: (row: ProjectStatus, text: string, questionId: string) => Promise<{ queued: boolean }>;
   updating: ReadonlySet<string>;
+  /** Why nothing is being updated, in plain words. */
+  paused?: string;
   history: (status: ProjectStatus, before?: number) => Promise<Page>;
   move: (status: ProjectStatus, next: boolean) => Promise<void>;
   answer: (status: ProjectStatus, answers: ReturnType<typeof selectedAnswers>) => Promise<void>;
@@ -430,37 +432,55 @@ export function PhoneStatusCard({
               )}
             </View>
           ) : (
-            lines
-              .filter((l) => l.next === next)
-              .map((l) => (
-                <Pressable
-                  key={l.status.id}
-                  accessibilityLabel={phoneLineLabel(l)}
-                  accessibilityRole="button"
-                  onPress={() => select(next, l.status.id)}
-                  style={{ ...row, minHeight: 49, gap: 12, borderTopWidth: 1, borderColor: c.rule }}
+            <>
+              {actions.paused ? (
+                <View
+                  accessibilityRole="alert"
+                  style={{ borderTopWidth: 1, borderColor: c.rule, paddingVertical: 10 }}
                 >
-                  <LineIcon line={l} />
-                  <View style={{ flex: 1 }}>
-                    {actions.updating.has(l.status.id) ? (
-                      <ShimmeringWorkContent
-                        showIcon={false}
-                        iconSubtleColor={c.muted}
-                        themeAppearance={c.dark ? "dark" : "light"}
-                        label={l.status.title}
-                        textClassName="text-[16px] leading-[20px] font-medium text-foreground-secondary"
-                      />
-                    ) : (
-                      <Text
-                        style={{ fontSize: 16, lineHeight: 20, fontWeight: "500", color: c.ink }}
-                      >
-                        {l.status.title}
-                      </Text>
-                    )}
-                  </View>
-                  <Chevron />
-                </Pressable>
-              ))
+                  <Text style={{ fontSize: 15, lineHeight: 21, color: c.muted }}>
+                    {actions.paused}
+                  </Text>
+                </View>
+              ) : null}
+              {lines
+                .filter((l) => l.next === next)
+                .map((l) => (
+                  <Pressable
+                    key={l.status.id}
+                    accessibilityLabel={phoneLineLabel(l)}
+                    accessibilityRole="button"
+                    onPress={() => select(next, l.status.id)}
+                    style={{
+                      ...row,
+                      minHeight: 49,
+                      gap: 12,
+                      borderTopWidth: 1,
+                      borderColor: c.rule,
+                    }}
+                  >
+                    <LineIcon line={l} />
+                    <View style={{ flex: 1 }}>
+                      {actions.updating.has(l.status.id) ? (
+                        <ShimmeringWorkContent
+                          showIcon={false}
+                          iconSubtleColor={c.muted}
+                          themeAppearance={c.dark ? "dark" : "light"}
+                          label={l.status.title}
+                          textClassName="text-[16px] leading-[20px] font-medium text-foreground-secondary"
+                        />
+                      ) : (
+                        <Text
+                          style={{ fontSize: 16, lineHeight: 20, fontWeight: "500", color: c.ink }}
+                        >
+                          {l.status.title}
+                        </Text>
+                      )}
+                    </View>
+                    <Chevron />
+                  </Pressable>
+                ))}
+            </>
           )}
         </ScrollView>
         {fade ? (

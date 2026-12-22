@@ -13,6 +13,9 @@ import { expect } from "vite-plus/test";
 import { CodexSettings, ProviderInstanceId, TextGenerationError } from "@cp/contracts";
 
 import * as ServerConfig from "../config.ts";
+import { expectStatusReply, statusReplies, statusReply } from "./statusReplyFixtures.ts";
+import { statusProblem } from "../orchestration/statusModelHealth.ts";
+import { codexStatusUnsupportedReason } from "./CodexCoordinatorAnswer.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
 import { writeFakeCli } from "../testUtils/fakeCli.ts";
@@ -162,6 +165,91 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
+  const withStatusStub = Effect.fnUntraced(
+    function* (turn: string) {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-status-fixture-" });
+      const binaryPath = writeFakeCli({
+        name: "codex",
+        directory: dir,
+        source: `
+        import { createInterface } from "node:readline";
+        const features = {};
+        const args = process.argv.slice(2);
+        for (const [i,arg] of args.entries()) if (arg === "--disable") features[args[i+1]] = false;
+        const send = value => console.log(JSON.stringify(value));
+        for await (const line of createInterface({input:process.stdin})) {
+          const {id,method,params} = JSON.parse(line);
+          const reply = result => send({id,result});
+          if (method === "initialize") reply({codexHome: process.env.CODEX_HOME});
+          if (method === "config/read") reply({config:{features,model_provider:null,notify:[]}});
+          if (method === "thread/start") reply({
+            isolatedDynamicTools:true,approvalPolicy:"never",
+            sandbox:{type:"readOnly",networkAccess:false},
+            activePermissionProfile:null,instructionSources:[],runtimeWorkspaceRoots:[],
+            model:params.model,modelProvider:"openai",
+            thread:{id:"isolated",model:params.model,modelProvider:"openai",ephemeral:true,environments:[],turns:[]}
+          });
+          if (method === "turn/start") {
+            reply({turn:{id:"one"}});
+            const fail = (message, willRetry) => send({method:"error",params:{
+              threadId:"isolated",turnId:"one",willRetry,
+              error:{message,codexErrorInfo:"usageLimitExceeded"}
+            }});
+            const finish = text => send({method:"turn/completed",params:{threadId:"isolated",turn:{
+              id:"one",status:"completed",error:null,items:[{type:"agentMessage",text}]
+            }}});
+            ${turn}
+          }
+          if (method === "thread/unsubscribe") reply({});
+        }
+      `,
+      });
+      const service = yield* makeCodexTextGeneration(
+        decodeCodexSettings({ binaryPath, homePath: dir }),
+        { PATH: process.env.PATH, HOME: dir },
+        Effect.die("Must not resolve a fallback model"),
+      );
+      return yield* service.openStatusProvider;
+    },
+    Effect.mapError(
+      (cause) =>
+        new TextGenerationError({
+          operation: "generateThreadTitle",
+          detail: "Stub failed.",
+          cause,
+        }),
+    ),
+  );
+  const selection = { instanceId: "codex", model: "gpt-9-next-fast" };
+
+  for (const [name, { text, progress }] of Object.entries(statusReplies))
+    it.effect("writes status updates with a new model: " + name, () =>
+      Effect.gen(function* () {
+        const provider = withStatusStub(
+          `fail("Reconnecting", true); finish(${encodeScenario(text)});`,
+        );
+        yield* expectStatusReply(yield* statusReply(provider, selection), progress);
+      }),
+    );
+
+  it.effect("tells a used-up allowance apart in a failed status update", () =>
+    Effect.gen(function* () {
+      const provider = withStatusStub('fail("You are out of messages", false);');
+      const cause = yield* statusReply(provider, selection).pipe(Effect.sandbox, Effect.flip);
+      expect(statusProblem(cause)).toBe("allowance");
+    }),
+  );
+
+  it("says why a Codex setup of its own can't write status updates", () => {
+    const config = decodeCodexSettings({});
+    expect(codexStatusUnsupportedReason(config, { HOME: "/home" })).toBeUndefined();
+    for (const source of [{ OPENAI_API_KEY: "fixture" }, { OPENAI_BASE_URL: "http://localhost" }])
+      expect(codexStatusUnsupportedReason(config, { HOME: "/home", ...source })).toContain(
+        "status updates",
+      );
+  });
+
   for (const scenario of ["success", "missing-isolation", "wrong-model", "hooks", "rerouted"]) {
     it.effect(`isolated Codex coordinator answer: ${scenario}`, () =>
       Effect.gen(function* () {

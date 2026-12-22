@@ -17,7 +17,9 @@ import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 import * as Path from "effect/Path";
 import { ServerConfig } from "../config.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -124,6 +126,11 @@ const decodeClaudeOutput = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Union([ClaudeOutputEnvelope, Schema.Array(ClaudeOutputMessage)])),
 );
 
+// Most of an update is the model reasoning about wording. Turning that off
+// invents news for quiet reports, so this only keeps it short.
+const STATUS_CUE =
+  "Decide quickly whether there is news. Then write the JSON straight away, with no drafts.";
+
 export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(function* (
   claudeSettings: ClaudeSettings,
   environment?: NodeJS.ProcessEnv,
@@ -227,8 +234,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   });
 
   const generateCoordinatorAnswer = Effect.fn("ClaudeTextGeneration.generateCoordinatorAnswer")(
-    function* (input: CoordinatorAnswerInput | TextGeneration.StatusInput) {
-      const prompt = "prompt" in input ? input.prompt : yield* answerPrompt(input);
+    function* (
+      input: CoordinatorAnswerInput | TextGeneration.StatusInput,
+      onAnswer?: (answer: string) => Effect.Effect<unknown>,
+    ) {
+      const supplied = "prompt" in input ? input.prompt : yield* answerPrompt(input);
       const source = yield* resolveEnvironment("generateCoordinatorAnswer", input.modelSelection);
       if (
         source.ANTHROPIC_API_KEY ||
@@ -265,6 +275,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ),
         input.modelSelection.model,
       );
+      const prompt = "instructions" in input ? `${supplied}\n\n${STATUS_CUE}` : supplied;
       const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-answer-" });
       const command = yield* resolveSpawnCommand(
         claudeSettings.binaryPath || "claude",
@@ -302,6 +313,14 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           stderr: "ignore",
         }),
       );
+      const reportAnswer = (text: string) =>
+        onAnswer && text.endsWith("\n")
+          ? decodeIsolatedAnswer(text).pipe(
+              Effect.flatMap(({ result }) => onAnswer(result)),
+              Effect.ignore,
+              Effect.as(text),
+            )
+          : Effect.succeed(text);
       const [code, stdout] = yield* Effect.all(
         [
           child.exitCode,
@@ -312,7 +331,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
               (text, chunk) =>
                 text.length + chunk.length > 128_000
                   ? Effect.fail(answerError("Claude response exceeds the limit."))
-                  : Effect.succeed(text + chunk),
+                  : reportAnswer(text + chunk),
             ),
           ),
         ],
@@ -631,13 +650,24 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     });
 
   return {
-    openStatusProvider: Effect.succeed({
+    openStatusProvider: Effect.map(Effect.scope, (scope) => ({
       open: (input: TextGeneration.StatusInput) =>
         Effect.succeed({
-          generate: (prompt: string) => generateCoordinatorAnswer({ ...input, prompt }),
+          // The CLI spends about half a second closing after it has answered.
+          // The line is written meanwhile, and the CLI still ends by itself.
+          generate: Effect.fnUntraced(function* (prompt: string) {
+            const answered = yield* Deferred.make<string>();
+            const cli = yield* generateCoordinatorAnswer({ ...input, prompt }, (answer) =>
+              Deferred.succeed(answered, answer),
+            ).pipe(Effect.forkIn(scope));
+            return yield* Deferred.await(answered).pipe(
+              Effect.raceFirst(Fiber.join(cli)),
+              Effect.onInterrupt(() => Fiber.interrupt(cli)),
+            );
+          }),
           close: Effect.void,
         }),
-    }),
+    })),
     generateCoordinatorAnswer,
     generateCommitMessage,
     generatePrContent,
