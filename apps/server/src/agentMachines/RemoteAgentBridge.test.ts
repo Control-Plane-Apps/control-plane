@@ -4482,11 +4482,15 @@ for (const observer of ["fails", "never returns", "cannot read the snapshot"] as
             makePeerThread("remote-1", {
               createdAt,
               latestTurn: completedTurn(),
+              // Fresh progress on the result's own poll, so waiting for the observer would show.
+              agentNote: { text: "The plans are compared.", at: createdAt },
               ...(observer === "cannot read the snapshot" ? { pullRequests: null as never } : {}),
             }),
           );
           // No clock moves here: delivery may not wait for the observer at all.
-          yield* bridge.pollOnce;
+          const poll = yield* Effect.forkChild(bridge.pollOnce, { startImmediately: true });
+          for (let i = 0; i < 1_000 && !poll.pollUnsafe(); i++) yield* Effect.yieldNow;
+          expect(poll.pollUnsafe()).toBeDefined();
           expect(h.pushes().map((push) => push.commandId)).toEqual([
             "cp-push:remote-1:cp-agent-message:coordinator:r1",
           ]);
@@ -4494,6 +4498,8 @@ for (const observer of ["fails", "never returns", "cannot read the snapshot"] as
           // Later polls keep working and deliver it once.
           yield* TestClock.adjust("30 seconds");
           expect(h.pushes()).toHaveLength(1);
+          // The observer did get to that note, or was stopped by the snapshot it cannot read.
+          expect(calls).toBe(observer === "cannot read the snapshot" ? 1 : 2);
         }).pipe(Effect.scoped),
       )
       .pipe(Effect.provideService(StatusProgressSinks, new Set([sink])));
