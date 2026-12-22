@@ -141,7 +141,28 @@ export function UsageCard(props: {
         />
         <ScrollView key={tab} style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 18 }}>
           {tab === "machines" ? (
-            <MachinesTable rows={props.fleet.rows} />
+            <>
+              {props.fleet.notice && (
+                <View className="flex-row items-center gap-3">
+                  <Text
+                    accessibilityLiveRegion="polite"
+                    className="flex-1 text-sm text-foreground-muted"
+                  >
+                    {props.fleet.notice}
+                  </Text>
+                  {props.fleet.retry && (
+                    <Pressable
+                      accessibilityRole="button"
+                      className="min-h-11 justify-center px-2"
+                      onPress={props.fleet.retry}
+                    >
+                      <Text className="text-sm font-t3-medium text-foreground">Retry</Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
+              {props.fleet.rows.length > 0 && <MachinesTable rows={props.fleet.rows} />}
+            </>
           ) : (
             <>
               <View className="flex-row items-center justify-between">

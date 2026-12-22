@@ -13,28 +13,47 @@ import {
   type fleetMachineRows,
 } from "@cp/shared/fleetResources";
 
+export interface PreviousFleet {
+  readonly environmentId: string;
+  readonly snapshot: FleetResourcesSnapshot;
+}
+
+// The open and closed views use separate query atoms. Keep the last reading across
+// that switch and reconnects, but never borrow another environment's machines.
+export function fleetDisplay(
+  environmentId: string | undefined,
+  current: FleetResourcesSnapshot | null,
+  failed: boolean,
+  previous: PreviousFleet | null,
+) {
+  const cached = previous?.environmentId === environmentId ? previous?.snapshot : null;
+  const snapshot =
+    cached && (!current || (failed && cached.sampledAt > current.sampledAt)) ? cached : current;
+  const notice =
+    snapshot && (failed || !current)
+      ? "Machine readings are out of date."
+      : failed
+        ? "Couldn’t load the machine list."
+        : null;
+  return { snapshot, notice };
+}
+
 export function fleetAttention(snapshot: FleetResourcesSnapshot | null, now: number) {
   return hasFleetAttention(snapshot, now);
 }
 
 export function machineRow(
   machine: ReturnType<typeof fleetMachineRows>[number],
-  offline: boolean,
   failed: boolean,
   now: number,
 ) {
   const { id, label } = machine;
   const live = "status" in machine ? machine : null;
-  const unavailable = offline
-    ? "Offline"
-    : live && live.status !== "connected"
-      ? formatMachineStatusLabel(live.status)
-      : null;
-  const resources =
-    unavailable || failed || live?.resourcesStale || nativeCapacityExpired(live?.resources, now)
-      ? null
-      : live?.resources;
-  const waiting = !unavailable && !!live?.waitingAgents;
+  const unavailable =
+    live && live.status !== "connected" ? formatMachineStatusLabel(live.status) : null;
+  const stale = failed || live?.resourcesStale || nativeCapacityExpired(live?.resources, now);
+  const resources = unavailable || (stale && !failed) ? null : live?.resources;
+  const waiting = !failed && !unavailable && !!live?.waitingAgents;
   const count = live?.runningAgents;
   const detail =
     unavailable ??
@@ -54,6 +73,7 @@ export function machineRow(
   const capacity = live && !unavailable ? machineCapacityLines(live, now, failed) : [];
   const accessibilityLabel = [
     label,
+    ...(stale && live && !unavailable ? ["Out of date"] : []),
     ...(unavailable
       ? [unavailable]
       : !live
@@ -76,8 +96,8 @@ export function machineRow(
     cpu,
     memory,
     disk,
-    memoryWarning: isMemoryTight(resources),
-    diskWarning: isDiskFreeLow(resources),
+    memoryWarning: !stale && isMemoryTight(resources),
+    diskWarning: !stale && isDiskFreeLow(resources),
     accessibilityLabel,
   };
 }

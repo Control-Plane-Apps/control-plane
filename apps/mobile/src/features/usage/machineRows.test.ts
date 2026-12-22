@@ -5,7 +5,7 @@ import {
   DISK_FREE_LOW_BYTES,
 } from "@cp/shared/fleetResources";
 import { describe, it, expect } from "vite-plus/test";
-import { machineRow } from "./machineRows";
+import { fleetDisplay, machineRow } from "./machineRows";
 
 const resources = {
   sampledAt: 1,
@@ -33,9 +33,9 @@ describe("iPhone fleet rows", () => {
   it("keeps the connected host first and the same names while filling in readings", () => {
     const rows = fleetMachineRows(null, "Studio", { b: { label: "Beta" }, a: { label: "Alpha" } });
     expect(rows.map((r) => r.label)).toEqual(["Studio", "Alpha", "Beta"]);
-    expect(machineRow(rows[0]!, false, false, 1).accessibilityLabel).toBe("Studio, Loading");
+    expect(machineRow(rows[0]!, false, 1).accessibilityLabel).toBe("Studio, Loading");
     expect(fleetMachineRows({ sampledAt: 1, machines: [local] }, "", {})).toEqual([local]);
-    expect(machineRow(local, false, false, 1).accessibilityLabel).toBe(
+    expect(machineRow(local, false, 1).accessibilityLabel).toBe(
       "Studio, CPU 100%, memory 94%, 25 GB free, 1 agent",
     );
     expect(hasFleetAttention({ sampledAt: 1, machines: [local] }, 1)).toBe(false);
@@ -49,16 +49,16 @@ describe("iPhone fleet rows", () => {
     const waiting = { ...local, waitingAgents: 2 };
     for (const machine of [tight, low, waiting])
       expect(hasFleetAttention({ sampledAt: 1, machines: [machine] }, 1)).toBe(true);
-    expect(machineRow(tight, false, false, 1)).toMatchObject({
+    expect(machineRow(tight, false, 1)).toMatchObject({
       memoryWarning: true,
       diskWarning: false,
     });
-    expect(machineRow(low, false, false, 1)).toMatchObject({
+    expect(machineRow(low, false, 1)).toMatchObject({
       memoryWarning: false,
       diskWarning: true,
     });
-    expect(machineRow(waiting, false, false, 1).detail).toBe("2 waiting");
-    expect(machineRow(waiting, false, false, 1).accessibilityLabel).toContain("2 agents waiting");
+    expect(machineRow(waiting, false, 1).detail).toBe("2 waiting");
+    expect(machineRow(waiting, false, 1).accessibilityLabel).toContain("2 agents waiting");
   });
   it("hides stale numbers for timed out, incompatible and unlinked peers", () => {
     for (const [status, label] of [
@@ -66,14 +66,12 @@ describe("iPhone fleet rows", () => {
       ["needs-relink", "Needs relink"],
       ["incompatible", "Needs update"],
     ] as const) {
-      expect(machineRow({ ...local, status, resourcesStale: true }, false, false, 1)).toMatchObject(
-        {
-          accessibilityLabel: "Studio, " + label,
-          cpu: null,
-          memory: null,
-          disk: "-",
-        },
-      );
+      expect(machineRow({ ...local, status, resourcesStale: true }, false, 1)).toMatchObject({
+        accessibilityLabel: "Studio, " + label,
+        cpu: null,
+        memory: null,
+        disk: "-",
+      });
     }
   });
   it("keeps missing readings distinct from zero on older peers", () => {
@@ -81,7 +79,6 @@ describe("iPhone fleet rows", () => {
     expect(
       machineRow(
         { ...local, resources: { ...old, cpuUtilization: null }, runningAgents: null },
-        false,
         false,
         1,
       ),
@@ -102,7 +99,6 @@ it("announces measured Linux capacity and missing per-agent counters", () => {
       },
     },
     false,
-    false,
     1000,
   );
   expect(row.accessibilityLabel).toContain("Headroom · 0 cores · unknown");
@@ -112,11 +108,11 @@ it("announces measured Linux capacity and missing per-agent counters", () => {
 it("does not announce cached capacity as current after a failed poll", () => {
   const row = machineRow(
     { ...local, resources: { ...resources, sampledAt: 1000, limitingFactor: "CPU" } },
-    false,
     true,
     1000,
   );
-  expect(row.cpu).toBeNull();
+  expect(row).toMatchObject({ cpu: 100, memory: 94, disk: "25 GB" });
+  expect(row.accessibilityLabel).toContain("Out of date");
   expect(row.accessibilityLabel).toContain("Stale sample");
   expect(row.accessibilityLabel).not.toContain("Limit · CPU");
 });
@@ -134,13 +130,36 @@ it("expires native resource warnings without expiring the waiting count", () => 
       diskAvailableBytes: 1,
     },
   };
-  expect(machineRow(machine, false, false, 6000)).toMatchObject({
+  expect(machineRow(machine, false, 6000)).toMatchObject({
     memoryWarning: true,
     diskWarning: true,
   });
-  expect(machineRow(machine, false, false, 6001)).toMatchObject({
+  expect(machineRow(machine, false, 6001)).toMatchObject({
     memoryWarning: false,
     diskWarning: false,
     waiting: true,
+  });
+});
+
+it("separates initial failure, reconnect, a different environment and recovery", () => {
+  const snapshot = { sampledAt: 1, machines: [local] };
+  const previous = { environmentId: "studio", snapshot };
+  expect(fleetDisplay("studio", null, true, null)).toEqual({
+    snapshot: null,
+    notice: "Couldn’t load the machine list.",
+  });
+  for (const current of [null, snapshot, { ...snapshot, sampledAt: 0, machines: [] }]) {
+    expect(fleetDisplay("studio", current, true, previous)).toEqual({
+      snapshot,
+      notice: "Machine readings are out of date.",
+    });
+  }
+  expect(fleetDisplay("studio", null, false, previous).notice).toContain("out of date");
+  expect(fleetDisplay("office", null, true, previous).snapshot).toBeNull();
+  expect(fleetDisplay("office", null, false, previous)).toEqual({ snapshot: null, notice: null });
+  const recovered = { ...snapshot, sampledAt: 2, machines: [] };
+  expect(fleetDisplay("studio", recovered, false, previous)).toEqual({
+    snapshot: recovered,
+    notice: null,
   });
 });
