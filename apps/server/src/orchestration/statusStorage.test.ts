@@ -1,3 +1,4 @@
+import packageJson from "../../package.json" with { type: "json" };
 import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
@@ -7,6 +8,7 @@ import {
   statusDisplayUpdates,
   MessageId,
   ProjectId,
+  TaskId,
   ThreadId,
   statusReplyText,
   type OrchestrationReadModel,
@@ -20,6 +22,7 @@ import {
   applyStatusUpsert,
   plannedRelease,
   statusExpiry,
+  decideStatusAction,
   decideStatusSet,
   statusReplyEvents,
   STATUS_DECISION_OWNER_ONLY,
@@ -34,10 +37,15 @@ const projectId = ProjectId.make("acme");
 const threadId = ThreadId.make("owner");
 const commandId = CommandId.make("set");
 const messageId = MessageId.make("reply");
-const model = (statuses: readonly ProjectStatus[]) =>
+const model = (statuses: readonly ProjectStatus[], project: object = { title: "Acme" }) =>
   ({
     projects: [
-      { id: projectId, deletedAt: null, assistant: { coordinatorThreadId: threadId, statuses } },
+      {
+        ...project,
+        id: projectId,
+        deletedAt: null,
+        assistant: { coordinatorThreadId: threadId, statuses },
+      },
     ],
     threads: [{ id: threadId, projectId, deletedAt: null, archivedAt: null }],
   }) as unknown as OrchestrationReadModel;
@@ -367,7 +375,7 @@ it("uses a planned release only on entry, retains its target and never binds leg
     change: Extract<ProjectStatusChange, { kind: "upsert" }>,
   ) => {
     const result = applyStatusUpsert({
-      readModel: model(statuses),
+      readModel: model(statuses, { title: "Control Plane" }),
       statuses,
       projectId,
       now,
@@ -394,6 +402,88 @@ it("uses a planned release only on entry, retains its target and never binds leg
   expect(write([legacy], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
   expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
 });
+
+it.effect.each([
+  { name: "another Project", project: { title: "Acme" }, own: false },
+  {
+    name: "another Project's repository",
+    project: {
+      title: "Acme",
+      repositoryIdentity: { canonicalKey: "github.com/acme/control-plane" },
+    },
+    own: false,
+  },
+  { name: "Control Plane", project: { title: "Control Plane" }, own: true },
+  {
+    name: "Control Plane's repository",
+    project: {
+      title: "App",
+      repositoryIdentity: { canonicalKey: "github.com/control-plane-apps/control-plane" },
+    },
+    own: true,
+  },
+])("plans this app's next release only for its own Project: $name", ({ project, own }) =>
+  Effect.gen(function* () {
+    const planned = own ? plannedRelease(packageJson.version) : undefined;
+    const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({
+      label,
+      complete: true,
+    }));
+    const write = (
+      statuses: ProjectStatus[],
+      change: Partial<Extract<ProjectStatusChange, { kind: "upsert" }>>,
+    ) => {
+      const result = applyStatusUpsert({
+        readModel: model(statuses, project),
+        statuses,
+        projectId,
+        now,
+        change: { ...row, outcomes, ...change },
+      });
+      if (typeof result === "string") throw new Error(result);
+      return result;
+    };
+    const act = (status: ProjectStatus, action: "next-deploy" | "done", version: string) =>
+      decideStatusAction(model([status], project), {
+        type: "project.status.action",
+        commandId,
+        projectId,
+        coordinatorThreadId: threadId,
+        statusId: status.id,
+        version,
+        action,
+        taskId: TaskId.make("task"),
+        createdAt: now,
+      }).pipe(Effect.map((event) => (event.payload as { status: ProjectStatus }).status));
+
+    const entered = write([], { statusKind: "in-progress", nextDeploy: true });
+    expect(entered.nextDeploy).toBe(true);
+    expect(entered.deployVersion).toBe(planned);
+    expect(write([entered], { statusKind: "done" }).deployVersion).toBe(planned);
+    const later = write([], { statusKind: "in-progress", nextDeploy: false });
+    expect((yield* act(later, "next-deploy", later.updatedAt)).deployVersion).toBe(planned);
+
+    // A version the coordinator supplied stays, however it compares with this server's.
+    for (const deployVersion of ["0.0.1", "18.45.0"]) {
+      const chosen = { deployVersion, deployVersionExplicit: true };
+      const move = write([], {
+        statusKind: "your-move",
+        action: "Check it.",
+        nextDeploy: true,
+        deployVersion,
+      });
+      expect(move).toMatchObject(chosen);
+      expect(yield* act(move, "done", move.kindSince!)).toMatchObject(chosen);
+      const done = write([move], { statusKind: "done" });
+      expect(done).toMatchObject(chosen);
+      if (!own) expect(write([done], { statusKind: "in-progress" })).toMatchObject(chosen);
+      // Rows written before supplied versions were marked are not moved to this app's release.
+      const { deployVersionExplicit: _, ...unmarked } = move;
+      if (!own)
+        expect((yield* act(unmarked, "done", move.kindSince!)).deployVersion).toBe(deployVersion);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it("keeps a queued manager in progress while a linked child runs", () => {
   const queued: ProjectStatus = {
