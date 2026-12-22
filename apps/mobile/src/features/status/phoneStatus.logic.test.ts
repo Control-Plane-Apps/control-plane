@@ -1,6 +1,7 @@
 import { statusDecisionContext } from "@cp/contracts";
 import {
-  statusCardHeight,
+  statusAttention,
+  targetedQuestions,
   statusCardDestination,
   statusReplies,
 } from "@cp/client-runtime/state/projectSummary";
@@ -12,7 +13,10 @@ import {
   phoneLineLabel,
   phoneStatusPageKey,
   phoneBoard,
-  phoneHasQuestions,
+  phoneHeaderTarget,
+  statusHeaderItems,
+  statusOpening,
+  phoneAnswerStore,
   phoneInactiveDot,
   phoneLine,
   selectedAnswers,
@@ -242,32 +246,34 @@ it("shows the same outcome progress for release and unslated work", () => {
   }
 });
 
-it("measures each opening once and only shrinks when space is lost", () => {
-  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
-  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
-  const first = statusCardHeight(undefined, 800, 563, 700);
-  expect(first).toBe(563);
-  for (const content of [120, 720, 300, 950, 750])
-    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
-  const small = statusCardHeight(first, 600, 750, 280);
-  expect(small).toBe(280);
-  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
-  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
-});
-
-it("lights the composer stack for a decision in the other tab until answered", () => {
-  const slated = status("export", { nextDeploy: true });
-  const other = status("choice", { kind: "decide", questions: [first] });
-  expect(phoneHasQuestions(phoneBoard([slated, other]))).toBe(true);
-  expect(
-    phoneHasQuestions(
-      phoneBoard([slated, { ...other, questions: [{ ...first, answeredAt: later }] }]),
-    ),
-  ).toBe(false);
-  expect(phoneHasQuestions(phoneBoard([slated, status("login", { kind: "your-move" })]))).toBe(
-    false,
-  );
-});
+it.each([true, false])(
+  "opens one visible line or the priority list, nextDeploy=%s",
+  (nextDeploy) => {
+    const action = status("login", { nextDeploy, kind: "your-move" });
+    const other = status("choice", {
+      nextDeploy: !nextDeploy,
+      kind: "decide",
+      questions: [first, second],
+    });
+    const target = (...rows: ProjectStatus[]) => phoneHeaderTarget(phoneBoard(rows));
+    expect(target(action, other)).toEqual({ next: nextDeploy });
+    expect(target(action, { ...other, questions: [{ ...first, answeredAt: later }] })).toEqual({
+      statusId: "login",
+    });
+    expect(
+      target(other, { ...action, dismissedAt: later }, { ...action, scheduleId: "a" }),
+    ).toEqual({ statusId: "choice", openedAt: second.openedAt });
+    expect(target(other, { ...other, id: "two" })).toEqual({ next: !nextDeploy });
+    expect(target(action, { ...action, id: "two" })).toEqual({ next: nextDeploy });
+    expect(statusCardDestination([action, other], target(action, other))).toEqual({
+      next: nextDeploy,
+    });
+    expect(phoneBoard([action, { ...other, nextDeploy }]).map((l) => l.stage)).toEqual([
+      "stuck",
+      "question",
+    ]);
+  },
+);
 
 it.each([true, false])(
   "updates the inactive phone indicator when Next deploy is selected=%s",
@@ -302,3 +308,115 @@ it("keeps readable phone decision context without legacy assignment and receipt 
     "This lets the team publish.",
   );
 });
+
+it("prioritizes action over question across tabs and highlights the requested version", () => {
+  const attention = (...statuses: ProjectStatus[]) =>
+    statusAttention(phoneBoard(statuses).map((line) => line.stage))?.symbol;
+  const choice = status("choice", { questions: [first, second], kind: "decide" });
+  expect(attention(choice)).toBe("?");
+  expect(attention(choice, status("login", { nextDeploy: true, kind: "your-move" }))).toBe("!");
+  expect(attention({ ...choice, questions: [] })).toBeUndefined();
+  const board = phoneBoard([
+    choice,
+    status("work"),
+    status("login", { kind: "your-move" }),
+    status("deploy choice", { nextDeploy: true, kind: "decide", questions: [second] }),
+  ]);
+  expect(phoneHeaderTarget(board)).toEqual({ next: false });
+  expect(board.filter((line) => !line.next).map((line) => line.status.id)).toEqual([
+    "login",
+    "choice",
+    "work",
+  ]);
+  expect(targetedQuestions([first, second], second.openedAt)).toEqual([second, first]);
+});
+
+it("keeps Status reachable with only ordinary progress and preserves existing tablet actions", () => {
+  const progress = phoneBoard([status("work", { kind: "in-progress" })]);
+  expect(phoneHeaderTarget(progress)).toEqual({});
+  const header = {
+    compactCoordinator: false,
+    compactMenu: false,
+    split: true,
+    assistant: ["Memory", "Schedules"],
+    center: ["Git"],
+    compact: ["More"],
+    status: "Status",
+  };
+  expect(statusHeaderItems(header)).toEqual(["Memory", "Schedules", "Git", "Status"]);
+  expect(statusHeaderItems({ ...header, split: false, compactMenu: true })).toEqual([
+    "More",
+    "Memory",
+    "Schedules",
+    "Status",
+  ]);
+  expect(statusHeaderItems({ ...header, split: false, compactCoordinator: true })).toEqual([
+    "Status",
+  ]);
+  expect(statusHeaderItems({ ...header, status: null })).toEqual(["Memory", "Schedules", "Git"]);
+});
+
+it.each(["approval", "userInput", "syncing", "composerReplaced"] as const)(
+  "does not queue taps during %s but keeps notification targets for later",
+  (gate) => {
+    const ready = {
+      approval: false,
+      userInput: false,
+      syncing: false,
+      composerReplaced: false,
+      focused: true,
+    };
+    expect(statusOpening({ ...ready, [gate]: true })).toEqual({
+      tap: "decline",
+      notification: "defer",
+    });
+    expect(statusOpening(ready)).toEqual({ tap: "open", notification: "open" });
+  },
+);
+
+it.each([true, false])(
+  "guards the same answer across dismissal, retaining rejected drafts (accepted=%s)",
+  async (accepted) => {
+    const store = phoneAnswerStore();
+    const key = "project:line";
+    const picks = { [first.openedAt]: { custom: "Only today" } };
+    const batch = selectedAnswers([first], picks);
+    store.change(key, picks);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let sends = 0;
+    const submit = () =>
+      store.submit(key, batch, async () => {
+        sends++;
+        await wait;
+        if (!accepted) throw new Error("offline");
+      });
+    const unsubscribe = store.subscribe(() => {});
+    const pending = submit();
+    unsubscribe();
+    expect(store.read(key).pending).toEqual([first.openedAt]);
+    await submit();
+    expect(sends).toBe(1);
+    let otherSends = 0;
+    await store.submit("project:other", batch, async () => {
+      otherSends++;
+    });
+    expect(otherSends).toBe(1);
+    release();
+    if (accepted) await pending;
+    else await expect(pending).rejects.toThrow("offline");
+    expect(store.read(key).picks).toEqual(accepted ? {} : picks);
+    expect(store.read(key).pending).toEqual([]);
+    await store.submit(key, batch, async () => {
+      sends++;
+    });
+    expect(sends).toBe(accepted ? 1 : 2);
+    const replacement = selectedAnswers([second], { [second.openedAt]: "recommended" });
+    await store.submit(key, replacement, async () => {
+      sends++;
+    });
+    expect(sends).toBe(accepted ? 2 : 3);
+  },
+);

@@ -474,20 +474,50 @@ export function agentSummarySubagents(
   ];
 }
 
-// The first layout measures the content. While open only a tighter space
-// constraint (such as the phone keyboard) can reduce the chosen height.
-export function statusCardHeight(
-  previous: number | undefined,
-  screen: number,
-  content: number,
-  available: number,
+export function statusAttention(stages: readonly string[]) {
+  if (stages.includes("stuck")) return { symbol: "!", label: "Action needed", color: "#dc2626" };
+  if (stages.includes("question"))
+    return { symbol: "?", label: "Question waiting", color: "#bd5100" };
+  return null;
+}
+
+// Bring a linked question to the top without changing the order of its siblings.
+export function targetedQuestions<T extends { openedAt: string }>(
+  questions: T[],
+  openedAt?: string,
 ) {
-  return Math.min(available, previous ?? Math.max(screen / 2, content));
+  const index = openedAt ? questions.findIndex((q) => q.openedAt === openedAt) : -1;
+  return index > 0
+    ? [
+        ...questions.slice(index, index + 1),
+        ...questions.slice(0, index),
+        ...questions.slice(index + 1),
+      ]
+    : questions;
 }
 
 export interface StatusCardTarget {
+  readonly next?: boolean;
   readonly statusId?: string | undefined;
   readonly openedAt?: string | undefined;
+}
+
+// Count visible lines across both tabs, even when one line has several questions.
+export function statusHeaderTarget(
+  lines: readonly {
+    row: ProjectStatus;
+    stage: string;
+    questions: readonly { openedAt: string }[];
+  }[],
+): StatusCardTarget {
+  const pending = lines.filter((l) => l.stage === "question" || l.stage === "stuck");
+  const first = pending[0];
+  if (!first) return {};
+  if (pending.length === 1) {
+    return { statusId: first.row.id, openedAt: first.questions[0]?.openedAt };
+  }
+  const preferred = pending.find((l) => l.stage === "stuck") ?? first;
+  return { next: !!preferred.row.nextDeploy };
 }
 
 // A link to a replaced question must never select its successor.
@@ -502,7 +532,9 @@ export function statusCardDestination(rows: readonly ProjectStatus[], target: St
       ))
   )
     return { id: row.id, next: !!row.nextDeploy };
-  return { next: rows.some((row) => row.nextDeploy && !row.dismissedAt && !row.scheduleId) };
+  return {
+    next: target.next ?? rows.some((row) => row.nextDeploy && !row.dismissedAt && !row.scheduleId),
+  };
 }
 
 // The line page can unmount while its message is in flight. Keep the retry ID

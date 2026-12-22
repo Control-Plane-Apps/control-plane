@@ -4868,32 +4868,8 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
   const coordinatorSince = coordinatorThinkingSince(activeLatestTurn);
-  const statusSurfaceAvailable = agentSummaryAvailable || assistantSummaryAvailable;
-  // Older workspaces persist a shared Summary tab. Retire only the coordinator's tab.
-  useEffect(() => {
-    if (
-      !activeThreadRef ||
-      !activeThreadKey ||
-      assistantRole !== "coordinator" ||
-      assistantSummaryAvailable ||
-      !activeProject ||
-      activeProject.assistant?.scope === "global" ||
-      !rightPanelState.surfaces.some((s) => s.kind === "status")
-    )
-      return;
-    if (rightPanelOpen && activeRightPanelSurface?.kind === "status")
-      requestStatusCard(activeThreadKey, {}, true);
-    useRightPanelStore.getState().closeSurface(activeThreadRef, "status");
-  }, [
-    activeThreadRef,
-    activeThreadKey,
-    assistantRole,
-    assistantSummaryAvailable,
-    activeProject,
-    rightPanelState.surfaces,
-    rightPanelOpen,
-    activeRightPanelSurface,
-  ]);
+  const statusSurfaceAvailable =
+    agentSummaryAvailable || assistantSummaryAvailable || statusBoardEnabled;
   // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
   useEffect(() => {
     if (!activeThreadRef || !assistantSummaryAvailable || shouldUseRightPanelSheet) return;
@@ -5031,6 +5007,23 @@ export default function ChatView(props: ChatViewProps) {
   useLayoutEffect(() => {
     liveDecisionContext.current = { activeThreadKey, serverMessages, mayAnswerDecision };
   }, [activeThreadKey, serverMessages, mayAnswerDecision]);
+  const statusPanel = useMemo(
+    () =>
+      statusBoardEnabled && activeThreadRef
+        ? {
+            open: rightPanelOpen && activeRightPanelSurface?.kind === "status",
+            show: openStatusSurface,
+            close: () => useRightPanelStore.getState().close(activeThreadRef),
+          }
+        : undefined,
+    [
+      statusBoardEnabled,
+      activeThreadRef,
+      rightPanelOpen,
+      activeRightPanelSurface,
+      openStatusSurface,
+    ],
+  );
   const statusCard = useStatusCard(
     projectStatuses,
     statusActions,
@@ -5043,6 +5036,7 @@ export default function ChatView(props: ChatViewProps) {
       !activePendingProgress
       ? activeThreadKey
       : null,
+    statusPanel,
   );
   const quoteReplyDraft = useQuoteReplyDraft(activeThreadKey ?? null);
   const startQuoteReply = useCallback(
@@ -6569,16 +6563,7 @@ export default function ChatView(props: ChatViewProps) {
       (isWorking && !quietWorking)
     )
       return;
-    if (!quietAssistant) {
-      if (
-        statusBoardEnabled &&
-        !statusCard.card &&
-        !activePendingApproval &&
-        !activePendingProgress
-      )
-        requestStatusCard(activeThreadKey, autoQuestion, true);
-      return;
-    }
+    if (!quietAssistant) return;
     requestDecision({
       threadKey: activeThreadKey,
       target: autoQuestion,
@@ -6595,7 +6580,7 @@ export default function ChatView(props: ChatViewProps) {
     statusBoardEnabled,
     activePendingApproval,
     activePendingProgress,
-    statusCard.card,
+
     threadSyncPhase,
     composerHasUnsentContent,
     statusReplyTag,
@@ -6618,6 +6603,26 @@ export default function ChatView(props: ChatViewProps) {
     !quoteReplyDraft &&
     composerHasUnsentContent &&
     quietDraftChanged(quiet, draftRevision);
+  const decisionWarning =
+    updatedQuestion || changedDraft ? (
+      <div className="pb-2 text-[13px] text-(--text-2)" role="status">
+        {updatedQuestion
+          ? "This question changed. "
+          : "The decision list changed while you were typing. "}
+        {quiet?.decisions.length || updatedQuestion ? (
+          <button
+            type="button"
+            className="cursor-pointer font-medium text-(--text) underline"
+            onClick={() => {
+              if (updatedQuestion) startStatusReply(updatedQuestion);
+              switchRevision();
+            }}
+          >
+            {updatedQuestion ? "Answer the new one" : "Use the current questions"}
+          </button>
+        ) : null}
+      </div>
+    ) : null;
   const snoozeNow = new Date().toISOString();
   const activeThreadSnoozed =
     activeThreadShell !== null &&
@@ -10745,6 +10750,11 @@ export default function ChatView(props: ChatViewProps) {
       <BookmarksSurface threadRef={activeThreadRef} />
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
+    ) : renderedRightPanelSurface?.kind === "status" && statusBoardEnabled ? (
+      <>
+        {decisionWarning}
+        {statusCard.card}
+      </>
     ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
       <AgentSummary
         changes={agentSummaryChanges(gitStatusQuery.data ?? null)}
@@ -10962,6 +10972,7 @@ export default function ChatView(props: ChatViewProps) {
             globalAssistantChrome.header
           ) : (
             <ChatHeader
+              statusButton={statusCard.button}
               assistantRole={assistantRole}
               {...(assistantRole === "agent"
                 ? { onOpenCoordinator: openActiveCoordinator, onOpenManager: openLinkedThread }
@@ -11256,7 +11267,7 @@ export default function ChatView(props: ChatViewProps) {
               >
                 <div
                   data-chat-composer-stack="true"
-                  data-status-open={statusCard.card ? "true" : undefined}
+
                   className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--msg-width)"
                 >
                   {isDraftHeroState ? (
@@ -11279,26 +11290,8 @@ export default function ChatView(props: ChatViewProps) {
                       </div>
                     </div>
                   ) : null}
-                  {statusCard.card ?? <DecisionDeckSlot className="pb-2.5" />}
-                  {updatedQuestion || changedDraft ? (
-                    <div className="pb-2 text-[13px] text-(--text-2)" role="status">
-                      {updatedQuestion
-                        ? "This question changed. "
-                        : "The decision list changed while you were typing. "}
-                      {quiet?.decisions.length || updatedQuestion ? (
-                        <button
-                          type="button"
-                          className="cursor-pointer font-medium text-(--text) underline"
-                          onClick={() => {
-                            if (updatedQuestion) startStatusReply(updatedQuestion);
-                            switchRevision();
-                          }}
-                        >
-                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  {!projectCoordinator && <DecisionDeckSlot className="pb-2.5" />}
+                  {!projectCoordinator && decisionWarning}
                   <div
                     className="relative"
                     style={
@@ -11311,8 +11304,6 @@ export default function ChatView(props: ChatViewProps) {
                       <ComposerSurface.Host>
                         <div ref={attachDraftHeroComposerAnchorRef} className="relative z-10">
                           <ChatComposer
-                            statusOpen={statusCard.card !== null}
-                            statusButton={statusCard.button}
                             checkoutSettings={
                               activeProject
                                 ? {

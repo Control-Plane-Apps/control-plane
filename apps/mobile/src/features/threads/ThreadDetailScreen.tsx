@@ -1,3 +1,5 @@
+import { statusOpening } from "../status/phoneStatus.logic";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
 import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import {
   quietDraftChanged,
@@ -50,6 +52,7 @@ import * as Haptics from "expo-haptics";
 import {
   memo,
   useCallback,
+  useImperativeHandle,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -79,7 +82,6 @@ import Animated, {
   Easing,
   FadeInDown,
   FadeOut,
-  ZoomOut,
   ReduceMotion,
   useAnimatedReaction,
   useAnimatedStyle,
@@ -140,9 +142,8 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
 
 export interface ThreadDetailScreenProps {
-  readonly statusTarget?:
-    | import("@cp/client-runtime/state/projectSummary").StatusCardTarget
-    | undefined;
+  readonly statusOpener: React.RefObject<((target: StatusCardTarget) => void) | null>;
+  readonly statusTarget?: StatusCardTarget | undefined;
   readonly consumeStatusTarget: () => void;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
@@ -401,25 +402,31 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       ? 0
       : Math.max(insets.bottom, 12);
   const focusedThread = useIsFocused();
+  const opening = statusOpening({
+    approval: !!props.activePendingApproval,
+    userInput: !!props.activePendingUserInput,
+    composerReplaced: !!props.replaceComposer,
+    syncing: props.threadSyncStatus === "synchronizing",
+    focused: focusedThread,
+  });
   const statusCard = usePhoneStatus(
     focusedThread ? props.assistantTimeline : null,
     selectedThreadKey,
-    Math.max(
-      170,
-      windowHeight -
-        navigationHeaderHeight -
-        (isKeyboardVisible ? liveKeyboardHeight : composerBottomInset) -
-        (composerExpanded ? 142 : 92),
-    ),
-    props.onChangeDraftMessage,
-    props.activePendingApproval ||
-      props.activePendingUserInput ||
-      props.replaceComposer ||
-      props.threadSyncStatus === "synchronizing"
-      ? undefined
-      : props.statusTarget,
+    opening.notification === "open" ? props.statusTarget : undefined,
     props.consumeStatusTarget,
   );
+  useImperativeHandle(props.statusOpener, () => (target: StatusCardTarget) => {
+    if (opening.tap === "decline") {
+      Alert.alert(
+        "Status",
+        props.threadSyncStatus === "synchronizing"
+          ? "Wait for this conversation to sync, then try again."
+          : "Finish the current request, then open Status again.",
+      );
+      return;
+    }
+    statusCard.show(target);
+  });
   const contentPresentationKind = props.contentPresentation.kind;
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer
@@ -987,6 +994,29 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     !reply &&
     !!props.draftMessage.trim() &&
     quietDraftChanged(quietContext?.state, quietContext?.draftRevision);
+  const decisionWarning =
+    quietContext && (updatedQuestion || changedDraft) ? (
+      <View className="px-5">
+        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
+          {updatedQuestion
+            ? "This question changed."
+            : "The decision list changed while you were typing."}
+        </Text>
+        {updatedQuestion || quietContext.state.decisions.length ? (
+          <Pressable
+            accessibilityRole="button"
+            className="min-h-11 justify-center"
+            onPress={() => {
+              if (updatedQuestion)
+                setStatusReplyTag(selectedThreadKey, statusReplyTagFor(updatedQuestion, "answer"));
+              switchQuietDraft(selectedThreadKey, quietContext.state.revision);
+            }}
+          >
+            <Text>{updatedQuestion ? "Answer the new one" : "Use the current questions"}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : null;
   useQuietRead(
     props.environmentId,
     props.selectedThread.id,
@@ -1065,6 +1095,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
 
   return (
     <View className="flex-1">
+      {statusCard.screen(decisionWarning)}
       {showContent ? (
         <View
           style={{
@@ -1215,41 +1246,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     />
                   </Animated.View>
                 ) : null}
-                {quietContext && (updatedQuestion || changedDraft) ? (
-                  <View className="px-5">
-                    <Text
-                      accessibilityLiveRegion="polite"
-                      className="text-[15px] text-foreground-muted"
-                    >
-                      {updatedQuestion
-                        ? "This question changed."
-                        : "The decision list changed while you were typing."}
-                    </Text>
-                    {updatedQuestion || quietContext.state.decisions.length ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        className="min-h-11 justify-center"
-                        onPress={() => {
-                          if (updatedQuestion)
-                            setStatusReplyTag(
-                              selectedThreadKey,
-                              statusReplyTagFor(updatedQuestion, "answer"),
-                            );
-                          switchQuietDraft(selectedThreadKey, quietContext.state.revision);
-                        }}
-                      >
-                        <Text>
-                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-                {activeUserInputRequestId === null && !props.replaceComposer && statusCard.card ? (
-                  <Animated.View exiting={ZoomOut.duration(140).reduceMotion(ReduceMotion.System)}>
-                    {statusCard.card}
-                  </Animated.View>
-                ) : props.composerAccessory && activeUserInputRequestId === null ? (
+                {!statusCard.isCoordinator && decisionWarning}
+                {props.composerAccessory && activeUserInputRequestId === null ? (
                   <View
                     className="shrink-0 px-5 pb-1"
                     style={
@@ -1320,7 +1318,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   />
                 ) : null}
                 <ThreadComposer
-                  statusButton={statusCard.button}
                   replyContext={reply}
                   replyBar={
                     reply ? (
@@ -1360,7 +1357,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     props.creationState?.kind === "preparing" ? "Starting the task…" : null
                   }
                   bottomInset={composerBottomInset}
-                  onChangeDraftMessage={statusCard.onChange}
+                  onChangeDraftMessage={props.onChangeDraftMessage}
                   onPickDraftMedia={props.onPickDraftMedia}
                   onPickDraftFiles={props.onPickDraftFiles}
                   onNativePasteText={props.onNativePasteText}

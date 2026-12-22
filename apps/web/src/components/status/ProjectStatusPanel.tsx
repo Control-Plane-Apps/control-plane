@@ -9,3 +9,11 @@ export function useMinuteNow(): number {
   }, []);
   return now;
 }
+
+export function ProjectStatusPanel({ children }: { children: React.ReactNode }) {
+  return (
+    <section className="sc-card" aria-label="Status">
+      {children}
+    </section>
+  );
+}

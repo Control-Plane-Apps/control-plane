@@ -1,3 +1,7 @@
+import { StatusToggle } from "../status/PhoneStatusIcons";
+import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
+import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
 import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
@@ -172,7 +176,7 @@ type ThreadRouteScreenRouteProps = StaticScreenProps<{
   /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
   readonly projectCoordinator?: boolean;
   readonly decisionsOpen?: boolean;
-  readonly statusCard?: import("@cp/client-runtime/state/projectSummary").StatusCardTarget;
+  readonly statusCard?: StatusCardTarget;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -422,7 +426,23 @@ function ThreadRouteContent(
   const markReadingQuiet = useCallback((open: boolean) => {
     readingQuiet.current = open;
   }, []);
-  const quietDeck = useQuietDeck(selectedThreadProject, routeThreadIdentity ?? "", quiet);
+  const statusOpener = useRef<((target: StatusCardTarget) => void) | null>(null);
+  const openStatus = useCallback((target: StatusCardTarget) => {
+    if (statusOpener.current) statusOpener.current(target);
+    else Alert.alert("Status", "Wait for the conversation to load, then try again.");
+  }, []);
+  const statusTarget = useMemo(
+    () => params.statusCard ?? (params.decisionsOpen ? {} : undefined),
+    [params.statusCard, params.decisionsOpen],
+  );
+  const coordinatorBoard =
+    assistantTimeline?.role === "coordinator" && !assistantTimeline.globalAssistant;
+  const quietDeck = useQuietDeck(
+    selectedThreadProject,
+    routeThreadIdentity ?? "",
+    quiet,
+    coordinatorBoard ? openStatus : undefined,
+  );
   const renderBeforeMessage = useMemo(
     () =>
       quiet && quietHistory?.updates.before.size && selectedThreadProject
@@ -473,9 +493,22 @@ function ThreadRouteContent(
   const projectChrome = useProjectPhoneChrome({
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
-    decisionsOpen: params.decisionsOpen === true,
-    closeDecisions: () => navigation.dispatch(CommonActions.setParams({ decisionsOpen: false })),
   });
+  const statuses = selectedThreadProject?.assistant?.statuses;
+  const statusToggle = useMemo(() => {
+    if (!coordinatorBoard) return null;
+    const lines = phoneBoard(statuses ?? []);
+    return <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />;
+  }, [coordinatorBoard, statuses, openStatus]);
+  const statusItem = useMemo<NativeStackHeaderItem | null>(() => {
+    if (!statusToggle || Platform.OS !== "ios") return null;
+    return {
+      type: "custom",
+      identifier: "project-status",
+      hidesSharedBackground: true,
+      element: statusToggle,
+    };
+  }, [statusToggle]);
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
     Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
@@ -491,7 +524,7 @@ function ThreadRouteContent(
     ? coordinatorTitleMaxWidth({
         windowWidth,
         safeAreaHorizontal: Math.max(safeAreaInsets.left, safeAreaInsets.right),
-        hasStatusCount: false,
+        hasStatusCount: projectChrome !== null,
       })
     : undefined;
   const projectHeader = useCallback(
@@ -1299,9 +1332,12 @@ function ThreadRouteContent(
           statuses={selectedThreadProject?.assistant?.statuses}
         >
           <ThreadDetailScreen
-            statusTarget={params.statusCard}
+            statusOpener={statusOpener}
+            statusTarget={statusTarget}
             consumeStatusTarget={() =>
-              navigation.dispatch(CommonActions.setParams({ statusCard: undefined }))
+              navigation.dispatch(
+                CommonActions.setParams({ statusCard: undefined, decisionsOpen: false }),
+              )
             }
             selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
             repository={selectedThreadProject?.repositoryIdentity ?? null}
@@ -1396,9 +1432,7 @@ function ThreadRouteContent(
             }
             composerPlaceholder={assistantScreen?.composerPlaceholder}
             replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
-            composerAccessory={
-              quietDeck.deck ?? assistantScreen?.composerAccessory ?? projectChrome?.deck
-            }
+            composerAccessory={quietDeck.deck ?? assistantScreen?.composerAccessory}
             composerBottomLift={
               assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
             }
@@ -1409,7 +1443,9 @@ function ThreadRouteContent(
                     draftRevision: composer.draftQuietRevision,
                     statuses: selectedThreadProject?.assistant?.statuses ?? [],
                     auto:
-                      autoDecision && cardForDecision(autoDecision, quietDeck.decisions)
+                      !coordinatorBoard &&
+                      autoDecision &&
+                      cardForDecision(autoDecision, quietDeck.decisions)
                         ? {
                             target: autoDecision,
                             blocked: () => conversing || !!quietDeck.deck || readingQuiet.current,
@@ -1484,7 +1520,7 @@ function ThreadRouteContent(
           assistantTab,
           projectChrome !== null,
           projectChrome?.iosLeftItems ?? null,
-          projectChrome?.iosRightItems ?? null,
+          statusItem,
           themeAppearance,
         ]}
         options={{
@@ -1540,19 +1576,18 @@ function ThreadRouteContent(
           unstable_headerRightItems:
             Platform.OS === "ios" && assistantScreen !== null
               ? () => [...assistantScreen.iosRightItems]
-              : Platform.OS === "ios" && projectChrome !== null
-                ? () => [...projectChrome.iosRightItems]
-                : Platform.OS === "ios"
-                  ? () =>
-                      assistantHeader.compactProjectItems !== null
-                        ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
-                        : [
-                            ...assistantHeader.iosItems,
-                            ...(layout.usesSplitView
-                              ? threadCenterHeaderItems
-                              : compactRightHeaderItems),
-                          ]
-                  : undefined,
+              : Platform.OS === "ios"
+                ? () =>
+                    statusHeaderItems<NativeStackHeaderItem | Record<string, unknown>>({
+                      compactCoordinator: projectChrome !== null,
+                      compactMenu: assistantHeader.compactProjectItems !== null,
+                      split: layout.usesSplitView,
+                      assistant: assistantHeader.iosItems,
+                      compact: compactRightHeaderItems,
+                      center: threadCenterHeaderItems,
+                      status: statusItem,
+                    })
+                : undefined,
           unstable_headerSubtitle:
             assistantScreen !== null || showProjectHeader
               ? undefined
@@ -1568,18 +1603,21 @@ function ThreadRouteContent(
           subtitle={assistantScreen !== null ? "Today" : assistantHeader.subtitle}
           leading={<AndroidWorkspaceSidebarButton />}
           trailing={
-            fileInspector.supported && selectedThreadCwd !== null ? (
-              <AndroidHeaderIconButton
-                accessibilityLabel={
-                  inspectorMode !== null && panes.auxiliaryPaneVisible
-                    ? "Hide inspector"
-                    : "Show inspector"
-                }
-                icon="sidebar.right"
-                selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
-                onPress={handleToggleInspector}
-              />
-            ) : null
+            <>
+              {fileInspector.supported && selectedThreadCwd !== null ? (
+                <AndroidHeaderIconButton
+                  accessibilityLabel={
+                    inspectorMode !== null && panes.auxiliaryPaneVisible
+                      ? "Hide inspector"
+                      : "Show inspector"
+                  }
+                  icon="sidebar.right"
+                  selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
+                  onPress={handleToggleInspector}
+                />
+              ) : null}
+              {statusToggle}
+            </>
           }
           onBack={
             layout.usesSplitView

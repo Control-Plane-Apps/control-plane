@@ -1,4 +1,3 @@
-import { statusCardHeight } from "@cp/client-runtime/state/projectSummary";
 import {
   recommendationReplyText,
   sentRecommendationKeys,
@@ -98,7 +97,7 @@ it("recognizes an older user action without an explicit kind as stuck", () => {
   expect(cardLines([row("handoff", { state: "needs-you" })])[0]?.state).toBe("stuck");
 });
 
-it("places user actions after questions and before other blocked lines", () => {
+it("places user actions before questions and other blocked lines", () => {
   const lines = cardLines([
     row("waiting", { kind: "waiting", signal: "hold" }),
     row("review", {
@@ -110,11 +109,11 @@ it("places user actions after questions and before other blocked lines", () => {
     row("decide", { kind: "decide", decision: second }),
   ]);
   expect(lines.map((l) => [l.row.id, l.state])).toEqual([
-    ["decide", "question"],
     ["review", "stuck"],
+    ["decide", "question"],
     ["waiting", "working"],
   ]);
-  expect(lines[1]?.questions).toEqual([]);
+  expect(lines[0]?.questions).toEqual([]);
 });
 
 it("requires Status support and an operating session on the owning environment", () => {
@@ -268,17 +267,4 @@ it("shows the same outcome progress for release and unslated work", () => {
     });
     expect(cardLines([item])[0]?.progress).toBeCloseTo(2 / 3);
   }
-});
-
-it("measures each opening once and only shrinks when space is lost", () => {
-  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
-  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
-  const first = statusCardHeight(undefined, 800, 563, 700);
-  expect(first).toBe(563);
-  for (const content of [120, 720, 300, 950, 750])
-    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
-  const small = statusCardHeight(first, 600, 750, 280);
-  expect(small).toBe(280);
-  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
-  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
 });

@@ -354,6 +354,7 @@ function RightPanelEmptyState(props: {
   agentsAvailable: boolean;
   deviceAvailable: boolean;
   statusAvailable: boolean;
+  projectCoordinator?: boolean;
   liveAgentCount: number;
 }) {
   // -1 means no highlight: it only appears on hover or arrow use.
@@ -426,7 +427,7 @@ function RightPanelEmptyState(props: {
       badgeCount: 0,
     },
     {
-      label: "Summary",
+      label: props.projectCoordinator ? "Status" : "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
@@ -1007,7 +1008,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       onClick: props.onAddDevice,
     },
     {
-      label: "Summary",
+      label: props.projectCoordinator ? "Status" : "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
@@ -1247,7 +1248,9 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                 surface.relativePath === "MEMORY.md" &&
                 !surface.attachment
                   ? "Memory"
-                  : surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
+                  : surface.kind === "status" && props.projectCoordinator
+                    ? "Status"
+                    : surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
               const previewTabId = previewTabIdOf(surface, props.previewSessions);
               // Desktop state is keyed by the session id, but desktop actions
               // must be addressed with the runtime id.
@@ -1415,7 +1418,6 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onKeyDownCapture={handleAddSurfaceMenuKeyDown}
                 >
                   {addSurfaceActions.map((action) => {
-                    if (action.label === "Summary" && props.projectCoordinator) return null;
                     const Icon = action.icon;
                     // Browser collapses into one row: clicking the trigger opens
                     // the default profile (the common case stays one click),
@@ -1561,6 +1563,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             pullRequestsAvailable={props.pullRequestsAvailable}
             agentsAvailable={props.agentsAvailable}
             deviceAvailable={props.deviceAvailable}
+            projectCoordinator={!!props.projectCoordinator}
             statusAvailable={props.statusAvailable}
             liveAgentCount={props.liveAgentCount}
           />
