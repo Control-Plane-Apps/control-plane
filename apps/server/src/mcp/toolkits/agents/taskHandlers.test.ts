@@ -1560,6 +1560,46 @@ describe("proposals: withdraw, edit, add and dismiss", () => {
     ),
   );
 
+  it.effect("answering a suggestion already added says so and leaves the one task as it is", () =>
+    run(
+      Effect.gen(function* () {
+        const proposed = yield* tools.propose(ACME_COORD, { title: "Confirm the copy" });
+        const answer = (accept: boolean) =>
+          dispatch({
+            type: "task.proposal.respond",
+            commandId: cid(),
+            taskId: proposed.task.id,
+            accept,
+            createdAt: SEEDED_AT,
+          });
+        yield* answer(true);
+        const added = yield* storedTask(proposed.task.id);
+        expect((yield* errorOf(answer(true))).message).toMatch(/already added/);
+        expect((yield* errorOf(answer(false))).message).toMatch(/already added/);
+        expect(yield* storedTask(proposed.task.id)).toEqual(added);
+      }),
+    ),
+  );
+
+  it.effect("adding a dismissed suggestion says it is gone and adds nothing", () =>
+    run(
+      Effect.gen(function* () {
+        const proposed = yield* tools.propose(ACME_COORD, { title: "Confirm the copy" });
+        const answer = (accept: boolean) =>
+          dispatch({
+            type: "task.proposal.respond",
+            commandId: cid(),
+            taskId: proposed.task.id,
+            accept,
+            createdAt: SEEDED_AT,
+          });
+        yield* answer(false);
+        expect((yield* errorOf(answer(true))).message).toMatch(/dismissed, withdrawn or deleted/);
+        expect(yield* storedTask(proposed.task.id)).toBeUndefined();
+      }),
+    ),
+  );
+
   it.effect("the Assistant adds or dismisses proposals by id or by Project (Add all)", () =>
     run(
       Effect.gen(function* () {

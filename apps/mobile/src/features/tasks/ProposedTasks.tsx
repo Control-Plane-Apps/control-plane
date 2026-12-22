@@ -9,7 +9,7 @@ import { ControlPill } from "../../components/ControlPill";
 import { AppText as Text } from "../../components/AppText";
 import { cn } from "../../lib/cn";
 import { RowSeparator, TaskCard } from "./taskUi";
-import type { TaskActions } from "./useMobileTasks";
+import { usePendingProposalAnswers, type TaskActions } from "./useMobileTasks";
 
 export function ProposedTasks(props: {
   readonly tasks: ReadonlyArray<Task>;
@@ -23,8 +23,10 @@ export function ProposedTasks(props: {
   readonly inline?: boolean;
 }) {
   const { tasks, projects, today, actions } = props;
+  const pending = usePendingProposalAnswers();
   if (tasks.length === 0) return null;
   const addAllLabel = addAllProposalsLabel(tasks.length);
+  const allPending = tasks.every((task) => pending.has(task.id));
   const rows = tasks.map((task, index) => (
     <View key={task.id}>
       {index > 0 ? <RowSeparator /> : null}
@@ -33,6 +35,7 @@ export function ProposedTasks(props: {
         project={projects.find((project) => project.id === task.proposal?.projectId)}
         home={props.showHome ? formatTaskHome(task.home, today) : null}
         actions={actions}
+        pending={pending.get(task.id)}
         highlighted={props.highlightIds?.has(task.id) === true}
       />
     </View>
@@ -50,12 +53,21 @@ export function ProposedTasks(props: {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={addAllLabel}
+            accessibilityState={{ disabled: allPending, busy: allPending }}
+            disabled={allPending}
             onPress={() => {
               for (const task of tasks) void actions.respond(task, true);
             }}
             className="ml-auto min-h-11 justify-center pl-3"
           >
-            <Text className="text-[14px] font-t3-bold text-foreground">{addAllLabel}</Text>
+            <Text
+              className={cn(
+                "text-[14px] font-t3-bold",
+                allPending ? "text-foreground-muted" : "text-foreground",
+              )}
+            >
+              {addAllLabel}
+            </Text>
           </Pressable>
         ) : null}
       </View>
@@ -69,6 +81,7 @@ function ProposedTaskRow(props: {
   readonly project: EnvironmentProject | undefined;
   readonly home: string | null;
   readonly actions: TaskActions;
+  readonly pending: "add" | "dismiss" | undefined;
   readonly highlighted: boolean;
 }) {
   const { task, actions, project } = props;
@@ -90,8 +103,9 @@ function ProposedTaskRow(props: {
           {props.home ? ` · ${props.home}` : ""}
         </Text>
       </View>
-      {actions.macReachable ? (
-        <ProposalButtons task={task} actions={actions} />
+      {/* An answer under way keeps its buttons while the Mac reconnects. */}
+      {actions.macReachable || props.pending !== undefined ? (
+        <ProposalButtons task={task} actions={actions} pending={props.pending} />
       ) : (
         // Proposals live on the Mac: say so instead of failing on tap.
         <Pressable
@@ -107,24 +121,40 @@ function ProposedTaskRow(props: {
   );
 }
 
-function ProposalButtons(props: { readonly task: Task; readonly actions: TaskActions }) {
-  const { task, actions } = props;
+function ProposalButtons(props: {
+  readonly task: Task;
+  readonly actions: TaskActions;
+  readonly pending: "add" | "dismiss" | undefined;
+}) {
+  const { task, actions, pending } = props;
+  const busy = pending !== undefined;
   return (
     <View className="flex-row items-center gap-1.5">
       <ControlPill
         variant="primary"
-        label="Add"
-        accessibilityLabel={`Add ${task.title}`}
+        label={pending === "add" ? "Adding" : "Add"}
+        accessibilityLabel={`${pending === "add" ? "Adding" : "Add"} ${task.title}`}
+        disabled={busy}
+        busy={pending === "add"}
         onPress={() => void actions.respond(task, true)}
       />
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Dismiss ${task.title}`}
+        accessibilityLabel={`${pending === "dismiss" ? "Dismissing" : "Dismiss"} ${task.title}`}
+        accessibilityState={{ disabled: busy, busy: pending === "dismiss" }}
+        disabled={busy}
         onPress={() => void actions.respond(task, false)}
         hitSlop={3}
         className="min-h-[38px] justify-center rounded-full px-4"
       >
-        <Text className="text-[14.5px] font-t3-medium text-foreground-secondary">Dismiss</Text>
+        <Text
+          className={cn(
+            "text-[14.5px] font-t3-medium",
+            busy ? "text-foreground-muted" : "text-foreground-secondary",
+          )}
+        >
+          {pending === "dismiss" ? "Dismissing" : "Dismiss"}
+        </Text>
       </Pressable>
     </View>
   );

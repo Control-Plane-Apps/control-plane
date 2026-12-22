@@ -461,8 +461,16 @@ const respondToProposal = Effect.fn("respondToProposal")(function* (
   command: TaskProposalRespondCommand | TaskAgentRespondCommand,
 ): Decided {
   const stored = findTask(readModel, command.taskId);
-  if (stored === undefined || !isProposedTask(stored)) {
-    return yield* invariant(command.type, "That proposal is no longer waiting.");
+  if (stored === undefined) {
+    return yield* invariant(
+      command.type,
+      "That suggestion was dismissed, withdrawn or deleted, so it is no longer waiting.",
+    );
+  }
+  // Refused, not written again: Task Sync would push the rewrite as the newest
+  // edit, over changes made on another device. Clients treat it as done.
+  if (!isProposedTask(stored)) {
+    return yield* invariant(command.type, "That suggestion was already added to your tasks.");
   }
   if (!command.accept) return yield* taskEvent(command, stored.id, null);
   const accepted: Task = {

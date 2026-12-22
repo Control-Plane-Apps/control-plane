@@ -22,6 +22,7 @@ import {
   type TaskOrderOverride,
 } from "./taskDrag.logic";
 import { TaskGripIcon, TaskCheckbox, TaskRow, type TaskRowContext } from "./TaskRow";
+import { usePendingProposalAnswers } from "./useTaskActions";
 
 /** Reserve the same grip gutter for tasks, completed rows and inline entry. */
 export function TaskGroup({ children }: { readonly children: ReactNode }) {
@@ -185,7 +186,9 @@ export function ProposedTasks(props: {
   readonly title?: string;
 }) {
   const { tasks, context } = props;
+  const pending = usePendingProposalAnswers();
   if (tasks.length === 0) return null;
+  const allPending = tasks.every((task) => pending.has(task.id));
   const addAll = () => {
     for (const task of tasks) void context.actions.respond(task, true);
   };
@@ -196,7 +199,9 @@ export function ProposedTasks(props: {
         {tasks.length > 1 ? (
           <button
             type="button"
-            className="cursor-pointer text-(--text-2) hover:underline"
+            className="cursor-pointer text-(--text-2) hover:underline disabled:pointer-events-none disabled:opacity-64"
+            disabled={allPending}
+            aria-busy={allPending || undefined}
             onClick={addAll}
           >
             {addAllProposalsLabel(tasks.length)}
@@ -205,15 +210,24 @@ export function ProposedTasks(props: {
       </div>
       <ul className="flex flex-col gap-2.5">
         {tasks.map((task) => (
-          <ProposedTaskRow key={task.id} task={task} context={context} />
+          <ProposedTaskRow
+            key={task.id}
+            task={task}
+            context={context}
+            pending={pending.get(task.id)}
+          />
         ))}
       </ul>
     </section>
   );
 }
 
-function ProposedTaskRow(props: { readonly task: Task; readonly context: TaskRowContext }) {
-  const { task, context } = props;
+function ProposedTaskRow(props: {
+  readonly task: Task;
+  readonly context: TaskRowContext;
+  readonly pending: "add" | "dismiss" | undefined;
+}) {
+  const { task, context, pending } = props;
   const source = context.projects.find((candidate) => candidate.id === task.proposal?.projectId);
   const sourceLabel = source ? projectSourceLabel(source, "coordinator") : "Coordinator";
   const homeLabel =
@@ -244,19 +258,23 @@ function ProposedTaskRow(props: { readonly task: Task; readonly context: TaskRow
         <Button
           size="compact"
           className="px-3 text-[0.78125rem] sm:text-[0.78125rem]"
-          aria-label={`Add ${task.title}`}
+          aria-label={`${pending === "add" ? "Adding" : "Add"} ${task.title}`}
+          aria-busy={pending === "add" || undefined}
+          disabled={pending !== undefined}
           onClick={() => void context.actions.respond(task, true)}
         >
-          Add
+          {pending === "add" ? "Adding" : "Add"}
         </Button>
         <Button
           size="compact"
           variant="ghost"
           className="px-3 text-[0.78125rem] text-(--text-2) sm:text-[0.78125rem]"
-          aria-label={`Dismiss ${task.title}`}
+          aria-label={`${pending === "dismiss" ? "Dismissing" : "Dismiss"} ${task.title}`}
+          aria-busy={pending === "dismiss" || undefined}
+          disabled={pending !== undefined}
           onClick={() => void context.actions.respond(task, false)}
         >
-          Dismiss
+          {pending === "dismiss" ? "Dismissing" : "Dismiss"}
         </Button>
       </div>
     </li>

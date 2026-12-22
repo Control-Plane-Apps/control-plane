@@ -2,7 +2,14 @@ import {
   filterTasksByProject,
   resolveTaskAssignedProject,
 } from "@cp/client-runtime/state/projects";
-import { ProjectId, ThreadId, type Task, type TaskId, type TaskPatch } from "@cp/contracts";
+import {
+  isProposedTask,
+  ProjectId,
+  ThreadId,
+  type Task,
+  type TaskId,
+  type TaskPatch,
+} from "@cp/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -107,6 +114,26 @@ describe("layerMacFields", () => {
     const deletedOnPhone = task("gone");
     const layered = layerMacFields([task("a")], [proposal, deletedOnPhone]);
     expect(layered.map((t) => t.id)).toEqual(["a", "p"]);
+  });
+});
+
+describe("a suggestion the Mac's last snapshot still shows as waiting", () => {
+  const LATER = "2026-11-20T12:05:00.000Z";
+  const waiting = (updatedAt = AT) =>
+    task("p", {
+      updatedAt,
+      proposal: { projectId: "x" as never, threadId: "c" as never, proposedAt: AT } as never,
+    });
+
+  it("is already added once the phone's synced copy has it", () => {
+    const [layered] = layerMacFields([task("p", { updatedAt: LATER })], [waiting()]);
+    expect(isProposedTask(layered!)).toBe(false);
+    expect(layered!.proposal).toMatchObject({ projectId: "x", threadId: "c" });
+  });
+
+  it("still waits when the Mac put it back after it was added", () => {
+    const [layered] = layerMacFields([task("p")], [waiting(LATER)]);
+    expect(isProposedTask(layered!)).toBe(true);
   });
 });
 
