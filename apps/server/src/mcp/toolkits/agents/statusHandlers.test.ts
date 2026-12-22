@@ -375,6 +375,32 @@ describe("status tool access", () => {
 });
 
 describe("cp_status_set", () => {
+  it.effect("keeps state and readable copy when a coordinator posts internal diagnostics", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const summary = "Phone checks passed. Desktop checks are next.";
+        yield* tools.set(COORDINATOR, {
+          kind: "queued",
+          id: "phone",
+          title: "Phone support",
+          summary,
+        });
+        const result = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "phone",
+          summary: "PR #123",
+          update: "Receipt abcdef0123",
+          detail: "scope v2",
+        });
+        expect(result).toMatchObject({
+          boardWarning: expect.stringContaining("State saved"),
+          status: { kind: "in-progress", summary },
+        });
+        expect(result.status?.detail).toBeFalsy();
+      }),
+    ),
+  );
   it.effect("writes a workstream with a decision as needs-you, and lists those first", () =>
     withSeededEngine(
       Effect.gen(function* () {

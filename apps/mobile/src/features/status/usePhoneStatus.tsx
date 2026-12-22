@@ -3,7 +3,7 @@ import {
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { useEffect, useMemo, useState } from "react";
-import { Keyboard } from "react-native";
+import { Keyboard, useWindowDimensions } from "react-native";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
@@ -47,6 +47,12 @@ export function usePhoneStatus(
     if (target && handled === target) consume();
   }, [handled, target, consume]);
   const open = !!project && selected?.key === key;
+  const { height } = useWindowDimensions();
+  const [opening, setOpening] = useState<{ key: string; height: number }>();
+  if (open && opening?.key !== key) {
+    const rows = lines.filter((l) => l.next === selected.next).length;
+    setOpening({ key, height: Math.min(maxHeight, Math.max(height / 2, 60 + rows * 49)) });
+  } else if (!open && opening) setOpening(undefined);
   const line = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const actions = usePhoneStatusActions(available ? project : null);
   const decision = actions.legacyHost && legacyQuestion(line);
@@ -99,6 +105,7 @@ export function usePhoneStatus(
           hide={hide}
           actions={actions}
           maxHeight={maxHeight}
+          openHeight={opening?.height ?? maxHeight}
         />
       ) : null,
   };

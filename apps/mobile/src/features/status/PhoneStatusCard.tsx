@@ -244,6 +244,7 @@ export function PhoneStatusCard({
   select,
   hide,
   maxHeight,
+  openHeight,
   actions,
 }: {
   lines: readonly PhoneLine[];
@@ -252,6 +253,7 @@ export function PhoneStatusCard({
   select: (next: boolean, id?: string) => void;
   hide: () => void;
   maxHeight: number;
+  openHeight: number;
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
@@ -302,6 +304,7 @@ export function PhoneStatusCard({
         borderColor: c.border,
         backgroundColor: c.paper,
         boxShadow: "0 6px 24px rgba(0,0,0,.06)",
+        height: openHeight,
         maxHeight,
       }}
     >
@@ -356,7 +359,7 @@ export function PhoneStatusCard({
           <Text style={header}>Hide</Text>
         </Pressable>
       </View>
-      <View style={{ flexShrink: 1, maxHeight: multi ? 430 : undefined }}>
+      <View style={{ flex: 1 }}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
           nestedScrollEnabled
@@ -451,7 +454,6 @@ export function PhoneStatusCard({
             multiline
             maxLength={20000}
             style={{ ...body, color: c.ink, flex: 1, maxHeight: 100 }}
-            placeholderTextColor={c.muted}
             placeholder="Reply to coordinator"
             accessibilityLabel="Reply to coordinator"
             editable={reply.state !== "Sending"}

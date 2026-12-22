@@ -473,6 +473,12 @@ export function requestStatusCard(
   useCardRequest.setState({ threadKey, target }, true);
 }
 
+function sizeOnOpen(card: HTMLElement | null) {
+  if (!card) return;
+  // Only measure on mount. Changing tabs or opening a line should never move the header.
+  card.style.height = Math.max(window.innerHeight / 2, card.getBoundingClientRect().height) + "px";
+}
+
 export function useStatusCard(
   rows: readonly ProjectStatus[],
   actions: CardActions,
@@ -574,7 +580,7 @@ export function useStatusCard(
     return { card, button, hide, line: line.row };
   }
   const card = visible ? (
-    <section className="sc-card" aria-label="Status">
+    <section ref={sizeOnOpen} className="sc-card" aria-label="Status">
       <header>
         {line ? (
           <button type="button" className="sc-back" onClick={() => setPage({ scope, next })}>
