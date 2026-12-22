@@ -7,6 +7,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+
 import { processGeneration } from "../processGeneration.ts";
 import { findById, listArchive, listCurrent, listDropped, listInbox } from "./ledgerReader.ts";
 import { renderIndex } from "./ledgerIndex.ts";
@@ -826,7 +828,7 @@ export class LedgerWriter {
       pid: process.pid,
       host: NodeOS.hostname(),
       machine: await machineIdentity(),
-      started: processGeneration(NodeOS.platform(), process.pid),
+      started: processGeneration(HostProcessPlatform.defaultValue(), process.pid),
       ...this.lockOwner,
     };
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -858,14 +860,14 @@ interface LockOwner {
 const machineIdentity = async (): Promise<string | null> => {
   let id: string | undefined;
   try {
-    if (NodeOS.platform() === "darwin") {
+    if (HostProcessPlatform.defaultValue() === "darwin") {
       const { stdout } = await execFile(
         "/usr/sbin/ioreg",
         ["-rd1", "-c", "IOPlatformExpertDevice"],
         { timeout: 2000 },
       );
       id = /"IOPlatformUUID" = "([^"]+)"/.exec(stdout)?.[1];
-    } else if (NodeOS.platform() === "linux") {
+    } else if (HostProcessPlatform.defaultValue() === "linux") {
       const machine = (await NodeFSP.readFile("/etc/machine-id", "utf8")).trim();
       // Containers can share a machine id but can't see each other's processes.
       if (machine) id = `${machine}/${await NodeFSP.readlink("/proc/self/ns/pid")}`;
@@ -950,7 +952,7 @@ function isStaleLock({ text, ageMs }: HeldLock, me: LockOwner): boolean {
     if ((cause as NodeJS.ErrnoException).code === "ESRCH") return true;
   }
   // The pid is in use, but maybe by a process that started later.
-  const started = processGeneration(NodeOS.platform(), pid);
+  const started = processGeneration(HostProcessPlatform.defaultValue(), pid);
   return !!holder.started && !!started && holder.started !== started;
 }
 
