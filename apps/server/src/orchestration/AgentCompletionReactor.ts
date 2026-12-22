@@ -678,7 +678,7 @@ export const make = Effect.gen(function* () {
       recipient.archivedAt === null &&
       recipient.projectId === project.id &&
       (requested === coordinatorId ||
-        // Settling ends the management role, so the coordinator takes the result.
+        // A result never reopens a settled manager, so the coordinator takes it.
         (recipient.settledAt === null &&
           canManageAgent(project, managedThread(recipient), {
             ...managedThread(agent),
