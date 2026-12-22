@@ -505,7 +505,7 @@ describe("writer lock", () => {
       child.kill();
     }
   };
-  const started = (pid: number) => processGeneration(process.platform, pid);
+  const started = (pid: number) => processGeneration(NodeOS.platform(), pid);
   const expectKept = async (lock: object) => {
     await heldBy(lock);
     await expect(open()).rejects.toBeInstanceOf(LedgerLockedError);
@@ -581,7 +581,7 @@ describe("writer lock", () => {
     };
     const first = await real();
     expect(first).toEqual(await real());
-    if (process.platform === "darwin")
+    if (NodeOS.platform() === "darwin")
       expect(first).toMatchObject({ machine: expect.stringMatching(/^[0-9a-f]{16}$/) });
   });
 });
