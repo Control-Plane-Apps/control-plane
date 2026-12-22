@@ -64,6 +64,14 @@ const LIVE_BOUNDARY_EVENT_TYPES: ReadonlySet<string> = new Set([
   "thread.turn-interrupt-requested",
 ]);
 
+// A moved thread carries these inside thread.history-restored. They tell a
+// sleeping agent from a stopped one until it runs a turn here (sessionStop.ts).
+const RESTORED_STOP_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "thread.turn-start-requested",
+  "thread.session-stop-requested",
+  "thread.turn-interrupt-requested",
+]);
+
 interface LiveThreadEventAnchors {
   readonly latestCreated: number | null;
   readonly latestRestored: number | null;
@@ -1271,6 +1279,7 @@ const make = Effect.gen(function* () {
   // - handoff marker and provider.turn.start.failed activity events;
   // - delivery and stop/settlement boundary events (thread.settled,
   //   thread.session-stop-requested, thread.turn-interrupt-requested);
+  // - the same Stop events and turn starts restored by a Project move;
   // - events referenced by a retained command receipt (recent or protected);
   // - the latest turn start, every turn start whose message still exists
   //   (followsDeliveryStart), and the latest user message;
@@ -1295,6 +1304,7 @@ const make = Effect.gen(function* () {
         readonly commandId: string | null;
         readonly activityKind: string | null;
         readonly turnStartMessageId: string | null;
+        readonly restoredType: string | null;
       }>`
         SELECT
           sequence,
@@ -1307,7 +1317,11 @@ const make = Effect.gen(function* () {
           CASE
             WHEN event_type = 'thread.turn-start-requested'
               THEN json_extract(payload_json, '$.messageId')
-          END AS "turnStartMessageId"
+          END AS "turnStartMessageId",
+          CASE
+            WHEN event_type = 'thread.history-restored'
+              THEN json_extract(payload_json, '$.event.type')
+          END AS "restoredType"
         FROM orchestration_events
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${input.threadId}
@@ -1335,6 +1349,7 @@ const make = Effect.gen(function* () {
             (row.commandId ?? "").startsWith("cp-agent-create:")) ||
           (row.eventType === "thread.unpinned" && seq >= (anchors.latestCreated ?? 0)) ||
           LIVE_BOUNDARY_EVENT_TYPES.has(row.eventType) ||
+          (row.restoredType !== null && RESTORED_STOP_EVENT_TYPES.has(row.restoredType)) ||
           (row.activityKind !== null && LIVE_PINNED_ACTIVITY_KINDS.has(row.activityKind))
         ) {
           pinned.add(seq);

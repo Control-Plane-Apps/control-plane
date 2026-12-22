@@ -1023,6 +1023,14 @@ export function analyzeDatabaseRetentionDryRun(
                'thread.turn-interrupt-requested'
              )
              OR (
+               event_type = 'thread.history-restored'
+               AND json_extract(payload_json, '$.event.type') IN (
+                 'thread.turn-start-requested',
+                 'thread.session-stop-requested',
+                 'thread.turn-interrupt-requested'
+               )
+             )
+             OR (
                event_type = 'thread.activity-appended'
                AND json_extract(payload_json, '$.activity.kind') IN (
                  'agent.handoff.fenced',

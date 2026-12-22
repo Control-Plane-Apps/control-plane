@@ -47,6 +47,7 @@ import {
   readPrunedThroughSequence,
   readRetentionState,
 } from "./DatabaseRetentionState.ts";
+import { analyzeDatabaseRetentionDryRun } from "./DatabaseRetentionDryRun.ts";
 import { makeSqlitePersistenceLive, SqlitePersistenceMemory } from "./Layers/Sqlite.ts";
 
 const makeTestLayer = (baseDir: string, dbPath?: string, enabled = true) => {
@@ -2133,6 +2134,57 @@ describe("DatabaseRetention", () => {
       );
     },
   );
+
+  it.effect("keeps a moved thread's restored Stops and turn starts", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-moved-"));
+    const dbPath = NodePath.join(tmpDir, "moved.sqlite");
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProject(sql, "proj-1", oldIso);
+      yield* seedThread(sql, {
+        threadId: "moved",
+        projectId: "proj-1",
+        createdAt: oldIso,
+        updatedAt: oldIso,
+      });
+      const restored = [
+        "thread.created",
+        "thread.activity-appended",
+        "thread.turn-start-requested",
+        "thread.turn-interrupt-requested",
+        "thread.session-stop-requested",
+        "thread.activity-appended",
+        "thread.meta-updated",
+      ];
+      for (const [index, type] of restored.entries())
+        yield* seedEvent(sql, {
+          eventId: `${index}:${type}`,
+          streamId: "moved",
+          streamVersion: index + 1,
+          eventType: "thread.history-restored",
+          occurredAt: oldIso,
+          payloadJson: encodeJson({ event: { type, commandId: null, payload: {} } }),
+        });
+      yield* seedProjectorStates(sql, 1000, nowIso);
+      const planned = analyzeDatabaseRetentionDryRun({ dbPath, retentionDays: 5, now });
+      expect(
+        planned.tables.find((table) => table.table === "orchestration_events")?.eligibleRows,
+      ).toBe(3);
+      yield* retention.runSweep({ now, skipReclamation: true });
+      const kept = yield* sql<{ readonly id: string }>`
+        SELECT event_id AS id FROM orchestration_events ORDER BY sequence`;
+      expect(kept.map((row) => row.id)).toEqual([
+        "2:thread.turn-start-requested",
+        "3:thread.turn-interrupt-requested",
+        "4:thread.session-stop-requested",
+        "6:thread.meta-updated",
+      ]);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, dbPath, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
 
   it.effect("single-tick sweeps advance past live threads whose old events are all pinned", () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-cursor-"));
