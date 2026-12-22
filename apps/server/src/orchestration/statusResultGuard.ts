@@ -260,9 +260,9 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     if (session || !model.threads.some((t) => t.id === actorThreadId)) return false;
     const [prior] = yield* sql`SELECT 1 FROM orchestration_events
       WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
-        AND (event_type='thread.session-set' OR (event_type='thread.message-sent'
-          AND (json_extract(payload_json,'$.source.threadId') IS NOT NULL
-            OR json_extract(payload_json,'$.messageId') GLOB 'cp-push:*'))) LIMIT 1`;
+        AND event_type IN ('thread.session-set','thread.message-sent')
+      UNION ALL SELECT 1 FROM projection_thread_messages WHERE thread_id=${actorThreadId}
+      LIMIT 1`;
     return !prior;
   }
   if (!isAgentPushMessageId(start.messageId)) {

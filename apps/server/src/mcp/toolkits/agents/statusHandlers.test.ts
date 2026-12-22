@@ -1067,6 +1067,22 @@ describe("the coordinator note", () => {
   );
 });
 
+const userMessage = (text: string) =>
+  dispatch({
+    type: "thread.turn.start",
+    commandId: nextCommandId(),
+    threadId: COORDINATOR,
+    message: {
+      messageId: MessageId.make(`user-${commandCounter}`),
+      role: "user",
+      text,
+      attachments: [],
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdAt: NOW,
+  });
+
 describe("StatusDeadlineReactor", () => {
   const reminders = Effect.map(messagesOf(COORDINATOR), (messages) =>
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
@@ -1186,6 +1202,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("reminds again only for a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout deadline");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -1341,22 +1358,6 @@ describe("StatusDeadlineReactor", () => {
       }),
     ),
   );
-
-  const userMessage = (text: string) =>
-    dispatch({
-      type: "thread.turn.start",
-      commandId: nextCommandId(),
-      threadId: COORDINATOR,
-      message: {
-        messageId: MessageId.make(`user-${commandCounter}`),
-        role: "user",
-        text,
-        attachments: [],
-      },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      createdAt: NOW,
-    });
 
   it.effect("withdraws a queued answer without replacing it or consuming another question", () =>
     withSeededEngine(
@@ -1634,6 +1635,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("never carries a passed deadline into a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout question");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -2364,6 +2366,7 @@ describe("Stalled rows", () => {
   it.effect("records whether the user answered with the recommendation or a reply", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Ask about the payout pilot");
         const tools = yield* statusTools;
         const saved = yield* tools.set(COORDINATOR, PAYOUTS);
         const decision = saved.status!.decision!;
@@ -3054,6 +3057,7 @@ const quietEnvironment = {
 it.effect("reports the terminal state of steered answers locally and in linked overviews", () =>
   assistantTest(
     Effect.gen(function* () {
+      yield* userMessage("Track the payout decisions");
       const tools = yield* statusTools;
       const sql = yield* SqlClient.SqlClient;
       const failed: string[] = [];

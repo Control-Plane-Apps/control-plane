@@ -1312,6 +1312,10 @@ describe("Status writes during mixed coordinator turns", () => {
     "missing start",
     "lost root source",
     "lost steer source",
+    "empty coordinator",
+    "missing start and source before adoption",
+    "projection only before adoption",
+    "event only before adoption",
     "peer before adoption",
     "lost start before adoption",
     "stopped after acknowledgment",
@@ -1403,6 +1407,27 @@ describe("Status writes during mixed coordinator turns", () => {
             yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id=${id}`;
           if (scenario === "missing start")
             yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.turn-start-requested'`;
+          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          return;
+        }
+        if (scenario === "empty coordinator") {
+          yield* write();
+          return;
+        }
+        if (
+          scenario === "missing start and source before adoption" ||
+          scenario === "projection only before adoption" ||
+          scenario === "event only before adoption"
+        ) {
+          yield* f.startTurn(COORDINATOR, M("cp-send:home:peer:worker:3"), source, quote);
+          yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.turn-start-requested'`;
+          yield* sql`UPDATE orchestration_events SET payload_json=json_remove(payload_json,'$.source')
+            WHERE stream_id=${COORDINATOR} AND event_type='thread.message-sent'`;
+          yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE thread_id=${COORDINATOR}`;
+          if (scenario === "event only before adoption")
+            yield* sql`DELETE FROM projection_thread_messages WHERE thread_id=${COORDINATOR}`;
+          if (scenario === "projection only before adoption")
+            yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.message-sent'`;
           assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
           return;
         }
